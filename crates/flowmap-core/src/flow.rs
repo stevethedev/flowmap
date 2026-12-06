@@ -1,13 +1,14 @@
 //! Stages 4 to 6 for one use case: walks the call tree from the entry in execution order,
-//! tracking which datum each value is (Rule 2), and records exchanges (Rule 1) and
-//! creations with their dependencies (Rule 4). Then writes the trace.
+//! tracking which datum each value is (Rule 2), and records exchanges (Rule 1), store reads
+//! and writes (Rule 3), creations with their dependencies (Rule 4) and in-place updates,
+//! carried back to every caller that passed the datum in (Rule 5). Then writes the trace.
 
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::trace::{EMPTY_SET, Trace};
-use crate::workspace::{FnDef, Workspace};
+use crate::workspace::{FnDef, MUTATORS, Workspace};
 use crate::{AnalyzeError, Entry};
 
 type D = usize;
@@ -75,6 +76,7 @@ enum Origin {
     Site(usize, u32),
     Part(D, String),
     Entry(usize),
+    Store(String),
 }
 
 #[derive(Default)]
@@ -93,6 +95,8 @@ struct Datum {
     ty: Ty,
     /// Each box's own name for it, first binding per box (Rule 2.8).
     locals: Vec<(String, String)>,
+    /// The store box holding it, for store data and their parts (Rule 3).
+    store: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,9 +131,34 @@ impl Val {
 struct Frame {
     file: usize,
     box_id: String,
+    /// Class of a method's box, for `this` (Rule 3.1).
+    class: Option<String>,
     locals: HashMap<String, Val>,
     ret: Vec<Val>,
+    /// Box-level data: given, got back, read (Rule 4.1, Rule 9 "In").
+    inset: BTreeSet<D>,
+    /// Data this box (or a callee it passed them to) updated, with what was written in.
+    updated: BTreeMap<D, BTreeSet<D>>,
 }
+
+impl Frame {
+    fn new(file: usize, box_id: String) -> Frame {
+        let fname = box_id.split_once('#').map_or("", |(_, n)| n);
+        let class = fname.split_once('.').map(|(c, _)| c.to_string());
+        Frame {
+            file,
+            box_id,
+            class,
+            locals: HashMap::new(),
+            ret: Vec::new(),
+            inset: BTreeSet::new(),
+            updated: BTreeMap::new(),
+        }
+    }
+}
+
+/// A store access path: store box, root field, properties below it.
+type Chain = (String, String, Vec<String>);
 
 struct Exchange {
     asker: String,
@@ -144,6 +173,9 @@ struct Run<'w, 'a> {
     intern: HashMap<Origin, D>,
     exchanges: Vec<Exchange>,
     stack: Vec<String>,
+    reads: BTreeMap<String, BTreeSet<D>>,
+    updates: BTreeMap<(String, D), BTreeSet<D>>,
+    store_updates: BTreeMap<(String, D), BTreeSet<D>>,
 }
 
 const MAX_DEPTH: usize = 64;
@@ -158,14 +190,12 @@ pub fn run(ws: &Workspace, entry: &Entry) -> Result<Trace, AnalyzeError> {
         intern: HashMap::new(),
         exchanges: Vec::new(),
         stack: vec![entry.entry.clone()],
+        reads: BTreeMap::new(),
+        updates: BTreeMap::new(),
+        store_updates: BTreeMap::new(),
     };
     let actor_box = format!("actor:{}", entry.actor);
-    let mut frame = Frame {
-        file,
-        box_id: entry.entry.clone(),
-        locals: HashMap::new(),
-        ret: Vec::new(),
-    };
+    let mut frame = Frame::new(file, entry.entry.clone());
     // The actor gives the entry's parameters (Rule 1.8).
     let mut given = BTreeSet::new();
     for (i, p) in def.params().items.iter().enumerate() {
@@ -175,8 +205,18 @@ pub fn run(ws: &Workspace, entry: &Entry) -> Result<Trace, AnalyzeError> {
         given.insert(d);
         r.bind_pattern(&mut frame, &p.pattern, Val::one(d), &ty, Bind::Param);
     }
+    frame.inset.extend(&given);
     r.exec_body(&mut frame, def);
-    let got = frame.ret.iter().flat_map(Val::data).collect();
+    let mut got: BTreeSet<D> = frame.ret.iter().flat_map(Val::data).collect();
+    for (d, from) in std::mem::take(&mut frame.updated) {
+        r.updates
+            .entry((entry.entry.clone(), d))
+            .or_default()
+            .extend(from);
+        if given.contains(&d) {
+            got.insert(d);
+        }
+    }
     r.exchanges.push(Exchange {
         asker: actor_box,
         answerer: entry.entry.clone(),
@@ -214,6 +254,129 @@ impl<'a> Run<'_, 'a> {
             self.data[d].ty = ty.clone();
         }
         d
+    }
+
+    /// The access path of `e` when it reads a store: `this.field.a.b` in a method, or a
+    /// module store binding `name.a.b` (Rule 3).
+    fn store_chain(&self, frame: &Frame, e: &Expression) -> Option<Chain> {
+        let file = &self.ws.files[frame.file];
+        match e {
+            Expression::Identifier(id) => {
+                let n = id.name.as_str();
+                (!frame.locals.contains_key(n) && file.stores.contains(n))
+                    .then(|| (format!("store:{}#{n}", file.rel), n.to_string(), Vec::new()))
+            }
+            Expression::StaticMemberExpression(m) => {
+                let p = m.property.name.to_string();
+                if let Expression::ThisExpression(_) = &m.object {
+                    let class = frame.class.as_ref()?;
+                    if file.fns.contains_key(&format!("{class}.{p}")) {
+                        return None;
+                    }
+                    return Some((format!("store:{}#{class}.{p}", file.rel), p, Vec::new()));
+                }
+                let (b, r, mut props) = self.store_chain(frame, &m.object)?;
+                props.push(p);
+                Some((b, r, props))
+            }
+            _ => None,
+        }
+    }
+
+    /// The datum at the end of a store path, named by its last property (Rule 3.3).
+    fn store_datum(&mut self, chain: &Chain) -> D {
+        let (store, root, props) = chain;
+        let mut d = self.datum(Origin::Store(store.clone()));
+        self.data[d].name.get_or_insert_with(|| root.clone());
+        self.data[d].store = Some(store.clone());
+        for p in props {
+            d = self.part(d, p, false, &Ty::default());
+            self.data[d].name.get_or_insert_with(|| p.clone());
+            self.data[d].store = Some(store.clone());
+        }
+        d
+    }
+
+    fn store_read(&mut self, frame: &mut Frame, chain: &Chain, local: Option<&str>) -> Val {
+        let d = self.store_datum(chain);
+        if let Some(l) = local {
+            self.bind(d, Bind::Var, &frame.box_id.clone(), l);
+        }
+        self.exchanges.push(Exchange {
+            asker: frame.box_id.clone(),
+            answerer: chain.0.clone(),
+            given: BTreeSet::new(),
+            got: BTreeSet::from([d]),
+        });
+        self.reads
+            .entry(frame.box_id.clone())
+            .or_default()
+            .insert(d);
+        frame.inset.insert(d);
+        Val::one(d)
+    }
+
+    fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>) {
+        self.exchanges.push(Exchange {
+            asker: frame.box_id.clone(),
+            answerer: store.to_string(),
+            given: written.clone(),
+            got: BTreeSet::new(),
+        });
+        self.store_updates
+            .entry((store.to_string(), d))
+            .or_default()
+            .extend(written);
+    }
+
+    /// `ds` are changed in place with `from` written in (Rule 5.2).
+    fn mutate(&mut self, frame: &mut Frame, ds: BTreeSet<D>, from: BTreeSet<D>) {
+        for d in ds {
+            if let Some(store) = self.data[d].store.clone() {
+                self.store_write(frame, &store, d, from.clone());
+            } else if self.data[d].created_in.as_deref() == Some(frame.box_id.as_str()) {
+                // Changing what this box created is part of creating it (Rule 4.3).
+                let add: Vec<D> = from.iter().copied().filter(|x| *x != d).collect();
+                self.data[d].deps.extend(add);
+            } else {
+                let r = self.resolve_in(frame, &from);
+                frame.updated.entry(d).or_default().extend(r);
+            }
+        }
+    }
+
+    /// Traces data to the box-level data of `frame`: given, got back or read (Rule 4.1).
+    fn resolve_in(&self, frame: &Frame, ys: &BTreeSet<D>) -> BTreeSet<D> {
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for y in ys {
+            self.res_in(frame, *y, &mut seen, &mut out);
+        }
+        out
+    }
+
+    fn res_in(&self, frame: &Frame, y: D, seen: &mut BTreeSet<D>, out: &mut BTreeSet<D>) {
+        if !seen.insert(y) {
+            return;
+        }
+        if frame.inset.contains(&y) {
+            out.insert(y);
+            return;
+        }
+        let datum = &self.data[y];
+        if let Some((parent, _)) = datum.part_of {
+            return self.res_in(frame, parent, seen, out);
+        }
+        if datum.literal.is_some() && datum.name.is_none() {
+            return;
+        }
+        if datum.created_in.as_deref() == Some(frame.box_id.as_str()) {
+            for d in datum.deps.clone() {
+                self.res_in(frame, d, seen, out);
+            }
+            return;
+        }
+        out.insert(y);
     }
 
     fn bind(&mut self, d: D, kind: Bind, box_id: &str, local: &str) {
@@ -444,10 +607,17 @@ impl<'a> Run<'_, 'a> {
                 if let Some(v) = frame.locals.get(name) {
                     return v.clone();
                 }
+                if let Some(chain) = self.store_chain(frame, e) {
+                    return self.store_read(frame, &chain, Some(name));
+                }
                 match self.ws.resolve(frame.file, name) {
                     Some((f, n)) => Val::Func(f, n),
                     None => Val::Unknown,
                 }
+            }
+            Expression::StaticMemberExpression(_) if self.store_chain(frame, e).is_some() => {
+                let chain = self.store_chain(frame, e).unwrap_or_default();
+                self.store_read(frame, &chain, None)
             }
             Expression::StaticMemberExpression(m) => match self.eval(frame, &m.object) {
                 Val::Group(items, ..) => items
@@ -549,7 +719,29 @@ impl<'a> Run<'_, 'a> {
             Expression::AssignmentExpression(a) => {
                 let right = self.eval(frame, &a.right);
                 let right = self.materialize(frame, right);
-                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
+                let file = &self.ws.files[frame.file];
+                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+                    && !frame.locals.contains_key(id.name.as_str())
+                    && file.stores.contains(id.name.as_str())
+                {
+                    let chain = (
+                        format!("store:{}#{}", file.rel, id.name),
+                        id.name.to_string(),
+                        Vec::new(),
+                    );
+                    let d = self.store_datum(&chain);
+                    self.store_write(frame, &chain.0, d, right.data());
+                } else if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+                    if let Some((store, root, mut props)) = self.store_chain(frame, &m.object) {
+                        props.push(m.property.name.to_string());
+                        let chain = (store, root, props);
+                        let d = self.store_datum(&chain);
+                        self.store_write(frame, &chain.0, d, right.data());
+                    } else {
+                        let target = self.eval(frame, &m.object).data();
+                        self.mutate(frame, target, right.data());
+                    }
+                } else if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
                     let name = id.name.as_str();
                     if a.operator == AssignmentOperator::Assign {
                         for d in right.data() {
@@ -592,10 +784,38 @@ impl<'a> Run<'_, 'a> {
                 Some(_) => None,
                 None => self.ws.resolve(frame.file, id.name.as_str()),
             },
+            Expression::StaticMemberExpression(m)
+                if matches!(m.object, Expression::ThisExpression(_)) =>
+            {
+                frame.class.as_ref().and_then(|class| {
+                    let n = format!("{class}.{}", m.property.name);
+                    self.ws.files[frame.file]
+                        .fns
+                        .contains_key(&n)
+                        .then_some((frame.file, n))
+                })
+            }
             _ => None,
         };
+        if callee.is_none()
+            && let Expression::StaticMemberExpression(m) = &c.callee
+            && MUTATORS.contains(&m.property.name.as_str())
+        {
+            let args = self.eval_args(frame, &c.arguments);
+            let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+            if let Some(chain) = self.store_chain(frame, &m.object) {
+                let d = self.store_datum(&chain);
+                self.store_write(frame, &chain.0, d, written);
+                return Val::Unknown;
+            }
+            let target = self.eval(frame, &m.object).data();
+            self.mutate(frame, target.clone(), written);
+            return Val::Data(target);
+        }
         let receiver = match &c.callee {
-            Expression::StaticMemberExpression(m) => self.eval(frame, &m.object).data(),
+            Expression::StaticMemberExpression(m) if callee.is_none() => {
+                self.eval(frame, &m.object).data()
+            }
             _ => BTreeSet::new(),
         };
         let args = self.eval_args(frame, &c.arguments);
@@ -619,12 +839,7 @@ impl<'a> Run<'_, 'a> {
             return Val::Unknown;
         };
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-        let mut callee = Frame {
-            file,
-            box_id: box_id.clone(),
-            locals: HashMap::new(),
-            ret: Vec::new(),
-        };
+        let mut callee = Frame::new(file, box_id.clone());
         for (i, p) in def.params().items.iter().enumerate() {
             let v = args.get(i).cloned().unwrap_or(Val::Unknown);
             self.bind_pattern(
@@ -635,10 +850,26 @@ impl<'a> Run<'_, 'a> {
                 Bind::Param,
             );
         }
+        callee.inset.extend(&given);
         self.stack.push(box_id.clone());
         self.exec_body(&mut callee, def);
         self.stack.pop();
-        let got: BTreeSet<D> = callee.ret.iter().flat_map(Val::data).collect();
+        let mut got: BTreeSet<D> = callee.ret.iter().flat_map(Val::data).collect();
+        // An update is part of the result for every caller that passed the datum in (Rule 5.4).
+        for (d, from) in std::mem::take(&mut callee.updated) {
+            self.updates
+                .entry((box_id.clone(), d))
+                .or_default()
+                .extend(from.iter().copied());
+            if given.contains(&d) {
+                got.insert(d);
+            }
+            if self.data[d].created_in.as_deref() != Some(frame.box_id.as_str()) {
+                let r = self.resolve_in(frame, &from);
+                frame.updated.entry(d).or_default().extend(r);
+            }
+        }
+        frame.inset.extend(&got);
         self.exchanges.push(Exchange {
             asker: frame.box_id.clone(),
             answerer: box_id,
@@ -746,6 +977,19 @@ impl<'a> Run<'_, 'a> {
                 )
             };
             lines.push(line);
+        }
+        for (b, ds) in &self.reads {
+            shown.extend(ds);
+            lines.push(format!("annotate {b} : reads {}", self.set(ds)));
+        }
+        for ((b, d), from) in self.updates.iter().chain(&self.store_updates) {
+            shown.insert(*d);
+            shown.extend(from);
+            lines.push(format!(
+                "annotate {b} : updates {} from {}",
+                self.set(&BTreeSet::from([*d])),
+                self.set(from)
+            ));
         }
         for d in &shown {
             let datum = &self.data[*d];

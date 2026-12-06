@@ -4,9 +4,6 @@
 actors/delivery
 gaps/dynamic-dispatch
 identity/rename@file
-mutation/through-callees
 mutation/through-callees@file
 react/callback-prop
 slicing/constant-branch
-stores/class-fields
-stores/module-write

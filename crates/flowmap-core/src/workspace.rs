@@ -3,9 +3,10 @@
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::AnalyzeError;
@@ -99,6 +100,8 @@ pub struct File<'a> {
     pub text: &'a str,
     pub fns: HashMap<String, FnDef<'a>>,
     pub imports: HashMap<String, Import>,
+    /// Module-level stores (Rule 3.1): `let`/`var` bindings, and `const` objects that are mutated.
+    pub stores: HashSet<String>,
 }
 
 pub struct Workspace<'a> {
@@ -135,10 +138,12 @@ impl<'a> Workspace<'a> {
                 text: &sources.texts[i],
                 fns: HashMap::new(),
                 imports: HashMap::new(),
+                stores: HashSet::new(),
             };
             for stmt in &program.body {
                 index_statement(&mut file, stmt, &by_rel);
             }
+            file.stores = module_stores(program);
             files.push(file);
         }
         Workspace { files }
@@ -297,4 +302,88 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &HashMap<&str, usize>) -> O
         }
     }
     None
+}
+
+/// Mutating built-in methods (Rule 5.2).
+pub const MUTATORS: [&str; 10] = [
+    "push", "pop", "splice", "sort", "reverse", "fill", "set", "add", "delete", "clear",
+];
+
+fn module_stores(program: &Program) -> HashSet<String> {
+    let mut lets = HashSet::new();
+    let mut objects = HashSet::new();
+    for stmt in &program.body {
+        let decl = match stmt {
+            Statement::VariableDeclaration(v) => v,
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::VariableDeclaration(v) => v,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        for d in &decl.declarations {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                continue;
+            };
+            let name = id.name.to_string();
+            if decl.kind != VariableDeclarationKind::Const {
+                lets.insert(name);
+            } else if matches!(
+                d.init,
+                Some(
+                    Expression::ObjectExpression(_)
+                        | Expression::ArrayExpression(_)
+                        | Expression::NewExpression(_)
+                )
+            ) {
+                objects.insert(name);
+            }
+        }
+    }
+    let mut finder = Mutated {
+        candidates: &objects,
+        found: HashSet::new(),
+    };
+    finder.visit_program(program);
+    lets.extend(finder.found);
+    lets
+}
+
+/// Finds module objects written through a member: `obj.x = v` or `obj.list.push(v)`.
+struct Mutated<'c> {
+    candidates: &'c HashSet<String>,
+    found: HashSet<String>,
+}
+
+fn member_root(e: &Expression) -> Option<String> {
+    match e {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::StaticMemberExpression(m) => member_root(&m.object),
+        Expression::ComputedMemberExpression(m) => member_root(&m.object),
+        _ => None,
+    }
+}
+
+impl<'a> Visit<'a> for Mutated<'_> {
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        let root = match &it.left {
+            AssignmentTarget::StaticMemberExpression(m) => member_root(&m.object),
+            AssignmentTarget::ComputedMemberExpression(m) => member_root(&m.object),
+            _ => None,
+        };
+        if let Some(r) = root.filter(|r| self.candidates.contains(r)) {
+            self.found.insert(r);
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(m) = &it.callee
+            && MUTATORS.contains(&m.property.name.as_str())
+            && let Some(r) = member_root(&m.object).filter(|r| self.candidates.contains(r))
+        {
+            self.found.insert(r);
+        }
+        walk::walk_call_expression(self, it);
+    }
 }
