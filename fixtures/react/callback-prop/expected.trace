@@ -1,0 +1,12 @@
+actor Host : entry Page.tsx#Page
+actor User : dom-event onClick List.tsx:7
+tier2: exchange List.tsx#List -> Page.tsx#Page : {item} -> ∅
+exchange Page.tsx#Page -> List.tsx#List : {items} -> {<ul>}
+exchange Page.tsx#Page -> store:Page.tsx#Page.picked : {item} -> ∅
+exchange actor:Host -> Page.tsx#Page : {items} -> {<ul>}
+exchange actor:User -> List.tsx#List : {Click} -> ∅
+annotate List.tsx#List : creates {<ul>} from {sorted}
+annotate List.tsx#List : creates {sorted} from {items}
+annotate store:Page.tsx#Page.picked : updates {picked} from {item}
+part item of sorted
+tier1: gap List.tsx#List : unresolved-call onPick List.tsx:7

@@ -1,0 +1,9 @@
+actor Host : entry app.ts#onSave
+exchange actor:Host -> app.ts#onSave : {draft} -> {receipt}
+exchange app.ts#onSave -> store.ts#save : {draft, tag} -> {receipt}
+exchange store.ts#save -> store.ts#persist : {draft, tag} -> {receipt}
+annotate app.ts#onSave : creates {tag}
+annotate store.ts#persist : creates {receipt} from {draft, tag}
+name draft : app.ts#onSave=draft store.ts#persist=record store.ts#save=doc
+name receipt : app.ts#onSave=confirmation store.ts#save=receipt
+name tag : app.ts#onSave=tag store.ts#persist=tag store.ts#save=opts.tag

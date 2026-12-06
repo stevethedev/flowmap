@@ -1,0 +1,9 @@
+actor Host : entry settings.ts#onToggle
+exchange actor:Host -> settings.ts#onToggle : ∅ -> ∅
+exchange settings.ts#onToggle -> settings.ts#flip : {theme} -> {next}
+exchange settings.ts#onToggle -> store:settings.ts#theme : {next} -> ∅
+exchange settings.ts#onToggle -> store:settings.ts#theme : ∅ -> {theme}
+annotate settings.ts#flip : creates {next} from {theme}
+annotate settings.ts#onToggle : reads {theme}
+annotate store:settings.ts#theme : updates {theme} from {next}
+name theme : settings.ts#flip=current settings.ts#onToggle=theme

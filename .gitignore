@@ -1,0 +1,7 @@
+/target
+node_modules/
+.DS_Store
+# IntelliJ: keep shared project files, drop per-user state
+.idea/workspace.xml
+.idea/usage.statistics.xml
+.idea/shelf/

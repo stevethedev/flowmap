@@ -1,0 +1,4 @@
+actor Host : entry app.ts#onSubmit
+exchange actor:Host -> app.ts#onSubmit : {email, name, phone?} -> {card}
+exchange app.ts#onSubmit -> cards.ts#makeCard : {email, name, phone?} -> {card}
+annotate cards.ts#makeCard : creates {card} from {email, name, phone?}

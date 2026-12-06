@@ -1,0 +1,90 @@
+//! `flowmap`: command-line interface.
+//!
+//!   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
+//!   flowmap check-trace <file>     validate a trace and report whether it is canonical
+//!   flowmap fmt-trace <file>       print a trace in canonical form
+
+use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage:
+  flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
+  flowmap check-trace <file>
+  flowmap fmt-trace <file>";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("flowmap: {msg}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<ExitCode, String> {
+    let (cmd, rest) = args.split_first().ok_or(USAGE)?;
+    match cmd.as_str() {
+        "analyze" => {
+            let mut src = None;
+            let mut entry = None;
+            let mut tier = Tier::Two;
+            let mut level = Level::Function;
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--entry" => {
+                        entry = Some(PathBuf::from(it.next().ok_or("--entry needs a path")?))
+                    }
+                    "--tier" => {
+                        tier = match it.next().map(String::as_str) {
+                            Some("1") => Tier::One,
+                            Some("2") => Tier::Two,
+                            _ => return Err("--tier takes 1 or 2".into()),
+                        }
+                    }
+                    "--level" => {
+                        level = it
+                            .next()
+                            .and_then(|l| Level::parse(l))
+                            .ok_or("--level takes fn, file or folder")?
+                    }
+                    _ if src.is_none() && !a.starts_with('-') => src = Some(PathBuf::from(a)),
+                    _ => return Err(format!("unexpected argument `{a}`\n{USAGE}")),
+                }
+            }
+            let src = src.ok_or(USAGE)?;
+            let entry =
+                Entry::load(&entry.ok_or("--entry is required")?).map_err(|e| e.to_string())?;
+            let trace =
+                analyze(&src, &entry, &Options { tier, level }).map_err(|e| e.to_string())?;
+            print!("{}", trace.canonical());
+            Ok(ExitCode::SUCCESS)
+        }
+        "check-trace" | "fmt-trace" => {
+            let [path] = rest else {
+                return Err(USAGE.into());
+            };
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let trace = Trace::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+            if cmd == "fmt-trace" {
+                print!("{}", trace.canonical());
+                return Ok(ExitCode::SUCCESS);
+            }
+            if trace.is_canonical() && trace.to_string() == text {
+                println!("{path}: ok");
+                Ok(ExitCode::SUCCESS)
+            } else {
+                println!("{path}: valid but not canonical; run `flowmap fmt-trace {path}`");
+                Ok(ExitCode::from(1))
+            }
+        }
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
+    }
+}

@@ -1,0 +1,6 @@
+actor Host : entry ExportButton.tsx#ExportButton
+actor User : dom-event onClick ExportButton.tsx:6
+exchange actor:Host -> ExportButton.tsx#ExportButton : {drawing} -> {<button>}
+exchange actor:User -> ExportButton.tsx#ExportButton : {Click} -> {drawing}
+annotate ExportButton.tsx#ExportButton : creates {<button>}
+annotate ExportButton.tsx#ExportButton : delivers {drawing}

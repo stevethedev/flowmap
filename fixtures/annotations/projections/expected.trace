@@ -1,0 +1,8 @@
+actor Host : entry order.ts#summarize
+exchange actor:Host -> order.ts#summarize : {order} -> {summary}
+exchange order.ts#summarize -> sum.ts#total : {items} -> {sum}
+annotate order.ts#summarize : creates {summary} from {coupon?, sum}
+annotate sum.ts#total : creates {sum} from {items}
+name sum : order.ts#summarize=t sum.ts#total=sum
+part coupon of order
+part items of order

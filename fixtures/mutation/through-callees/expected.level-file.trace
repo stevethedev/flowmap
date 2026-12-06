@@ -1,0 +1,3 @@
+actor Host : entry canvas.ts#onRender
+exchange actor:Host -> canvas.ts : {items} -> {canvas}
+annotate canvas.ts : creates {canvas} from {items}

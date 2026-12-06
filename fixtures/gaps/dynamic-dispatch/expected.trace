@@ -1,0 +1,4 @@
+actor Host : entry dyn.ts#run
+exchange actor:Host -> dyn.ts#run : {id} -> {record}
+gap dyn.ts#run : dynamic-dispatch dyn.ts:2 (globalThis as any)[id]()
+gap dyn.ts#run : unbalanced {record}

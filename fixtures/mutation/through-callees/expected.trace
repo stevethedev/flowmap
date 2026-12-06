@@ -1,0 +1,8 @@
+actor Host : entry canvas.ts#onRender
+exchange actor:Host -> canvas.ts#onRender : {items} -> {canvas}
+exchange canvas.ts#onRender -> canvas.ts#paint : {canvas, items} -> {canvas}
+exchange canvas.ts#paint -> canvas.ts#addLine : {canvas, item} -> {canvas}
+annotate canvas.ts#addLine : updates {canvas} from {item}
+annotate canvas.ts#onRender : creates {canvas}
+annotate canvas.ts#paint : updates {canvas} from {items}
+part item of items

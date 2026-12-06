@@ -1,0 +1,8 @@
+actor Host : entry editor.ts#Editor.label
+exchange actor:Host -> editor.ts#Editor.label : ∅ -> {label}
+exchange editor.ts#Editor.label -> pack.ts#pack : {files, name} -> {label}
+exchange editor.ts#Editor.label -> store:editor.ts#Editor.files : ∅ -> {files}
+exchange editor.ts#Editor.label -> store:editor.ts#Editor.state : ∅ -> {name}
+annotate editor.ts#Editor.label : reads {files, name}
+annotate pack.ts#pack : creates {label} from {files, name}
+part name of state

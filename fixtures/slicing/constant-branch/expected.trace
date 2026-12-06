@@ -1,0 +1,9 @@
+actor User : entry export.ts#onExportPng
+exchange actor:User -> export.ts#onExportPng : {Click} -> {png}
+exchange export.ts#exportAs -> export.ts#toPng : {doc} -> {png}
+exchange export.ts#onExportPng -> export.ts#exportAs : {"png", doc} -> {png}
+exchange export.ts#onExportPng -> store:export.ts#scene : ∅ -> {doc}
+annotate export.ts#exportAs : delivers {png}
+annotate export.ts#onExportPng : reads {doc}
+annotate export.ts#toPng : creates {png} from {doc}
+part doc of scene

@@ -1,0 +1,12 @@
+# Fixtures the analyzer does not pass yet. The harness expects each one to FAIL.
+# When a fixture starts passing, the harness fails until you delete its line here.
+actors/delivery
+annotations/projections
+exchanges/basic
+gaps/dynamic-dispatch
+identity/rename
+mutation/through-callees
+react/callback-prop
+slicing/constant-branch
+stores/class-fields
+stores/module-write

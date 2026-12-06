@@ -1,0 +1,18 @@
+[package]
+name = "flowmap-cli"
+description = "Command-line interface for Flowmap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "flowmap"
+path = "src/main.rs"
+
+[dependencies]
+flowmap-core.workspace = true
+
+[lints]
+workspace = true

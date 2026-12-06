@@ -1,0 +1,5 @@
+actor Host : entry app.ts#onSave
+exchange actor:Host -> app.ts : {draft} -> {receipt}
+exchange app.ts -> store.ts : {draft, tag} -> {receipt}
+annotate app.ts : creates {tag}
+annotate store.ts : creates {receipt} from {draft, tag}
