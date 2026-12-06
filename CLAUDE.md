@@ -24,7 +24,7 @@ zoomable **data flow diagram** (DFD). It is not a dependency graph and not a seq
 ## Layout
 
 ```
-crates/flowmap-core   analyzer library: trace model (done), pipeline (to build)
+crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk)
 crates/flowmap-cli    `flowmap` command: analyze, check-trace, fmt-trace
 fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace
 fixtures/PENDING      fixtures expected to fail; delete a line when its fixture passes
@@ -69,7 +69,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 
 1. Scaffold, CI on three platforms, cargo-deny. **Done.**
 2. Fixture harness: typecheck, canonical trace, diff, bless, two tiers, PENDING list. **Done.**
-3. Tier 1 oxc facts, then Rules 1, 2, 4 → `exchanges/basic`, `identity/rename`, `annotations/projections` pass.
+3. Tier 1 oxc facts, then Rules 1, 2, 4 → `exchanges/basic`, `identity/rename`, `annotations/projections` pass. **Done.**
+   Known follow-up for Rule 7: in `react/callback-prop`, `part item of sorted` should be `tier2:` (in Tier 1, `item` crosses no exchange).
 4. Rules 3 and 5 (stores, mutation through summaries).
 5. Tier 2 sidecar, then Rules 6 and 7. Settle open question 5 (oxc byte offsets vs TypeScript positions).
 6. Rules 8–10 (slicing, gaps, closed boxes).

@@ -1,0 +1,300 @@
+//! Stage 1: per-file facts (Tier 1). Reads every `.ts`/`.tsx` file under the workspace root,
+//! parses it with oxc and indexes its functions and imports. Nothing in the workspace is executed.
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::AnalyzeError;
+
+/// Files larger than this are skipped (design doc, Security).
+pub const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// Source text of every file, loaded before parsing so the ASTs can borrow it.
+pub struct Sources {
+    pub rels: Vec<String>,
+    pub paths: Vec<PathBuf>,
+    pub texts: Vec<String>,
+}
+
+impl Sources {
+    pub fn load(root: &Path) -> Result<Sources, AnalyzeError> {
+        let mut paths = Vec::new();
+        collect(root, &mut paths)?;
+        paths.sort();
+        let mut rels = Vec::new();
+        let mut texts = Vec::new();
+        let mut kept = Vec::new();
+        for p in paths {
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| AnalyzeError::Io(p.clone(), e))?;
+            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).map_err(|e| AnalyzeError::Io(p.clone(), e))?;
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            rels.push(rel);
+            texts.push(text);
+            kept.push(p);
+        }
+        Ok(Sources {
+            rels,
+            paths: kept,
+            texts,
+        })
+    }
+}
+
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AnalyzeError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| AnalyzeError::Io(dir.into(), e))?;
+    for e in entries.flatten() {
+        let p = e.path();
+        // Never follow symlinks out of the workspace.
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if ft.is_dir() {
+            if name != "node_modules" && !name.starts_with('.') {
+                collect(&p, out)?;
+            }
+        } else if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.ends_with(".d.ts") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// A function the analyzer can enter.
+#[derive(Clone, Copy)]
+pub enum FnDef<'a> {
+    Func(&'a Function<'a>),
+    Arrow(&'a ArrowFunctionExpression<'a>),
+}
+
+impl<'a> FnDef<'a> {
+    pub fn params(&self) -> &'a FormalParameters<'a> {
+        match self {
+            FnDef::Func(f) => &f.params,
+            FnDef::Arrow(a) => &a.params,
+        }
+    }
+}
+
+pub struct Import {
+    /// Index of the workspace file the import resolves to; `None` for packages.
+    pub file: Option<usize>,
+    pub name: String,
+}
+
+pub struct File<'a> {
+    pub rel: String,
+    pub text: &'a str,
+    pub fns: HashMap<String, FnDef<'a>>,
+    pub imports: HashMap<String, Import>,
+}
+
+pub struct Workspace<'a> {
+    pub files: Vec<File<'a>>,
+}
+
+/// Parses every source. The allocators and the returned programs must outlive the workspace.
+pub fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator]) -> Vec<Program<'a>> {
+    sources
+        .texts
+        .iter()
+        .zip(&sources.paths)
+        .zip(allocs)
+        .map(|((text, path), alloc)| {
+            let st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
+            Parser::new(alloc, text, st).parse().program
+        })
+        .collect()
+}
+
+impl<'a> Workspace<'a> {
+    pub fn index(sources: &'a Sources, programs: &'a [Program<'a>]) -> Workspace<'a> {
+        let by_rel: HashMap<&str, usize> = sources
+            .rels
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.as_str(), i))
+            .collect();
+        let mut files = Vec::new();
+        for (i, program) in programs.iter().enumerate() {
+            let rel = sources.rels[i].clone();
+            let mut file = File {
+                rel: rel.clone(),
+                text: &sources.texts[i],
+                fns: HashMap::new(),
+                imports: HashMap::new(),
+            };
+            for stmt in &program.body {
+                index_statement(&mut file, stmt, &by_rel);
+            }
+            files.push(file);
+        }
+        Workspace { files }
+    }
+
+    pub fn box_id(&self, file: usize, name: &str) -> String {
+        format!("{}#{}", self.files[file].rel, name)
+    }
+
+    /// Finds a function by box id (`file#name`).
+    pub fn find(&self, box_id: &str) -> Option<(usize, FnDef<'a>)> {
+        let (rel, name) = box_id.split_once('#')?;
+        let i = self.files.iter().position(|f| f.rel == rel)?;
+        self.files[i].fns.get(name).map(|d| (i, *d))
+    }
+
+    /// Resolves a name used as a callee in `file` to a workspace function.
+    pub fn resolve(&self, file: usize, name: &str) -> Option<(usize, String)> {
+        let f = &self.files[file];
+        if f.fns.contains_key(name) {
+            return Some((file, name.to_string()));
+        }
+        let imp = f.imports.get(name)?;
+        let target = imp.file?;
+        self.files[target]
+            .fns
+            .contains_key(&imp.name)
+            .then(|| (target, imp.name.clone()))
+    }
+}
+
+fn index_statement<'a>(
+    file: &mut File<'a>,
+    stmt: &'a Statement<'a>,
+    by_rel: &HashMap<&str, usize>,
+) {
+    match stmt {
+        Statement::ImportDeclaration(imp) => {
+            let target =
+                resolve_specifier(&file.rel, imp.source.value.as_str().unwrap_or(""), by_rel);
+            for spec in imp.specifiers.iter().flatten() {
+                match spec {
+                    ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                        let name = match &s.imported {
+                            ModuleExportName::IdentifierName(n) => n.name.to_string(),
+                            ModuleExportName::IdentifierReference(n) => n.name.to_string(),
+                            ModuleExportName::StringLiteral(n) => {
+                                n.value.as_str().unwrap_or("").to_string()
+                            }
+                        };
+                        file.imports
+                            .insert(s.local.name.to_string(), Import { file: target, name });
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                        file.imports.insert(
+                            s.local.name.to_string(),
+                            Import {
+                                file: target,
+                                name: "default".into(),
+                            },
+                        );
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
+                }
+            }
+        }
+        Statement::ExportNamedDeclaration(_) => {}
+        Statement::ExportDeclaration(e) => index_declaration(file, &e.declaration),
+        Statement::ExportDefaultDeclaration(e) => {
+            if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &e.declaration {
+                let name =
+                    f.id.as_ref()
+                        .map_or("default".to_string(), |id| id.name.to_string());
+                file.fns.insert(name, FnDef::Func(f));
+            }
+        }
+        Statement::FunctionDeclaration(f) => index_function(file, f),
+        Statement::VariableDeclaration(v) => index_variables(file, v),
+        Statement::ClassDeclaration(c) => index_class(file, c),
+        _ => {}
+    }
+}
+
+fn index_declaration<'a>(file: &mut File<'a>, decl: &'a Declaration<'a>) {
+    match decl {
+        Declaration::FunctionDeclaration(f) => index_function(file, f),
+        Declaration::VariableDeclaration(v) => index_variables(file, v),
+        Declaration::ClassDeclaration(c) => index_class(file, c),
+        _ => {}
+    }
+}
+
+fn index_function<'a>(file: &mut File<'a>, f: &'a Function<'a>) {
+    if let (Some(id), Some(_)) = (&f.id, &f.body) {
+        file.fns.insert(id.name.to_string(), FnDef::Func(f));
+    }
+}
+
+fn index_variables<'a>(file: &mut File<'a>, v: &'a VariableDeclaration<'a>) {
+    for d in &v.declarations {
+        let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else {
+            continue;
+        };
+        match init {
+            Expression::ArrowFunctionExpression(a) => {
+                file.fns.insert(id.name.to_string(), FnDef::Arrow(a));
+            }
+            Expression::FunctionExpression(f) if f.body.is_some() => {
+                file.fns.insert(id.name.to_string(), FnDef::Func(f));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
+    let Some(id) = &c.id else { return };
+    for el in &c.body.body {
+        if let ClassElement::MethodDefinition(m) = el
+            && let PropertyKey::StaticIdentifier(k) = &m.key
+            && m.value.body.is_some()
+        {
+            file.fns
+                .insert(format!("{}.{}", id.name, k.name), FnDef::Func(&m.value));
+        }
+    }
+}
+
+/// Resolves a relative import specifier to a workspace file. Packages resolve to `None`.
+fn resolve_specifier(from: &str, spec: &str, by_rel: &HashMap<&str, usize>) -> Option<usize> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for seg in spec.split('/') {
+        match seg {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    let base = parts.join("/");
+    let stem = base.strip_suffix(".js").unwrap_or(&base);
+    for cand in [
+        base.clone(),
+        format!("{stem}.ts"),
+        format!("{stem}.tsx"),
+        format!("{base}/index.ts"),
+        format!("{base}/index.tsx"),
+    ] {
+        if let Some(i) = by_rel.get(cand.as_str()) {
+            return Some(*i);
+        }
+    }
+    None
+}

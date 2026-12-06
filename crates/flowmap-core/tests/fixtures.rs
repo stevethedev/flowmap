@@ -4,8 +4,10 @@
 //! (`expected.trace`, `expected.level-file.trace`, ...), runs the analyzer at Tier 1 and
 //! Tier 2 and diffs each run against the golden's lines for that tier.
 //!
-//! - Fixtures listed in `fixtures/PENDING` must FAIL; once one passes, this test fails
-//!   until its line is deleted, so progress is always recorded.
+//! - Goldens listed in `fixtures/PENDING` must FAIL; once one passes, this test fails
+//!   until its line is deleted, so progress is always recorded. A function-level golden is
+//!   listed by fixture name (`identity/rename`), a closed-box one with its level
+//!   (`identity/rename@file`).
 //! - `FLOWMAP_BLESS=1 cargo test --test fixtures` rewrites goldens from the analyzer's output.
 //! - `FLOWMAP_FIXTURE=identity/rename` runs one fixture.
 
@@ -125,7 +127,7 @@ fn fixtures() {
     let names: BTreeSet<String> = dirs.iter().map(|d| rel(&root, d)).collect();
     let mut problems = Vec::new();
     for p in &pending {
-        if !names.contains(p) {
+        if !names.contains(p.split('@').next().unwrap_or(p)) {
             problems.push(format!("PENDING lists `{p}`, which is not a fixture"));
         }
     }
@@ -140,11 +142,16 @@ fn fixtures() {
             if !dir.join(level.golden_name()).is_file() {
                 continue;
             }
+            let key = match level {
+                Level::Function => name.clone(),
+                Level::File => format!("{name}@file"),
+                Level::Folder => format!("{name}@folder"),
+            };
             let label = format!("{name} ({})", level.golden_name());
-            match (run(dir, level, bless), pending.contains(&name)) {
+            match (run(dir, level, bless), pending.contains(&key)) {
                 (Ok(()), false) => passed += 1,
                 (Ok(()), true) => problems.push(format!(
-                    "{label} now passes: delete `{name}` from fixtures/PENDING"
+                    "{label} now passes: delete `{key}` from fixtures/PENDING"
                 )),
                 (Err(_), true) => still_pending += 1,
                 (Err(e), false) => problems.push(format!("{label} failed:\n{e}")),

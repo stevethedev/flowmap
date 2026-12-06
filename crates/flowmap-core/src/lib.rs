@@ -1,7 +1,9 @@
 //! Flowmap core: reads a TypeScript workspace without executing anything in it and
 //! produces the data flow trace defined in `docs/analyzer-spec.md`.
 
+mod flow;
 pub mod trace;
+mod workspace;
 
 use serde::Deserialize;
 use std::fmt;
@@ -70,6 +72,8 @@ pub struct Options {
 pub enum AnalyzeError {
     Io(PathBuf, std::io::Error),
     BadEntry(PathBuf, String),
+    /// `entry.json` names a function the workspace does not define.
+    EntryNotFound(String),
     /// The analysis stage named here has not been written yet.
     NotImplemented(&'static str),
 }
@@ -79,6 +83,7 @@ impl fmt::Display for AnalyzeError {
         match self {
             AnalyzeError::Io(p, e) => write!(f, "{}: {e}", p.display()),
             AnalyzeError::BadEntry(p, e) => write!(f, "{}: bad entry.json: {e}", p.display()),
+            AnalyzeError::EntryNotFound(e) => write!(f, "entry `{e}` not found"),
             AnalyzeError::NotImplemented(stage) => write!(f, "not implemented yet: {stage}"),
         }
     }
@@ -92,6 +97,14 @@ impl std::error::Error for AnalyzeError {}
 /// (Tier 2 only), framework rules, function summaries, use-case slicing, then exchanges,
 /// identity, annotations and balance. Each stage lands with the fixtures that test it.
 pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, AnalyzeError> {
-    let _ = (src, entry, opts);
-    Err(AnalyzeError::NotImplemented("stage 1, per-file facts"))
+    if opts.level != Level::Function {
+        return Err(AnalyzeError::NotImplemented("closed boxes (Rule 10)"));
+    }
+    let sources = workspace::Sources::load(src)?;
+    let allocs: Vec<oxc_allocator::Allocator> =
+        sources.texts.iter().map(|_| Default::default()).collect();
+    let programs = workspace::parse(&sources, &allocs);
+    let ws = workspace::Workspace::index(&sources, &programs);
+    // Tier 2 resolution (stage 2) is not wired yet; both tiers run the Tier 1 facts.
+    flow::run(&ws, entry)
 }
