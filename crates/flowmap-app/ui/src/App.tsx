@@ -17,7 +17,7 @@ import {
 } from "@xyflow/react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { backend } from "./backend";
-import { EMPTY, edgeLabel, fmtSet, layout, shownNotes, type Placed } from "./layout";
+import { EMPTY, edgeLabel, fmtSet, layout, placeLabels, shownNotes, type Placed } from "./layout";
 import type { Analyzed, DatumPath, Exchange, Note, Opened, View, VisibleBox } from "./types";
 
 const MIN_READABLE = 0.5;
@@ -161,13 +161,17 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
   );
 }
 
-type XData = { x: Exchange; onPick: (id: number) => void };
+type XData = { x: Exchange; onPick: (id: number) => void; at?: { x: number; y: number } };
 type XEdge = Edge<XData, "exchange">;
 
 function ExchangeEdge(props: EdgeProps<XEdge>) {
   const ui = useUi();
-  const { x, onPick } = props.data!;
-  const [path, lx, ly] = getBezierPath(props);
+  const { x, onPick, at } = props.data!;
+  const [path, mx, my] = getBezierPath(props);
+  // Placed apart from the other labels; a short dashed tie when it moved off its line.
+  const lx = at?.x ?? mx;
+  const ly = at?.y ?? my;
+  const tied = Math.abs(ly - my) > 18;
   const carried = [...x.given, ...x.got].map((d) => ui.mark(d));
   const mark: Mark = carried.includes("datum")
     ? "datum"
@@ -180,6 +184,7 @@ function ExchangeEdge(props: EdgeProps<XEdge>) {
   return (
     <>
       <BaseEdge path={path} markerEnd={props.markerEnd} className={`xedge m-${mark} ${props.selected ? "is-selected" : ""}`} />
+      {tied && <path d={`M${mx},${my} L${lx},${ly}`} className={`xtie m-${mark}`} />}
       <EdgeLabelRenderer>
         <button
           className={`xlabel nodrag nopan m-${mark} ${props.selected ? "is-selected" : ""}`}
@@ -503,6 +508,7 @@ function Diagram() {
       for (const c of kids.get(b.id) ?? []) add(c);
     };
     for (const b of kids.get(null) ?? []) add(b);
+    const labels = placeLabels(view, placed);
     setNodes(out);
     setEdges(
       view.exchanges.map((x) => ({
@@ -510,7 +516,7 @@ function Diagram() {
         source: x.asker,
         target: x.answerer,
         type: "exchange",
-        data: { x, onPick: (id: number) => setSel({ kind: "exchange", id }) },
+        data: { x, at: labels.get(x.id), onPick: (id: number) => setSel({ kind: "exchange", id }) },
         markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
       })),
     );

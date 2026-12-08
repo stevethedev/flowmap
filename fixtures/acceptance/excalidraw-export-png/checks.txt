@@ -6,6 +6,7 @@
 #   line <fact>         this exact line is in the trace
 #   edge <from> -> <to> some exchange runs from box <from> to box <to>
 #   starts <text>       some line starts with <text>
+#   no-line <fact>      this exact line is not in the trace
 #   forbid <text>       no box id contains <text>
 #   gaps-only <kinds>   every gap is one of these, written "<kind> <file:line>"
 
@@ -40,5 +41,9 @@ starts annotate renderer/staticScene.ts#renderStaticScene : updates {canvas} fro
 forbid exportToSvg
 forbid exportToBlob
 forbid copyBlobToClipboardAsPng
+# Rule 5.5: frameRendering is made and changed inside configExportDimension, so no box above it updates it
+line annotate scene/export.ts#configExportDimension : updates {frameRendering} from ∅
+no-line annotate scene/export.ts#exportToCanvas : updates {frameRendering} from ∅
+no-line annotate components/App.tsx#App.onExportImage : updates {frameRendering} from ∅
 # Check 3: balance holds everywhere; the one gap is a real computed call
 gaps-only dynamic-dispatch data/restore.ts:1321

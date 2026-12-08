@@ -1,0 +1,9 @@
+actor Host : entry app.ts#onExport
+exchange actor:Host -> app.ts#onExport : {scale} -> {render()}
+exchange app.ts#onExport -> render.ts#render : {scale} -> {render()}
+exchange render.ts#configure -> render.ts#defaults : ∅ -> {config}
+exchange render.ts#render -> render.ts#configure : {scale} -> {job}
+annotate render.ts#configure : creates {job} from {config, scale}
+annotate render.ts#configure : updates {config} from ∅
+annotate render.ts#defaults : creates {config}
+annotate render.ts#render : creates {render()} from {job}

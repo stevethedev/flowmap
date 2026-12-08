@@ -37,6 +37,7 @@ fn check(trace: &Trace, checks: &[&str]) -> Vec<String> {
         let ok = match op {
             "line" => facts.iter().any(|f| f == arg),
             "starts" => facts.iter().any(|f| f.starts_with(arg)),
+            "no-line" => !facts.iter().any(|f| f == arg),
             "edge" => {
                 let (from, to) = arg.split_once(" -> ").expect("edge <from> -> <to>");
                 facts

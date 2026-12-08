@@ -1801,6 +1801,8 @@ impl<'a> Run<'_, 'a> {
         if !inline && (self.stack.contains(&t.box_id) || self.stack.len() >= MAX_DEPTH) {
             return Val::Unknown;
         }
+        // Data made during this call are new to the caller (Rule 5.5).
+        let born = self.data.len();
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
         let mut callee = Frame::new(t.file, t.box_id.clone());
         callee.locals = t.env;
@@ -1860,7 +1862,9 @@ impl<'a> Run<'_, 'a> {
             if given.contains(&d) {
                 got.insert(d);
             }
-            if self.data[d].created_in.as_deref() != Some(frame.box_id.as_str()) {
+            // The caller updates only what it had before the call: a datum made and changed
+            // below it is part of what the call made (Rule 5.5).
+            if d < born && self.data[d].created_in.as_deref() != Some(frame.box_id.as_str()) {
                 let r = self.resolve_in(frame, &from);
                 frame.updated.entry(d).or_default().extend(r);
             }

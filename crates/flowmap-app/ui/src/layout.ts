@@ -61,6 +61,70 @@ export function edgeLabel(given: string[], got: string[]): [string, string] {
   return [`Exchange ${fmtSet(given)}`, `For ${fmtSet(got)}`];
 }
 
+const LABEL_MAX = 300;
+const LABEL_H = 34;
+
+export function labelWidth(l1: string, l2: string): number {
+  return Math.min(LABEL_MAX, Math.ceil(Math.max(l1.length, l2.length) * 6.7) + 16);
+}
+
+/** Absolute positions of every visible box. */
+export function absolute(view: View, placed: Map<string, Placed>): Map<string, Placed> {
+  const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
+  const out = new Map<string, Placed>();
+  for (const [id, p] of placed) {
+    let x = 0;
+    let y = 0;
+    for (let cur: string | null | undefined = id; cur; cur = parentOf.get(cur)) {
+      const q = placed.get(cur);
+      x += q?.x ?? 0;
+      y += q?.y ?? 0;
+    }
+    out.set(id, { ...p, x, y });
+  }
+  return out;
+}
+
+/**
+ * Where each exchange's label sits: at the middle of its line, moved down just enough
+ * not to cover a label already placed. Returns centres, in absolute coordinates.
+ */
+export function placeLabels(view: View, placed: Map<string, Placed>): Map<number, { x: number; y: number }> {
+  const abs = absolute(view, placed);
+  const want = view.exchanges
+    .map((x) => {
+      const s = abs.get(x.asker);
+      const t = abs.get(x.answerer);
+      if (!s || !t) return null;
+      const [l1, l2] = edgeLabel(x.given, x.got);
+      return {
+        id: x.id,
+        x: (s.x + s.w + t.x) / 2,
+        y: (s.y + s.h / 2 + t.y + t.h / 2) / 2,
+        w: labelWidth(l1, l2),
+      };
+    })
+    .filter((w) => w !== null)
+    .sort((a, b) => a.y - b.y || a.x - b.x || a.id - b.id);
+  const done: { x: number; y: number; w: number }[] = [];
+  const out = new Map<number, { x: number; y: number }>();
+  for (const l of want) {
+    let y = l.y;
+    for (let moved = true; moved; ) {
+      moved = false;
+      for (const d of done) {
+        if (Math.abs(d.x - l.x) < (d.w + l.w) / 2 + 4 && Math.abs(d.y - y) < LABEL_H + 4) {
+          y = d.y + LABEL_H + 4;
+          moved = true;
+        }
+      }
+    }
+    done.push({ x: l.x, y, w: l.w });
+    out.set(l.id, { x: l.x, y });
+  }
+  return out;
+}
+
 export interface Placed {
   id: string;
   x: number;
@@ -93,6 +157,9 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
   };
   const edgesIn = new Map<string, ElkExtendedEdge[]>();
   const seen = new Set<string>();
+  // Labels are not given to ELK (they stop it wrapping); the gap between layers leaves
+  // room for the widest one instead, and placeLabels keeps them apart.
+  const labelRoom = new Map<string, number>();
   for (const x of view.exchanges) {
     const a = ancestry(x.asker);
     const b = ancestry(x.answerer);
@@ -102,25 +169,27 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
     const container = i === 0 ? ROOT : a[i - 1];
     const key = `${container} ${a[i]} ${b[i]}`;
     const [l1, l2] = edgeLabel(x.given, x.got);
-    const label = { text: l1, width: width(Math.max(l1.length, l2.length), MONO), height: 36 };
+    const w = labelWidth(l1, l2);
+    labelRoom.set(container, Math.max(labelRoom.get(container) ?? 0, w));
     if (seen.has(key)) continue;
     seen.add(key);
     const list = edgesIn.get(container) ?? [];
-    list.push({ id: `x${x.id}`, sources: [a[i]], targets: [b[i]], labels: [label] });
+    list.push({ id: `x${x.id}`, sources: [a[i]], targets: [b[i]] });
     edgesIn.set(container, list);
   }
   const wrapping = {
     "elk.algorithm": "layered",
     "elk.direction": "RIGHT",
     "elk.spacing.nodeNode": "36",
-    "elk.layered.spacing.nodeNodeBetweenLayers": "80",
-    "elk.spacing.edgeLabel": "6",
-    "elk.edgeLabels.placement": "CENTER",
     "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
     // Long chains wrap into rows, so a view fits a window instead of one long strip.
     "elk.layered.wrapping.strategy": "MULTI_EDGE",
     "elk.aspectRatio": "1.6",
   };
+
+  const between = (container: string) => ({
+    "elk.layered.spacing.nodeNodeBetweenLayers": String(Math.min(LABEL_MAX, (labelRoom.get(container) ?? 40) + 40)),
+  });
 
   // Sorted by id so every teammate sees the same diagram (design: Determinism).
   const build = (b: VisibleBox): ElkNode => {
@@ -130,6 +199,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
         id: b.id,
         layoutOptions: {
           ...wrapping,
+          ...between(b.id),
           "elk.padding": `[top=${HEADER + 12},left=20,bottom=20,right=20]`,
           "elk.nodeSize.constraints": "MINIMUM_SIZE",
           "elk.nodeSize.minimum": `(${width(b.label.length, TEXT) + 80}, 80)`,
@@ -149,7 +219,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
   });
   const graph: ElkNode = {
     id: ROOT,
-    layoutOptions: { ...wrapping, "elk.hierarchyHandling": "SEPARATE_CHILDREN" },
+    layoutOptions: { ...wrapping, ...between(ROOT), "elk.hierarchyHandling": "SEPARATE_CHILDREN" },
     children: tops.map(build),
     edges: edgesIn.get(ROOT) ?? [],
   };

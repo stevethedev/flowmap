@@ -85,8 +85,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    Tier 2 via native tsc: **done** for callback props typed by declaration (`tier2/typed-callback-prop`).
 6. Rules 8–10 (slicing, gaps, closed boxes). **Done**: all fixtures pass; `fixtures/PENDING` is empty.
 7. Acceptance on excalidraw: **done**. `fixtures/acceptance/excalidraw-export-png/checks.txt` holds the three checks
-   (required lines and edges, forbidden boxes, allowed gaps), not a full golden: the trace still carries
-   propagation noise (`updates {frameRendering} from ∅` on ancestors) that is not settled yet.
+   (required lines and edges, forbidden boxes, allowed gaps), not a full golden. The ancestor updates it once
+   showed are fixed by Rule 5.5 (a caller updates only data it had before the call).
    Tier 2 needs excalidraw's dependencies (`pnpm install --ignore-scripts`): without them the literal type of
    `EXPORT_IMAGE_TYPES.png` is unknown and the SVG branch stays in the slice.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
@@ -95,7 +95,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    - Shell: commands `startup`, `open_project` (native picker in Rust), `analyze`, `toggle`, `datum_path`; they take
      use-case and box ids, never paths. Use cases come from `.flowmap/use-cases.toml`; every path in it must stay
      inside the project.
-   - Webview (`ui/`): Vite, React, React Flow, ELK in a worker. Types are hand-written in `ui/src/types.ts`
+   - Webview (`ui/`): Vite, React, React Flow, ELK in a worker. Each open box is laid out on its own, so long
+     chains wrap; edge labels are kept out of ELK (they stop wrapping) and placed apart by `placeLabels`. Types are hand-written in `ui/src/types.ts`
      (tauri-specta not added yet).
    - Not yet: bundling tsc as `externalBin` (the app finds `sidecar/`'s tsc), live updates, persistence, exports.
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
