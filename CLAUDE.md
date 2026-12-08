@@ -70,9 +70,9 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 1. Scaffold, CI on three platforms, cargo-deny. **Done.**
 2. Fixture harness: typecheck, canonical trace, diff, bless, two tiers, PENDING list. **Done.**
 3. Tier 1 oxc facts, then Rules 1, 2, 4 → `exchanges/basic`, `identity/rename`, `annotations/projections` pass. **Done.**
-   Known follow-up for Rule 7: in `react/callback-prop`, `part item of sorted` should be `tier2:` (in Tier 1, `item` crosses no exchange).
 4. Rules 3 and 5 (stores, mutation through callees). **Done.**
-5. Tier 2 sidecar, then Rules 6 and 7. Settle open question 5 (oxc byte offsets vs TypeScript positions).
+5. Rules 6 and 7 (actors, delivery, JSX, hooks, callback props): **done** in the Tier 1 walk.
+   Tier 2 resolver next; settle open question 5 (oxc byte offsets vs TypeScript positions).
 6. Rules 8–10 (slicing, gaps, closed boxes).
 7. Acceptance on excalidraw: run the three checks, review differences from the prototype, then bless the full trace.
 

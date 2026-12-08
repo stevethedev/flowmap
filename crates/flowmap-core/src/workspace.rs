@@ -92,6 +92,8 @@ impl<'a> FnDef<'a> {
 pub struct Import {
     /// Index of the workspace file the import resolves to; `None` for packages.
     pub file: Option<usize>,
+    /// The specifier as written, e.g. `react` or `./cards`.
+    pub module: String,
     pub name: String,
 }
 
@@ -182,8 +184,8 @@ fn index_statement<'a>(
 ) {
     match stmt {
         Statement::ImportDeclaration(imp) => {
-            let target =
-                resolve_specifier(&file.rel, imp.source.value.as_str().unwrap_or(""), by_rel);
+            let module = imp.source.value.as_str().unwrap_or("").to_string();
+            let target = resolve_specifier(&file.rel, &module, by_rel);
             for spec in imp.specifiers.iter().flatten() {
                 match spec {
                     ImportDeclarationSpecifier::ImportSpecifier(s) => {
@@ -194,14 +196,21 @@ fn index_statement<'a>(
                                 n.value.as_str().unwrap_or("").to_string()
                             }
                         };
-                        file.imports
-                            .insert(s.local.name.to_string(), Import { file: target, name });
+                        file.imports.insert(
+                            s.local.name.to_string(),
+                            Import {
+                                file: target,
+                                module: module.clone(),
+                                name,
+                            },
+                        );
                     }
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
                         file.imports.insert(
                             s.local.name.to_string(),
                             Import {
                                 file: target,
+                                module: module.clone(),
                                 name: "default".into(),
                             },
                         );
@@ -247,6 +256,8 @@ fn index_variables<'a>(file: &mut File<'a>, v: &'a VariableDeclaration<'a>) {
         let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else {
             continue;
         };
+        // `memo(function X() {})`, `forwardRef(...)`: the box is the inner function (Rule 7.1).
+        let init = unwrap_wrapper(init);
         match init {
             Expression::ArrowFunctionExpression(a) => {
                 file.fns.insert(id.name.to_string(), FnDef::Arrow(a));
@@ -385,5 +396,29 @@ impl<'a> Visit<'a> for Mutated<'_> {
             self.found.insert(r);
         }
         walk::walk_call_expression(self, it);
+    }
+}
+
+/// React wrappers whose first argument is the component itself (Rule 7.1).
+pub const WRAPPERS: [&str; 2] = ["memo", "forwardRef"];
+
+fn unwrap_wrapper<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
+    let Expression::CallExpression(c) = e else {
+        return e;
+    };
+    let name = match &c.callee {
+        Expression::Identifier(id) => id.name.as_str(),
+        Expression::StaticMemberExpression(m) => m.property.name.as_str(),
+        _ => return e,
+    };
+    if !WRAPPERS.contains(&name) {
+        return e;
+    }
+    match c.arguments.first().and_then(|a| a.as_expression()) {
+        Some(
+            inner @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)),
+        ) => inner,
+        Some(inner @ Expression::CallExpression(_)) => unwrap_wrapper(inner),
+        _ => e,
     }
 }

@@ -1,17 +1,35 @@
-//! Stages 4 to 6 for one use case: walks the call tree from the entry in execution order,
-//! tracking which datum each value is (Rule 2), and records exchanges (Rule 1), store reads
-//! and writes (Rule 3), creations with their dependencies (Rule 4) and in-place updates,
-//! carried back to every caller that passed the datum in (Rule 5). Then writes the trace.
+//! Stages 3 to 6 for one entry: walks the call tree in execution order, tracking which datum
+//! each value is (Rule 2), and records exchanges (Rule 1), store reads and writes (Rule 3),
+//! creations with their dependencies (Rule 4), in-place updates carried back to every caller
+//! that passed the datum in (Rule 5), deliveries to actors (Rule 6) and React's
+//! components, hooks and callback props (Rule 7). Event handlers met on the way become their
+//! own use cases. Then writes the trace.
 
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::trace::{EMPTY_SET, Trace};
-use crate::workspace::{FnDef, MUTATORS, Workspace};
+use crate::workspace::{FnDef, MUTATORS, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry};
 
 type D = usize;
+
+/// Boundary catalog sinks (Rule 6): `(module, export, payload argument)`.
+const SINKS: [(&str, &str, usize); 1] = [("browser-fs-access", "fileSave", 0)];
+
+/// Array methods whose callback receives the elements.
+const ELEMENT_CALLBACKS: [&str; 9] = [
+    "map",
+    "forEach",
+    "filter",
+    "find",
+    "findIndex",
+    "some",
+    "every",
+    "flatMap",
+    "findLast",
+];
 
 /// Declared type, as far as Tier 1 can read it from written annotations.
 #[derive(Clone, Default, Debug)]
@@ -71,12 +89,19 @@ fn key_name(k: &PropertyKey) -> Option<String> {
     }
 }
 
+fn is_event_prop(name: &str) -> bool {
+    name.len() > 2
+        && name.starts_with("on")
+        && name[2..].starts_with(|c: char| c.is_ascii_uppercase())
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Origin {
     Site(usize, u32),
     Part(D, String),
-    Entry(usize),
+    Entry(usize, String),
     Store(String),
+    Event(String),
 }
 
 #[derive(Default)]
@@ -87,8 +112,10 @@ struct Datum {
     literal: Option<String>,
     /// `Some((parent, is_element))` for projections (Rule 4.4).
     part_of: Option<(D, bool)>,
-    /// Box that created it; `None` when an actor gave it.
+    /// Box that created it; `None` when an actor gave it or a store holds it.
     created_in: Option<String>,
+    /// Use case in which it was created.
+    case: usize,
     deps: BTreeSet<D>,
     optional: bool,
     /// Declared type, from the first annotation that describes it.
@@ -106,12 +133,22 @@ enum Bind {
     Key,
 }
 
+/// A store access path: store box, root field, properties below it.
+type Chain = (String, String, Vec<String>);
+
 #[derive(Clone)]
 enum Val {
     Data(BTreeSet<D>),
     /// An object literal not yet stored anywhere: expands when passed as an argument (Rule 2.5).
     Group(Vec<(String, Val)>, usize, u32),
+    /// A workspace function.
     Func(usize, String),
+    /// A function expression, by index into `Run::closures`.
+    Closure(usize),
+    /// React state read through its variable (Rule 7.3).
+    StoreRef(Chain),
+    /// React state setter (Rule 7.3).
+    Setter(Chain),
     Unknown,
 }
 
@@ -128,6 +165,30 @@ impl Val {
     }
 }
 
+/// A function expression with the variables it closes over. It belongs to the box that
+/// encloses it (spec: "Paths").
+struct Closure<'a> {
+    def: FnDef<'a>,
+    file: usize,
+    box_id: String,
+    env: HashMap<String, Val>,
+}
+
+/// Something callable, ready to enter.
+struct Target<'a> {
+    def: FnDef<'a>,
+    file: usize,
+    box_id: String,
+    env: HashMap<String, Val>,
+}
+
+#[derive(Clone)]
+struct Handler {
+    closure: usize,
+    prop: String,
+    site: String,
+}
+
 struct Frame {
     file: usize,
     box_id: String,
@@ -139,6 +200,8 @@ struct Frame {
     inset: BTreeSet<D>,
     /// Data this box (or a callee it passed them to) updated, with what was written in.
     updated: BTreeMap<D, BTreeSet<D>>,
+    /// Data this box (or a callee) delivered to an actor (Rule 6.3).
+    delivered: BTreeSet<D>,
 }
 
 impl Frame {
@@ -153,32 +216,45 @@ impl Frame {
             ret: Vec::new(),
             inset: BTreeSet::new(),
             updated: BTreeMap::new(),
+            delivered: BTreeSet::new(),
         }
     }
-}
 
-/// A store access path: store box, root field, properties below it.
-type Chain = (String, String, Vec<String>);
+    /// The function part of the box id: `List` in `List.tsx#List`.
+    fn fn_name(&self) -> &str {
+        self.box_id.split_once('#').map_or("", |(_, n)| n)
+    }
+}
 
 struct Exchange {
     asker: String,
     answerer: String,
     given: BTreeSet<D>,
     got: BTreeSet<D>,
+    case: usize,
 }
 
 struct Run<'w, 'a> {
     ws: &'w Workspace<'a>,
     data: Vec<Datum>,
     intern: HashMap<Origin, D>,
+    closures: Vec<Closure<'a>>,
     exchanges: Vec<Exchange>,
     stack: Vec<String>,
+    inline_depth: usize,
+    case: usize,
+    actors: Vec<String>,
+    handlers: Vec<Handler>,
+    handler_sites: HashSet<String>,
     reads: BTreeMap<String, BTreeSet<D>>,
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
+    delivers: BTreeMap<String, BTreeSet<D>>,
 }
 
 const MAX_DEPTH: usize = 64;
+const MAX_INLINE: usize = 32;
+const MAX_HANDLERS: usize = 256;
 
 pub fn run(ws: &Workspace, entry: &Entry) -> Result<Trace, AnalyzeError> {
     let (file, def) = ws
@@ -188,26 +264,66 @@ pub fn run(ws: &Workspace, entry: &Entry) -> Result<Trace, AnalyzeError> {
         ws,
         data: Vec::new(),
         intern: HashMap::new(),
+        closures: Vec::new(),
         exchanges: Vec::new(),
         stack: vec![entry.entry.clone()],
+        inline_depth: 0,
+        case: 0,
+        actors: vec![format!("actor {} : entry {}", entry.actor, entry.entry)],
+        handlers: Vec::new(),
+        handler_sites: HashSet::new(),
         reads: BTreeMap::new(),
         updates: BTreeMap::new(),
         store_updates: BTreeMap::new(),
+        delivers: BTreeMap::new(),
     };
-    let actor_box = format!("actor:{}", entry.actor);
     let mut frame = Frame::new(file, entry.entry.clone());
-    // The actor gives the entry's parameters (Rule 1.8).
     let mut given = BTreeSet::new();
-    for (i, p) in def.params().items.iter().enumerate() {
-        let ty = ann_ty(&p.type_annotation);
-        let d = r.datum(Origin::Entry(i));
-        r.data[d].optional = p.optional || ty.optional;
+    if let Some(event) = &entry.event {
+        // An event actor gives the event (Rule 6.1).
+        let d = r.event_datum(&entry.entry, event);
         given.insert(d);
-        r.bind_pattern(&mut frame, &p.pattern, Val::one(d), &ty, Bind::Param);
+        if let Some(p) = def.params().items.first() {
+            r.bind_pattern(
+                &mut frame,
+                &p.pattern,
+                Val::one(d),
+                &Ty::default(),
+                Bind::Param,
+            );
+        }
+    } else {
+        // The actor gives the entry's parameters (Rule 1.8); a destructured props object
+        // gives its properties.
+        for (i, p) in def.params().items.iter().enumerate() {
+            let ty = ann_ty(&p.type_annotation);
+            if let BindingPattern::ObjectPattern(obj) = &p.pattern {
+                for prop in &obj.properties {
+                    let Some(k) = key_name(&prop.key) else {
+                        continue;
+                    };
+                    let mty = ty.members.get(&k).cloned().unwrap_or_default();
+                    let d = r.datum(Origin::Entry(i, k.clone()));
+                    r.data[d].optional = mty.optional;
+                    r.data[d].ty = mty.clone();
+                    given.insert(d);
+                    r.bind_pattern(&mut frame, &prop.value, Val::one(d), &mty, Bind::Param);
+                }
+                continue;
+            }
+            let d = r.datum(Origin::Entry(i, String::new()));
+            r.data[d].optional = p.optional || ty.optional;
+            given.insert(d);
+            r.bind_pattern(&mut frame, &p.pattern, Val::one(d), &ty, Bind::Param);
+        }
     }
     frame.inset.extend(&given);
     r.exec_body(&mut frame, def);
-    let mut got: BTreeSet<D> = frame.ret.iter().flat_map(Val::data).collect();
+    let mut got: BTreeSet<D> = if entry.event.is_some() {
+        BTreeSet::new()
+    } else {
+        frame.ret.iter().flat_map(Val::data).collect()
+    };
     for (d, from) in std::mem::take(&mut frame.updated) {
         r.updates
             .entry((entry.entry.clone(), d))
@@ -217,13 +333,21 @@ pub fn run(ws: &Workspace, entry: &Entry) -> Result<Trace, AnalyzeError> {
             got.insert(d);
         }
     }
+    got.extend(&frame.delivered);
     r.exchanges.push(Exchange {
-        asker: actor_box,
+        asker: format!("actor:{}", entry.actor),
         answerer: entry.entry.clone(),
         given,
         got,
+        case: 0,
     });
-    Ok(r.trace(entry))
+    let mut i = 0;
+    while i < r.handlers.len() && i < MAX_HANDLERS {
+        let h = r.handlers[i].clone();
+        i += 1;
+        r.run_handler(&h);
+    }
+    Ok(r.trace())
 }
 
 impl<'a> Run<'_, 'a> {
@@ -232,8 +356,17 @@ impl<'a> Run<'_, 'a> {
             return *d;
         }
         let d = self.data.len();
-        self.data.push(Datum::default());
+        self.data.push(Datum {
+            case: self.case,
+            ..Datum::default()
+        });
         self.intern.insert(origin, d);
+        d
+    }
+
+    fn event_datum(&mut self, site: &str, event: &str) -> D {
+        let d = self.datum(Origin::Event(site.to_string()));
+        self.data[d].name.get_or_insert_with(|| event.to_string());
         d
     }
 
@@ -256,8 +389,16 @@ impl<'a> Run<'_, 'a> {
         d
     }
 
+    fn line_of(&self, file: usize, start: u32) -> String {
+        let f = &self.ws.files[file];
+        let line = f.text[..start as usize].matches('\n').count() + 1;
+        format!("{}:{line}", f.rel)
+    }
+
+    // ----- stores (Rule 3) -----
+
     /// The access path of `e` when it reads a store: `this.field.a.b` in a method, or a
-    /// module store binding `name.a.b` (Rule 3).
+    /// module store binding `name.a.b`.
     fn store_chain(&self, frame: &Frame, e: &Expression) -> Option<Chain> {
         let file = &self.ws.files[frame.file];
         match e {
@@ -302,12 +443,12 @@ impl<'a> Run<'_, 'a> {
         if let Some(l) = local {
             self.bind(d, Bind::Var, &frame.box_id.clone(), l);
         }
-        self.exchanges.push(Exchange {
-            asker: frame.box_id.clone(),
-            answerer: chain.0.clone(),
-            given: BTreeSet::new(),
-            got: BTreeSet::from([d]),
-        });
+        self.exchange(
+            &frame.box_id,
+            &chain.0,
+            BTreeSet::new(),
+            BTreeSet::from([d]),
+        );
         self.reads
             .entry(frame.box_id.clone())
             .or_default()
@@ -317,19 +458,26 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>) {
-        self.exchanges.push(Exchange {
-            asker: frame.box_id.clone(),
-            answerer: store.to_string(),
-            given: written.clone(),
-            got: BTreeSet::new(),
-        });
+        self.exchange(&frame.box_id, store, written.clone(), BTreeSet::new());
         self.store_updates
             .entry((store.to_string(), d))
             .or_default()
             .extend(written);
     }
 
-    /// `ds` are changed in place with `from` written in (Rule 5.2).
+    fn exchange(&mut self, asker: &str, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>) {
+        self.exchanges.push(Exchange {
+            asker: asker.to_string(),
+            answerer: answerer.to_string(),
+            given,
+            got,
+            case: self.case,
+        });
+    }
+
+    // ----- mutation (Rule 5) -----
+
+    /// `ds` are changed in place with `from` written in.
     fn mutate(&mut self, frame: &mut Frame, ds: BTreeSet<D>, from: BTreeSet<D>) {
         for d in ds {
             if let Some(store) = self.data[d].store.clone() {
@@ -378,6 +526,8 @@ impl<'a> Run<'_, 'a> {
         }
         out.insert(y);
     }
+
+    // ----- binding (Rule 2) -----
 
     fn bind(&mut self, d: D, kind: Bind, box_id: &str, local: &str) {
         let datum = &mut self.data[d];
@@ -488,6 +638,8 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    // ----- statements -----
+
     fn exec_body(&mut self, frame: &mut Frame, def: FnDef<'a>) {
         match def {
             FnDef::Func(f) => {
@@ -514,7 +666,7 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn exec(&mut self, frame: &mut Frame, stmt: &Statement) {
+    fn exec(&mut self, frame: &mut Frame, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::VariableDeclaration(v) => self.declare(frame, v),
             Statement::ExpressionStatement(e) => {
@@ -564,8 +716,44 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn declare(&mut self, frame: &mut Frame, v: &VariableDeclaration) {
+    fn declare(&mut self, frame: &mut Frame, v: &'a VariableDeclaration<'a>) {
         for d in &v.declarations {
+            // `const [s, setS] = useState(init)` is a store (Rule 7.3).
+            if let (BindingPattern::ArrayPattern(arr), Some(Expression::CallExpression(c))) =
+                (&d.id, &d.init)
+                && matches!(
+                    self.hook_name(frame, &c.callee).as_deref(),
+                    Some("useState" | "useReducer")
+                )
+            {
+                self.eval_args(frame, &c.arguments);
+                let names: Vec<Option<&str>> = arr
+                    .elements
+                    .iter()
+                    .map(|e| match e {
+                        Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(Some(state)) = names.first() {
+                    let chain = (
+                        format!(
+                            "store:{}#{}.{state}",
+                            self.ws.files[frame.file].rel,
+                            frame.fn_name()
+                        ),
+                        state.to_string(),
+                        Vec::new(),
+                    );
+                    frame
+                        .locals
+                        .insert(state.to_string(), Val::StoreRef(chain.clone()));
+                    if let Some(Some(setter)) = names.get(1) {
+                        frame.locals.insert(setter.to_string(), Val::Setter(chain));
+                    }
+                }
+                continue;
+            }
             let val = match &d.init {
                 Some(init) => self.eval(frame, init),
                 None => Val::Unknown,
@@ -576,6 +764,8 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    // ----- expressions -----
+
     fn literal(&mut self, frame: &Frame, span: oxc_span::Span) -> Val {
         let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
         let d = self.fresh(frame, span.start, BTreeSet::new());
@@ -583,7 +773,17 @@ impl<'a> Run<'_, 'a> {
         Val::one(d)
     }
 
-    fn eval(&mut self, frame: &mut Frame, e: &Expression) -> Val {
+    fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
+        self.closures.push(Closure {
+            def,
+            file: frame.file,
+            box_id: frame.box_id.clone(),
+            env: frame.locals.clone(),
+        });
+        Val::Closure(self.closures.len() - 1)
+    }
+
+    fn eval(&mut self, frame: &mut Frame, e: &'a Expression<'a>) -> Val {
         match e {
             Expression::StringLiteral(_)
             | Expression::NumericLiteral(_)
@@ -604,8 +804,13 @@ impl<'a> Run<'_, 'a> {
             }
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
-                if let Some(v) = frame.locals.get(name) {
-                    return v.clone();
+                match frame.locals.get(name) {
+                    Some(Val::StoreRef(chain)) => {
+                        let chain = chain.clone();
+                        return self.store_read(frame, &chain, Some(name));
+                    }
+                    Some(v) => return v.clone(),
+                    None => {}
                 }
                 if let Some(chain) = self.store_chain(frame, e) {
                     return self.store_read(frame, &chain, Some(name));
@@ -643,6 +848,15 @@ impl<'a> Run<'_, 'a> {
                     .flat_map(Val::data)
                     .collect();
                 Val::one(self.fresh(frame, n.span.start, deps))
+            }
+            Expression::ArrowFunctionExpression(a) => self.closure(frame, FnDef::Arrow(a)),
+            Expression::FunctionExpression(f) => self.closure(frame, FnDef::Func(f)),
+            Expression::JSXElement(el) => self.eval_jsx(frame, el),
+            Expression::JSXFragment(fr) => {
+                let deps = self.eval_children(frame, &fr.children);
+                let d = self.fresh(frame, fr.span.start, deps);
+                self.data[d].name.get_or_insert_with(|| "<>".into());
+                Val::one(d)
             }
             Expression::ObjectExpression(o) => {
                 let mut items = Vec::new();
@@ -716,56 +930,57 @@ impl<'a> Run<'_, 'a> {
                 }
                 last
             }
-            Expression::AssignmentExpression(a) => {
-                let right = self.eval(frame, &a.right);
-                let right = self.materialize(frame, right);
-                let file = &self.ws.files[frame.file];
-                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
-                    && !frame.locals.contains_key(id.name.as_str())
-                    && file.stores.contains(id.name.as_str())
-                {
-                    let chain = (
-                        format!("store:{}#{}", file.rel, id.name),
-                        id.name.to_string(),
-                        Vec::new(),
-                    );
-                    let d = self.store_datum(&chain);
-                    self.store_write(frame, &chain.0, d, right.data());
-                } else if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
-                    if let Some((store, root, mut props)) = self.store_chain(frame, &m.object) {
-                        props.push(m.property.name.to_string());
-                        let chain = (store, root, props);
-                        let d = self.store_datum(&chain);
-                        self.store_write(frame, &chain.0, d, right.data());
-                    } else {
-                        let target = self.eval(frame, &m.object).data();
-                        self.mutate(frame, target, right.data());
-                    }
-                } else if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
-                    let name = id.name.as_str();
-                    if a.operator == AssignmentOperator::Assign {
-                        for d in right.data() {
-                            self.bind(d, Bind::Var, &frame.box_id.clone(), name);
-                        }
-                        frame.locals.insert(name.to_string(), right.clone());
-                    } else if let Some(cur) = frame.locals.get(name) {
-                        // An accumulator stays one creation (Rule 4.3).
-                        for d in cur.data() {
-                            if self.data[d].created_in.as_deref() == Some(frame.box_id.as_str()) {
-                                let add: Vec<D> =
-                                    right.data().into_iter().filter(|x| *x != d).collect();
-                                self.data[d].deps.extend(add);
-                            }
-                        }
-                    }
-                }
-                right
-            }
+            Expression::AssignmentExpression(a) => self.assign(frame, a),
             _ => Val::Unknown,
         }
     }
 
-    fn eval_args(&mut self, frame: &mut Frame, args: &[Argument]) -> Vec<Val> {
+    fn assign(&mut self, frame: &mut Frame, a: &'a AssignmentExpression<'a>) -> Val {
+        let right = self.eval(frame, &a.right);
+        let right = self.materialize(frame, right);
+        let file = &self.ws.files[frame.file];
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+            && !frame.locals.contains_key(id.name.as_str())
+            && file.stores.contains(id.name.as_str())
+        {
+            let chain = (
+                format!("store:{}#{}", file.rel, id.name),
+                id.name.to_string(),
+                Vec::new(),
+            );
+            let d = self.store_datum(&chain);
+            self.store_write(frame, &chain.0, d, right.data());
+        } else if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+            if let Some((store, root, mut props)) = self.store_chain(frame, &m.object) {
+                props.push(m.property.name.to_string());
+                let chain = (store, root, props);
+                let d = self.store_datum(&chain);
+                self.store_write(frame, &chain.0, d, right.data());
+            } else {
+                let target = self.eval(frame, &m.object).data();
+                self.mutate(frame, target, right.data());
+            }
+        } else if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
+            let name = id.name.as_str();
+            if a.operator == AssignmentOperator::Assign {
+                for d in right.data() {
+                    self.bind(d, Bind::Var, &frame.box_id.clone(), name);
+                }
+                frame.locals.insert(name.to_string(), right.clone());
+            } else if let Some(cur) = frame.locals.get(name) {
+                // An accumulator stays one creation (Rule 4.3).
+                for d in cur.data() {
+                    if self.data[d].created_in.as_deref() == Some(frame.box_id.as_str()) {
+                        let add: Vec<D> = right.data().into_iter().filter(|x| *x != d).collect();
+                        self.data[d].deps.extend(add);
+                    }
+                }
+            }
+        }
+        right
+    }
+
+    fn eval_args(&mut self, frame: &mut Frame, args: &'a [Argument<'a>]) -> Vec<Val> {
         args.iter()
             .map(|a| match a {
                 Argument::SpreadElement(s) => self.eval(frame, &s.argument),
@@ -777,12 +992,204 @@ impl<'a> Run<'_, 'a> {
             .collect()
     }
 
-    fn call(&mut self, frame: &mut Frame, c: &CallExpression) -> Val {
-        let callee = match &c.callee {
+    // ----- JSX (Rules 6.4, 7.4) -----
+
+    fn eval_children(&mut self, frame: &mut Frame, children: &'a [JSXChild<'a>]) -> BTreeSet<D> {
+        let mut deps = BTreeSet::new();
+        for c in children {
+            let v = match c {
+                JSXChild::Element(el) => self.eval_jsx(frame, el),
+                JSXChild::Fragment(fr) => Val::Data(self.eval_children(frame, &fr.children)),
+                JSXChild::ExpressionContainer(x) => match x.expression.as_expression() {
+                    Some(e) => self.eval(frame, e),
+                    None => Val::Unknown,
+                },
+                JSXChild::Spread(s) => self.eval(frame, &s.expression),
+                JSXChild::Text(_) => Val::Unknown,
+            };
+            deps.extend(v.data());
+        }
+        deps
+    }
+
+    fn eval_jsx(&mut self, frame: &mut Frame, el: &'a JSXElement<'a>) -> Val {
+        let open = &el.opening_element;
+        let (tag, component) = match &open.name {
+            JSXElementName::Identifier(id) => (id.name.to_string(), None),
+            JSXElementName::IdentifierReference(r) => {
+                let name = r.name.as_str();
+                let target = match frame.locals.get(name) {
+                    Some(Val::Func(f, n)) => Some(Val::Func(*f, n.clone())),
+                    Some(Val::Closure(c)) => Some(Val::Closure(*c)),
+                    _ => self
+                        .ws
+                        .resolve(frame.file, name)
+                        .map(|(f, n)| Val::Func(f, n)),
+                };
+                (name.to_string(), target)
+            }
+            _ => ("?".to_string(), None),
+        };
+        let mut items: Vec<(String, Val)> = Vec::new();
+        for attr in &open.attributes {
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    let JSXAttributeName::Identifier(n) = &a.name else {
+                        continue;
+                    };
+                    let name = n.name.to_string();
+                    let v = match &a.value {
+                        Some(JSXAttributeValue::StringLiteral(s)) => self.literal(frame, s.span),
+                        Some(JSXAttributeValue::ExpressionContainer(x)) => {
+                            match x.expression.as_expression() {
+                                Some(e) => self.eval(frame, e),
+                                None => Val::Unknown,
+                            }
+                        }
+                        Some(JSXAttributeValue::Element(inner)) => self.eval_jsx(frame, inner),
+                        Some(JSXAttributeValue::Fragment(fr)) => {
+                            Val::Data(self.eval_children(frame, &fr.children))
+                        }
+                        None => Val::Unknown,
+                    };
+                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2).
+                    if component.is_none()
+                        && is_event_prop(&name)
+                        && let Val::Closure(c) = v
+                    {
+                        let site = self.line_of(frame.file, a.span.start);
+                        if self.handler_sites.insert(site.clone()) {
+                            self.handlers.push(Handler {
+                                closure: c,
+                                prop: name.clone(),
+                                site,
+                            });
+                        }
+                    }
+                    items.push((name, v));
+                }
+                JSXAttributeItem::SpreadAttribute(s) => match self.eval(frame, &s.argument) {
+                    Val::Group(inner, ..) => items.extend(inner),
+                    v => items.push(("...".into(), v)),
+                },
+            }
+        }
+        let kids = self.eval_children(frame, &el.children);
+        match component.and_then(|c| self.target(c)) {
+            Some(t) => {
+                if !kids.is_empty() {
+                    items.push(("children".into(), Val::Data(kids)));
+                }
+                let props = Val::Group(items, frame.file, el.span.start);
+                self.invoke(frame, t, vec![props])
+            }
+            None => {
+                let mut deps: BTreeSet<D> = items.iter().flat_map(|(_, v)| v.data()).collect();
+                deps.extend(kids);
+                let d = self.fresh(frame, el.span.start, deps);
+                self.data[d].name.get_or_insert_with(|| format!("<{tag}>"));
+                Val::one(d)
+            }
+        }
+    }
+
+    // ----- calls -----
+
+    /// The name of a React hook or wrapper when `callee` is one imported from `react`.
+    fn hook_name(&self, frame: &Frame, callee: &Expression) -> Option<String> {
+        let file = &self.ws.files[frame.file];
+        match callee {
+            Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => file
+                .imports
+                .get(id.name.as_str())
+                .filter(|i| i.module == "react")
+                .map(|i| i.name.clone()),
+            Expression::StaticMemberExpression(m) => match &m.object {
+                Expression::Identifier(o)
+                    if file
+                        .imports
+                        .get(o.name.as_str())
+                        .is_some_and(|i| i.module == "react") =>
+                {
+                    Some(m.property.name.to_string())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The boundary-catalog sink `callee` names, with its payload argument (Rule 6.3).
+    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<usize> {
+        let Expression::Identifier(id) = callee else {
+            return None;
+        };
+        if frame.locals.contains_key(id.name.as_str()) {
+            return None;
+        }
+        let imp = self.ws.files[frame.file].imports.get(id.name.as_str())?;
+        SINKS
+            .iter()
+            .find(|(m, n, _)| imp.file.is_none() && *m == imp.module && *n == imp.name)
+            .map(|(_, _, p)| *p)
+    }
+
+    fn target(&self, v: Val) -> Option<Target<'a>> {
+        match v {
+            Val::Func(file, name) => {
+                let def = *self.ws.files[file].fns.get(&name)?;
+                Some(Target {
+                    def,
+                    file,
+                    box_id: self.ws.box_id(file, &name),
+                    env: HashMap::new(),
+                })
+            }
+            Val::Closure(c) => {
+                let cl = &self.closures[c];
+                Some(Target {
+                    def: cl.def,
+                    file: cl.file,
+                    box_id: cl.box_id.clone(),
+                    env: cl.env.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
+        if let Some(hook) = self.hook_name(frame, &c.callee) {
+            let args = self.eval_args(frame, &c.arguments);
+            let first = args.into_iter().next().unwrap_or(Val::Unknown);
+            return match hook.as_str() {
+                // `useMemo(f)` is the value `f` returns, made in the component (Rule 7.2).
+                "useMemo" => match self.target(first) {
+                    Some(t) => self.invoke(frame, t, Vec::new()),
+                    None => Val::Unknown,
+                },
+                "useCallback" => first,
+                h if WRAPPERS.contains(&h) => first,
+                _ => Val::Unknown,
+            };
+        }
+        if let Some(payload) = self.sink(frame, &c.callee) {
+            let args = self.eval_args(frame, &c.arguments);
+            let delivered = args.get(payload).map(Val::data).unwrap_or_default();
+            frame.delivered.extend(&delivered);
+            self.delivers
+                .entry(frame.box_id.clone())
+                .or_default()
+                .extend(delivered);
+            return Val::one(self.fresh(frame, c.span.start, BTreeSet::new()));
+        }
+        let callee: Option<Val> = match &c.callee {
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
-                Some(Val::Func(f, n)) => Some((*f, n.clone())),
-                Some(_) => None,
-                None => self.ws.resolve(frame.file, id.name.as_str()),
+                Some(v) => Some(v.clone()),
+                None => self
+                    .ws
+                    .resolve(frame.file, id.name.as_str())
+                    .map(|(f, n)| Val::Func(f, n)),
             },
             Expression::StaticMemberExpression(m)
                 if matches!(m.object, Expression::ThisExpression(_)) =>
@@ -792,13 +1199,27 @@ impl<'a> Run<'_, 'a> {
                     self.ws.files[frame.file]
                         .fns
                         .contains_key(&n)
-                        .then_some((frame.file, n))
+                        .then_some(Val::Func(frame.file, n))
                 })
             }
             _ => None,
         };
-        if callee.is_none()
-            && let Expression::StaticMemberExpression(m) = &c.callee
+        if let Some(Val::Setter(chain)) = &callee {
+            let args = self.eval_args(frame, &c.arguments);
+            let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+            let d = self.store_datum(chain);
+            self.store_write(frame, &chain.0, d, written);
+            return Val::Unknown;
+        }
+        if let Some(t) = callee.and_then(|v| self.target(v)) {
+            let args = self.eval_args(frame, &c.arguments);
+            return self.invoke(frame, t, args);
+        }
+        let method = match &c.callee {
+            Expression::StaticMemberExpression(m) => Some(m),
+            _ => None,
+        };
+        if let Some(m) = method
             && MUTATORS.contains(&m.property.name.as_str())
         {
             let args = self.eval_args(frame, &c.arguments);
@@ -812,35 +1233,54 @@ impl<'a> Run<'_, 'a> {
             self.mutate(frame, target.clone(), written);
             return Val::Data(target);
         }
-        let receiver = match &c.callee {
-            Expression::StaticMemberExpression(m) if callee.is_none() => {
-                self.eval(frame, &m.object).data()
-            }
-            _ => BTreeSet::new(),
+        let receiver = match method {
+            Some(m) => self.eval(frame, &m.object).data(),
+            None => BTreeSet::new(),
         };
         let args = self.eval_args(frame, &c.arguments);
-        match callee {
-            Some((file, name)) => self.call_ws(frame, file, &name, args),
-            None => {
-                // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
-                let mut deps = receiver;
-                deps.extend(args.iter().flat_map(Val::data));
-                Val::one(self.fresh(frame, c.span.start, deps))
-            }
+        // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
+        let mut deps = receiver.clone();
+        deps.extend(args.iter().flat_map(Val::data));
+        let result = self.fresh(frame, c.span.start, deps);
+        // A callback passed to it runs here: an array method hands it the elements, anything
+        // else the call's own result (`canvas.toBlob((blob) => …)`).
+        let elementwise =
+            method.is_some_and(|m| ELEMENT_CALLBACKS.contains(&m.property.name.as_str()));
+        for a in &args {
+            let Some(t) = self.target(a.clone()) else {
+                continue;
+            };
+            let arg = if elementwise {
+                Val::Data(
+                    receiver
+                        .iter()
+                        .map(|r| self.part(*r, "[]", true, &Ty::default()))
+                        .collect(),
+                )
+            } else {
+                Val::one(result)
+            };
+            let out = self.invoke(frame, t, vec![arg]).data();
+            let out: Vec<D> = out.into_iter().filter(|d| *d != result).collect();
+            self.data[result].deps.extend(out);
         }
+        Val::one(result)
     }
 
-    fn call_ws(&mut self, frame: &mut Frame, file: usize, name: &str, args: Vec<Val>) -> Val {
-        let box_id = self.ws.box_id(file, name);
-        if self.stack.contains(&box_id) || self.stack.len() >= MAX_DEPTH {
+    /// Enters a function. A function of another box is an exchange (Rule 1); a closure of
+    /// this box runs inline and its effects stay in this box.
+    fn invoke(&mut self, frame: &mut Frame, t: Target<'a>, args: Vec<Val>) -> Val {
+        let inline = t.box_id == frame.box_id;
+        if inline && self.inline_depth >= MAX_INLINE {
             return Val::Unknown;
         }
-        let Some(&def) = self.ws.files[file].fns.get(name) else {
+        if !inline && (self.stack.contains(&t.box_id) || self.stack.len() >= MAX_DEPTH) {
             return Val::Unknown;
-        };
+        }
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-        let mut callee = Frame::new(file, box_id.clone());
-        for (i, p) in def.params().items.iter().enumerate() {
+        let mut callee = Frame::new(t.file, t.box_id.clone());
+        callee.locals = t.env;
+        for (i, p) in t.def.params().items.iter().enumerate() {
             let v = args.get(i).cloned().unwrap_or(Val::Unknown);
             self.bind_pattern(
                 &mut callee,
@@ -851,14 +1291,35 @@ impl<'a> Run<'_, 'a> {
             );
         }
         callee.inset.extend(&given);
-        self.stack.push(box_id.clone());
-        self.exec_body(&mut callee, def);
-        self.stack.pop();
-        let mut got: BTreeSet<D> = callee.ret.iter().flat_map(Val::data).collect();
+        if inline {
+            callee.inset.extend(&frame.inset);
+            self.inline_depth += 1;
+        } else {
+            self.stack.push(t.box_id.clone());
+        }
+        self.exec_body(&mut callee, t.def);
+        if inline {
+            self.inline_depth -= 1;
+        } else {
+            self.stack.pop();
+        }
+        let result = match callee.ret.as_slice() {
+            [single @ (Val::Closure(_) | Val::Func(..) | Val::Group(..))] => single.clone(),
+            rets => Val::Data(rets.iter().flat_map(Val::data).collect()),
+        };
+        if inline {
+            for (d, from) in callee.updated {
+                frame.updated.entry(d).or_default().extend(from);
+            }
+            frame.inset.extend(callee.inset);
+            frame.delivered.extend(callee.delivered);
+            return result;
+        }
+        let mut got = result.data();
         // An update is part of the result for every caller that passed the datum in (Rule 5.4).
         for (d, from) in std::mem::take(&mut callee.updated) {
             self.updates
-                .entry((box_id.clone(), d))
+                .entry((t.box_id.clone(), d))
                 .or_default()
                 .extend(from.iter().copied());
             if given.contains(&d) {
@@ -869,14 +1330,46 @@ impl<'a> Run<'_, 'a> {
                 frame.updated.entry(d).or_default().extend(r);
             }
         }
+        // Delivered data are got back all the way up to the use case's actor (Rule 6.3).
+        got.extend(&callee.delivered);
+        frame.delivered.extend(&callee.delivered);
+        self.exchange(&frame.box_id, &t.box_id, given, got.clone());
         frame.inset.extend(&got);
-        self.exchanges.push(Exchange {
-            asker: frame.box_id.clone(),
-            answerer: box_id,
-            given,
-            got: got.clone(),
-        });
-        Val::Data(got)
+        result
+    }
+
+    /// Runs one event handler as its own use case, actor User (Rule 6.2).
+    fn run_handler(&mut self, h: &Handler) {
+        self.case += 1;
+        let Some(t) = self.target(Val::Closure(h.closure)) else {
+            return;
+        };
+        let event = &h.prop[2..];
+        let ev = self.event_datum(&h.site, event);
+        self.actors
+            .push(format!("actor User : dom-event {} {}", h.prop, h.site));
+        let mut frame = Frame::new(t.file, t.box_id.clone());
+        frame.locals = t.env;
+        if let Some(p) = t.def.params().items.first() {
+            self.bind_pattern(
+                &mut frame,
+                &p.pattern,
+                Val::one(ev),
+                &Ty::default(),
+                Bind::Param,
+            );
+        }
+        frame.inset.insert(ev);
+        self.stack = vec![t.box_id.clone()];
+        self.exec_body(&mut frame, t.def);
+        for (d, from) in std::mem::take(&mut frame.updated) {
+            self.updates
+                .entry((t.box_id.clone(), d))
+                .or_default()
+                .extend(from);
+        }
+        let got = frame.delivered.clone();
+        self.exchange("actor:User", &t.box_id, BTreeSet::from([ev]), got);
     }
 
     // ----- writing the trace -----
@@ -905,11 +1398,13 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Dependencies of a creation, traced through locals to box-level data (Rule 4.1).
+    /// A loop element is traced to its collection unless it crosses an exchange in the use
+    /// case where the creation happened (Rule 4.4).
     fn resolve(
         &self,
         dep: D,
         owner: D,
-        crosses: &BTreeSet<D>,
+        ctx: &Shown,
         seen: &mut BTreeSet<D>,
         out: &mut BTreeSet<D>,
     ) {
@@ -917,33 +1412,38 @@ impl<'a> Run<'_, 'a> {
             return;
         }
         let datum = &self.data[dep];
+        let case = self.data[owner].case;
         if let Some((parent, true)) = datum.part_of
-            && !crosses.contains(&dep)
+            && !ctx.by_case.get(case).is_some_and(|c| c.contains(&dep))
         {
-            return self.resolve(parent, owner, crosses, seen, out);
+            return self.resolve(parent, owner, ctx, seen, out);
         }
-        let unnamed_constant = datum.literal.is_some() && datum.name.is_none();
-        if unnamed_constant {
+        if datum.literal.is_some() && datum.name.is_none() {
             return;
         }
         let local = datum.part_of.is_none()
             && datum.created_in == self.data[owner].created_in
-            && !crosses.contains(&dep);
+            && !ctx.any.contains(&dep);
         if local {
             for d in datum.deps.clone() {
-                self.resolve(d, owner, crosses, seen, out);
+                self.resolve(d, owner, ctx, seen, out);
             }
             return;
         }
         out.insert(dep);
     }
 
-    fn trace(&self, entry: &Entry) -> Trace {
-        let mut lines = vec![format!("actor {} : entry {}", entry.actor, entry.entry)];
-        let mut crosses = BTreeSet::new();
+    fn trace(&self) -> Trace {
+        let mut lines = self.actors.clone();
+        let mut ctx = Shown::default();
         for x in &self.exchanges {
-            crosses.extend(&x.given);
-            crosses.extend(&x.got);
+            if ctx.by_case.len() <= x.case {
+                ctx.by_case.resize(x.case + 1, BTreeSet::new());
+            }
+            for d in x.given.iter().chain(&x.got) {
+                ctx.by_case[x.case].insert(*d);
+                ctx.any.insert(*d);
+            }
             lines.push(format!(
                 "exchange {} -> {} : {} -> {}",
                 x.asker,
@@ -952,10 +1452,21 @@ impl<'a> Run<'_, 'a> {
                 self.set(&x.got)
             ));
         }
-        let mut shown = crosses.clone();
+        for ds in self.delivers.values() {
+            ctx.any.extend(ds);
+        }
+        // A datum whose part crosses counts as crossing for its own creation (Rule 4.2).
+        for d in ctx.any.clone() {
+            let mut p = self.data[d].part_of;
+            while let Some((parent, _)) = p {
+                ctx.any.insert(parent);
+                p = self.data[parent].part_of;
+            }
+        }
+        let mut shown: BTreeSet<D> = ctx.by_case.iter().flatten().copied().collect();
         for (d, datum) in self.data.iter().enumerate() {
             let Some(b) = &datum.created_in else { continue };
-            if !crosses.contains(&d) || datum.part_of.is_some() {
+            if !ctx.any.contains(&d) || datum.part_of.is_some() {
                 continue;
             }
             if datum.literal.is_some() && datum.name.is_none() {
@@ -964,8 +1475,9 @@ impl<'a> Run<'_, 'a> {
             let mut from = BTreeSet::new();
             let mut seen = BTreeSet::new();
             for dep in &datum.deps {
-                self.resolve(*dep, d, &crosses, &mut seen, &mut from);
+                self.resolve(*dep, d, &ctx, &mut seen, &mut from);
             }
+            shown.insert(d);
             shown.extend(&from);
             let line = if from.is_empty() {
                 format!("annotate {b} : creates {}", self.set(&BTreeSet::from([d])))
@@ -981,6 +1493,10 @@ impl<'a> Run<'_, 'a> {
         for (b, ds) in &self.reads {
             shown.extend(ds);
             lines.push(format!("annotate {b} : reads {}", self.set(ds)));
+        }
+        for (b, ds) in &self.delivers {
+            shown.extend(ds);
+            lines.push(format!("annotate {b} : delivers {}", self.set(ds)));
         }
         for ((b, d), from) in self.updates.iter().chain(&self.store_updates) {
             shown.insert(*d);
@@ -1016,4 +1532,11 @@ impl<'a> Run<'_, 'a> {
             .expect("analyzer wrote an invalid trace line")
             .canonical()
     }
+}
+
+/// Which data cross an exchange: in each use case, and in any (with the parents of parts).
+#[derive(Default)]
+struct Shown {
+    by_case: Vec<BTreeSet<D>>,
+    any: BTreeSet<D>,
 }
