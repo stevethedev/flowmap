@@ -1,0 +1,8 @@
+actor Host : entry export.ts#onExport
+exchange actor:Host -> export.ts#onExport : {png, withScene} -> {out, out#2}
+exchange export.ts#onExport -> png.ts#embed : {png} -> {out} when withScene
+exchange export.ts#onExport -> png.ts#stamp : {png} -> {out#2} when !withScene
+annotate png.ts#embed : creates {out} from {png}
+annotate png.ts#stamp : creates {out#2} from {png}
+name out : at=png.ts:2 export.ts#onExport=out
+name out#2 : at=png.ts:6 export.ts#onExport=out

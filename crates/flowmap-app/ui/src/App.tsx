@@ -17,7 +17,7 @@ import {
 } from "@xyflow/react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { backend } from "./backend";
-import { EMPTY, edgeLabel, fmtSet, layout, placeLabels, shownNotes, type Placed } from "./layout";
+import { EMPTY, edgeLabel, fmtSet, layout, placeLabels, shownNotes, whenLabel, type Placed } from "./layout";
 import type { Analyzed, DatumPath, Exchange, Note, Opened, View, VisibleBox } from "./types";
 
 const MIN_READABLE = 0.5;
@@ -39,6 +39,8 @@ interface Ui {
   toggle: (id: string, opening: boolean) => void;
   notesOf: Map<string, Note[]>;
   gapsOf: Map<string, string[]>;
+  /** Where a numbered datum was made (Rule 2.10). */
+  madeAt: (datum: string) => string | null;
 }
 
 const UiContext = createContext<Ui | null>(null);
@@ -181,19 +183,26 @@ function ExchangeEdge(props: EdgeProps<XEdge>) {
         ? "faded"
         : "plain";
   const [a, b] = edgeLabel(x.given, x.got);
+  const when = whenLabel(x.when);
+  const cond = x.when ? "is-cond" : "";
   return (
     <>
-      <BaseEdge path={path} markerEnd={props.markerEnd} className={`xedge m-${mark} ${props.selected ? "is-selected" : ""}`} />
+      <BaseEdge
+        path={path}
+        markerEnd={props.markerEnd}
+        className={`xedge m-${mark} ${cond} ${props.selected ? "is-selected" : ""}`}
+      />
       {tied && <path d={`M${mx},${my} L${lx},${ly}`} className={`xtie m-${mark}`} />}
       <EdgeLabelRenderer>
         <button
           className={`xlabel nodrag nopan m-${mark} ${props.selected ? "is-selected" : ""}`}
           style={{ transform: `translate(-50%, -50%) translate(${lx}px, ${ly}px)` }}
           onClick={() => onPick(x.id)}
-          title={`${a} ${b}`}
+          title={`${a} ${b}${x.when ? ` when ${x.when}` : ""}`}
         >
           <span>{a}</span>
           <span>{b}</span>
+          {when && <span className="when">{when}</span>}
         </button>
       </EdgeLabelRenderer>
     </>
@@ -221,6 +230,7 @@ function Inspector({
       <h3>
         Tracing <code className="m-datum">{ui.trace.datum}</code>
       </h3>
+      {ui.madeAt(ui.trace.datum) && <p className="ev">made at {ui.madeAt(ui.trace.datum)}</p>}
       <p className="kind">Made from</p>
       <DataSet items={ui.trace.path.upstream} max={50} />
       <p className="kind">Becomes</p>
@@ -265,6 +275,11 @@ function Inspector({
             {label(x.answerer)}
           </button>
         </p>
+        {x.when && (
+          <p className="ann cond">
+            Only when <code>{x.when}</code>
+          </p>
+        )}
         <h3>Given</h3>
         <DataSet items={x.given} max={100} />
         <h3>Got back</h3>
@@ -480,7 +495,9 @@ function Diagram() {
     const gapsOf = new Map<string, string[]>();
     for (const n of view?.notes ?? []) notesOf.set(n.box, [...(notesOf.get(n.box) ?? []), n]);
     for (const g of view?.gaps ?? []) gapsOf.set(g.box, [...(gapsOf.get(g.box) ?? []), g.text]);
-    return { trace, mark: (d) => markOf(trace, d), pickDatum, toggle, notesOf, gapsOf };
+    const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
+    const madeAt = (d: string) => at.get(d) ?? null;
+    return { trace, mark: (d) => markOf(trace, d), pickDatum, toggle, notesOf, gapsOf, madeAt };
   }, [view, trace, pickDatum, toggle]);
 
   // React Flow owns the node and edge state (it measures them); layout replaces them.

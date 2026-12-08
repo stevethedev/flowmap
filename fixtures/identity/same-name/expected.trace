@@ -1,0 +1,8 @@
+actor Host : entry app.ts#onSave
+exchange actor:Host -> app.ts#onSave : {text} -> {handle#2}
+exchange app.ts#onSave -> files.ts#open : ∅ -> {handle}
+exchange app.ts#onSave -> files.ts#save : {handle, text} -> {handle#2}
+annotate files.ts#open : creates {handle}
+annotate files.ts#save : creates {handle#2} from {handle, text}
+name handle : app.ts#onSave=handle at=files.ts:2 files.ts#open=handle files.ts#save=previous
+name handle#2 : at=files.ts:7 files.ts#save=handle

@@ -206,9 +206,20 @@ fn parse_line(raw: &str) -> Result<Line, String> {
                 .ok_or("exchange needs `asker -> answerer`")?;
             word(asker, "asker")?;
             word(answerer, "answerer")?;
-            let (given, got) = split_sets(sets)?;
+            let (given, rest) = split_sets(sets)?;
+            // An exchange in a branch the slice could not decide says when (Rule 8.5).
+            let end = set_end(rest)?;
+            let (got, when) = rest.split_at(end);
+            let when = match when.strip_prefix(" when ") {
+                Some(w) => {
+                    nonempty(w.trim(), "condition")?;
+                    format!(" when {}", w.trim())
+                }
+                None if when.is_empty() => String::new(),
+                None => return Err(format!("unexpected `{when}` after the sets")),
+            };
             format!(
-                "exchange {asker} -> {answerer} : {} -> {}",
+                "exchange {asker} -> {answerer} : {} -> {}{when}",
                 canonical_set(given)?,
                 canonical_set(got)?
             )

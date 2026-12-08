@@ -15,13 +15,21 @@ parent: string | null, open: boolean,
  */
 children: number, functions: number, };
 
-export type Exchange = { id: number, asker: string, answerer: string, given: Array<string>, got: Array<string>, };
+export type Exchange = { id: number, asker: string, answerer: string, given: Array<string>, got: Array<string>, 
+/**
+ * The asker's undecided condition around this exchange (Rule 8.5).
+ */
+when: string | null, };
 
 export type Note = { box: string, verb: Verb, data: Array<string>, from: Array<string>, };
 
 export type Gap = { box: string, text: string, };
 
 export type Name = { datum: string, 
+/**
+ * Where it was made, `file:line`, for data numbered apart from a namesake (Rule 2.10).
+ */
+at: string | null, 
 /**
  * Local name in each open box that calls it something else.
  */

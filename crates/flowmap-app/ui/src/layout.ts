@@ -61,6 +61,12 @@ export function edgeLabel(given: string[], got: string[]): [string, string] {
   return [`Exchange ${fmtSet(given)}`, `For ${fmtSet(got)}`];
 }
 
+/** `when …`, cut to fit a label. */
+export function whenLabel(when: string | null): string | null {
+  if (!when) return null;
+  return when.length > 40 ? `when ${when.slice(0, 39)}…` : `when ${when}`;
+}
+
 const LABEL_MAX = 300;
 const LABEL_H = 34;
 
@@ -97,29 +103,31 @@ export function placeLabels(view: View, placed: Map<string, Placed>): Map<number
       const t = abs.get(x.answerer);
       if (!s || !t) return null;
       const [l1, l2] = edgeLabel(x.given, x.got);
+      const l3 = whenLabel(x.when) ?? "";
       return {
         id: x.id,
         x: (s.x + s.w + t.x) / 2,
         y: (s.y + s.h / 2 + t.y + t.h / 2) / 2,
-        w: labelWidth(l1, l2),
+        w: Math.max(labelWidth(l1, l2), labelWidth(l3, "")),
+        h: l3 ? LABEL_H + 14 : LABEL_H,
       };
     })
     .filter((w) => w !== null)
     .sort((a, b) => a.y - b.y || a.x - b.x || a.id - b.id);
-  const done: { x: number; y: number; w: number }[] = [];
+  const done: { x: number; y: number; w: number; h: number }[] = [];
   const out = new Map<number, { x: number; y: number }>();
   for (const l of want) {
     let y = l.y;
     for (let moved = true; moved; ) {
       moved = false;
       for (const d of done) {
-        if (Math.abs(d.x - l.x) < (d.w + l.w) / 2 + 4 && Math.abs(d.y - y) < LABEL_H + 4) {
-          y = d.y + LABEL_H + 4;
+        if (Math.abs(d.x - l.x) < (d.w + l.w) / 2 + 4 && Math.abs(d.y - y) < (d.h + l.h) / 2 + 4) {
+          y = d.y + (d.h + l.h) / 2 + 4;
           moved = true;
         }
       }
     }
-    done.push({ x: l.x, y, w: l.w });
+    done.push({ x: l.x, y, w: l.w, h: l.h });
     out.set(l.id, { x: l.x, y });
   }
   return out;

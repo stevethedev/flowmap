@@ -136,6 +136,12 @@ struct Datum {
     hint: Option<String>,
     /// A 2D context: calling its methods draws on its canvas (Rule 5.2).
     context: bool,
+    /// A nested object literal passed in a call: one datum, named by its key, holding these (Rule 2.9).
+    members: BTreeSet<D>,
+    /// Where it was made, `file:line`, for telling same-name data apart (Rule 2.10).
+    at: Option<String>,
+    /// `n` when it shares its name with another datum in some box: written `name#n` (Rule 2.10).
+    number: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,6 +226,8 @@ struct Frame {
     uncertain: usize,
     /// A `return` or `throw` on a certain path ran: the rest of the body does not.
     done: bool,
+    /// Source text of the undecided conditions around the code running now (Rule 8.5).
+    conds: Vec<String>,
 }
 
 impl Frame {
@@ -237,6 +245,7 @@ impl Frame {
             delivered: BTreeSet::new(),
             uncertain: 0,
             done: false,
+            conds: Vec::new(),
         }
     }
 
@@ -252,6 +261,8 @@ struct Exchange {
     given: BTreeSet<D>,
     got: BTreeSet<D>,
     case: usize,
+    /// The undecided conditions of the asker's own branches it ran in (Rule 8.5).
+    when: Option<String>,
 }
 
 struct Run<'w, 'a> {
@@ -286,10 +297,39 @@ struct Run<'w, 'a> {
     sink_inputs: BTreeSet<D>,
     /// For an entry with a site: the props its render was given.
     setup_given: Option<(String, BTreeSet<D>)>,
+    /// Data made at a source site, for their `at` (Rule 2.10).
+    sites_of: Vec<(D, usize, u32)>,
     reads: BTreeMap<String, BTreeSet<D>>,
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
     delivers: BTreeMap<String, BTreeSet<D>>,
+}
+
+/// After an undecided branch: a local holds what either side left in it.
+fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
+    for (k, v) in other {
+        match into.get_mut(&k) {
+            None => {
+                into.insert(k, v);
+            }
+            Some(cur) => {
+                let (a, b) = (cur.data(), v.data());
+                if a != b
+                    && (matches!(cur, Val::Data(_) | Val::Group(..)) || matches!(v, Val::Data(_)))
+                {
+                    *cur = Val::Data(a.union(&b).copied().collect());
+                }
+            }
+        }
+    }
+}
+
+/// The class whose `this.props` a store chain reads, if it does.
+fn props_of(chain: &Chain) -> Option<String> {
+    let (store, root, _) = chain;
+    let member = store.strip_prefix("store:")?.rsplit_once('#')?.1;
+    let (class, field) = member.rsplit_once('.')?;
+    (root == "props" && field == "props").then(|| class.to_string())
 }
 
 const MAX_DEPTH: usize = 64;
@@ -328,6 +368,7 @@ pub fn run<'w>(
         resolved: Vec::new(),
         sink_inputs: BTreeSet::new(),
         setup_given: None,
+        sites_of: Vec::new(),
         reads: BTreeMap::new(),
         updates: BTreeMap::new(),
         store_updates: BTreeMap::new(),
@@ -402,6 +443,7 @@ pub fn run<'w>(
             given,
             got,
             case: 0,
+            when: None,
         });
     }
     let mut i = 0;
@@ -410,7 +452,15 @@ pub fn run<'w>(
         i += 1;
         r.run_handler(&h);
     }
-    Ok(Model {
+    for (d, file, start) in std::mem::take(&mut r.sites_of) {
+        let f = &ws.files[file];
+        // Some sites are synthetic (past the end of the text): they have no line.
+        if let Some(before) = f.text.get(..start as usize) {
+            let line = before.matches('\n').count() + 1;
+            r.data[d].at = Some(format!("{}:{line}", f.rel));
+        }
+    }
+    let mut model = Model {
         called: r.called,
         gaps: r.gaps,
         data: r.data,
@@ -422,7 +472,9 @@ pub fn run<'w>(
         updates: r.updates,
         store_updates: r.store_updates,
         delivers: r.delivers,
-    })
+    };
+    model.number();
+    Ok(model)
 }
 
 impl<'a> Run<'_, 'a> {
@@ -435,6 +487,9 @@ impl<'a> Run<'_, 'a> {
             case: self.case,
             ..Datum::default()
         });
+        if let Origin::Site(file, start, _) = &origin {
+            self.sites_of.push((d, *file, *start));
+        }
         self.intern.insert(origin, d);
         d
     }
@@ -457,6 +512,42 @@ impl<'a> Run<'_, 'a> {
         let d = self.datum(Origin::Event(site.to_string()));
         self.data[d].name.get_or_insert_with(|| event.to_string());
         d
+    }
+
+    /// What a call's arguments show as given: an object literal expands into its keys, and
+    /// an object literal nested in one is a single datum named by its key (Rule 2.9).
+    fn shown_args(&mut self, frame: &Frame, args: &[Val]) -> BTreeSet<D> {
+        let mut out = BTreeSet::new();
+        for a in args {
+            match a {
+                Val::Group(items, ..) => {
+                    for (k, v) in items {
+                        out.extend(self.shown_item(frame, k, v));
+                    }
+                }
+                v => out.extend(v.data()),
+            }
+        }
+        out
+    }
+
+    fn shown_item(&mut self, frame: &Frame, key: &str, v: &Val) -> BTreeSet<D> {
+        let Val::Group(inner, file, start) = v else {
+            return v.data();
+        };
+        let members: BTreeSet<D> = inner
+            .iter()
+            .flat_map(|(k, v)| self.shown_item(frame, k, v))
+            .collect();
+        if members.is_empty() {
+            return members;
+        }
+        let g = self.datum(self.site(*file, *start));
+        let datum = &mut self.data[g];
+        datum.name.get_or_insert_with(|| key.to_string());
+        datum.created_in.get_or_insert_with(|| frame.box_id.clone());
+        datum.members.extend(members);
+        BTreeSet::from([g])
     }
 
     /// A value made in `frame`'s box at `start`, from `deps`.
@@ -527,16 +618,54 @@ impl<'a> Run<'_, 'a> {
         d
     }
 
+    /// `this.props…` in a class component: data its renderer gave it, not a store (Rule 7.6).
+    /// The Host gives them to the method that reads them, at render.
+    fn props_read(
+        &mut self,
+        frame: &mut Frame,
+        chain: &Chain,
+        class: String,
+        local: Option<&str>,
+    ) -> Val {
+        let d = self.store_datum(chain);
+        let mut cur = Some(d);
+        while let Some(x) = cur {
+            self.data[x].store = None;
+            cur = self.data[x].part_of.map(|(p, _)| p);
+        }
+        if let Some(l) = local {
+            self.bind(d, Bind::Var, &frame.box_id.clone(), l);
+        }
+        let rel = self.ws.files[frame.file].rel.clone();
+        let actor = format!("actor Host : render {rel}#{class}");
+        if !self.actors.contains(&actor) {
+            self.actors.push(actor);
+        }
+        self.exchange(
+            "actor:Host",
+            &frame.box_id.clone(),
+            BTreeSet::from([d]),
+            BTreeSet::new(),
+        );
+        frame.inset.insert(d);
+        Val::one(d)
+    }
+
     fn store_read(&mut self, frame: &mut Frame, chain: &Chain, local: Option<&str>) -> Val {
+        if let Some(class) = props_of(chain) {
+            return self.props_read(frame, chain, class, local);
+        }
         let d = self.store_datum(chain);
         if let Some(l) = local {
             self.bind(d, Bind::Var, &frame.box_id.clone(), l);
         }
-        self.exchange(
+        let conds = frame.conds.clone();
+        self.exchange_when(
             &frame.box_id,
             &chain.0,
             BTreeSet::new(),
             BTreeSet::from([d]),
+            &conds,
         );
         self.reads
             .entry(frame.box_id.clone())
@@ -547,7 +676,14 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>) {
-        self.exchange(&frame.box_id, store, written.clone(), BTreeSet::new());
+        let conds = frame.conds.clone();
+        self.exchange_when(
+            &frame.box_id,
+            store,
+            written.clone(),
+            BTreeSet::new(),
+            &conds,
+        );
         self.store_updates
             .entry((store.to_string(), d))
             .or_default()
@@ -555,13 +691,52 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn exchange(&mut self, asker: &str, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>) {
+        self.exchange_when(asker, answerer, given, got, &[]);
+    }
+
+    fn exchange_when(
+        &mut self,
+        asker: &str,
+        answerer: &str,
+        given: BTreeSet<D>,
+        got: BTreeSet<D>,
+        conds: &[String],
+    ) {
+        let when = (!conds.is_empty()).then(|| conds.join(" && "));
         self.exchanges.push(Exchange {
             asker: asker.to_string(),
             answerer: answerer.to_string(),
             given,
             got,
             case: self.case,
+            when,
         });
+    }
+
+    /// The source text of a condition, on one line and at most 80 characters (Rule 8.5).
+    fn cond_text(&self, frame: &Frame, e: &Expression) -> String {
+        let span = e.span();
+        let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
+        let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.chars().count() > 80 {
+            format!("{}…", one.chars().take(79).collect::<String>())
+        } else {
+            one
+        }
+    }
+
+    /// `!x` for a plain name or member, `!(…)` otherwise.
+    fn negate(text: &str) -> String {
+        if text
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
+        {
+            format!("!{text}")
+        } else if let Some(inner) = text.strip_prefix('!').filter(|t| !t.starts_with('(')) {
+            inner.to_string()
+        } else {
+            format!("!({text})")
+        }
     }
 
     // ----- mutation (Rule 5) -----
@@ -807,11 +982,21 @@ impl<'a> Run<'_, 'a> {
                 }
                 None => {
                     self.eval(frame, &i.test);
+                    let cond = self.cond_text(frame, &i.test);
                     frame.uncertain += 1;
+                    // Each branch starts from the locals before it; afterwards a local holds
+                    // what either branch left in it.
+                    let before = frame.locals.clone();
+                    frame.conds.push(cond.clone());
                     self.exec(frame, &i.consequent);
+                    frame.conds.pop();
+                    let then_locals = std::mem::replace(&mut frame.locals, before);
                     if let Some(alt) = &i.alternate {
+                        frame.conds.push(Self::negate(&cond));
                         self.exec(frame, alt);
+                        frame.conds.pop();
                     }
+                    join_locals(&mut frame.locals, then_locals);
                     frame.uncertain -= 1;
                 }
             },
@@ -838,6 +1023,15 @@ impl<'a> Run<'_, 'a> {
                     if !running {
                         continue;
                     }
+                    let pushed = value.is_none() && case.test.is_some();
+                    if let Some(t) = case.test.as_ref().filter(|_| pushed) {
+                        let cond = format!(
+                            "{} === {}",
+                            self.cond_text(frame, &sw.discriminant),
+                            self.cond_text(frame, t)
+                        );
+                        frame.conds.push(cond);
+                    }
                     for s in &case.consequent {
                         if matches!(s, Statement::BreakStatement(_)) && value.is_some() {
                             running = false;
@@ -854,6 +1048,9 @@ impl<'a> Run<'_, 'a> {
                             running = false;
                             break;
                         }
+                    }
+                    if pushed {
+                        frame.conds.pop();
                     }
                     if value.is_none() {
                         running = false;
@@ -1235,7 +1432,16 @@ impl<'a> Run<'_, 'a> {
             }
             Expression::LogicalExpression(b) => {
                 let mut deps = self.eval(frame, &b.left).data();
+                // The right side runs only on one outcome of the left (Rule 8.5).
+                let left = self.cond_text(frame, &b.left);
+                let cond = match b.operator {
+                    LogicalOperator::And => left,
+                    LogicalOperator::Or => Self::negate(&left),
+                    LogicalOperator::Coalesce => format!("{left} == null"),
+                };
+                frame.conds.push(cond);
                 deps.extend(self.eval(frame, &b.right).data());
+                frame.conds.pop();
                 Val::one(self.fresh(frame, b.span.start, deps))
             }
             Expression::ConditionalExpression(c) => {
@@ -1245,8 +1451,13 @@ impl<'a> Run<'_, 'a> {
                     None => {}
                 }
                 let mut deps = self.eval(frame, &c.test).data();
+                let cond = self.cond_text(frame, &c.test);
+                frame.conds.push(cond.clone());
                 deps.extend(self.eval(frame, &c.consequent).data());
+                frame.conds.pop();
+                frame.conds.push(Self::negate(&cond));
                 deps.extend(self.eval(frame, &c.alternate).data());
+                frame.conds.pop();
                 Val::one(self.fresh(frame, c.span.start, deps))
             }
             Expression::UnaryExpression(u) => {
@@ -1804,6 +2015,11 @@ impl<'a> Run<'_, 'a> {
         // Data made during this call are new to the caller (Rule 5.5).
         let born = self.data.len();
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+        let shown = if inline {
+            BTreeSet::new()
+        } else {
+            self.shown_args(frame, &args)
+        };
         let mut callee = Frame::new(t.file, t.box_id.clone());
         callee.locals = t.env;
         for (i, p) in t.def.params().items.iter().enumerate() {
@@ -1817,8 +2033,10 @@ impl<'a> Run<'_, 'a> {
             );
         }
         callee.inset.extend(&given);
+        callee.inset.extend(&shown);
         if inline {
             callee.inset.extend(&frame.inset);
+            callee.conds = frame.conds.clone();
             self.inline_depth += 1;
         } else {
             self.stack.push(t.box_id.clone());
@@ -1872,7 +2090,8 @@ impl<'a> Run<'_, 'a> {
         // Delivered data are got back all the way up to the use case's actor (Rule 6.3).
         got.extend(&callee.delivered);
         frame.delivered.extend(&callee.delivered);
-        self.exchange(&frame.box_id, &t.box_id, given, got.clone());
+        let conds = frame.conds.clone();
+        self.exchange_when(&frame.box_id, &t.box_id, shown, got.clone(), &conds);
         frame.inset.extend(&got);
         result
     }
@@ -1956,7 +2175,7 @@ impl Model {
 
     // ----- writing the trace -----
 
-    fn base_label(&self, d: D) -> String {
+    fn plain_label(&self, d: D) -> String {
         let datum = &self.data[d];
         datum
             .name
@@ -1964,6 +2183,82 @@ impl Model {
             .or_else(|| datum.literal.clone())
             .or_else(|| datum.hint.clone())
             .unwrap_or_else(|| "_".into())
+    }
+
+    fn base_label(&self, d: D) -> String {
+        match self.data[d].number {
+            0 | 1 => self.plain_label(d),
+            n => format!("{}#{n}", self.plain_label(d)),
+        }
+    }
+
+    /// Numbers data that share a name with another datum in some function box, in the
+    /// order they were made: `fileHandle`, `fileHandle#2` (Rule 2.10). Numbers hold in
+    /// every view, so a datum keeps its label when boxes close.
+    fn number(&mut self) {
+        let (_, kept) = self.lineage();
+        let mut held: BTreeMap<&str, BTreeSet<D>> = BTreeMap::new();
+        for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
+            for b in [&x.asker, &x.answerer] {
+                held.entry(b)
+                    .or_default()
+                    .extend(x.given.iter().chain(&x.got));
+            }
+        }
+        for (b, ds) in self.reads.iter().chain(&self.delivers) {
+            held.entry(b).or_default().extend(ds);
+        }
+        for ((b, d), from) in &self.updates {
+            held.entry(b).or_default().extend(from.iter().chain([d]));
+        }
+        // Creations as the trace shows them: of data that cross an exchange.
+        let crossing: BTreeSet<D> = held.values().flatten().copied().collect();
+        for d in crossing {
+            if let Some(b) = &self.data[d].created_in {
+                held.entry(b)
+                    .or_default()
+                    .extend(self.data[d].deps.iter().chain([&d]));
+            }
+        }
+        // Data that meet under one name in some box are joined; each joined set is numbered
+        // on its own, so numbers stay small. Only named data: literals and unbound call
+        // results read as what they are.
+        let mut parent: HashMap<D, D> = HashMap::new();
+        fn root(parent: &mut HashMap<D, D>, d: D) -> D {
+            let p = *parent.get(&d).unwrap_or(&d);
+            if p == d {
+                return d;
+            }
+            let r = root(parent, p);
+            parent.insert(d, r);
+            r
+        }
+        for ds in held.values() {
+            let mut by: BTreeMap<&str, Vec<D>> = BTreeMap::new();
+            for d in ds.iter().filter(|d| !self.called.contains(d)) {
+                if let Some(n) = &self.data[*d].name {
+                    by.entry(n).or_default().push(*d);
+                }
+            }
+            for same in by.values().filter(|s| s.len() > 1) {
+                for d in same {
+                    let (a, b) = (root(&mut parent, same[0]), root(&mut parent, *d));
+                    parent.insert(a.max(b), a.min(b));
+                }
+            }
+        }
+        let mut sets: BTreeMap<D, Vec<D>> = BTreeMap::new();
+        for d in parent.keys().copied().collect::<Vec<_>>() {
+            let r = root(&mut parent, d);
+            sets.entry(r).or_default().push(d);
+        }
+        for mut same in sets.into_values() {
+            same.sort_unstable();
+            same.dedup();
+            for (i, d) in same.into_iter().enumerate() {
+                self.data[d].number = i + 1;
+            }
+        }
     }
 
     fn label(&self, d: D) -> String {
@@ -2037,6 +2332,12 @@ impl Model {
 
     /// Rule 8.4: the data on the lineage of the use cases' outputs (what actors get back,
     /// deliveries, store writes), and which exchanges carry them or lead to a box that does.
+    /// Whether group `g` holds `d`, at any depth.
+    fn holds(&self, g: D, d: D) -> bool {
+        let ms = &self.data[g].members;
+        ms.contains(&d) || ms.iter().any(|m| self.holds(*m, d))
+    }
+
     fn lineage(&self) -> (BTreeSet<D>, Vec<bool>) {
         let mut todo: Vec<D> = Vec::new();
         for x in &self.exchanges {
@@ -2151,7 +2452,9 @@ impl Model {
                 let mut cur = Some(d);
                 while let Some(c) = cur {
                     let datum = &self.data[c];
-                    if inset.contains(&c)
+                    // A member of a group the box was given came with it (Rule 2.9).
+                    if inset.iter().any(|g| self.holds(*g, c))
+                        || inset.contains(&c)
                         || reads.contains(&c)
                         || datum.created_in.as_deref() == Some(*b)
                         || self.updates.contains_key(&(b.to_string(), c))
@@ -2199,8 +2502,13 @@ impl Model {
                 ctx.by_case[x.case].insert(*d);
                 ctx.any.insert(*d);
             }
+            let when = x
+                .when
+                .as_ref()
+                .map(|w| format!(" when {w}"))
+                .unwrap_or_default();
             lines.push(format!(
-                "exchange {asker} -> {answerer} : {} -> {}",
+                "exchange {asker} -> {answerer} : {} -> {}{when}",
                 self.set(&x.given),
                 self.set(&x.got)
             ));
@@ -2222,6 +2530,7 @@ impl Model {
             if !ctx.any.contains(&d)
                 || !lin.contains(&d)
                 || datum.part_of.is_some()
+                || !datum.members.is_empty()
                 || datum.opaque
                 || self.called.contains(&d)
                 || (datum.literal.is_some() && datum.name.is_none())
@@ -2308,13 +2617,26 @@ impl Model {
             if let Some((parent, _)) = datum.part_of {
                 lines.push(format!("part {} of {}", self.word(*d), self.word(parent)));
             }
-            let Some(name) = &datum.name else { continue };
+            for m in &datum.members {
+                lines.push(format!("part {} of {}", self.word(*m), self.word(*d)));
+            }
+            // A numbered datum says where it was made (Rule 2.10).
+            let at = datum.at.as_ref().filter(|_| datum.number > 0);
+            let Some(name) = &datum.name else {
+                if let Some(at) = at {
+                    lines.push(format!("name {} : at={at}", self.word(*d)));
+                }
+                continue;
+            };
             // Local names are shown only for open boxes (Rule 2.7).
             let open: Vec<_> = datum.locals.iter().filter(|(b, _)| c(b) == **b).collect();
-            if open.iter().any(|(_, l)| l != name) {
+            if at.is_some() || open.iter().any(|(_, l)| l != name) {
                 let mut pairs: Vec<String> = open.iter().map(|(b, l)| format!("{b}={l}")).collect();
+                if let Some(at) = at {
+                    pairs.push(format!("at={at}"));
+                }
                 pairs.sort();
-                lines.push(format!("name {name} : {}", pairs.join(" ")));
+                lines.push(format!("name {} : {}", self.word(*d), pairs.join(" ")));
             }
         }
         let gaps: BTreeSet<String> = self

@@ -129,3 +129,7 @@ aside p { margin: 6px 0; }
 .fatal { position: fixed; z-index: 99; inset: auto 0 0 0; margin: 0; padding: 8px 16px; background: var(--red); color: #fff; font: 12px/1.4 var(--mono); white-space: pre-wrap; }
 .xtie { fill: none; stroke: var(--edge); stroke-width: 1; stroke-dasharray: 2 3; }
 .xtie.m-faded { opacity: 0.25; }
+/* An exchange in a branch the analysis could not decide (Rule 8.5). */
+.xedge.is-cond { stroke-dasharray: 6 4; }
+.xlabel .when { color: var(--mute); font-style: italic; }
+.ann.cond { border-left-style: dashed; }

@@ -231,6 +231,8 @@ pub struct Exchange {
     pub answerer: String,
     pub given: Vec<String>,
     pub got: Vec<String>,
+    /// The asker's undecided condition around this exchange (Rule 8.5).
+    pub when: Option<String>,
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -265,6 +267,8 @@ pub struct Gap {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     pub datum: String,
+    /// Where it was made, `file:line`, for data numbered apart from a namesake (Rule 2.10).
+    pub at: Option<String>,
     /// Local name in each open box that calls it something else.
     pub locals: Vec<(String, String)>,
 }
@@ -307,9 +311,10 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 let Some((given, r)) = split_set(tail) else {
                     continue;
                 };
-                let Some((got, _)) = r.strip_prefix(" -> ").and_then(split_set) else {
+                let Some((got, rest)) = r.strip_prefix(" -> ").and_then(split_set) else {
                     continue;
                 };
+                let when = rest.strip_prefix(" when ").map(str::to_string);
                 visible.insert(asker.to_string());
                 visible.insert(answerer.to_string());
                 v.exchanges.push(Exchange {
@@ -318,6 +323,7 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                     answerer: answerer.to_string(),
                     given,
                     got,
+                    when,
                 });
             }
             Kind::Annotate => {
@@ -360,13 +366,18 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 }
             }
             Kind::Name => {
-                let locals = tail
-                    .split(' ')
-                    .filter_map(|kv| kv.split_once('='))
-                    .map(|(b, n)| (b.to_string(), n.to_string()))
-                    .collect();
+                let mut at = None;
+                let mut locals = Vec::new();
+                for (b, n) in tail.split(' ').filter_map(|kv| kv.split_once('=')) {
+                    if b == "at" {
+                        at = Some(n.to_string());
+                    } else {
+                        locals.push((b.to_string(), n.to_string()));
+                    }
+                }
                 v.names.push(Name {
                     datum: head.to_string(),
+                    at,
                     locals,
                 });
             }

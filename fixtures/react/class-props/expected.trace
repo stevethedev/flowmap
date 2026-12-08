@@ -1,0 +1,9 @@
+actor Host : entry Editor.tsx#Editor.save
+actor Host : render Editor.tsx#Editor
+exchange Editor.tsx#Editor.fileName -> slug.ts#slug : {title} -> {toLowerCase()}
+exchange Editor.tsx#Editor.save -> Editor.tsx#Editor.fileName : ∅ -> {toLowerCase()}
+exchange actor:Host -> Editor.tsx#Editor.fileName : {title} -> ∅
+exchange actor:Host -> Editor.tsx#Editor.save : ∅ -> {toLowerCase()}
+annotate slug.ts#slug : creates {toLowerCase()} from {title}
+name title : slug.ts#slug=text
+part title of props

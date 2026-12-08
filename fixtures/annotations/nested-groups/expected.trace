@@ -1,0 +1,10 @@
+actor Host : entry app.ts#onExport
+exchange actor:Host -> app.ts#onExport : {elements, theme} -> {draw()}
+exchange app.ts#onExport -> scene.ts#exportScene : {config, data, type} -> {draw()}
+exchange scene.ts#exportScene -> scene.ts#draw : {elements, theme} -> {draw()}
+annotate scene.ts#draw : creates {draw()} from {elements, theme}
+name elements : app.ts#onExport=elements scene.ts#draw=elements scene.ts#exportScene=data.elements
+name theme : app.ts#onExport=theme scene.ts#draw=theme scene.ts#exportScene=config.theme
+part elements of data
+part scale of config
+part theme of config
