@@ -18,6 +18,16 @@ pub struct Sink {
     pub payload: usize,
 }
 
+/// A function an actor answers: `fetch` (Server), `fileOpen` (User).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActorCall {
+    pub module: String,
+    pub function: String,
+    /// The answering actor: one word, such as `Server` or `User`.
+    pub actor: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Mutators {
@@ -30,6 +40,8 @@ pub struct Catalog {
     #[serde(default)]
     pub sink: Vec<Sink>,
     #[serde(default)]
+    pub exchange: Vec<ActorCall>,
+    #[serde(default)]
     pub mutator: Vec<Mutators>,
 }
 
@@ -40,12 +52,19 @@ impl Catalog {
     }
 
     pub fn parse(text: &str) -> Result<Catalog, String> {
-        toml::from_str(text).map_err(|e| e.to_string())
+        let c: Catalog = toml::from_str(text).map_err(|e| e.to_string())?;
+        for x in &c.exchange {
+            if x.actor.is_empty() || !x.actor.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+                return Err(format!("actor `{}` must be one word", x.actor));
+            }
+        }
+        Ok(c)
     }
 
     /// The built-in catalog with a project's entries added.
     pub fn with(mut self, more: Catalog) -> Catalog {
         self.sink.extend(more.sink);
+        self.exchange.extend(more.exchange);
         self.mutator.extend(more.mutator);
         self
     }
@@ -55,6 +74,14 @@ impl Catalog {
             .iter()
             .find(|s| s.module == module && s.function == function)
             .map(|s| s.payload)
+    }
+
+    /// The actor that answers `module`'s `function`, if the catalog names one.
+    pub fn actor(&self, module: &str, function: &str) -> Option<&str> {
+        self.exchange
+            .iter()
+            .find(|x| x.module == module && x.function == function)
+            .map(|x| x.actor.as_str())
     }
 
     pub fn mutates(&self, method: &str) -> bool {
@@ -73,6 +100,11 @@ mod tests {
         let c = Catalog::builtin();
         assert_eq!(c.sink("browser-fs-access", "fileSave"), Some(0));
         assert!(c.mutates("push") && !c.mutates("map"));
+        assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
+        assert!(
+            Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n")
+                .is_err()
+        );
         let more = Catalog::parse(
             "[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n",
         )

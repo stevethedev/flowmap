@@ -17,7 +17,6 @@ use crate::{AnalyzeError, Entry, Level};
 
 type D = usize;
 
-
 /// Array methods whose callback receives the elements.
 const ELEMENT_CALLBACKS: [&str; 9] = [
     "map",
@@ -1688,17 +1687,48 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// The boundary-catalog sink `callee` names, with its payload argument (Rule 6.3).
-    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<usize> {
-        let Expression::Identifier(id) = callee else {
+    /// How the catalog would name `callee`: `(module, function)` for an imported function,
+    /// or `("globalThis", "navigator.clipboard.write")` for a global the code does not
+    /// define (Rule 6.6).
+    fn boundary_name(&self, frame: &Frame, callee: &Expression) -> Option<(String, String)> {
+        let file = &self.ws.files[frame.file];
+        let mut path: Vec<&str> = Vec::new();
+        let mut e = callee;
+        while let Expression::StaticMemberExpression(m) = e {
+            path.push(m.property.name.as_str());
+            e = &m.object;
+        }
+        let Expression::Identifier(id) = e else {
             return None;
         };
-        if frame.locals.contains_key(id.name.as_str()) {
+        let root = id.name.as_str();
+        if frame.locals.contains_key(root)
+            || file.fns.contains_key(root)
+            || file.stores.contains(root)
+        {
             return None;
         }
-        let imp = self.ws.files[frame.file].imports.get(id.name.as_str())?;
-        // A workspace module can be a sink too, named by its specifier (`./save`).
-        self.ws.catalog.sink(&imp.module, &imp.name)
+        path.push(root);
+        path.reverse();
+        match file.imports.get(root) {
+            // An imported function, called directly; a workspace module by its specifier.
+            Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
+            Some(_) => None,
+            None => Some(("globalThis".to_string(), path.join("."))),
+        }
+    }
+
+    /// The boundary-catalog sink `callee` names, with its payload argument (Rule 6.3).
+    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<usize> {
+        let (module, function) = self.boundary_name(frame, callee)?;
+        self.ws.catalog.sink(&module, &function)
+    }
+
+    /// The actor the catalog says answers `callee` (Rule 6.7).
+    fn answering_actor(&self, frame: &Frame, callee: &Expression) -> Option<(String, String)> {
+        let (module, function) = self.boundary_name(frame, callee)?;
+        let actor = self.ws.catalog.actor(&module, &function)?.to_string();
+        Some((actor, function))
     }
 
     /// The module an expression names without running anything: `import("./x")`,
@@ -1785,6 +1815,34 @@ impl<'a> Run<'_, 'a> {
                     .extend(delivered);
             }
             return Val::one(self.fresh(frame, c.span.start, BTreeSet::new()));
+        }
+        // A call an actor answers is an exchange with that actor (Rule 6.7).
+        if let Some((actor, function)) = self.answering_actor(frame, &c.callee) {
+            let args = self.eval_args(frame, &c.arguments);
+            let given = self.shown_args(frame, &args);
+            let d = self.datum(self.site(frame.file, c.span.start));
+            // The actor makes its answer, from what it was given: the slice keeps the request.
+            let request: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+            self.data[d]
+                .deps
+                .extend(request.into_iter().filter(|x| *x != d));
+            self.data[d].hint.get_or_insert_with(|| {
+                format!("{}()", function.rsplit('.').next().unwrap_or(&function))
+            });
+            let line = format!("actor {actor} : answers {function}");
+            if !self.actors.contains(&line) {
+                self.actors.push(line);
+            }
+            let conds = frame.conds.clone();
+            self.exchange_when(
+                &frame.box_id,
+                &format!("actor:{actor}"),
+                given,
+                BTreeSet::from([d]),
+                &conds,
+            );
+            frame.inset.insert(d);
+            return Val::one(d);
         }
         // A local that holds no function the walk knows: Tier 2 asks the checker for the
         // declaration behind its type (Rule 7.5); otherwise a gap (Rule 9).
@@ -2530,7 +2588,24 @@ impl Model {
     pub fn trace(&self, fold: Fold) -> Trace {
         let c = |b: &str| fold(b);
         let (lin, kept) = self.lineage();
-        let mut lines = self.actors.clone();
+        // An actor met inside the walk is listed only when one of its exchanges is kept.
+        let met: BTreeSet<&str> = self
+            .exchanges
+            .iter()
+            .zip(&kept)
+            .filter(|(_, k)| **k)
+            .flat_map(|(x, _)| [x.asker.as_str(), x.answerer.as_str()])
+            .collect();
+        let mut lines: Vec<String> = self
+            .actors
+            .iter()
+            .filter(|l| {
+                let (name, reason) = l["actor ".len()..].split_once(" : ").unwrap_or(("", ""));
+                !(reason.starts_with("answers ") || reason.starts_with("render "))
+                    || met.contains(format!("actor:{name}").as_str())
+            })
+            .cloned()
+            .collect();
         let mut ctx = Shown::default();
         for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
             let (asker, answerer) = (c(&x.asker), c(&x.answerer));

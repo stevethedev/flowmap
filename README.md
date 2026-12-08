@@ -35,9 +35,14 @@ Calls into packages mean nothing to Flowmap unless its catalog says so. To teach
 
 ```toml
 [[sink]]                 # hands its payload argument to the user
-module = "./download"    # as imported: a package, or a workspace path
+module = "./download"    # as imported: a package, a workspace path, or "globalThis"
 function = "saveFile"
 payload = 1
+
+[[exchange]]             # a call another actor answers: arguments go out, the result comes back
+module = "@tauri-apps/api/core"
+function = "invoke"
+actor = "Backend"
 
 [[mutator]]              # methods that change what they are called on
 methods = ["draw"]

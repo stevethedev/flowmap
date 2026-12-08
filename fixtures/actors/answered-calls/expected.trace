@@ -1,0 +1,12 @@
+actor Host : entry importer.ts#onImport
+actor Server : answers fetch
+actor User : answers fileOpen
+exchange actor:Host -> importer.ts#onImport : ∅ -> {receipt}
+exchange api.ts#upload -> actor:Server : {"/api/import", method, text} -> {response}
+exchange importer.ts#onImport -> actor:User : {extensions} -> {file}
+exchange importer.ts#onImport -> api.ts#upload : {text} -> {receipt}
+annotate api.ts#upload : creates {method}
+annotate api.ts#upload : creates {receipt} from {response}
+annotate importer.ts#onImport : creates {extensions}
+annotate importer.ts#onImport : creates {text} from {file}
+name text : api.ts#upload=body importer.ts#onImport=text

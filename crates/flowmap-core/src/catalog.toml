@@ -1,11 +1,45 @@
 # Flowmap's built-in catalog (spec: Rule 5 and Rule 6). A project extends it with
 # .flowmap/catalog.toml in the same format; entries are data, never code.
+#
+# `module` is the package as imported, a workspace specifier such as "./download", or
+# "globalThis" for a browser global; `function` may be a dotted path on a global.
 
 # A call that hands data to the use case's actor: its payload argument is delivered (Rule 6.3).
 [[sink]]
 module = "browser-fs-access"
 function = "fileSave"
 payload = 0
+
+[[sink]]
+module = "globalThis"
+function = "navigator.clipboard.write"
+payload = 0
+
+[[sink]]
+module = "globalThis"
+function = "navigator.clipboard.writeText"
+payload = 0
+
+# A call an actor answers: the arguments are given to it, the result comes back (Rule 6.7).
+[[exchange]]
+module = "browser-fs-access"
+function = "fileOpen"
+actor = "User"
+
+[[exchange]]
+module = "globalThis"
+function = "navigator.clipboard.read"
+actor = "User"
+
+[[exchange]]
+module = "globalThis"
+function = "navigator.clipboard.readText"
+actor = "User"
+
+[[exchange]]
+module = "globalThis"
+function = "fetch"
+actor = "Server"
 
 # Methods that change their receiver in place (Rule 5.2).
 [[mutator]]
