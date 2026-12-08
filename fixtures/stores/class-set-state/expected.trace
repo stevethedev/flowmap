@@ -1,0 +1,7 @@
+actor Host : entry editor.ts#Editor.rename
+exchange actor:Host -> editor.ts#Editor.rename : {input} -> ∅
+exchange editor.ts#Editor.rename -> normalize.ts#normalize : {input} -> {title}
+exchange editor.ts#Editor.rename -> store:editor.ts#Editor.state : {title} -> ∅
+annotate normalize.ts#normalize : creates {title} from {input}
+annotate store:editor.ts#Editor.state : updates {state} from {title}
+name input : editor.ts#Editor.rename=input normalize.ts#normalize=text

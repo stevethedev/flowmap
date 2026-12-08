@@ -1610,6 +1610,26 @@ impl<'a> Run<'_, 'a> {
             Expression::StaticMemberExpression(m) => Some(m),
             _ => None,
         };
+        // `this.setState(patch)` in a class component writes the `this.state` store (Rule 3).
+        if let Some(m) = method
+            && m.property.name == "setState"
+            && matches!(m.object, Expression::ThisExpression(_))
+            && let Some(class) = frame.class.clone()
+        {
+            let file = &self.ws.files[frame.file];
+            if !file.fns.contains_key(&format!("{class}.setState")) {
+                let chain = (
+                    format!("store:{}#{class}.state", file.rel),
+                    "state".to_string(),
+                    Vec::new(),
+                );
+                let args = self.eval_args(frame, &c.arguments);
+                let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+                let d = self.store_datum(&chain);
+                self.store_write(frame, &chain.0, d, written);
+                return Val::Unknown;
+            }
+        }
         if let Some(m) = method
             && MUTATORS.contains(&m.property.name.as_str())
         {

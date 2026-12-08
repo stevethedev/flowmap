@@ -34,6 +34,7 @@ line exchange data/index.ts#exportCanvas -> data/image.ts#encodePngMetadata : {b
 line exchange data/index.ts#exportCanvas -> data/filesystem.ts#fileSave : {blob, description, extension, mimeTypes, name} -> {blob, fileHandle}
 line annotate data/blob.ts#canvasToBlob : creates {blob} from {canvas}
 line annotate data/filesystem.ts#fileSave : delivers {blob}
+line exchange components/App.tsx#App.onExportImage -> store:components/App.tsx#App.state : {fileHandle} -> ∅
 starts annotate renderer/staticScene.ts#renderStaticScene : updates {canvas} from 
 # Check 2: branches not taken for PNG
 forbid exportToSvg
