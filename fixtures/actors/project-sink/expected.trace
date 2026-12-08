@@ -1,0 +1,5 @@
+actor User : entry report.ts#onDownload
+exchange actor:User -> report.ts#onDownload : {Click} -> {report}
+exchange report.ts#onDownload -> render.ts#render : ∅ -> {report}
+annotate render.ts#render : creates {report}
+annotate report.ts#onDownload : delivers {report}

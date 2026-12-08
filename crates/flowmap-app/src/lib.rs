@@ -105,7 +105,7 @@ async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<Option<Opene
 /// Analyzes one use case of the open project and returns its top view.
 #[tauri::command]
 async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
-    let (src, tsconfig, entry, name) = {
+    let (src, tsconfig, entry, name, catalog) = {
         let guard = state.project.lock().unwrap();
         let p = guard.as_ref().ok_or("no project is open")?;
         let c = p.cases.get(&case).ok_or("no such use case")?;
@@ -117,7 +117,7 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
         let name = src
             .file_name()
             .map_or(p.name.clone(), |n| n.to_string_lossy().into_owned());
-        (src, tsconfig, c.entry.clone(), name)
+        (src, tsconfig, c.entry.clone(), name, p.catalog.clone())
     };
     let tsc = tsc(&app);
     let started = std::time::Instant::now();
@@ -131,6 +131,7 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
         let opts = Options {
             tsconfig,
             tsc,
+            catalog,
             ..Options::new(tier, Level::Function)
         };
         let model = flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;

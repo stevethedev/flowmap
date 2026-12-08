@@ -30,6 +30,19 @@ event = "Click"
 site = "components/ImageExportDialog.tsx:438"
 ```
 
+Calls into packages mean nothing to Flowmap unless its catalog says so. To teach it a project's own helpers, add
+`.flowmap/catalog.toml` (data only; unknown keys are refused):
+
+```toml
+[[sink]]                 # hands its payload argument to the user
+module = "./download"    # as imported: a package, or a workspace path
+function = "saveFile"
+payload = 1
+
+[[mutator]]              # methods that change what they are called on
+methods = ["draw"]
+```
+
 You can also pass the folder on the command line: `npm run tauri -- dev -- -- /path/to/repo`.
 To build an installable app with the compiler packed in, so Tier 2 works outside this repo:
 

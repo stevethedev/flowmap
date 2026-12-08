@@ -11,6 +11,7 @@
 //! - `FLOWMAP_BLESS=1 cargo test --test fixtures` rewrites goldens from the analyzer's output.
 //! - `FLOWMAP_FIXTURE=identity/rename` runs one fixture.
 
+use flowmap_core::catalog::Catalog;
 use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
 use std::collections::BTreeSet;
 use std::fs;
@@ -94,11 +95,17 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
     }
     let entry = Entry::load(&dir.join("entry.json")).map_err(|e| e.to_string())?;
     let src = dir.join("src");
+    // A fixture may extend the built-in catalog, as a project does in .flowmap/catalog.toml.
+    let catalog = match std::fs::read_to_string(dir.join("catalog.toml")) {
+        Ok(text) => Catalog::builtin().with(Catalog::parse(&text)?),
+        Err(_) => Catalog::builtin(),
+    };
     let mut runs = Vec::new();
     for tier in [Tier::One, Tier::Two] {
         let opts = Options {
             tsconfig: Some(dir.join("tsconfig.json")),
             tsc: tsc(),
+            catalog: catalog.clone(),
             ..Options::new(tier, level)
         };
         let got = analyze(&src, &entry, &opts)

@@ -1,0 +1,12 @@
+# Flowmap's built-in catalog (spec: Rule 5 and Rule 6). A project extends it with
+# .flowmap/catalog.toml in the same format; entries are data, never code.
+
+# A call that hands data to the use case's actor: its payload argument is delivered (Rule 6.3).
+[[sink]]
+module = "browser-fs-access"
+function = "fileSave"
+payload = 0
+
+# Methods that change their receiver in place (Rule 5.2).
+[[mutator]]
+methods = ["push", "pop", "splice", "sort", "reverse", "fill", "set", "add", "delete", "clear"]

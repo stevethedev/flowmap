@@ -3,11 +3,14 @@
 //! something inside it, and nothing from it is executed.
 
 use flowmap_core::Entry;
+use flowmap_core::catalog::Catalog;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 pub const CONFIG: &str = ".flowmap/use-cases.toml";
+/// The project's additions to the built-in catalog, if any (spec: Rule 6).
+pub const CATALOG: &str = ".flowmap/catalog.toml";
 const MAX_CONFIG: u64 = 256 * 1024;
 
 /// One use case, as written in `use-cases.toml`:
@@ -53,6 +56,8 @@ pub struct Project {
     pub root: PathBuf,
     pub name: String,
     pub cases: BTreeMap<String, UseCase>,
+    /// The built-in catalog with the project's entries added.
+    pub catalog: Catalog,
 }
 
 #[derive(Debug)]
@@ -68,10 +73,33 @@ impl std::fmt::Display for ProjectError {
         match self {
             ProjectError::NoConfig => write!(f, "no {CONFIG} in this folder"),
             ProjectError::Io(e) => write!(f, "{e}"),
-            ProjectError::Config(e) => write!(f, "{CONFIG}: {e}"),
+            ProjectError::Config(e) => write!(f, "{e}"),
             ProjectError::Outside(p) => write!(f, "{CONFIG}: `{p}` is not inside the project"),
         }
     }
+}
+
+/// A config file's text: `None` when it is absent. It must be a plain file (a symlink
+/// could point anywhere) of at most 256 KB.
+fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err(ProjectError::Config(format!(
+            "{}: must be a plain file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_CONFIG {
+        return Err(ProjectError::Config(format!(
+            "{}: larger than 256 KB",
+            path.display()
+        )));
+    }
+    std::fs::read_to_string(path)
+        .map(Some)
+        .map_err(|e| ProjectError::Io(e.to_string()))
 }
 
 impl Project {
@@ -80,21 +108,24 @@ impl Project {
             .canonicalize()
             .map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
         let config = root.join(CONFIG);
-        let meta = std::fs::symlink_metadata(&config).map_err(|_| ProjectError::NoConfig)?;
-        if !meta.is_file() {
-            // A symlink could point anywhere; the config must be a plain file.
-            return Err(ProjectError::Config("must be a plain file".into()));
-        }
-        if meta.len() > MAX_CONFIG {
-            return Err(ProjectError::Config("larger than 256 KB".into()));
-        }
-        let text = std::fs::read_to_string(&config).map_err(|e| ProjectError::Io(e.to_string()))?;
+        let text = read_config(&config)?.ok_or(ProjectError::NoConfig)?;
         let cases: BTreeMap<String, UseCase> =
-            toml::from_str(&text).map_err(|e| ProjectError::Config(e.to_string()))?;
+            toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+        let catalog = match read_config(&root.join(CATALOG))? {
+            Some(t) => Catalog::builtin().with(
+                Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?,
+            ),
+            None => Catalog::builtin(),
+        };
         let name = root
             .file_name()
             .map_or("project".into(), |n| n.to_string_lossy().into_owned());
-        let p = Project { root, name, cases };
+        let p = Project {
+            root,
+            name,
+            cases,
+            catalog,
+        };
         for c in p.cases.values() {
             p.inside(&c.source)?;
             if let Some(t) = &c.tsconfig {

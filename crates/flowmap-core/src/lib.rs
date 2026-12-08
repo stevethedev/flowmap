@@ -1,6 +1,7 @@
 //! Flowmap core: reads a TypeScript workspace without executing anything in it and
 //! produces the data flow trace defined in `docs/analyzer-spec.md`.
 
+pub mod catalog;
 pub mod flow;
 pub mod trace;
 pub mod tsgo;
@@ -73,6 +74,8 @@ pub struct Options {
     /// The pinned native TypeScript compiler, for Tier 2 (`tsgo::dev_binary`, or the
     /// app's bundled sidecar).
     pub tsc: Option<PathBuf>,
+    /// What calls leaving the workspace mean: the built-in catalog, plus a project's.
+    pub catalog: catalog::Catalog,
 }
 
 impl Options {
@@ -82,6 +85,7 @@ impl Options {
             level,
             tsconfig: None,
             tsc: None,
+            catalog: catalog::Catalog::builtin(),
         }
     }
 }
@@ -131,7 +135,7 @@ pub fn analyze_model(
     let allocs: Vec<oxc_allocator::Allocator> =
         sources.texts.iter().map(|_| Default::default()).collect();
     let programs = workspace::parse(&sources, &allocs);
-    let ws = workspace::Workspace::index(&sources, &programs);
+    let ws = workspace::Workspace::index(&sources, &programs, &opts.catalog);
     // Stage 2: Tier 2 answers what the walk cannot resolve from the code alone.
     let mut tsgo = match opts.tier {
         Tier::One => None,

@@ -1,6 +1,7 @@
 //! Stage 1: per-file facts (Tier 1). Reads every `.ts`/`.tsx` file under the workspace root,
 //! parses it with oxc and indexes its functions and imports. Nothing in the workspace is executed.
 
+use crate::catalog::Catalog;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -116,6 +117,7 @@ pub struct File<'a> {
 
 pub struct Workspace<'a> {
     pub files: Vec<File<'a>>,
+    pub catalog: &'a Catalog,
 }
 
 /// Parses every source. The allocators and the returned programs must outlive the workspace.
@@ -133,7 +135,11 @@ pub fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator]) -> Vec<Program<'
 }
 
 impl<'a> Workspace<'a> {
-    pub fn index(sources: &'a Sources, programs: &'a [Program<'a>]) -> Workspace<'a> {
+    pub fn index(
+        sources: &'a Sources,
+        programs: &'a [Program<'a>],
+        catalog: &'a Catalog,
+    ) -> Workspace<'a> {
         let by_rel: HashMap<&str, usize> = sources
             .rels
             .iter()
@@ -153,10 +159,10 @@ impl<'a> Workspace<'a> {
             for stmt in &program.body {
                 index_statement(&mut file, stmt, &by_rel);
             }
-            file.stores = module_stores(program);
+            file.stores = module_stores(program, catalog);
             files.push(file);
         }
-        Workspace { files }
+        Workspace { files, catalog }
     }
 
     pub fn box_id(&self, file: usize, name: &str) -> String {
@@ -168,6 +174,17 @@ impl<'a> Workspace<'a> {
         let (rel, name) = box_id.split_once('#')?;
         let i = self.files.iter().position(|f| f.rel == rel)?;
         self.files[i].fns.get(name).map(|d| (i, *d))
+    }
+
+    /// The workspace file a relative specifier written in `file` names, as for `import()`.
+    pub fn resolve_module(&self, file: usize, spec: &str) -> Option<usize> {
+        let by_rel: HashMap<&str, usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.rel.as_str(), i))
+            .collect();
+        resolve_specifier(&self.files[file].rel, spec, &by_rel)
     }
 
     /// Resolves a name used as a callee in `file` to a workspace function.
@@ -334,12 +351,7 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &HashMap<&str, usize>) -> O
     None
 }
 
-/// Mutating built-in methods (Rule 5.2).
-pub const MUTATORS: [&str; 10] = [
-    "push", "pop", "splice", "sort", "reverse", "fill", "set", "add", "delete", "clear",
-];
-
-fn module_stores(program: &Program) -> HashSet<String> {
+fn module_stores(program: &Program, catalog: &Catalog) -> HashSet<String> {
     let mut lets = HashSet::new();
     let mut objects = HashSet::new();
     for stmt in &program.body {
@@ -373,6 +385,7 @@ fn module_stores(program: &Program) -> HashSet<String> {
     let mut finder = Mutated {
         candidates: &objects,
         found: HashSet::new(),
+        catalog,
     };
     finder.visit_program(program);
     lets.extend(finder.found);
@@ -382,6 +395,7 @@ fn module_stores(program: &Program) -> HashSet<String> {
 /// Finds module objects written through a member: `obj.x = v` or `obj.list.push(v)`.
 struct Mutated<'c> {
     candidates: &'c HashSet<String>,
+    catalog: &'c Catalog,
     found: HashSet<String>,
 }
 
@@ -409,7 +423,7 @@ impl<'a> Visit<'a> for Mutated<'_> {
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Expression::StaticMemberExpression(m) = &it.callee
-            && MUTATORS.contains(&m.property.name.as_str())
+            && self.catalog.mutates(m.property.name.as_str())
             && let Some(r) = member_root(&m.object).filter(|r| self.candidates.contains(r))
         {
             self.found.insert(r);

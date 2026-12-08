@@ -1,0 +1,5 @@
+# The project's own download helper hands its second argument to the user.
+[[sink]]
+module = "./download"
+function = "saveFile"
+payload = 1

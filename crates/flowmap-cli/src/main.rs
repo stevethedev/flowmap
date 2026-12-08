@@ -5,13 +5,15 @@
 //!   flowmap check-trace <file>     validate a trace and report whether it is canonical
 //!   flowmap fmt-trace <file>       print a trace in canonical form
 
+use flowmap_core::catalog::Catalog;
 use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
-                  [--tsconfig <tsconfig.json>] [--tsc <path>] [--open <box-id>]...
+                  [--tsconfig <tsconfig.json>] [--tsc <path>] [--catalog <catalog.toml>]
+                  [--open <box-id>]...
   flowmap check-trace <file>
   flowmap fmt-trace <file>
 
@@ -38,6 +40,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut level = Level::Function;
             let mut tsconfig = None;
             let mut tsc = None;
+            let mut catalog = Catalog::builtin();
             let mut open: Option<std::collections::BTreeSet<String>> = None;
             let mut it = rest.iter();
             while let Some(a) = it.next() {
@@ -60,6 +63,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         open.get_or_insert_with(Default::default).insert(id.clone());
                     }
                     "--tsc" => tsc = Some(PathBuf::from(it.next().ok_or("--tsc needs a path")?)),
+                    "--catalog" => {
+                        let path = it.next().ok_or("--catalog needs a path")?;
+                        let text =
+                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        let more = Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+                        catalog = catalog.with(more);
+                    }
                     "--level" => {
                         level = it
                             .next()
@@ -81,6 +91,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let opts = Options {
                 tsconfig,
                 tsc,
+                catalog,
                 ..Options::new(tier, level)
             };
             if let Some(open) = open {

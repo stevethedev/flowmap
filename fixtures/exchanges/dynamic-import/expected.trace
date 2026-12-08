@@ -1,0 +1,7 @@
+actor Host : entry export.ts#onExport
+exchange actor:Host -> export.ts#onExport : {png} -> {stamp()}
+exchange export.ts#onExport -> embed.ts#embed : {png} -> {embedded}
+exchange export.ts#onExport -> embed.ts#stamp : {embedded} -> {stamp()}
+annotate embed.ts#embed : creates {embedded} from {png}
+annotate embed.ts#stamp : creates {stamp()} from {embedded}
+name embedded : embed.ts#stamp=image export.ts#onExport=embedded

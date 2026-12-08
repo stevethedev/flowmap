@@ -12,13 +12,11 @@ use std::path::Path;
 
 use crate::trace::{EMPTY_SET, Trace};
 use crate::tsgo::{Tsgo, utf16_offset};
-use crate::workspace::{FnDef, MUTATORS, WRAPPERS, Workspace};
+use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, Level};
 
 type D = usize;
 
-/// Boundary catalog sinks (Rule 6): `(module, export, payload argument)`.
-const SINKS: [(&str, &str, usize); 1] = [("browser-fs-access", "fileSave", 0)];
 
 /// Array methods whose callback receives the elements.
 const ELEMENT_CALLBACKS: [&str; 9] = [
@@ -169,6 +167,8 @@ enum Val {
     Setter(Chain),
     /// A `new Promise` executor's `resolve`, by index into `Run::resolved`.
     Resolver(usize),
+    /// A workspace module loaded by `import("./x")` (Rule 1.9).
+    Module(usize),
     Unknown,
 }
 
@@ -908,6 +908,7 @@ impl<'a> Run<'_, 'a> {
                         Val::Data(ds) => {
                             Val::Data(ds.iter().map(|p| self.part(*p, &k, false, &mty)).collect())
                         }
+                        Val::Module(f) => self.export(*f, &k),
                         _ => Val::Unknown,
                     };
                     self.bind_pattern(frame, &prop.value, sub, &mty, kind);
@@ -1341,6 +1342,8 @@ impl<'a> Run<'_, 'a> {
                         None => Val::Unknown,
                     }
                 }
+                // `(await import("./image")).decodePngMetadata` (Rule 1.9).
+                Val::Module(f) => self.export(f, &m.property.name),
                 Val::Group(items, ..) => items
                     .into_iter()
                     .find(|(k, _)| k == m.property.name.as_str())
@@ -1465,6 +1468,19 @@ impl<'a> Run<'_, 'a> {
                 Val::one(self.fresh(frame, u.span.start, deps))
             }
             Expression::AwaitExpression(a) => self.eval(frame, &a.argument),
+            // A literal specifier is a workspace module Tier 1 can follow (Rule 1.9).
+            Expression::ImportExpression(i) => match &i.source {
+                Expression::StringLiteral(spec) => {
+                    match self
+                        .ws
+                        .resolve_module(frame.file, spec.value.as_str().unwrap_or(""))
+                    {
+                        Some(f) => Val::Module(f),
+                        None => Val::Unknown,
+                    }
+                }
+                _ => Val::Unknown,
+            },
             Expression::ParenthesizedExpression(p) => self.eval(frame, &p.expression),
             Expression::TSAsExpression(t) => self.eval(frame, &t.expression),
             Expression::TSSatisfiesExpression(t) => self.eval(frame, &t.expression),
@@ -1681,10 +1697,36 @@ impl<'a> Run<'_, 'a> {
             return None;
         }
         let imp = self.ws.files[frame.file].imports.get(id.name.as_str())?;
-        SINKS
-            .iter()
-            .find(|(m, n, _)| imp.file.is_none() && *m == imp.module && *n == imp.name)
-            .map(|(_, _, p)| *p)
+        // A workspace module can be a sink too, named by its specifier (`./save`).
+        self.ws.catalog.sink(&imp.module, &imp.name)
+    }
+
+    /// The module an expression names without running anything: `import("./x")`,
+    /// awaited or in parentheses, or a local holding one.
+    fn module_of(&self, frame: &Frame, e: &Expression) -> Option<usize> {
+        match e {
+            Expression::ImportExpression(i) => match &i.source {
+                Expression::StringLiteral(spec) => self
+                    .ws
+                    .resolve_module(frame.file, spec.value.as_str().unwrap_or("")),
+                _ => None,
+            },
+            Expression::AwaitExpression(a) => self.module_of(frame, &a.argument),
+            Expression::ParenthesizedExpression(p) => self.module_of(frame, &p.expression),
+            Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
+                Some(Val::Module(f)) => Some(*f),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A function a module exports, by name; anything else is not followed.
+    fn export(&self, file: usize, name: &str) -> Val {
+        match self.ws.resolve(file, name) {
+            Some((f, n)) => Val::Func(f, n),
+            None => Val::Unknown,
+        }
     }
 
     fn target(&self, v: Val) -> Option<Target<'a>> {
@@ -1808,6 +1850,11 @@ impl<'a> Run<'_, 'a> {
                         .then_some(Val::Func(frame.file, n))
                 })
             }
+            // `(await import("./image")).decodePngMetadata(blob)` (Rule 1.9).
+            Expression::StaticMemberExpression(m) => self
+                .module_of(frame, &m.object)
+                .map(|f| self.export(f, &m.property.name))
+                .filter(|v| matches!(v, Val::Func(..))),
             _ => None,
         };
         if let Some(Val::Resolver(r)) = &callee {
@@ -1853,7 +1900,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         if let Some(m) = method
-            && MUTATORS.contains(&m.property.name.as_str())
+            && self.ws.catalog.mutates(m.property.name.as_str())
         {
             let args = self.eval_args(frame, &c.arguments);
             let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
