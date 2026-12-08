@@ -16,6 +16,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The pinned TypeScript compiler, installed by `npm ci --ignore-scripts` in `sidecar/`.
+fn tsc() -> Option<PathBuf> {
+    flowmap_core::tsgo::dev_binary(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
 fn fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
@@ -91,7 +96,12 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
     let src = dir.join("src");
     let mut runs = Vec::new();
     for tier in [Tier::One, Tier::Two] {
-        let got = analyze(&src, &entry, &Options { tier, level })
+        let opts = Options {
+            tsconfig: Some(dir.join("tsconfig.json")),
+            tsc: tsc(),
+            ..Options::new(tier, level)
+        };
+        let got = analyze(&src, &entry, &opts)
             .map_err(|e| format!("tier {tier:?}: {e}"))?
             .canonical();
         runs.push(got);

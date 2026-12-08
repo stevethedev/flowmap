@@ -1,0 +1,10 @@
+actor Host : entry Modal.tsx#Modal
+actor User : dom-event onClick Modal.tsx:11
+tier2: exchange Modal.tsx#Modal -> App.ts#App.onExport : {doc} -> {blob}
+exchange actor:Host -> Modal.tsx#Modal : {doc} -> {<button>}
+tier2: exchange actor:User -> Modal.tsx#Modal : {Click} -> {blob}
+tier1: exchange actor:User -> Modal.tsx#Modal : {Click} -> ∅
+tier2: annotate App.ts#App.onExport : creates {blob} from {doc}
+annotate Modal.tsx#Modal : creates {<button>}
+tier2: annotate Modal.tsx#Modal : delivers {blob}
+tier1: gap Modal.tsx#Modal : unresolved-call onExport Modal.tsx:12

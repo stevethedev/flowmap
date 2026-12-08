@@ -28,7 +28,7 @@ crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), f
 crates/flowmap-cli    `flowmap` command: analyze, check-trace, fmt-trace
 fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace
 fixtures/PENDING      fixtures expected to fail; delete a line when its fixture passes
-sidecar/              Tier 2 Node sidecar (TypeScript 7.1 API); also typechecks fixtures
+sidecar/              dev-only npm package: pins TypeScript 7.1 (fixture typecheck, and the native tsc for Tier 2 tests)
 scripts/              check-fixtures.mjs
 ```
 
@@ -41,8 +41,10 @@ tauri-specta JSON IPC, SQLite cache).
 cargo test --workspace                           # unit tests + fixture harness
 FLOWMAP_FIXTURE=identity/rename cargo test --test fixtures -- --nocapture
 FLOWMAP_BLESS=1 cargo test --test fixtures       # rewrite goldens from analyzer output; review the diff
-cargo run -p flowmap-cli -- analyze fixtures/exchanges/basic/src --entry fixtures/exchanges/basic/entry.json --tier 1
-(cd sidecar && npm ci --ignore-scripts) && node scripts/check-fixtures.mjs   # fixtures typecheck with TS 7.1
+cargo run -p flowmap-cli -- analyze fixtures/exchanges/basic/src --entry fixtures/exchanges/basic/entry.json \
+  --tsconfig fixtures/exchanges/basic/tsconfig.json   # Tier 2 by default; --tier 1 for oxc only
+(cd sidecar && npm ci --ignore-scripts)          # installs the pinned native tsc that Tier 2 tests need
+node scripts/check-fixtures.mjs                  # fixtures typecheck with TS 7.1
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -50,8 +52,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 
 - Languages: TypeScript/JavaScript first. Rust core + CLI + thin Tauri shell.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
-- Tier 2: Node sidecar on the TypeScript 7.1 API (`typescript/sync`), queried by file + position in batches.
-  The spike resolved callback props, dynamic imports and unwritten types; project open ≈ 0.8 s on excalidraw.
+- Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-core/src/tsgo.rs`). No Node at
+  runtime: the Tauri app bundles the pinned binary as a sidecar (`externalBin`). Protocol: MessagePack frames
+  `[type, method, payload]` over stdin/stdout (named pipe via `--pipe` on Windows, untested until CI runs it),
+  JSON payloads. Unversioned, so the binary is pinned to `sidecar/package.json`'s exact TypeScript version.
+  Positions are UTF-16 code units; convert oxc byte offsets with `tsgo::utf16_offset`.
+  Never pass `--runExternalCode`.
 - Pipeline: 1 per-file facts → 2 sidecar resolution → 3 framework rules (React) → 4 function summaries →
   5 use-case slicing → 6 exchanges, identity, annotations, balance.
 - Closed boxes are computed from the function-level trace, never re-analyzed. Incremental result must equal a full rebuild.
@@ -63,7 +69,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 - Never execute repo content: no configs, plugins, package scripts, git hooks or git config. Never spawn `git`; use gix read-only.
 - All reads and writes go through a workspace-scoped filesystem (cap-std). Never write through symlinks: temp file + atomic rename.
 - 1 MB per-file cap. IPC takes node IDs, never paths. Strict CSP; Markdown rendered without raw HTML; escape every export.
-- The sidecar ignores tsconfig plugins and never installs dependencies. Install JS tooling with `--ignore-scripts`.
+- Tier 2's `tsc --api` runs without `--runExternalCode` (no tsconfig plugins) and never installs dependencies.
+  Install JS tooling with `--ignore-scripts`.
 
 ## Build order
 
@@ -72,7 +79,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 3. Tier 1 oxc facts, then Rules 1, 2, 4 → `exchanges/basic`, `identity/rename`, `annotations/projections` pass. **Done.**
 4. Rules 3 and 5 (stores, mutation through callees). **Done.**
 5. Rules 6 and 7 (actors, delivery, JSX, hooks, callback props): **done** in the Tier 1 walk.
-   Tier 2 resolver next; settle open question 5 (oxc byte offsets vs TypeScript positions).
+   Tier 2 via native tsc: **done** for callback props typed by declaration (`tier2/typed-callback-prop`).
 6. Rules 8–10 (slicing, gaps, closed boxes).
 7. Acceptance on excalidraw: run the three checks, review differences from the prototype, then bless the full trace.
 

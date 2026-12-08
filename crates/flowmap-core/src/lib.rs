@@ -3,6 +3,7 @@
 
 mod flow;
 pub mod trace;
+pub mod tsgo;
 mod workspace;
 
 use serde::Deserialize;
@@ -62,10 +63,26 @@ impl Level {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Options {
     pub tier: Tier,
     pub level: Level,
+    /// The project's tsconfig, for Tier 2.
+    pub tsconfig: Option<PathBuf>,
+    /// The pinned native TypeScript compiler, for Tier 2 (`tsgo::dev_binary`, or the
+    /// app's bundled sidecar).
+    pub tsc: Option<PathBuf>,
+}
+
+impl Options {
+    pub fn new(tier: Tier, level: Level) -> Options {
+        Options {
+            tier,
+            level,
+            tsconfig: None,
+            tsc: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -76,6 +93,8 @@ pub enum AnalyzeError {
     EntryNotFound(String),
     /// The analysis stage named here has not been written yet.
     NotImplemented(&'static str),
+    /// A Tier 2 run could not start the TypeScript compiler.
+    Tier2(String),
 }
 
 impl fmt::Display for AnalyzeError {
@@ -85,6 +104,7 @@ impl fmt::Display for AnalyzeError {
             AnalyzeError::BadEntry(p, e) => write!(f, "{}: bad entry.json: {e}", p.display()),
             AnalyzeError::EntryNotFound(e) => write!(f, "entry `{e}` not found"),
             AnalyzeError::NotImplemented(stage) => write!(f, "not implemented yet: {stage}"),
+            AnalyzeError::Tier2(e) => write!(f, "Tier 2 unavailable: {e}"),
         }
     }
 }
@@ -105,6 +125,22 @@ pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, Analy
         sources.texts.iter().map(|_| Default::default()).collect();
     let programs = workspace::parse(&sources, &allocs);
     let ws = workspace::Workspace::index(&sources, &programs);
-    // Tier 2 resolution (stage 2) is not wired yet; both tiers run the Tier 1 facts.
-    flow::run(&ws, entry)
+    // Stage 2: Tier 2 answers what the walk cannot resolve from the code alone.
+    let mut tsgo = match opts.tier {
+        Tier::One => None,
+        Tier::Two => {
+            let tsc = opts
+                .tsc
+                .as_deref()
+                .ok_or(AnalyzeError::Tier2("no tsc binary".into()))?;
+            let cfg = opts
+                .tsconfig
+                .as_deref()
+                .ok_or(AnalyzeError::Tier2("no tsconfig".into()))?;
+            let cfg = std::fs::canonicalize(cfg).map_err(|e| AnalyzeError::Io(cfg.into(), e))?;
+            Some(tsgo::Tsgo::open(tsc, &cfg).map_err(|e| AnalyzeError::Tier2(e.to_string()))?)
+        }
+    };
+    let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
+    flow::run(&ws, entry, &root, tsgo.as_mut())
 }

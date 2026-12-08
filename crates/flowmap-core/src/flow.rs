@@ -8,8 +8,10 @@
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use crate::trace::{EMPTY_SET, Trace};
+use crate::tsgo::{Tsgo, utf16_offset};
 use crate::workspace::{FnDef, MUTATORS, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry};
 
@@ -236,6 +238,12 @@ struct Exchange {
 
 struct Run<'w, 'a> {
     ws: &'w Workspace<'a>,
+    /// Absolute path of the workspace root, for Tier 2 queries.
+    root: &'w Path,
+    tsgo: Option<&'w mut Tsgo>,
+    /// Data used as callees: functions, not data (Rule 1.2).
+    called: BTreeSet<D>,
+    gaps: BTreeSet<String>,
     data: Vec<Datum>,
     intern: HashMap<Origin, D>,
     closures: Vec<Closure<'a>>,
@@ -256,12 +264,21 @@ const MAX_DEPTH: usize = 64;
 const MAX_INLINE: usize = 32;
 const MAX_HANDLERS: usize = 256;
 
-pub fn run(ws: &Workspace, entry: &Entry) -> Result<Trace, AnalyzeError> {
+pub fn run<'w>(
+    ws: &'w Workspace,
+    entry: &Entry,
+    root: &'w Path,
+    tsgo: Option<&'w mut Tsgo>,
+) -> Result<Trace, AnalyzeError> {
     let (file, def) = ws
         .find(&entry.entry)
         .ok_or(AnalyzeError::EntryNotFound(entry.entry.clone()))?;
     let mut r = Run {
         ws,
+        root,
+        tsgo,
+        called: BTreeSet::new(),
+        gaps: BTreeSet::new(),
         data: Vec::new(),
         intern: HashMap::new(),
         closures: Vec::new(),
@@ -1177,11 +1194,34 @@ impl<'a> Run<'_, 'a> {
             let args = self.eval_args(frame, &c.arguments);
             let delivered = args.get(payload).map(Val::data).unwrap_or_default();
             frame.delivered.extend(&delivered);
-            self.delivers
-                .entry(frame.box_id.clone())
-                .or_default()
-                .extend(delivered);
+            if !delivered.is_empty() {
+                self.delivers
+                    .entry(frame.box_id.clone())
+                    .or_default()
+                    .extend(delivered);
+            }
             return Val::one(self.fresh(frame, c.span.start, BTreeSet::new()));
+        }
+        // A local that holds no function the walk knows: Tier 2 asks the checker for the
+        // declaration behind its type (Rule 7.5); otherwise a gap (Rule 9).
+        if let Expression::Identifier(id) = &c.callee
+            && let Some(v) = frame.locals.get(id.name.as_str()).cloned()
+            && !matches!(v, Val::Setter(_) | Val::Func(..) | Val::Closure(_))
+        {
+            self.called.extend(v.data());
+            let args = self.eval_args(frame, &c.arguments);
+            if let Some(t) = self
+                .resolve_tier2(frame, id.span.start)
+                .and_then(|f| self.target(f))
+            {
+                return self.invoke(frame, t, args);
+            }
+            let site = self.line_of(frame.file, id.span.start);
+            self.gaps.insert(format!(
+                "gap {} : unresolved-call {} {site}",
+                frame.box_id, id.name
+            ));
+            return Val::Unknown;
         }
         let callee: Option<Val> = match &c.callee {
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
@@ -1265,6 +1305,37 @@ impl<'a> Run<'_, 'a> {
             self.data[result].deps.extend(out);
         }
         Val::one(result)
+    }
+
+    /// Tier 2: the workspace function behind the type of the value at `start`, when the
+    /// checker names exactly one.
+    fn resolve_tier2(&mut self, frame: &Frame, start: u32) -> Option<Val> {
+        let tsgo = self.tsgo.as_mut()?;
+        let file = &self.ws.files[frame.file];
+        let pos = utf16_offset(file.text, start as usize);
+        let decls = tsgo
+            .callee_declarations(&self.root.join(&file.rel), pos)
+            .ok()?;
+        let mut found = None;
+        for d in decls {
+            let rel = d
+                .path
+                .strip_prefix(self.root)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let idx = self.ws.files.iter().position(|f| f.rel == rel)?;
+            let suffix = format!(".{}", d.name);
+            let mut names = self.ws.files[idx]
+                .fns
+                .keys()
+                .filter(|k| **k == d.name || k.ends_with(&suffix));
+            let name = names.next()?.clone();
+            if names.next().is_some() || found.replace(Val::Func(idx, name)).is_some() {
+                return None;
+            }
+        }
+        found
     }
 
     /// Enters a function. A function of another box is an exchange (Rule 1); a closure of
@@ -1389,7 +1460,11 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn set(&self, ds: &BTreeSet<D>) -> String {
-        let labels: BTreeSet<String> = ds.iter().map(|d| self.label(*d)).collect();
+        let labels: BTreeSet<String> = ds
+            .iter()
+            .filter(|d| !self.called.contains(d))
+            .map(|d| self.label(*d))
+            .collect();
         if labels.is_empty() {
             EMPTY_SET.to_string()
         } else {
@@ -1440,7 +1515,12 @@ impl<'a> Run<'_, 'a> {
             if ctx.by_case.len() <= x.case {
                 ctx.by_case.resize(x.case + 1, BTreeSet::new());
             }
-            for d in x.given.iter().chain(&x.got) {
+            for d in x
+                .given
+                .iter()
+                .chain(&x.got)
+                .filter(|d| !self.called.contains(d))
+            {
                 ctx.by_case[x.case].insert(*d);
                 ctx.any.insert(*d);
             }
@@ -1527,6 +1607,7 @@ impl<'a> Run<'_, 'a> {
                 lines.push(format!("name {name} : {}", pairs.join(" ")));
             }
         }
+        lines.extend(self.gaps.iter().cloned());
         let text = lines.join("\n");
         Trace::parse(&text)
             .expect("analyzer wrote an invalid trace line")

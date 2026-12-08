@@ -10,8 +10,11 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
+                  [--tsconfig <tsconfig.json>] [--tsc <path>]
   flowmap check-trace <file>
-  flowmap fmt-trace <file>";
+  flowmap fmt-trace <file>
+
+Tier 2 (the default) needs --tsconfig; --tsc defaults to the pinned compiler in sidecar/.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,6 +35,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut entry = None;
             let mut tier = Tier::Two;
             let mut level = Level::Function;
+            let mut tsconfig = None;
+            let mut tsc = None;
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -45,6 +50,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                             _ => return Err("--tier takes 1 or 2".into()),
                         }
                     }
+                    "--tsconfig" => {
+                        tsconfig = Some(PathBuf::from(it.next().ok_or("--tsconfig needs a path")?))
+                    }
+                    "--tsc" => tsc = Some(PathBuf::from(it.next().ok_or("--tsc needs a path")?)),
                     "--level" => {
                         level = it
                             .next()
@@ -58,8 +67,17 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let src = src.ok_or(USAGE)?;
             let entry =
                 Entry::load(&entry.ok_or("--entry is required")?).map_err(|e| e.to_string())?;
-            let trace =
-                analyze(&src, &entry, &Options { tier, level }).map_err(|e| e.to_string())?;
+            let tsc = tsc.or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|d| flowmap_core::tsgo::dev_binary(&d))
+            });
+            let opts = Options {
+                tsconfig,
+                tsc,
+                ..Options::new(tier, level)
+            };
+            let trace = analyze(&src, &entry, &opts).map_err(|e| e.to_string())?;
             print!("{}", trace.canonical());
             Ok(ExitCode::SUCCESS)
         }
