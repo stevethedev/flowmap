@@ -1,0 +1,124 @@
+//! Acceptance runs on real codebases (spec: Acceptance).
+//!
+//! Each `fixtures/acceptance/<name>/` holds an `entry.json` and a `checks.txt`. The corpus
+//! is not vendored: set `FLOWMAP_EXCALIDRAW` to a checkout of excalidraw (commit 4372494d,
+//! dependencies installed with `pnpm install --ignore-scripts`). Unset, the test skips.
+
+use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn fixtures_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/acceptance")
+}
+
+fn tsc() -> Option<PathBuf> {
+    flowmap_core::tsgo::dev_binary(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+/// The trace's lines as text, tier prefixes removed.
+fn facts(trace: &Trace) -> Vec<String> {
+    trace.lines.iter().map(|l| l.fact.clone()).collect()
+}
+
+/// Box ids named by a fact: the endpoints of an exchange, or the subject of any other line.
+fn boxes(fact: &str) -> Vec<&str> {
+    let head = fact.split(" : ").next().unwrap_or("");
+    let head = head.split_once(' ').map_or("", |(_, rest)| rest);
+    head.split(" -> ").collect()
+}
+
+/// Runs the checks of one `[tier]` section; returns the failures.
+fn check(trace: &Trace, checks: &[&str]) -> Vec<String> {
+    let facts = facts(trace);
+    let mut fails = Vec::new();
+    for c in checks {
+        let (op, arg) = c.split_once(' ').unwrap_or((c, ""));
+        let ok = match op {
+            "line" => facts.iter().any(|f| f == arg),
+            "starts" => facts.iter().any(|f| f.starts_with(arg)),
+            "edge" => {
+                let (from, to) = arg.split_once(" -> ").expect("edge <from> -> <to>");
+                facts
+                    .iter()
+                    .any(|f| f.starts_with("exchange ") && boxes(f) == [from, to])
+            }
+            "forbid" => {
+                let hits: Vec<&String> = facts
+                    .iter()
+                    .filter(|f| boxes(f).iter().any(|b| b.contains(arg)))
+                    .collect();
+                for h in &hits {
+                    fails.push(format!("forbidden box {arg}: {h}"));
+                }
+                continue;
+            }
+            "gaps-only" => {
+                let allowed: Vec<(&str, &str)> = arg
+                    .split(", ")
+                    .map(|a| a.split_once(' ').expect("gaps-only <kind> <file:line>"))
+                    .collect();
+                for f in facts.iter().filter(|f| f.starts_with("gap ")) {
+                    let rest = f.split_once(" : ").map_or("", |(_, r)| r);
+                    let ok = allowed.iter().any(|(kind, at)| {
+                        rest.starts_with(&format!("{kind} ")) && rest.split(' ').any(|w| w == *at)
+                    });
+                    if !ok {
+                        fails.push(format!("unexpected gap: {f}"));
+                    }
+                }
+                continue;
+            }
+            _ => panic!("unknown check: {c}"),
+        };
+        if !ok {
+            fails.push(format!("missing: {c}"));
+        }
+    }
+    fails
+}
+
+fn sections(text: &str) -> Vec<(Tier, Vec<&str>)> {
+    let mut out: Vec<(Tier, Vec<&str>)> = Vec::new();
+    for l in text.lines().map(str::trim) {
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        match l {
+            "[tier1]" => out.push((Tier::One, Vec::new())),
+            "[tier2]" => out.push((Tier::Two, Vec::new())),
+            _ => out
+                .last_mut()
+                .expect("check before a [tier] header")
+                .1
+                .push(l),
+        }
+    }
+    out
+}
+
+#[test]
+fn excalidraw_export_png() {
+    let Some(corpus) = std::env::var_os("FLOWMAP_EXCALIDRAW").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_EXCALIDRAW to an excalidraw checkout");
+        return;
+    };
+    let dir = fixtures_root().join("excalidraw-export-png");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
+    let src = corpus.join("packages/excalidraw");
+    let mut fails = Vec::new();
+    for (tier, checks) in sections(&text) {
+        let mut opts = Options::new(tier, Level::Function);
+        if tier == Tier::Two {
+            opts.tsconfig = Some(corpus.join("tsconfig.json"));
+            opts.tsc =
+                Some(tsc().expect("Tier 2 needs sidecar/node_modules (npm ci --ignore-scripts)"));
+        }
+        let trace = analyze(&src, &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        for f in check(&trace, &checks) {
+            fails.push(format!("{tier:?} {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
+}

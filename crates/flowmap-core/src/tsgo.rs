@@ -26,14 +26,23 @@ pub struct Tsgo {
     stdout: BufReader<Box<dyn Read + Send>>,
     snapshot: u64,
     project: u64,
+    files: std::collections::HashMap<String, Vec<u8>>,
 }
 
 /// A function declaration the checker points to.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Declaration {
     pub path: PathBuf,
+    /// The declaration's symbol name; `__function` for an anonymous function.
     pub name: String,
+    /// End of the declaration node, in UTF-16 units: identifies anonymous functions.
+    pub end: Option<usize>,
 }
+
+/// Binary source-file layout (`protocol.js`, PROTOCOL_VERSION 9).
+const HEADER_OFFSET_NODES: usize = 40;
+const NODE_LEN: usize = 28;
+const NODE_OFFSET_END: usize = 8;
 
 #[derive(Debug)]
 pub enum TsgoError {
@@ -153,6 +162,7 @@ impl Tsgo {
             stdout,
             snapshot: 0,
             project: 0,
+            files: std::collections::HashMap::new(),
         };
         t.request("initialize", Value::Null)?;
         let snap = t.request(
@@ -203,17 +213,71 @@ impl Tsgo {
                 json!({ "snapshot": self.snapshot, "project": self.project,
                         "location": format!("{index}.{key}") }),
             )?;
+            let end = index
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.node_end(path, i).ok().flatten());
             if let Some(name) = sym["name"].as_str() {
                 out.push(Declaration {
                     path: PathBuf::from(path),
                     name: name.to_string(),
+                    end,
                 });
             }
         }
         Ok(out)
     }
 
+    /// The type at `position` (UTF-16 units), as the checker prints it.
+    pub fn type_string_at(
+        &mut self,
+        file: &Path,
+        position: usize,
+    ) -> Result<Option<String>, TsgoError> {
+        let ty = self.request(
+            "getTypeAtPosition",
+            json!({ "snapshot": self.snapshot, "project": self.project,
+                    "file": file.to_string_lossy(), "position": position }),
+        )?;
+        let Some(ty) = ty["id"].as_u64() else {
+            return Ok(None);
+        };
+        let s = self.request(
+            "typeToString",
+            json!({ "snapshot": self.snapshot, "project": self.project, "type": ty }),
+        )?;
+        Ok(s.as_str().map(str::to_string))
+    }
+
+    /// The end offset of node `index` in `path`'s binary source file.
+    fn node_end(&mut self, path: &str, index: usize) -> Result<Option<usize>, TsgoError> {
+        if !self.files.contains_key(path) {
+            let bytes = self.request_raw(
+                "getSourceFile",
+                json!({ "snapshot": self.snapshot, "project": self.project, "file": path }),
+            )?;
+            self.files.insert(path.to_string(), bytes);
+        }
+        let b = &self.files[path];
+        let u32_at = |o: usize| {
+            b.get(o..o + 4)
+                .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize)
+        };
+        let Some(nodes) = u32_at(HEADER_OFFSET_NODES) else {
+            return Ok(None);
+        };
+        Ok(u32_at(nodes + index * NODE_LEN + NODE_OFFSET_END))
+    }
+
     fn request(&mut self, method: &str, params: Value) -> Result<Value, TsgoError> {
+        let body = self.request_raw(method, params)?;
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&body).map_err(|e| TsgoError::Protocol(e.to_string()))
+    }
+
+    fn request_raw(&mut self, method: &str, params: Value) -> Result<Vec<u8>, TsgoError> {
         let payload =
             serde_json::to_vec(&params).map_err(|e| TsgoError::Protocol(e.to_string()))?;
         self.stdin.write_all(&[0x93, MSG_REQUEST])?;
@@ -241,10 +305,7 @@ impl Tsgo {
             )));
         }
         match kind {
-            MSG_RESPONSE if body.is_empty() => Ok(Value::Null),
-            MSG_RESPONSE => {
-                serde_json::from_slice(&body).map_err(|e| TsgoError::Protocol(e.to_string()))
-            }
+            MSG_RESPONSE => Ok(body),
             MSG_ERROR => Err(TsgoError::Server(
                 String::from_utf8_lossy(&body).into_owned(),
             )),

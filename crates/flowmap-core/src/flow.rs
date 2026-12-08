@@ -99,7 +99,9 @@ fn is_event_prop(name: &str) -> bool {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Origin {
-    Site(usize, u32),
+    /// File, byte offset, and the call path that reached it: one site in two call paths
+    /// makes two data.
+    Site(usize, u32, u64),
     Part(D, String),
     Entry(usize, String),
     Store(String),
@@ -130,6 +132,10 @@ struct Datum {
     constant: Option<String>,
     /// The result of a call no tier could resolve: nothing created it (Rule 9.3).
     opaque: bool,
+    /// `callee()`, the name of a call result that nothing binds (Rule 2.6).
+    hint: Option<String>,
+    /// A 2D context: calling its methods draws on its canvas (Rule 5.2).
+    context: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +161,8 @@ enum Val {
     StoreRef(Chain),
     /// React state setter (Rule 7.3).
     Setter(Chain),
+    /// A `new Promise` executor's `resolve`, by index into `Run::resolved`.
+    Resolver(usize),
     Unknown,
 }
 
@@ -208,6 +216,10 @@ struct Frame {
     updated: BTreeMap<D, BTreeSet<D>>,
     /// Data this box (or a callee) delivered to an actor (Rule 6.3).
     delivered: BTreeSet<D>,
+    /// Depth of branches and loops constants did not decide.
+    uncertain: usize,
+    /// A `return` or `throw` on a certain path ran: the rest of the body does not.
+    done: bool,
 }
 
 impl Frame {
@@ -223,6 +235,8 @@ impl Frame {
             inset: BTreeSet::new(),
             updated: BTreeMap::new(),
             delivered: BTreeSet::new(),
+            uncertain: 0,
+            done: false,
         }
     }
 
@@ -259,6 +273,19 @@ struct Run<'w, 'a> {
     actors: Vec<String>,
     handlers: Vec<Handler>,
     handler_sites: HashSet<String>,
+    /// `file:line` of the one handler an entry with a `site` runs.
+    site: Option<String>,
+    literal_types: HashMap<(usize, u32), Option<String>>,
+    /// Call sites on the way to the current frame: part of each datum's identity.
+    sites: Vec<(usize, u32)>,
+    /// The call site the next `invoke` enters from.
+    call_at: Option<(usize, u32)>,
+    /// Values passed to each `new Promise` executor's `resolve`.
+    resolved: Vec<BTreeSet<D>>,
+    /// Sink arguments other than the payload: they shape a delivery (Rule 8.4).
+    sink_inputs: BTreeSet<D>,
+    /// For an entry with a site: the props its render was given.
+    setup_given: Option<(String, BTreeSet<D>)>,
     reads: BTreeMap<String, BTreeSet<D>>,
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
@@ -295,6 +322,13 @@ pub fn run<'w>(
         actors: vec![format!("actor {} : entry {}", entry.actor, entry.entry)],
         handlers: Vec::new(),
         handler_sites: HashSet::new(),
+        site: None,
+        literal_types: HashMap::new(),
+        sites: Vec::new(),
+        call_at: None,
+        resolved: Vec::new(),
+        sink_inputs: BTreeSet::new(),
+        setup_given: None,
         reads: BTreeMap::new(),
         updates: BTreeMap::new(),
         store_updates: BTreeMap::new(),
@@ -302,7 +336,8 @@ pub fn run<'w>(
     };
     let mut frame = Frame::new(file, entry.entry.clone());
     let mut given = BTreeSet::new();
-    if let Some(event) = &entry.event {
+    r.site = entry.site.clone();
+    if let Some(event) = entry.event.as_ref().filter(|_| entry.site.is_none()) {
         // An event actor gives the event (Rule 6.1).
         let d = r.event_datum(&entry.entry, event);
         given.insert(d);
@@ -342,7 +377,7 @@ pub fn run<'w>(
     }
     frame.inset.extend(&given);
     r.exec_body(&mut frame, def);
-    let mut got: BTreeSet<D> = if entry.event.is_some() {
+    let mut got: BTreeSet<D> = if entry.event.is_some() && entry.site.is_none() {
         BTreeSet::new()
     } else {
         frame.ret.iter().flat_map(Val::data).collect()
@@ -357,13 +392,19 @@ pub fn run<'w>(
         }
     }
     got.extend(&frame.delivered);
-    r.exchanges.push(Exchange {
-        asker: format!("actor:{}", entry.actor),
-        answerer: entry.entry.clone(),
-        given,
-        got,
-        case: 0,
-    });
+    if r.site.is_some() {
+        // The render only sets up the handler at the entry's site; it is not a use case.
+        r.actors.clear();
+        r.setup_given = Some((entry.entry.clone(), given));
+    } else {
+        r.exchanges.push(Exchange {
+            asker: format!("actor:{}", entry.actor),
+            answerer: entry.entry.clone(),
+            given,
+            got,
+            case: 0,
+        });
+    }
     let mut i = 0;
     while i < r.handlers.len() && i < MAX_HANDLERS {
         let h = r.handlers[i].clone();
@@ -388,9 +429,17 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn opaque(&mut self, frame: &Frame, start: u32) -> D {
-        let d = self.datum(Origin::Site(frame.file, start));
+        let d = self.datum(self.site(frame.file, start));
         self.data[d].opaque = true;
         d
+    }
+
+    fn site(&self, file: usize, start: u32) -> Origin {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.sites.hash(&mut h);
+        self.case.hash(&mut h);
+        Origin::Site(file, start, h.finish())
     }
 
     fn event_datum(&mut self, site: &str, event: &str) -> D {
@@ -401,7 +450,7 @@ impl<'a> Run<'_, 'a> {
 
     /// A value made in `frame`'s box at `start`, from `deps`.
     fn fresh(&mut self, frame: &Frame, start: u32, deps: BTreeSet<D>) -> D {
-        let d = self.datum(Origin::Site(frame.file, start));
+        let d = self.datum(self.site(frame.file, start));
         let datum = &mut self.data[d];
         datum.created_in.get_or_insert_with(|| frame.box_id.clone());
         datum.deps.extend(deps.into_iter().filter(|x| *x != d));
@@ -508,6 +557,19 @@ impl<'a> Run<'_, 'a> {
 
     /// `ds` are changed in place with `from` written in.
     fn mutate(&mut self, frame: &mut Frame, ds: BTreeSet<D>, from: BTreeSet<D>) {
+        // Changing a part changes its whole: `ctx.fillRect()` updates the canvas.
+        let ds: BTreeSet<D> = ds
+            .into_iter()
+            .map(|mut d| {
+                while let Some((p, _)) = self.data[d].part_of {
+                    if self.data[d].store.is_some() {
+                        break;
+                    }
+                    d = p;
+                }
+                d
+            })
+            .collect();
         for d in ds {
             if let Some(store) = self.data[d].store.clone() {
                 self.store_write(frame, &store, d, from.clone());
@@ -561,8 +623,10 @@ impl<'a> Run<'_, 'a> {
     fn bind(&mut self, d: D, kind: Bind, box_id: &str, local: &str) {
         let datum = &mut self.data[d];
         match kind {
-            // A key names only a value nothing has named yet (Rule 2.5).
-            Bind::Key if datum.name.is_some() => return,
+            // A key names only a new value: one nothing has named yet, made in this box (Rule 2.5).
+            Bind::Key if datum.name.is_some() || datum.created_in.as_deref() != Some(box_id) => {
+                return;
+            }
             // A literal keeps its source text when only a parameter binds it (Rule 2.4).
             Bind::Param if datum.literal.is_some() && datum.name.is_none() => return,
             _ => {}
@@ -600,7 +664,8 @@ impl<'a> Run<'_, 'a> {
             }
             Val::Group(..) => {
                 let deps = v.data();
-                let d = self.datum(Origin::Site(frame.file, u32::MAX - self.data.len() as u32));
+                let origin = self.site(frame.file, u32::MAX - self.data.len() as u32);
+                let d = self.datum(origin);
                 self.data[d].created_in = Some(frame.box_id.clone());
                 self.data[d].deps = deps;
                 Val::one(d)
@@ -696,6 +761,9 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn exec(&mut self, frame: &mut Frame, stmt: &'a Statement<'a>) {
+        if frame.done {
+            return;
+        }
         match stmt {
             Statement::VariableDeclaration(v) => self.declare(frame, v),
             Statement::ExpressionStatement(e) => {
@@ -707,6 +775,11 @@ impl<'a> Run<'_, 'a> {
                     let v = self.materialize(frame, v);
                     frame.ret.push(v);
                 }
+                frame.done |= frame.uncertain == 0;
+            }
+            Statement::ThrowStatement(t) => {
+                self.eval(frame, &t.argument);
+                frame.done |= frame.uncertain == 0;
             }
             Statement::BlockStatement(b) => {
                 for s in &b.body {
@@ -723,28 +796,32 @@ impl<'a> Run<'_, 'a> {
                 }
                 None => {
                     self.eval(frame, &i.test);
+                    frame.uncertain += 1;
                     self.exec(frame, &i.consequent);
                     if let Some(alt) = &i.alternate {
                         self.exec(frame, alt);
                     }
+                    frame.uncertain -= 1;
                 }
             },
             Statement::SwitchStatement(sw) => {
                 let value = self.constant(frame, &sw.discriminant);
                 if value.is_none() {
                     self.eval(frame, &sw.discriminant);
+                    frame.uncertain += 1;
                 }
+                let tests: Vec<Option<String>> = sw
+                    .cases
+                    .iter()
+                    .map(|c| c.test.as_ref().and_then(|t| self.constant(frame, t)))
+                    .collect();
+                let any_matches = value.is_some() && tests.contains(&value);
                 let mut running = false;
-                for case in &sw.cases {
+                for (case, test) in sw.cases.iter().zip(&tests) {
                     let matches = match (&value, &case.test) {
                         (None, _) => true,
-                        (Some(_), None) => {
-                            !running
-                                && !sw.cases.iter().any(|c| {
-                                    c.test.as_ref().and_then(|t| self.constant(frame, t)) == value
-                                })
-                        }
-                        (Some(v), Some(t)) => self.constant(frame, t).as_ref() == Some(v),
+                        (Some(_), None) => !running && !any_matches,
+                        (Some(v), Some(_)) => test.as_ref() == Some(v),
                     };
                     running |= matches;
                     if !running {
@@ -756,10 +833,23 @@ impl<'a> Run<'_, 'a> {
                             break;
                         }
                         self.exec(frame, s);
+                        // A decided case also ends at `return` or `throw`.
+                        if value.is_some()
+                            && matches!(
+                                s,
+                                Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
+                            )
+                        {
+                            running = false;
+                            break;
+                        }
                     }
                     if value.is_none() {
                         running = false;
                     }
+                }
+                if value.is_none() {
+                    frame.uncertain -= 1;
                 }
             }
             Statement::ForOfStatement(f) => {
@@ -773,18 +863,28 @@ impl<'a> Run<'_, 'a> {
                 {
                     self.bind_pattern(frame, &d.id, Val::Data(elems), &Ty::default(), Bind::Var);
                 }
-                self.exec(frame, &f.body);
+                self.uncertain(frame, &f.body);
             }
-            Statement::ForStatement(f) => self.exec(frame, &f.body),
-            Statement::WhileStatement(w) => self.exec(frame, &w.body),
-            Statement::DoWhileStatement(w) => self.exec(frame, &w.body),
+            Statement::ForStatement(f) => self.uncertain(frame, &f.body),
+            Statement::WhileStatement(w) => self.uncertain(frame, &w.body),
+            Statement::DoWhileStatement(w) => self.uncertain(frame, &w.body),
+            // A `try` block may stop at any statement.
             Statement::TryStatement(t) => {
+                frame.uncertain += 1;
                 for s in &t.block.body {
                     self.exec(frame, s);
                 }
+                frame.uncertain -= 1;
             }
             _ => {}
         }
+    }
+
+    /// Runs `body` as a path constants did not decide.
+    fn uncertain(&mut self, frame: &mut Frame, body: &'a Statement<'a>) {
+        frame.uncertain += 1;
+        self.exec(frame, body);
+        frame.uncertain -= 1;
     }
 
     fn declare(&mut self, frame: &mut Frame, v: &'a VariableDeclaration<'a>) {
@@ -852,7 +952,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The constant value of `e`, when the forward pass knows it (Rule 8.2).
-    fn constant(&self, frame: &Frame, e: &Expression) -> Option<String> {
+    fn constant(&mut self, frame: &Frame, e: &Expression) -> Option<String> {
         match e {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
             Expression::NumericLiteral(n) => Some(n.value.to_string()),
@@ -866,12 +966,65 @@ impl<'a> Run<'_, 'a> {
                     .and_then(|d| self.data[*d].constant.clone()),
                 _ => None,
             },
+            // A property of a local object literal, else (`EXPORT_IMAGE_TYPES.png`) the
+            // literal type Tier 2 knows for a member of something outside the function.
+            Expression::StaticMemberExpression(m) => match &m.object {
+                Expression::Identifier(id) if frame.locals.contains_key(id.name.as_str()) => {
+                    match frame.locals.get(id.name.as_str()) {
+                        Some(Val::Group(items, ..)) => {
+                            let v = items
+                                .iter()
+                                .find(|(k, _)| k == m.property.name.as_str())?
+                                .1
+                                .clone();
+                            let ds = v.data();
+                            (ds.len() == 1)
+                                .then(|| {
+                                    ds.iter()
+                                        .next()
+                                        .and_then(|d| self.data[*d].constant.clone())
+                                })
+                                .flatten()
+                        }
+                        _ => None,
+                    }
+                }
+                _ => self.literal_type(frame, m.property.span.start),
+            },
             _ => None,
         }
     }
 
+    /// Tier 2: the value of a string, number or boolean literal type at `start`.
+    fn literal_type(&mut self, frame: &Frame, start: u32) -> Option<String> {
+        let key = (frame.file, start);
+        if let Some(v) = self.literal_types.get(&key) {
+            return v.clone();
+        }
+        let file = &self.ws.files[frame.file];
+        let pos = utf16_offset(file.text, start as usize);
+        let path = self.root.join(&file.rel);
+        let ty = self
+            .tsgo
+            .as_mut()?
+            .type_string_at(&path, pos)
+            .ok()
+            .flatten();
+        let v = ty.and_then(|t| {
+            if let Some(q) = t.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+                Some(q.to_string())
+            } else if t == "true" || t == "false" || t.parse::<f64>().is_ok() {
+                Some(t)
+            } else {
+                None
+            }
+        });
+        self.literal_types.insert(key, v.clone());
+        v
+    }
+
     /// Whether constants decide `test`: `===`, `!==`, `==`, `!=`, `!`, literal booleans.
-    fn decide(&self, frame: &Frame, test: &Expression) -> Option<bool> {
+    fn decide(&mut self, frame: &Frame, test: &Expression) -> Option<bool> {
         match test {
             Expression::BooleanLiteral(b) => Some(b.value),
             Expression::ParenthesizedExpression(p) => self.decide(frame, &p.expression),
@@ -887,6 +1040,23 @@ impl<'a> Run<'_, 'a> {
                 let l = self.constant(frame, &b.left)?;
                 let r = self.constant(frame, &b.right)?;
                 Some((l == r) == eq)
+            }
+            Expression::LogicalExpression(l) => {
+                let a = self.decide(frame, &l.left);
+                let b = self.decide(frame, &l.right);
+                match l.operator {
+                    LogicalOperator::Or => match (a, b) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    },
+                    LogicalOperator::And => match (a, b) {
+                        (Some(false), _) | (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    },
+                    LogicalOperator::Coalesce => None,
+                }
             }
             Expression::Identifier(_) => match self.constant(frame, test)?.as_str() {
                 "true" => Some(true),
@@ -949,6 +1119,20 @@ impl<'a> Run<'_, 'a> {
                 self.store_read(frame, &chain, None)
             }
             Expression::StaticMemberExpression(m) => match self.eval(frame, &m.object) {
+                // A member of something unknown that Tier 2 types as a literal is that
+                // constant, named by its source text (Rule 2.4).
+                Val::Unknown if self.tsgo.is_some() => {
+                    match self.literal_type(frame, m.property.span.start) {
+                        Some(c) => {
+                            let v = self.literal(frame, m.span);
+                            for d in v.data() {
+                                self.data[d].constant = Some(c.clone());
+                            }
+                            v
+                        }
+                        None => Val::Unknown,
+                    }
+                }
                 Val::Group(items, ..) => items
                     .into_iter()
                     .find(|(k, _)| k == m.property.name.as_str())
@@ -966,11 +1150,23 @@ impl<'a> Run<'_, 'a> {
             }
             Expression::CallExpression(c) => self.call(frame, c),
             Expression::NewExpression(n) => {
-                let deps = self
-                    .eval_args(frame, &n.arguments)
-                    .iter()
-                    .flat_map(Val::data)
-                    .collect();
+                let args = self.eval_args(frame, &n.arguments);
+                // `new Promise((resolve) => …)`: the promise is what is passed to `resolve`.
+                if let Expression::Identifier(id) = &n.callee
+                    && id.name == "Promise"
+                    && !frame.locals.contains_key("Promise")
+                    && let Some(t) = args.first().and_then(|a| self.target(a.clone()))
+                {
+                    let r = self.resolved.len();
+                    self.resolved.push(BTreeSet::new());
+                    self.resolved.push(BTreeSet::new());
+                    self.invoke(frame, t, vec![Val::Resolver(r), Val::Resolver(r + 1)]);
+                    let value = self.resolved[r].clone();
+                    if !value.is_empty() {
+                        return Val::Data(value);
+                    }
+                }
+                let deps = args.iter().flat_map(Val::data).collect();
                 Val::one(self.fresh(frame, n.span.start, deps))
             }
             Expression::ArrowFunctionExpression(a) => self.closure(frame, FnDef::Arrow(a)),
@@ -1031,14 +1227,12 @@ impl<'a> Run<'_, 'a> {
                 deps.extend(self.eval(frame, &b.right).data());
                 Val::one(self.fresh(frame, b.span.start, deps))
             }
-            Expression::ConditionalExpression(c) if self.decide(frame, &c.test).is_some() => {
-                if self.decide(frame, &c.test) == Some(true) {
-                    self.eval(frame, &c.consequent)
-                } else {
-                    self.eval(frame, &c.alternate)
-                }
-            }
             Expression::ConditionalExpression(c) => {
+                match self.decide(frame, &c.test) {
+                    Some(true) => return self.eval(frame, &c.consequent),
+                    Some(false) => return self.eval(frame, &c.alternate),
+                    None => {}
+                }
                 let mut deps = self.eval(frame, &c.test).data();
                 deps.extend(self.eval(frame, &c.consequent).data());
                 deps.extend(self.eval(frame, &c.alternate).data());
@@ -1184,12 +1378,17 @@ impl<'a> Run<'_, 'a> {
                         None => Val::Unknown,
                     };
                     // A DOM event prop on an element is a User entry (Rule 6.1, 6.2).
-                    if component.is_none()
-                        && is_event_prop(&name)
+                    if is_event_prop(&name)
                         && let Val::Closure(c) = v
                     {
                         let site = self.line_of(frame.file, a.span.start);
-                        if self.handler_sites.insert(site.clone()) {
+                        // An entry with a site runs only that handler, on any element;
+                        // otherwise DOM events on elements are User entries.
+                        let wanted = match &self.site {
+                            Some(s) => *s == site,
+                            None => component.is_none(),
+                        };
+                        if wanted && self.handler_sites.insert(site.clone()) {
                             self.handlers.push(Handler {
                                 closure: c,
                                 prop: name.clone(),
@@ -1212,6 +1411,7 @@ impl<'a> Run<'_, 'a> {
                     items.push(("children".into(), Val::Data(kids)));
                 }
                 let props = Val::Group(items, frame.file, el.span.start);
+                self.call_at = Some((frame.file, el.span.start));
                 self.invoke(frame, t, vec![props])
             }
             None => {
@@ -1290,6 +1490,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
+        let at = Some((frame.file, c.span.start));
         if let Some(hook) = self.hook_name(frame, &c.callee) {
             let args = self.eval_args(frame, &c.arguments);
             let first = args.into_iter().next().unwrap_or(Val::Unknown);
@@ -1307,6 +1508,11 @@ impl<'a> Run<'_, 'a> {
         if let Some(payload) = self.sink(frame, &c.callee) {
             let args = self.eval_args(frame, &c.arguments);
             let delivered = args.get(payload).map(Val::data).unwrap_or_default();
+            for (i, a) in args.iter().enumerate() {
+                if i != payload {
+                    self.sink_inputs.extend(a.data());
+                }
+            }
             frame.delivered.extend(&delivered);
             if !delivered.is_empty() {
                 self.delivers
@@ -1320,7 +1526,10 @@ impl<'a> Run<'_, 'a> {
         // declaration behind its type (Rule 7.5); otherwise a gap (Rule 9).
         if let Expression::Identifier(id) = &c.callee
             && let Some(v) = frame.locals.get(id.name.as_str()).cloned()
-            && !matches!(v, Val::Setter(_) | Val::Func(..) | Val::Closure(_))
+            && !matches!(
+                v,
+                Val::Setter(_) | Val::Func(..) | Val::Closure(_) | Val::Resolver(_)
+            )
         {
             self.called.extend(v.data());
             let args = self.eval_args(frame, &c.arguments);
@@ -1328,6 +1537,7 @@ impl<'a> Run<'_, 'a> {
                 .resolve_tier2(frame, id.span.start)
                 .and_then(|f| self.target(f))
             {
+                self.call_at = at;
                 return self.invoke(frame, t, args);
             }
             let site = self.line_of(frame.file, id.span.start);
@@ -1378,6 +1588,12 @@ impl<'a> Run<'_, 'a> {
             }
             _ => None,
         };
+        if let Some(Val::Resolver(r)) = &callee {
+            let args = self.eval_args(frame, &c.arguments);
+            let value: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+            self.resolved[*r].extend(value);
+            return Val::Unknown;
+        }
         if let Some(Val::Setter(chain)) = &callee {
             let args = self.eval_args(frame, &c.arguments);
             let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
@@ -1387,6 +1603,7 @@ impl<'a> Run<'_, 'a> {
         }
         if let Some(t) = callee.and_then(|v| self.target(v)) {
             let args = self.eval_args(frame, &c.arguments);
+            self.call_at = at;
             return self.invoke(frame, t, args);
         }
         let method = match &c.callee {
@@ -1407,15 +1624,64 @@ impl<'a> Run<'_, 'a> {
             self.mutate(frame, target.clone(), written);
             return Val::Data(target);
         }
+        // `p.then(f)`, `p.catch(f)`, `p.finally(f)` pass the promise's value on; only
+        // `then` hands it to its callback.
+        if let Some(m) = method
+            && matches!(m.property.name.as_str(), "then" | "catch" | "finally")
+        {
+            let receiver = self.eval(frame, &m.object);
+            let args = self.eval_args(frame, &c.arguments);
+            if m.property.name == "then"
+                && let Some(t) = args.first().and_then(|a| self.target(a.clone()))
+            {
+                let out = self.invoke(frame, t, vec![receiver.clone()]);
+                if !out.data().is_empty() {
+                    return out;
+                }
+            }
+            return receiver;
+        }
         let receiver = match method {
             Some(m) => self.eval(frame, &m.object).data(),
             None => BTreeSet::new(),
         };
+        if let Some(m) = method {
+            // `canvas.getContext("2d")` is a part of the canvas.
+            if m.property.name == "getContext" {
+                self.eval_args(frame, &c.arguments);
+                let parts: BTreeSet<D> = receiver
+                    .iter()
+                    .map(|r| {
+                        let p = self.part(*r, "context", false, &Ty::default());
+                        self.data[p].context = true;
+                        p
+                    })
+                    .collect();
+                return Val::Data(parts);
+            }
+            // Any method called on a context draws on its canvas.
+            if receiver.iter().any(|r| self.data[*r].context) {
+                let args = self.eval_args(frame, &c.arguments);
+                let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+                self.mutate(frame, receiver.clone(), written);
+                return Val::Unknown;
+            }
+        }
         let args = self.eval_args(frame, &c.arguments);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));
         let result = self.fresh(frame, c.span.start, deps);
+        let callee_name = match &c.callee {
+            Expression::Identifier(id) => Some(id.name.to_string()),
+            Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+            _ => None,
+        };
+        if let Some(n) = callee_name {
+            self.data[result]
+                .hint
+                .get_or_insert_with(|| format!("{n}()"));
+        }
         // A callback passed to it runs here: an array method hands it the elements, anything
         // else the call's own result (`canvas.toBlob((blob) => …)`).
         let elementwise =
@@ -1459,13 +1725,27 @@ impl<'a> Run<'_, 'a> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let idx = self.ws.files.iter().position(|f| f.rel == rel)?;
+            let f = &self.ws.files[idx];
+            // Match the declaration's end first (it names anonymous functions too), then its name.
+            let by_end = d.end.and_then(|end| {
+                let mut hits = f
+                    .fns
+                    .iter()
+                    .filter(|(_, def)| utf16_offset(f.text, def.span_end()) == end);
+                let hit = hits.next().map(|(k, _)| k.clone());
+                if hits.next().is_some() { None } else { hit }
+            });
             let suffix = format!(".{}", d.name);
-            let mut names = self.ws.files[idx]
-                .fns
-                .keys()
-                .filter(|k| **k == d.name || k.ends_with(&suffix));
-            let name = names.next()?.clone();
-            if names.next().is_some() || found.replace(Val::Func(idx, name)).is_some() {
+            let by_name = || {
+                let mut names = f
+                    .fns
+                    .keys()
+                    .filter(|k| **k == d.name || k.ends_with(&suffix));
+                let name = names.next()?.clone();
+                names.next().is_none().then_some(name)
+            };
+            let name = by_end.or_else(by_name)?;
+            if found.replace(Val::Func(idx, name)).is_some() {
                 return None;
             }
         }
@@ -1475,6 +1755,14 @@ impl<'a> Run<'_, 'a> {
     /// Enters a function. A function of another box is an exchange (Rule 1); a closure of
     /// this box runs inline and its effects stay in this box.
     fn invoke(&mut self, frame: &mut Frame, t: Target<'a>, args: Vec<Val>) -> Val {
+        let at = self.call_at.take().unwrap_or((frame.file, u32::MAX));
+        self.sites.push(at);
+        let out = self.enter(frame, t, args);
+        self.sites.pop();
+        out
+    }
+
+    fn enter(&mut self, frame: &mut Frame, t: Target<'a>, args: Vec<Val>) -> Val {
         let inline = t.box_id == frame.box_id;
         if inline && self.inline_depth >= MAX_INLINE {
             return Val::Unknown;
@@ -1519,6 +1807,17 @@ impl<'a> Run<'_, 'a> {
             frame.inset.extend(callee.inset);
             frame.delivered.extend(callee.delivered);
             return result;
+        }
+        let fn_name = t
+            .box_id
+            .rsplit_once(['#', '.'])
+            .map_or(t.box_id.as_str(), |(_, n)| n);
+        for d in result.data() {
+            if self.data[d].name.is_none() {
+                self.data[d]
+                    .hint
+                    .get_or_insert_with(|| format!("{fn_name}()"));
+            }
         }
         let mut got = result.data();
         // An update is part of the result for every caller that passed the datum in (Rule 5.4).
@@ -1579,18 +1878,31 @@ impl<'a> Run<'_, 'a> {
 
     // ----- writing the trace -----
 
-    fn label(&self, d: D) -> String {
+    fn base_label(&self, d: D) -> String {
         let datum = &self.data[d];
-        let base = datum
+        datum
             .name
             .clone()
             .or_else(|| datum.literal.clone())
-            .unwrap_or_else(|| "?".into());
-        if datum.optional {
+            .or_else(|| datum.hint.clone())
+            .unwrap_or_else(|| "_".into())
+    }
+
+    fn label(&self, d: D) -> String {
+        let base = self.base_label(d);
+        if self.data[d].optional {
             format!("{base}?")
         } else {
             base
         }
+    }
+
+    /// A label where the trace needs one word: whitespace becomes `_`.
+    fn word(&self, d: D) -> String {
+        self.base_label(d)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_")
     }
 
     fn set(&self, ds: &BTreeSet<D>) -> String {
@@ -1681,6 +1993,7 @@ impl<'a> Run<'_, 'a> {
             todo.push(*d);
             todo.extend(from);
         }
+        todo.extend(&self.sink_inputs);
         let mut made_from: HashMap<D, Vec<D>> = HashMap::new();
         for ((_, d), from) in self.updates.iter().chain(&self.store_updates) {
             made_from.entry(*d).or_default().extend(from);
@@ -1699,11 +2012,13 @@ impl<'a> Run<'_, 'a> {
                 todo.extend(from);
             }
         }
+        let keep_all = std::env::var_os("FLOWMAP_NO_SLICE").is_some();
+        // An exchange is on the slice when what it gets back is.
         let carries = |x: &Exchange| {
-            x.given
-                .iter()
-                .chain(&x.got)
-                .any(|d| lin.contains(d) && !self.called.contains(d))
+            keep_all
+                || x.got
+                    .iter()
+                    .any(|d| lin.contains(d) && !self.called.contains(d))
         };
         let mut kept: Vec<bool> = self
             .exchanges
@@ -1734,7 +2049,8 @@ impl<'a> Run<'_, 'a> {
             }
             let mut changed = false;
             for (i, x) in self.exchanges.iter().enumerate() {
-                if !kept[i] && busy.contains(&x.answerer) {
+                // Only a call that gets nothing back is kept for its effects alone.
+                if !kept[i] && x.got.is_empty() && busy.contains(&x.answerer) {
                     kept[i] = true;
                     changed = true;
                 }
@@ -1750,9 +2066,15 @@ impl<'a> Run<'_, 'a> {
     fn balance(&self, kept: &[bool]) -> BTreeSet<(String, String)> {
         let mut ins: BTreeMap<&str, BTreeSet<D>> = BTreeMap::new();
         let mut outs: BTreeMap<&str, BTreeSet<D>> = BTreeMap::new();
-        for (x, _) in self.exchanges.iter().zip(kept).filter(|(_, k)| **k) {
+        // In comes from every exchange, so slicing never makes a gap; Out only from kept ones.
+        for x in &self.exchanges {
             ins.entry(&x.answerer).or_default().extend(&x.given);
             ins.entry(&x.asker).or_default().extend(&x.got);
+        }
+        if let Some((b, given)) = &self.setup_given {
+            ins.entry(b).or_default().extend(given);
+        }
+        for (x, _) in self.exchanges.iter().zip(kept).filter(|(_, k)| **k) {
             outs.entry(&x.asker).or_default().extend(&x.given);
             outs.entry(&x.answerer).or_default().extend(&x.got);
         }
@@ -1924,11 +2246,7 @@ impl<'a> Run<'_, 'a> {
         for d in &shown {
             let datum = &self.data[*d];
             if let Some((parent, _)) = datum.part_of {
-                lines.push(format!(
-                    "part {} of {}",
-                    self.label(*d).trim_end_matches('?'),
-                    self.label(parent).trim_end_matches('?')
-                ));
+                lines.push(format!("part {} of {}", self.word(*d), self.word(parent)));
             }
             let Some(name) = &datum.name else { continue };
             if level == Level::Function && datum.locals.iter().any(|(_, l)| l != name) {

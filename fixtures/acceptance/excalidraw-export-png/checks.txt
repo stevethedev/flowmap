@@ -1,0 +1,43 @@
+# Acceptance checks for excalidraw "Export as PNG" (spec: Acceptance).
+# Corpus: excalidraw at commit 4372494d, packages/excalidraw, dependencies installed
+# with `pnpm install --ignore-scripts` (Tier 2 needs them for literal constants).
+#
+#   [tier1] / [tier2]   checks below apply to that tier's run
+#   line <fact>         this exact line is in the trace
+#   edge <from> -> <to> some exchange runs from box <from> to box <to>
+#   starts <text>       some line starts with <text>
+#   forbid <text>       no box id contains <text>
+#   gaps-only <kinds>   every gap is one of these, written "<kind> <file:line>"
+
+[tier1]
+line actor User : dom-event onClick components/ImageExportDialog.tsx:438
+line exchange actor:User -> components/ImageExportDialog.tsx#ImageExportModal : {Click} -> ∅
+line gap components/ImageExportDialog.tsx#ImageExportModal : unresolved-call onExportImage components/ImageExportDialog.tsx:439
+gaps-only unresolved-call components/ImageExportDialog.tsx:439
+forbid exportToSvg
+forbid exportToBlob
+forbid copyBlobToClipboardAsPng
+
+[tier2]
+# Check 1: the path from the click to the saved file
+line actor User : dom-event onClick components/ImageExportDialog.tsx:438
+line exchange actor:User -> components/ImageExportDialog.tsx#ImageExportModal : {Click} -> {blob}
+edge components/ImageExportDialog.tsx#ImageExportModal -> data/index.ts#prepareElementsForExport
+line exchange components/ImageExportDialog.tsx#ImageExportModal -> components/App.tsx#App.onExportImage : {EXPORT_IMAGE_TYPES.png, exportedElements, exportingFrame} -> {blob}
+line exchange components/App.tsx#App.onExportImage -> components/App.tsx#App.getName : ∅ -> {name}
+line exchange components/App.tsx#App.onExportImage -> data/index.ts#exportCanvas : {EXPORT_IMAGE_TYPES.png, exportedElements, exportingFrame, files, fontResolvers, name, state} -> {blob, fileHandle}
+line exchange data/index.ts#exportCanvas -> scene/export.ts#exportScene : {config, exportedElements, files, state, type} -> {canvas}
+line exchange scene/export.ts#exportScene -> scene/export.ts#exportToCanvas : {config, exportedElements, files, state, type} -> {canvas}
+edge scene/export.ts#exportToCanvas -> renderer/staticScene.ts#renderStaticScene
+line exchange data/index.ts#exportCanvas -> data/blob.ts#canvasToBlob : {canvas} -> {blob}
+line exchange data/index.ts#exportCanvas -> data/image.ts#encodePngMetadata : {blob, metadata} -> {blob}
+line exchange data/index.ts#exportCanvas -> data/filesystem.ts#fileSave : {blob, description, extension, mimeTypes, name} -> {blob, fileHandle}
+line annotate data/blob.ts#canvasToBlob : creates {blob} from {canvas}
+line annotate data/filesystem.ts#fileSave : delivers {blob}
+starts annotate renderer/staticScene.ts#renderStaticScene : updates {canvas} from 
+# Check 2: branches not taken for PNG
+forbid exportToSvg
+forbid exportToBlob
+forbid copyBlobToClipboardAsPng
+# Check 3: balance holds everywhere; the one gap is a real computed call
+gaps-only dynamic-dispatch data/restore.ts:1321

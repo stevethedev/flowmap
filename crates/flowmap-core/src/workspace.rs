@@ -81,6 +81,14 @@ pub enum FnDef<'a> {
 }
 
 impl<'a> FnDef<'a> {
+    /// Byte offset where the function ends.
+    pub fn span_end(&self) -> usize {
+        match self {
+            FnDef::Func(f) => f.span.end as usize,
+            FnDef::Arrow(a) => a.span.end as usize,
+        }
+    }
+
     pub fn params(&self) -> &'a FormalParameters<'a> {
         match self {
             FnDef::Func(f) => &f.params,
@@ -279,6 +287,17 @@ fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
         {
             file.fns
                 .insert(format!("{}.{}", id.name, k.name), FnDef::Func(&m.value));
+        }
+        // `onExportImage = async (...) => {}`: a class property holding a function is a method.
+        if let ClassElement::PropertyDefinition(p) = el
+            && let PropertyKey::StaticIdentifier(k) = &p.key
+        {
+            let def = match &p.value {
+                Some(Expression::ArrowFunctionExpression(a)) => FnDef::Arrow(a),
+                Some(Expression::FunctionExpression(f)) if f.body.is_some() => FnDef::Func(f),
+                _ => continue,
+            };
+            file.fns.insert(format!("{}.{}", id.name, k.name), def);
         }
     }
 }

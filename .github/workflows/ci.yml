@@ -44,6 +44,32 @@ jobs:
         working-directory: sidecar
       - run: node scripts/check-fixtures.mjs
 
+  acceptance:
+    name: Acceptance (excalidraw Export as PNG)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+        working-directory: sidecar
+      # The corpus is fetched at a pinned commit and never run: dependencies are installed
+      # without scripts, only so Tier 2 can read their declarations.
+      - name: Fetch excalidraw
+        run: |
+          git init -q "$RUNNER_TEMP/excalidraw"
+          cd "$RUNNER_TEMP/excalidraw"
+          git -c core.hooksPath=/dev/null fetch -q --depth 1 https://github.com/excalidraw/excalidraw 4372494df0805507ec302026cdc69ae76b9304dc
+          git -c core.hooksPath=/dev/null checkout -q FETCH_HEAD
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts
+      - run: cargo test -p flowmap-core --release --locked --test acceptance
+        env:
+          FLOWMAP_EXCALIDRAW: ${{ runner.temp }}/excalidraw
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest

@@ -45,6 +45,7 @@ cargo run -p flowmap-cli -- analyze fixtures/exchanges/basic/src --entry fixture
   --tsconfig fixtures/exchanges/basic/tsconfig.json   # Tier 2 by default; --tier 1 for oxc only
 (cd sidecar && npm ci --ignore-scripts)          # installs the pinned native tsc that Tier 2 tests need
 node scripts/check-fixtures.mjs                  # fixtures typecheck with TS 7.1
+FLOWMAP_EXCALIDRAW=/path/to/excalidraw cargo test -p flowmap-core --release --test acceptance  # skips if unset
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -81,7 +82,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 5. Rules 6 and 7 (actors, delivery, JSX, hooks, callback props): **done** in the Tier 1 walk.
    Tier 2 via native tsc: **done** for callback props typed by declaration (`tier2/typed-callback-prop`).
 6. Rules 8–10 (slicing, gaps, closed boxes). **Done**: all fixtures pass; `fixtures/PENDING` is empty.
-7. Acceptance on excalidraw: run the three checks, review differences from the prototype, then bless the full trace.
+7. Acceptance on excalidraw: **done**. `fixtures/acceptance/excalidraw-export-png/checks.txt` holds the three checks
+   (required lines and edges, forbidden boxes, allowed gaps), not a full golden: the trace still carries
+   propagation noise (`updates {frameRendering} from ∅` on ancestors) that is not settled yet.
+   Tier 2 needs excalidraw's dependencies (`pnpm install --ignore-scripts`): without them the literal type of
+   `EXPORT_IMAGE_TYPES.png` is unknown and the SVG branch stays in the slice.
+8. Tauri app shell (`crates/flowmap-app`).
 
 ## Working style
 
