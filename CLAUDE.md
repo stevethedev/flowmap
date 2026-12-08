@@ -48,7 +48,8 @@ cargo run -p flowmap-cli -- analyze fixtures/exchanges/basic/src --entry fixture
 node scripts/check-fixtures.mjs                  # fixtures typecheck with TS 7.1
 FLOWMAP_EXCALIDRAW=/path/to/excalidraw cargo test -p flowmap-core --release --test acceptance  # skips if unset
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # needs ui/dist built
-(cd crates/flowmap-app/ui && npm ci --ignore-scripts && npm run tauri dev)  # the app; add `-- -- <folder>` to open one
+(cd crates/flowmap-app/ui && npm ci --ignore-scripts)  # the app's JS deps
+(cd crates/flowmap-app && ./ui/node_modules/.bin/tauri dev)  # the app; run beside tauri.conf.json; add `-- -- <folder>` to open one
 ```
 
 ## Decisions
