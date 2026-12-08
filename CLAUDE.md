@@ -80,7 +80,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 4. Rules 3 and 5 (stores, mutation through callees). **Done.**
 5. Rules 6 and 7 (actors, delivery, JSX, hooks, callback props): **done** in the Tier 1 walk.
    Tier 2 via native tsc: **done** for callback props typed by declaration (`tier2/typed-callback-prop`).
-6. Rules 8–10 (slicing, gaps, closed boxes).
+6. Rules 8–10 (slicing, gaps, closed boxes). **Done**: all fixtures pass; `fixtures/PENDING` is empty.
 7. Acceptance on excalidraw: run the three checks, review differences from the prototype, then bless the full trace.
 
 ## Working style

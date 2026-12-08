@@ -117,9 +117,6 @@ impl std::error::Error for AnalyzeError {}
 /// (Tier 2 only), framework rules, function summaries, use-case slicing, then exchanges,
 /// identity, annotations and balance. Each stage lands with the fixtures that test it.
 pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, AnalyzeError> {
-    if opts.level != Level::Function {
-        return Err(AnalyzeError::NotImplemented("closed boxes (Rule 10)"));
-    }
     let sources = workspace::Sources::load(src)?;
     let allocs: Vec<oxc_allocator::Allocator> =
         sources.texts.iter().map(|_| Default::default()).collect();
@@ -142,5 +139,5 @@ pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, Analy
         }
     };
     let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
-    flow::run(&ws, entry, &root, tsgo.as_mut())
+    flow::run(&ws, entry, &root, tsgo.as_mut(), opts.level)
 }

@@ -13,7 +13,7 @@ use std::path::Path;
 use crate::trace::{EMPTY_SET, Trace};
 use crate::tsgo::{Tsgo, utf16_offset};
 use crate::workspace::{FnDef, MUTATORS, WRAPPERS, Workspace};
-use crate::{AnalyzeError, Entry};
+use crate::{AnalyzeError, Entry, Level};
 
 type D = usize;
 
@@ -126,6 +126,10 @@ struct Datum {
     locals: Vec<(String, String)>,
     /// The store box holding it, for store data and their parts (Rule 3).
     store: Option<String>,
+    /// The constant value of a literal, for slicing (Rule 8.2).
+    constant: Option<String>,
+    /// The result of a call no tier could resolve: nothing created it (Rule 9.3).
+    opaque: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,7 +247,8 @@ struct Run<'w, 'a> {
     tsgo: Option<&'w mut Tsgo>,
     /// Data used as callees: functions, not data (Rule 1.2).
     called: BTreeSet<D>,
-    gaps: BTreeSet<String>,
+    /// `(box, kind and detail)`.
+    gaps: BTreeSet<(String, String)>,
     data: Vec<Datum>,
     intern: HashMap<Origin, D>,
     closures: Vec<Closure<'a>>,
@@ -269,6 +274,7 @@ pub fn run<'w>(
     entry: &Entry,
     root: &'w Path,
     tsgo: Option<&'w mut Tsgo>,
+    level: Level,
 ) -> Result<Trace, AnalyzeError> {
     let (file, def) = ws
         .find(&entry.entry)
@@ -364,7 +370,7 @@ pub fn run<'w>(
         i += 1;
         r.run_handler(&h);
     }
-    Ok(r.trace())
+    Ok(r.trace(level))
 }
 
 impl<'a> Run<'_, 'a> {
@@ -378,6 +384,12 @@ impl<'a> Run<'_, 'a> {
             ..Datum::default()
         });
         self.intern.insert(origin, d);
+        d
+    }
+
+    fn opaque(&mut self, frame: &Frame, start: u32) -> D {
+        let d = self.datum(Origin::Site(frame.file, start));
+        self.data[d].opaque = true;
         d
     }
 
@@ -701,11 +713,53 @@ impl<'a> Run<'_, 'a> {
                     self.exec(frame, s);
                 }
             }
-            Statement::IfStatement(i) => {
-                self.eval(frame, &i.test);
-                self.exec(frame, &i.consequent);
-                if let Some(alt) = &i.alternate {
-                    self.exec(frame, alt);
+            // A branch that constants rule out is pruned (Rule 8.2).
+            Statement::IfStatement(i) => match self.decide(frame, &i.test) {
+                Some(true) => self.exec(frame, &i.consequent),
+                Some(false) => {
+                    if let Some(alt) = &i.alternate {
+                        self.exec(frame, alt);
+                    }
+                }
+                None => {
+                    self.eval(frame, &i.test);
+                    self.exec(frame, &i.consequent);
+                    if let Some(alt) = &i.alternate {
+                        self.exec(frame, alt);
+                    }
+                }
+            },
+            Statement::SwitchStatement(sw) => {
+                let value = self.constant(frame, &sw.discriminant);
+                if value.is_none() {
+                    self.eval(frame, &sw.discriminant);
+                }
+                let mut running = false;
+                for case in &sw.cases {
+                    let matches = match (&value, &case.test) {
+                        (None, _) => true,
+                        (Some(_), None) => {
+                            !running
+                                && !sw.cases.iter().any(|c| {
+                                    c.test.as_ref().and_then(|t| self.constant(frame, t)) == value
+                                })
+                        }
+                        (Some(v), Some(t)) => self.constant(frame, t).as_ref() == Some(v),
+                    };
+                    running |= matches;
+                    if !running {
+                        continue;
+                    }
+                    for s in &case.consequent {
+                        if matches!(s, Statement::BreakStatement(_)) && value.is_some() {
+                            running = false;
+                            break;
+                        }
+                        self.exec(frame, s);
+                    }
+                    if value.is_none() {
+                        running = false;
+                    }
                 }
             }
             Statement::ForOfStatement(f) => {
@@ -787,7 +841,60 @@ impl<'a> Run<'_, 'a> {
         let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
         let d = self.fresh(frame, span.start, BTreeSet::new());
         self.data[d].literal.get_or_insert_with(|| text.to_string());
+        let unquoted = text
+            .strip_prefix(['"', '\'', '`'])
+            .and_then(|t| t.strip_suffix(['"', '\'', '`']))
+            .unwrap_or(text);
+        self.data[d]
+            .constant
+            .get_or_insert_with(|| unquoted.to_string());
         Val::one(d)
+    }
+
+    /// The constant value of `e`, when the forward pass knows it (Rule 8.2).
+    fn constant(&self, frame: &Frame, e: &Expression) -> Option<String> {
+        match e {
+            Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+            Expression::NumericLiteral(n) => Some(n.value.to_string()),
+            Expression::BooleanLiteral(b) => Some(b.value.to_string()),
+            Expression::NullLiteral(_) => Some("null".into()),
+            Expression::ParenthesizedExpression(p) => self.constant(frame, &p.expression),
+            Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
+                Some(Val::Data(ds)) if ds.len() == 1 => ds
+                    .iter()
+                    .next()
+                    .and_then(|d| self.data[*d].constant.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether constants decide `test`: `===`, `!==`, `==`, `!=`, `!`, literal booleans.
+    fn decide(&self, frame: &Frame, test: &Expression) -> Option<bool> {
+        match test {
+            Expression::BooleanLiteral(b) => Some(b.value),
+            Expression::ParenthesizedExpression(p) => self.decide(frame, &p.expression),
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+                self.decide(frame, &u.argument).map(|b| !b)
+            }
+            Expression::BinaryExpression(b) => {
+                let eq = match b.operator {
+                    BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
+                    BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
+                    _ => return None,
+                };
+                let l = self.constant(frame, &b.left)?;
+                let r = self.constant(frame, &b.right)?;
+                Some((l == r) == eq)
+            }
+            Expression::Identifier(_) => match self.constant(frame, test)?.as_str() {
+                "true" => Some(true),
+                "false" | "null" | "0" | "" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
@@ -923,6 +1030,13 @@ impl<'a> Run<'_, 'a> {
                 let mut deps = self.eval(frame, &b.left).data();
                 deps.extend(self.eval(frame, &b.right).data());
                 Val::one(self.fresh(frame, b.span.start, deps))
+            }
+            Expression::ConditionalExpression(c) if self.decide(frame, &c.test).is_some() => {
+                if self.decide(frame, &c.test) == Some(true) {
+                    self.eval(frame, &c.consequent)
+                } else {
+                    self.eval(frame, &c.alternate)
+                }
             }
             Expression::ConditionalExpression(c) => {
                 let mut deps = self.eval(frame, &c.test).data();
@@ -1217,11 +1331,31 @@ impl<'a> Run<'_, 'a> {
                 return self.invoke(frame, t, args);
             }
             let site = self.line_of(frame.file, id.span.start);
-            self.gaps.insert(format!(
-                "gap {} : unresolved-call {} {site}",
-                frame.box_id, id.name
+            self.gaps.insert((
+                frame.box_id.clone(),
+                format!("unresolved-call {} {site}", id.name),
             ));
-            return Val::Unknown;
+            // Its result is unknown, not made by anyone (Rule 9.3).
+            return Val::one(self.opaque(frame, c.span.start));
+        }
+        // A callee chosen at run time (Rule 9.4).
+        if let Expression::ComputedMemberExpression(m) = &c.callee
+            && !matches!(
+                m.expression,
+                Expression::StringLiteral(_) | Expression::NumericLiteral(_)
+            )
+        {
+            self.eval(frame, &m.object);
+            self.eval(frame, &m.expression);
+            self.eval_args(frame, &c.arguments);
+            let text = &self.ws.files[frame.file].text[c.span.start as usize..c.span.end as usize];
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let site = self.line_of(frame.file, c.span.start);
+            self.gaps.insert((
+                frame.box_id.clone(),
+                format!("dynamic-dispatch {site} {text}"),
+            ));
+            return Val::one(self.opaque(frame, c.span.start));
         }
         let callee: Option<Val> = match &c.callee {
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
@@ -1472,18 +1606,38 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// Dependencies of a creation, traced through locals to box-level data (Rule 4.1).
-    /// A loop element is traced to its collection unless it crosses an exchange in the use
-    /// case where the creation happened (Rule 4.4).
+    /// The box containing `b` at `level` (Rule 10.1): a file holds its functions and stores,
+    /// a folder its files. Actors stay themselves.
+    fn container(b: &str, level: Level) -> String {
+        if level == Level::Function || b.starts_with("actor:") {
+            return b.to_string();
+        }
+        let file = b.strip_prefix("store:").unwrap_or(b);
+        let file = file.split_once('#').map_or(file, |(f, _)| f);
+        match level {
+            Level::File => file.to_string(),
+            _ => match file.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/"),
+                None => "./".to_string(),
+            },
+        }
+    }
+
+    /// Dependencies of a creation, traced through data local to `cont` to box-level data
+    /// (Rule 4.1). A loop element is traced to its collection unless it crosses an exchange
+    /// in the use case where the creation happened (Rule 4.4).
+    #[allow(clippy::too_many_arguments)]
     fn resolve(
         &self,
         dep: D,
         owner: D,
+        cont: &str,
+        level: Level,
         ctx: &Shown,
         seen: &mut BTreeSet<D>,
         out: &mut BTreeSet<D>,
     ) {
-        if dep == owner || !seen.insert(dep) {
+        if dep == owner || !seen.insert(dep) || self.called.contains(&dep) {
             return;
         }
         let datum = &self.data[dep];
@@ -1491,27 +1645,166 @@ impl<'a> Run<'_, 'a> {
         if let Some((parent, true)) = datum.part_of
             && !ctx.by_case.get(case).is_some_and(|c| c.contains(&dep))
         {
-            return self.resolve(parent, owner, ctx, seen, out);
+            return self.resolve(parent, owner, cont, level, ctx, seen, out);
         }
         if datum.literal.is_some() && datum.name.is_none() {
             return;
         }
         let local = datum.part_of.is_none()
-            && datum.created_in == self.data[owner].created_in
+            && datum
+                .created_in
+                .as_deref()
+                .is_some_and(|b| Self::container(b, level) == cont)
             && !ctx.any.contains(&dep);
         if local {
             for d in datum.deps.clone() {
-                self.resolve(d, owner, ctx, seen, out);
+                self.resolve(d, owner, cont, level, ctx, seen, out);
             }
             return;
         }
         out.insert(dep);
     }
 
-    fn trace(&self) -> Trace {
+    /// Rule 8.4: the data on the lineage of the use cases' outputs (what actors get back,
+    /// deliveries, store writes), and which exchanges carry them or lead to a box that does.
+    fn lineage(&self) -> (BTreeSet<D>, Vec<bool>) {
+        let mut todo: Vec<D> = Vec::new();
+        for x in &self.exchanges {
+            if x.asker.starts_with("actor:") {
+                todo.extend(&x.got);
+            }
+        }
+        for ds in self.delivers.values() {
+            todo.extend(ds);
+        }
+        for ((_, d), from) in &self.store_updates {
+            todo.push(*d);
+            todo.extend(from);
+        }
+        let mut made_from: HashMap<D, Vec<D>> = HashMap::new();
+        for ((_, d), from) in self.updates.iter().chain(&self.store_updates) {
+            made_from.entry(*d).or_default().extend(from);
+        }
+        let mut lin = BTreeSet::new();
+        while let Some(d) = todo.pop() {
+            if !lin.insert(d) {
+                continue;
+            }
+            let datum = &self.data[d];
+            todo.extend(&datum.deps);
+            if let Some((parent, _)) = datum.part_of {
+                todo.push(parent);
+            }
+            if let Some(from) = made_from.get(&d) {
+                todo.extend(from);
+            }
+        }
+        let carries = |x: &Exchange| {
+            x.given
+                .iter()
+                .chain(&x.got)
+                .any(|d| lin.contains(d) && !self.called.contains(d))
+        };
+        let mut kept: Vec<bool> = self
+            .exchanges
+            .iter()
+            .map(|x| {
+                x.asker.starts_with("actor:")
+                    || (x.answerer.starts_with("store:") && !x.given.is_empty())
+                    || carries(x)
+            })
+            .collect();
+        // A call leading to a box that does kept work is kept too.
+        let mut busy: HashSet<String> = self.delivers.keys().cloned().collect();
+        for (d, datum) in self.data.iter().enumerate() {
+            if let Some(b) = &datum.created_in
+                && lin.contains(&d)
+            {
+                busy.insert(b.clone());
+            }
+        }
+        for (b, _) in self.updates.keys() {
+            busy.insert(b.clone());
+        }
+        loop {
+            for (i, x) in self.exchanges.iter().enumerate() {
+                if kept[i] {
+                    busy.insert(x.asker.clone());
+                }
+            }
+            let mut changed = false;
+            for (i, x) in self.exchanges.iter().enumerate() {
+                if !kept[i] && busy.contains(&x.answerer) {
+                    kept[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (lin, kept)
+    }
+
+    /// Rule 9.1: for each function box, Out ⊆ In ∪ Reads ∪ Creates ∪ Updates.
+    fn balance(&self, kept: &[bool]) -> BTreeSet<(String, String)> {
+        let mut ins: BTreeMap<&str, BTreeSet<D>> = BTreeMap::new();
+        let mut outs: BTreeMap<&str, BTreeSet<D>> = BTreeMap::new();
+        for (x, _) in self.exchanges.iter().zip(kept).filter(|(_, k)| **k) {
+            ins.entry(&x.answerer).or_default().extend(&x.given);
+            ins.entry(&x.asker).or_default().extend(&x.got);
+            outs.entry(&x.asker).or_default().extend(&x.given);
+            outs.entry(&x.answerer).or_default().extend(&x.got);
+        }
+        for (b, ds) in &self.delivers {
+            outs.entry(b).or_default().extend(ds);
+        }
+        let mut gaps = BTreeSet::new();
+        for (b, out) in &outs {
+            if b.starts_with("actor:") || b.starts_with("store:") {
+                continue;
+            }
+            let empty = BTreeSet::new();
+            let inset = ins.get(b).unwrap_or(&empty);
+            let reads = self.reads.get(*b).unwrap_or(&empty);
+            let covered = |d: D| {
+                let mut cur = Some(d);
+                while let Some(c) = cur {
+                    let datum = &self.data[c];
+                    if inset.contains(&c)
+                        || reads.contains(&c)
+                        || datum.created_in.as_deref() == Some(*b)
+                        || self.updates.contains_key(&(b.to_string(), c))
+                        || (datum.literal.is_some() && datum.name.is_none())
+                    {
+                        return true;
+                    }
+                    cur = datum.part_of.map(|(p, _)| p);
+                }
+                false
+            };
+            let missing: BTreeSet<D> = out
+                .iter()
+                .copied()
+                .filter(|d| !self.called.contains(d) && !covered(*d))
+                .collect();
+            if !missing.is_empty() {
+                gaps.insert((b.to_string(), format!("unbalanced {}", self.set(&missing))));
+            }
+        }
+        gaps
+    }
+
+    fn trace(&self, level: Level) -> Trace {
+        let c = |b: &str| Self::container(b, level);
+        let (lin, kept) = self.lineage();
         let mut lines = self.actors.clone();
         let mut ctx = Shown::default();
-        for x in &self.exchanges {
+        for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
+            let (asker, answerer) = (c(&x.asker), c(&x.answerer));
+            if asker == answerer {
+                continue;
+            }
             if ctx.by_case.len() <= x.case {
                 ctx.by_case.resize(x.case + 1, BTreeSet::new());
             }
@@ -1525,9 +1818,7 @@ impl<'a> Run<'_, 'a> {
                 ctx.any.insert(*d);
             }
             lines.push(format!(
-                "exchange {} -> {} : {} -> {}",
-                x.asker,
-                x.answerer,
+                "exchange {asker} -> {answerer} : {} -> {}",
                 self.set(&x.given),
                 self.set(&x.got)
             ));
@@ -1546,39 +1837,82 @@ impl<'a> Run<'_, 'a> {
         let mut shown: BTreeSet<D> = ctx.by_case.iter().flatten().copied().collect();
         for (d, datum) in self.data.iter().enumerate() {
             let Some(b) = &datum.created_in else { continue };
-            if !ctx.any.contains(&d) || datum.part_of.is_some() {
+            if !ctx.any.contains(&d)
+                || !lin.contains(&d)
+                || datum.part_of.is_some()
+                || datum.opaque
+                || self.called.contains(&d)
+                || (datum.literal.is_some() && datum.name.is_none())
+            {
                 continue;
             }
-            if datum.literal.is_some() && datum.name.is_none() {
-                continue;
+            let cont = c(b);
+            let mut deps = datum.deps.clone();
+            if level != Level::Function {
+                // Created and updated inside one closed box: one creation (Rule 10.4).
+                for ((ub, ud), from) in &self.updates {
+                    if *ud == d && c(ub) == cont {
+                        deps.extend(from);
+                    }
+                }
             }
             let mut from = BTreeSet::new();
             let mut seen = BTreeSet::new();
-            for dep in &datum.deps {
-                self.resolve(*dep, d, &ctx, &mut seen, &mut from);
+            for dep in &deps {
+                self.resolve(*dep, d, &cont, level, &ctx, &mut seen, &mut from);
             }
             shown.insert(d);
             shown.extend(&from);
-            let line = if from.is_empty() {
-                format!("annotate {b} : creates {}", self.set(&BTreeSet::from([d])))
+            let one = self.set(&BTreeSet::from([d]));
+            lines.push(if from.is_empty() {
+                format!("annotate {cont} : creates {one}")
             } else {
-                format!(
-                    "annotate {b} : creates {} from {}",
-                    self.set(&BTreeSet::from([d])),
-                    self.set(&from)
-                )
-            };
-            lines.push(line);
+                format!("annotate {cont} : creates {one} from {}", self.set(&from))
+            });
         }
+        let mut reads: BTreeMap<String, BTreeSet<D>> = BTreeMap::new();
         for (b, ds) in &self.reads {
+            let cont = c(b);
+            for d in ds {
+                let inside = self.data[*d].store.as_deref().is_some_and(|s| c(s) == cont);
+                if lin.contains(d) && !inside {
+                    reads.entry(cont.clone()).or_default().insert(*d);
+                }
+            }
+        }
+        for (b, ds) in &reads {
             shown.extend(ds);
             lines.push(format!("annotate {b} : reads {}", self.set(ds)));
         }
+        let mut delivers: BTreeMap<String, BTreeSet<D>> = BTreeMap::new();
         for (b, ds) in &self.delivers {
+            delivers.entry(c(b)).or_default().extend(ds);
+        }
+        for (b, ds) in &delivers {
             shown.extend(ds);
             lines.push(format!("annotate {b} : delivers {}", self.set(ds)));
         }
+        let mut updates: BTreeMap<(String, D), BTreeSet<D>> = BTreeMap::new();
         for ((b, d), from) in self.updates.iter().chain(&self.store_updates) {
+            let cont = c(b);
+            if !lin.contains(d) {
+                continue;
+            }
+            let created_here = self.data[*d].created_in.as_deref().map(&c) == Some(cont.clone());
+            if level != Level::Function && created_here {
+                continue;
+            }
+            let entry = updates.entry((cont.clone(), *d)).or_default();
+            if level == Level::Function {
+                entry.extend(from);
+            } else {
+                let mut seen = BTreeSet::new();
+                for f in from {
+                    self.resolve(*f, *d, &cont, level, &ctx, &mut seen, entry);
+                }
+            }
+        }
+        for ((b, d), from) in &updates {
             shown.insert(*d);
             shown.extend(from);
             lines.push(format!(
@@ -1597,7 +1931,7 @@ impl<'a> Run<'_, 'a> {
                 ));
             }
             let Some(name) = &datum.name else { continue };
-            if datum.locals.iter().any(|(_, l)| l != name) {
+            if level == Level::Function && datum.locals.iter().any(|(_, l)| l != name) {
                 let mut pairs: Vec<String> = datum
                     .locals
                     .iter()
@@ -1607,7 +1941,13 @@ impl<'a> Run<'_, 'a> {
                 lines.push(format!("name {name} : {}", pairs.join(" ")));
             }
         }
-        lines.extend(self.gaps.iter().cloned());
+        let gaps: BTreeSet<String> = self
+            .gaps
+            .iter()
+            .chain(&self.balance(&kept))
+            .map(|(b, rest)| format!("gap {} : {rest}", c(b)))
+            .collect();
+        lines.extend(gaps);
         let text = lines.join("\n");
         Trace::parse(&text)
             .expect("analyzer wrote an invalid trace line")

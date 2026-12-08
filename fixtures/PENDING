@@ -1,7 +1,3 @@
 # Goldens the analyzer does not pass yet. The harness expects each one to FAIL.
 # When one starts passing, the harness fails until you delete its line here.
 # Function-level goldens by fixture name; closed-box goldens as name@file or name@folder.
-gaps/dynamic-dispatch
-identity/rename@file
-mutation/through-callees@file
-slicing/constant-branch
