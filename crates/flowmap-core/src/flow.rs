@@ -301,8 +301,7 @@ pub fn run<'w>(
     entry: &Entry,
     root: &'w Path,
     tsgo: Option<&'w mut Tsgo>,
-    level: Level,
-) -> Result<Trace, AnalyzeError> {
+) -> Result<Model, AnalyzeError> {
     let (file, def) = ws
         .find(&entry.entry)
         .ok_or(AnalyzeError::EntryNotFound(entry.entry.clone()))?;
@@ -411,7 +410,19 @@ pub fn run<'w>(
         i += 1;
         r.run_handler(&h);
     }
-    Ok(r.trace(level))
+    Ok(Model {
+        called: r.called,
+        gaps: r.gaps,
+        data: r.data,
+        exchanges: r.exchanges,
+        actors: r.actors,
+        sink_inputs: r.sink_inputs,
+        setup_given: r.setup_given,
+        reads: r.reads,
+        updates: r.updates,
+        store_updates: r.store_updates,
+        delivers: r.delivers,
+    })
 }
 
 impl<'a> Run<'_, 'a> {
@@ -1895,6 +1906,49 @@ impl<'a> Run<'_, 'a> {
         let got = frame.delivered.clone();
         self.exchange("actor:User", &t.box_id, BTreeSet::from([ev]), got);
     }
+}
+
+/// What a run found: the exchanges, data and annotations of the use case, before any box
+/// is closed. `trace` writes it for one view, so a view never re-runs the analysis (Rule 10).
+pub struct Model {
+    called: BTreeSet<D>,
+    gaps: BTreeSet<(String, String)>,
+    data: Vec<Datum>,
+    exchanges: Vec<Exchange>,
+    actors: Vec<String>,
+    sink_inputs: BTreeSet<D>,
+    setup_given: Option<(String, BTreeSet<D>)>,
+    reads: BTreeMap<String, BTreeSet<D>>,
+    updates: BTreeMap<(String, D), BTreeSet<D>>,
+    store_updates: BTreeMap<(String, D), BTreeSet<D>>,
+    delivers: BTreeMap<String, BTreeSet<D>>,
+}
+
+/// Maps a box to the box that shows it: itself when open, else its nearest closed ancestor.
+pub type Fold<'f> = &'f dyn Fn(&str) -> String;
+
+/// The box containing `b` at `level` (Rule 10.1): a file holds its functions and stores,
+/// a folder its files. Actors stay themselves.
+pub fn container(b: &str, level: Level) -> String {
+    if level == Level::Function || b.starts_with("actor:") {
+        return b.to_string();
+    }
+    let file = b.strip_prefix("store:").unwrap_or(b);
+    let file = file.split_once('#').map_or(file, |(f, _)| f);
+    match level {
+        Level::File => file.to_string(),
+        _ => match file.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/"),
+            None => "./".to_string(),
+        },
+    }
+}
+
+impl Model {
+    /// The trace at one of the fixed levels.
+    pub fn trace_at(&self, level: Level) -> Trace {
+        self.trace(&|b: &str| container(b, level))
+    }
 
     // ----- writing the trace -----
 
@@ -1938,23 +1992,6 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// The box containing `b` at `level` (Rule 10.1): a file holds its functions and stores,
-    /// a folder its files. Actors stay themselves.
-    fn container(b: &str, level: Level) -> String {
-        if level == Level::Function || b.starts_with("actor:") {
-            return b.to_string();
-        }
-        let file = b.strip_prefix("store:").unwrap_or(b);
-        let file = file.split_once('#').map_or(file, |(f, _)| f);
-        match level {
-            Level::File => file.to_string(),
-            _ => match file.rsplit_once('/') {
-                Some((dir, _)) => format!("{dir}/"),
-                None => "./".to_string(),
-            },
-        }
-    }
-
     /// Dependencies of a creation, traced through data local to `cont` to box-level data
     /// (Rule 4.1). A loop element is traced to its collection unless it crosses an exchange
     /// in the use case where the creation happened (Rule 4.4).
@@ -1964,7 +2001,7 @@ impl<'a> Run<'_, 'a> {
         dep: D,
         owner: D,
         cont: &str,
-        level: Level,
+        fold: Fold,
         ctx: &Shown,
         seen: &mut BTreeSet<D>,
         out: &mut BTreeSet<D>,
@@ -1977,20 +2014,17 @@ impl<'a> Run<'_, 'a> {
         if let Some((parent, true)) = datum.part_of
             && !ctx.by_case.get(case).is_some_and(|c| c.contains(&dep))
         {
-            return self.resolve(parent, owner, cont, level, ctx, seen, out);
+            return self.resolve(parent, owner, cont, fold, ctx, seen, out);
         }
         if datum.literal.is_some() && datum.name.is_none() {
             return;
         }
         let local = datum.part_of.is_none()
-            && datum
-                .created_in
-                .as_deref()
-                .is_some_and(|b| Self::container(b, level) == cont)
+            && datum.created_in.as_deref().is_some_and(|b| fold(b) == cont)
             && !ctx.any.contains(&dep);
         if local {
             for d in datum.deps.clone() {
-                self.resolve(d, owner, cont, level, ctx, seen, out);
+                self.resolve(d, owner, cont, fold, ctx, seen, out);
             }
             return;
         }
@@ -2137,8 +2171,10 @@ impl<'a> Run<'_, 'a> {
         gaps
     }
 
-    fn trace(&self, level: Level) -> Trace {
-        let c = |b: &str| Self::container(b, level);
+    /// The trace with every box shown as `fold` maps it. A box that maps to itself is open
+    /// (function level); others are closed into their container (Rule 10).
+    pub fn trace(&self, fold: Fold) -> Trace {
+        let c = |b: &str| fold(b);
         let (lin, kept) = self.lineage();
         let mut lines = self.actors.clone();
         let mut ctx = Shown::default();
@@ -2190,7 +2226,7 @@ impl<'a> Run<'_, 'a> {
             }
             let cont = c(b);
             let mut deps = datum.deps.clone();
-            if level != Level::Function {
+            if cont != *b {
                 // Created and updated inside one closed box: one creation (Rule 10.4).
                 for ((ub, ud), from) in &self.updates {
                     if *ud == d && c(ub) == cont {
@@ -2201,7 +2237,7 @@ impl<'a> Run<'_, 'a> {
             let mut from = BTreeSet::new();
             let mut seen = BTreeSet::new();
             for dep in &deps {
-                self.resolve(*dep, d, &cont, level, &ctx, &mut seen, &mut from);
+                self.resolve(*dep, d, &cont, fold, &ctx, &mut seen, &mut from);
             }
             shown.insert(d);
             shown.extend(&from);
@@ -2241,16 +2277,16 @@ impl<'a> Run<'_, 'a> {
                 continue;
             }
             let created_here = self.data[*d].created_in.as_deref().map(&c) == Some(cont.clone());
-            if level != Level::Function && created_here {
+            if cont != *b && created_here {
                 continue;
             }
             let entry = updates.entry((cont.clone(), *d)).or_default();
-            if level == Level::Function {
+            if cont == *b {
                 entry.extend(from);
             } else {
                 let mut seen = BTreeSet::new();
                 for f in from {
-                    self.resolve(*f, *d, &cont, level, &ctx, &mut seen, entry);
+                    self.resolve(*f, *d, &cont, fold, &ctx, &mut seen, entry);
                 }
             }
         }
@@ -2269,12 +2305,10 @@ impl<'a> Run<'_, 'a> {
                 lines.push(format!("part {} of {}", self.word(*d), self.word(parent)));
             }
             let Some(name) = &datum.name else { continue };
-            if level == Level::Function && datum.locals.iter().any(|(_, l)| l != name) {
-                let mut pairs: Vec<String> = datum
-                    .locals
-                    .iter()
-                    .map(|(b, l)| format!("{b}={l}"))
-                    .collect();
+            // Local names are shown only for open boxes (Rule 2.7).
+            let open: Vec<_> = datum.locals.iter().filter(|(b, _)| c(b) == **b).collect();
+            if open.iter().any(|(_, l)| l != name) {
+                let mut pairs: Vec<String> = open.iter().map(|(b, l)| format!("{b}={l}")).collect();
                 pairs.sort();
                 lines.push(format!("name {name} : {}", pairs.join(" ")));
             }

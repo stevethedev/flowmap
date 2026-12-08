@@ -5,3 +5,5 @@ node_modules/
 .idea/workspace.xml
 .idea/usage.statistics.xml
 .idea/shelf/
+/crates/flowmap-app/gen/
+/crates/flowmap-app/ui/dist/

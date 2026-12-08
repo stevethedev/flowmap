@@ -24,21 +24,22 @@ zoomable **data flow diagram** (DFD). It is not a dependency graph and not a seq
 ## Layout
 
 ```
-crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk)
-crates/flowmap-cli    `flowmap` command: analyze, check-trace, fmt-trace
+crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk), view.rs (views)
+crates/flowmap-cli    `flowmap` command: analyze (--open <box> prints a view as JSON), check-trace, fmt-trace
+crates/flowmap-app    Tauri shell; ui/ is the webview (React Flow, ELK in a worker). Not a default member:
+                      it embeds ui/dist, so build the UI first
 fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace
 fixtures/PENDING      fixtures expected to fail; delete a line when its fixture passes
 sidecar/              dev-only npm package: pins TypeScript 7.1 (fixture typecheck, and the native tsc for Tier 2 tests)
 scripts/              check-fixtures.mjs
 ```
 
-Planned, not yet created: `crates/flowmap-app` (thin Tauri shell; ELK.js layout in a web worker, React Flow,
-tauri-specta JSON IPC, SQLite cache).
+Planned: tauri-specta types, SQLite cache, live updates.
 
 ## Commands
 
 ```sh
-cargo test --workspace                           # unit tests + fixture harness
+cargo test                                       # unit tests + fixture harness (core and CLI)
 FLOWMAP_FIXTURE=identity/rename cargo test --test fixtures -- --nocapture
 FLOWMAP_BLESS=1 cargo test --test fixtures       # rewrite goldens from analyzer output; review the diff
 cargo run -p flowmap-cli -- analyze fixtures/exchanges/basic/src --entry fixtures/exchanges/basic/entry.json \
@@ -46,7 +47,8 @@ cargo run -p flowmap-cli -- analyze fixtures/exchanges/basic/src --entry fixture
 (cd sidecar && npm ci --ignore-scripts)          # installs the pinned native tsc that Tier 2 tests need
 node scripts/check-fixtures.mjs                  # fixtures typecheck with TS 7.1
 FLOWMAP_EXCALIDRAW=/path/to/excalidraw cargo test -p flowmap-core --release --test acceptance  # skips if unset
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # needs ui/dist built
+(cd crates/flowmap-app/ui && npm ci --ignore-scripts && npm run tauri dev)  # the app; add `-- -- <folder>` to open one
 ```
 
 ## Decisions
@@ -87,7 +89,16 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
    propagation noise (`updates {frameRendering} from ∅` on ancestors) that is not settled yet.
    Tier 2 needs excalidraw's dependencies (`pnpm install --ignore-scripts`): without them the literal type of
    `EXPORT_IMAGE_TYPES.png` is unknown and the SVG branch stays in the slice.
-8. Tauri app shell (`crates/flowmap-app`).
+8. Tauri app shell (`crates/flowmap-app`): **first version done**.
+   - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
+     (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.
+   - Shell: commands `startup`, `open_project` (native picker in Rust), `analyze`, `toggle`, `datum_path`; they take
+     use-case and box ids, never paths. Use cases come from `.flowmap/use-cases.toml`; every path in it must stay
+     inside the project.
+   - Webview (`ui/`): Vite, React, React Flow, ELK in a worker. Types are hand-written in `ui/src/types.ts`
+     (tauri-specta not added yet).
+   - Not yet: bundling tsc as `externalBin` (the app finds `sidecar/`'s tsc), live updates, persistence, exports.
+   - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
 
 ## Working style
 

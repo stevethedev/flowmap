@@ -1,0 +1,166 @@
+// Layered layout with nested boxes (design: Web worker). ELK runs in its own worker so a
+// large view never blocks the window.
+import ELK, { type ElkExtendedEdge, type ElkNode } from "elkjs/lib/elk-api.js";
+import workerUrl from "elkjs/lib/elk-worker.min.js?url";
+import type { Note, View, VisibleBox } from "./types";
+
+const elk = new ELK({ workerUrl });
+const ROOT = "__root";
+
+export const EMPTY = "∅";
+
+/** `{a, b, c, +4}`: at most `max` items, then how many more. */
+export function fmtSet(items: string[], max = 3): string {
+  if (items.length === 0) return EMPTY;
+  const shown = items.slice(0, max);
+  const more = items.length - shown.length;
+  return `{${shown.join(", ")}${more > 0 ? `, +${more}` : ""}}`;
+}
+
+export function noteText(n: Note): string {
+  const base = `${n.verb} ${fmtSet(n.data)}`;
+  return n.from.length > 0 ? `${base} from ${fmtSet(n.from)}` : base;
+}
+
+const MONO = 7.3; // px per character, 12px monospace
+const TEXT = 7.6; // px per character, 14px UI font
+const PAD = 14;
+const HEADER = 40; // an open box's title bar
+const MAX_W = 340;
+
+function width(chars: number, per: number): number {
+  return Math.min(MAX_W, Math.ceil(chars * per) + PAD * 2);
+}
+
+/** At most this many annotations draw in a box; the inspector lists them all. */
+export const MAX_NOTES = 4;
+const ORDER = { delivers: 0, updates: 1, creates: 2, reads: 3 };
+
+/** The annotations a box draws: deliveries first, then updates, creations, reads. */
+export function shownNotes(notes: Note[]): { shown: Note[]; more: number } {
+  const sorted = notes.slice().sort((a, b) => ORDER[a.verb] - ORDER[b.verb]);
+  return { shown: sorted.slice(0, MAX_NOTES), more: Math.max(0, notes.length - MAX_NOTES) };
+}
+
+/** How big a closed box or function draws: its title, then one line per annotation shown. */
+export function leafSize(b: VisibleBox, notes: Note[], gaps: number): { w: number; h: number } {
+  const { shown, more } = shownNotes(notes);
+  const lines = shown.map(noteText);
+  if (more > 0) lines.push(`+${more} more`);
+  const sub = b.kind === "function" || b.kind === "store" || b.kind === "actor" ? 0 : 1;
+  const w = Math.max(
+    width(b.label.length, TEXT) + (b.children > 0 ? 64 : 0),
+    ...lines.map((l) => width(l.length, MONO)),
+    b.kind === "actor" ? 110 : 150,
+  );
+  const h = 22 + PAD * 2 + sub * 18 + lines.length * 18 + Math.min(gaps, 2) * 18;
+  return { w, h };
+}
+
+export function edgeLabel(given: string[], got: string[]): [string, string] {
+  return [`Exchange ${fmtSet(given)}`, `For ${fmtSet(got)}`];
+}
+
+export interface Placed {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Positions for every visible box, each relative to the open box that holds it. */
+export async function layout(view: View): Promise<Map<string, Placed>> {
+  const byParent = new Map<string | null, VisibleBox[]>();
+  for (const b of view.boxes) {
+    const list = byParent.get(b.parent) ?? [];
+    list.push(b);
+    byParent.set(b.parent, list);
+  }
+  const notesOf = new Map<string, Note[]>();
+  for (const n of view.notes) notesOf.set(n.box, [...(notesOf.get(n.box) ?? []), n]);
+  const gapsOf = new Map<string, number>();
+  for (const g of view.gaps) gapsOf.set(g.box, (gapsOf.get(g.box) ?? 0) + 1);
+
+  // Each open box is laid out on its own, so long chains can wrap inside it. An exchange
+  // between boxes in different open boxes is laid out as an edge between the two boxes
+  // that hold them side by side; React Flow still draws it end to end.
+  const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
+  const ancestry = (id: string) => {
+    const out: string[] = [];
+    for (let cur: string | null | undefined = id; cur; cur = parentOf.get(cur)) out.unshift(cur);
+    return out;
+  };
+  const edgesIn = new Map<string, ElkExtendedEdge[]>();
+  const seen = new Set<string>();
+  for (const x of view.exchanges) {
+    const a = ancestry(x.asker);
+    const b = ancestry(x.answerer);
+    let i = 0;
+    while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    if (i >= a.length || i >= b.length) continue;
+    const container = i === 0 ? ROOT : a[i - 1];
+    const key = `${container} ${a[i]} ${b[i]}`;
+    const [l1, l2] = edgeLabel(x.given, x.got);
+    const label = { text: l1, width: width(Math.max(l1.length, l2.length), MONO), height: 36 };
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const list = edgesIn.get(container) ?? [];
+    list.push({ id: `x${x.id}`, sources: [a[i]], targets: [b[i]], labels: [label] });
+    edgesIn.set(container, list);
+  }
+  const wrapping = {
+    "elk.algorithm": "layered",
+    "elk.direction": "RIGHT",
+    "elk.spacing.nodeNode": "36",
+    "elk.layered.spacing.nodeNodeBetweenLayers": "80",
+    "elk.spacing.edgeLabel": "6",
+    "elk.edgeLabels.placement": "CENTER",
+    "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
+    // Long chains wrap into rows, so a view fits a window instead of one long strip.
+    "elk.layered.wrapping.strategy": "MULTI_EDGE",
+    "elk.aspectRatio": "1.6",
+  };
+
+  // Sorted by id so every teammate sees the same diagram (design: Determinism).
+  const build = (b: VisibleBox): ElkNode => {
+    const kids = (byParent.get(b.id) ?? []).slice().sort((a, c) => a.id.localeCompare(c.id));
+    if (b.open && kids.length > 0) {
+      return {
+        id: b.id,
+        layoutOptions: {
+          ...wrapping,
+          "elk.padding": `[top=${HEADER + 12},left=20,bottom=20,right=20]`,
+          "elk.nodeSize.constraints": "MINIMUM_SIZE",
+          "elk.nodeSize.minimum": `(${width(b.label.length, TEXT) + 80}, 80)`,
+        },
+        children: kids.map(build),
+        edges: edgesIn.get(b.id) ?? [],
+      };
+    }
+    const s = leafSize(b, notesOf.get(b.id) ?? [], gapsOf.get(b.id) ?? 0);
+    return { id: b.id, width: s.w, height: s.h };
+  };
+  const tops = (byParent.get(null) ?? []).slice().sort((a, c) => {
+    // Actors first, on the left.
+    const ka = a.kind === "actor" ? 0 : 1;
+    const kc = c.kind === "actor" ? 0 : 1;
+    return ka - kc || a.id.localeCompare(c.id);
+  });
+  const graph: ElkNode = {
+    id: ROOT,
+    layoutOptions: { ...wrapping, "elk.hierarchyHandling": "SEPARATE_CHILDREN" },
+    children: tops.map(build),
+    edges: edgesIn.get(ROOT) ?? [],
+  };
+  const out = await elk.layout(graph);
+  const placed = new Map<string, Placed>();
+  const walk = (n: ElkNode) => {
+    for (const c of n.children ?? []) {
+      placed.set(c.id, { id: c.id, x: c.x ?? 0, y: c.y ?? 0, w: c.width ?? 0, h: c.height ?? 0 });
+      walk(c);
+    }
+  };
+  walk(out);
+  return placed;
+}

@@ -1,9 +1,10 @@
 //! Flowmap core: reads a TypeScript workspace without executing anything in it and
 //! produces the data flow trace defined in `docs/analyzer-spec.md`.
 
-mod flow;
+pub mod flow;
 pub mod trace;
 pub mod tsgo;
+pub mod view;
 mod workspace;
 
 use serde::Deserialize;
@@ -117,6 +118,15 @@ impl std::error::Error for AnalyzeError {}
 /// (Tier 2 only), framework rules, function summaries, use-case slicing, then exchanges,
 /// identity, annotations and balance. Each stage lands with the fixtures that test it.
 pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, AnalyzeError> {
+    Ok(analyze_model(src, entry, opts)?.trace_at(opts.level))
+}
+
+/// Runs the analysis once; the model writes the trace for any set of open boxes.
+pub fn analyze_model(
+    src: &Path,
+    entry: &Entry,
+    opts: &Options,
+) -> Result<flow::Model, AnalyzeError> {
     let sources = workspace::Sources::load(src)?;
     let allocs: Vec<oxc_allocator::Allocator> =
         sources.texts.iter().map(|_| Default::default()).collect();
@@ -139,5 +149,5 @@ pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, Analy
         }
     };
     let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
-    flow::run(&ws, entry, &root, tsgo.as_mut(), opts.level)
+    flow::run(&ws, entry, &root, tsgo.as_mut())
 }

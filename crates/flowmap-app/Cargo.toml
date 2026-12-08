@@ -1,0 +1,29 @@
+[package]
+name = "flowmap-app"
+description = "Flowmap desktop app: a thin Tauri shell over flowmap-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+flowmap-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.13", features = [] }
+tauri-plugin-dialog = "2.9"
+toml = "1"
+
+[features]
+# `tauri build` turns this on: serve the built ui/dist instead of the dev server.
+custom-protocol = ["tauri/custom-protocol"]
+
+[lints]
+workspace = true
+
+[lib]
+name = "flowmap_app"

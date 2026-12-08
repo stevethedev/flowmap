@@ -1,6 +1,7 @@
 //! `flowmap`: command-line interface.
 //!
 //!   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
+//!                  [--open <box-id>]...   print the view with these boxes open, as JSON
 //!   flowmap check-trace <file>     validate a trace and report whether it is canonical
 //!   flowmap fmt-trace <file>       print a trace in canonical form
 
@@ -10,7 +11,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
-                  [--tsconfig <tsconfig.json>] [--tsc <path>]
+                  [--tsconfig <tsconfig.json>] [--tsc <path>] [--open <box-id>]...
   flowmap check-trace <file>
   flowmap fmt-trace <file>
 
@@ -37,6 +38,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut level = Level::Function;
             let mut tsconfig = None;
             let mut tsc = None;
+            let mut open: Option<std::collections::BTreeSet<String>> = None;
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -52,6 +54,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     }
                     "--tsconfig" => {
                         tsconfig = Some(PathBuf::from(it.next().ok_or("--tsconfig needs a path")?))
+                    }
+                    "--open" => {
+                        let id = it.next().ok_or("--open needs a box id")?;
+                        open.get_or_insert_with(Default::default).insert(id.clone());
                     }
                     "--tsc" => tsc = Some(PathBuf::from(it.next().ok_or("--tsc needs a path")?)),
                     "--level" => {
@@ -77,6 +83,21 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 tsc,
                 ..Options::new(tier, level)
             };
+            if let Some(open) = open {
+                let model =
+                    flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
+                let name = src
+                    .file_name()
+                    .map_or("system".into(), |n| n.to_string_lossy());
+                let tree =
+                    flowmap_core::view::Tree::from_trace(&model.trace_at(Level::Function), &name);
+                let v = flowmap_core::view::view(&model, &tree, &open);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let trace = analyze(&src, &entry, &opts).map_err(|e| e.to_string())?;
             print!("{}", trace.canonical());
             Ok(ExitCode::SUCCESS)

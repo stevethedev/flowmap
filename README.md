@@ -3,8 +3,33 @@
 Data flow maps from your code. Flowmap reads a TypeScript codebase without running it and draws what each part
 exchanges with the others: `Exchange {Click} For {blob}`, down to the function that makes the blob.
 
-Status: scaffold and test harness. See `CLAUDE.md` for the plan and `docs/` for the design and analyzer spec.
+Status: the analyzer passes its first acceptance run (excalidraw's Export as PNG), and a first desktop app shows it.
+See `CLAUDE.md` for the plan and `docs/` for the design and analyzer spec.
 
 ```sh
-cargo test --workspace
+cargo test                                   # core and CLI
+(cd sidecar && npm ci --ignore-scripts)      # the pinned TypeScript compiler, for Tier 2
 ```
+
+## The app
+
+```sh
+cd crates/flowmap-app/ui && npm ci --ignore-scripts && npm run tauri dev
+```
+
+Open a folder that has `.flowmap/use-cases.toml`, one table per use case. Paths are relative to that folder:
+
+```toml
+[export-png]
+title = "Export as PNG"
+source = "packages/excalidraw"      # the folder to analyze
+tsconfig = "tsconfig.json"          # for Tier 2; without it, Tier 1
+entry = "components/ImageExportDialog.tsx#ImageExportModal"
+actor = "User"
+event = "Click"
+site = "components/ImageExportDialog.tsx:438"
+```
+
+You can also pass the folder on the command line: `npm run tauri dev -- -- /path/to/repo`.
+The top level shows the actors and the system as one box. Open a box with its Open button, by double-clicking it,
+or with Enter. Click a datum to trace what it is made from and what it becomes.

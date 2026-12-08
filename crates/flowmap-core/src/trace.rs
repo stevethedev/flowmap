@@ -314,6 +314,21 @@ fn set_end(s: &str) -> Result<usize, String> {
     Err(format!("unclosed set in `{s}`"))
 }
 
+/// Reads the set at the start of `s`: its items (none for `∅`) and the text after it.
+pub fn split_set(s: &str) -> Option<(Vec<String>, &str)> {
+    let end = set_end(s).ok()?;
+    let set = &s[..end];
+    let it = if set == EMPTY_SET {
+        Vec::new()
+    } else {
+        items(&set[1..set.len() - 1])
+            .into_iter()
+            .map(String::from)
+            .collect()
+    };
+    Some((it, &s[end..]))
+}
+
 /// Splits set items on ", " outside double quotes.
 fn items(inner: &str) -> Vec<&str> {
     let mut out = Vec::new();

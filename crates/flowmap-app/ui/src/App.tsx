@@ -1,0 +1,614 @@
+import {
+  BaseEdge,
+  EdgeLabelRenderer,
+  Handle,
+  MarkerType,
+  Position,
+  ReactFlow,
+  ReactFlowProvider,
+  getBezierPath,
+  useEdgesState,
+  useNodesState,
+  useReactFlow,
+  type Edge,
+  type EdgeProps,
+  type Node,
+  type NodeProps,
+} from "@xyflow/react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { backend } from "./backend";
+import { EMPTY, edgeLabel, fmtSet, layout, shownNotes, type Placed } from "./layout";
+import type { Analyzed, DatumPath, Exchange, Note, Opened, View, VisibleBox } from "./types";
+
+const MIN_READABLE = 0.5;
+
+type Selection = { kind: "box"; id: string } | { kind: "exchange"; id: number } | null;
+
+interface Trace {
+  datum: string;
+  path: DatumPath;
+}
+
+/** How a datum draws: the traced one red, its path bold, the rest plain or faded. */
+type Mark = "datum" | "path" | "plain" | "faded";
+
+interface Ui {
+  trace: Trace | null;
+  mark: (datum: string) => Mark;
+  pickDatum: (d: string) => void;
+  toggle: (id: string, opening: boolean) => void;
+  notesOf: Map<string, Note[]>;
+  gapsOf: Map<string, string[]>;
+}
+
+const UiContext = createContext<Ui | null>(null);
+const useUi = () => useContext(UiContext)!;
+
+function markOf(trace: Trace | null, d: string): Mark {
+  if (!trace) return "plain";
+  if (d === trace.datum) return "datum";
+  if (trace.path.upstream.includes(d) || trace.path.downstream.includes(d)) return "path";
+  return "faded";
+}
+
+/** A set, each datum clickable; long sets show their first items and a count. */
+function DataSet({ items, max = 3 }: { items: string[]; max?: number }) {
+  const ui = useUi();
+  const [all, setAll] = useState(false);
+  if (items.length === 0) return <span className="set">{EMPTY}</span>;
+  const shown = all ? items : items.slice(0, max);
+  const more = items.length - shown.length;
+  return (
+    <span className="set">
+      {"{"}
+      {shown.map((d, i) => (
+        <span key={d}>
+          {i > 0 && ", "}
+          <button
+            className={`datum m-${ui.mark(d)}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              ui.pickDatum(d);
+            }}
+            title={`Trace ${d}`}
+          >
+            {d}
+          </button>
+        </span>
+      ))}
+      {more > 0 && (
+        <button
+          className="more"
+          onClick={(e) => {
+            e.stopPropagation();
+            setAll(true);
+          }}
+        >
+          , +{more}
+        </button>
+      )}
+      {"}"}
+    </span>
+  );
+}
+
+function NoteLine({ n, max = 3 }: { n: Note; max?: number }) {
+  return (
+    <div className={`note v-${n.verb}`}>
+      <b>{n.verb}</b> <DataSet items={n.data} max={max} />
+      {n.from.length > 0 && (
+        <>
+          {" "}
+          from <DataSet items={n.from} max={max} />
+        </>
+      )}
+    </div>
+  );
+}
+
+type BoxData = { box: VisibleBox };
+type BoxNode = Node<BoxData, "box">;
+
+function BoxView({ data, selected }: NodeProps<BoxNode>) {
+  const ui = useUi();
+  const b = data.box;
+  const notes = ui.notesOf.get(b.id) ?? [];
+  const gaps = ui.gapsOf.get(b.id) ?? [];
+  const { shown, more } = shownNotes(notes);
+  const faded = ui.trace && notes.every((n) => [...n.data, ...n.from].every((d) => ui.mark(d) === "faded"));
+  const cls = [
+    "box",
+    `k-${b.kind}`,
+    b.open ? "is-open" : "is-closed",
+    selected ? "is-selected" : "",
+    gaps.length > 0 ? "has-gap" : "",
+    faded && !b.open ? "is-faded" : "",
+  ].join(" ");
+  return (
+    <div
+      className={cls}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        if (b.children > 0) ui.toggle(b.id, !b.open);
+      }}
+    >
+      <Handle type="target" position={Position.Left} />
+      <Handle type="source" position={Position.Right} />
+      <div className="box-head">
+        <span className="box-label">{b.label}</span>
+        {b.children > 0 && (
+          <button
+            className="box-toggle nodrag"
+            onClick={(e) => {
+              e.stopPropagation();
+              ui.toggle(b.id, !b.open);
+            }}
+            aria-label={b.open ? `Close ${b.label}` : `Open ${b.label}`}
+          >
+            {b.open ? "Close" : "Open"}
+          </button>
+        )}
+      </div>
+      {!b.open && b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && (
+        <div className="box-sub">
+          {b.functions} {b.functions === 1 ? "function" : "functions"}
+        </div>
+      )}
+      {!b.open && shown.map((n, i) => <NoteLine key={i} n={n} />)}
+      {!b.open && more > 0 && <div className="box-sub">+{more} more</div>}
+      {!b.open && gaps.slice(0, 2).map((g, i) => <div key={i} className="gap-line">gap: {g}</div>)}
+    </div>
+  );
+}
+
+type XData = { x: Exchange; onPick: (id: number) => void };
+type XEdge = Edge<XData, "exchange">;
+
+function ExchangeEdge(props: EdgeProps<XEdge>) {
+  const ui = useUi();
+  const { x, onPick } = props.data!;
+  const [path, lx, ly] = getBezierPath(props);
+  const carried = [...x.given, ...x.got].map((d) => ui.mark(d));
+  const mark: Mark = carried.includes("datum")
+    ? "datum"
+    : carried.includes("path")
+      ? "path"
+      : ui.trace
+        ? "faded"
+        : "plain";
+  const [a, b] = edgeLabel(x.given, x.got);
+  return (
+    <>
+      <BaseEdge path={path} markerEnd={props.markerEnd} className={`xedge m-${mark} ${props.selected ? "is-selected" : ""}`} />
+      <EdgeLabelRenderer>
+        <button
+          className={`xlabel nodrag nopan m-${mark} ${props.selected ? "is-selected" : ""}`}
+          style={{ transform: `translate(-50%, -50%) translate(${lx}px, ${ly}px)` }}
+          onClick={() => onPick(x.id)}
+          title={`${a} ${b}`}
+        >
+          <span>{a}</span>
+          <span>{b}</span>
+        </button>
+      </EdgeLabelRenderer>
+    </>
+  );
+}
+
+const nodeTypes = { box: BoxView };
+const edgeTypes = { exchange: ExchangeEdge };
+
+function Inspector({
+  view,
+  sel,
+  boxOf,
+  onSelect,
+}: {
+  view: View;
+  sel: Selection;
+  boxOf: Map<string, VisibleBox>;
+  onSelect: (s: Selection) => void;
+}) {
+  const ui = useUi();
+  const label = (id: string) => boxOf.get(id)?.label ?? id;
+  const traceBlock = ui.trace && (
+    <section className="tracing">
+      <h3>
+        Tracing <code className="m-datum">{ui.trace.datum}</code>
+      </h3>
+      <p className="kind">Made from</p>
+      <DataSet items={ui.trace.path.upstream} max={50} />
+      <p className="kind">Becomes</p>
+      <DataSet items={ui.trace.path.downstream} max={50} />
+      <p>
+        <button className="act ghost" onClick={() => ui.pickDatum(ui.trace!.datum)}>
+          Stop tracing
+        </button>
+      </p>
+    </section>
+  );
+  if (!sel) {
+    return (
+      <aside>
+        {traceBlock}
+        <h2>{view.actors.length > 0 ? "Use case" : "Nothing selected"}</h2>
+        {view.actors.map((a) => (
+          <p key={a} className="ev">
+            {a}
+          </p>
+        ))}
+        <p className="kind">
+          Select a box or a line. Open a box with its Open button or by double-clicking it. Click a datum to trace
+          its path.
+        </p>
+      </aside>
+    );
+  }
+  if (sel.kind === "exchange") {
+    const x = view.exchanges.find((e) => e.id === sel.id);
+    if (!x) return <aside>{traceBlock}</aside>;
+    return (
+      <aside>
+        {traceBlock}
+        <h2>Exchange</h2>
+        <p className="kind">
+          <button className="link" onClick={() => onSelect({ kind: "box", id: x.asker })}>
+            {label(x.asker)}
+          </button>{" "}
+          asks{" "}
+          <button className="link" onClick={() => onSelect({ kind: "box", id: x.answerer })}>
+            {label(x.answerer)}
+          </button>
+        </p>
+        <h3>Given</h3>
+        <DataSet items={x.given} max={100} />
+        <h3>Got back</h3>
+        <DataSet items={x.got} max={100} />
+      </aside>
+    );
+  }
+  const b = boxOf.get(sel.id);
+  if (!b) return <aside>{traceBlock}</aside>;
+  const notes = ui.notesOf.get(b.id) ?? [];
+  const gaps = ui.gapsOf.get(b.id) ?? [];
+  const asks = view.exchanges.filter((x) => x.asker === b.id);
+  const answers = view.exchanges.filter((x) => x.answerer === b.id);
+  const names = view.names.filter((n) => n.locals.some(([box]) => box === b.id));
+  const exchangeList = (xs: Exchange[], other: (x: Exchange) => string) => (
+    <div className="list">
+      {xs.map((x) => (
+        <button key={x.id} onClick={() => onSelect({ kind: "exchange", id: x.id })}>
+          {label(other(x))}
+          <small>
+            Exchange {fmtSet(x.given)} For {fmtSet(x.got)}
+          </small>
+        </button>
+      ))}
+    </div>
+  );
+  return (
+    <aside>
+      {traceBlock}
+      <h2>{b.label}</h2>
+      <p className="kind">
+        {b.kind}
+        {b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" ? ` · ${b.functions} functions` : ""}
+      </p>
+      <p className="ev">{b.id}</p>
+      {b.children > 0 && (
+        <button className="act" onClick={() => ui.toggle(b.id, !b.open)}>
+          {b.open ? "Close" : "Open"}
+        </button>
+      )}
+      {notes.length > 0 && <h3>Annotations</h3>}
+      {notes.map((n, i) => (
+        <div key={i} className="ann">
+          <NoteLine n={n} max={100} />
+        </div>
+      ))}
+      {gaps.length > 0 && <h3>Gaps</h3>}
+      {gaps.map((g, i) => (
+        <p key={i} className="gap-line">
+          {g}
+        </p>
+      ))}
+      {asks.length > 0 && <h3>Asks</h3>}
+      {exchangeList(asks, (x) => x.answerer)}
+      {answers.length > 0 && <h3>Answers</h3>}
+      {exchangeList(answers, (x) => x.asker)}
+      {names.length > 0 && <h3>Local names</h3>}
+      {names.map((n) => (
+        <p key={n.datum} className="ev">
+          {n.datum} is {n.locals.find(([box]) => box === b.id)?.[1]} here
+        </p>
+      ))}
+    </aside>
+  );
+}
+
+function crumbs(id: string, boxOf: Map<string, VisibleBox>): VisibleBox[] {
+  const out: VisibleBox[] = [];
+  let cur = boxOf.get(id);
+  while (cur) {
+    out.unshift(cur);
+    cur = cur.parent ? boxOf.get(cur.parent) : undefined;
+  }
+  return out;
+}
+
+function Diagram() {
+  const flow = useReactFlow();
+  const [project, setProject] = useState<Opened | null>(null);
+  const [useCase, setUseCase] = useState<string>("");
+  const [status, setStatus] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  const [view, setView] = useState<View | null>(null);
+  const [open, setOpen] = useState<string[]>([]);
+  const [placed, setPlaced] = useState<Map<string, Placed>>(new Map());
+  const [sel, setSel] = useState<Selection>(null);
+  const [trace, setTrace] = useState<Trace | null>(null);
+
+  const fail = (e: unknown) => setStatus(`Error: ${String(e)}`);
+
+  // What to show after a layout: everything, or the box just opened. The layout gives
+  // every size, so this needs no measuring.
+  const fitTo = useRef<string | null | undefined>(undefined);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const show = useCallback(async (v: View, o: string[], focus?: string) => {
+    const p = await layout(v);
+    setView(v);
+    setOpen(o);
+    setPlaced(p);
+    setTrace(null);
+    fitTo.current = focus ?? null;
+  }, []);
+  useEffect(() => {
+    if (fitTo.current === undefined || placed.size === 0 || !view) return;
+    const focus = fitTo.current;
+    fitTo.current = undefined;
+    const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
+    const abs = (id: string) => {
+      let x = 0;
+      let y = 0;
+      for (let cur: string | null | undefined = id; cur; cur = parentOf.get(cur)) {
+        const p = placed.get(cur);
+        x += p?.x ?? 0;
+        y += p?.y ?? 0;
+      }
+      return { x, y };
+    };
+    let rect;
+    if (focus && placed.has(focus)) {
+      const p = placed.get(focus)!;
+      rect = { ...abs(focus), width: p.w, height: p.h };
+    } else {
+      const tops = view.boxes.filter((b) => !b.parent).map((b) => placed.get(b.id)!).filter(Boolean);
+      const x0 = Math.min(...tops.map((p) => p.x));
+      const y0 = Math.min(...tops.map((p) => p.y));
+      const x1 = Math.max(...tops.map((p) => p.x + p.w));
+      const y1 = Math.max(...tops.map((p) => p.y + p.h));
+      rect = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+    }
+    // After React Flow has taken the new nodes. Text stays readable: below half size,
+    // show the left of the box (where the asking starts) at half size instead.
+    const stage = stageRef.current?.getBoundingClientRect();
+    const fit = stage ? Math.min(stage.width / rect.width, stage.height / rect.height) * 0.92 : 1;
+    requestAnimationFrame(() => {
+      if (stage && fit < MIN_READABLE) {
+        const z = MIN_READABLE;
+        const y = rect.y + rect.height / 2 - stage.height / 2 / z;
+        void flow.setViewport({ x: -(rect.x - 16) * z, y: -y * z, zoom: z }, { duration: 250 });
+      } else {
+        void flow.fitBounds(rect, { padding: 0.08, duration: 250 });
+      }
+    });
+  }, [placed, view, flow]);
+
+  const runCase = useCallback(
+    async (id: string) => {
+      setUseCase(id);
+      setBusy(true);
+      setStatus("Analyzing…");
+      try {
+        const a: Analyzed = await backend.analyze(id);
+        await show(a.view, a.open);
+        setSel(null);
+        setStatus(`Tier ${a.tier} · ${a.millis} ms`);
+      } catch (e) {
+        fail(e);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [show],
+  );
+
+  const opened = useCallback(
+    (p: Opened | null) => {
+      if (!p) return;
+      setProject(p);
+      setView(null);
+      setStatus(p.problem ?? "");
+      if (p.cases.length > 0) void runCase(p.cases[0].id);
+    },
+    [runCase],
+  );
+
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    backend.startup().then(opened, fail);
+  }, [opened]);
+
+  const toggle = useCallback(
+    async (id: string, opening: boolean) => {
+      try {
+        const s = await backend.toggle(open, id, opening);
+        await show(s.view, s.open, opening ? id : undefined);
+        setSel({ kind: "box", id });
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [open, show],
+  );
+
+  const pickDatum = useCallback(
+    async (d: string) => {
+      if (trace?.datum === d) {
+        setTrace(null);
+        return;
+      }
+      try {
+        setTrace({ datum: d, path: await backend.datumPath(open, d) });
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [open, trace],
+  );
+
+  const boxOf = useMemo(() => new Map((view?.boxes ?? []).map((b) => [b.id, b])), [view]);
+  const ui: Ui = useMemo(() => {
+    const notesOf = new Map<string, Note[]>();
+    const gapsOf = new Map<string, string[]>();
+    for (const n of view?.notes ?? []) notesOf.set(n.box, [...(notesOf.get(n.box) ?? []), n]);
+    for (const g of view?.gaps ?? []) gapsOf.set(g.box, [...(gapsOf.get(g.box) ?? []), g.text]);
+    return { trace, mark: (d) => markOf(trace, d), pickDatum, toggle, notesOf, gapsOf };
+  }, [view, trace, pickDatum, toggle]);
+
+  // React Flow owns the node and edge state (it measures them); layout replaces them.
+  const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<XEdge>([]);
+  useEffect(() => {
+    if (!view) return setNodes([]);
+    // Parents before children, as React Flow needs.
+    const out: BoxNode[] = [];
+    const kids = new Map<string | null, VisibleBox[]>();
+    for (const b of view.boxes) kids.set(b.parent, [...(kids.get(b.parent) ?? []), b]);
+    const add = (b: VisibleBox) => {
+      const p = placed.get(b.id);
+      if (!p) return;
+      out.push({
+        id: b.id,
+        type: "box",
+        position: { x: p.x, y: p.y },
+        parentId: b.parent ?? undefined,
+        data: { box: b },
+        style: { width: p.w, height: p.h },
+        draggable: false,
+        connectable: false,
+      });
+      for (const c of kids.get(b.id) ?? []) add(c);
+    };
+    for (const b of kids.get(null) ?? []) add(b);
+    setNodes(out);
+    setEdges(
+      view.exchanges.map((x) => ({
+        id: `x${x.id}`,
+        source: x.asker,
+        target: x.answerer,
+        type: "exchange",
+        data: { x, onPick: (id: number) => setSel({ kind: "exchange", id }) },
+        markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
+      })),
+    );
+  }, [view, placed, setNodes, setEdges]);
+
+  const path = sel?.kind === "box" ? crumbs(sel.id, boxOf) : [];
+
+  return (
+    <UiContext.Provider value={ui}>
+      <header className="top">
+        <h1>Flowmap</h1>
+        <span className="meta">{project ? project.name : "No folder open"}</span>
+        {project && project.cases.length > 0 && (
+          <select value={useCase} disabled={busy} onChange={(e) => void runCase(e.target.value)} aria-label="Use case">
+            {project.cases.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.title}
+              </option>
+            ))}
+          </select>
+        )}
+        <button className="act" disabled={busy} onClick={() => backend.openProject().then(opened, fail)}>
+          Open folder…
+        </button>
+      </header>
+      <nav className="bar2">
+        <div className="crumbs">
+          {path.map((b, i) => (
+            <span key={b.id}>
+              {i > 0 && <b> › </b>}
+              <button onClick={() => setSel({ kind: "box", id: b.id })}>{b.label}</button>
+            </span>
+          ))}
+        </div>
+        <span className="status">{status}</span>
+      </nav>
+      <main>
+        <div className="stage" ref={stageRef} tabIndex={-1} onKeyDown={(e) => {
+          if (e.key === "Enter" && sel?.kind === "box") {
+            const b = boxOf.get(sel.id);
+            if (b && b.children > 0) void toggle(b.id, !b.open);
+          }
+          if (e.key === "Escape") setTrace(null);
+        }}>
+          {view ? (
+            <ReactFlow
+              nodes={nodes}
+              edges={edges}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              nodeTypes={nodeTypes}
+              edgeTypes={edgeTypes}
+              nodesDraggable={false}
+              nodesConnectable={false}
+              elementsSelectable
+              onNodeClick={(_, n) => setSel({ kind: "box", id: n.id })}
+              onEdgeClick={(_, e) => setSel({ kind: "exchange", id: (e.data as XData).x.id })}
+              onPaneClick={() => setSel(null)}
+              zoomOnDoubleClick={false}
+              minZoom={0.05}
+              maxZoom={2.5}
+              proOptions={{ hideAttribution: true }}
+            />
+          ) : (
+            <div className="empty">
+              {project?.problem ? (
+                <>
+                  <h2>No use cases here</h2>
+                  <p>{project.problem}.</p>
+                  <p>
+                    Add <code>.flowmap/use-cases.toml</code> with one table per use case: <code>source</code>,{" "}
+                    <code>tsconfig</code>, <code>entry</code>, <code>actor</code>, and optionally <code>event</code>{" "}
+                    and <code>site</code>.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h2>Open a folder to see how its data flows</h2>
+                  <p>Flowmap reads the code and never runs it.</p>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+        {view ? (
+          <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
+        ) : (
+          <aside />
+        )}
+      </main>
+    </UiContext.Provider>
+  );
+}
+
+export function App() {
+  return (
+    <ReactFlowProvider>
+      <Diagram />
+    </ReactFlowProvider>
+  );
+}
