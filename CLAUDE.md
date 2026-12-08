@@ -49,7 +49,8 @@ node scripts/check-fixtures.mjs                  # fixtures typecheck with TS 7.
 FLOWMAP_EXCALIDRAW=/path/to/excalidraw cargo test -p flowmap-core --release --test acceptance  # skips if unset
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # needs ui/dist built
 (cd crates/flowmap-app/ui && npm ci --ignore-scripts)  # the app's JS deps
-(cd crates/flowmap-app && ./ui/node_modules/.bin/tauri dev)  # the app; run beside tauri.conf.json; add `-- -- <folder>` to open one
+(cd crates/flowmap-app/ui && npm run tauri dev)  # the app; the script runs the CLI from crates/flowmap-app, beside
+                                                 # tauri.conf.json; `npm run tauri -- dev -- -- <folder>` opens one
 ```
 
 ## Decisions
@@ -57,7 +58,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
 - Languages: TypeScript/JavaScript first. Rust core + CLI + thin Tauri shell.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-core/src/tsgo.rs`). No Node at
-  runtime: the Tauri app bundles the pinned binary as a sidecar (`externalBin`). Protocol: MessagePack frames
+  runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
   `[type, method, payload]` over stdin/stdout (named pipe via `--pipe` on Windows, untested until CI runs it),
   JSON payloads. Unversioned, so the binary is pinned to `sidecar/package.json`'s exact TypeScript version.
   Positions are UTF-16 code units; convert oxc byte offsets with `tsgo::utf16_offset`.
@@ -99,7 +100,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    - Webview (`ui/`): Vite, React, React Flow, ELK in a worker. Each open box is laid out on its own, so long
      chains wrap; edge labels are kept out of ELK (they stop wrapping) and placed apart by `placeLabels`. Types are hand-written in `ui/src/types.ts`
      (tauri-specta not added yet).
-   - Not yet: bundling tsc as `externalBin` (the app finds `sidecar/`'s tsc), live updates, persistence, exports.
+   - Bundling: `npm run bundle` (in `ui/`) runs `scripts/stage-tsc.mjs`, which copies the pinned compiler folder
+     from `sidecar/` to `crates/flowmap-app/tsc/` (git-ignored), then `tauri build --config tauri.bundle.json`
+     packs it as a resource. tsc needs the `lib.*.d.ts` beside it, so it is a resource folder, not an
+     `externalBin`. The app uses the packed copy, else `sidecar/`'s. On macOS the packed tsc is not signed yet.
+   - `ui/package.json`'s `tauri` script runs from `crates/flowmap-app`: the CLI finds `tauri.conf.json` from there.
+   - Not yet: live updates, persistence, exports.
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
 
 ## Working style

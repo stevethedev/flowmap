@@ -6,7 +6,8 @@
     "dev": "vite",
     "build": "tsc --noEmit -p . && vite build",
     "typecheck": "tsc --noEmit -p .",
-    "tauri": "tauri"
+    "tauri": "cd .. && tauri",
+    "bundle": "node ../../../scripts/stage-tsc.mjs && cd .. && tauri build --config tauri.bundle.json"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

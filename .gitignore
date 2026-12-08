@@ -7,3 +7,4 @@ node_modules/
 .idea/shelf/
 /crates/flowmap-app/gen/
 /crates/flowmap-app/ui/dist/
+/crates/flowmap-app/tsc/

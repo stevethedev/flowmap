@@ -30,6 +30,13 @@ event = "Click"
 site = "components/ImageExportDialog.tsx:438"
 ```
 
-You can also pass the folder on the command line: `npm run tauri dev -- -- /path/to/repo`.
+You can also pass the folder on the command line: `npm run tauri -- dev -- -- /path/to/repo`.
+To build an installable app with the compiler packed in, so Tier 2 works outside this repo:
+
+```sh
+(cd sidecar && npm ci --ignore-scripts)
+cd crates/flowmap-app/ui && npm run bundle
+```
+
 The top level shows the actors and the system as one box. Open a box with its Open button, by double-clicking it,
 or with Enter. Click a datum to trace what it is made from and what it becomes.

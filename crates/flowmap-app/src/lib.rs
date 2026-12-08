@@ -46,14 +46,14 @@ struct Analyzed {
 
 type Res<T> = Result<T, String>;
 
-/// The pinned native tsc: beside the app when bundled, else the repo's dev copy.
+/// The pinned native tsc: packed with the app (`npm run bundle`), else the repo's dev copy.
 fn tsc(app: &AppHandle) -> Option<PathBuf> {
     let exe = if cfg!(windows) { "tsc.exe" } else { "tsc" };
     let bundled = app
         .path()
         .resource_dir()
         .ok()
-        .map(|d| d.join(exe))
+        .map(|d| d.join("tsc").join(exe))
         .filter(|p| p.is_file());
     bundled.or_else(|| {
         flowmap_core::tsgo::dev_binary(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
