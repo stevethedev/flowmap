@@ -34,7 +34,7 @@ sidecar/              dev-only npm package: pins TypeScript 7.1 (fixture typeche
 scripts/              check-fixtures.mjs
 ```
 
-Planned: tauri-specta types, SQLite cache, live updates.
+Planned: SQLite cache, live updates.
 
 ## Commands
 
@@ -98,12 +98,15 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
      use-case and box ids, never paths. Use cases come from `.flowmap/use-cases.toml`; every path in it must stay
      inside the project.
    - Webview (`ui/`): Vite, React, React Flow, ELK in a worker. Each open box is laid out on its own, so long
-     chains wrap; edge labels are kept out of ELK (they stop wrapping) and placed apart by `placeLabels`. Types are hand-written in `ui/src/types.ts`
-     (tauri-specta not added yet).
+     chains wrap; edge labels are kept out of ELK (they stop wrapping) and placed apart by `placeLabels`.
+   - Types: `ui/src/bindings.ts` is generated from the Rust types with ts-rs (core feature `ts`). A test fails
+     when it is stale; `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings` rewrites it. ts-rs, not tauri-specta:
+     tauri-specta is still a release candidate, and the commands are few enough to wrap by hand (`ui/src/backend.ts`).
    - Bundling: `npm run bundle` (in `ui/`) runs `scripts/stage-tsc.mjs`, which copies the pinned compiler folder
      from `sidecar/` to `crates/flowmap-app/tsc/` (git-ignored), then `tauri build --config tauri.bundle.json`
      packs it as a resource. tsc needs the `lib.*.d.ts` beside it, so it is a resource folder, not an
      `externalBin`. The app uses the packed copy, else `sidecar/`'s. On macOS the packed tsc is not signed yet.
+   - CI's `bundle` job builds installers on all three platforms on main and by hand (not on pull requests).
    - `ui/package.json`'s `tauri` script runs from `crates/flowmap-app`: the CLI finds `tauri.conf.json` from there.
    - Not yet: live updates, persistence, exports.
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).

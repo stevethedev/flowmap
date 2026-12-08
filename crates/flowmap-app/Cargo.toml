@@ -11,12 +11,13 @@ rust-version.workspace = true
 tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
-flowmap-core.workspace = true
+flowmap-core = { workspace = true, features = ["ts"] }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2.9"
 toml = "1"
+ts-rs = "12"
 
 [features]
 # `tauri build` turns this on: serve the built ui/dist instead of the dev server.

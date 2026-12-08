@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The id of the system box, the whole analyzed folder.
 pub const SYSTEM: &str = ".";
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum BoxKind {
@@ -208,6 +209,7 @@ impl Tree {
     }
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct VisibleBox {
     pub id: String,
@@ -221,6 +223,7 @@ pub struct VisibleBox {
     pub functions: usize,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Exchange {
     pub id: usize,
@@ -230,16 +233,27 @@ pub struct Exchange {
     pub got: Vec<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Verb {
+    Reads,
+    Creates,
+    Updates,
+    Delivers,
+}
+
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     #[serde(rename = "box")]
     pub box_id: String,
-    /// reads, creates, updates or delivers.
-    pub verb: String,
+    pub verb: Verb,
     pub data: Vec<String>,
     pub from: Vec<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Gap {
     #[serde(rename = "box")]
@@ -247,6 +261,7 @@ pub struct Gap {
     pub text: String,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     pub datum: String,
@@ -256,6 +271,7 @@ pub struct Name {
 
 /// What the webview draws: the visible boxes, every exchange crossing them, their
 /// annotations and gaps. Exchanges hidden inside a closed box are not sent.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct View {
     pub actors: Vec<String>,
@@ -308,6 +324,13 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 let Some((verb, r)) = tail.split_once(' ') else {
                     continue;
                 };
+                let verb = match verb {
+                    "reads" => Verb::Reads,
+                    "creates" => Verb::Creates,
+                    "updates" => Verb::Updates,
+                    "delivers" => Verb::Delivers,
+                    _ => continue,
+                };
                 let Some((data, r)) = split_set(r) else {
                     continue;
                 };
@@ -319,7 +342,7 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 visible.insert(head.to_string());
                 v.notes.push(Note {
                     box_id: head.to_string(),
-                    verb: verb.to_string(),
+                    verb,
                     data,
                     from,
                 });
@@ -372,6 +395,7 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
 }
 
 /// A datum's path (design: Path tracing): what it is made from and what it becomes.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct Path {
     pub upstream: BTreeSet<String>,

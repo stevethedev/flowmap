@@ -41,7 +41,7 @@ fn here() -> String {
     ".".into()
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
 pub struct UseCaseSummary {
     pub id: String,
     pub title: String,

@@ -28,7 +28,7 @@ struct Analysis {
     tree: Tree,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 struct Opened {
     name: String,
     cases: Vec<UseCaseSummary>,
@@ -36,10 +36,10 @@ struct Opened {
     problem: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 struct Analyzed {
     tier: u8,
-    millis: u128,
+    millis: u32,
     open: Vec<String>,
     view: View,
 }
@@ -145,13 +145,13 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
     *state.analysis.lock().unwrap() = Some(analysis);
     Ok(Analyzed {
         tier: if tier == Tier::Two { 2 } else { 1 },
-        millis: started.elapsed().as_millis(),
+        millis: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
         open: open.into_iter().collect(),
         view: v,
     })
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 struct Shown {
     open: Vec<String>,
     view: View,
@@ -200,4 +200,57 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Flowmap");
+}
+
+#[cfg(test)]
+mod bindings {
+    //! `ui/src/bindings.ts` is generated from the Rust types the commands return, so the
+    //! two sides cannot drift. `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings` rewrites it.
+    use super::*;
+    use flowmap_core::view as v;
+    use ts_rs::{Config, TS};
+
+    fn generate() -> String {
+        let cfg = Config::default();
+        let decls = [
+            v::BoxKind::decl(&cfg),
+            v::Verb::decl(&cfg),
+            v::VisibleBox::decl(&cfg),
+            v::Exchange::decl(&cfg),
+            v::Note::decl(&cfg),
+            v::Gap::decl(&cfg),
+            v::Name::decl(&cfg),
+            v::View::decl(&cfg),
+            v::Path::decl(&cfg),
+            UseCaseSummary::decl(&cfg),
+            Opened::decl(&cfg),
+            Analyzed::decl(&cfg),
+            Shown::decl(&cfg),
+        ];
+        let mut out = String::from(
+            "// Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`.\n\
+             // Do not edit by hand.\n",
+        );
+        for d in decls {
+            out.push_str("\nexport ");
+            out.push_str(&d);
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn bindings_are_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/src/bindings.ts");
+        let want = generate();
+        if std::env::var_os("FLOWMAP_BLESS").is_some() {
+            std::fs::write(&path, &want).unwrap();
+            return;
+        }
+        let have = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            have == want,
+            "ui/src/bindings.ts is out of date: run FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings"
+        );
+    }
 }
