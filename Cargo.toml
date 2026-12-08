@@ -6,7 +6,7 @@ members = ["crates/flowmap-core", "crates/flowmap-cli"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/OWNER/flowmap"
+repository = "https://github.com/stevethedev/flowmap"
 rust-version = "1.97"
 
 [workspace.dependencies]
