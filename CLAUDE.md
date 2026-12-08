@@ -88,7 +88,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
 6. Rules 8–10 (slicing, gaps, closed boxes). **Done**: all fixtures pass; `fixtures/PENDING` is empty.
 7. Acceptance on excalidraw: **done**. `fixtures/acceptance/excalidraw-export-png/checks.txt` holds the three checks
    (required lines and edges, forbidden boxes, allowed gaps), not a full golden. The ancestor updates it once
-   showed are fixed by Rule 5.5 (a caller updates only data it had before the call).
+   showed are fixed by Rule 5.6 (a caller updates only data it had before the call).
    Tier 2 needs excalidraw's dependencies (`pnpm install --ignore-scripts`): without them the literal type of
    `EXPORT_IMAGE_TYPES.png` is unknown and the SVG branch stays in the slice.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.

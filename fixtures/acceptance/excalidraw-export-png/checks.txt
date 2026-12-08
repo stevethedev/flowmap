@@ -33,12 +33,12 @@ line part exportedElements of data
 line part config of config#2
 edge scene/export.ts#exportToCanvas -> renderer/staticScene.ts#renderStaticScene
 line exchange data/index.ts#exportCanvas -> data/blob.ts#canvasToBlob : {canvas} -> {blob}
-# Rule 8.5: the metadata is embedded only when the person asked for it
+# Rule 8.6: the metadata is embedded only when the person asked for it
 line exchange data/index.ts#exportCanvas -> data/image.ts#encodePngMetadata : {blob, metadata} -> {blob#2} when appState.exportEmbedScene
 line exchange data/index.ts#exportCanvas -> data/filesystem.ts#fileSave : {blob, blob#2, description, extension, mimeTypes, name#3} -> {blob, blob#2, fileHandle}
 line annotate data/blob.ts#canvasToBlob : creates {blob} from {canvas}
 line annotate data/filesystem.ts#fileSave : delivers {blob, blob#2}
-# Rule 2.10: canvasToBlob's blob and encodePngMetadata's are two data, numbered, each with where it was made
+# Rule 2.7: canvasToBlob's blob and encodePngMetadata's are two data, numbered, each with where it was made
 line name blob#2 : at=data/image.ts:46 data/filesystem.ts#fileSave=blob data/index.ts#exportCanvas=blob
 line exchange components/App.tsx#App.onExportImage -> store:components/App.tsx#App.state : {fileHandle} -> ∅ when this.state.exportEmbedScene && fileHandle && isImageFileHandle(fileHandle)
 starts annotate renderer/staticScene.ts#renderStaticScene : updates {canvas} from 
@@ -46,7 +46,7 @@ starts annotate renderer/staticScene.ts#renderStaticScene : updates {canvas} fro
 forbid exportToSvg
 forbid exportToBlob
 forbid copyBlobToClipboardAsPng
-# Rule 5.5: frameRendering is made and changed inside configExportDimension, so no box above it updates it
+# Rule 5.6: frameRendering is made and changed inside configExportDimension, so no box above it updates it
 line annotate scene/export.ts#configExportDimension : updates {frameRendering} from ∅
 no-line annotate scene/export.ts#exportToCanvas : updates {frameRendering} from ∅
 no-line annotate components/App.tsx#App.onExportImage : updates {frameRendering} from ∅

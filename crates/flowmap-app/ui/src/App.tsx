@@ -39,7 +39,7 @@ interface Ui {
   toggle: (id: string, opening: boolean) => void;
   notesOf: Map<string, Note[]>;
   gapsOf: Map<string, string[]>;
-  /** Where a numbered datum was made (Rule 2.10). */
+  /** Where a numbered datum was made (Rule 2.7). */
   madeAt: (datum: string) => string | null;
 }
 

@@ -207,7 +207,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
             word(asker, "asker")?;
             word(answerer, "answerer")?;
             let (given, rest) = split_sets(sets)?;
-            // An exchange in a branch the slice could not decide says when (Rule 8.5).
+            // An exchange in a branch the slice could not decide says when (Rule 8.6).
             let end = set_end(rest)?;
             let (got, when) = rest.split_at(end);
             let when = match when.strip_prefix(" when ") {

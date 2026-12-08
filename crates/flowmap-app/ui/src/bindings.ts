@@ -17,7 +17,7 @@ children: number, functions: number, };
 
 export type Exchange = { id: number, asker: string, answerer: string, given: Array<string>, got: Array<string>, 
 /**
- * The asker's undecided condition around this exchange (Rule 8.5).
+ * The asker's undecided condition around this exchange (Rule 8.6).
  */
 when: string | null, };
 
@@ -27,7 +27,7 @@ export type Gap = { box: string, text: string, };
 
 export type Name = { datum: string, 
 /**
- * Where it was made, `file:line`, for data numbered apart from a namesake (Rule 2.10).
+ * Where it was made, `file:line`, for data numbered apart from a namesake (Rule 2.7).
  */
 at: string | null, 
 /**

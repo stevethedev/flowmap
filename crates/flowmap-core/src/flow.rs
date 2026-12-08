@@ -136,11 +136,11 @@ struct Datum {
     hint: Option<String>,
     /// A 2D context: calling its methods draws on its canvas (Rule 5.2).
     context: bool,
-    /// A nested object literal passed in a call: one datum, named by its key, holding these (Rule 2.9).
+    /// A nested object literal passed in a call: one datum, named by its key, holding these (Rule 2.5).
     members: BTreeSet<D>,
-    /// Where it was made, `file:line`, for telling same-name data apart (Rule 2.10).
+    /// Where it was made, `file:line`, for telling same-name data apart (Rule 2.7).
     at: Option<String>,
-    /// `n` when it shares its name with another datum in some box: written `name#n` (Rule 2.10).
+    /// `n` when it shares its name with another datum in some box: written `name#n` (Rule 2.7).
     number: usize,
 }
 
@@ -226,7 +226,7 @@ struct Frame {
     uncertain: usize,
     /// A `return` or `throw` on a certain path ran: the rest of the body does not.
     done: bool,
-    /// Source text of the undecided conditions around the code running now (Rule 8.5).
+    /// Source text of the undecided conditions around the code running now (Rule 8.6).
     conds: Vec<String>,
 }
 
@@ -261,7 +261,7 @@ struct Exchange {
     given: BTreeSet<D>,
     got: BTreeSet<D>,
     case: usize,
-    /// The undecided conditions of the asker's own branches it ran in (Rule 8.5).
+    /// The undecided conditions of the asker's own branches it ran in (Rule 8.6).
     when: Option<String>,
 }
 
@@ -297,7 +297,7 @@ struct Run<'w, 'a> {
     sink_inputs: BTreeSet<D>,
     /// For an entry with a site: the props its render was given.
     setup_given: Option<(String, BTreeSet<D>)>,
-    /// Data made at a source site, for their `at` (Rule 2.10).
+    /// Data made at a source site, for their `at` (Rule 2.7).
     sites_of: Vec<(D, usize, u32)>,
     reads: BTreeMap<String, BTreeSet<D>>,
     updates: BTreeMap<(String, D), BTreeSet<D>>,
@@ -515,7 +515,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// What a call's arguments show as given: an object literal expands into its keys, and
-    /// an object literal nested in one is a single datum named by its key (Rule 2.9).
+    /// an object literal nested in one is a single datum named by its key (Rule 2.5).
     fn shown_args(&mut self, frame: &Frame, args: &[Val]) -> BTreeSet<D> {
         let mut out = BTreeSet::new();
         for a in args {
@@ -713,7 +713,7 @@ impl<'a> Run<'_, 'a> {
         });
     }
 
-    /// The source text of a condition, on one line and at most 80 characters (Rule 8.5).
+    /// The source text of a condition, on one line and at most 80 characters (Rule 8.6).
     fn cond_text(&self, frame: &Frame, e: &Expression) -> String {
         let span = e.span();
         let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
@@ -1432,7 +1432,7 @@ impl<'a> Run<'_, 'a> {
             }
             Expression::LogicalExpression(b) => {
                 let mut deps = self.eval(frame, &b.left).data();
-                // The right side runs only on one outcome of the left (Rule 8.5).
+                // The right side runs only on one outcome of the left (Rule 8.6).
                 let left = self.cond_text(frame, &b.left);
                 let cond = match b.operator {
                     LogicalOperator::And => left,
@@ -2012,7 +2012,7 @@ impl<'a> Run<'_, 'a> {
         if !inline && (self.stack.contains(&t.box_id) || self.stack.len() >= MAX_DEPTH) {
             return Val::Unknown;
         }
-        // Data made during this call are new to the caller (Rule 5.5).
+        // Data made during this call are new to the caller (Rule 5.6).
         let born = self.data.len();
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
         let shown = if inline {
@@ -2081,7 +2081,7 @@ impl<'a> Run<'_, 'a> {
                 got.insert(d);
             }
             // The caller updates only what it had before the call: a datum made and changed
-            // below it is part of what the call made (Rule 5.5).
+            // below it is part of what the call made (Rule 5.6).
             if d < born && self.data[d].created_in.as_deref() != Some(frame.box_id.as_str()) {
                 let r = self.resolve_in(frame, &from);
                 frame.updated.entry(d).or_default().extend(r);
@@ -2193,7 +2193,7 @@ impl Model {
     }
 
     /// Numbers data that share a name with another datum in some function box, in the
-    /// order they were made: `fileHandle`, `fileHandle#2` (Rule 2.10). Numbers hold in
+    /// order they were made: `fileHandle`, `fileHandle#2` (Rule 2.7). Numbers hold in
     /// every view, so a datum keeps its label when boxes close.
     fn number(&mut self) {
         let (_, kept) = self.lineage();
@@ -2452,7 +2452,7 @@ impl Model {
                 let mut cur = Some(d);
                 while let Some(c) = cur {
                     let datum = &self.data[c];
-                    // A member of a group the box was given came with it (Rule 2.9).
+                    // A member of a group the box was given came with it (Rule 2.5).
                     if inset.iter().any(|g| self.holds(*g, c))
                         || inset.contains(&c)
                         || reads.contains(&c)
@@ -2620,7 +2620,7 @@ impl Model {
             for m in &datum.members {
                 lines.push(format!("part {} of {}", self.word(*m), self.word(*d)));
             }
-            // A numbered datum says where it was made (Rule 2.10).
+            // A numbered datum says where it was made (Rule 2.7).
             let at = datum.at.as_ref().filter(|_| datum.number > 0);
             let Some(name) = &datum.name else {
                 if let Some(at) = at {

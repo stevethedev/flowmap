@@ -231,7 +231,7 @@ pub struct Exchange {
     pub answerer: String,
     pub given: Vec<String>,
     pub got: Vec<String>,
-    /// The asker's undecided condition around this exchange (Rule 8.5).
+    /// The asker's undecided condition around this exchange (Rule 8.6).
     pub when: Option<String>,
 }
 
@@ -267,7 +267,7 @@ pub struct Gap {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     pub datum: String,
-    /// Where it was made, `file:line`, for data numbered apart from a namesake (Rule 2.10).
+    /// Where it was made, `file:line`, for data numbered apart from a namesake (Rule 2.7).
     pub at: Option<String>,
     /// Local name in each open box that calls it something else.
     pub locals: Vec<(String, String)>,
