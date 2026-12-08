@@ -14,13 +14,30 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, State};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Default)]
 struct App {
     project: Mutex<Option<Project>>,
     analysis: Mutex<Option<Analysis>>,
+    /// The use case on screen, for re-analysis when its sources change.
+    case: Mutex<Option<String>>,
+    /// Bumped by every analysis; a run whose number is no longer current is dropped
+    /// (design: Concurrency).
+    generation: AtomicU64,
+    /// Watches the use case's source folder; replaced with each analysis.
+    watcher: Mutex<Option<notify::RecommendedWatcher>>,
+}
+
+/// What one analysis needs, read from the project.
+struct Job {
+    src: PathBuf,
+    tsconfig: Option<PathBuf>,
+    entry: flowmap_core::Entry,
+    name: String,
+    catalog: flowmap_core::catalog::Catalog,
 }
 
 struct Analysis {
@@ -102,53 +119,181 @@ async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<Option<Opene
     Ok(Some(opened(&state, &root)))
 }
 
-/// Analyzes one use case of the open project and returns its top view.
+fn job(state: &App, case: &str) -> Res<Job> {
+    let guard = state.project.lock().unwrap();
+    let p = guard.as_ref().ok_or("no project is open")?;
+    let c = p.cases.get(case).ok_or("no such use case")?;
+    let src = p.inside(&c.source).map_err(|e| e.to_string())?;
+    let tsconfig = match &c.tsconfig {
+        Some(t) => Some(p.inside(t).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let name = src
+        .file_name()
+        .map_or(p.name.clone(), |n| n.to_string_lossy().into_owned());
+    Ok(Job {
+        src,
+        tsconfig,
+        entry: c.entry.clone(),
+        name,
+        catalog: p.catalog.clone(),
+    })
+}
+
+/// Runs one analysis; Tier 2 when the compiler and a tsconfig are at hand, else Tier 1.
+fn run_job(job: Job, tsc: Option<PathBuf>) -> Res<(Analysis, u8)> {
+    let tier = if tsc.is_some() && job.tsconfig.is_some() {
+        Tier::Two
+    } else {
+        Tier::One
+    };
+    let opts = Options {
+        tsconfig: job.tsconfig,
+        tsc,
+        catalog: job.catalog,
+        ..Options::new(tier, Level::Function)
+    };
+    let model =
+        flowmap_core::analyze_model(&job.src, &job.entry, &opts).map_err(|e| e.to_string())?;
+    let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
+    Ok((
+        Analysis { model, tree },
+        if tier == Tier::Two { 2 } else { 1 },
+    ))
+}
+
+fn millis(started: std::time::Instant) -> u32 {
+    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
+}
+
+/// Analyzes one use case of the open project and returns its top view. From then on,
+/// a change to its sources re-analyzes it (see `watch`).
 #[tauri::command]
 async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
-    let (src, tsconfig, entry, name, catalog) = {
-        let guard = state.project.lock().unwrap();
-        let p = guard.as_ref().ok_or("no project is open")?;
-        let c = p.cases.get(&case).ok_or("no such use case")?;
-        let src = p.inside(&c.source).map_err(|e| e.to_string())?;
-        let tsconfig = match &c.tsconfig {
-            Some(t) => Some(p.inside(t).map_err(|e| e.to_string())?),
-            None => None,
-        };
-        let name = src
-            .file_name()
-            .map_or(p.name.clone(), |n| n.to_string_lossy().into_owned());
-        (src, tsconfig, c.entry.clone(), name, p.catalog.clone())
-    };
+    let job = job(&state, &case)?;
+    let src = job.src.clone();
     let tsc = tsc(&app);
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
-    let (analysis, tier) = tauri::async_runtime::spawn_blocking(move || {
-        // Tier 2 when the compiler and a tsconfig are at hand; Tier 1 otherwise.
-        let tier = if tsc.is_some() && tsconfig.is_some() {
-            Tier::Two
-        } else {
-            Tier::One
-        };
-        let opts = Options {
-            tsconfig,
-            tsc,
-            catalog,
-            ..Options::new(tier, Level::Function)
-        };
-        let model = flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
-        let tree = Tree::from_trace(&model.trace_at(Level::Function), &name);
-        Ok::<_, String>((Analysis { model, tree }, tier))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let (analysis, tier) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc))
+        .await
+        .map_err(|e| e.to_string())??;
+    if state.generation.load(Ordering::SeqCst) != generation {
+        return Err("superseded by a newer analysis".into());
+    }
     // The top level: the actors and the system as one box (design: Core view).
     let open = BTreeSet::new();
     let v = view::view(&analysis.model, &analysis.tree, &open);
     *state.analysis.lock().unwrap() = Some(analysis);
+    *state.case.lock().unwrap() = Some(case);
+    watch(&app, &state, &src);
     Ok(Analyzed {
-        tier: if tier == Tier::Two { 2 } else { 1 },
-        millis: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+        tier,
+        millis: millis(started),
         open: open.into_iter().collect(),
         view: v,
+    })
+}
+
+/// Sent to the webview when a source change was re-analyzed.
+#[derive(Clone, Serialize, ts_rs::TS)]
+struct Updated {
+    tier: u8,
+    millis: u32,
+    /// Why the re-analysis failed; the previous analysis stays on screen.
+    problem: Option<String>,
+}
+
+/// Source files a change to which can change the trace.
+fn is_source(path: &std::path::Path) -> bool {
+    let skipped = path
+        .components()
+        .any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | ".git")));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    !skipped
+        && matches!(
+            ext,
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json"
+        )
+}
+
+/// Watches `src` and re-analyzes the use case on screen when a source file changes,
+/// once the changes have been quiet for a moment.
+fn watch(app: &AppHandle, state: &App, src: &std::path::Path) {
+    use notify::Watcher;
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let handler = move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res
+            && ev.paths.iter().any(|p| is_source(p))
+        {
+            let _ = tx.send(());
+        }
+    };
+    let Ok(mut watcher) = notify::recommended_watcher(handler) else {
+        return;
+    };
+    if watcher
+        .watch(src, notify::RecursiveMode::Recursive)
+        .is_err()
+    {
+        return;
+    }
+    // Replacing the watcher drops the old one, whose channel then closes its thread.
+    *state.watcher.lock().unwrap() = Some(watcher);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        while rx.recv().is_ok() {
+            while rx
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_ok()
+            {}
+            reanalyze(&app);
+        }
+    });
+}
+
+fn reanalyze(app: &AppHandle) {
+    let state = app.state::<App>();
+    let Some(case) = state.case.lock().unwrap().clone() else {
+        return;
+    };
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let started = std::time::Instant::now();
+    let result = job(&state, &case).and_then(|j| run_job(j, tsc(app)));
+    if state.generation.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let updated = match result {
+        Ok((analysis, tier)) => {
+            *state.analysis.lock().unwrap() = Some(analysis);
+            Updated {
+                tier,
+                millis: millis(started),
+                problem: None,
+            }
+        }
+        Err(e) => Updated {
+            tier: 0,
+            millis: millis(started),
+            problem: Some(e),
+        },
+    };
+    let _ = app.emit("flowmap://updated", updated);
+}
+
+/// The view of the current analysis for the webview's open boxes, after an update.
+/// Boxes that no longer exist are dropped from the set.
+#[tauri::command]
+fn refresh(state: State<'_, App>, open: Vec<String>) -> Res<Shown> {
+    let guard = state.analysis.lock().unwrap();
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    let set: BTreeSet<String> = open
+        .into_iter()
+        .filter(|o| a.tree.nodes.contains_key(o))
+        .collect();
+    Ok(Shown {
+        view: view::view(&a.model, &a.tree, &set),
+        open: set.into_iter().collect(),
     })
 }
 
@@ -197,6 +342,7 @@ pub fn run() {
             open_project,
             analyze,
             toggle,
+            refresh,
             datum_path
         ])
         .run(tauri::generate_context!())
@@ -227,6 +373,7 @@ mod bindings {
             Opened::decl(&cfg),
             Analyzed::decl(&cfg),
             Shown::decl(&cfg),
+            Updated::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`.\n\

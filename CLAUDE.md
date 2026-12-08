@@ -34,7 +34,7 @@ sidecar/              dev-only npm package: pins TypeScript 7.1 (fixture typeche
 scripts/              check-fixtures.mjs
 ```
 
-Planned: SQLite cache, live updates.
+Planned: SQLite cache, incremental analysis.
 
 ## Commands
 
@@ -108,7 +108,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
      `externalBin`. The app uses the packed copy, else `sidecar/`'s. On macOS the packed tsc is not signed yet.
    - CI's `bundle` job builds installers on all three platforms on main and by hand (not on pull requests).
    - `ui/package.json`'s `tauri` script runs from `crates/flowmap-app`: the CLI finds `tauri.conf.json` from there.
-   - Not yet: live updates, persistence, exports.
+   - Live updates: `analyze` starts a watcher (notify) on the use case's source folder. Source changes, quiet for
+     300 ms, re-run the whole analysis in the background; each run takes a generation number and a stale one is
+     dropped. The webview gets `flowmap://updated`, calls `refresh` with its open boxes, and keeps camera,
+     selection and trace. A failed run leaves the previous diagram up. Incremental analysis is not done yet: a
+     full rebuild is the reference it must match.
+   - Not yet: persistence, exports.
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
 
 ## Working style

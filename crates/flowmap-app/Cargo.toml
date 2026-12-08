@@ -17,6 +17,7 @@ serde_json.workspace = true
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2.9"
 toml = "1"
+notify = "8"
 ts-rs = "12"
 
 [features]

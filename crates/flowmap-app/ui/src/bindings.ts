@@ -50,3 +50,9 @@ problem: string | null, };
 export type Analyzed = { tier: number, millis: number, open: Array<string>, view: View, };
 
 export type Shown = { open: Array<string>, view: View, };
+
+export type Updated = { tier: number, millis: number, 
+/**
+ * Why the re-analysis failed; the previous analysis stays on screen.
+ */
+problem: string | null, };

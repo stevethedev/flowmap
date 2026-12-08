@@ -9,6 +9,7 @@ export type {
   Opened,
   Path as DatumPath,
   Shown,
+  Updated,
   UseCaseSummary,
   Verb,
   View,

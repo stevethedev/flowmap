@@ -374,13 +374,16 @@ function Diagram() {
   // every size, so this needs no measuring.
   const fitTo = useRef<string | null | undefined>(undefined);
   const stageRef = useRef<HTMLDivElement>(null);
-  const show = useCallback(async (v: View, o: string[], focus?: string) => {
+  const show = useCallback(async (v: View, o: string[], focus?: string, keep = false) => {
     const p = await layout(v);
     setView(v);
     setOpen(o);
     setPlaced(p);
-    setTrace(null);
-    fitTo.current = focus ?? null;
+    // After a source change the camera, selection and trace stay where they were.
+    if (!keep) {
+      setTrace(null);
+      fitTo.current = focus ?? null;
+    }
   }, []);
   useEffect(() => {
     if (fitTo.current === undefined || placed.size === 0 || !view) return;
@@ -460,6 +463,28 @@ function Diagram() {
     started.current = true;
     backend.startup().then(opened, fail);
   }, [opened]);
+
+  // A saved file re-analyzes the use case on screen; redraw it with the same boxes open.
+  const latest = useRef({ open, trace });
+  latest.current = { open, trace };
+  useEffect(() => {
+    const off = backend.onUpdated(async (u) => {
+      if (u.problem) {
+        setStatus(`Not updated: ${u.problem}`);
+        return;
+      }
+      try {
+        const s = await backend.refresh(latest.current.open);
+        await show(s.view, s.open, undefined, true);
+        const t = latest.current.trace;
+        setTrace(t ? { datum: t.datum, path: await backend.datumPath(s.open, t.datum) } : null);
+        setStatus(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
+      } catch (e) {
+        fail(e);
+      }
+    });
+    return () => void off.then((f) => f());
+  }, [show]);
 
   const toggle = useCallback(
     async (id: string, opening: boolean) => {
