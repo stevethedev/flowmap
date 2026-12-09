@@ -1,0 +1,6 @@
+# cal.com's own catalog entry, as the project would keep it in .flowmap/catalog.toml:
+# its PrismaClient is re-exported by the workspace package @calcom/prisma.
+[[exchange]]
+module = "@calcom/prisma"
+function = "PrismaClient.*.*"
+actor = "Database"

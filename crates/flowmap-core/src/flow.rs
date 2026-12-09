@@ -39,6 +39,9 @@ const ELEMENT_CALLBACKS: [&str; 11] = [
 struct Ty {
     optional: bool,
     members: BTreeMap<String, Ty>,
+    /// A type the file names but does not declare: its module (`""` for a global) and
+    /// name, for the catalog (Rule 1.15).
+    named: Option<(String, String)>,
 }
 
 fn ty_of(t: &TSType) -> Ty {
@@ -78,6 +81,7 @@ fn ty_of(t: &TSType) -> Ty {
     }
 }
 
+#[allow(dead_code)]
 fn ann_ty(a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Ty {
     a.as_ref()
         .map(|a| ty_of(&a.type_annotation))
@@ -272,6 +276,8 @@ struct Exchange {
     case: usize,
     /// The undecided conditions of the asker's own branches it ran in (Rule 8.6).
     when: Option<String>,
+    /// For a store write: the store's datum.
+    written: Option<D>,
 }
 
 struct Run<'w, 'a> {
@@ -289,6 +295,9 @@ struct Run<'w, 'a> {
     exchanges: Vec<Exchange>,
     stack: Vec<String>,
     inline_depth: usize,
+    /// Store data a constructor wrote to its own class's fields, and those written elsewhere.
+    inits: BTreeSet<(String, D)>,
+    later: BTreeSet<(String, D)>,
     /// The next `enter` writes no exchange: a getter run for the function it returns.
     quiet: bool,
     case: usize,
@@ -390,6 +399,8 @@ pub fn run<'w>(
         exchanges: Vec::new(),
         stack: vec![entry.entry.clone()],
         inline_depth: 0,
+        inits: BTreeSet::new(),
+        later: BTreeSet::new(),
         quiet: false,
         case: 0,
         actors: vec![format!("actor {} : entry {}", entry.actor, entry.entry)],
@@ -428,7 +439,7 @@ pub fn run<'w>(
         // The actor gives the entry's parameters (Rule 1.8); a destructured props object
         // gives its properties.
         for (i, p) in def.params().items.iter().enumerate() {
-            let ty = ann_ty(&p.type_annotation);
+            let ty = r.ann_ty_in(file, &p.type_annotation);
             if let BindingPattern::ObjectPattern(obj) = &p.pattern {
                 for prop in &obj.properties {
                     let Some(k) = key_name(&prop.key) else {
@@ -471,7 +482,22 @@ pub fn run<'w>(
     let mut got: BTreeSet<D> = if entry.event.is_some() && entry.site.is_none() {
         BTreeSet::new()
     } else {
-        frame.ret.iter().flat_map(Val::data).collect()
+        // An object literal returned to the actor has no name to take (Rule 2.3): the
+        // actor gets what it holds, `{ uid }` gives uid.
+        let mut got = BTreeSet::new();
+        for d in frame.ret.iter().flat_map(Val::data) {
+            let x = &r.data[d];
+            let unnamed = x.name.is_none() && x.literal.is_none() && x.hint.is_none();
+            if unnamed
+                && x.created_in.as_deref() == Some(entry.entry.as_str())
+                && !x.deps.is_empty()
+            {
+                got.extend(x.deps.clone());
+            } else {
+                got.insert(d);
+            }
+        }
+        got
     };
     for (d, from) in std::mem::take(&mut frame.updated) {
         r.updates
@@ -508,6 +534,7 @@ pub fn run<'w>(
             got,
             case: 0,
             when: None,
+            written: None,
         });
     }
     let mut i = 0;
@@ -536,6 +563,7 @@ pub fn run<'w>(
         updates: r.updates,
         store_updates: r.store_updates,
         delivers: r.delivers,
+        init_only: r.inits.difference(&r.later).cloned().collect(),
     };
     model.number();
     Ok(model)
@@ -774,6 +802,22 @@ impl<'a> Run<'_, 'a> {
             BTreeSet::new(),
             &conds,
         );
+        if let Some(x) = self.exchanges.last_mut() {
+            x.written = Some(d);
+        }
+        // A constructor setting its own class's field initializes the object; it changes
+        // no state the use case had (Rule 3.8).
+        let own = frame
+            .box_id
+            .split_once('#')
+            .and_then(|(_, n)| n.strip_suffix(".constructor"))
+            .is_some_and(|class| store.contains(&format!("#{class}.")));
+        let key = (store.to_string(), d);
+        if own {
+            self.inits.insert(key.clone());
+        } else {
+            self.later.insert(key.clone());
+        }
         self.store_updates
             .entry((store.to_string(), d))
             .or_default()
@@ -800,6 +844,7 @@ impl<'a> Run<'_, 'a> {
             got,
             case: self.case,
             when,
+            written: None,
         });
     }
 
@@ -970,6 +1015,9 @@ impl<'a> Run<'_, 'a> {
                             self.bind(d, kind, &frame.box_id.clone(), name);
                             if self.data[d].ty.members.is_empty() {
                                 self.data[d].ty.members = ty.members.clone();
+                            }
+                            if self.data[d].ty.named.is_none() {
+                                self.data[d].ty.named.clone_from(&ty.named);
                             }
                         }
                     }
@@ -1277,7 +1325,7 @@ impl<'a> Run<'_, 'a> {
                 None => Val::Unknown,
             };
             let val = self.materialize(frame, val);
-            let ty = ann_ty(&d.type_annotation);
+            let ty = self.ann_ty_in(frame.file, &d.type_annotation);
             self.bind_pattern(frame, &d.id, val, &ty, Bind::Var);
         }
     }
@@ -1672,6 +1720,27 @@ impl<'a> Run<'_, 'a> {
                 last
             }
             Expression::AssignmentExpression(a) => self.assign(frame, a),
+            // `res?.setHeader(…)`, `req?.cookies?.uid`: read as the plain call or access.
+            Expression::ChainExpression(ch) => match &ch.expression {
+                ChainElement::CallExpression(c) => self.call(frame, c),
+                ChainElement::TSNonNullExpression(t) => self.eval(frame, &t.expression),
+                el => match el.as_member_expression() {
+                    Some(m) => match self.eval(frame, m.object()) {
+                        // An inline projection is its parent (Rule 4.4).
+                        d @ Val::Data(_) => d,
+                        Val::Group(items, ..) => m
+                            .static_property_name()
+                            .and_then(|k| {
+                                items
+                                    .into_iter()
+                                    .find(|(n, _)| Some(n.as_str()) == k.as_str())
+                            })
+                            .map_or(Val::Unknown, |(_, v)| v),
+                        _ => Val::Unknown,
+                    },
+                    None => Val::Unknown,
+                },
+            },
             _ => Val::Unknown,
         }
     }
@@ -1934,10 +2003,37 @@ impl<'a> Run<'_, 'a> {
         {
             return Some((module.clone(), format!("{class}.{m}")));
         }
+        // `this.prismaClient.selectedSlots.findFirst(…)`: the field's written type.
+        if let Expression::ThisExpression(_) = e
+            && let Some((field, rest)) = path.split_last()
+            && let Some(class) = &frame.class
+            && let Some(t) = file
+                .classes
+                .get(class)
+                .and_then(|c| c.field_types.get(*field))
+        {
+            let module = file
+                .imports
+                .get(t)
+                .map(|i| i.module.clone())
+                .unwrap_or_default();
+            let mut names: Vec<&str> = rest.to_vec();
+            names.reverse();
+            names.insert(0, t);
+            return Some((module, names.join(".")));
+        }
         let Expression::Identifier(id) = e else {
             return None;
         };
         let root = id.name.as_str();
+        // `prisma.eventType.findUnique(…)`, prisma a `PrismaClient`: the value's written type.
+        if let Some(Val::Data(ds)) = frame.locals.get(root)
+            && let Some((module, t)) = ds.iter().find_map(|d| self.data[*d].ty.named.clone())
+        {
+            let mut names: Vec<&str> = path.clone();
+            names.reverse();
+            return Some((module, format!("{t}.{}", names.join("."))));
+        }
         if frame.locals.contains_key(root)
             || file.fns.contains_key(root)
             || file.stores.contains(root)
@@ -1997,6 +2093,82 @@ impl<'a> Run<'_, 'a> {
         match self.ws.resolve(file, name) {
             Some((f, n)) => Val::Func(f, n),
             None => Val::Unknown,
+        }
+    }
+
+    /// A written type, with the interfaces and aliases its file declares expanded, and
+    /// the module of a name it imports (Rule 1.15).
+    fn ann_ty_in(&self, file: usize, a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Ty {
+        match a {
+            Some(a) => self.ty_in(file, &a.type_annotation, 0),
+            None => Ty::default(),
+        }
+    }
+
+    fn ty_in(&self, file: usize, t: &TSType, depth: u8) -> Ty {
+        use crate::workspace::TypeDef;
+        let f = &self.ws.files[file];
+        let members_of = |sigs: &[TSSignature], depth: u8| {
+            let mut out = Ty::default();
+            for m in sigs {
+                if let TSSignature::TSPropertySignature(p) = m
+                    && let Some(k) = key_name(&p.key)
+                {
+                    let mut mt = match &p.type_annotation {
+                        Some(a) => self.ty_in(file, &a.type_annotation, depth + 1),
+                        None => Ty::default(),
+                    };
+                    mt.optional |= p.optional;
+                    out.members.insert(k, mt);
+                }
+            }
+            out
+        };
+        match t {
+            TSType::TSTypeReference(r) => {
+                let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    return Ty::default();
+                };
+                let name = id.name.as_str();
+                match f.types.get(name) {
+                    Some(TypeDef::Alias(t)) if depth < 4 => self.ty_in(file, t, depth + 1),
+                    Some(TypeDef::Interface(body)) if depth < 4 => members_of(&body.body, depth),
+                    Some(_) => Ty::default(),
+                    None => Ty {
+                        named: Some((
+                            f.imports
+                                .get(name)
+                                .map(|i| i.module.clone())
+                                .unwrap_or_default(),
+                            name.to_string(),
+                        )),
+                        ..Ty::default()
+                    },
+                }
+            }
+            TSType::TSUnionType(u) => {
+                let mut out = Ty::default();
+                let mut named = Vec::new();
+                for m in &u.types {
+                    match m {
+                        TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_) => {
+                            out.optional = true
+                        }
+                        other => {
+                            let inner = self.ty_in(file, other, depth);
+                            out.members.extend(inner.members);
+                            named.extend(inner.named);
+                        }
+                    }
+                }
+                if named.len() == 1 {
+                    out.named = named.pop();
+                }
+                out
+            }
+            TSType::TSParenthesizedType(p) => self.ty_in(file, &p.type_annotation, depth),
+            TSType::TSTypeLiteral(lit) => members_of(&lit.members, depth),
+            _ => Ty::default(),
         }
     }
 
@@ -2703,9 +2875,32 @@ impl<'a> Run<'_, 'a> {
                 &mut callee,
                 &p.pattern,
                 v,
-                &ann_ty(&p.type_annotation),
+                &self.ann_ty_in(t.file, &p.type_annotation),
                 Bind::Param,
             );
+        }
+        // `constructor(private prismaClient: PrismaClient)`: the argument is written to the
+        // field (Rule 1.15).
+        if let Some(class) = t
+            .box_id
+            .split_once('#')
+            .and_then(|(_, n)| n.strip_suffix(".constructor"))
+        {
+            for (i, p) in t.def.params().items.iter().enumerate() {
+                if (p.accessibility.is_some() || p.readonly)
+                    && let BindingPattern::BindingIdentifier(id) = &p.pattern
+                {
+                    let written = args.get(i).map(Val::data).unwrap_or_default();
+                    let rel = self.ws.files[t.file].rel.clone();
+                    let chain = (
+                        format!("store:{rel}#{class}.{}", id.name),
+                        id.name.to_string(),
+                        Vec::new(),
+                    );
+                    let d = self.store_datum(&chain);
+                    self.store_write(&callee, &chain.0, d, written);
+                }
+            }
         }
         // `(...args)`: the rest parameter holds the remaining arguments.
         if let Some(rest) = &t.def.params().rest {
@@ -2839,6 +3034,8 @@ pub struct Model {
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
     delivers: BTreeMap<String, BTreeSet<D>>,
+    /// Fields only their constructor writes: kept only when the use case reads them.
+    init_only: BTreeSet<(String, D)>,
 }
 
 /// Maps a box to the box that shows it: itself when open, else its nearest closed ancestor.
@@ -3038,12 +3235,20 @@ impl Model {
             if x.asker.starts_with("actor:") {
                 todo.extend(&x.got);
             }
+            // What an actor is asked is an output, as a store write is: a query reaches
+            // the Database whatever its answer is used for (Rule 8.4).
+            if x.answerer.starts_with("actor:") {
+                todo.extend(&x.given);
+            }
         }
         for ds in self.delivers.values() {
             todo.extend(ds);
         }
-        for ((_, d), from) in &self.store_updates {
-            todo.push(*d);
+        for (key, from) in &self.store_updates {
+            if self.init_only.contains(key) {
+                continue;
+            }
+            todo.push(key.1);
             todo.extend(from);
         }
         todo.extend(&self.sink_inputs);
@@ -3078,8 +3283,12 @@ impl Model {
             .iter()
             .map(|x| {
                 x.asker.starts_with("actor:")
-                    || (x.answerer.starts_with("actor:") && x.got.is_empty() && !x.given.is_empty())
-                    || (x.answerer.starts_with("store:") && !x.given.is_empty())
+                    || (x.answerer.starts_with("actor:") && !x.given.is_empty())
+                    || (x.answerer.starts_with("store:")
+                        && !x.given.is_empty()
+                        && x.written.is_none_or(|d| {
+                            !self.init_only.contains(&(x.answerer.clone(), d)) || lin.contains(&d)
+                        }))
                     || carries(x)
             })
             .collect();
@@ -3095,16 +3304,28 @@ impl Model {
         for (b, _) in self.updates.keys() {
             busy.insert(b.clone());
         }
+        // Boxes whose kept work reaches outside: they ask an actor or write a store, or
+        // call a box that does. A call to one is kept whatever its result (Rule 8.4).
+        let mut effects: HashSet<String> = HashSet::new();
         loop {
             for (i, x) in self.exchanges.iter().enumerate() {
                 if kept[i] {
                     busy.insert(x.asker.clone());
+                    if x.answerer.starts_with("actor:")
+                        || (x.answerer.starts_with("store:") && !x.given.is_empty())
+                        || effects.contains(&x.answerer)
+                    {
+                        effects.insert(x.asker.clone());
+                    }
                 }
             }
             let mut changed = false;
             for (i, x) in self.exchanges.iter().enumerate() {
                 // Only a call that gets nothing back is kept for its effects alone.
-                if !kept[i] && x.got.is_empty() && busy.contains(&x.answerer) {
+                if !kept[i]
+                    && (x.got.is_empty() || effects.contains(&x.answerer))
+                    && busy.contains(&x.answerer)
+                {
                     kept[i] = true;
                     changed = true;
                 }

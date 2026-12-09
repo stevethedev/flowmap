@@ -75,14 +75,14 @@ impl Catalog {
     pub fn sink(&self, module: &str, function: &str) -> Option<&Sink> {
         self.sink
             .iter()
-            .find(|s| s.module == module && s.function == function)
+            .find(|s| s.module == module && matches(&s.function, function))
     }
 
     /// The actor that answers `module`'s `function`, if the catalog names one.
     pub fn actor(&self, module: &str, function: &str) -> Option<&str> {
         self.exchange
             .iter()
-            .find(|x| x.module == module && x.function == function)
+            .find(|x| x.module == module && matches(&x.function, function))
             .map(|x| x.actor.as_str())
     }
 
@@ -93,9 +93,27 @@ impl Catalog {
     }
 }
 
+/// Whether a catalog function matches a called one: the same dotted names, where `*`
+/// matches any one name (`PrismaClient.*.*` matches `PrismaClient.booking.findFirst`).
+fn matches(pattern: &str, function: &str) -> bool {
+    let (p, f): (Vec<&str>, Vec<&str>) =
+        (pattern.split('.').collect(), function.split('.').collect());
+    p.len() == f.len() && p.iter().zip(&f).all(|(a, b)| *a == "*" || a == b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_star_matches_one_name() {
+        assert!(matches(
+            "PrismaClient.*.*",
+            "PrismaClient.booking.findFirst"
+        ));
+        assert!(!matches("PrismaClient.*.*", "PrismaClient.$transaction"));
+        assert!(matches("fetch", "fetch"));
+    }
 
     #[test]
     fn builtin_and_project_entries() {

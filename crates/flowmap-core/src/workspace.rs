@@ -20,13 +20,42 @@ pub struct Sources {
     pub rels: Vec<String>,
     pub paths: Vec<PathBuf>,
     pub texts: Vec<String>,
+    /// Workspace packages: each `package.json`'s `name` and its folder, relative to the
+    /// root (`""` for the root itself). Only the name is read (Rule 1.14).
+    pub packages: Vec<(String, String)>,
 }
 
 impl Sources {
     pub fn load(root: &Path) -> Result<Sources, AnalyzeError> {
         let mut paths = Vec::new();
-        collect(root, &mut paths)?;
+        let mut manifests = Vec::new();
+        collect(root, &mut paths, &mut manifests)?;
         paths.sort();
+        manifests.sort();
+        let mut packages = Vec::new();
+        for m in manifests {
+            let Ok(meta) = std::fs::symlink_metadata(&m) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&m) else {
+                continue;
+            };
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(name) = json.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let dir = m
+                .parent()
+                .and_then(|d| d.strip_prefix(root).ok())
+                .map(|d| d.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            packages.push((name.to_string(), dir));
+        }
         let mut rels = Vec::new();
         let mut texts = Vec::new();
         let mut kept = Vec::new();
@@ -49,11 +78,16 @@ impl Sources {
             rels,
             paths: kept,
             texts,
+            packages,
         })
     }
 }
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AnalyzeError> {
+fn collect(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    manifests: &mut Vec<PathBuf>,
+) -> Result<(), AnalyzeError> {
     let entries = std::fs::read_dir(dir).map_err(|e| AnalyzeError::Io(dir.into(), e))?;
     for e in entries.flatten() {
         let p = e.path();
@@ -65,8 +99,10 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AnalyzeError> {
         let name = e.file_name().to_string_lossy().into_owned();
         if ft.is_dir() {
             if name != "node_modules" && !name.starts_with('.') {
-                collect(&p, out)?;
+                collect(&p, out, manifests)?;
             }
+        } else if name == "package.json" {
+            manifests.push(p);
         } else if [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
             .iter()
             .any(|x| name.ends_with(x))
@@ -132,6 +168,15 @@ pub struct File<'a> {
     pub aliases: HashMap<String, String>,
     /// Module objects made by `Object.create(X.prototype)`: the module and class of X.
     pub prototypes: HashMap<String, (String, String)>,
+    /// Interfaces and type aliases declared in the file, for written types (Rule 1.15).
+    pub types: HashMap<String, TypeDef<'a>>,
+}
+
+/// A type the file declares.
+#[derive(Clone, Copy)]
+pub enum TypeDef<'a> {
+    Alias(&'a TSType<'a>),
+    Interface(&'a TSInterfaceBody<'a>),
 }
 
 impl File<'_> {
@@ -166,11 +211,27 @@ pub struct ClassInfo {
     pub fields: HashMap<String, Vec<FieldValue>>,
     /// `Object.assign(this, …)`: any field may hold anything.
     pub assigns_any: bool,
+    /// The written type name of a field, from its annotation or a constructor parameter
+    /// property (`constructor(private prismaClient: PrismaClient)`).
+    pub field_types: HashMap<String, String>,
 }
 
 pub struct Workspace<'a> {
     pub files: Vec<File<'a>>,
     pub catalog: &'a Catalog,
+    lookup: Lookup,
+}
+
+/// What a specifier can name: the workspace's files, and its packages by name.
+pub struct Lookup {
+    files: HashMap<String, usize>,
+    packages: Vec<(String, String)>,
+}
+
+impl Lookup {
+    fn get(&self, rel: &str) -> Option<&usize> {
+        self.files.get(rel)
+    }
 }
 
 /// Parses every source. The allocators and the returned programs must outlive the workspace.
@@ -195,12 +256,15 @@ impl<'a> Workspace<'a> {
         programs: &'a [Program<'a>],
         catalog: &'a Catalog,
     ) -> Workspace<'a> {
-        let by_rel: HashMap<&str, usize> = sources
-            .rels
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.as_str(), i))
-            .collect();
+        let by_rel = Lookup {
+            files: sources
+                .rels
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.clone(), i))
+                .collect(),
+            packages: sources.packages.clone(),
+        };
         let mut files = Vec::new();
         for (i, program) in programs.iter().enumerate() {
             let rel = sources.rels[i].clone();
@@ -217,6 +281,7 @@ impl<'a> Workspace<'a> {
                 getters: HashSet::new(),
                 aliases: HashMap::new(),
                 prototypes: HashMap::new(),
+                types: HashMap::new(),
             };
             for stmt in &program.body {
                 index_statement(&mut file, stmt, &by_rel);
@@ -224,7 +289,11 @@ impl<'a> Workspace<'a> {
             file.stores = module_stores(program, catalog);
             files.push(file);
         }
-        Workspace { files, catalog }
+        Workspace {
+            files,
+            catalog,
+            lookup: by_rel,
+        }
     }
 
     pub fn box_id(&self, file: usize, name: &str) -> String {
@@ -240,13 +309,7 @@ impl<'a> Workspace<'a> {
 
     /// The workspace file a relative specifier written in `file` names, as for `import()`.
     pub fn resolve_module(&self, file: usize, spec: &str) -> Option<usize> {
-        let by_rel: HashMap<&str, usize> = self
-            .files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.rel.as_str(), i))
-            .collect();
-        resolve_specifier(&self.files[file].rel, spec, &by_rel)
+        resolve_specifier(&self.files[file].rel, spec, &self.lookup)
     }
 
     /// Resolves a name used as a callee in `file` to a workspace function.
@@ -414,11 +477,7 @@ impl<'a> Workspace<'a> {
     }
 }
 
-fn index_statement<'a>(
-    file: &mut File<'a>,
-    stmt: &'a Statement<'a>,
-    by_rel: &HashMap<&str, usize>,
-) {
+fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lookup) {
     match stmt {
         Statement::ImportDeclaration(imp) => {
             let module = imp.source.value.as_str().unwrap_or("").to_string();
@@ -496,6 +555,14 @@ fn index_statement<'a>(
             index_variables(file, v);
         }
         Statement::ClassDeclaration(c) => index_class(file, c),
+        Statement::TSTypeAliasDeclaration(t) => {
+            file.types
+                .insert(t.id.name.to_string(), TypeDef::Alias(&t.type_annotation));
+        }
+        Statement::TSInterfaceDeclaration(i) => {
+            file.types
+                .insert(i.id.name.to_string(), TypeDef::Interface(&i.body));
+        }
         Statement::ExpressionStatement(e) => {
             if let Expression::AssignmentExpression(a) = &e.expression {
                 index_assignment(file, a);
@@ -524,7 +591,7 @@ fn require_of<'x>(e: &'x Expression) -> Option<&'x str> {
 
 /// CommonJS imports (Rule 1.13): `var m = require('./m')`, `var f = require('./m').f`,
 /// `const { a, b: c } = require('./m')`.
-fn index_requires(file: &mut File, v: &VariableDeclaration, by_rel: &HashMap<&str, usize>) {
+fn index_requires(file: &mut File, v: &VariableDeclaration, by_rel: &Lookup) {
     for d in &v.declarations {
         let Some(init) = &d.init else { continue };
         let (spec, name) = match init.without_parentheses() {
@@ -664,6 +731,14 @@ fn index_assignment<'a>(file: &mut File<'a>, a: &'a AssignmentExpression<'a>) {
 
 fn index_declaration<'a>(file: &mut File<'a>, decl: &'a Declaration<'a>) {
     match decl {
+        Declaration::TSTypeAliasDeclaration(t) => {
+            file.types
+                .insert(t.id.name.to_string(), TypeDef::Alias(&t.type_annotation));
+        }
+        Declaration::TSInterfaceDeclaration(i) => {
+            file.types
+                .insert(i.id.name.to_string(), TypeDef::Interface(&i.body));
+        }
         Declaration::FunctionDeclaration(f) => index_function(file, f),
         Declaration::VariableDeclaration(v) => index_variables(file, v),
         Declaration::ClassDeclaration(c) => index_class(file, c),
@@ -747,6 +822,19 @@ fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
             if m.kind == MethodDefinitionKind::Get {
                 file.getters.insert(name.clone());
             }
+            if m.kind == MethodDefinitionKind::Constructor {
+                for p in &m.value.params.items {
+                    if (p.accessibility.is_some() || p.readonly)
+                        && let BindingPattern::BindingIdentifier(id) = &p.pattern
+                    {
+                        let k = id.name.to_string();
+                        info.fields.entry(k.clone()).or_default();
+                        if let Some(t) = type_name(&p.type_annotation) {
+                            info.field_types.insert(k, t);
+                        }
+                    }
+                }
+            }
             file.fns.insert(name, FnDef::Func(&m.value));
         }
         // `onExportImage = async (...) => {}`: a class property holding a function is a method.
@@ -759,6 +847,9 @@ fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
                 Some(Expression::FunctionExpression(f)) if f.body.is_some() => Some(FnDef::Func(f)),
                 _ => None,
             };
+            if let Some(t) = type_name(&p.type_annotation) {
+                info.field_types.insert(k.clone(), t);
+            }
             match def {
                 Some(def) => {
                     file.fns.insert(format!("{class}.{k}"), def);
@@ -812,6 +903,26 @@ fn prototype_of(file: &File, e: &Expression) -> Option<(String, String)> {
         }
         _ => None,
     }
+}
+
+/// The name of a written type reference: `PrismaClient` in `p: PrismaClient`, or in
+/// `PrismaClient | undefined`.
+pub fn type_name(a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Option<String> {
+    fn of(t: &TSType) -> Option<String> {
+        match t {
+            TSType::TSTypeReference(r) => match &r.type_name {
+                TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
+                _ => None,
+            },
+            TSType::TSUnionType(u) => {
+                let named: Vec<String> = u.types.iter().filter_map(of).collect();
+                (named.len() == 1).then(|| named[0].clone())
+            }
+            TSType::TSParenthesizedType(p) => of(&p.type_annotation),
+            _ => None,
+        }
+    }
+    of(&a.as_ref()?.type_annotation)
 }
 
 /// A class member's name: `name`, or `#name` for a private one.
@@ -897,23 +1008,39 @@ impl<'a> Visit<'a> for FieldWrites<'_> {
     fn visit_class(&mut self, _: &Class<'a>) {}
 }
 
-/// Resolves a relative import specifier to a workspace file. Packages resolve to `None`.
-fn resolve_specifier(from: &str, spec: &str, by_rel: &HashMap<&str, usize>) -> Option<usize> {
-    if !spec.starts_with('.') {
-        return None;
-    }
-    let mut parts: Vec<&str> = from.split('/').collect();
-    parts.pop();
-    for seg in spec.split('/') {
-        match seg {
-            "." | "" => {}
-            ".." => {
-                parts.pop()?;
+/// Resolves an import specifier to a workspace file: a relative path, or a workspace
+/// package by its `package.json` name and a path inside it (Rule 1.14). Other packages
+/// resolve to `None`.
+fn resolve_specifier(from: &str, spec: &str, by_rel: &Lookup) -> Option<usize> {
+    let base = if spec.starts_with('.') {
+        let mut parts: Vec<&str> = from.split('/').collect();
+        parts.pop();
+        for seg in spec.split('/') {
+            match seg {
+                "." | "" => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                s => parts.push(s),
             }
-            s => parts.push(s),
         }
-    }
-    let base = parts.join("/");
+        parts.join("/")
+    } else {
+        // The longest package name that is the specifier or a folder above it.
+        let (name, dir) = by_rel
+            .packages
+            .iter()
+            .filter(|(n, _)| spec == n || spec.starts_with(&format!("{n}/")))
+            .max_by_key(|(n, _)| n.len())?;
+        let rest = spec[name.len()..].trim_start_matches('/');
+        match (dir.is_empty(), rest.is_empty()) {
+            (true, true) => "index".to_string(),
+            (true, false) => rest.to_string(),
+            (false, true) => dir.clone(),
+            (false, false) => format!("{dir}/{rest}"),
+        }
+    };
+
     let stem = base.strip_suffix(".js").unwrap_or(&base);
     for cand in [
         base.clone(),

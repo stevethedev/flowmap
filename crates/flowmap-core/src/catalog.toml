@@ -40,6 +40,13 @@ function = "ServerResponse.end"
 payload = 0
 actor = "Client"
 
+# Next.js API responses: the header goes to the HTTP client.
+[[sink]]
+module = "next"
+function = "NextApiResponse.setHeader"
+payload = 1
+actor = "Client"
+
 # A call an actor answers: the arguments are given to it, the result comes back (Rule 6.7).
 [[exchange]]
 module = "browser-fs-access"
@@ -60,6 +67,13 @@ actor = "User"
 module = "globalThis"
 function = "fetch"
 actor = "Server"
+
+# Prisma: a model call on a PrismaClient is a query the database answers. `*` matches one
+# name: the model, then the method.
+[[exchange]]
+module = "@prisma/client"
+function = "PrismaClient.*.*"
+actor = "Database"
 
 # Methods that change their receiver in place (Rule 5.2).
 [[mutator]]

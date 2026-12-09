@@ -1,0 +1,14 @@
+actor Client : receives NextApiResponse.setHeader
+actor Database : answers PrismaClient.slot.create
+actor Database : answers PrismaClient.slot.findFirst
+actor Host : entry app/handler.ts#reserve
+exchange actor:Host -> app/handler.ts#reserve : {ctx, input} -> {uid}
+exchange app/handler.ts#reserve -> actor:Client : {"Set-Cookie", uid} -> ∅
+exchange app/handler.ts#reserve -> actor:Database : {data} -> {create()} when !taken
+exchange app/handler.ts#reserve -> packages/repo/slots.ts#SlotRepo.taken : {uid} -> {slot}
+exchange packages/repo/slots.ts#SlotRepo.taken -> actor:Database : {where} -> {slot}
+annotate app/handler.ts#reserve : delivers {uid}
+name slot : app/handler.ts#reserve=taken packages/repo/slots.ts#SlotRepo.taken=slot
+part uid of data
+part uid of input
+part uid of where

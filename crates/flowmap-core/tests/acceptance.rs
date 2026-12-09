@@ -55,8 +55,10 @@ fn check(trace: &Trace, checks: &[&str]) -> Vec<String> {
                 continue;
             }
             "gaps-only" => {
+                // `gaps-only none`: no gap at all.
                 let allowed: Vec<(&str, &str)> = arg
                     .split(", ")
+                    .filter(|a| *a != "none")
                     .map(|a| a.split_once(' ').expect("gaps-only <kind> <file:line>"))
                     .collect();
                 for f in facts.iter().filter(|f| f.starts_with("gap ")) {
@@ -206,6 +208,40 @@ fn express_res_json() {
         let opts = Options::new(tier, Level::Function);
         let trace =
             analyze(&corpus.join("lib"), &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        for f in check(&trace, &checks) {
+            fails.push(format!("{tier:?} {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
+}
+
+/// cal.com's `reserveSlot` (spec: Acceptance: cal.com reserveSlot). Set FLOWMAP_CALCOM to a
+/// checkout of cal.com at ae027bb. Tier 1, from the repository root, with the fixture's
+/// catalog.toml as the project's own.
+#[test]
+fn calcom_reserve_slot() {
+    let Some(corpus) = std::env::var_os("FLOWMAP_CALCOM").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_CALCOM to a cal.com checkout");
+        return;
+    };
+    let dir = fixtures_root().join("calcom-reserve-slot");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
+    let own = fs::read_to_string(dir.join("catalog.toml")).unwrap();
+    let catalog = flowmap_core::catalog::Catalog::builtin()
+        .with(flowmap_core::catalog::Catalog::parse(&own).unwrap());
+    let mut fails = Vec::new();
+    for (tier, checks) in sections(&text) {
+        let opts = Options {
+            catalog: catalog.clone(),
+            ..Options::new(tier, Level::Function)
+        };
+        let started = std::time::Instant::now();
+        let trace = analyze(&corpus, &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        eprintln!(
+            "cal.com reserveSlot, {tier:?}: {} ms",
+            started.elapsed().as_millis()
+        );
         for f in check(&trace, &checks) {
             fails.push(format!("{tier:?} {f}"));
         }

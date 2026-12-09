@@ -1,0 +1,30 @@
+# Acceptance checks for cal.com "reserveSlot" (spec: Acceptance: cal.com reserveSlot).
+# Corpus: cal.com at commit ae027bb, the repository root. Tier 1 (no dependencies).
+# catalog.toml beside this file names @calcom/prisma's PrismaClient.
+
+[tier1]
+line actor Host : entry packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler
+line actor Database : answers PrismaClient.eventType.findUnique
+line actor Database : answers PrismaClient.booking.findFirst
+line actor Database : answers PrismaClient.selectedSlots.findFirst
+line actor Database : answers PrismaClient.selectedSlots.upsert
+line actor Client : receives NextApiResponse.setHeader
+# 1. tRPC gives ctx and input; the booker gets the reservation's uid
+line exchange actor:Host -> packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler : {ctx, input} -> {uid}
+# 3-4. the event type, and a seated event's booking
+line exchange packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler -> actor:Database : {select, where} -> {eventType}
+line exchange packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler -> actor:Database : {select#2, where#2} -> {bookingWithAttendees} when eventType.seatsPerTimeSlot
+# 5-6. the repository in another workspace package, through its typed field
+line exchange packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler -> packages/features/selectedSlots/repositories/PrismaSelectedSlotRepository.ts#PrismaSelectedSlotRepository.findReservedByOthers : {eventTypeId, slot, uid} -> {reservedBySomeoneElse}
+edge packages/features/selectedSlots/repositories/PrismaSelectedSlotRepository.ts#PrismaSelectedSlotRepository.findReservedByOthers -> packages/features/selectedSlots/repositories/PrismaSelectedSlotRepository.ts#PrismaSelectedSlotRepository.findFirst
+edge packages/features/selectedSlots/repositories/PrismaSelectedSlotRepository.ts#PrismaSelectedSlotRepository.findFirst -> actor:Database
+# 7. the reservation
+starts exchange packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler -> actor:Database : {create, update, where#4} -> 
+# 8. the cookie
+starts exchange packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler -> actor:Client : {"Set-Cookie",
+line annotate packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler : creates {uid} from {req?}
+# Nothing off the slice, and no gaps
+forbid apps/
+forbid packages/app-store/
+forbid packages/ui/
+gaps-only none

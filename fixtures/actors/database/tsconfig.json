@@ -1,0 +1,1 @@
+{ "extends": "../../_stubs/tsconfig.base.json", "compilerOptions": { "paths": { "@acme/repo/*": ["./src/packages/repo/*"] } }, "files": ["../../_stubs/server.d.ts"], "include": ["src"] }

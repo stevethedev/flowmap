@@ -115,12 +115,18 @@ fn fixture_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 fn sources(src: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = fs::read_dir(src)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "ts" || x == "tsx"))
-        .collect();
+    let mut out = Vec::new();
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "ts" || x == "tsx" || x == "js") {
+                out.push(p);
+            }
+        }
+    }
     out.sort();
     out
 }
