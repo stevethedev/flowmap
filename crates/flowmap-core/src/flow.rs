@@ -429,6 +429,11 @@ pub fn run<'w>(
     }
     frame.inset.extend(&given);
     r.exec_body(&mut frame, def);
+    // A site the render never reaches (the code moved, or the name is wrong) is an error,
+    // not an empty diagram.
+    if let Some(site) = r.site.as_ref().filter(|_| r.handlers.is_empty()) {
+        return Err(AnalyzeError::SiteNotFound(site.clone()));
+    }
     let mut got: BTreeSet<D> = if entry.event.is_some() && entry.site.is_none() {
         BTreeSet::new()
     } else {

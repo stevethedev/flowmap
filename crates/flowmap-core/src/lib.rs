@@ -97,6 +97,8 @@ pub enum AnalyzeError {
     BadEntry(PathBuf, String),
     /// `entry.json` names a function the workspace does not define.
     EntryNotFound(String),
+    /// The entry's `site` names no event handler its render sets up.
+    SiteNotFound(String),
     /// The analysis stage named here has not been written yet.
     NotImplemented(&'static str),
     /// A Tier 2 run could not start the TypeScript compiler.
@@ -109,6 +111,9 @@ impl fmt::Display for AnalyzeError {
             AnalyzeError::Io(p, e) => write!(f, "{}: {e}", p.display()),
             AnalyzeError::BadEntry(p, e) => write!(f, "{}: bad entry.json: {e}", p.display()),
             AnalyzeError::EntryNotFound(e) => write!(f, "entry `{e}` not found"),
+            AnalyzeError::SiteNotFound(s) => {
+                write!(f, "no event handler at site `{s}`: has the code moved?")
+            }
             AnalyzeError::NotImplemented(stage) => write!(f, "not implemented yet: {stage}"),
             AnalyzeError::Tier2(e) => write!(f, "Tier 2 unavailable: {e}"),
         }

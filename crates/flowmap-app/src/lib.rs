@@ -206,9 +206,11 @@ fn run_job(
     };
     let mut compiler = None;
     if let (Tier::Two, Some(tsc), Some(tsconfig)) = (tier, tsc, job.tsconfig) {
-        // The kept compiler if it is for this project, updated; else a new one.
+        // The kept compiler if it is for this project, updated; else a new one. A changed
+        // tsconfig or package.json can change how every import resolves, so it starts
+        // afresh (design: Live updates).
         let reused = kept
-            .filter(|c| c.tsc == tsc && c.tsconfig == tsconfig)
+            .filter(|c| c.tsc == tsc && c.tsconfig == tsconfig && !changes.touches_config())
             .and_then(|mut c| (changes.is_empty() || c.tsgo.update(changes).is_ok()).then_some(c));
         compiler = match reused {
             Some(c) => Some(c),
@@ -251,7 +253,6 @@ fn millis(started: std::time::Instant) -> u32 {
 #[tauri::command]
 async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
     let job = job(&state, &case)?;
-    let src = job.src.clone();
     let tsc = tsc(&app);
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
@@ -281,7 +282,9 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
     let v = view::view(&analysis.model, &analysis.tree, &open);
     *state.analysis.lock().unwrap() = Some(analysis);
     *state.case.lock().unwrap() = Some(case);
-    watch(&app, &state, &src);
+    // The whole project: the compiler reads files outside the use case's source folder
+    // (other packages, tsconfig), and must hear when they change.
+    watch(&app, &state, std::path::Path::new(&root));
     Ok(Analyzed {
         tier,
         millis: millis(started),
@@ -300,27 +303,16 @@ struct Updated {
     problem: Option<String>,
 }
 
-/// Source files a change to which can change the trace.
-fn is_source(path: &std::path::Path) -> bool {
-    let skipped = path
-        .components()
-        .any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | ".git")));
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    !skipped
-        && matches!(
-            ext,
-            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json"
-        )
-}
-
-/// Watches `src` and re-analyzes the use case on screen when a source file changes,
-/// once the changes have been quiet for a moment.
-fn watch(app: &AppHandle, state: &App, src: &std::path::Path) {
+/// Watches the project at `root` and re-analyzes the use case on screen when a source file
+/// changes, once the changes have been quiet for a moment. Each folder is watched on its
+/// own, skipping dependencies and build output: a recursive watch on Linux would take one
+/// inotify watch per folder of `node_modules` (11,000 on excalidraw, against 150).
+fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
     use notify::Watcher;
     let (tx, rx) = std::sync::mpsc::channel::<notify::Event>();
     let handler = move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
-            && ev.paths.iter().any(|p| is_source(p))
+            && ev.paths.iter().any(|p| watched(p))
         {
             let _ = tx.send(ev);
         }
@@ -328,11 +320,8 @@ fn watch(app: &AppHandle, state: &App, src: &std::path::Path) {
     let Ok(mut watcher) = notify::recommended_watcher(handler) else {
         return;
     };
-    if watcher
-        .watch(src, notify::RecursiveMode::Recursive)
-        .is_err()
-    {
-        return;
+    for dir in folders(root) {
+        let _ = watcher.watch(&dir, notify::RecursiveMode::NonRecursive);
     }
     // Replacing the watcher drops the old one, whose channel then closes its thread.
     *state.watcher.lock().unwrap() = Some(watcher);
@@ -340,20 +329,73 @@ fn watch(app: &AppHandle, state: &App, src: &std::path::Path) {
     std::thread::spawn(move || {
         while let Ok(first) = rx.recv() {
             let mut changes = FileChanges::default();
-            note(&mut changes, first);
+            note(&app, &mut changes, first);
             while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(300)) {
-                note(&mut changes, ev);
+                note(&app, &mut changes, ev);
             }
-            reanalyze(&app, &changes);
+            if !changes.is_empty() {
+                reanalyze(&app, &changes);
+            }
         }
     });
 }
 
+/// Whether a watcher event's path matters: a source file, or a folder that may hold some.
+fn watched(p: &std::path::Path) -> bool {
+    flowmap_core::tsgo::is_source(p) || p.extension().is_none()
+}
+
+/// `root` and the folders under it, without skipped folders or symlinks.
+fn folders(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = vec![root.to_path_buf()];
+    let mut i = 0;
+    while i < out.len() {
+        if let Ok(entries) = std::fs::read_dir(&out[i]) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let keep = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+                    && !name.to_str().is_none_or(flowmap_core::tsgo::skipped_dir);
+                if keep {
+                    out.push(e.path());
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Adds a watcher event's source files to `changes`, as the compiler names them: real
-/// paths, without symlinks in the folders above.
-fn note(changes: &mut FileChanges, ev: notify::Event) {
-    use notify::EventKind;
-    for p in ev.paths.into_iter().filter(|p| is_source(p)) {
+/// paths, without symlinks in the folders above. A new folder is watched too, and the
+/// source files already in it count as created.
+fn note(app: &AppHandle, changes: &mut FileChanges, ev: notify::Event) {
+    use notify::{EventKind, Watcher};
+    let mut paths = Vec::new();
+    for p in ev.paths {
+        let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
+        let skipped = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_none_or(flowmap_core::tsgo::skipped_dir);
+        if is_dir && matches!(ev.kind, EventKind::Create(_)) && !skipped {
+            let state = app.state::<App>();
+            let mut guard = state.watcher.lock().unwrap();
+            for dir in folders(&p) {
+                if let Some(w) = guard.as_mut() {
+                    let _ = w.watch(&dir, notify::RecursiveMode::NonRecursive);
+                }
+                for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    paths.push((f.path(), true));
+                }
+            }
+        } else {
+            paths.push((p, false));
+        }
+    }
+    for (p, inside_new) in paths
+        .into_iter()
+        .filter(|(p, _)| flowmap_core::tsgo::is_source(p))
+    {
         let real = std::fs::canonicalize(&p).unwrap_or_else(|_| {
             let dir = p.parent().and_then(|d| std::fs::canonicalize(d).ok());
             match (dir, p.file_name()) {
@@ -362,6 +404,7 @@ fn note(changes: &mut FileChanges, ev: notify::Event) {
             }
         });
         let list = match ev.kind {
+            _ if inside_new => &mut changes.created,
             EventKind::Create(_) => &mut changes.created,
             EventKind::Remove(_) => &mut changes.deleted,
             _ => &mut changes.changed,

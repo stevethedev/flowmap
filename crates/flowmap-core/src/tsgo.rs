@@ -37,7 +37,38 @@ pub struct FileChanges {
     pub deleted: Vec<PathBuf>,
 }
 
+/// Files a change to which can change the trace, as the app's watcher passes them on.
+/// Build output and dependencies are skipped (design: Live updates, Filter).
+pub fn is_source(path: &Path) -> bool {
+    let skipped = path
+        .components()
+        .any(|c| c.as_os_str().to_str().is_some_and(skipped_dir));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    !skipped
+        && matches!(
+            ext,
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json"
+        )
+}
+
+/// Folders whose files never change a trace: dependencies, build output, and hidden
+/// folders such as `.git`.
+pub fn skipped_dir(name: &str) -> bool {
+    matches!(name, "node_modules" | "dist" | "build" | "target")
+        || name.starts_with('.') && name != "." && name != ".."
+}
+
 impl FileChanges {
+    /// Whether a project or package configuration file is among the changes.
+    pub fn touches_config(&self) -> bool {
+        self.changed
+            .iter()
+            .chain(&self.created)
+            .chain(&self.deleted)
+            .filter_map(|p| p.file_name()?.to_str())
+            .any(|n| n == "package.json" || (n.starts_with("tsconfig") && n.ends_with(".json")))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.created.is_empty() && self.deleted.is_empty()
     }
@@ -429,5 +460,22 @@ mod tests {
         let byte = text.find('x').unwrap();
         assert_eq!(byte, 16);
         assert_eq!(utf16_offset(text, byte), 12);
+    }
+
+    #[test]
+    fn watched_files_and_config_changes() {
+        assert!(is_source(Path::new("/p/src/a.tsx")));
+        assert!(is_source(Path::new("/p/tsconfig.json")));
+        assert!(!is_source(Path::new("/p/node_modules/x/index.ts")));
+        assert!(!is_source(Path::new("/p/dist/a.js")));
+        assert!(!is_source(Path::new("/p/README.md")));
+        let only = |p: &str| FileChanges {
+            changed: vec![PathBuf::from(p)],
+            ..FileChanges::default()
+        };
+        assert!(only("/p/tsconfig.base.json").touches_config());
+        assert!(only("/p/packages/a/package.json").touches_config());
+        assert!(!only("/p/src/config.json").touches_config());
+        assert!(!only("/p/src/a.ts").touches_config());
     }
 }

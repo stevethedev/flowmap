@@ -108,7 +108,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
      `externalBin`. The app uses the packed copy, else `sidecar/`'s. On macOS the packed tsc is not signed yet.
    - CI's `bundle` job builds installers on all three platforms on main and by hand (not on pull requests).
    - `ui/package.json`'s `tauri` script runs from `crates/flowmap-app`: the CLI finds `tauri.conf.json` from there.
-   - Live updates: `analyze` starts a watcher (notify) on the use case's source folder. Source changes, quiet for
+   - Live updates: `analyze` starts a watcher (notify) on the whole project, since the compiler reads files outside
+     the use case's folder. Each folder is watched on its own, skipping `node_modules`, `dist`, `build`, `target`
+     and hidden folders (`tsgo::skipped_dir`): a recursive inotify watch would take one watch per dependency
+     folder. New folders are watched as they appear. Source changes (`tsgo::is_source`), quiet for
      300 ms, re-run the whole analysis in the background; each run takes a generation number and a stale one is
      dropped. The webview gets `flowmap://updated`, calls `refresh` with its open boxes, and keeps camera,
      selection and trace. A failed run leaves the previous diagram up.
@@ -117,7 +120,17 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
      the snapshot stays stale). Opening tsc is about 750 ms of a fresh run; with it kept, a save on excalidraw
      redraws in about 220 ms in the release app (target: under 500 ms). Opening a project or use case starts a
      fresh compiler. `tests/incremental.rs` and `excalidraw_with_a_kept_compiler` check that the kept compiler's
-     trace equals a fresh one. Oxc still re-parses every file (about 70 ms).
+     trace equals a fresh one. Oxc still re-parses every file (about 70 ms). A changed `tsconfig*.json` or
+     `package.json` (`FileChanges::touches_config`) starts a fresh compiler instead.
+   - Incremental equals rebuild: `tests/incremental.rs` also runs seeded random sequences of edits, creates,
+     deletes, renames and restores on every fixture, comparing with a fresh analysis after each step
+     (`FLOWMAP_SEED`, `FLOWMAP_STEPS`). `tests/replay.rs` replays 50 excalidraw commits into a kept compiler:
+     prepare with `scripts/replay-prep.sh /tmp/excalidraw /tmp/replay 50` (dev-only; it runs git on the corpus,
+     flowmap never does), then `FLOWMAP_REPLAY=/tmp/replay [FLOWMAP_REPLAY_EVERY=1] cargo test --release --test
+     replay`. The checkout needs the history (`git fetch --deepen=50`). It passes comparing after every commit;
+     7 of the 50 commits change a config and reopen the compiler.
+   - An entry whose `site` names no handler is an error (`SiteNotFound`), not an empty diagram: line sites move
+     when code above them changes, and the app then keeps the last diagram and shows why.
    - `FLOWMAP_TIMING=1` prints the time of each stage (load, parse, index, tsc open, walk, sources).
    - Saved views (`src/store.rs`): personal view state in `views.sqlite` in the app data folder, never in the repo.
      Per project root: last opened, last use case; per use case: open boxes, camera, selection. The webview saves
