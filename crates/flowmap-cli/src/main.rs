@@ -1,7 +1,8 @@
 //! `flowmap`: command-line interface.
 //!
 //!   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
-//!                  [--open <box-id>]...   print the view with these boxes open, as JSON
+//!                  [--open <box-id>]... [--format mermaid|markdown|json]
+//!                                         print the view with these boxes open (JSON by default)
 //!   flowmap check-trace <file>     validate a trace and report whether it is canonical
 //!   flowmap fmt-trace <file>       print a trace in canonical form
 
@@ -13,7 +14,7 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
                   [--tsconfig <tsconfig.json>] [--tsc <path>] [--catalog <catalog.toml>]
-                  [--open <box-id>]...
+                  [--open <box-id>]... [--format mermaid|markdown|json]
   flowmap check-trace <file>
   flowmap fmt-trace <file>
 
@@ -42,6 +43,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut tsc = None;
             let mut catalog = Catalog::builtin();
             let mut open: Option<std::collections::BTreeSet<String>> = None;
+            let mut format: Option<String> = None;
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -57,6 +59,15 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     }
                     "--tsconfig" => {
                         tsconfig = Some(PathBuf::from(it.next().ok_or("--tsconfig needs a path")?))
+                    }
+                    "--format" => {
+                        let f = it
+                            .next()
+                            .ok_or("--format needs mermaid, markdown or json")?;
+                        if !matches!(f.as_str(), "mermaid" | "markdown" | "json") {
+                            return Err(format!("unknown format `{f}`: mermaid, markdown or json"));
+                        }
+                        format = Some(f.clone());
                     }
                     "--open" => {
                         let id = it.next().ok_or("--open needs a box id")?;
@@ -94,7 +105,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 catalog,
                 ..Options::new(tier, level)
             };
-            if let Some(open) = open {
+            if open.is_some() || format.is_some() {
+                let open = open.unwrap_or_default();
                 let model =
                     flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
                 let name = src
@@ -103,10 +115,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 let tree =
                     flowmap_core::view::Tree::from_trace(&model.trace_at(Level::Function), &name);
                 let v = flowmap_core::view::view(&model, &tree, &open);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
-                );
+                match format.as_deref() {
+                    Some("mermaid") => print!("{}", flowmap_core::export::mermaid(&v)),
+                    Some("markdown") => {
+                        print!("{}", flowmap_core::export::markdown(&v, &entry.entry))
+                    }
+                    _ => println!("{}", flowmap_core::export::json(&v)),
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             let trace = analyze(&src, &entry, &opts).map_err(|e| e.to_string())?;

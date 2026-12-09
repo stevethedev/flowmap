@@ -2,6 +2,7 @@
 //! produces the data flow trace defined in `docs/analyzer-spec.md`.
 
 pub mod catalog;
+pub mod export;
 pub mod flow;
 pub mod trace;
 pub mod tsgo;

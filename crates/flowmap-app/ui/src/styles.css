@@ -31,7 +31,7 @@ code, .ev { font-family: var(--mono); font-size: 12px; }
 h1 { margin: 0; font-size: 22px; line-height: 1; letter-spacing: -0.02em; font-weight: 800; }
 .meta { color: var(--mute); font-size: 13px; }
 .top select { height: 32px; border: 1.5px solid var(--line); border-radius: 6px; background: var(--bg); padding: 0 8px; }
-.top .act { margin-left: auto; }
+.top .grow { flex: 1; }
 .bar2 {
   display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;
   padding: 6px 16px; border-bottom: 1px solid var(--line); font-size: 13px; min-height: 34px;

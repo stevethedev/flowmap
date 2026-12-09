@@ -49,6 +49,15 @@ methods = ["draw"]
 ```
 
 You can also pass the folder on the command line: `npm run tauri -- dev -- -- /path/to/repo`.
+To keep a diagram in your docs current, export the view from CI:
+
+```sh
+flowmap analyze packages/excalidraw --entry export-png.json --tsconfig tsconfig.json \
+  --open . --open data/ --format markdown > docs/export-png.md
+```
+
+In the app, Export saves the view on screen as Markdown with Mermaid, an SVG image or JSON.
+
 To build an installable app with the compiler packed in, so Tier 2 works outside this repo:
 
 ```sh

@@ -381,6 +381,85 @@ fn save_view(state: State<'_, App>, view: SavedView) -> Res<()> {
     Ok(())
 }
 
+/// Exports the view on screen (design: Notation and export). Rust asks where to save
+/// with the native dialog; the webview sends only the format, its open boxes and, for
+/// SVG, where it drew each box and label. Returns the saved file's name, or nothing if
+/// the person cancelled.
+#[tauri::command]
+async fn export_view(
+    app: AppHandle,
+    state: State<'_, App>,
+    format: String,
+    open: Vec<String>,
+    boxes: Vec<flowmap_core::export::Placed>,
+    labels: Vec<flowmap_core::export::LabelAt>,
+) -> Res<Option<String>> {
+    let (text, case) = {
+        let guard = state.analysis.lock().unwrap();
+        let a = guard.as_ref().ok_or("nothing is analyzed")?;
+        let set: BTreeSet<String> = open
+            .into_iter()
+            .filter(|o| a.tree.nodes.contains_key(o))
+            .collect();
+        let v = view::view(&a.model, &a.tree, &set);
+        let case = state
+            .case
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "view".into());
+        let text = match format.as_str() {
+            "mermaid" => flowmap_core::export::markdown(&v, &case),
+            "svg" => flowmap_core::export::svg(&v, &boxes, &labels),
+            "json" => flowmap_core::export::json(&v),
+            _ => return Err(format!("unknown export format `{format}`")),
+        };
+        (text, case)
+    };
+    let (ext, label) = match format.as_str() {
+        "mermaid" => ("md", "Markdown with Mermaid"),
+        "svg" => ("svg", "SVG image"),
+        _ => ("json", "JSON"),
+    };
+    let safe: String = case
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .set_file_name(format!("{safe}.{ext}"))
+        .add_filter(label, &[ext])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+/// Writes through a temporary file beside `path` and a rename, so a symlink at `path`
+/// is replaced, never written through (design: Security).
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.flowmap-{}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// What a datum is made from and what it becomes, in the current view.
 #[tauri::command]
 fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<DatumPath> {
@@ -409,6 +488,7 @@ pub fn run() {
             toggle,
             refresh,
             save_view,
+            export_view,
             datum_path
         ])
         .run(tauri::generate_context!())
@@ -441,6 +521,8 @@ mod bindings {
             Shown::decl(&cfg),
             Updated::decl(&cfg),
             SavedView::decl(&cfg),
+            flowmap_core::export::Placed::decl(&cfg),
+            flowmap_core::export::LabelAt::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`.\n\

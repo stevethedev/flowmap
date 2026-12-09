@@ -74,3 +74,7 @@ camera: string | null,
  * The selection as JSON, if anything was selected.
  */
 selection: string | null, };
+
+export type Placed = { id: string, x: number, y: number, w: number, h: number, };
+
+export type LabelAt = { id: number, x: number, y: number, };

@@ -25,7 +25,7 @@ zoomable **data flow diagram** (DFD). It is not a dependency graph and not a seq
 
 ```
 crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk), view.rs (views)
-crates/flowmap-cli    `flowmap` command: analyze (--open <box> prints a view as JSON), check-trace, fmt-trace
+crates/flowmap-cli    `flowmap` command: analyze (--open <box>, --format mermaid|markdown|json prints a view), check-trace, fmt-trace
 crates/flowmap-app    Tauri shell; ui/ is the webview (React Flow, ELK in a worker). Not a default member:
                       it embeds ui/dist, so build the UI first
 fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace
@@ -116,7 +116,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    - Saved views (`src/store.rs`): personal view state in `views.sqlite` in the app data folder, never in the repo.
      Per project root: last opened, last use case; per use case: open boxes, camera, selection. The webview saves
      400 ms after the view stops changing; `analyze` returns what was saved; `startup` reopens the last project.
-   - Not yet: exports, the analysis cache.
+   - Exports (`flowmap-core/src/export.rs`): the current view as Markdown with Mermaid, SVG or JSON. The app's Export
+     menu asks where to save in Rust and writes through a temp file and rename; for SVG the webview sends only the
+     box and label positions it drew. The CLI writes Mermaid, Markdown or JSON with `--format`. Names are untrusted:
+     Mermaid ids are generated and labels entity-escaped, with no `click` or links; the SVG has no script,
+     `foreignObject` or links. Tests feed both hostile names.
+   - Not yet: the analysis cache.
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
 
 ## Working style

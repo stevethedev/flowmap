@@ -17,7 +17,7 @@ import {
 } from "@xyflow/react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { backend } from "./backend";
-import { EMPTY, edgeLabel, fmtSet, layout, placeLabels, shownNotes, whenLabel, type Placed } from "./layout";
+import { EMPTY, absolute, edgeLabel, fmtSet, layout, placeLabels, shownNotes, whenLabel, type Placed } from "./layout";
 import type { Analyzed, DatumPath, Exchange, Note, Opened, View, VisibleBox } from "./types";
 
 const MIN_READABLE = 0.5;
@@ -604,6 +604,19 @@ function Diagram() {
     );
   }, [view, placed, setNodes, setEdges]);
 
+  // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
+  const exportAs = async (format: "mermaid" | "svg" | "json") => {
+    if (!view) return;
+    const boxes = [...absolute(view, placed).values()];
+    const labels = [...placeLabels(view, placed)].map(([id, at]) => ({ id, x: at.x, y: at.y }));
+    try {
+      const name = await backend.exportView(format, open, boxes, labels);
+      if (name) setStatus(`Exported ${name}`);
+    } catch (e) {
+      fail(e);
+    }
+  };
+
   // Named, so a use case can find it by name: `site = "App.tsx:openFolder"`.
   const openFolder = () => backend.openProject().then(opened, fail);
 
@@ -621,6 +634,22 @@ function Diagram() {
                 {c.title}
               </option>
             ))}
+          </select>
+        )}
+        <span className="grow" />
+        {view && (
+          <select
+            className="export"
+            value=""
+            aria-label="Export"
+            onChange={(e) => void exportAs(e.target.value as "mermaid" | "svg" | "json")}
+          >
+            <option value="" disabled>
+              Export…
+            </option>
+            <option value="mermaid">Mermaid (Markdown)</option>
+            <option value="svg">SVG image</option>
+            <option value="json">JSON</option>
           </select>
         )}
         <button className="act" disabled={busy} onClick={openFolder}>
