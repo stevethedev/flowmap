@@ -161,3 +161,14 @@ aside p { margin: 6px 0; }
 .modes .act.small:first-child { border-radius: 4px 0 0 4px; }
 .modes .act.small:last-child { border-radius: 0 4px 4px 0; border-left: 0; }
 .act[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+
+/* After a save, what changed pulses red and fades (design: Live updates). */
+@keyframes pulse-box { from { box-shadow: 0 0 0 4px var(--red); } to { box-shadow: 0 0 0 0 transparent; } }
+@keyframes pulse-line { from { stroke: var(--red); stroke-width: 3px; } to { stroke: var(--edge); stroke-width: 1.2px; } }
+@keyframes pulse-label { from { outline: 2px solid var(--red); } to { outline: 2px solid transparent; } }
+.box.is-changed { animation: pulse-box 3.5s ease-out 1; }
+.react-flow__edge-path.is-changed, .xedge.is-changed { animation: pulse-line 3.5s ease-out 1; }
+.xlabel.is-changed { animation: pulse-label 3.5s ease-out 1; }
+@media (prefers-reduced-motion: reduce) {
+  .box.is-changed, .xedge.is-changed, .xlabel.is-changed { animation: none; outline: 2px solid var(--red); }
+}

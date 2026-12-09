@@ -2,7 +2,7 @@
 // large view never blocks the window.
 import ELK, { type ElkExtendedEdge, type ElkNode } from "elkjs/lib/elk-api.js";
 import workerUrl from "elkjs/lib/elk-worker.min.js?url";
-import type { Note, View, VisibleBox } from "./types";
+import type { Exchange, Note, View, VisibleBox } from "./types";
 
 const elk = new ELK({ workerUrl });
 const ROOT = "__root";
@@ -241,4 +241,34 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
   };
   walk(out);
   return placed;
+}
+
+/** What changed between two views of the same open boxes, for the pulse after a save. */
+export interface Changes {
+  boxes: Set<string>;
+  exchanges: Set<number>;
+}
+
+/** An exchange by what it says, not its index, which shifts between runs. */
+function exchangeKey(x: Exchange): string {
+  return `${x.asker}|${x.answerer}|${x.given.join(",")}|${x.got.join(",")}|${x.when ?? ""}`;
+}
+
+/**
+ * Boxes that are new or whose annotations or gaps changed, and exchanges that are new or
+ * carry other data (design: Live updates, the changed nodes and edges pulse).
+ */
+export function changes(before: View, after: View): Changes {
+  const sig = (v: View, id: string) =>
+    JSON.stringify([
+      v.notes.filter((n) => n.box === id),
+      v.gaps.filter((g) => g.box === id).map((g) => g.text),
+    ]);
+  const had = new Set(before.boxes.map((b) => b.id));
+  const boxes = new Set(
+    after.boxes.filter((b) => !had.has(b.id) || sig(before, b.id) !== sig(after, b.id)).map((b) => b.id),
+  );
+  const old = new Set(before.exchanges.map(exchangeKey));
+  const exchanges = new Set(after.exchanges.filter((x) => !old.has(exchangeKey(x))).map((x) => x.id));
+  return { boxes, exchanges };
 }

@@ -17,7 +17,19 @@ import {
 } from "@xyflow/react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { backend } from "./backend";
-import { EMPTY, absolute, edgeLabel, fmtSet, layout, placeLabels, shownNotes, whenLabel, type Placed } from "./layout";
+import {
+  EMPTY,
+  absolute,
+  changes,
+  edgeLabel,
+  fmtSet,
+  layout,
+  placeLabels,
+  shownNotes,
+  whenLabel,
+  type Changes,
+  type Placed,
+} from "./layout";
 import type { Analyzed, DatumPath, Diagnostics, Exchange, Note, Opened, View, VisibleBox } from "./types";
 
 const MIN_READABLE = 0.5;
@@ -41,6 +53,8 @@ interface Ui {
   gapsOf: Map<string, string[]>;
   /** Where a numbered datum was made (Rule 2.7). */
   madeAt: (datum: string) => string | null;
+  /** What the last save changed, for a few seconds. */
+  changed: Changes | null;
 }
 
 const UiContext = createContext<Ui | null>(null);
@@ -125,6 +139,7 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
     selected ? "is-selected" : "",
     gaps.length > 0 ? "has-gap" : "",
     faded && !b.open ? "is-faded" : "",
+    ui.changed?.boxes.has(b.id) ? "is-changed" : "",
   ].join(" ");
   return (
     <div
@@ -185,17 +200,18 @@ function ExchangeEdge(props: EdgeProps<XEdge>) {
   const [a, b] = edgeLabel(x.given, x.got);
   const when = whenLabel(x.when);
   const cond = x.when ? "is-cond" : "";
+  const fresh = ui.changed?.exchanges.has(x.id) ? "is-changed" : "";
   return (
     <>
       <BaseEdge
         path={path}
         markerEnd={props.markerEnd}
-        className={`xedge m-${mark} ${cond} ${props.selected ? "is-selected" : ""}`}
+        className={`xedge m-${mark} ${cond} ${fresh} ${props.selected ? "is-selected" : ""}`}
       />
       {tied && <path d={`M${mx},${my} L${lx},${ly}`} className={`xtie m-${mark}`} />}
       <EdgeLabelRenderer>
         <button
-          className={`xlabel nodrag nopan m-${mark} ${props.selected ? "is-selected" : ""}`}
+          className={`xlabel nodrag nopan m-${mark} ${fresh} ${props.selected ? "is-selected" : ""}`}
           style={{ transform: `translate(-50%, -50%) translate(${lx}px, ${ly}px)` }}
           onClick={() => onPick(x.id)}
           title={`${a} ${b}${x.when ? ` when ${x.when}` : ""}`}
@@ -610,6 +626,8 @@ function Diagram() {
   const [stale, setStale] = useState<string | null>(null);
   const [showDiag, setShowDiag] = useState(false);
   const [mode, setMode] = useState<"diagram" | "outline">("diagram");
+  const [changed, setChanged] = useState<Changes | null>(null);
+  const changedTimer = useRef<number | undefined>(undefined);
 
   const fail = (e: unknown) => setStatus(`Error: ${String(e)}`);
 
@@ -722,8 +740,8 @@ function Diagram() {
   }, [opened]);
 
   // A saved file re-analyzes the use case on screen; redraw it with the same boxes open.
-  const latest = useRef({ open, trace, sel });
-  latest.current = { open, trace, sel };
+  const latest = useRef({ open, trace, sel, view });
+  latest.current = { open, trace, sel, view };
   useEffect(() => {
     const off = backend.onUpdated(async (u) => {
       if (u.diagnostics) setDiag(u.diagnostics);
@@ -740,7 +758,15 @@ function Diagram() {
       setStale(null);
       try {
         const s = await backend.refresh(latest.current.open);
+        const before = latest.current.view;
         await show(s.view, s.open, undefined, true);
+        // What the save changed pulses, then fades (design: Live updates).
+        if (before) {
+          const c = changes(before, s.view);
+          window.clearTimeout(changedTimer.current);
+          setChanged(c.boxes.size + c.exchanges.size > 0 ? c : null);
+          changedTimer.current = window.setTimeout(() => setChanged(null), 4000);
+        }
         const t = latest.current.trace;
         setTrace(t ? { datum: t.datum, path: await backend.datumPath(s.open, t.datum) } : null);
         setStatus(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
@@ -806,8 +832,8 @@ function Diagram() {
     for (const g of view?.gaps ?? []) gapsOf.set(g.box, [...(gapsOf.get(g.box) ?? []), g.text]);
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
     const madeAt = (d: string) => at.get(d) ?? null;
-    return { trace, mark: (d) => markOf(trace, d), pickDatum, toggle, notesOf, gapsOf, madeAt };
-  }, [view, trace, pickDatum, toggle]);
+    return { trace, mark: (d) => markOf(trace, d), pickDatum, toggle, notesOf, gapsOf, madeAt, changed };
+  }, [view, trace, pickDatum, toggle, changed]);
 
   // React Flow owns the node and edge state (it measures them); layout replaces them.
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
