@@ -123,3 +123,38 @@ fn excalidraw_export_png() {
     }
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
+
+/// Re-analysis with the compiler kept and told one file changed gives the same trace, and
+/// says how long it took (design: Performance targets, save to redraw under 500 ms).
+#[test]
+fn excalidraw_with_a_kept_compiler() {
+    let Some(corpus) = std::env::var_os("FLOWMAP_EXCALIDRAW").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_EXCALIDRAW to an excalidraw checkout");
+        return;
+    };
+    let dir = fixtures_root().join("excalidraw-export-png");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let src = corpus.join("packages/excalidraw");
+    let opts = Options {
+        tsconfig: Some(corpus.join("tsconfig.json")),
+        tsc: Some(tsc().expect("Tier 2 needs sidecar/node_modules")),
+        ..Options::new(Tier::Two, Level::Function)
+    };
+    let fresh = analyze(&src, &entry, &opts).unwrap();
+    let mut kept = flowmap_core::open_tsgo(&opts).unwrap();
+    flowmap_core::analyze_with(&src, &entry, &opts, Some(&mut kept)).unwrap();
+    let started = std::time::Instant::now();
+    let changes = flowmap_core::tsgo::FileChanges {
+        changed: vec![std::fs::canonicalize(src.join("data/index.ts")).unwrap()],
+        ..Default::default()
+    };
+    kept.update(&changes).unwrap();
+    let again = flowmap_core::analyze_with(&src, &entry, &opts, Some(&mut kept))
+        .unwrap()
+        .trace_at(Level::Function);
+    eprintln!(
+        "re-analysis with a kept compiler: {} ms",
+        started.elapsed().as_millis()
+    );
+    assert_eq!(again.to_string(), fresh.to_string());
+}

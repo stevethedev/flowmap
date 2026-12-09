@@ -29,6 +29,20 @@ pub struct Tsgo {
     files: std::collections::HashMap<String, Vec<u8>>,
 }
 
+/// Files that changed on disk since the compiler's snapshot, as absolute paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileChanges {
+    pub changed: Vec<PathBuf>,
+    pub created: Vec<PathBuf>,
+    pub deleted: Vec<PathBuf>,
+}
+
+impl FileChanges {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.created.is_empty() && self.deleted.is_empty()
+    }
+}
+
 /// A function declaration the checker points to.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Declaration {
@@ -176,6 +190,48 @@ impl Tsgo {
             .as_u64()
             .ok_or_else(|| TsgoError::Protocol("createSnapshot: no project".into()))?;
         Ok(t)
+    }
+
+    /// Moves to a new snapshot that sees the files that changed on disk since the last
+    /// one; the compiler re-checks only what they affect. The old snapshot is released.
+    pub fn update(&mut self, changes: &FileChanges) -> Result<(), TsgoError> {
+        let list = |v: &[PathBuf]| {
+            v.iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let snap = self.request(
+            "updateSnapshot",
+            json!({
+                "snapshot": self.snapshot,
+                // The changed project is rebuilt now, not left dirty with its old program.
+                "changes": { "ensurePrograms": true, "fileNotifications": {
+                    "changed": list(&changes.changed),
+                    "created": list(&changes.created),
+                    "deleted": list(&changes.deleted),
+                } }
+            }),
+        )?;
+        let next = snap["snapshot"]
+            .as_u64()
+            .ok_or_else(|| TsgoError::Protocol("updateSnapshot: no snapshot".into()))?;
+        // Only replaced projects come back; an empty list keeps the handle.
+        if let Some(h) = snap["projects"][0]["handle"].as_u64() {
+            self.project = h;
+        }
+        if next != self.snapshot {
+            let old = std::mem::replace(&mut self.snapshot, next);
+            self.request("release", json!({ "snapshot": old }))?;
+        }
+        for p in changes
+            .changed
+            .iter()
+            .chain(&changes.created)
+            .chain(&changes.deleted)
+        {
+            self.files.remove(p.to_string_lossy().as_ref());
+        }
+        Ok(())
     }
 
     /// The declarations of the call signatures of the value at `position` (UTF-16 units).

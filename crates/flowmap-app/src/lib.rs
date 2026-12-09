@@ -8,6 +8,7 @@ mod project;
 mod store;
 
 use flowmap_core::flow::Model;
+use flowmap_core::tsgo::FileChanges;
 use flowmap_core::view::{self, Path as DatumPath, Tree, View};
 use flowmap_core::{Level, Options, Tier};
 use project::{Project, UseCaseSummary};
@@ -33,6 +34,15 @@ struct App {
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     /// Personal view state; `None` if the app data folder could not be opened.
     store: Mutex<Option<Store>>,
+    /// The Tier 2 compiler, kept between re-analyses and told which files changed, so a
+    /// save does not start it again (design: Performance targets).
+    compiler: Mutex<Option<Compiler>>,
+}
+
+struct Compiler {
+    tsc: PathBuf,
+    tsconfig: PathBuf,
+    tsgo: flowmap_core::tsgo::Tsgo,
 }
 
 impl App {
@@ -175,25 +185,61 @@ fn job(state: &App, case: &str) -> Res<Job> {
 }
 
 /// Runs one analysis; Tier 2 when the compiler and a tsconfig are at hand, else Tier 1.
-fn run_job(job: Job, tsc: Option<PathBuf>) -> Res<(Analysis, u8)> {
+/// `kept` is a compiler from an earlier run, told about `changes` first; the one to keep
+/// for the next run comes back. A failure drops it, so the next run starts afresh.
+fn run_job(
+    job: Job,
+    tsc: Option<PathBuf>,
+    kept: Option<Compiler>,
+    changes: &FileChanges,
+) -> (Res<(Analysis, u8)>, Option<Compiler>) {
     let tier = if tsc.is_some() && job.tsconfig.is_some() {
         Tier::Two
     } else {
         Tier::One
     };
     let opts = Options {
-        tsconfig: job.tsconfig,
-        tsc,
+        tsconfig: job.tsconfig.clone(),
+        tsc: tsc.clone(),
         catalog: job.catalog,
         ..Options::new(tier, Level::Function)
     };
-    let model =
-        flowmap_core::analyze_model(&job.src, &job.entry, &opts).map_err(|e| e.to_string())?;
+    let mut compiler = None;
+    if let (Tier::Two, Some(tsc), Some(tsconfig)) = (tier, tsc, job.tsconfig) {
+        // The kept compiler if it is for this project, updated; else a new one.
+        let reused = kept
+            .filter(|c| c.tsc == tsc && c.tsconfig == tsconfig)
+            .and_then(|mut c| (changes.is_empty() || c.tsgo.update(changes).is_ok()).then_some(c));
+        compiler = match reused {
+            Some(c) => Some(c),
+            None => match flowmap_core::open_tsgo(&opts) {
+                Ok(tsgo) => Some(Compiler {
+                    tsc,
+                    tsconfig,
+                    tsgo,
+                }),
+                Err(e) => return (Err(e.to_string()), None),
+            },
+        };
+    }
+    let model = flowmap_core::analyze_with(
+        &job.src,
+        &job.entry,
+        &opts,
+        compiler.as_mut().map(|c| &mut c.tsgo),
+    );
+    let model = match model {
+        Ok(m) => m,
+        Err(e) => return (Err(e.to_string()), None),
+    };
     let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
-    Ok((
-        Analysis { model, tree },
-        if tier == Tier::Two { 2 } else { 1 },
-    ))
+    (
+        Ok((
+            Analysis { model, tree },
+            if tier == Tier::Two { 2 } else { 1 },
+        )),
+        compiler,
+    )
 }
 
 fn millis(started: std::time::Instant) -> u32 {
@@ -209,9 +255,16 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
     let tsc = tsc(&app);
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
-    let (analysis, tier) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc))
-        .await
-        .map_err(|e| e.to_string())??;
+    // Opening a use case starts the compiler afresh: files outside the watched folder
+    // may have changed since the last one.
+    *state.compiler.lock().unwrap() = None;
+    let (result, compiler) = tauri::async_runtime::spawn_blocking(move || {
+        run_job(job, tsc, None, &FileChanges::default())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    *state.compiler.lock().unwrap() = compiler;
+    let (analysis, tier) = result?;
     if state.generation.load(Ordering::SeqCst) != generation {
         return Err("superseded by a newer analysis".into());
     }
@@ -264,12 +317,12 @@ fn is_source(path: &std::path::Path) -> bool {
 /// once the changes have been quiet for a moment.
 fn watch(app: &AppHandle, state: &App, src: &std::path::Path) {
     use notify::Watcher;
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Event>();
     let handler = move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
             && ev.paths.iter().any(|p| is_source(p))
         {
-            let _ = tx.send(());
+            let _ = tx.send(ev);
         }
     };
     let Ok(mut watcher) = notify::recommended_watcher(handler) else {
@@ -285,24 +338,56 @@ fn watch(app: &AppHandle, state: &App, src: &std::path::Path) {
     *state.watcher.lock().unwrap() = Some(watcher);
     let app = app.clone();
     std::thread::spawn(move || {
-        while rx.recv().is_ok() {
-            while rx
-                .recv_timeout(std::time::Duration::from_millis(300))
-                .is_ok()
-            {}
-            reanalyze(&app);
+        while let Ok(first) = rx.recv() {
+            let mut changes = FileChanges::default();
+            note(&mut changes, first);
+            while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(300)) {
+                note(&mut changes, ev);
+            }
+            reanalyze(&app, &changes);
         }
     });
 }
 
-fn reanalyze(app: &AppHandle) {
+/// Adds a watcher event's source files to `changes`, as the compiler names them: real
+/// paths, without symlinks in the folders above.
+fn note(changes: &mut FileChanges, ev: notify::Event) {
+    use notify::EventKind;
+    for p in ev.paths.into_iter().filter(|p| is_source(p)) {
+        let real = std::fs::canonicalize(&p).unwrap_or_else(|_| {
+            let dir = p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+            match (dir, p.file_name()) {
+                (Some(d), Some(n)) => d.join(n),
+                _ => p.clone(),
+            }
+        });
+        let list = match ev.kind {
+            EventKind::Create(_) => &mut changes.created,
+            EventKind::Remove(_) => &mut changes.deleted,
+            _ => &mut changes.changed,
+        };
+        if !list.contains(&real) {
+            list.push(real);
+        }
+    }
+}
+
+fn reanalyze(app: &AppHandle, changes: &FileChanges) {
     let state = app.state::<App>();
     let Some(case) = state.case.lock().unwrap().clone() else {
         return;
     };
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
-    let result = job(&state, &case).and_then(|j| run_job(j, tsc(app)));
+    let kept = state.compiler.lock().unwrap().take();
+    let result = match job(&state, &case) {
+        Ok(j) => {
+            let (result, compiler) = run_job(j, tsc(app), kept, changes);
+            *state.compiler.lock().unwrap() = compiler;
+            result
+        }
+        Err(e) => Err(e),
+    };
     if state.generation.load(Ordering::SeqCst) != generation {
         return;
     }

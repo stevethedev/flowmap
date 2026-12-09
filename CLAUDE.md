@@ -111,8 +111,14 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    - Live updates: `analyze` starts a watcher (notify) on the use case's source folder. Source changes, quiet for
      300 ms, re-run the whole analysis in the background; each run takes a generation number and a stale one is
      dropped. The webview gets `flowmap://updated`, calls `refresh` with its open boxes, and keeps camera,
-     selection and trace. A failed run leaves the previous diagram up. Incremental analysis is not done yet: a
-     full rebuild is the reference it must match.
+     selection and trace. A failed run leaves the previous diagram up.
+   - Kept compiler: the app keeps one `tsc --api` session (`App.compiler`) between re-analyses and passes it the
+     changed, created and deleted files (`Tsgo::update`, `updateSnapshot` with `ensurePrograms: true`; without it
+     the snapshot stays stale). Opening tsc is about 750 ms of a fresh run; with it kept, a save on excalidraw
+     redraws in about 220 ms in the release app (target: under 500 ms). Opening a project or use case starts a
+     fresh compiler. `tests/incremental.rs` and `excalidraw_with_a_kept_compiler` check that the kept compiler's
+     trace equals a fresh one. Oxc still re-parses every file (about 70 ms).
+   - `FLOWMAP_TIMING=1` prints the time of each stage (load, parse, index, tsc open, walk, sources).
    - Saved views (`src/store.rs`): personal view state in `views.sqlite` in the app data folder, never in the repo.
      Per project root: last opened, last use case; per use case: open boxes, camera, selection. The webview saves
      400 ms after the view stops changing; `analyze` returns what was saved; `startup` reopens the last project.
@@ -121,7 +127,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
      box and label positions it drew. The CLI writes Mermaid, Markdown or JSON with `--format`. Names are untrusted:
      Mermaid ids are generated and labels entity-escaped, with no `click` or links; the SVG has no script,
      `foreignObject` or links. Tests feed both hostile names.
-   - Not yet: the analysis cache.
+   - Not yet: a per-file fact cache (would cut the re-parse and the first run).
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
 
 ## Working style

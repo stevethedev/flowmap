@@ -132,27 +132,62 @@ pub fn analyze_model(
     entry: &Entry,
     opts: &Options,
 ) -> Result<flow::Model, AnalyzeError> {
+    analyze_with(src, entry, opts, None)
+}
+
+/// Opens the Tier 2 compiler for `opts`, to keep between analyses (`analyze_with`).
+pub fn open_tsgo(opts: &Options) -> Result<tsgo::Tsgo, AnalyzeError> {
+    let tsc = opts
+        .tsc
+        .as_deref()
+        .ok_or(AnalyzeError::Tier2("no tsc binary".into()))?;
+    let cfg = opts
+        .tsconfig
+        .as_deref()
+        .ok_or(AnalyzeError::Tier2("no tsconfig".into()))?;
+    let cfg = std::fs::canonicalize(cfg).map_err(|e| AnalyzeError::Io(cfg.into(), e))?;
+    tsgo::Tsgo::open(tsc, &cfg).map_err(|e| AnalyzeError::Tier2(e.to_string()))
+}
+
+/// Like `analyze_model`, with a compiler kept from an earlier analysis at Tier 2: the app
+/// updates it with the files that changed instead of starting it again. Its result must
+/// equal a fresh analysis (design: Incremental).
+pub fn analyze_with(
+    src: &Path,
+    entry: &Entry,
+    opts: &Options,
+    kept: Option<&mut tsgo::Tsgo>,
+) -> Result<flow::Model, AnalyzeError> {
+    // FLOWMAP_TIMING=1 prints how long each stage took, to stderr.
+    let timing = std::env::var_os("FLOWMAP_TIMING").is_some();
+    let mut t = std::time::Instant::now();
+    let mut lap = |stage: &str| {
+        if timing {
+            eprintln!("{stage:>10}: {:>5} ms", t.elapsed().as_millis());
+        }
+        t = std::time::Instant::now();
+    };
     let sources = workspace::Sources::load(src)?;
+    lap("load");
     let allocs: Vec<oxc_allocator::Allocator> =
         sources.texts.iter().map(|_| Default::default()).collect();
     let programs = workspace::parse(&sources, &allocs);
+    lap("parse");
     let ws = workspace::Workspace::index(&sources, &programs, &opts.catalog);
+    lap("index");
     // Stage 2: Tier 2 answers what the walk cannot resolve from the code alone.
-    let mut tsgo = match opts.tier {
-        Tier::One => None,
-        Tier::Two => {
-            let tsc = opts
-                .tsc
-                .as_deref()
-                .ok_or(AnalyzeError::Tier2("no tsc binary".into()))?;
-            let cfg = opts
-                .tsconfig
-                .as_deref()
-                .ok_or(AnalyzeError::Tier2("no tsconfig".into()))?;
-            let cfg = std::fs::canonicalize(cfg).map_err(|e| AnalyzeError::Io(cfg.into(), e))?;
-            Some(tsgo::Tsgo::open(tsc, &cfg).map_err(|e| AnalyzeError::Tier2(e.to_string()))?)
-        }
+    let mut opened = None;
+    let tsgo = match (opts.tier, kept) {
+        (Tier::One, _) => None,
+        (Tier::Two, Some(t)) => Some(t),
+        (Tier::Two, None) => Some(opened.insert(open_tsgo(opts)?)),
     };
+    lap("tsc open");
     let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
-    flow::run(&ws, entry, &root, tsgo.as_mut())
+    let model = flow::run(&ws, entry, &root, tsgo);
+    lap("walk");
+    if timing {
+        eprintln!("{:>10}: {} files", "sources", sources.texts.len());
+    }
+    model
 }
