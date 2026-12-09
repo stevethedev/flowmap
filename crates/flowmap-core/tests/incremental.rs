@@ -122,7 +122,10 @@ fn sources(src: &Path) -> Vec<PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "ts" || x == "tsx" || x == "js") {
+            } else if p
+                .extension()
+                .is_some_and(|x| x == "ts" || x == "tsx" || x == "js")
+            {
                 out.push(p);
             }
         }

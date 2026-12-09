@@ -7,6 +7,7 @@
 mod project;
 mod store;
 
+use flowmap_core::diagnostics::Diagnostics;
 use flowmap_core::flow::Model;
 use flowmap_core::tsgo::FileChanges;
 use flowmap_core::view::{self, Path as DatumPath, Tree, View};
@@ -89,6 +90,8 @@ struct Analyzed {
     view: View,
     /// Camera and selection from last time, for the webview to restore.
     saved: Option<SavedView>,
+    /// Files, syntax errors, imports and stage times, for the diagnostics panel.
+    diagnostics: Diagnostics,
 }
 
 type Res<T> = Result<T, String>;
@@ -275,6 +278,7 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
         .filter(|o| analysis.tree.nodes.contains_key(o))
         .collect();
     let v = view::view(&analysis.model, &analysis.tree, &open);
+    let diagnostics = analysis.model.diagnostics.clone();
     *state.analysis.lock().unwrap() = Some(analysis);
     *state.case.lock().unwrap() = Some(case);
     // The whole project: the compiler reads files outside the use case's source folder
@@ -286,6 +290,7 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
         open: open.into_iter().collect(),
         view: v,
         saved,
+        diagnostics,
     })
 }
 
@@ -296,6 +301,11 @@ struct Updated {
     millis: u32,
     /// Why the re-analysis failed; the previous analysis stays on screen.
     problem: Option<String>,
+    /// The new run's diagnostics, when it ran. With a broken file in them, the diagram on
+    /// screen is the last good one (design: Edge cases).
+    diagnostics: Option<Diagnostics>,
+    /// The diagram on screen is older than the code: a file does not parse.
+    stale: bool,
 }
 
 /// Watches the project at `root` and re-analyzes the use case on screen when a source file
@@ -430,18 +440,41 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
         return;
     }
     let updated = match result {
+        // A file mid-edit: keep the last good diagram, say where (design: Edge cases).
+        Ok((analysis, tier))
+            if !analysis.model.diagnostics.broken.is_empty()
+                && state.analysis.lock().unwrap().is_some() =>
+        {
+            let d = analysis.model.diagnostics.clone();
+            let b = &d.broken[0];
+            Updated {
+                tier,
+                millis: millis(started),
+                problem: Some(format!(
+                    "{}:{} does not parse ({}); showing the last good diagram",
+                    b.file, b.line, b.message
+                )),
+                diagnostics: Some(d),
+                stale: true,
+            }
+        }
         Ok((analysis, tier)) => {
+            let d = analysis.model.diagnostics.clone();
             *state.analysis.lock().unwrap() = Some(analysis);
             Updated {
                 tier,
                 millis: millis(started),
                 problem: None,
+                stale: !d.broken.is_empty(),
+                diagnostics: Some(d),
             }
         }
         Err(e) => Updated {
             tier: 0,
             millis: millis(started),
             problem: Some(e),
+            diagnostics: None,
+            stale: false,
         },
     };
     let _ = app.emit("flowmap://updated", updated);
@@ -643,6 +676,10 @@ mod bindings {
             Analyzed::decl(&cfg),
             Shown::decl(&cfg),
             Updated::decl(&cfg),
+            flowmap_core::diagnostics::Diagnostics::decl(&cfg),
+            flowmap_core::diagnostics::Broken::decl(&cfg),
+            flowmap_core::diagnostics::Unresolved::decl(&cfg),
+            flowmap_core::diagnostics::Stage::decl(&cfg),
             SavedView::decl(&cfg),
             flowmap_core::export::Placed::decl(&cfg),
             flowmap_core::export::LabelAt::decl(&cfg),

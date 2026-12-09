@@ -18,7 +18,7 @@ import {
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { backend } from "./backend";
 import { EMPTY, absolute, edgeLabel, fmtSet, layout, placeLabels, shownNotes, whenLabel, type Placed } from "./layout";
-import type { Analyzed, DatumPath, Exchange, Note, Opened, View, VisibleBox } from "./types";
+import type { Analyzed, DatumPath, Diagnostics, Exchange, Note, Opened, View, VisibleBox } from "./types";
 
 const MIN_READABLE = 0.5;
 
@@ -212,6 +212,87 @@ function ExchangeEdge(props: EdgeProps<XEdge>) {
 const nodeTypes = { box: BoxView };
 const edgeTypes = { exchange: ExchangeEdge };
 
+/** What the run says about itself (design: Edge cases, "Trust"). */
+function DiagnosticsPanel({
+  diag,
+  view,
+  stale,
+  onClose,
+}: {
+  diag: Diagnostics;
+  view: View | null;
+  stale: string | null;
+  onClose: () => void;
+}) {
+  const total = diag.stages.reduce((n, s) => n + s.millis, 0);
+  const rate = diag.imports > 0 ? Math.round((diag.resolved / diag.imports) * 100) : 100;
+  return (
+    <aside className="diag" aria-label="Diagnostics">
+      <h2>Diagnostics</h2>
+      <p>
+        <button className="act ghost" onClick={onClose}>
+          Back to the inspector
+        </button>
+      </p>
+      {stale && <p className="stale-note">{stale}</p>}
+      <h3>Files</h3>
+      <p>
+        {diag.files.toLocaleString()} source files read in {total} ms
+      </p>
+      <table className="stages">
+        <tbody>
+          {diag.stages.map((s) => (
+            <tr key={s.name}>
+              <td>{s.name}</td>
+              <td className="num">{s.millis} ms</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <h3>Syntax errors</h3>
+      {diag.broken.length === 0 ? (
+        <p className="ev">None</p>
+      ) : (
+        <ul>
+          {diag.broken.map((b) => (
+            <li key={b.file}>
+              <code>
+                {b.file}:{b.line}
+              </code>{" "}
+              {b.message}
+            </li>
+          ))}
+        </ul>
+      )}
+      <h3>Imports</h3>
+      <p>
+        {diag.resolved} of {diag.imports} workspace imports resolve ({rate}%); {diag.packages} outside packages.
+      </p>
+      {diag.unresolved.length > 0 && (
+        <ul>
+          {diag.unresolved.map((u) => (
+            <li key={`${u.file} ${u.specifier}`}>
+              <code>{u.specifier}</code> in <code>{u.file}</code>
+            </li>
+          ))}
+        </ul>
+      )}
+      <h3>Gaps</h3>
+      {!view || view.gaps.length === 0 ? (
+        <p className="ev">None</p>
+      ) : (
+        <ul>
+          {view.gaps.map((g) => (
+            <li key={`${g.box} ${g.text}`}>
+              <code>{g.text}</code>
+            </li>
+          ))}
+        </ul>
+      )}
+    </aside>
+  );
+}
+
 function Inspector({
   view,
   sel,
@@ -377,6 +458,9 @@ function Diagram() {
   const [placed, setPlaced] = useState<Map<string, Placed>>(new Map());
   const [sel, setSel] = useState<Selection>(null);
   const [trace, setTrace] = useState<Trace | null>(null);
+  const [diag, setDiag] = useState<Diagnostics | null>(null);
+  const [stale, setStale] = useState<string | null>(null);
+  const [showDiag, setShowDiag] = useState(false);
 
   const fail = (e: unknown) => setStatus(`Error: ${String(e)}`);
 
@@ -458,6 +542,9 @@ function Diagram() {
         await show(a.view, a.open);
         setSel(parseJson<Selection>(a.saved?.selection));
         setStatus(`Tier ${a.tier} · ${a.millis} ms`);
+        setDiag(a.diagnostics);
+        const b = a.diagnostics.broken[0];
+        setStale(b ? `${b.file}:${b.line} does not parse (${b.message}); the diagram may be incomplete` : null);
       } catch (e) {
         fail(e);
       } finally {
@@ -490,10 +577,18 @@ function Diagram() {
   latest.current = { open, trace, sel };
   useEffect(() => {
     const off = backend.onUpdated(async (u) => {
+      if (u.diagnostics) setDiag(u.diagnostics);
+      // A file mid-edit: the last good diagram stays, marked stale (design: Edge cases).
+      if (u.stale && u.problem) {
+        setStale(u.problem);
+        setStatus("Showing the last good diagram");
+        return;
+      }
       if (u.problem) {
         setStatus(`Not updated: ${u.problem}`);
         return;
       }
+      setStale(null);
       try {
         const s = await backend.refresh(latest.current.open);
         await show(s.view, s.open, undefined, true);
@@ -666,6 +761,16 @@ function Diagram() {
           ))}
         </div>
         <span className="status">{status}</span>
+        {stale && (
+          <button className="badge" title={stale} onClick={() => setShowDiag(true)}>
+            Stale
+          </button>
+        )}
+        {diag && (
+          <button className="act ghost small" aria-pressed={showDiag} onClick={() => setShowDiag((s) => !s)}>
+            Diagnostics
+          </button>
+        )}
       </nav>
       <main>
         <div className="stage" ref={stageRef} tabIndex={-1} onKeyDown={(e) => {
@@ -716,7 +821,9 @@ function Diagram() {
             </div>
           )}
         </div>
-        {view ? (
+        {showDiag && diag ? (
+          <DiagnosticsPanel diag={diag} view={view} stale={stale} onClose={() => setShowDiag(false)} />
+        ) : view ? (
           <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
         ) : (
           <aside />

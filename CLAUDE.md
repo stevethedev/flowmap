@@ -155,6 +155,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    - An entry whose `site` names no handler is an error (`SiteNotFound`), not an empty diagram: line sites move
      when code above them changes, and the app then keeps the last diagram and shows why.
    - `FLOWMAP_TIMING=1` prints the time of each stage (load, parse, index, tsc open, walk, sources).
+   - Diagnostics (`flowmap-core/src/diagnostics.rs`, on every `Model`): files read, files that do not parse (first
+     error and line), workspace imports and how many resolve (assets such as `.json` and fonts are not counted),
+     outside packages, and each stage's time. The app's Diagnostics button shows them with the view's gaps.
+   - A file mid-edit: when a re-analysis finds a syntax error and a diagram is on screen, the app keeps that last
+     good diagram, marks it Stale and says which file and line; the next clean save replaces it. This is the
+     design's "keep last good facts" at the level of the whole diagram, not per file.
    - Saved views (`src/store.rs`): personal view state in `views.sqlite` in the app data folder, never in the repo.
      Per project root: last opened, last use case; per use case: open boxes, camera, selection. The webview saves
      400 ms after the view stops changing; `analyze` returns what was saved; `startup` reopens the last project.

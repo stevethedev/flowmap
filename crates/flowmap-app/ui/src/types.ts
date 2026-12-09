@@ -2,6 +2,7 @@
 export type {
   Analyzed,
   BoxKind,
+  Diagnostics,
   Exchange,
   Gap,
   LabelAt,

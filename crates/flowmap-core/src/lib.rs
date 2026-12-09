@@ -2,6 +2,7 @@
 //! produces the data flow trace defined in `docs/analyzer-spec.md`.
 
 pub mod catalog;
+pub mod diagnostics;
 pub mod export;
 pub mod flow;
 pub mod trace;
@@ -154,6 +155,55 @@ pub fn open_tsgo(opts: &Options) -> Result<tsgo::Tsgo, AnalyzeError> {
     tsgo::Tsgo::open(tsc, &cfg).map_err(|e| AnalyzeError::Tier2(e.to_string()))
 }
 
+/// Files, syntax errors, import resolution and stage times, for the diagnostics panel.
+fn diagnose(
+    ws: &workspace::Workspace,
+    broken: Vec<diagnostics::Broken>,
+    stages: Vec<diagnostics::Stage>,
+) -> diagnostics::Diagnostics {
+    let mut d = diagnostics::Diagnostics {
+        files: u32::try_from(ws.files.len()).unwrap_or(u32::MAX),
+        broken,
+        stages,
+        ..Default::default()
+    };
+    let mut packages = std::collections::BTreeSet::new();
+    for f in &ws.files {
+        let mut seen = std::collections::BTreeSet::new();
+        for imp in f.imports.values() {
+            if !seen.insert(imp.module.as_str()) {
+                continue;
+            }
+            // `./en.json`, `./font.woff2`: assets, not sources.
+            let last = imp.module.rsplit('/').next().unwrap_or("");
+            let asset = last.rsplit_once('.').is_some_and(|(_, ext)| {
+                !matches!(
+                    ext,
+                    "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts"
+                )
+            }) && !last.starts_with('.');
+            if asset && imp.file.is_none() {
+                continue;
+            }
+            if !ws.is_workspace_specifier(&imp.module) {
+                packages.insert(imp.module.as_str());
+                continue;
+            }
+            d.imports += 1;
+            if imp.file.is_some() {
+                d.resolved += 1;
+            } else if d.unresolved.len() < 50 {
+                d.unresolved.push(diagnostics::Unresolved {
+                    file: f.rel.clone(),
+                    specifier: imp.module.clone(),
+                });
+            }
+        }
+    }
+    d.packages = u32::try_from(packages.len()).unwrap_or(u32::MAX);
+    d
+}
+
 /// Like `analyze_model`, with a compiler kept from an earlier analysis at Tier 2: the app
 /// updates it with the files that changed instead of starting it again. Its result must
 /// equal a fresh analysis (design: Incremental).
@@ -188,13 +238,19 @@ fn stages(
     opts: &Options,
     kept: Option<&mut tsgo::Tsgo>,
 ) -> (Result<flow::Model, AnalyzeError>, Option<tsgo::Tsgo>) {
-    // FLOWMAP_TIMING=1 prints how long each stage took, to stderr.
+    // FLOWMAP_TIMING=1 prints how long each stage took, to stderr; the diagnostics keep it.
     let timing = std::env::var_os("FLOWMAP_TIMING").is_some();
     let mut t = std::time::Instant::now();
+    let laps: std::cell::RefCell<Vec<diagnostics::Stage>> = Default::default();
     let mut lap = |stage: &str| {
+        let ms = t.elapsed().as_millis();
         if timing {
-            eprintln!("{stage:>10}: {:>5} ms", t.elapsed().as_millis());
+            eprintln!("{stage:>10}: {ms:>5} ms");
         }
+        laps.borrow_mut().push(diagnostics::Stage {
+            name: stage.to_string(),
+            millis: u32::try_from(ms).unwrap_or(u32::MAX),
+        });
         t = std::time::Instant::now();
     };
     // A new compiler takes most of a cold run (about 1 s on excalidraw): it starts while
@@ -209,7 +265,8 @@ fn stages(
         lap("load");
         let allocs: Vec<oxc_allocator::Allocator> =
             sources.texts.iter().map(|_| Default::default()).collect();
-        let programs = workspace::parse(&sources, &allocs);
+        let mut broken = Vec::new();
+        let programs = workspace::parse(&sources, &allocs, &mut broken);
         lap("parse");
         let ws = workspace::Workspace::index(&sources, &programs, &opts.catalog);
         lap("index");
@@ -232,6 +289,10 @@ fn stages(
         if timing {
             eprintln!("{:>10}: {} files", "sources", sources.texts.len());
         }
+        let model = model.map(|mut m| {
+            m.diagnostics = diagnose(&ws, broken, laps.take());
+            m
+        });
         (model, opened)
     })
 }

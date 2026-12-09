@@ -237,15 +237,31 @@ impl Lookup {
 /// Parses every source. The allocators and the returned programs must outlive the workspace.
 /// One thread: oxc's trees live in single-threaded arenas, and parsing excalidraw's 536
 /// files takes about 65 ms, well inside the compiler's start, which runs alongside.
-pub fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator]) -> Vec<Program<'a>> {
+pub fn parse<'a>(
+    sources: &'a Sources,
+    allocs: &'a [Allocator],
+    broken: &mut Vec<crate::diagnostics::Broken>,
+) -> Vec<Program<'a>> {
     sources
         .texts
         .iter()
         .zip(&sources.paths)
         .zip(allocs)
-        .map(|((text, path), alloc)| {
+        .zip(&sources.rels)
+        .map(|(((text, path), alloc), rel)| {
             let st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
-            Parser::new(alloc, text, st).parse().program
+            let ret = Parser::new(alloc, text, st).parse();
+            // A file mid-edit: its first error, so the app can say where (design: Edge cases).
+            if let Some(e) = ret.diagnostics.first() {
+                let at = e.labels.first().map_or(0, |l| l.offset() as usize);
+                let line = text.get(..at).map_or(1, |t| t.matches('\n').count() + 1);
+                broken.push(crate::diagnostics::Broken {
+                    file: rel.clone(),
+                    line: line as u32,
+                    message: e.message.to_string(),
+                });
+            }
+            ret.program
         })
         .collect()
 }
@@ -294,6 +310,17 @@ impl<'a> Workspace<'a> {
             catalog,
             lookup: by_rel,
         }
+    }
+
+    /// Whether a specifier names a workspace file rather than an outside package: a
+    /// relative path, or a workspace package's name.
+    pub fn is_workspace_specifier(&self, spec: &str) -> bool {
+        spec.starts_with('.')
+            || self
+                .lookup
+                .packages
+                .iter()
+                .any(|(n, _)| spec == n || spec.starts_with(&format!("{n}/")))
     }
 
     pub fn box_id(&self, file: usize, name: &str) -> String {

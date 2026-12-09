@@ -55,7 +55,11 @@ export type Analyzed = { tier: number, millis: number, open: Array<string>, view
 /**
  * Camera and selection from last time, for the webview to restore.
  */
-saved: SavedView | null, };
+saved: SavedView | null, 
+/**
+ * Files, syntax errors, imports and stage times, for the diagnostics panel.
+ */
+diagnostics: Diagnostics, };
 
 export type Shown = { open: Array<string>, view: View, };
 
@@ -63,7 +67,52 @@ export type Updated = { tier: number, millis: number,
 /**
  * Why the re-analysis failed; the previous analysis stays on screen.
  */
-problem: string | null, };
+problem: string | null, 
+/**
+ * The new run's diagnostics, when it ran. With a broken file in them, the diagram on
+ * screen is the last good one (design: Edge cases).
+ */
+diagnostics: Diagnostics | null, 
+/**
+ * The diagram on screen is older than the code: a file does not parse.
+ */
+stale: boolean, };
+
+export type Diagnostics = { 
+/**
+ * Source files read.
+ */
+files: number, 
+/**
+ * Files with a syntax error: the diagram is not trusted while any is listed.
+ */
+broken: Array<Broken>, 
+/**
+ * Imports of workspace files (relative, or a workspace package by name).
+ */
+imports: number, 
+/**
+ * Of those, the ones that name a file the workspace has.
+ */
+resolved: number, 
+/**
+ * The ones that do not, at most 50.
+ */
+unresolved: Array<Unresolved>, 
+/**
+ * Distinct packages imported from outside the workspace.
+ */
+packages: number, 
+/**
+ * Milliseconds per stage, in order.
+ */
+stages: Array<Stage>, };
+
+export type Broken = { file: string, line: number, message: string, };
+
+export type Unresolved = { file: string, specifier: string, };
+
+export type Stage = { name: string, millis: number, };
 
 export type SavedView = { open: Array<string>, 
 /**

@@ -564,6 +564,7 @@ pub fn run<'w>(
         store_updates: r.store_updates,
         delivers: r.delivers,
         init_only: r.inits.difference(&r.later).cloned().collect(),
+        diagnostics: Default::default(),
     };
     model.number();
     Ok(model)
@@ -3036,6 +3037,8 @@ pub struct Model {
     delivers: BTreeMap<String, BTreeSet<D>>,
     /// Fields only their constructor writes: kept only when the use case reads them.
     init_only: BTreeSet<(String, D)>,
+    /// What the run says about itself: files, syntax errors, imports, timings.
+    pub diagnostics: crate::diagnostics::Diagnostics,
 }
 
 /// Maps a box to the box that shows it: itself when open, else its nearest closed ancestor.

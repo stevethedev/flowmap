@@ -133,3 +133,16 @@ aside p { margin: 6px 0; }
 .xedge.is-cond { stroke-dasharray: 6 4; }
 .xlabel .when { color: var(--mute); font-style: italic; }
 .ann.cond { border-left-style: dashed; }
+
+/* Diagnostics (design: Edge cases, "Trust") and the stale badge for a file mid-edit. */
+.badge {
+  border: 0; border-radius: 3px; padding: 1px 8px; margin-left: 8px;
+  background: var(--red); color: #fff; font-size: 12px; font-weight: 700; cursor: pointer;
+}
+.act.small { padding: 2px 10px; font-size: 12px; margin-left: 8px; }
+.stale-note { border-left: 3px solid var(--red); padding-left: 8px; }
+.diag ul { margin: 4px 0; padding-left: 18px; }
+.diag li { margin: 3px 0; overflow-wrap: anywhere; }
+.stages { border-collapse: collapse; font-size: 13px; }
+.stages td { padding: 1px 12px 1px 0; }
+.stages .num { text-align: right; font-variant-numeric: tabular-nums; color: var(--mute); }
