@@ -1,0 +1,3 @@
+actor User : dom-event onClick Toolbar.tsx:10
+exchange actor:User -> Toolbar.tsx#Toolbar : {Click} -> {drawing}
+annotate Toolbar.tsx#Toolbar : delivers {drawing}

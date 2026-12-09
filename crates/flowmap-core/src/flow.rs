@@ -304,6 +304,19 @@ struct Run<'w, 'a> {
     delivers: BTreeMap<String, BTreeSet<D>>,
 }
 
+/// The name an event prop's handler goes by: `openFolder` in `onClick={openFolder}` or
+/// `onClick={this.openFolder}`; inline functions have none.
+fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
+    let Some(JSXAttributeValue::ExpressionContainer(x)) = &a.value else {
+        return None;
+    };
+    match x.expression.as_expression()? {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+        _ => None,
+    }
+}
+
 /// After an undecided branch: a local holds what either side left in it.
 fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
     for (k, v) in other {
@@ -432,8 +445,21 @@ pub fn run<'w>(
     }
     got.extend(&frame.delivered);
     if r.site.is_some() {
-        // The render only sets up the handler at the entry's site; it is not a use case.
+        // The render only sets up the handler at the entry's site; it is not a use case
+        // (Rule 6.2). What the entry's box read from stores while rendering reaches the
+        // handler as the render saw it, like its props, so it is given to the box rather
+        // than read again. Other render calls stay: slicing keeps those the handler uses.
         r.actors.clear();
+        let entry_box = entry.entry.clone();
+        r.exchanges.retain(|x| {
+            let read =
+                x.asker == entry_box && x.answerer.starts_with("store:") && x.given.is_empty();
+            if read {
+                given.extend(&x.got);
+            }
+            !read
+        });
+        r.reads.remove(&entry_box);
         r.setup_given = Some((entry.entry.clone(), given));
     } else {
         r.exchanges.push(Exchange {
@@ -1619,10 +1645,14 @@ impl<'a> Run<'_, 'a> {
                         && let Val::Closure(c) = v
                     {
                         let site = self.line_of(frame.file, a.span.start);
+                        // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
+                        // not move when lines above it change (Rule 6.2).
+                        let by_name = handler_name(a)
+                            .map(|h| format!("{}:{h}", self.ws.files[frame.file].rel));
                         // An entry with a site runs only that handler, on any element;
                         // otherwise DOM events on elements are User entries.
                         let wanted = match &self.site {
-                            Some(s) => *s == site,
+                            Some(s) => *s == site || by_name.as_deref() == Some(s.as_str()),
                             None => component.is_none(),
                         };
                         if wanted && self.handler_sites.insert(site.clone()) {
@@ -1908,10 +1938,20 @@ impl<'a> Run<'_, 'a> {
                         .then_some(Val::Func(frame.file, n))
                 })
             }
-            // `(await import("./image")).decodePngMetadata(blob)` (Rule 1.9).
+            // `(await import("./image")).decodePngMetadata(blob)` (Rule 1.9), and a function
+            // property of an object the file defines or imports: `backend.openProject()`
+            // (Rule 1.10).
             Expression::StaticMemberExpression(m) => self
                 .module_of(frame, &m.object)
                 .map(|f| self.export(f, &m.property.name))
+                .or_else(|| match &m.object {
+                    Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
+                        self.ws
+                            .resolve(frame.file, &format!("{}.{}", id.name, m.property.name))
+                            .map(|(f, n)| Val::Func(f, n))
+                    }
+                    _ => None,
+                })
                 .filter(|v| matches!(v, Val::Func(..))),
             _ => None,
         };

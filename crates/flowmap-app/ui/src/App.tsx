@@ -604,6 +604,9 @@ function Diagram() {
     );
   }, [view, placed, setNodes, setEdges]);
 
+  // Named, so a use case can find it by name: `site = "App.tsx:openFolder"`.
+  const openFolder = () => backend.openProject().then(opened, fail);
+
   const path = sel?.kind === "box" ? crumbs(sel.id, boxOf) : [];
 
   return (
@@ -620,7 +623,7 @@ function Diagram() {
             ))}
           </select>
         )}
-        <button className="act" disabled={busy} onClick={() => backend.openProject().then(opened, fail)}>
+        <button className="act" disabled={busy} onClick={openFolder}>
           Open folder…
         </button>
       </header>

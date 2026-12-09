@@ -1,0 +1,5 @@
+# Flowmap's webview asks its Rust backend through Tauri's IPC.
+[[exchange]]
+module = "@tauri-apps/api/core"
+function = "invoke"
+actor = "Backend"

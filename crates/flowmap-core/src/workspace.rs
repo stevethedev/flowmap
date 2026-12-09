@@ -193,12 +193,21 @@ impl<'a> Workspace<'a> {
         if f.fns.contains_key(name) {
             return Some((file, name.to_string()));
         }
-        let imp = f.imports.get(name)?;
+        // `backend.openProject`: a function property of an imported object (Rule 1.10).
+        let (root, rest) = match name.split_once('.') {
+            Some((r, m)) => (r, Some(m)),
+            None => (name, None),
+        };
+        let imp = f.imports.get(root)?;
         let target = imp.file?;
+        let full = match rest {
+            Some(m) => format!("{}.{m}", imp.name),
+            None => imp.name.clone(),
+        };
         self.files[target]
             .fns
-            .contains_key(&imp.name)
-            .then(|| (target, imp.name.clone()))
+            .contains_key(&full)
+            .then_some((target, full))
     }
 }
 
@@ -289,6 +298,28 @@ fn index_variables<'a>(file: &mut File<'a>, v: &'a VariableDeclaration<'a>) {
             }
             Expression::FunctionExpression(f) if f.body.is_some() => {
                 file.fns.insert(id.name.to_string(), FnDef::Func(f));
+            }
+            // `const backend = { openProject: () => … }`: each function property is a box,
+            // `backend.openProject`, as a class's are (Rule 1.10).
+            Expression::ObjectExpression(o) => {
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else {
+                        continue;
+                    };
+                    let PropertyKey::StaticIdentifier(k) = &p.key else {
+                        continue;
+                    };
+                    let name = format!("{}.{}", id.name, k.name);
+                    match &p.value {
+                        Expression::ArrowFunctionExpression(a) => {
+                            file.fns.insert(name, FnDef::Arrow(a));
+                        }
+                        Expression::FunctionExpression(f) if f.body.is_some() => {
+                            file.fns.insert(name, FnDef::Func(f));
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }

@@ -1,0 +1,6 @@
+actor Host : entry app.ts#onLoad
+exchange actor:Host -> app.ts#onLoad : {id} -> {describe()}
+exchange app.ts#onLoad -> api.ts#api.describe : {record} -> {describe()}
+exchange app.ts#onLoad -> api.ts#api.load : {id} -> {record}
+annotate api.ts#api.describe : creates {describe()} from {record}
+annotate api.ts#api.load : creates {record} from {id}
