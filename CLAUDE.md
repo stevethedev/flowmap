@@ -68,7 +68,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
 - Closed boxes are computed from the function-level trace, never re-analyzed. Incremental result must equal a full rebuild.
 - Config: `.flowmap/` TOML at repo root (sorted keys, one entry per line).
 - Test corpus: excalidraw @ `4372494d` (acceptance: Export as PNG), hono 5.0.0 @ `f2d1868` (acceptance: app.fetch),
-  express 5.3.0 @ `43fca52` (acceptance: res.json), cal.com @ `ae027bb` (acceptance: reserveSlot), then vscode.
+  express 5.3.0 @ `43fca52` (acceptance: res.json), cal.com @ `ae027bb` (acceptance: reserveSlot),
+  vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
 
 ## Security rules (the analyzed repo is untrusted)
 
@@ -109,6 +110,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    `@calcom/prisma`'s PrismaClient. It added Rules 1.14 (workspace packages by `package.json` name), 1.15 (written
    types, field types, catalog lookups by type with `*`, optional chaining), 2.10, 3.8 (constructor writes are
    initialization) and 8.8 (requests to actors are outputs). `gaps-only none` allows no gap.
+   vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
+   cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
+   10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;
+   parsing only what a use case reaches is the lever if it matters.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.
