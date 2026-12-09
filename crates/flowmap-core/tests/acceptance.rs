@@ -60,9 +60,12 @@ fn check(trace: &Trace, checks: &[&str]) -> Vec<String> {
                     .map(|a| a.split_once(' ').expect("gaps-only <kind> <file:line>"))
                     .collect();
                 for f in facts.iter().filter(|f| f.starts_with("gap ")) {
-                    let rest = f.split_once(" : ").map_or("", |(_, r)| r);
+                    let (head, rest) = f.split_once(" : ").unwrap_or((f, ""));
+                    let gap_box = head.strip_prefix("gap ").unwrap_or(head);
+                    // `<kind> <file:line>`, or `unbalanced <box>` for that box's balance gap.
                     let ok = allowed.iter().any(|(kind, at)| {
-                        rest.starts_with(&format!("{kind} ")) && rest.split(' ').any(|w| w == *at)
+                        rest.starts_with(&format!("{kind} "))
+                            && (rest.split(' ').any(|w| w == *at) || gap_box == *at)
                     });
                     if !ok {
                         fails.push(format!("unexpected gap: {f}"));
@@ -157,4 +160,32 @@ fn excalidraw_with_a_kept_compiler() {
         started.elapsed().as_millis()
     );
     assert_eq!(again.to_string(), fresh.to_string());
+}
+
+/// hono's `app.fetch` (spec: Acceptance: hono app.fetch). Set FLOWMAP_HONO to a checkout of
+/// hono at f2d1868 with its dependencies installed.
+#[test]
+fn hono_fetch() {
+    let Some(corpus) = std::env::var_os("FLOWMAP_HONO").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_HONO to a hono checkout");
+        return;
+    };
+    let dir = fixtures_root().join("hono-fetch");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
+    let src = corpus.join("src");
+    let mut fails = Vec::new();
+    for (tier, checks) in sections(&text) {
+        let mut opts = Options::new(tier, Level::Function);
+        if tier == Tier::Two {
+            opts.tsconfig = Some(corpus.join("tsconfig.build.json"));
+            opts.tsc =
+                Some(tsc().expect("Tier 2 needs sidecar/node_modules (npm ci --ignore-scripts)"));
+        }
+        let trace = analyze(&src, &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        for f in check(&trace, &checks) {
+            fails.push(format!("{tier:?} {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }

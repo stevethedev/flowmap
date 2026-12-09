@@ -1,0 +1,17 @@
+actor Host : entry app.ts#respond
+exchange actor:Host -> app.ts#respond : {body, status} -> {res}
+exchange app.ts#respond -> ctx.ts#Ctx.constructor : {status} -> ∅
+exchange app.ts#respond -> ctx.ts#Ctx.res : ∅ -> {res}
+exchange app.ts#respond -> ctx.ts#Ctx.res= : {line} -> ∅
+exchange app.ts#respond -> ctx.ts#Ctx.text : {body} -> {line}
+exchange ctx.ts#Ctx.#make -> store:ctx.ts#Ctx.#status : ∅ -> {status#2}
+exchange ctx.ts#Ctx.constructor -> store:ctx.ts#Ctx.#status : {status} -> ∅
+exchange ctx.ts#Ctx.res -> store:ctx.ts#Ctx.#res : ∅ -> {res}
+exchange ctx.ts#Ctx.res= -> store:ctx.ts#Ctx.#res : {line} -> ∅
+exchange ctx.ts#Ctx.text -> ctx.ts#Ctx.#make : {body} -> {line}
+annotate ctx.ts#Ctx.#make : creates {line} from {body, status#2}
+annotate ctx.ts#Ctx.#make : reads {status#2}
+annotate ctx.ts#Ctx.res : reads {res}
+annotate store:ctx.ts#Ctx.#res : updates {res} from {line}
+annotate store:ctx.ts#Ctx.#status : updates {status#2} from {status}
+name line : ctx.ts#Ctx.#make=line ctx.ts#Ctx.res==r

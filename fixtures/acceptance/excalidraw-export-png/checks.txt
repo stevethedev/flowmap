@@ -26,7 +26,9 @@ line exchange actor:User -> components/ImageExportDialog.tsx#ImageExportModal : 
 edge components/ImageExportDialog.tsx#ImageExportModal -> data/index.ts#prepareElementsForExport
 line exchange components/ImageExportDialog.tsx#ImageExportModal -> components/App.tsx#App.onExportImage : {EXPORT_IMAGE_TYPES.png, exportedElements, exportingFrame} -> {blob, blob#2}
 line exchange components/App.tsx#App.onExportImage -> components/App.tsx#App.getName : ∅ -> {name#3}
-line exchange components/App.tsx#App.onExportImage -> data/index.ts#exportCanvas : {EXPORT_IMAGE_TYPES.png, exportedElements, exportingFrame, files, fontResolvers, name#3, state} -> {blob, blob#2, fileHandle}
+# this.renderEnvironment is a getter (Rule 1.11): it runs, and reads store App.host.
+line exchange components/App.tsx#App.onExportImage -> components/App.tsx#App.renderEnvironment : ∅ -> {renderEnvironment}
+line exchange components/App.tsx#App.onExportImage -> data/index.ts#exportCanvas : {EXPORT_IMAGE_TYPES.png, exportedElements, exportingFrame, files, fontResolvers, name#3, renderEnvironment, state} -> {blob, blob#2, fileHandle}
 line exchange data/index.ts#exportCanvas -> scene/export.ts#exportScene : {config#2, data, type} -> {canvas}
 line exchange scene/export.ts#exportScene -> scene/export.ts#exportToCanvas : {config#3, data#2, type} -> {canvas}
 line part exportedElements of data

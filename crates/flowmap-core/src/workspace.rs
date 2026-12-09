@@ -113,6 +113,37 @@ pub struct File<'a> {
     pub imports: HashMap<String, Import>,
     /// Module-level stores (Rule 3.1): `let`/`var` bindings, and `const` objects that are mutated.
     pub stores: HashSet<String>,
+    /// `export { Local as Exported }`: exported name to local name.
+    pub exports: HashMap<String, String>,
+    /// `export { X as Y } from "./m"`: exported name to the file and its name there.
+    pub reexports: HashMap<String, (Option<usize>, String)>,
+    /// `export * from "./m"`.
+    pub star_exports: Vec<usize>,
+    /// Classes declared in the file, by name.
+    pub classes: HashMap<String, ClassInfo>,
+    /// Getter boxes (`Class.name`); a setter's box is `Class.name=`.
+    pub getters: HashSet<String>,
+}
+
+/// What a class field may hold, as the code assigns it: the field's initializer and every
+/// `this.field = …` in the class or a subclass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldValue {
+    /// A name: a workspace function when it resolves to one, else unknown (a parameter).
+    Name(String),
+    /// `new C(…)`, by the class's local name.
+    New(String),
+    /// Anything else: a member, a call, a parameter's property.
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClassInfo {
+    /// The `extends` name as written in the file.
+    pub superclass: Option<String>,
+    pub fields: HashMap<String, Vec<FieldValue>>,
+    /// `Object.assign(this, …)`: any field may hold anything.
+    pub assigns_any: bool,
 }
 
 pub struct Workspace<'a> {
@@ -157,6 +188,11 @@ impl<'a> Workspace<'a> {
                 fns: HashMap::new(),
                 imports: HashMap::new(),
                 stores: HashSet::new(),
+                exports: HashMap::new(),
+                reexports: HashMap::new(),
+                star_exports: Vec::new(),
+                classes: HashMap::new(),
+                getters: HashSet::new(),
             };
             for stmt in &program.body {
                 index_statement(&mut file, stmt, &by_rel);
@@ -201,15 +237,143 @@ impl<'a> Workspace<'a> {
             None => (name, None),
         };
         let imp = f.imports.get(root)?;
-        let target = imp.file?;
+        let (target, local) = self.follow(imp.file?, &imp.name, 0)?;
         let full = match rest {
-            Some(m) => format!("{}.{m}", imp.name),
-            None => imp.name.clone(),
+            Some(m) => format!("{local}.{m}"),
+            None => local.clone(),
         };
         self.files[target]
             .fns
             .contains_key(&full)
             .then_some((target, full))
+    }
+
+    /// The class a name in `file` refers to: declared there, or imported.
+    pub fn resolve_class(&self, file: usize, name: &str) -> Option<(usize, String)> {
+        let f = &self.files[file];
+        if f.classes.contains_key(name) {
+            return Some((file, name.to_string()));
+        }
+        let imp = f.imports.get(name)?;
+        let (target, local) = self.follow(imp.file?, &imp.name, 0)?;
+        self.files[target]
+            .classes
+            .contains_key(&local)
+            .then_some((target, local))
+    }
+
+    /// Where a name exported by `file` is defined: through `export { a as b }`,
+    /// `export { b } from "./m"` and `export * from "./m"`.
+    fn follow(&self, file: usize, name: &str, depth: usize) -> Option<(usize, String)> {
+        let f = &self.files[file];
+        let root = name.split('.').next().unwrap_or(name);
+        let defines = |f: &File, n: &str| {
+            f.fns.contains_key(n)
+                || f.classes.contains_key(n)
+                || f.fns.keys().any(|k| k.starts_with(&format!("{n}.")))
+        };
+        if let Some(local) = f.exports.get(name) {
+            return Some((file, local.clone()));
+        }
+        if defines(f, root) || depth > 8 {
+            return Some((file, name.to_string()));
+        }
+        if let Some((t, n)) = f.reexports.get(name) {
+            return self.follow((*t)?, n, depth + 1);
+        }
+        for &t in &f.star_exports {
+            if let Some((tf, n)) = self.follow(t, name, depth + 1)
+                && defines(&self.files[tf], n.split('.').next().unwrap_or(&n))
+            {
+                return Some((tf, n));
+            }
+        }
+        Some((file, name.to_string()))
+    }
+
+    /// The superclass of a class, when it is in the workspace.
+    pub fn superclass(&self, file: usize, class: &str) -> Option<(usize, String)> {
+        let sup = self.files[file].classes.get(class)?.superclass.as_ref()?;
+        self.resolve_class(file, sup)
+    }
+
+    /// The box of method `m` of a class or the nearest superclass that defines it.
+    pub fn method(&self, file: usize, class: &str, m: &str) -> Option<(usize, String)> {
+        let (mut f, mut c) = (file, class.to_string());
+        for _ in 0..16 {
+            let name = format!("{c}.{m}");
+            if self.files[f].fns.contains_key(&name) {
+                return Some((f, name));
+            }
+            (f, c) = self.superclass(f, &c)?;
+        }
+        None
+    }
+
+    /// Whether a class or one of its superclasses declares field `name`.
+    pub fn has_field(&self, file: usize, class: &str, name: &str) -> bool {
+        let (mut f, mut c) = (file, class.to_string());
+        for _ in 0..16 {
+            if self.files[f]
+                .classes
+                .get(&c)
+                .is_some_and(|i| i.fields.contains_key(name))
+            {
+                return true;
+            }
+            match self.superclass(f, &c) {
+                Some(next) => (f, c) = next,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Every value the workspace assigns to field `name` of a class: in the class, its
+    /// superclasses and its subclasses (Rule 1.11). Each comes with the file it is written in.
+    pub fn field_values(&self, file: usize, class: &str, name: &str) -> Vec<(usize, FieldValue)> {
+        let mut family = vec![(file, class.to_string())];
+        let mut cur = (file, class.to_string());
+        while let Some(up) = self.superclass(cur.0, &cur.1) {
+            if family.contains(&up) || family.len() > 16 {
+                break;
+            }
+            family.push(up.clone());
+            cur = up;
+        }
+        // Subclasses anywhere in the workspace whose chain reaches the class.
+        for (fi, f) in self.files.iter().enumerate() {
+            for c in f.classes.keys() {
+                let mut at = (fi, c.clone());
+                for _ in 0..16 {
+                    let Some(up) = self.superclass(at.0, &at.1) else {
+                        break;
+                    };
+                    if up == (file, class.to_string()) {
+                        if !family.contains(&(fi, c.clone())) {
+                            family.push((fi, c.clone()));
+                        }
+                        break;
+                    }
+                    at = up;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (fi, c) in family {
+            let Some(info) = self.files[fi].classes.get(&c) else {
+                continue;
+            };
+            if info.assigns_any {
+                out.push((fi, FieldValue::Unknown));
+            }
+            for v in info.fields.get(name).into_iter().flatten() {
+                if !out.contains(&(fi, v.clone())) {
+                    out.push((fi, v.clone()));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -255,7 +419,31 @@ fn index_statement<'a>(
                 }
             }
         }
-        Statement::ExportNamedDeclaration(_) => {}
+        Statement::ExportFromDeclaration(e) => {
+            let target =
+                resolve_specifier(&file.rel, e.source.value.as_str().unwrap_or(""), by_rel);
+            for spec in &e.specifiers {
+                file.reexports.insert(
+                    spec.exported.name().to_string(),
+                    (target, spec.local.name().to_string()),
+                );
+            }
+        }
+        Statement::ExportAllDeclaration(e) if e.exported.is_none() => {
+            if let Some(t) =
+                resolve_specifier(&file.rel, e.source.value.as_str().unwrap_or(""), by_rel)
+            {
+                file.star_exports.push(t);
+            }
+        }
+        Statement::ExportNamedDeclaration(e) => {
+            for spec in &e.specifiers {
+                file.exports.insert(
+                    spec.exported.name().to_string(),
+                    spec.local.name().to_string(),
+                );
+            }
+        }
         Statement::ExportDeclaration(e) => index_declaration(file, &e.declaration),
         Statement::ExportDefaultDeclaration(e) => {
             if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &e.declaration {
@@ -330,26 +518,139 @@ fn index_variables<'a>(file: &mut File<'a>, v: &'a VariableDeclaration<'a>) {
 
 fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
     let Some(id) = &c.id else { return };
+    let class = id.name.to_string();
+    let mut info = ClassInfo {
+        superclass: match c.heritage.as_ref().map(|h| &h.expression) {
+            Some(Expression::Identifier(s)) => Some(s.name.to_string()),
+            _ => None,
+        },
+        ..ClassInfo::default()
+    };
     for el in &c.body.body {
+        // Methods, getters, setters and the constructor. A private method is `Class.#name`,
+        // a setter `Class.name=` (Rule 1.11).
         if let ClassElement::MethodDefinition(m) = el
-            && let PropertyKey::StaticIdentifier(k) = &m.key
+            && let Some(k) = member_key(&m.key)
             && m.value.body.is_some()
         {
-            file.fns
-                .insert(format!("{}.{}", id.name, k.name), FnDef::Func(&m.value));
+            let name = match m.kind {
+                MethodDefinitionKind::Set => format!("{class}.{k}="),
+                _ => format!("{class}.{k}"),
+            };
+            if m.kind == MethodDefinitionKind::Get {
+                file.getters.insert(name.clone());
+            }
+            file.fns.insert(name, FnDef::Func(&m.value));
         }
         // `onExportImage = async (...) => {}`: a class property holding a function is a method.
+        // Any other property is a field, with its initializer as a value it may hold.
         if let ClassElement::PropertyDefinition(p) = el
-            && let PropertyKey::StaticIdentifier(k) = &p.key
+            && let Some(k) = member_key(&p.key)
         {
             let def = match &p.value {
-                Some(Expression::ArrowFunctionExpression(a)) => FnDef::Arrow(a),
-                Some(Expression::FunctionExpression(f)) if f.body.is_some() => FnDef::Func(f),
-                _ => continue,
+                Some(Expression::ArrowFunctionExpression(a)) => Some(FnDef::Arrow(a)),
+                Some(Expression::FunctionExpression(f)) if f.body.is_some() => Some(FnDef::Func(f)),
+                _ => None,
             };
-            file.fns.insert(format!("{}.{}", id.name, k.name), def);
+            match def {
+                Some(def) => {
+                    file.fns.insert(format!("{class}.{k}"), def);
+                }
+                None => {
+                    let values = info.fields.entry(k).or_default();
+                    if let Some(v) = &p.value {
+                        field_values(v, values);
+                    }
+                }
+            }
         }
     }
+    let mut finder = FieldWrites { info: &mut info };
+    finder.visit_class_body(&c.body);
+    file.classes.insert(class, info);
+}
+
+/// A class member's name: `name`, or `#name` for a private one.
+fn member_key(k: &PropertyKey) -> Option<String> {
+    match k {
+        PropertyKey::StaticIdentifier(k) => Some(k.name.to_string()),
+        PropertyKey::PrivateIdentifier(k) => Some(format!("#{}", k.name)),
+        _ => None,
+    }
+}
+
+/// The values an expression assigned to a field may be: both sides of `??`, `||` and `? :`.
+fn field_values(e: &Expression, out: &mut Vec<FieldValue>) {
+    let v = match e.without_parentheses() {
+        Expression::Identifier(id) => FieldValue::Name(id.name.to_string()),
+        Expression::NewExpression(n) => match &n.callee {
+            Expression::Identifier(id) => FieldValue::New(id.name.to_string()),
+            _ => FieldValue::Unknown,
+        },
+        Expression::LogicalExpression(l) => {
+            field_values(&l.left, out);
+            field_values(&l.right, out);
+            return;
+        }
+        Expression::ConditionalExpression(c) => {
+            field_values(&c.consequent, out);
+            field_values(&c.alternate, out);
+            return;
+        }
+        _ => FieldValue::Unknown,
+    };
+    if !out.contains(&v) {
+        out.push(v);
+    }
+}
+
+/// `this.field = …` and `Object.assign(this, …)` anywhere in a class body.
+struct FieldWrites<'i> {
+    info: &'i mut ClassInfo,
+}
+
+impl<'a> Visit<'a> for FieldWrites<'_> {
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        let key = match &it.left {
+            AssignmentTarget::StaticMemberExpression(m)
+                if matches!(m.object, Expression::ThisExpression(_)) =>
+            {
+                Some(m.property.name.to_string())
+            }
+            AssignmentTarget::PrivateFieldExpression(m)
+                if matches!(m.object, Expression::ThisExpression(_)) =>
+            {
+                Some(format!("#{}", m.field.name))
+            }
+            _ => None,
+        };
+        if let Some(k) = key {
+            let values = self.info.fields.entry(k).or_default();
+            if it.operator == AssignmentOperator::Assign {
+                field_values(&it.right, values);
+            } else if !values.contains(&FieldValue::Unknown) {
+                values.push(FieldValue::Unknown);
+            }
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(m) = &it.callee
+            && m.property.name == "assign"
+            && matches!(&m.object, Expression::Identifier(o) if o.name == "Object")
+            && matches!(
+                it.arguments.first().and_then(|a| a.as_expression()),
+                Some(Expression::ThisExpression(_))
+            )
+        {
+            self.info.assigns_any = true;
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    // A nested class's `this` is its own.
+    fn visit_class(&mut self, _: &Class<'a>) {}
 }
 
 /// Resolves a relative import specifier to a workspace file. Packages resolve to `None`.

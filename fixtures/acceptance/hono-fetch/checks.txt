@@ -1,0 +1,87 @@
+# Acceptance checks for hono "app.fetch" (spec: Acceptance: hono app.fetch).
+# Corpus: hono 5.0.0 at commit f2d1868, src/, dependencies installed with
+# `pnpm install --ignore-scripts`; Tier 2 uses tsconfig.build.json.
+# Check kinds as in ../excalidraw-export-png/checks.txt; `gaps-only unbalanced <box>`
+# allows an unbalanced gap in that box. compose's is the result of the app's handler.
+
+[tier1]
+line actor Host : entry hono-base.ts#Hono.fetch
+starts exchange actor:Host -> hono-base.ts#Hono.fetch : {request, rest} ->
+edge hono-base.ts#Hono.fetch -> hono-base.ts#Hono.#dispatch
+# 4. getPath is a field: both functions the code puts there
+edge hono-base.ts#Hono.#dispatch -> utils/url.ts#getPath
+edge hono-base.ts#Hono.#dispatch -> utils/url.ts#getPathNoStrict
+# 5. the router field: the classes Hono and its presets give it
+edge hono-base.ts#Hono.#dispatch -> router/smart-router/router.ts#SmartRouter.match
+edge hono-base.ts#Hono.#dispatch -> router/pattern-router/router.ts#PatternRouter.match
+# 6. the Context, and what its constructor keeps
+edge hono-base.ts#Hono.#dispatch -> context.ts#Context.constructor
+edge context.ts#Context.constructor -> store:context.ts#Context.#rawRequest
+edge context.ts#Context.constructor -> store:context.ts#Context.#matchResult
+# 8. not found
+edge hono-base.ts#Hono.#dispatch -> hono-base.ts#notFoundHandler
+line exchange hono-base.ts#notFoundHandler -> context.ts#Context.text : {'404 Not Found', 404} -> {text()}
+# 9. the Response
+edge context.ts#Context.text -> context.ts#Context.#newResponse
+edge context.ts#Context.text -> context.ts#setDefaultContentType
+edge context.ts#Context.#newResponse -> context.ts#createResponseInstance
+# 10. several handlers: compose
+edge hono-base.ts#Hono.#dispatch -> compose.ts#compose
+edge compose.ts#compose -> context.ts#Context.res=
+edge compose.ts#compose -> hono-base.ts#notFoundHandler
+edge compose.ts#compose -> hono-base.ts#errorHandler
+# 11. errors
+edge hono-base.ts#Hono.#dispatch -> hono-base.ts#Hono.#handleError
+edge hono-base.ts#Hono.#handleError -> compose.ts#toError
+edge hono-base.ts#Hono.#handleError -> hono-base.ts#errorHandler
+edge hono-base.ts#errorHandler -> context.ts#Context.text
+# Nothing off the slice
+forbid jsx/
+forbid middleware/
+forbid helper/
+forbid client/
+forbid validator/
+forbid adapter/
+# 7. the app's handler, and the defaults app code can replace
+gaps-only dynamic-dispatch hono-base.ts:353, dynamic-dispatch hono-base.ts:354, dynamic-dispatch hono-base.ts:369, dynamic-dispatch hono-base.ts:380, dynamic-dispatch hono-base.ts:383, dynamic-dispatch hono-base.ts:338, dynamic-dispatch compose.ts:62, dynamic-dispatch compose.ts:70, unresolved-call compose.ts:54, unbalanced compose.ts#compose
+
+[tier2]
+line actor Host : entry hono-base.ts#Hono.fetch
+starts exchange actor:Host -> hono-base.ts#Hono.fetch : {request, rest} ->
+edge hono-base.ts#Hono.fetch -> hono-base.ts#Hono.#dispatch
+# 4. getPath is a field: both functions the code puts there
+edge hono-base.ts#Hono.#dispatch -> utils/url.ts#getPath
+edge hono-base.ts#Hono.#dispatch -> utils/url.ts#getPathNoStrict
+# 5. the router field: the classes Hono and its presets give it
+edge hono-base.ts#Hono.#dispatch -> router/smart-router/router.ts#SmartRouter.match
+edge hono-base.ts#Hono.#dispatch -> router/pattern-router/router.ts#PatternRouter.match
+# 6. the Context, and what its constructor keeps
+edge hono-base.ts#Hono.#dispatch -> context.ts#Context.constructor
+edge context.ts#Context.constructor -> store:context.ts#Context.#rawRequest
+edge context.ts#Context.constructor -> store:context.ts#Context.#matchResult
+# 8. not found
+edge hono-base.ts#Hono.#dispatch -> hono-base.ts#notFoundHandler
+line exchange hono-base.ts#notFoundHandler -> context.ts#Context.text : {'404 Not Found', 404} -> {text()}
+# 9. the Response
+edge context.ts#Context.text -> context.ts#Context.#newResponse
+edge context.ts#Context.text -> context.ts#setDefaultContentType
+edge context.ts#Context.#newResponse -> context.ts#createResponseInstance
+# 10. several handlers: compose
+edge hono-base.ts#Hono.#dispatch -> compose.ts#compose
+edge compose.ts#compose -> context.ts#Context.res=
+edge compose.ts#compose -> hono-base.ts#notFoundHandler
+edge compose.ts#compose -> hono-base.ts#errorHandler
+# 11. errors
+edge hono-base.ts#Hono.#dispatch -> hono-base.ts#Hono.#handleError
+edge hono-base.ts#Hono.#handleError -> compose.ts#toError
+edge hono-base.ts#Hono.#handleError -> hono-base.ts#errorHandler
+edge hono-base.ts#errorHandler -> context.ts#Context.text
+# Nothing off the slice
+forbid jsx/
+forbid middleware/
+forbid helper/
+forbid client/
+forbid validator/
+forbid adapter/
+# 7. the app's handler, and the defaults app code can replace
+gaps-only dynamic-dispatch hono-base.ts:353, dynamic-dispatch hono-base.ts:354, dynamic-dispatch hono-base.ts:369, dynamic-dispatch hono-base.ts:380, dynamic-dispatch hono-base.ts:383, dynamic-dispatch hono-base.ts:338, dynamic-dispatch compose.ts:62, dynamic-dispatch compose.ts:70, unresolved-call compose.ts:54, unbalanced compose.ts#compose

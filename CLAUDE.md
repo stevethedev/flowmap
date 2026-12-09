@@ -67,7 +67,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
   5 use-case slicing → 6 exchanges, identity, annotations, balance.
 - Closed boxes are computed from the function-level trace, never re-analyzed. Incremental result must equal a full rebuild.
 - Config: `.flowmap/` TOML at repo root (sorted keys, one entry per line).
-- Test corpus: excalidraw @ `4372494d` (acceptance: Export as PNG), then hono, cal.com, express, vscode.
+- Test corpus: excalidraw @ `4372494d` (acceptance: Export as PNG), hono 5.0.0 @ `f2d1868` (acceptance: app.fetch),
+  then cal.com, express, vscode.
 
 ## Security rules (the analyzed repo is untrusted)
 
@@ -91,6 +92,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    showed are fixed by Rule 5.6 (a caller updates only data it had before the call).
    Tier 2 needs excalidraw's dependencies (`pnpm install --ignore-scripts`): without them the literal type of
    `EXPORT_IMAGE_TYPES.png` is unknown and the SVG branch stays in the slice.
+   Hono `app.fetch` (`fixtures/acceptance/hono-fetch/`): **done** at both tiers. Run with
+   `FLOWMAP_HONO=/tmp/hono` (clone hono, check out `f2d1868`, `pnpm install --ignore-scripts`; Tier 2 uses
+   `tsconfig.build.json`). It added Rules 1.11 (classes: private members, getters, setters, constructors,
+   objects made by `new`, calls through fields: the code's values plus a gap), 1.12 (IIFEs, hoisted functions,
+   recursion, rest parameters, calling an element of data), 2.9 and 8.7 (`catch`, `.catch`, `finally`).
+   `gaps-only unbalanced <box>` allows a box's unbalanced gap. Getters now run in excalidraw too.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

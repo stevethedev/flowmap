@@ -1,0 +1,11 @@
+actor Host : entry serve.ts#serve
+exchange actor:Host -> serve.ts#serve : {method, rest} -> {joined, message}
+exchange serve.ts#serve -> serve.ts#report : {err} -> {message} when throws
+exchange serve.ts#serve -> store:serve.ts#last : {last} -> ∅
+annotate serve.ts#report : creates {message} from {err}
+annotate serve.ts#serve : creates {err}
+annotate serve.ts#serve : creates {last} from {joined}
+annotate store:serve.ts#last : updates {last#2} from {last}
+name last : at=serve.ts:16
+gap serve.ts#serve : dynamic-dispatch serve.ts:26 handlers[0](parts)
+gap serve.ts#serve : unbalanced {joined}

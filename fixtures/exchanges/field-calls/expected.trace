@@ -1,0 +1,12 @@
+actor Host : entry app.ts#App.handle
+exchange actor:Host -> app.ts#App.handle : {path} -> {out}
+exchange app.ts#App.handle -> handlers.ts#notFound : {path} -> {text} when found == null
+exchange app.ts#App.handle -> router.ts#Simple.match : {path} -> {hit}
+exchange router.ts#Simple.match -> store:router.ts#Simple.routes : ∅ -> {routes}
+annotate app.ts#App.handle : creates {out} from {hit, text}
+annotate handlers.ts#notFound : creates {text} from {path}
+annotate router.ts#Simple.match : creates {hit} from {path, routes}
+annotate router.ts#Simple.match : reads {routes}
+name hit : app.ts#App.handle=found router.ts#Simple.match=hit
+gap app.ts#App.handle : dynamic-dispatch app.ts:23 this.router.match(path)
+gap app.ts#App.handle : dynamic-dispatch app.ts:24 this.#notFound(path)

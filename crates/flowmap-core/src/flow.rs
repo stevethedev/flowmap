@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::trace::{EMPTY_SET, Trace};
 use crate::tsgo::{Tsgo, utf16_offset};
-use crate::workspace::{FnDef, WRAPPERS, Workspace};
+use crate::workspace::{FieldValue, FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, Level};
 
 type D = usize;
@@ -139,6 +139,8 @@ struct Datum {
     at: Option<String>,
     /// `n` when it shares its name with another datum in some box: written `name#n` (Rule 2.7).
     number: usize,
+    /// The workspace class of an object made by `new C()`, for its methods (Rule 1.11).
+    class: Option<(usize, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,6 +170,8 @@ enum Val {
     Resolver(usize),
     /// A workspace module loaded by `import("./x")` (Rule 1.9).
     Module(usize),
+    /// The functions a class field may hold, and whether it may hold others (Rule 1.11).
+    OneOf(Vec<(usize, String)>, bool),
     Unknown,
 }
 
@@ -199,6 +203,8 @@ struct Target<'a> {
     file: usize,
     box_id: String,
     env: HashMap<String, Val>,
+    /// A function expression: entered from its own box, it runs inline.
+    closure: bool,
 }
 
 #[derive(Clone)]
@@ -279,6 +285,8 @@ struct Run<'w, 'a> {
     exchanges: Vec<Exchange>,
     stack: Vec<String>,
     inline_depth: usize,
+    /// The next `enter` writes no exchange: a getter run for the function it returns.
+    quiet: bool,
     case: usize,
     actors: Vec<String>,
     handlers: Vec<Handler>,
@@ -306,6 +314,15 @@ struct Run<'w, 'a> {
 
 /// The name an event prop's handler goes by: `openFolder` in `onClick={openFolder}` or
 /// `onClick={this.openFolder}`; inline functions have none.
+/// The object and member name of `a.b` or `a.#b`.
+fn member_of<'x, 'a>(e: &'x Expression<'a>) -> Option<(&'x Expression<'a>, String)> {
+    match e.without_parentheses() {
+        Expression::StaticMemberExpression(m) => Some((&m.object, m.property.name.to_string())),
+        Expression::PrivateFieldExpression(m) => Some((&m.object, format!("#{}", m.field.name))),
+        _ => None,
+    }
+}
+
 fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
     let Some(JSXAttributeValue::ExpressionContainer(x)) = &a.value else {
         return None;
@@ -369,6 +386,7 @@ pub fn run<'w>(
         exchanges: Vec::new(),
         stack: vec![entry.entry.clone()],
         inline_depth: 0,
+        quiet: false,
         case: 0,
         actors: vec![format!("actor {} : entry {}", entry.actor, entry.entry)],
         handlers: Vec::new(),
@@ -425,6 +443,18 @@ pub fn run<'w>(
             r.data[d].optional = p.optional || ty.optional;
             given.insert(d);
             r.bind_pattern(&mut frame, &p.pattern, Val::one(d), &ty, Bind::Param);
+        }
+        // `(request, ...rest)`: the rest parameter is one datum.
+        if let Some(rest) = &def.params().rest {
+            let d = r.datum(Origin::Entry(def.params().items.len(), String::new()));
+            given.insert(d);
+            r.bind_pattern(
+                &mut frame,
+                &rest.rest.argument,
+                Val::one(d),
+                &Ty::default(),
+                Bind::Param,
+            );
         }
     }
     frame.inset.extend(&given);
@@ -617,6 +647,19 @@ impl<'a> Run<'_, 'a> {
                 (!frame.locals.contains_key(n) && file.stores.contains(n))
                     .then(|| (format!("store:{}#{n}", file.rel), n.to_string(), Vec::new()))
             }
+            Expression::PrivateFieldExpression(m) => {
+                let p = format!("#{}", m.field.name);
+                if let Expression::ThisExpression(_) = &m.object {
+                    let class = frame.class.as_ref()?;
+                    if file.fns.contains_key(&format!("{class}.{p}")) {
+                        return None;
+                    }
+                    return Some((format!("store:{}#{class}.{p}", file.rel), p, Vec::new()));
+                }
+                let (b, r, mut props) = self.store_chain(frame, &m.object)?;
+                props.push(p);
+                Some((b, r, props))
+            }
             Expression::StaticMemberExpression(m) => {
                 let p = m.property.name.to_string();
                 if let Expression::ThisExpression(_) = &m.object {
@@ -638,11 +681,15 @@ impl<'a> Run<'_, 'a> {
     fn store_datum(&mut self, chain: &Chain) -> D {
         let (store, root, props) = chain;
         let mut d = self.datum(Origin::Store(store.clone()));
-        self.data[d].name.get_or_insert_with(|| root.clone());
+        self.data[d]
+            .name
+            .get_or_insert_with(|| root.trim_start_matches('#').to_string());
         self.data[d].store = Some(store.clone());
         for p in props {
             d = self.part(d, p, false, &Ty::default());
-            self.data[d].name.get_or_insert_with(|| p.clone());
+            self.data[d]
+                .name
+                .get_or_insert_with(|| p.trim_start_matches('#').to_string());
             self.data[d].store = Some(store.clone());
         }
         d
@@ -706,6 +753,15 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>) {
+        // A value with no name takes the field it is written to: `this.#routers = [router]`
+        // (Rule 2.3).
+        let field = self.data[d].name.clone();
+        for w in &written {
+            let w = &mut self.data[*w];
+            if w.name.is_none() && w.literal.is_none() && w.hint.is_none() {
+                w.name.clone_from(&field);
+            }
+        }
         let conds = frame.conds.clone();
         self.exchange_when(
             &frame.box_id,
@@ -762,7 +818,10 @@ impl<'a> Run<'_, 'a> {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
         {
             format!("!{text}")
-        } else if let Some(inner) = text.strip_prefix('!').filter(|t| !t.starts_with('(')) {
+        } else if let Some(inner) = text.strip_prefix('!').filter(|t| {
+            t.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '#'))
+        }) {
             inner.to_string()
         } else {
             format!("!({text})")
@@ -955,6 +1014,7 @@ impl<'a> Run<'_, 'a> {
         match def {
             FnDef::Func(f) => {
                 if let Some(body) = &f.body {
+                    self.hoist(frame, &body.statements);
                     for s in &body.statements {
                         self.exec(frame, s);
                     }
@@ -962,6 +1022,7 @@ impl<'a> Run<'_, 'a> {
             }
             FnDef::Arrow(a) => match &a.body {
                 ArrowFunctionBody::FunctionBody(body) => {
+                    self.hoist(frame, &body.statements);
                     for s in &body.statements {
                         self.exec(frame, s);
                     }
@@ -974,6 +1035,25 @@ impl<'a> Run<'_, 'a> {
                     }
                 }
             },
+        }
+    }
+
+    /// Function declarations in a body exist before its first statement runs:
+    /// `return dispatch(0)` above `async function dispatch(i) { … }`.
+    fn hoist(&mut self, frame: &mut Frame, stmts: &'a [Statement<'a>]) {
+        for st in stmts {
+            if let Statement::FunctionDeclaration(f) = st
+                && let Some(id) = &f.id
+                && f.body.is_some()
+            {
+                let v = self.closure(frame, FnDef::Func(f));
+                if let Val::Closure(i) = v {
+                    self.closures[i]
+                        .env
+                        .insert(id.name.to_string(), Val::Closure(i));
+                }
+                frame.locals.insert(id.name.to_string(), v);
+            }
         }
     }
 
@@ -1113,7 +1193,31 @@ impl<'a> Run<'_, 'a> {
                 for s in &t.block.body {
                     self.exec(frame, s);
                 }
+                // The handler runs when the block throws; the box that catches the error
+                // makes it.
+                if let Some(h) = &t.handler {
+                    frame.conds.push("throws".into());
+                    if let Some(p) = &h.param {
+                        let err = self.fresh(frame, h.span.start, BTreeSet::new());
+                        self.bind_pattern(
+                            frame,
+                            &p.pattern,
+                            Val::one(err),
+                            &Ty::default(),
+                            Bind::Var,
+                        );
+                    }
+                    for s in &h.body.body {
+                        self.exec(frame, s);
+                    }
+                    frame.conds.pop();
+                }
                 frame.uncertain -= 1;
+                if let Some(f) = &t.finalizer {
+                    for s in &f.body {
+                        self.exec(frame, s);
+                    }
+                }
             }
             _ => {}
         }
@@ -1353,6 +1457,27 @@ impl<'a> Run<'_, 'a> {
                     None => Val::Unknown,
                 }
             }
+            // A getter of a known class runs: `c.res`, `this.req` (Rule 1.11).
+            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_)
+                if self.getter_of(frame, e).is_some() =>
+            {
+                let (f, name) = self.getter_of(frame, e).unwrap_or_default();
+                self.call_at = Some((frame.file, e.span().start));
+                match self.target(Val::Func(f, name)) {
+                    Some(t) => self.invoke(frame, t, Vec::new()),
+                    None => Val::Unknown,
+                }
+            }
+            // A field that holds a function holds no data (Rule 1.2): `this.#notFoundHandler`.
+            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_)
+                if self.function_field(frame, e) =>
+            {
+                self.field_functions(frame, e)
+            }
+            Expression::PrivateFieldExpression(_) => match self.store_chain(frame, e) {
+                Some(chain) => self.store_read(frame, &chain, None),
+                None => Val::Unknown,
+            },
             Expression::StaticMemberExpression(_) if self.store_chain(frame, e).is_some() => {
                 let chain = self.store_chain(frame, e).unwrap_or_default();
                 self.store_read(frame, &chain, None)
@@ -1408,7 +1533,26 @@ impl<'a> Run<'_, 'a> {
                     }
                 }
                 let deps = args.iter().flat_map(Val::data).collect();
-                Val::one(self.fresh(frame, n.span.start, deps))
+                // `new C(…)` of a workspace class: an exchange with its constructor when it
+                // has one (Rule 1.7); the asker creates the instance, which knows its class.
+                let class = match &n.callee {
+                    Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
+                        self.ws.resolve_class(frame.file, id.name.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some((cf, c)) = &class
+                    && let Some((f, ctor)) = self.ws.method(*cf, c, "constructor")
+                    && let Some(t) = self.target(Val::Func(f, ctor))
+                {
+                    self.call_at = Some((frame.file, n.span.start));
+                    self.invoke(frame, t, args);
+                }
+                let d = self.fresh(frame, n.span.start, deps);
+                if class.is_some() {
+                    self.data[d].class = class;
+                }
+                Val::one(d)
             }
             Expression::ArrowFunctionExpression(a) => self.closure(frame, FnDef::Arrow(a)),
             Expression::FunctionExpression(f) => self.closure(frame, FnDef::Func(f)),
@@ -1543,6 +1687,37 @@ impl<'a> Run<'_, 'a> {
             );
             let d = self.store_datum(&chain);
             self.store_write(frame, &chain.0, d, right.data());
+        } else if let Some((f, setter)) = self.setter_of(frame, &a.left) {
+            // `c.res = r` runs the setter (Rule 1.11).
+            self.call_at = Some((frame.file, a.span.start));
+            if let Some(t) = self.target(Val::Func(f, setter)) {
+                self.invoke(frame, t, vec![right.clone()]);
+            }
+        } else if let AssignmentTarget::PrivateFieldExpression(m) = &a.left {
+            let key = format!("#{}", m.field.name);
+            let chain = match &m.object {
+                Expression::ThisExpression(_) => frame.class.as_ref().map(|class| {
+                    (
+                        format!("store:{}#{class}.{key}", file.rel),
+                        key.clone(),
+                        Vec::new(),
+                    )
+                }),
+                obj => self.store_chain(frame, obj).map(|(b, r, mut props)| {
+                    props.push(key.clone());
+                    (b, r, props)
+                }),
+            };
+            match chain {
+                Some(chain) => {
+                    let d = self.store_datum(&chain);
+                    self.store_write(frame, &chain.0, d, right.data());
+                }
+                None => {
+                    let target = self.eval(frame, &m.object).data();
+                    self.mutate(frame, target, right.data());
+                }
+            }
         } else if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
             if let Some((store, root, mut props)) = self.store_chain(frame, &m.object) {
                 props.push(m.property.name.to_string());
@@ -1794,6 +1969,213 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    /// The class of the object `e` names: `this` in a method, or a local that holds an
+    /// object made by `new C()` (Rule 1.11).
+    fn class_of(&self, frame: &Frame, e: &Expression) -> Option<(usize, String)> {
+        match e.without_parentheses() {
+            Expression::ThisExpression(_) => {
+                let class = frame.class.clone()?;
+                self.ws.files[frame.file]
+                    .classes
+                    .contains_key(&class)
+                    .then_some((frame.file, class))
+            }
+            Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
+                Some(Val::Data(ds)) => ds.iter().find_map(|d| self.data[*d].class.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The getter box a member read runs, when its object's class has one.
+    fn getter_of(&self, frame: &Frame, e: &Expression) -> Option<(usize, String)> {
+        let (obj, name) = member_of(e)?;
+        let (cf, class) = self.class_of(frame, obj)?;
+        let (f, m) = self.ws.method(cf, &class, &name)?;
+        self.ws.files[f].getters.contains(&m).then_some((f, m))
+    }
+
+    /// Whether `this.field` is a field the code gives a workspace function.
+    fn function_field(&self, frame: &Frame, e: &Expression) -> bool {
+        let Some((obj, name)) = member_of(e) else {
+            return false;
+        };
+        if !matches!(obj.without_parentheses(), Expression::ThisExpression(_)) {
+            return false;
+        }
+        let Some((cf, class)) = self.class_of(frame, obj) else {
+            return false;
+        };
+        self.ws.method(cf, &class, &name).is_none()
+            && self.ws.field_values(cf, &class, &name).iter().any(
+                |(vf, v)| matches!(v, FieldValue::Name(n) if self.ws.resolve(*vf, n).is_some()),
+            )
+    }
+
+    /// The functions `this.field` may hold, as a value to pass on.
+    fn field_functions(&self, frame: &Frame, e: &Expression) -> Val {
+        let Some((obj, name)) = member_of(e) else {
+            return Val::Unknown;
+        };
+        let Some((cf, class)) = self.class_of(frame, obj) else {
+            return Val::Unknown;
+        };
+        let mut fns = Vec::new();
+        let mut unknown = false;
+        for (vf, v) in self.ws.field_values(cf, &class, &name) {
+            match &v {
+                FieldValue::Name(n) => match self.ws.resolve(vf, n) {
+                    Some(f) if !fns.contains(&f) => fns.push(f),
+                    Some(_) => {}
+                    None => unknown = true,
+                },
+                _ => unknown = true,
+            }
+        }
+        Val::OneOf(fns, unknown)
+    }
+
+    /// Calls each function a field may hold; a gap when it may hold others.
+    fn call_one_of(
+        &mut self,
+        frame: &mut Frame,
+        c: &'a CallExpression<'a>,
+        fns: Vec<(usize, String)>,
+        unknown: bool,
+        args: Vec<Val>,
+    ) -> Val {
+        let mut out = BTreeSet::new();
+        let mut called = false;
+        for (f, n) in fns {
+            if let Some(t) = self.target(Val::Func(f, n)) {
+                self.call_at = Some((frame.file, c.span.start));
+                out.extend(self.invoke(frame, t, args.clone()).data());
+                called = true;
+            }
+        }
+        if unknown || !called {
+            self.dispatch_gap(frame, c);
+        }
+        if !called {
+            return Val::one(self.opaque(frame, c.span.start));
+        }
+        Val::Data(out)
+    }
+
+    /// The setter box an assignment runs: `c.res = r`.
+    fn setter_of(&self, frame: &Frame, t: &AssignmentTarget) -> Option<(usize, String)> {
+        let (obj, name) = match t {
+            AssignmentTarget::StaticMemberExpression(m) => (&m.object, m.property.name.to_string()),
+            AssignmentTarget::PrivateFieldExpression(m) => {
+                (&m.object, format!("#{}", m.field.name))
+            }
+            _ => return None,
+        };
+        let (cf, class) = self.class_of(frame, obj)?;
+        self.ws.method(cf, &class, &format!("{name}="))
+    }
+
+    /// Writes a dynamic-dispatch gap for call `c` in the asker's box (Rule 9.4).
+    fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression) {
+        let text = &self.ws.files[frame.file].text[c.span.start as usize..c.span.end as usize];
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let site = self.line_of(frame.file, c.span.start);
+        self.gaps.insert((
+            frame.box_id.clone(),
+            format!("dynamic-dispatch {site} {text}"),
+        ));
+    }
+
+    /// A method call on an object whose class the walk knows (Rule 1.11): a method, a getter
+    /// that returns the function called, a function held in a field, or a method of an
+    /// object held in a field. `None` when none of these applies.
+    fn member_call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Option<Val> {
+        let at = Some((frame.file, c.span.start));
+        let (obj, name) = member_of(&c.callee)?;
+        if let Some((cf, class)) = self.class_of(frame, obj) {
+            if let Some((f, m)) = self.ws.method(cf, &class, &name) {
+                let args = self.eval_args(frame, &c.arguments);
+                if self.ws.files[f].getters.contains(&m) {
+                    // `c.text(body)`: run the getter for its function, then call that.
+                    self.quiet = true;
+                    self.call_at = at;
+                    let t = self.target(Val::Func(f, m))?;
+                    let made = self.invoke(frame, t, Vec::new());
+                    self.quiet = false;
+                    let Some(t) = self.target(made) else {
+                        self.dispatch_gap(frame, c);
+                        return Some(Val::one(self.opaque(frame, c.span.start)));
+                    };
+                    self.call_at = at;
+                    return Some(self.invoke(frame, t, args));
+                }
+                let t = self.target(Val::Func(f, m))?;
+                self.call_at = at;
+                return Some(self.invoke(frame, t, args));
+            }
+            // `this.#notFound(path)`: every function the code puts in the field.
+            if matches!(obj.without_parentheses(), Expression::ThisExpression(_))
+                && !self.ws.field_values(cf, &class, &name).is_empty()
+            {
+                let Val::OneOf(fns, unknown) = self.field_functions(frame, &c.callee) else {
+                    return None;
+                };
+                let args = self.eval_args(frame, &c.arguments);
+                return Some(self.call_one_of(frame, c, fns, unknown, args));
+            }
+        }
+        // `this.router.match(path)`: the method on every class the field is given.
+        let (fobj, field) = member_of(obj)?;
+        if !matches!(fobj.without_parentheses(), Expression::ThisExpression(_)) {
+            return None;
+        }
+        let (cf, class) = self.class_of(frame, fobj)?;
+        if self.ws.method(cf, &class, &field).is_some() {
+            return None;
+        }
+        // Only a field given a workspace object: `this.routes.find(…)` on an array is a
+        // call outside the workspace (Rule 1.6).
+        let values = self.ws.field_values(cf, &class, &field);
+        if !values.iter().any(|(_, v)| matches!(v, FieldValue::New(_))) {
+            return None;
+        }
+        let args = self.eval_args(frame, &c.arguments);
+        let mut out = BTreeSet::new();
+        let mut called = false;
+        let mut unknown = false;
+        let mut seen = HashSet::new();
+        for (vf, v) in values {
+            let method = match &v {
+                FieldValue::New(n) => self
+                    .ws
+                    .resolve_class(vf, n)
+                    .and_then(|(kf, k)| self.ws.method(kf, &k, &name)),
+                _ => None,
+            };
+            match method {
+                Some(m) if !seen.insert(m.clone()) => {}
+                Some((f, m)) => {
+                    let Some(t) = self.target(Val::Func(f, m)) else {
+                        unknown = true;
+                        continue;
+                    };
+                    self.call_at = at;
+                    out.extend(self.invoke(frame, t, args.clone()).data());
+                    called = true;
+                }
+                None => unknown = true,
+            }
+        }
+        if unknown {
+            self.dispatch_gap(frame, c);
+        }
+        if !called {
+            return Some(Val::one(self.opaque(frame, c.span.start)));
+        }
+        Some(Val::Data(out))
+    }
+
     fn target(&self, v: Val) -> Option<Target<'a>> {
         match v {
             Val::Func(file, name) => {
@@ -1803,6 +2185,7 @@ impl<'a> Run<'_, 'a> {
                     file,
                     box_id: self.ws.box_id(file, &name),
                     env: HashMap::new(),
+                    closure: false,
                 })
             }
             Val::Closure(c) => {
@@ -1812,6 +2195,7 @@ impl<'a> Run<'_, 'a> {
                     file: cl.file,
                     box_id: cl.box_id.clone(),
                     env: cl.env.clone(),
+                    closure: true,
                 })
             }
             _ => None,
@@ -1879,16 +2263,35 @@ impl<'a> Run<'_, 'a> {
             frame.inset.insert(d);
             return Val::one(d);
         }
+        // A parameter given a field's functions: `onError(error, context)` (Rule 1.11).
+        if let Expression::Identifier(id) = &c.callee
+            && let Some(Val::OneOf(fns, unknown)) = frame.locals.get(id.name.as_str()).cloned()
+        {
+            let args = self.eval_args(frame, &c.arguments);
+            return self.call_one_of(frame, c, fns, unknown, args);
+        }
         // A local that holds no function the walk knows: Tier 2 asks the checker for the
         // declaration behind its type (Rule 7.5); otherwise a gap (Rule 9).
         if let Expression::Identifier(id) = &c.callee
             && let Some(v) = frame.locals.get(id.name.as_str()).cloned()
             && !matches!(
                 v,
-                Val::Setter(_) | Val::Func(..) | Val::Closure(_) | Val::Resolver(_)
+                Val::Setter(_)
+                    | Val::Func(..)
+                    | Val::Closure(_)
+                    | Val::Resolver(_)
+                    | Val::OneOf(..)
             )
         {
-            self.called.extend(v.data());
+            // A function an actor or a store gave is not data (Rule 1.2). A value a box
+            // made and then calls an element of (`middleware[i][0][0]`) stays data: it is
+            // more than the function in it.
+            let given: Vec<D> = v
+                .data()
+                .into_iter()
+                .filter(|d| self.data[*d].created_in.is_none())
+                .collect();
+            self.called.extend(given);
             let args = self.eval_args(frame, &c.arguments);
             if let Some(t) = self
                 .resolve_tier2(frame, id.span.start)
@@ -1905,12 +2308,30 @@ impl<'a> Run<'_, 'a> {
             // Its result is unknown, not made by anyone (Rule 9.3).
             return Val::one(self.opaque(frame, c.span.start));
         }
-        // A callee chosen at run time (Rule 9.4).
+        // `(async () => { … })()`: the function runs here, in this box.
+        if let callee @ (Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_)) = c.callee.without_parentheses()
+        {
+            let f = self.eval(frame, callee);
+            let args = self.eval_args(frame, &c.arguments);
+            if let Some(t) = self.target(f) {
+                self.call_at = at;
+                return self.invoke(frame, t, args);
+            }
+        }
+        // A callee chosen at run time (Rule 9.4): a computed key, or an element of data
+        // (`matchResult[0][0](c)`).
+        let element_of_data = matches!(
+            &c.callee,
+            Expression::ComputedMemberExpression(m)
+                if matches!(m.expression, Expression::NumericLiteral(_))
+        );
         if let Expression::ComputedMemberExpression(m) = &c.callee
-            && !matches!(
-                m.expression,
-                Expression::StringLiteral(_) | Expression::NumericLiteral(_)
-            )
+            && (element_of_data
+                || !matches!(
+                    m.expression,
+                    Expression::StringLiteral(_) | Expression::NumericLiteral(_)
+                ))
         {
             self.eval(frame, &m.object);
             self.eval(frame, &m.expression);
@@ -1923,6 +2344,22 @@ impl<'a> Run<'_, 'a> {
                 format!("dynamic-dispatch {site} {text}"),
             ));
             return Val::one(self.opaque(frame, c.span.start));
+        }
+        // `super(…)`: the superclass's constructor.
+        if let Expression::Super(_) = &c.callee {
+            let args = self.eval_args(frame, &c.arguments);
+            if let Some(class) = frame.class.clone()
+                && let Some((sf, sc)) = self.ws.superclass(frame.file, &class)
+                && let Some((f, ctor)) = self.ws.method(sf, &sc, "constructor")
+                && let Some(t) = self.target(Val::Func(f, ctor))
+            {
+                self.call_at = at;
+                self.invoke(frame, t, args);
+            }
+            return Val::Unknown;
+        }
+        if let Some(v) = self.member_call(frame, c) {
+            return v;
         }
         let callee: Option<Val> = match &c.callee {
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
@@ -2030,6 +2467,24 @@ impl<'a> Run<'_, 'a> {
                 if !out.data().is_empty() {
                     return out;
                 }
+            }
+            // `p.catch((err) => …)` runs when the promise fails: the error is made there,
+            // and the handler's result joins the promise's value.
+            if m.property.name == "catch"
+                && let Some(t) = args.first().and_then(|a| self.target(a.clone()))
+            {
+                frame.conds.push("rejected".into());
+                let err = self.fresh(frame, c.span.start, BTreeSet::new());
+                let out = self.invoke(frame, t, vec![Val::one(err)]);
+                frame.conds.pop();
+                let mut ds = receiver.data();
+                ds.extend(out.data());
+                return Val::Data(ds);
+            }
+            if m.property.name == "finally"
+                && let Some(t) = args.first().and_then(|a| self.target(a.clone()))
+            {
+                self.invoke(frame, t, Vec::new());
             }
             return receiver;
         }
@@ -2155,6 +2610,15 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn enter(&mut self, frame: &mut Frame, t: Target<'a>, args: Vec<Val>) -> Val {
+        let quiet = std::mem::take(&mut self.quiet);
+        // A function calling itself is a recursive exchange, not entered again: the line
+        // shows what it passes, its result is not known (Rule 5.1).
+        if !t.closure && t.box_id == frame.box_id {
+            let shown = self.shown_args(frame, &args);
+            let conds = frame.conds.clone();
+            self.exchange_when(&frame.box_id, &t.box_id, shown, BTreeSet::new(), &conds);
+            return Val::Unknown;
+        }
         let inline = t.box_id == frame.box_id;
         if inline && self.inline_depth >= MAX_INLINE {
             return Val::Unknown;
@@ -2179,6 +2643,23 @@ impl<'a> Run<'_, 'a> {
                 &p.pattern,
                 v,
                 &ann_ty(&p.type_annotation),
+                Bind::Param,
+            );
+        }
+        // `(...args)`: the rest parameter holds the remaining arguments.
+        if let Some(rest) = &t.def.params().rest {
+            let n = t.def.params().items.len();
+            let ds: BTreeSet<D> = args.iter().skip(n).flat_map(Val::data).collect();
+            let v = if ds.is_empty() {
+                Val::Unknown
+            } else {
+                Val::Data(ds)
+            };
+            self.bind_pattern(
+                &mut callee,
+                &rest.rest.argument,
+                v,
+                &Ty::default(),
                 Bind::Param,
             );
         }
@@ -2240,8 +2721,10 @@ impl<'a> Run<'_, 'a> {
         // Delivered data are got back all the way up to the use case's actor (Rule 6.3).
         got.extend(&callee.delivered);
         frame.delivered.extend(&callee.delivered);
-        let conds = frame.conds.clone();
-        self.exchange_when(&frame.box_id, &t.box_id, shown, got.clone(), &conds);
+        if !quiet || !shown.is_empty() || !got.is_empty() {
+            let conds = frame.conds.clone();
+            self.exchange_when(&frame.box_id, &t.box_id, shown, got.clone(), &conds);
+        }
         frame.inset.extend(&got);
         result
     }
@@ -2358,7 +2841,7 @@ impl Model {
         for (b, ds) in self.reads.iter().chain(&self.delivers) {
             held.entry(b).or_default().extend(ds);
         }
-        for ((b, d), from) in &self.updates {
+        for ((b, d), from) in self.updates.iter().chain(&self.store_updates) {
             held.entry(b).or_default().extend(from.iter().chain([d]));
         }
         // Creations as the trace shows them: of data that cross an exchange.
