@@ -146,3 +146,18 @@ aside p { margin: 6px 0; }
 .stages { border-collapse: collapse; font-size: 13px; }
 .stages td { padding: 1px 12px 1px 0; }
 .stages .num { text-align: right; font-variant-numeric: tabular-nums; color: var(--mute); }
+
+/* The outline: the same diagram as a tree for the keyboard and screen readers. */
+.outline { position: absolute; inset: 0; overflow: auto; padding: 10px 0 24px; }
+.outline ul { list-style: none; margin: 0; padding: 0; }
+.outline li { padding: 3px 16px; cursor: default; line-height: 1.4; overflow-wrap: anywhere; }
+.outline li:focus { outline: 2px solid var(--ink); outline-offset: -2px; }
+.outline li.sel { background: var(--soft); }
+.outline li.o-exchange { font-family: var(--mono); font-size: 12px; color: var(--ink); }
+.outline .twist { display: inline-block; width: 14px; color: var(--mute); }
+.outline .kind { color: var(--mute); font-size: 12px; }
+.modes { display: inline-flex; gap: 0; margin-left: 8px; }
+.modes .act.small { margin-left: 0; border-radius: 0; }
+.modes .act.small:first-child { border-radius: 4px 0 0 4px; }
+.modes .act.small:last-child { border-radius: 0 4px 4px 0; border-left: 0; }
+.act[aria-pressed="true"] { background: var(--ink); color: var(--bg); }

@@ -212,6 +212,154 @@ function ExchangeEdge(props: EdgeProps<XEdge>) {
 const nodeTypes = { box: BoxView };
 const edgeTypes = { exchange: ExchangeEdge };
 
+/** One row of the outline: a box, or an exchange under the box that asks. */
+type Row =
+  | { kind: "box"; key: string; level: number; box: VisibleBox; parent: string | null }
+  | { kind: "exchange"; key: string; level: number; x: Exchange; parent: string };
+
+/** The diagram's boxes and exchanges as a tree (design: Edge cases, Accessibility). */
+function outlineRows(view: View): Row[] {
+  const kids = new Map<string | null, VisibleBox[]>();
+  for (const b of view.boxes) kids.set(b.parent, [...(kids.get(b.parent) ?? []), b]);
+  const asks = new Map<string, Exchange[]>();
+  for (const x of view.exchanges) asks.set(x.asker, [...(asks.get(x.asker) ?? []), x]);
+  const rows: Row[] = [];
+  const walk = (parent: string | null, level: number) => {
+    // Actors first, then the rest, each in label order.
+    const list = [...(kids.get(parent) ?? [])].sort(
+      (a, b) => Number(b.kind === "actor") - Number(a.kind === "actor") || a.label.localeCompare(b.label),
+    );
+    for (const b of list) {
+      rows.push({ kind: "box", key: `b:${b.id}`, level, box: b, parent });
+      if (b.open) walk(b.id, level + 1);
+      for (const x of asks.get(b.id) ?? []) {
+        rows.push({ kind: "exchange", key: `x:${x.id}`, level: level + 1, x, parent: b.id });
+      }
+    }
+  };
+  walk(null, 1);
+  return rows;
+}
+
+/**
+ * The same diagram for the keyboard and screen readers: a WAI-ARIA tree. Up and Down move,
+ * Right opens a box or goes into it, Left closes it or goes to its parent, Enter selects,
+ * Home and End go to the ends.
+ */
+function Outline({
+  view,
+  sel,
+  boxOf,
+  onSelect,
+  onToggle,
+}: {
+  view: View;
+  sel: Selection;
+  boxOf: Map<string, VisibleBox>;
+  onSelect: (s: Selection) => void;
+  onToggle: (id: string, opening: boolean) => void;
+}) {
+  const rows = useMemo(() => outlineRows(view), [view]);
+  const [focus, setFocus] = useState<string>(rows[0]?.key ?? "");
+  const refs = useRef(new Map<string, HTMLLIElement>());
+  const current = rows.findIndex((r) => r.key === focus);
+  const at = current >= 0 ? current : 0;
+  useEffect(() => {
+    if (current < 0 && rows.length > 0) setFocus(rows[0].key);
+  }, [current, rows]);
+  const move = (i: number) => {
+    const r = rows[Math.max(0, Math.min(rows.length - 1, i))];
+    if (!r) return;
+    setFocus(r.key);
+    refs.current.get(r.key)?.focus();
+  };
+  const label = (id: string) => boxOf.get(id)?.label ?? id;
+  const select = (r: Row) =>
+    onSelect(r.kind === "box" ? { kind: "box", id: r.box.id } : { kind: "exchange", id: r.x.id });
+  const onKey = (e: React.KeyboardEvent) => {
+    const r = rows[at];
+    if (!r) return;
+    const parentRow = () => rows.findIndex((p) => p.kind === "box" && p.box.id === r.parent);
+    switch (e.key) {
+      case "ArrowDown":
+        move(at + 1);
+        break;
+      case "ArrowUp":
+        move(at - 1);
+        break;
+      case "Home":
+        move(0);
+        break;
+      case "End":
+        move(rows.length - 1);
+        break;
+      case "ArrowRight":
+        if (r.kind === "box" && r.box.children > 0 && !r.box.open) onToggle(r.box.id, true);
+        else if (r.kind === "box" && r.box.open) move(at + 1);
+        break;
+      case "ArrowLeft":
+        if (r.kind === "box" && r.box.open) onToggle(r.box.id, false);
+        else if (r.parent) move(parentRow());
+        break;
+      case "Enter":
+      case " ":
+        select(r);
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  };
+  return (
+    <div className="outline">
+      <ul role="tree" aria-label="Diagram outline" onKeyDown={onKey}>
+        {rows.map((r, i) => {
+          const selected =
+            (r.kind === "box" && sel?.kind === "box" && sel.id === r.box.id) ||
+            (r.kind === "exchange" && sel?.kind === "exchange" && sel.id === r.x.id);
+          const expandable = r.kind === "box" && r.box.children > 0;
+          return (
+            <li
+              key={r.key}
+              ref={(el) => {
+                if (el) refs.current.set(r.key, el);
+                else refs.current.delete(r.key);
+              }}
+              role="treeitem"
+              aria-level={r.level}
+              aria-expanded={expandable ? r.kind === "box" && r.box.open : undefined}
+              aria-selected={selected}
+              tabIndex={i === at ? 0 : -1}
+              className={`o-${r.kind}${selected ? " sel" : ""}`}
+              style={{ paddingLeft: 12 + (r.level - 1) * 18 }}
+              onFocus={() => setFocus(r.key)}
+              onClick={() => {
+                setFocus(r.key);
+                select(r);
+              }}
+            >
+              {r.kind === "box" ? (
+                <>
+                  <span className="twist" aria-hidden="true">
+                    {expandable ? (r.box.open ? "▾" : "▸") : "·"}
+                  </span>
+                  <b>{r.box.label}</b> <span className="kind">{r.box.kind}</span>
+                  {r.box.functions > 0 && <span className="kind"> · {r.box.functions} functions</span>}
+                </>
+              ) : (
+                <>
+                  Exchange {fmtSet(r.x.given)} For {fmtSet(r.x.got)} with <b>{label(r.x.answerer)}</b>
+                  {r.x.when && <span className="kind"> when {r.x.when}</span>}
+                </>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 /** What the run says about itself (design: Edge cases, "Trust"). */
 function DiagnosticsPanel({
   diag,
@@ -461,6 +609,7 @@ function Diagram() {
   const [diag, setDiag] = useState<Diagnostics | null>(null);
   const [stale, setStale] = useState<string | null>(null);
   const [showDiag, setShowDiag] = useState(false);
+  const [mode, setMode] = useState<"diagram" | "outline">("diagram");
 
   const fail = (e: unknown) => setStatus(`Error: ${String(e)}`);
 
@@ -766,6 +915,16 @@ function Diagram() {
             Stale
           </button>
         )}
+        {view && (
+          <span className="modes" role="group" aria-label="Show as">
+            <button className="act ghost small" aria-pressed={mode === "diagram"} onClick={() => setMode("diagram")}>
+              Diagram
+            </button>
+            <button className="act ghost small" aria-pressed={mode === "outline"} onClick={() => setMode("outline")}>
+              Outline
+            </button>
+          </span>
+        )}
         {diag && (
           <button className="act ghost small" aria-pressed={showDiag} onClick={() => setShowDiag((s) => !s)}>
             Diagnostics
@@ -780,7 +939,9 @@ function Diagram() {
           }
           if (e.key === "Escape") setTrace(null);
         }}>
-          {view ? (
+          {view && mode === "outline" ? (
+            <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggle(id, o)} />
+          ) : view ? (
             <ReactFlow
               nodes={nodes}
               edges={edges}

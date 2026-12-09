@@ -161,6 +161,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    - A file mid-edit: when a re-analysis finds a syntax error and a diagram is on screen, the app keeps that last
      good diagram, marks it Stale and says which file and line; the next clean save replaces it. This is the
      design's "keep last good facts" at the level of the whole diagram, not per file.
+   - Outline (`Outline` in `ui/src/App.tsx`): the Diagram/Outline switch shows the same view as a WAI-ARIA tree for
+     the keyboard and screen readers. Boxes nest as they do in the diagram (actors first), each followed by the
+     exchanges it asks. Up/Down move, Right opens a box or steps in, Left closes it or steps out, Enter selects
+     (the inspector follows), Home/End jump.
    - Saved views (`src/store.rs`): personal view state in `views.sqlite` in the app data folder, never in the repo.
      Per project root: last opened, last use case; per use case: open boxes, camera, selection. The webview saves
      400 ms after the view stops changing; `analyze` returns what was saved; `startup` reopens the last project.
