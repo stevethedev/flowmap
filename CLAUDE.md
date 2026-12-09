@@ -68,7 +68,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
 - Closed boxes are computed from the function-level trace, never re-analyzed. Incremental result must equal a full rebuild.
 - Config: `.flowmap/` TOML at repo root (sorted keys, one entry per line).
 - Test corpus: excalidraw @ `4372494d` (acceptance: Export as PNG), hono 5.0.0 @ `f2d1868` (acceptance: app.fetch),
-  then cal.com, express, vscode.
+  express 5.3.0 @ `43fca52` (acceptance: res.json), then cal.com, vscode.
 
 ## Security rules (the analyzed repo is untrusted)
 
@@ -98,6 +98,11 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    objects made by `new`, calls through fields: the code's values plus a gap), 1.12 (IIFEs, hoisted functions,
    recursion, rest parameters, calling an element of data), 2.9 and 8.7 (`catch`, `.catch`, `finally`).
    `gaps-only unbalanced <box>` allows a box's unbalanced gap. Getters now run in excalidraw too.
+   Express `res.json` (`fixtures/acceptance/express-json/`): **done**, Tier 1 (plain JavaScript, no tsconfig).
+   Run with `FLOWMAP_EXPRESS=/tmp/express` (clone express, check out `43fca52`; no install needed). It added
+   Rules 1.13 (JavaScript sources, CommonJS `require`/`exports`, module objects `res.send = function`,
+   `Object.create(X.prototype)`) and 6.8 (a sink names its actor: `node:http` ServerResponse goes to Client).
+   Fixture stubs for Node live in `fixtures/_stubs/node-http.d.ts`.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

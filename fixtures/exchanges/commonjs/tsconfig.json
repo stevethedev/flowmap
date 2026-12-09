@@ -1,0 +1,1 @@
+{ "extends": "../../_stubs/tsconfig.base.json", "compilerOptions": { "allowJs": true, "checkJs": false }, "files": ["../../_stubs/node-http.d.ts"], "include": ["src"] }

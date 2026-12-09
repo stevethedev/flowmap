@@ -1,0 +1,39 @@
+# Acceptance checks for express "res.json" (spec: Acceptance: express res.json).
+# Corpus: express 5.3.0 at commit 43fca52, lib/. Plain JavaScript, no tsconfig: Tier 1.
+# Check kinds as in ../excalidraw-export-png/checks.txt.
+
+[tier1]
+line actor Host : entry response.js#res.json
+line actor Client : receives ServerResponse.setHeader
+line actor Client : receives ServerResponse.end
+# 1. The Host gets nothing back: what res.json makes goes to the Client.
+line exchange actor:Host -> response.js#res.json : {obj} -> ∅
+# 2-3. settings from the app, then stringify
+line exchange response.js#res.json -> store:response.js#res.app : ∅ -> {app}
+line exchange response.js#res.json -> response.js#stringify : {escape, obj, replacer, spaces} -> {json, json#2}
+# 4-5. Content-Type, and every header to the Client
+line exchange response.js#res.json -> response.js#res.set : {'Content-Type', 'application/json'} -> ∅ when !this.get('Content-Type')
+starts exchange response.js#res.set -> actor:Client : {'Content-Type',
+starts exchange response.js#res.set -> actor:Client : {'Content-Length',
+starts exchange response.js#res.set -> actor:Client : {'ETag',
+# 6-7. send: each typeof case, the headers it sets, the status
+edge response.js#res.json -> response.js#res.send
+edge response.js#res.send -> response.js#res.json
+edge response.js#res.send -> utils.js#setCharset
+edge response.js#res.send -> response.js#res.contentType
+edge response.js#res.contentType -> response.js#res.set
+starts exchange response.js#res.send -> response.js#res.set : {'Content-Length',
+starts exchange response.js#res.send -> response.js#res.set : {'ETag', etag}
+line exchange response.js#res.send -> response.js#res.status : {304} -> ∅ when req.fresh
+line exchange response.js#res.status -> store:response.js#res.statusCode : {304} -> ∅
+# 8. the body
+line exchange response.js#res.send -> actor:Client : {chunk, chunk#2, chunk#3, chunk#4, encoding, json, json#2} -> ∅ when !(req.method === 'HEAD')
+starts annotate response.js#res.send : delivers {
+# Nothing off the slice
+forbid application.js
+forbid request.js
+forbid view.js
+forbid res.sendFile
+forbid res.jsonp
+forbid res.redirect
+gaps-only unresolved-call response.js:190, unbalanced response.js#res.send

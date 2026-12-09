@@ -67,7 +67,12 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), AnalyzeError> {
             if name != "node_modules" && !name.starts_with('.') {
                 collect(&p, out)?;
             }
-        } else if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.ends_with(".d.ts") {
+        } else if [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+            .iter()
+            .any(|x| name.ends_with(x))
+            && !name.ends_with(".d.ts")
+            && !name.ends_with(".min.js")
+        {
             out.push(p);
         }
     }
@@ -123,6 +128,23 @@ pub struct File<'a> {
     pub classes: HashMap<String, ClassInfo>,
     /// Getter boxes (`Class.name`); a setter's box is `Class.name=`.
     pub getters: HashSet<String>,
+    /// `res.set = res.header = function …`: a second name for a box (Rule 1.13).
+    pub aliases: HashMap<String, String>,
+    /// Module objects made by `Object.create(X.prototype)`: the module and class of X.
+    pub prototypes: HashMap<String, (String, String)>,
+}
+
+impl File<'_> {
+    /// The box a function name in this file is: itself, or the box it is another name for.
+    pub fn box_name(&self, name: &str) -> Option<String> {
+        if self.fns.contains_key(name) {
+            return Some(name.to_string());
+        }
+        self.aliases
+            .get(name)
+            .filter(|n| self.fns.contains_key(*n))
+            .cloned()
+    }
 }
 
 /// What a class field may hold, as the code assigns it: the field's initializer and every
@@ -193,6 +215,8 @@ impl<'a> Workspace<'a> {
                 star_exports: Vec::new(),
                 classes: HashMap::new(),
                 getters: HashSet::new(),
+                aliases: HashMap::new(),
+                prototypes: HashMap::new(),
             };
             for stmt in &program.body {
                 index_statement(&mut file, stmt, &by_rel);
@@ -228,8 +252,8 @@ impl<'a> Workspace<'a> {
     /// Resolves a name used as a callee in `file` to a workspace function.
     pub fn resolve(&self, file: usize, name: &str) -> Option<(usize, String)> {
         let f = &self.files[file];
-        if f.fns.contains_key(name) {
-            return Some((file, name.to_string()));
+        if let Some(n) = f.box_name(name) {
+            return Some((file, n));
         }
         // `backend.openProject`: a function property of an imported object (Rule 1.10).
         let (root, rest) = match name.split_once('.') {
@@ -237,15 +261,29 @@ impl<'a> Workspace<'a> {
             None => (name, None),
         };
         let imp = f.imports.get(root)?;
-        let (target, local) = self.follow(imp.file?, &imp.name, 0)?;
-        let full = match rest {
-            Some(m) => format!("{local}.{m}"),
-            None => local.clone(),
+        // `const utils = require('./utils')`: the whole module, or the object it exports
+        // with `module.exports = res` (Rule 1.13).
+        let (target, full) = if imp.name == "*" {
+            let t = imp.file?;
+            let whole = self.files[t].exports.get("*").cloned();
+            let full = match (whole, rest) {
+                (Some(obj), Some(m)) => format!("{obj}.{m}"),
+                (Some(obj), None) => obj,
+                (None, Some(m)) => m.to_string(),
+                (None, None) => return None,
+            };
+            let (t, n) = self.follow(t, &full, 0)?;
+            (t, n)
+        } else {
+            let (target, local) = self.follow(imp.file?, &imp.name, 0)?;
+            let full = match rest {
+                Some(m) => format!("{local}.{m}"),
+                None => local.clone(),
+            };
+            (target, full)
         };
-        self.files[target]
-            .fns
-            .contains_key(&full)
-            .then_some((target, full))
+        let n = self.files[target].box_name(&full)?;
+        Some((target, n))
     }
 
     /// The class a name in `file` refers to: declared there, or imported.
@@ -301,8 +339,7 @@ impl<'a> Workspace<'a> {
     pub fn method(&self, file: usize, class: &str, m: &str) -> Option<(usize, String)> {
         let (mut f, mut c) = (file, class.to_string());
         for _ in 0..16 {
-            let name = format!("{c}.{m}");
-            if self.files[f].fns.contains_key(&name) {
+            if let Some(name) = self.files[f].box_name(&format!("{c}.{m}")) {
                 return Some((f, name));
             }
             (f, c) = self.superclass(f, &c)?;
@@ -454,9 +491,174 @@ fn index_statement<'a>(
             }
         }
         Statement::FunctionDeclaration(f) => index_function(file, f),
-        Statement::VariableDeclaration(v) => index_variables(file, v),
+        Statement::VariableDeclaration(v) => {
+            index_requires(file, v, by_rel);
+            index_variables(file, v);
+        }
         Statement::ClassDeclaration(c) => index_class(file, c),
+        Statement::ExpressionStatement(e) => {
+            if let Expression::AssignmentExpression(a) = &e.expression {
+                index_assignment(file, a);
+            }
+        }
         _ => {}
+    }
+}
+
+/// `require('./m')` or `require('m')`: the specifier.
+fn require_of<'x>(e: &'x Expression) -> Option<&'x str> {
+    let Expression::CallExpression(c) = e.without_parentheses() else {
+        return None;
+    };
+    let Expression::Identifier(id) = &c.callee else {
+        return None;
+    };
+    if id.name != "require" || c.arguments.len() != 1 {
+        return None;
+    }
+    match c.arguments[0].as_expression()? {
+        Expression::StringLiteral(s) => s.value.as_str(),
+        _ => None,
+    }
+}
+
+/// CommonJS imports (Rule 1.13): `var m = require('./m')`, `var f = require('./m').f`,
+/// `const { a, b: c } = require('./m')`.
+fn index_requires(file: &mut File, v: &VariableDeclaration, by_rel: &HashMap<&str, usize>) {
+    for d in &v.declarations {
+        let Some(init) = &d.init else { continue };
+        let (spec, name) = match init.without_parentheses() {
+            Expression::StaticMemberExpression(m) => match require_of(&m.object) {
+                Some(s) => (s, m.property.name.to_string()),
+                None => continue,
+            },
+            e => match require_of(e) {
+                Some(s) => (s, "*".to_string()),
+                None => continue,
+            },
+        };
+        let module = spec.to_string();
+        let target = resolve_specifier(&file.rel, spec, by_rel);
+        match &d.id {
+            BindingPattern::BindingIdentifier(id) => {
+                file.imports.insert(
+                    id.name.to_string(),
+                    Import {
+                        file: target,
+                        module,
+                        name,
+                    },
+                );
+            }
+            BindingPattern::ObjectPattern(o) if name == "*" => {
+                for p in &o.properties {
+                    let (Some(k), BindingPattern::BindingIdentifier(local)) =
+                        (key_name(&p.key), &p.value)
+                    else {
+                        continue;
+                    };
+                    file.imports.insert(
+                        local.name.to_string(),
+                        Import {
+                            file: target,
+                            module: module.clone(),
+                            name: k,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn key_name(k: &PropertyKey) -> Option<String> {
+    match k {
+        PropertyKey::StaticIdentifier(k) => Some(k.name.to_string()),
+        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// The dotted name an assignment target spells: `res.send`, `exports.f`,
+/// `module.exports`.
+fn target_name(t: &AssignmentTarget) -> Option<String> {
+    fn dotted(e: &Expression) -> Option<String> {
+        match e {
+            Expression::Identifier(id) => Some(id.name.to_string()),
+            Expression::StaticMemberExpression(m) => {
+                Some(format!("{}.{}", dotted(&m.object)?, m.property.name))
+            }
+            _ => None,
+        }
+    }
+    match t {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
+        AssignmentTarget::StaticMemberExpression(m) => {
+            Some(format!("{}.{}", dotted(&m.object)?, m.property.name))
+        }
+        _ => None,
+    }
+}
+
+/// Module-level assignments (Rule 1.13): `res.send = function send() {}` makes a box
+/// `res.send` (a chain `res.set = res.header = …` one box, under the first name);
+/// `exports.f = …`, `module.exports.f = …` and `module.exports = …` are exports.
+fn index_assignment<'a>(file: &mut File<'a>, a: &'a AssignmentExpression<'a>) {
+    let mut names = Vec::new();
+    let mut cur = a;
+    let value = loop {
+        if let Some(n) = target_name(&cur.left) {
+            names.push(n);
+        }
+        match &cur.right {
+            Expression::AssignmentExpression(next) => cur = next,
+            v => break v,
+        }
+    };
+    let def = match value.without_parentheses() {
+        Expression::ArrowFunctionExpression(f) => Some(FnDef::Arrow(f)),
+        Expression::FunctionExpression(f) if f.body.is_some() => Some(FnDef::Func(f)),
+        _ => None,
+    };
+    let local = match value.without_parentheses() {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        _ => None,
+    };
+    // `exports.f`, `module.exports.f`: the export `f`; `module.exports`, `exports`: the
+    // whole module.
+    let export_of = |n: &str| -> Option<String> {
+        let rest = n
+            .strip_prefix("module.exports")
+            .or_else(|| n.strip_prefix("exports"))?;
+        match rest.strip_prefix('.') {
+            Some(r) => Some(r.to_string()),
+            None if rest.is_empty() => Some("*".to_string()),
+            None => None,
+        }
+    };
+    let mut boxes = Vec::new();
+    for n in &names {
+        match export_of(n) {
+            Some(e) => match (&def, &local) {
+                (Some(_), _) => boxes.push(if e == "*" { "default".to_string() } else { e }),
+                (None, Some(l)) => {
+                    file.exports.insert(e, l.clone());
+                }
+                _ => {}
+            },
+            None => boxes.push(n.clone()),
+        }
+    }
+    let (Some(def), Some(first)) = (def, boxes.first().cloned()) else {
+        return;
+    };
+    file.fns.insert(first.clone(), def);
+    for other in boxes.iter().skip(1) {
+        file.aliases.insert(other.clone(), first.clone());
+    }
+    if names.iter().any(|n| export_of(n).as_deref() == Some("*")) {
+        file.exports.insert("*".to_string(), first);
     }
 }
 
@@ -480,6 +682,11 @@ fn index_variables<'a>(file: &mut File<'a>, v: &'a VariableDeclaration<'a>) {
         let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else {
             continue;
         };
+        // `Object.create(http.ServerResponse.prototype)`: an object with that class's
+        // methods (Rule 1.13).
+        if let Some(proto) = prototype_of(file, init) {
+            file.prototypes.insert(id.name.to_string(), proto);
+        }
         // `memo(function X() {})`, `forwardRef(...)`: the box is the inner function (Rule 7.1).
         let init = unwrap_wrapper(init);
         match init {
@@ -568,6 +775,43 @@ fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
     let mut finder = FieldWrites { info: &mut info };
     finder.visit_class_body(&c.body);
     file.classes.insert(class, info);
+}
+
+/// The module and class of `X` in `Object.create(X.prototype)`, when X is imported.
+fn prototype_of(file: &File, e: &Expression) -> Option<(String, String)> {
+    let Expression::CallExpression(c) = e.without_parentheses() else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(callee) = &c.callee else {
+        return None;
+    };
+    if callee.property.name != "create"
+        || !matches!(&callee.object, Expression::Identifier(o) if o.name == "Object")
+    {
+        return None;
+    }
+    let Expression::StaticMemberExpression(proto) = c.arguments.first()?.as_expression()? else {
+        return None;
+    };
+    if proto.property.name != "prototype" {
+        return None;
+    }
+    match &proto.object {
+        // `http.ServerResponse.prototype`, http from require('node:http').
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(id) => {
+                let imp = file.imports.get(id.name.as_str())?;
+                Some((imp.module.clone(), m.property.name.to_string()))
+            }
+            _ => None,
+        },
+        // `ServerResponse.prototype`, imported by name.
+        Expression::Identifier(id) => {
+            let imp = file.imports.get(id.name.as_str())?;
+            Some((imp.module.clone(), imp.name.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// A class member's name: `name`, or `#name` for a private one.
@@ -675,8 +919,13 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &HashMap<&str, usize>) -> O
         base.clone(),
         format!("{stem}.ts"),
         format!("{stem}.tsx"),
+        format!("{base}.js"),
+        format!("{base}.jsx"),
+        format!("{base}.mjs"),
+        format!("{base}.cjs"),
         format!("{base}/index.ts"),
         format!("{base}/index.tsx"),
+        format!("{base}/index.js"),
     ] {
         if let Some(i) = by_rel.get(cand.as_str()) {
             return Some(*i);
@@ -702,6 +951,14 @@ fn module_stores(program: &Program, catalog: &Catalog) -> HashSet<String> {
                 continue;
             };
             let name = id.name.to_string();
+            // `var mime = require('mime-types')` is an import, not a store.
+            let required = d.init.as_ref().is_some_and(|i| {
+                require_of(i).is_some()
+                    || matches!(i.without_parentheses(), Expression::StaticMemberExpression(m) if require_of(&m.object).is_some())
+            });
+            if required {
+                continue;
+            }
             if decl.kind != VariableDeclarationKind::Const {
                 lets.insert(name);
             } else if matches!(

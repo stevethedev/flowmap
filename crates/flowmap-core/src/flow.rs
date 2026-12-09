@@ -18,7 +18,11 @@ use crate::{AnalyzeError, Entry, Level};
 type D = usize;
 
 /// Array methods whose callback receives the elements.
-const ELEMENT_CALLBACKS: [&str; 9] = [
+/// Methods that hand their callback parts of the receiver, not the call's result:
+/// elements of an array, matches of a string.
+const ELEMENT_CALLBACKS: [&str; 11] = [
+    "replace",
+    "replaceAll",
     "map",
     "forEach",
     "filter",
@@ -1718,6 +1722,18 @@ impl<'a> Run<'_, 'a> {
                     self.mutate(frame, target, right.data());
                 }
             }
+        } else if let AssignmentTarget::StaticMemberExpression(m) = &a.left
+            && matches!(m.object, Expression::ThisExpression(_))
+            && let Some(class) = frame.class.clone()
+            && file
+                .box_name(&format!("{class}.{}", m.property.name))
+                .is_none()
+        {
+            // `this.statusCode = code`: a write to the field's store (Rule 3.2).
+            let p = m.property.name.to_string();
+            let chain = (format!("store:{}#{class}.{p}", file.rel), p, Vec::new());
+            let d = self.store_datum(&chain);
+            self.store_write(frame, &chain.0, d, right.data());
         } else if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
             if let Some((store, root, mut props)) = self.store_chain(frame, &m.object) {
                 props.push(m.property.name.to_string());
@@ -1908,6 +1924,16 @@ impl<'a> Run<'_, 'a> {
             path.push(m.property.name.as_str());
             e = &m.object;
         }
+        // `this.end(…)` in a method of `res = Object.create(http.ServerResponse.prototype)`
+        // that res does not define: the class's method (Rule 1.13).
+        if let Expression::ThisExpression(_) = e
+            && let [m] = path.as_slice()
+            && let Some(obj) = &frame.class
+            && file.box_name(&format!("{obj}.{m}")).is_none()
+            && let Some((module, class)) = file.prototypes.get(obj)
+        {
+            return Some((module.clone(), format!("{class}.{m}")));
+        }
         let Expression::Identifier(id) = e else {
             return None;
         };
@@ -1923,15 +1949,20 @@ impl<'a> Run<'_, 'a> {
         match file.imports.get(root) {
             // An imported function, called directly; a workspace module by its specifier.
             Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
+            // `mime.contentType(v)`, mime from `require('mime-types')`.
+            Some(imp) if imp.name == "*" && imp.file.is_none() => {
+                Some((imp.module.clone(), path[1..].join(".")))
+            }
             Some(_) => None,
             None => Some(("globalThis".to_string(), path.join("."))),
         }
     }
 
     /// The boundary-catalog sink `callee` names, with its payload argument (Rule 6.3).
-    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<usize> {
+    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<(usize, Option<String>, String)> {
         let (module, function) = self.boundary_name(frame, callee)?;
-        self.ws.catalog.sink(&module, &function)
+        let s = self.ws.catalog.sink(&module, &function)?;
+        Some((s.payload, s.actor.clone(), function))
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -2218,9 +2249,33 @@ impl<'a> Run<'_, 'a> {
                 _ => Val::Unknown,
             };
         }
-        if let Some(payload) = self.sink(frame, &c.callee) {
+        if let Some((payload, actor, function)) = self.sink(frame, &c.callee) {
             let args = self.eval_args(frame, &c.arguments);
             let delivered = args.get(payload).map(Val::data).unwrap_or_default();
+            // A sink with its own actor: an exchange with that actor, which receives the
+            // payload; the use case's actor gets nothing back from it (Rule 6.8).
+            if let Some(actor) = actor {
+                let given = self.shown_args(frame, &args);
+                let line = format!("actor {actor} : receives {function}");
+                if !self.actors.contains(&line) {
+                    self.actors.push(line);
+                }
+                let conds = frame.conds.clone();
+                self.exchange_when(
+                    &frame.box_id,
+                    &format!("actor:{actor}"),
+                    given,
+                    BTreeSet::new(),
+                    &conds,
+                );
+                if !delivered.is_empty() {
+                    self.delivers
+                        .entry(frame.box_id.clone())
+                        .or_default()
+                        .extend(delivered);
+                }
+                return Val::Unknown;
+            }
             for (i, a) in args.iter().enumerate() {
                 if i != payload {
                     self.sink_inputs.extend(a.data());
@@ -2375,9 +2430,8 @@ impl<'a> Run<'_, 'a> {
                 frame.class.as_ref().and_then(|class| {
                     let n = format!("{class}.{}", m.property.name);
                     self.ws.files[frame.file]
-                        .fns
-                        .contains_key(&n)
-                        .then_some(Val::Func(frame.file, n))
+                        .box_name(&n)
+                        .map(|n| Val::Func(frame.file, n))
                 })
             }
             // `(await import("./image")).decodePngMetadata(blob)` (Rule 1.9), and a function
@@ -2623,7 +2677,14 @@ impl<'a> Run<'_, 'a> {
         if inline && self.inline_depth >= MAX_INLINE {
             return Val::Unknown;
         }
-        if !inline && (self.stack.contains(&t.box_id) || self.stack.len() >= MAX_DEPTH) {
+        // A box reached again while it runs is not entered again (Rule 1.12).
+        if !inline && self.stack.contains(&t.box_id) {
+            let shown = self.shown_args(frame, &args);
+            let conds = frame.conds.clone();
+            self.exchange_when(&frame.box_id, &t.box_id, shown, BTreeSet::new(), &conds);
+            return Val::Unknown;
+        }
+        if !inline && self.stack.len() >= MAX_DEPTH {
             return Val::Unknown;
         }
         // Data made during this call are new to the caller (Rule 5.6).
@@ -3017,6 +3078,7 @@ impl Model {
             .iter()
             .map(|x| {
                 x.asker.starts_with("actor:")
+                    || (x.answerer.starts_with("actor:") && x.got.is_empty() && !x.given.is_empty())
                     || (x.answerer.starts_with("store:") && !x.given.is_empty())
                     || carries(x)
             })

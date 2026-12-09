@@ -1,0 +1,15 @@
+actor Client : receives ServerResponse.end
+actor Client : receives ServerResponse.setHeader
+actor Host : entry reply.js#reply.text
+exchange actor:Host -> reply.js#reply.text : {body} -> ∅
+exchange reply.js#reply.set -> actor:Client : {'Content-Type', 'text/plain'} -> ∅
+exchange reply.js#reply.text -> actor:Client : {tagged} -> ∅
+exchange reply.js#reply.text -> reply.js#reply.set : {'Content-Type', 'text/plain'} -> ∅
+exchange reply.js#reply.text -> store:reply.js#reply.size : {tagged} -> ∅
+exchange reply.js#reply.text -> util.js#tag : {body} -> {tagged}
+annotate reply.js#reply.set : delivers {'text/plain'}
+annotate reply.js#reply.text : delivers {tagged}
+annotate store:reply.js#reply.size : updates {size} from {tagged}
+annotate util.js#tag : creates {tagged} from {body}
+name body : reply.js#reply.text=body util.js#tag=text
+name tagged : reply.js#reply.text=out util.js#tag=tagged

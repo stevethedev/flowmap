@@ -16,6 +16,9 @@ pub struct Sink {
     pub function: String,
     /// Index of the delivered argument; the others shape the delivery (Rule 8.4).
     pub payload: usize,
+    /// The actor it delivers to; without one, the use case's actor (Rule 6.3).
+    #[serde(default)]
+    pub actor: Option<String>,
 }
 
 /// A function an actor answers: `fetch` (Server), `fileOpen` (User).
@@ -69,11 +72,10 @@ impl Catalog {
         self
     }
 
-    pub fn sink(&self, module: &str, function: &str) -> Option<usize> {
+    pub fn sink(&self, module: &str, function: &str) -> Option<&Sink> {
         self.sink
             .iter()
             .find(|s| s.module == module && s.function == function)
-            .map(|s| s.payload)
     }
 
     /// The actor that answers `module`'s `function`, if the catalog names one.
@@ -98,7 +100,10 @@ mod tests {
     #[test]
     fn builtin_and_project_entries() {
         let c = Catalog::builtin();
-        assert_eq!(c.sink("browser-fs-access", "fileSave"), Some(0));
+        assert_eq!(
+            c.sink("browser-fs-access", "fileSave").map(|s| s.payload),
+            Some(0)
+        );
         assert!(c.mutates("push") && !c.mutates("map"));
         assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
         assert!(
@@ -110,7 +115,7 @@ mod tests {
         )
         .unwrap();
         let c = c.with(more);
-        assert_eq!(c.sink("./save", "download"), Some(1));
+        assert_eq!(c.sink("./save", "download").map(|s| s.payload), Some(1));
         assert!(c.mutates("draw"));
         assert!(
             Catalog::parse(

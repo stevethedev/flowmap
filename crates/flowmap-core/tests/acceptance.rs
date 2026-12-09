@@ -189,3 +189,26 @@ fn hono_fetch() {
     }
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
+
+/// express's `res.json` (spec: Acceptance: express res.json). Set FLOWMAP_EXPRESS to a
+/// checkout of express at 43fca52. Plain JavaScript: Tier 1 only.
+#[test]
+fn express_res_json() {
+    let Some(corpus) = std::env::var_os("FLOWMAP_EXPRESS").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_EXPRESS to an express checkout");
+        return;
+    };
+    let dir = fixtures_root().join("express-json");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
+    let mut fails = Vec::new();
+    for (tier, checks) in sections(&text) {
+        let opts = Options::new(tier, Level::Function);
+        let trace =
+            analyze(&corpus.join("lib"), &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        for f in check(&trace, &checks) {
+            fails.push(format!("{tier:?} {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
+}

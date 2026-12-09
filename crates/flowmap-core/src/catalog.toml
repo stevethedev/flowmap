@@ -20,6 +20,26 @@ module = "globalThis"
 function = "navigator.clipboard.writeText"
 payload = 0
 
+# A sink may name the actor it delivers to: the call is an exchange with that actor
+# (Rule 6.8). Node's ServerResponse sends headers and the body to the HTTP client.
+[[sink]]
+module = "node:http"
+function = "ServerResponse.setHeader"
+payload = 1
+actor = "Client"
+
+[[sink]]
+module = "node:http"
+function = "ServerResponse.write"
+payload = 0
+actor = "Client"
+
+[[sink]]
+module = "node:http"
+function = "ServerResponse.end"
+payload = 0
+actor = "Client"
+
 # A call an actor answers: the arguments are given to it, the result comes back (Rule 6.7).
 [[exchange]]
 module = "browser-fs-access"
