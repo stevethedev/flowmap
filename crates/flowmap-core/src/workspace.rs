@@ -121,6 +121,8 @@ pub struct Workspace<'a> {
 }
 
 /// Parses every source. The allocators and the returned programs must outlive the workspace.
+/// One thread: oxc's trees live in single-threaded arenas, and parsing excalidraw's 536
+/// files takes about 65 ms, well inside the compiler's start, which runs alongside.
 pub fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator]) -> Vec<Program<'a>> {
     sources
         .texts

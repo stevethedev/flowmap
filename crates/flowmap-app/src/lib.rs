@@ -186,7 +186,7 @@ fn job(state: &App, case: &str) -> Res<Job> {
 
 /// Runs one analysis; Tier 2 when the compiler and a tsconfig are at hand, else Tier 1.
 /// `kept` is a compiler from an earlier run, told about `changes` first; the one to keep
-/// for the next run comes back. A failure drops it, so the next run starts afresh.
+/// for the next run comes back.
 fn run_job(
     job: Job,
     tsc: Option<PathBuf>,
@@ -204,35 +204,30 @@ fn run_job(
         catalog: job.catalog,
         ..Options::new(tier, Level::Function)
     };
-    let mut compiler = None;
-    if let (Tier::Two, Some(tsc), Some(tsconfig)) = (tier, tsc, job.tsconfig) {
-        // The kept compiler if it is for this project, updated; else a new one. A changed
-        // tsconfig or package.json can change how every import resolves, so it starts
-        // afresh (design: Live updates).
-        let reused = kept
-            .filter(|c| c.tsc == tsc && c.tsconfig == tsconfig && !changes.touches_config())
-            .and_then(|mut c| (changes.is_empty() || c.tsgo.update(changes).is_ok()).then_some(c));
-        compiler = match reused {
-            Some(c) => Some(c),
-            None => match flowmap_core::open_tsgo(&opts) {
-                Ok(tsgo) => Some(Compiler {
-                    tsc,
-                    tsconfig,
-                    tsgo,
-                }),
-                Err(e) => return (Err(e.to_string()), None),
-            },
-        };
-    }
-    let model = flowmap_core::analyze_with(
-        &job.src,
-        &job.entry,
-        &opts,
-        compiler.as_mut().map(|c| &mut c.tsgo),
-    );
+    // The kept compiler if it is for this project, updated; else the analysis starts a new
+    // one alongside parsing. A changed tsconfig or package.json can change how every
+    // import resolves, so it starts afresh (design: Live updates).
+    let target = match (tier, &tsc, &job.tsconfig) {
+        (Tier::Two, Some(tsc), Some(tsconfig)) => Some((tsc.clone(), tsconfig.clone())),
+        _ => None,
+    };
+    let mut slot = target.as_ref().and_then(|(tsc, tsconfig)| {
+        kept.filter(|c| &c.tsc == tsc && &c.tsconfig == tsconfig && !changes.touches_config())
+            .and_then(|mut c| (changes.is_empty() || c.tsgo.update(changes).is_ok()).then_some(c))
+            .map(|c| c.tsgo)
+    });
+    let model = flowmap_core::analyze_keeping(&job.src, &job.entry, &opts, &mut slot);
+    let compiler = target.zip(slot).map(|((tsc, tsconfig), tsgo)| Compiler {
+        tsc,
+        tsconfig,
+        tsgo,
+    });
     let model = match model {
         Ok(m) => m,
-        Err(e) => return (Err(e.to_string()), None),
+        // A compiler that failed is dropped; after any other failure (code mid-edit, a
+        // site that moved) it is still good for the next save.
+        Err(e @ flowmap_core::AnalyzeError::Tier2(_)) => return (Err(e.to_string()), None),
+        Err(e) => return (Err(e.to_string()), compiler),
     };
     let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
     (

@@ -163,6 +163,31 @@ pub fn analyze_with(
     opts: &Options,
     kept: Option<&mut tsgo::Tsgo>,
 ) -> Result<flow::Model, AnalyzeError> {
+    stages(src, entry, opts, kept).0
+}
+
+/// Like `analyze_with`, with the compiler in `slot`; at Tier 2 with an empty slot, the
+/// compiler this run starts is left in it for the next run.
+pub fn analyze_keeping(
+    src: &Path,
+    entry: &Entry,
+    opts: &Options,
+    slot: &mut Option<tsgo::Tsgo>,
+) -> Result<flow::Model, AnalyzeError> {
+    let (model, opened) = stages(src, entry, opts, slot.as_mut());
+    if opened.is_some() {
+        *slot = opened;
+    }
+    model
+}
+
+/// The analysis, and the compiler it started when none was kept.
+fn stages(
+    src: &Path,
+    entry: &Entry,
+    opts: &Options,
+    kept: Option<&mut tsgo::Tsgo>,
+) -> (Result<flow::Model, AnalyzeError>, Option<tsgo::Tsgo>) {
     // FLOWMAP_TIMING=1 prints how long each stage took, to stderr.
     let timing = std::env::var_os("FLOWMAP_TIMING").is_some();
     let mut t = std::time::Instant::now();
@@ -172,27 +197,41 @@ pub fn analyze_with(
         }
         t = std::time::Instant::now();
     };
-    let sources = workspace::Sources::load(src)?;
-    lap("load");
-    let allocs: Vec<oxc_allocator::Allocator> =
-        sources.texts.iter().map(|_| Default::default()).collect();
-    let programs = workspace::parse(&sources, &allocs);
-    lap("parse");
-    let ws = workspace::Workspace::index(&sources, &programs, &opts.catalog);
-    lap("index");
-    // Stage 2: Tier 2 answers what the walk cannot resolve from the code alone.
-    let mut opened = None;
-    let tsgo = match (opts.tier, kept) {
-        (Tier::One, _) => None,
-        (Tier::Two, Some(t)) => Some(t),
-        (Tier::Two, None) => Some(opened.insert(open_tsgo(opts)?)),
-    };
-    lap("tsc open");
-    let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
-    let model = flow::run(&ws, entry, &root, tsgo);
-    lap("walk");
-    if timing {
-        eprintln!("{:>10}: {} files", "sources", sources.texts.len());
-    }
-    model
+    // A new compiler takes most of a cold run (about 1 s on excalidraw): it starts while
+    // the sources load and parse.
+    std::thread::scope(|scope| {
+        let opening =
+            (opts.tier == Tier::Two && kept.is_none()).then(|| scope.spawn(|| open_tsgo(opts)));
+        let sources = match workspace::Sources::load(src) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), opening.and_then(|h| h.join().ok()?.ok())),
+        };
+        lap("load");
+        let allocs: Vec<oxc_allocator::Allocator> =
+            sources.texts.iter().map(|_| Default::default()).collect();
+        let programs = workspace::parse(&sources, &allocs);
+        lap("parse");
+        let ws = workspace::Workspace::index(&sources, &programs, &opts.catalog);
+        lap("index");
+        // Stage 2: Tier 2 answers what the walk cannot resolve from the code alone.
+        let mut opened = match opening.map(|h| h.join().expect("the compiler thread panicked")) {
+            Some(Ok(t)) => Some(t),
+            Some(Err(e)) => return (Err(e), None),
+            None => None,
+        };
+        let tsgo = match (opts.tier, kept) {
+            (Tier::One, _) => None,
+            (Tier::Two, Some(t)) => Some(t),
+            (Tier::Two, None) => opened.as_mut(),
+        };
+        lap("tsc open");
+        let model = std::fs::canonicalize(src)
+            .map_err(|e| AnalyzeError::Io(src.into(), e))
+            .and_then(|root| flow::run(&ws, entry, &root, tsgo));
+        lap("walk");
+        if timing {
+            eprintln!("{:>10}: {} files", "sources", sources.texts.len());
+        }
+        (model, opened)
+    })
 }

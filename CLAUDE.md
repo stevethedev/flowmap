@@ -140,7 +140,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
      box and label positions it drew. The CLI writes Mermaid, Markdown or JSON with `--format`. Names are untrusted:
      Mermaid ids are generated and labels entity-escaped, with no `click` or links; the SVG has no script,
      `foreignObject` or links. Tests feed both hostile names.
-   - Not yet: a per-file fact cache (would cut the re-parse and the first run).
+   - Cold start: a new compiler starts on its own thread while oxc loads, parses and indexes (`analyze_keeping`
+     leaves it in the app's slot). Opening excalidraw takes about 1.0–1.2 s in the release app, almost all of it
+     tsc. No per-file fact cache and no parallel parse: oxc's trees live in single-threaded arenas and the walk
+     reads them directly, so a cache could not skip parsing, and parsing (about 65 ms) already hides inside
+     the compiler's start. Revisit if a corpus makes parsing, not tsc, the long pole.
+   - After a failed re-analysis the kept compiler stays, unless the compiler itself failed (`AnalyzeError::Tier2`).
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
 
 ## Working style
