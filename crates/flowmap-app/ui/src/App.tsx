@@ -346,6 +346,16 @@ function Inspector({
   );
 }
 
+/** A saved JSON value, or null when absent or unreadable. */
+function parseJson<T = { x: number; y: number; zoom: number }>(text: string | null | undefined): T | null {
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
 function crumbs(id: string, boxOf: Map<string, VisibleBox>): VisibleBox[] {
   const out: VisibleBox[] = [];
   let cur = boxOf.get(id);
@@ -374,6 +384,8 @@ function Diagram() {
   // every size, so this needs no measuring.
   const fitTo = useRef<string | null | undefined>(undefined);
   const stageRef = useRef<HTMLDivElement>(null);
+  // A camera to restore instead of fitting, once the nodes are in.
+  const restoreCamera = useRef<{ x: number; y: number; zoom: number } | null>(null);
   const show = useCallback(async (v: View, o: string[], focus?: string, keep = false) => {
     const p = await layout(v);
     setView(v);
@@ -387,6 +399,13 @@ function Diagram() {
   }, []);
   useEffect(() => {
     if (fitTo.current === undefined || placed.size === 0 || !view) return;
+    const cam = restoreCamera.current;
+    if (cam) {
+      restoreCamera.current = null;
+      fitTo.current = undefined;
+      requestAnimationFrame(() => void flow.setViewport(cam));
+      return;
+    }
     const focus = fitTo.current;
     fitTo.current = undefined;
     const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
@@ -434,8 +453,10 @@ function Diagram() {
       setStatus("Analyzing…");
       try {
         const a: Analyzed = await backend.analyze(id);
+        // Back where this use case was left: camera and selection (design: Persistence).
+        restoreCamera.current = parseJson(a.saved?.camera);
         await show(a.view, a.open);
-        setSel(null);
+        setSel(parseJson<Selection>(a.saved?.selection));
         setStatus(`Tier ${a.tier} · ${a.millis} ms`);
       } catch (e) {
         fail(e);
@@ -452,7 +473,7 @@ function Diagram() {
       setProject(p);
       setView(null);
       setStatus(p.problem ?? "");
-      if (p.cases.length > 0) void runCase(p.cases[0].id);
+      if (p.cases.length > 0) void runCase(p.last_case ?? p.cases[0].id);
     },
     [runCase],
   );
@@ -465,8 +486,8 @@ function Diagram() {
   }, [opened]);
 
   // A saved file re-analyzes the use case on screen; redraw it with the same boxes open.
-  const latest = useRef({ open, trace });
-  latest.current = { open, trace };
+  const latest = useRef({ open, trace, sel });
+  latest.current = { open, trace, sel };
   useEffect(() => {
     const off = backend.onUpdated(async (u) => {
       if (u.problem) {
@@ -485,6 +506,25 @@ function Diagram() {
     });
     return () => void off.then((f) => f());
   }, [show]);
+
+  // Remember the view on screen, a moment after it stops changing.
+  const saveTimer = useRef<number | undefined>(undefined);
+  const saveSoon = useCallback(() => {
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
+      const vp = flow.getViewport();
+      void backend
+        .saveView({
+          open: latest.current.open,
+          camera: JSON.stringify({ x: vp.x, y: vp.y, zoom: vp.zoom }),
+          selection: latest.current.sel ? JSON.stringify(latest.current.sel) : null,
+        })
+        .catch(() => {});
+    }, 400);
+  }, [flow]);
+  useEffect(() => {
+    if (view) saveSoon();
+  }, [open, sel, view, saveSoon]);
 
   const toggle = useCallback(
     async (id: string, opening: boolean) => {
@@ -617,6 +657,7 @@ function Diagram() {
               onNodeClick={(_, n) => setSel({ kind: "box", id: n.id })}
               onEdgeClick={(_, e) => setSel({ kind: "exchange", id: (e.data as XData).x.id })}
               onPaneClick={() => setSel(null)}
+              onMoveEnd={saveSoon}
               zoomOnDoubleClick={false}
               minZoom={0.05}
               maxZoom={2.5}

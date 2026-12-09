@@ -5,6 +5,7 @@
 //! native folder picker, which runs here, not in the webview.
 
 mod project;
+mod store;
 
 use flowmap_core::flow::Model;
 use flowmap_core::view::{self, Path as DatumPath, Tree, View};
@@ -15,6 +16,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use store::{SavedView, Store};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -29,6 +31,20 @@ struct App {
     generation: AtomicU64,
     /// Watches the use case's source folder; replaced with each analysis.
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    /// Personal view state; `None` if the app data folder could not be opened.
+    store: Mutex<Option<Store>>,
+}
+
+impl App {
+    /// Runs `f` on the store, ignoring failures: view state is a convenience.
+    fn with_store<T>(&self, f: impl FnOnce(&Store) -> rusqlite::Result<T>) -> Option<T> {
+        self.store.lock().unwrap().as_ref().and_then(|s| f(s).ok())
+    }
+
+    fn root(&self) -> Option<String> {
+        let p = self.project.lock().unwrap();
+        p.as_ref().map(|p| p.root.to_string_lossy().into_owned())
+    }
 }
 
 /// What one analysis needs, read from the project.
@@ -51,6 +67,8 @@ struct Opened {
     cases: Vec<UseCaseSummary>,
     /// Why there are no use cases, when there are none.
     problem: Option<String>,
+    /// The use case shown last time this project was open.
+    last_case: Option<String>,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -59,6 +77,8 @@ struct Analyzed {
     millis: u32,
     open: Vec<String>,
     view: View,
+    /// Camera and selection from last time, for the webview to restore.
+    saved: Option<SavedView>,
 }
 
 type Res<T> = Result<T, String>;
@@ -81,10 +101,17 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *state.analysis.lock().unwrap() = None;
     match Project::open(root) {
         Ok(p) => {
+            let key = p.root.to_string_lossy().into_owned();
+            state.with_store(|s| s.opened(&key));
+            let last_case = state
+                .with_store(|s| s.last_case(&key))
+                .flatten()
+                .filter(|c| p.cases.contains_key(c));
             let o = Opened {
                 name: p.name.clone(),
                 cases: p.summaries(),
                 problem: None,
+                last_case,
             };
             *state.project.lock().unwrap() = Some(p);
             o
@@ -97,15 +124,22 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
                     .map_or("folder".into(), |n| n.to_string_lossy().into_owned()),
                 cases: Vec::new(),
                 problem: Some(e.to_string()),
+                last_case: None,
             }
         }
     }
 }
 
-/// The folder named on the command line (`flowmap-app <folder>`), if any.
+/// The folder named on the command line (`flowmap-app <folder>`), else the project
+/// open last time, if any.
 #[tauri::command]
 fn startup(state: State<'_, App>) -> Option<Opened> {
-    let root = std::env::args_os().nth(1).map(PathBuf::from)?;
+    let root = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| {
+        state
+            .with_store(Store::last_project)
+            .flatten()
+            .map(PathBuf::from)
+    })?;
     Some(opened(&state, &root))
 }
 
@@ -181,8 +215,16 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
     if state.generation.load(Ordering::SeqCst) != generation {
         return Err("superseded by a newer analysis".into());
     }
-    // The top level: the actors and the system as one box (design: Core view).
-    let open = BTreeSet::new();
+    // Where this use case was left; else the top level: the actors and the system as
+    // one box (design: Core view). Boxes that no longer exist are dropped.
+    let root = state.root().unwrap_or_default();
+    state.with_store(|s| s.set_last_case(&root, &case));
+    let saved = state.with_store(|s| s.view(&root, &case)).flatten();
+    let open: BTreeSet<String> = saved
+        .iter()
+        .flat_map(|v| v.open.iter().cloned())
+        .filter(|o| analysis.tree.nodes.contains_key(o))
+        .collect();
     let v = view::view(&analysis.model, &analysis.tree, &open);
     *state.analysis.lock().unwrap() = Some(analysis);
     *state.case.lock().unwrap() = Some(case);
@@ -192,6 +234,7 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
         millis: millis(started),
         open: open.into_iter().collect(),
         view: v,
+        saved,
     })
 }
 
@@ -323,6 +366,21 @@ fn toggle(state: State<'_, App>, open: Vec<String>, id: String, opening: bool) -
     })
 }
 
+/// Remembers the view on screen for the current use case. The webview calls it after
+/// opening or closing a box and when the camera comes to rest.
+#[tauri::command]
+fn save_view(state: State<'_, App>, view: SavedView) -> Res<()> {
+    let root = state.root().ok_or("no project is open")?;
+    let case = state
+        .case
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("nothing is analyzed")?;
+    state.with_store(|s| s.save_view(&root, &case, &view));
+    Ok(())
+}
+
 /// What a datum is made from and what it becomes, in the current view.
 #[tauri::command]
 fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<DatumPath> {
@@ -337,12 +395,20 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
+        .setup(|app| {
+            if let Ok(dir) = app.path().app_data_dir() {
+                let store = Store::open(&dir.join("views.sqlite")).ok();
+                *app.state::<App>().store.lock().unwrap() = store;
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             startup,
             open_project,
             analyze,
             toggle,
             refresh,
+            save_view,
             datum_path
         ])
         .run(tauri::generate_context!())
@@ -374,6 +440,7 @@ mod bindings {
             Analyzed::decl(&cfg),
             Shown::decl(&cfg),
             Updated::decl(&cfg),
+            SavedView::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`.\n\

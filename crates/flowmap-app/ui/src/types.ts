@@ -8,6 +8,7 @@ export type {
   Note,
   Opened,
   Path as DatumPath,
+  SavedView,
   Shown,
   Updated,
   UseCaseSummary,

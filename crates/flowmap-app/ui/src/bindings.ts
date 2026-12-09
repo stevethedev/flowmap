@@ -45,9 +45,17 @@ export type Opened = { name: string, cases: Array<UseCaseSummary>,
 /**
  * Why there are no use cases, when there are none.
  */
-problem: string | null, };
+problem: string | null, 
+/**
+ * The use case shown last time this project was open.
+ */
+last_case: string | null, };
 
-export type Analyzed = { tier: number, millis: number, open: Array<string>, view: View, };
+export type Analyzed = { tier: number, millis: number, open: Array<string>, view: View, 
+/**
+ * Camera and selection from last time, for the webview to restore.
+ */
+saved: SavedView | null, };
 
 export type Shown = { open: Array<string>, view: View, };
 
@@ -56,3 +64,13 @@ export type Updated = { tier: number, millis: number,
  * Why the re-analysis failed; the previous analysis stays on screen.
  */
 problem: string | null, };
+
+export type SavedView = { open: Array<string>, 
+/**
+ * `{ x, y, zoom }` as JSON, if a camera was saved.
+ */
+camera: string | null, 
+/**
+ * The selection as JSON, if anything was selected.
+ */
+selection: string | null, };

@@ -113,7 +113,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
      dropped. The webview gets `flowmap://updated`, calls `refresh` with its open boxes, and keeps camera,
      selection and trace. A failed run leaves the previous diagram up. Incremental analysis is not done yet: a
      full rebuild is the reference it must match.
-   - Not yet: persistence, exports.
+   - Saved views (`src/store.rs`): personal view state in `views.sqlite` in the app data folder, never in the repo.
+     Per project root: last opened, last use case; per use case: open boxes, camera, selection. The webview saves
+     400 ms after the view stops changing; `analyze` returns what was saved; `startup` reopens the last project.
+   - Not yet: exports, the analysis cache.
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
 
 ## Working style
