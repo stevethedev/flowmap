@@ -90,6 +90,105 @@ fn ann_ty(a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Ty {
         .unwrap_or_default()
 }
 
+/// The queue a stage runs from, read from its file: a class's `name = X`, where X is a
+/// string, a constant the file declares, or an enum member such as `QueueName.PetitionEnrichment`
+/// (design: System view). Read as text; nothing runs.
+fn stage_queue(ws: &Workspace, file: usize) -> Option<String> {
+    let text = ws.files[file].text;
+    let value = text.lines().find_map(|l| {
+        let t = l.trim();
+        let t = ["readonly ", "public ", "static ", "override "]
+            .iter()
+            .fold(t, |t, m| t.strip_prefix(m).unwrap_or(t));
+        let rest = t.strip_prefix("name")?;
+        let rest = rest.trim_start();
+        let rest = match rest.strip_prefix(':') {
+            Some(r) => r.split_once('=')?.1,
+            None => rest.strip_prefix('=')?,
+        };
+        Some(rest.trim().trim_end_matches(';').trim().to_string())
+    })?;
+    resolve_const(ws, file, &value, 0).map(|v| kebab_name(&v))
+}
+
+fn resolve_const(ws: &Workspace, file: usize, expr: &str, depth: u8) -> Option<String> {
+    let e = expr
+        .split(" satisfies ")
+        .next()
+        .unwrap_or(expr)
+        .trim_end_matches(" as const")
+        .trim();
+    if depth > 3 {
+        return None;
+    }
+    for q in ['"', '\'', '`'] {
+        if e.len() >= 2 && e.starts_with(q) && e.ends_with(q) {
+            return Some(e[1..e.len() - 1].to_string());
+        }
+    }
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    };
+    if let Some((en, member)) = e.split_once('.')
+        && ident(en)
+        && ident(member)
+    {
+        // `QueueName.PetitionEnrichment`: the member's value in `enum QueueName { … }`.
+        for f in &ws.files {
+            let Some(at) = f.text.find(&format!("enum {en} {{")) else {
+                continue;
+            };
+            let body = &f.text[at..];
+            let body = &body[..body.find('}').unwrap_or(body.len())];
+            for l in body.lines() {
+                if let Some((k, v)) = l.trim().trim_end_matches(',').split_once('=')
+                    && k.trim() == member
+                {
+                    return resolve_const(ws, file, v.trim(), depth + 1);
+                }
+            }
+        }
+        return None;
+    }
+    if ident(e) {
+        let text = ws.files[file].text;
+        let decl = format!("const {e}");
+        let line = text.lines().find(|l| {
+            let t = l.trim_start().trim_start_matches("export ");
+            t.starts_with(&decl) && t[decl.len()..].trim_start().starts_with(['=', ':'])
+        })?;
+        let rhs = line.split_once('=')?.1.trim().trim_end_matches(';');
+        return resolve_const(ws, file, rhs, depth + 1);
+    }
+    None
+}
+
+/// `enrichmentHubspotDelivery` or `EnrichmentHubspotDelivery` as `enrichment-hubspot-delivery`,
+/// without a trailing `queue` (`dmReplyStopQueue` is `dm-reply-stop`).
+pub fn kebab_name(s: &str) -> String {
+    let s = s.trim_start_matches('#');
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            if c.is_ascii_uppercase() && prev_lower {
+                out.push('-');
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            out.push(c.to_ascii_lowercase());
+        } else {
+            prev_lower = false;
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    let out = out.trim_matches('-');
+    out.strip_suffix("-queue").unwrap_or(out).to_string()
+}
+
 /// A literal's source text as the trace can hold it (Rule 2.4): a `"…"` string as written,
 /// unless a quote inside it would end it early; otherwise quotes become `'` and braces become
 /// parentheses, so `/[",\r\n]/u` reads `/[',\r\n]/u` and the line still parses.
@@ -180,6 +279,8 @@ struct Datum {
     /// The return statements that returned it, by box and where the statement starts: twins
     /// that a box returns from different statements are alternatives (Rule 2.12).
     returns: Vec<(String, u32)>,
+    /// For a part: its key in the parent, `enrichmentHubspotDelivery` of `fastify.queues`.
+    part_key: Option<String>,
     /// An output field made for the use case's actor: it takes the plain name (Rule 2.13).
     output: bool,
     /// For an object literal made into one datum: its keys and what each held (Rule 2.13).
@@ -327,6 +428,9 @@ struct Exchange {
     /// For an exchange with an actor: the catalog function it was, such as
     /// `PrismaClient.enrichmentReview.create` (design: System view).
     function: Option<String>,
+    /// What the actor's side is called, when the code says: the queue a job is added to,
+    /// `enrichment-hubspot-delivery` (design: System view).
+    target: Option<String>,
 }
 
 struct Run<'w, 'a> {
@@ -364,6 +468,15 @@ struct Run<'w, 'a> {
     site_handler: bool,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
+    /// The names arguments were read by, per call site: `fastify.queues.enrichmentHubspotDelivery`
+    /// is `enrichmentHubspotDelivery` (design: System view).
+    arg_paths: HashMap<(usize, u32), Vec<Option<String>>>,
+    /// The name a parameter's value was read by, by box and parameter.
+    param_paths: HashMap<(String, String), String>,
+    /// The name a field's value was read by, by store.
+    field_paths: HashMap<String, String>,
+    /// The name the value an assignment writes was read by, while it is written.
+    write_path: Option<String>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
     /// The keys of the calls being evaluated, innermost last, for naming handlers.
@@ -475,6 +588,10 @@ pub fn run<'w>(
         entry_actor: entry.actor.clone(),
         call_keys: Vec::new(),
         return_at: None,
+        arg_paths: HashMap::new(),
+        param_paths: HashMap::new(),
+        field_paths: HashMap::new(),
+        write_path: None,
         param_types: HashMap::new(),
         sink_results: BTreeSet::new(),
         resolved: Vec::new(),
@@ -591,6 +708,7 @@ pub fn run<'w>(
             written: None,
             site: None,
             function: None,
+            target: None,
         });
     }
     let mut i = 0;
@@ -621,6 +739,9 @@ pub fn run<'w>(
         delivers: r.delivers,
         init_only: r.inits.difference(&r.later).cloned().collect(),
         diagnostics: Default::default(),
+        consumes: (entry.actor == "Queue")
+            .then(|| stage_queue(ws, file))
+            .flatten(),
     };
     model.number();
     Ok(model)
@@ -716,6 +837,7 @@ impl<'a> Run<'_, 'a> {
     fn part(&mut self, parent: D, key: &str, elem: bool, ty: &Ty) -> D {
         let d = self.datum(Origin::Part(parent, key.to_string()));
         self.data[d].part_of = Some((parent, elem));
+        self.data[d].part_key = Some(key.to_string());
         self.data[d].optional |= ty.optional;
         if self.data[d].ty.members.is_empty() {
             self.data[d].ty = ty.clone();
@@ -847,6 +969,9 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>) {
+        if let Some(p) = self.write_path.take() {
+            self.field_paths.insert(store.to_string(), p);
+        }
         // A value with no name takes the field it is written to: `this.#routers = [router]`
         // (Rule 2.3).
         let field = self.data[d].name.clone();
@@ -909,6 +1034,7 @@ impl<'a> Run<'_, 'a> {
             written: None,
             site: None,
             function: None,
+            target: None,
         });
     }
 
@@ -1709,6 +1835,7 @@ impl<'a> Run<'_, 'a> {
             }
             Expression::CallExpression(c) => self.call(frame, c),
             Expression::NewExpression(n) => {
+                self.note_arg_paths(frame, n.span.start, &n.arguments);
                 let args = self.eval_args(frame, &n.arguments);
                 // `new Promise((resolve) => …)`: the promise is what is passed to `resolve`.
                 if let Expression::Identifier(id) = &n.callee
@@ -1926,6 +2053,13 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn assign(&mut self, frame: &mut Frame, a: &'a AssignmentExpression<'a>) -> Val {
+        self.write_path = self.path_of(frame, &a.right);
+        let v = self.assign_inner(frame, a);
+        self.write_path = None;
+        v
+    }
+
+    fn assign_inner(&mut self, frame: &mut Frame, a: &'a AssignmentExpression<'a>) -> Val {
         let right = self.eval(frame, &a.right);
         let right = self.materialize(frame, right);
         let file = &self.ws.files[frame.file];
@@ -2765,8 +2899,10 @@ impl<'a> Run<'_, 'a> {
         function: &str,
         args: Vec<Val>,
         start: u32,
+        receiver: &BTreeSet<D>,
     ) -> Val {
         let delivered = args.get(payload).map(Val::data).unwrap_or_default();
+        let target = self.queue_key(receiver);
         // A sink with its own actor: an exchange with that actor, which receives the
         // payload; the use case's actor gets nothing back from it (Rule 6.8).
         if let Some(actor) = actor {
@@ -2785,6 +2921,7 @@ impl<'a> Run<'_, 'a> {
             );
             if let Some(x) = self.exchanges.last_mut() {
                 x.function = Some(function.to_string());
+                x.target = target;
             }
             if !delivered.is_empty() {
                 self.delivers
@@ -2811,6 +2948,96 @@ impl<'a> Run<'_, 'a> {
         let r = self.fresh(frame, start, BTreeSet::new());
         self.sink_results.insert(r);
         return Val::one(r);
+    }
+
+    /// The name a value is read by, for naming queues: the last key of a member path, or what
+    /// a parameter's value was read by.
+    fn path_of(&self, frame: &Frame, e: &Expression) -> Option<String> {
+        match e.without_parentheses() {
+            Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+            Expression::Identifier(id) => self
+                .param_paths
+                .get(&(frame.box_id.clone(), id.name.to_string()))
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    fn note_arg_paths(&mut self, frame: &Frame, at: u32, args: &[Argument]) {
+        let paths: Vec<Option<String>> = args
+            .iter()
+            .map(|a| a.as_expression().and_then(|e| self.path_of(frame, e)))
+            .collect();
+        if paths.iter().any(Option::is_some) {
+            self.arg_paths.insert((frame.file, at), paths);
+        }
+    }
+
+    /// The data a method call is made on, read without running anything: a local, or a
+    /// field of `this`.
+    fn receiver_data(&self, frame: &Frame, callee: &Expression) -> BTreeSet<D> {
+        let Some((obj, _)) = member_of(callee) else {
+            return BTreeSet::new();
+        };
+        match obj.without_parentheses() {
+            Expression::Identifier(id) => frame
+                .locals
+                .get(id.name.as_str())
+                .map(Val::data)
+                .unwrap_or_default(),
+            o => match self.store_chain(frame, o) {
+                Some((store, _, props)) if props.is_empty() => self
+                    .intern
+                    .get(&Origin::Store(store))
+                    .map(|d| BTreeSet::from([*d]))
+                    .unwrap_or_default(),
+                _ => BTreeSet::new(),
+            },
+        }
+    }
+
+    /// The name of the queue a job is added to, from what the queue client was: the key it
+    /// was read from, through fields and the values written to them, in kebab case without
+    /// a trailing `queue`: `fastify.queues.enrichmentHubspotDelivery`, then the field
+    /// `#deliveryQueue`, is `enrichment-hubspot-delivery` (design: System view).
+    fn queue_key(&self, receiver: &BTreeSet<D>) -> Option<String> {
+        // A field written from a value read by name: `this.#deliveryQueue = deliveryQueue`,
+        // given `fastify.queues.enrichmentHubspotDelivery`.
+        if let Some(p) = receiver.iter().find_map(|d| {
+            self.data[*d]
+                .store
+                .as_ref()
+                .and_then(|s| self.field_paths.get(s))
+        }) {
+            return Some(kebab_name(p));
+        }
+        let mut todo: Vec<(D, u8)> = receiver.iter().map(|d| (*d, 0)).collect();
+        let mut seen = BTreeSet::new();
+        while let Some((d, depth)) = todo.pop() {
+            if !seen.insert(d) || depth > 6 {
+                continue;
+            }
+            if let Some(k) = &self.data[d].part_key
+                && k != "[]"
+            {
+                return Some(kebab_name(k));
+            }
+            for ((_, sd), written) in &self.store_updates {
+                if *sd == d {
+                    todo.extend(written.iter().map(|w| (*w, depth + 1)));
+                }
+            }
+        }
+        // A local or parameter's own name, `dmReplyStopQueue`, or a field's, `#retryQueue`,
+        // when nothing in the use case says what it was given.
+        receiver.iter().find_map(|d| {
+            let x = &self.data[*d];
+            x.locals
+                .first()
+                .map(|(_, l)| l.as_str())
+                .or(x.store.as_ref().and(x.name.as_deref()))
+                .map(kebab_name)
+        })
     }
 
     /// The value of a choice between `vals` (Rule 2.14): each one's data, without `null` and
@@ -2874,6 +3101,7 @@ impl<'a> Run<'_, 'a> {
             None
         };
         self.call_keys.push(key);
+        self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
         self.call_keys.pop();
         v
@@ -2896,8 +3124,17 @@ impl<'a> Run<'_, 'a> {
             };
         }
         if let Some((payload, actor, function)) = self.sink(frame, &c.callee) {
+            let receiver = self.receiver_data(frame, &c.callee);
             let args = self.eval_args(frame, &c.arguments);
-            return self.sink_call(frame, payload, actor, &function, args, c.span.start);
+            return self.sink_call(
+                frame,
+                payload,
+                actor,
+                &function,
+                args,
+                c.span.start,
+                &receiver,
+            );
         }
         // `prisma.$transaction(async (tx) => …)`: the function runs, given a value of the
         // receiver's type, and the call gives back what it returns (Rule 6.11).
@@ -3180,7 +3417,15 @@ impl<'a> Run<'_, 'a> {
             }
             if let Some(sk) = self.ws.catalog.sink(&module, &function).cloned() {
                 let args = self.eval_args(frame, &c.arguments);
-                return self.sink_call(frame, sk.payload, sk.actor, &function, args, c.span.start);
+                return self.sink_call(
+                    frame,
+                    sk.payload,
+                    sk.actor,
+                    &function,
+                    args,
+                    c.span.start,
+                    &receiver,
+                );
             }
             if let Some(h) = self.ws.catalog.handler(&module, &function).cloned() {
                 // The handler is called later, by the framework: here it only learns its
@@ -3360,7 +3605,19 @@ impl<'a> Run<'_, 'a> {
         };
         let mut callee = Frame::new(t.file, t.box_id.clone());
         callee.locals = t.env;
+        let paths = self
+            .sites
+            .last()
+            .and_then(|s| self.arg_paths.get(s))
+            .cloned();
         for (i, p) in t.def.params().items.iter().enumerate() {
+            if let (Some(Some(path)), BindingPattern::BindingIdentifier(id)) = (
+                paths.as_ref().map(|ps| ps.get(i).cloned().flatten()),
+                &p.pattern,
+            ) {
+                self.param_paths
+                    .insert((t.box_id.clone(), id.name.to_string()), path);
+            }
             let v = args.get(i).cloned().unwrap_or(Val::Unknown);
             self.bind_pattern(
                 &mut callee,
@@ -3636,6 +3893,8 @@ pub struct Model {
     init_only: BTreeSet<(String, D)>,
     /// What the run says about itself: files, syntax errors, imports, timings.
     pub diagnostics: crate::diagnostics::Diagnostics,
+    /// For a Queue use case: the queue its stage runs from (design: System view).
+    consumes: Option<String>,
 }
 
 /// Maps a box to the box that shows it: itself when open, else its nearest closed ancestor.
@@ -3708,6 +3967,9 @@ pub struct Touch {
     pub function: Option<String>,
     /// The actor asked the use case (its entry), rather than being asked.
     pub from_actor: bool,
+    /// What the actor's side is called: the queue a job goes to, or the queue a stage runs
+    /// from.
+    pub target: Option<String>,
     pub given: BTreeSet<String>,
     pub got: BTreeSet<String>,
 }
@@ -3732,10 +3994,15 @@ impl Model {
                 (Some(a), None) => (a, true),
                 (None, None) => continue,
             };
+            let target = match from_actor {
+                true if actor == "Queue" => self.consumes.clone(),
+                _ => x.target.clone(),
+            };
             out.push(Touch {
                 actor: actor.to_string(),
                 function: x.function.clone(),
                 from_actor,
+                target,
                 given: labels(&x.given),
                 got: labels(&x.got),
             });

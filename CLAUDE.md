@@ -148,7 +148,11 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    function); `flowmap_core::system::system` joins use cases into one View, a Prisma model per actor
    (`Database.enrichmentReview`), each use case a `BoxKind::UseCase` box `case:<id>`. App command `system_view`
    (Tier 1, all use cases); the picker's "System: all use cases"; opening a case box runs that use case.
-   CLI `flowmap system <src> --entry …`. Queues are one actor until queue names are joined.
+   CLI `flowmap system <src> --entry …`. Queues are named: a stage's from its class's `name` (string, const or
+   enum member, read as text: `stage_queue`), a job's from the name its queue client was read by, through
+   parameters and fields (`arg_paths`, `param_paths`, `field_paths`), kebab case, suffix match when unique
+   (`system::join_queues`). Test tests/system.rs on fixtures/system/project. change-outreach: 15 of 19 named
+   producer queues reach their stage. Wiring code and schedules are not followed yet.
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;
