@@ -19,6 +19,10 @@ pub struct Sink {
     /// The actor it delivers to; without one, the use case's actor (Rule 6.3).
     #[serde(default)]
     pub actor: Option<String>,
+    /// Index of the argument that names where on the actor it goes: the queue of
+    /// `dispatch(QueueName.SocialIngestionFilter, job)` (Rule 6.14).
+    #[serde(default)]
+    pub target_arg: Option<usize>,
 }
 
 /// A function an actor answers: `fetch` (Server), `fileOpen` (User).

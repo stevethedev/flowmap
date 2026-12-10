@@ -165,6 +165,14 @@ fn resolve_const(ws: &Workspace, file: usize, expr: &str, depth: u8) -> Option<S
     None
 }
 
+/// The queue a site keyed by a completion event names: `index.ts:petition-enrichment:completed`
+/// is `petition-enrichment` (design: System view).
+fn event_of_site(site: &str) -> Option<String> {
+    let (_, key) = site.split_once(":")?;
+    let (queue, event) = key.rsplit_once(':')?;
+    matches!(event, "completed" | "failed").then(|| kebab_name(queue))
+}
+
 /// `enrichmentHubspotDelivery` or `EnrichmentHubspotDelivery` as `enrichment-hubspot-delivery`,
 /// without a trailing `queue` (`dmReplyStopQueue` is `dm-reply-stop`).
 pub fn kebab_name(s: &str) -> String {
@@ -471,12 +479,21 @@ struct Run<'w, 'a> {
     /// The names arguments were read by, per call site: `fastify.queues.enrichmentHubspotDelivery`
     /// is `enrichmentHubspotDelivery` (design: System view).
     arg_paths: HashMap<(usize, u32), Vec<Option<String>>>,
+    /// The names an object argument's properties were read by, by call and argument.
+    arg_field_paths: HashMap<(usize, u32, usize), Vec<(String, String)>>,
     /// The name a parameter's value was read by, by box and parameter.
     param_paths: HashMap<(String, String), String>,
     /// The name a field's value was read by, by store.
     field_paths: HashMap<String, String>,
     /// The name the value an assignment writes was read by, while it is written.
     write_path: Option<String>,
+    /// The target a sink call's argument names, while the call is made (Rule 6.14).
+    sink_target: Option<Option<String>>,
+    /// The functions an object literal held when it became a datum (Rule 1.21).
+    fn_fields: HashMap<D, Vec<(String, Val)>>,
+    /// The setup has found the handler a site names by its call key: nothing after it can
+    /// change what the handler was handed, so the setup stops there (Rule 6.10).
+    halt: bool,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
     /// The keys of the calls being evaluated, innermost last, for naming handlers.
@@ -589,9 +606,13 @@ pub fn run<'w>(
         call_keys: Vec::new(),
         return_at: None,
         arg_paths: HashMap::new(),
+        arg_field_paths: HashMap::new(),
         param_paths: HashMap::new(),
         field_paths: HashMap::new(),
         write_path: None,
+        sink_target: None,
+        fn_fields: HashMap::new(),
+        halt: false,
         param_types: HashMap::new(),
         sink_results: BTreeSet::new(),
         resolved: Vec::new(),
@@ -686,6 +707,17 @@ pub fn run<'w>(
         // handler as the render saw it, like its props, so it is given to the box rather
         // than read again. Other render calls stay: slicing keeps those the handler uses.
         r.actors.clear();
+        // What the setup itself sends out (a server's other handlers, run as functions
+        // handed to unseen callees) is not this use case: only what it computes stays, for
+        // the handler to use.
+        r.exchanges.retain(|x| {
+            !(x.answerer.starts_with("actor:")
+                || (x.answerer.starts_with("store:") && !x.given.is_empty()))
+        });
+        r.sink_inputs.clear();
+        r.delivers.clear();
+        r.gaps.clear();
+        r.store_updates.clear();
         let entry_box = entry.entry.clone();
         r.exchanges.retain(|x| {
             let read =
@@ -711,6 +743,7 @@ pub fn run<'w>(
             target: None,
         });
     }
+    r.halt = false;
     let mut i = 0;
     while i < r.handlers.len() && i < MAX_HANDLERS {
         let h = r.handlers[i].clone();
@@ -740,7 +773,11 @@ pub fn run<'w>(
         init_only: r.inits.difference(&r.later).cloned().collect(),
         diagnostics: Default::default(),
         consumes: (entry.actor == "Queue")
-            .then(|| stage_queue(ws, file))
+            .then(|| match entry.site.as_deref().and_then(event_of_site) {
+                // `index.ts:social-ingestion-filter:completed`: the event it runs on.
+                Some(event) => Some(event),
+                None => stage_queue(ws, file),
+            })
             .flatten(),
     };
     model.number();
@@ -1186,6 +1223,16 @@ impl<'a> Run<'_, 'a> {
                     d
                 };
                 self.data[d].fields = fields;
+                // `return { aiScoreCompleted: (context, job) => … }`: the functions it holds
+                // stay callable through the datum (Rule 1.21).
+                let fns: Vec<(String, Val)> = items
+                    .iter()
+                    .filter(|(_, iv)| matches!(iv, Val::Closure(_) | Val::Func(..)))
+                    .cloned()
+                    .collect();
+                if !fns.is_empty() {
+                    self.fn_fields.insert(d, fns);
+                }
                 Val::one(d)
             }
             other => other,
@@ -1264,7 +1311,24 @@ impl<'a> Run<'_, 'a> {
                     self.bind_pattern(frame, &prop.value, sub, &mty, kind);
                 }
             }
-            BindingPattern::AssignmentPattern(a) => self.bind_pattern(frame, &a.left, v, ty, kind),
+            BindingPattern::AssignmentPattern(a) => {
+                // `{ dispatchCompleted = dispatchAfterBioLinkCompleted }` given no such key:
+                // the default, when it names a function.
+                let v = match (&v, a.right.without_parentheses()) {
+                    (Val::Unknown, Expression::Identifier(id)) => {
+                        match frame.locals.get(id.name.as_str()) {
+                            Some(f @ (Val::Func(..) | Val::Closure(_))) => f.clone(),
+                            Some(_) => v,
+                            None => match self.ws.resolve(frame.file, id.name.as_str()) {
+                                Some((f, n)) => Val::Func(f, n),
+                                None => v,
+                            },
+                        }
+                    }
+                    _ => v,
+                };
+                self.bind_pattern(frame, &a.left, v, ty, kind)
+            }
             // `const [a, b] = pair`: each element is a part of its parent (Rule 4.4); from
             // `Promise.all([…])`, each is that element's own value.
             BindingPattern::ArrayPattern(arr) => {
@@ -1336,7 +1400,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn exec(&mut self, frame: &mut Frame, stmt: &'a Statement<'a>) {
-        if frame.done {
+        if frame.done || self.halt {
             return;
         }
         match stmt {
@@ -1724,6 +1788,7 @@ impl<'a> Run<'_, 'a> {
             && (self.line_of(frame.file, def.span_start()) == *s || by_key.as_deref() == Some(s))
             && self.handler_sites.insert(s.clone())
         {
+            self.halt |= by_key.as_deref() == Some(s);
             self.handlers.push(Handler {
                 closure: c,
                 prop: String::new(),
@@ -1822,8 +1887,11 @@ impl<'a> Run<'_, 'a> {
                     .into_iter()
                     .find(|(k, _)| k == m.property.name.as_str())
                     .map_or(Val::Unknown, |(_, v)| v),
-                // An inline projection is its parent (Rule 4.4).
-                d @ Val::Data(_) => d,
+                Val::Data(ds) => match self.fn_field(&ds, &m.property.name) {
+                    Some(f) => f,
+                    // An inline projection is its parent (Rule 4.4).
+                    None => Val::Data(ds),
+                },
                 _ => Val::Unknown,
             },
             Expression::ComputedMemberExpression(m) => {
@@ -2380,10 +2448,59 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The boundary-catalog sink `callee` names, with its payload argument (Rule 6.3).
-    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<(usize, Option<String>, String)> {
-        let (module, function) = self.boundary_name(frame, callee)?;
-        let s = self.ws.catalog.sink(&module, &function)?;
-        Some((s.payload, s.actor.clone(), function))
+    fn sink(
+        &self,
+        frame: &Frame,
+        callee: &Expression,
+    ) -> Option<(usize, Option<String>, String, Option<usize>)> {
+        if let Some((module, function)) = self.boundary_name(frame, callee)
+            && let Some(s) = self.ws.catalog.sink(&module, &function)
+        {
+            return Some((s.payload, s.actor.clone(), function, s.target_arg));
+        }
+        // `context.dispatch(…)`, context a value the code was handed and cannot see into:
+        // a sink the catalog names by its method alone, `module = "*"` (Rule 6.14).
+        let Expression::StaticMemberExpression(m) = callee else {
+            return None;
+        };
+        let mut e = &m.object;
+        while let Expression::StaticMemberExpression(inner) = e {
+            e = &inner.object;
+        }
+        let Expression::Identifier(id) = e.without_parentheses() else {
+            return None;
+        };
+        if !matches!(
+            frame.locals.get(id.name.as_str()),
+            Some(Val::Data(_) | Val::Unknown)
+        ) {
+            return None;
+        }
+        let function = m.property.name.to_string();
+        let s = self.ws.catalog.sink("*", &function)?;
+        Some((s.payload, s.actor.clone(), function, s.target_arg))
+    }
+
+    /// The function a datum's `name` field held, when it was an object literal of one.
+    fn fn_field(&self, ds: &BTreeSet<D>, name: &str) -> Option<Val> {
+        let [d] = ds.iter().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        self.fn_fields
+            .get(d)?
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// What an argument names, for a sink's target: a string as written, or the name it was
+    /// read by (`QueueName.SocialIngestionFilter`, or a parameter given it) (Rule 6.14).
+    fn arg_name(&self, frame: &Frame, args: &[Argument], i: Option<usize>) -> Option<String> {
+        let e = args.get(i?)?.as_expression()?;
+        match e.without_parentheses() {
+            Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+            other => self.path_of(frame, other),
+        }
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -2902,7 +3019,12 @@ impl<'a> Run<'_, 'a> {
         receiver: &BTreeSet<D>,
     ) -> Val {
         let delivered = args.get(payload).map(Val::data).unwrap_or_default();
-        let target = self.queue_key(receiver);
+        // A sink whose argument names its target goes there, or nowhere known (Rule 6.14).
+        let target = match self.sink_target.take() {
+            Some(Some(t)) => Some(self.queue_name(&t)),
+            Some(None) => None,
+            None => self.queue_key(receiver),
+        };
         // A sink with its own actor: an exchange with that actor, which receives the
         // payload; the use case's actor gets nothing back from it (Rule 6.8).
         if let Some(actor) = actor {
@@ -2954,7 +3076,13 @@ impl<'a> Run<'_, 'a> {
     /// a parameter's value was read by.
     fn path_of(&self, frame: &Frame, e: &Expression) -> Option<String> {
         match e.without_parentheses() {
-            Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+            // `QueueName.SocialIngestionFilter` whole, so the enum's value can name it.
+            Expression::StaticMemberExpression(m) => Some(match &m.object {
+                Expression::Identifier(o) if !frame.locals.contains_key(o.name.as_str()) => {
+                    format!("{}.{}", o.name, m.property.name)
+                }
+                _ => m.property.name.to_string(),
+            }),
             Expression::Identifier(id) => self
                 .param_paths
                 .get(&(frame.box_id.clone(), id.name.to_string()))
@@ -2971,6 +3099,39 @@ impl<'a> Run<'_, 'a> {
         if paths.iter().any(Option::is_some) {
             self.arg_paths.insert((frame.file, at), paths);
         }
+        // `dispatchIfComplete({ ctx, target: QueueName.X })`: each property's name, for a
+        // parameter that takes the object apart.
+        for (i, a) in args.iter().enumerate() {
+            if let Some(Expression::ObjectExpression(o)) =
+                a.as_expression().map(|e| e.without_parentheses())
+            {
+                let fields: Vec<(String, String)> = o
+                    .properties
+                    .iter()
+                    .filter_map(|p| match p {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            Some((key_name(&p.key)?, self.path_of(frame, &p.value)?))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !fields.is_empty() {
+                    self.arg_field_paths.insert((frame.file, at, i), fields);
+                }
+            }
+        }
+    }
+
+    /// A queue's name from what it was read by: an enum member's value
+    /// (`QueueName.SocialIngestionFilter` is `social-ingestion-filter`), else the last name,
+    /// in kebab case.
+    fn queue_name(&self, path: &str) -> String {
+        if path.contains('.')
+            && let Some(v) = resolve_const(self.ws, 0, path, 0)
+        {
+            return kebab_name(&v);
+        }
+        kebab_name(path.rsplit('.').next().unwrap_or(path))
     }
 
     /// The data a method call is made on, read without running anything: a local, or a
@@ -3009,7 +3170,7 @@ impl<'a> Run<'_, 'a> {
                 .as_ref()
                 .and_then(|s| self.field_paths.get(s))
         }) {
-            return Some(kebab_name(p));
+            return Some(self.queue_name(p));
         }
         let mut todo: Vec<(D, u8)> = receiver.iter().map(|d| (*d, 0)).collect();
         let mut seen = BTreeSet::new();
@@ -3100,6 +3261,44 @@ impl<'a> Run<'_, 'a> {
         } else {
             None
         };
+        // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
+        // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
+        if let (Some(k), Some(site)) = (&key, self.site.clone())
+            && site == format!("{}:{k}", self.ws.files[frame.file].rel)
+            && !self.handler_sites.contains(&site)
+        {
+            self.call_keys.push(key);
+            let args = self.eval_args(frame, &c.arguments);
+            self.call_keys.pop();
+            for a in args {
+                if self.handler_sites.contains(&site) {
+                    break;
+                }
+                let closure = match a {
+                    Val::Closure(cl) => Some(cl),
+                    f @ Val::Func(..) => self.target(f).map(|t| {
+                        self.closures.push(Closure {
+                            def: t.def,
+                            file: t.file,
+                            box_id: t.box_id,
+                            env: t.env,
+                        });
+                        self.closures.len() - 1
+                    }),
+                    _ => None,
+                };
+                if let Some(cl) = closure {
+                    self.halt = true;
+                    self.handler_sites.insert(site.clone());
+                    self.handlers.push(Handler {
+                        closure: cl,
+                        prop: String::new(),
+                        site: site.clone(),
+                    });
+                }
+            }
+            return Val::Unknown;
+        }
         self.call_keys.push(key);
         self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
@@ -3123,9 +3322,11 @@ impl<'a> Run<'_, 'a> {
                 _ => Val::Unknown,
             };
         }
-        if let Some((payload, actor, function)) = self.sink(frame, &c.callee) {
+        if let Some((payload, actor, function, target_arg)) = self.sink(frame, &c.callee) {
             let receiver = self.receiver_data(frame, &c.callee);
+            let named = target_arg.map(|_| self.arg_name(frame, &c.arguments, target_arg));
             let args = self.eval_args(frame, &c.arguments);
+            self.sink_target = named;
             return self.sink_call(
                 frame,
                 payload,
@@ -3155,6 +3356,18 @@ impl<'a> Run<'_, 'a> {
             if !out.is_empty() {
                 return Val::Data(out);
             }
+        }
+        // `handlers.bioLinkCompleted(context, result)`, handlers an object a function returned
+        // with its functions in it (Rule 1.21).
+        if let Expression::StaticMemberExpression(m) = &c.callee
+            && let Expression::Identifier(id) = &m.object
+            && let Some(Val::Data(ds)) = frame.locals.get(id.name.as_str())
+            && let Some(f) = self.fn_field(&ds.clone(), &m.property.name)
+            && let Some(t) = self.target(f)
+        {
+            let args = self.eval_args(frame, &c.arguments);
+            self.call_at = at;
+            return self.invoke(frame, t, args);
         }
         // A call an actor answers is an exchange with that actor (Rule 6.7).
         if let Some((actor, function)) = self.answering_actor(frame, &c.callee) {
@@ -3416,7 +3629,11 @@ impl<'a> Run<'_, 'a> {
                 return Val::Data(receiver);
             }
             if let Some(sk) = self.ws.catalog.sink(&module, &function).cloned() {
+                let named = sk
+                    .target_arg
+                    .map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
                 let args = self.eval_args(frame, &c.arguments);
+                self.sink_target = named;
                 return self.sink_call(
                     frame,
                     sk.payload,
@@ -3610,6 +3827,7 @@ impl<'a> Run<'_, 'a> {
             .last()
             .and_then(|s| self.arg_paths.get(s))
             .cloned();
+        let site = self.sites.last().copied();
         for (i, p) in t.def.params().items.iter().enumerate() {
             if let (Some(Some(path)), BindingPattern::BindingIdentifier(id)) = (
                 paths.as_ref().map(|ps| ps.get(i).cloned().flatten()),
@@ -3617,6 +3835,20 @@ impl<'a> Run<'_, 'a> {
             ) {
                 self.param_paths
                     .insert((t.box_id.clone(), id.name.to_string()), path);
+            }
+            if let BindingPattern::ObjectPattern(op) = &p.pattern
+                && let Some((f, at)) = site
+                && let Some(fields) = self.arg_field_paths.get(&(f, at, i)).cloned()
+            {
+                for prop in &op.properties {
+                    if let (Some(k), BindingPattern::BindingIdentifier(id)) =
+                        (key_name(&prop.key), &prop.value)
+                        && let Some((_, path)) = fields.iter().find(|(fk, _)| *fk == k)
+                    {
+                        self.param_paths
+                            .insert((t.box_id.clone(), id.name.to_string()), path.clone());
+                    }
+                }
             }
             let v = args.get(i).cloned().unwrap_or(Val::Unknown);
             self.bind_pattern(
@@ -4434,10 +4666,16 @@ impl Model {
                     .iter()
                     .any(|d| lin.contains(d) && !self.called.contains(d))
         };
+        // A handler's setup (case 0 of a site entry) is kept only for what it computes for
+        // the handler, never for its own effects (Rule 6.10).
+        let setup = |x: &Exchange| self.setup_given.is_some() && x.case == 0;
         let mut kept: Vec<bool> = self
             .exchanges
             .iter()
             .map(|x| {
+                if setup(x) {
+                    return carries(x);
+                }
                 x.asker.starts_with("actor:")
                     || (x.answerer.starts_with("actor:") && !x.given.is_empty())
                     || (x.answerer.starts_with("store:")
@@ -4479,6 +4717,7 @@ impl Model {
             for (i, x) in self.exchanges.iter().enumerate() {
                 // Only a call that gets nothing back is kept for its effects alone.
                 if !kept[i]
+                    && !setup(x)
                     && (x.got.is_empty() || effects.contains(&x.answerer))
                     && busy.contains(&x.answerer)
                 {

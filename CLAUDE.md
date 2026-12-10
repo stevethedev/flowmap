@@ -152,7 +152,20 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    enum member, read as text: `stage_queue`), a job's from the name its queue client was read by, through
    parameters and fields (`arg_paths`, `param_paths`, `field_paths`), kebab case, suffix match when unique
    (`system::join_queues`). Test tests/system.rs on fixtures/system/project. change-outreach: 15 of 19 named
-   producer queues reach their stage. Wiring code and schedules are not followed yet.
+   producer queues reach their stage.
+   Stage events (wiring): `suggest` also finds `x.on("<stage>:completed"|":failed", handler)` (Queue, site
+   `file:<stage>:<event>`); a site handler by call key may be any function the call is handed, made elsewhere
+   (`handlers.filterCompleted`). Such a use case consumes `<stage>` (`event_of_site`). A site handler's setup
+   stops once the handler is found by key (`Run::halt`), and its own effects, gaps and deliveries are dropped
+   (case-0 exchanges kept only for what they compute: `lineage`). Rule 1.21: an object literal a function
+   returns keeps its functions callable through the datum (`fn_fields`). Destructuring defaults that name a
+   function apply when the key is missing. Rule 6.14: a `[[sink]]` may name its target argument (`target_arg`),
+   and `module = "*"` matches a method on a value the code was handed (`context.dispatch(QueueName.X, job)`);
+   targets read by `Enum.Member` resolve to the enum's value (`queue_name`), through parameters and object
+   properties (`arg_field_paths`). Fixture actors/stage-events, tests/system.rs, tests/suggest.rs.
+   change-outreach (215 use cases with the dispatch sink in its catalog): 31 of 53 queues linked (was 15 of 48);
+   unlinked consumers are mostly cron schedules and a route-kind dispatch. 17 s on two cloud cores: each stage
+   event re-runs `main` up to its `.on`.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

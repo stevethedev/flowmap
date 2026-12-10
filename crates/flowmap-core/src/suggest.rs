@@ -7,11 +7,14 @@
 //!   route's key, which does not move when lines change (Rule 6.10).
 //! - A queue stage, a `handle` or `process` method whose first parameter is a job, is a
 //!   Queue use case.
+//! - A stage event handler, `worker.on("filter:completed", handler)`, is a Queue use case
+//!   whose site is the event's name: what runs when that stage's job ends.
 
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
+use oxc_span::GetSpan;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -89,7 +92,7 @@ fn find(ws: &Workspace) -> Vec<Suggestion> {
                     }
                 },
             }
-            for (start, title, key) in routes.out {
+            for (start, title, key, actor) in routes.out {
                 let size = span.1 - span.0;
                 let keep = found
                     .get(&(f.rel.clone(), start))
@@ -100,7 +103,7 @@ fn find(ws: &Workspace) -> Vec<Suggestion> {
                         title,
                         entry: Entry {
                             entry: format!("{}#{name}", f.rel),
-                            actor: "Client".into(),
+                            actor: actor.into(),
                             event: None,
                             site: Some(format!("{}:{key}", f.rel)),
                         },
@@ -207,8 +210,8 @@ fn slug(s: &str) -> String {
 
 struct Routes<'f, 'a> {
     file: &'f workspace::File<'a>,
-    /// Where the handler starts, a title and the route's key.
-    out: Vec<(u32, String, String)>,
+    /// Where the handler starts, a title, the route's key and the actor that calls it.
+    out: Vec<(u32, String, String, &'static str)>,
 }
 
 impl Routes<'_, '_> {
@@ -266,7 +269,8 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
                         .and_then(|v| self.text(v))
                         .filter(|v| !v.contains('.'))
                         .unwrap_or_else(|| "route".into());
-                    self.out.push((start, format!("{verb} {key}"), key));
+                    self.out
+                        .push((start, format!("{verb} {key}"), key, "Client"));
                 }
             } else if ROUTE_METHODS.contains(&method)
                 && args.len() >= 2
@@ -275,8 +279,24 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
                 && (!matches!(args[0].without_parentheses(), Expression::StringLiteral(_)) || key.starts_with('/'))
                 && let Some(start) = args.last().and_then(|a| function_start(a))
             {
+                self.out.push((
+                    start,
+                    format!("{} {key}", method.to_uppercase()),
+                    key,
+                    "Client",
+                ));
+            } else if method == "on"
+                && args.len() == 2
+                && let Expression::StringLiteral(ev) = args[0].without_parentheses()
+                && let Some(key) = ev.value.as_str()
+                && let Some((stage, what)) = key.rsplit_once(':')
+                && matches!(what, "completed" | "failed")
+                && !stage.is_empty()
+            {
+                // The handler may be made here or elsewhere: `handlers.filterCompleted`.
+                let start = function_start(args[1]).unwrap_or(args[1].span().start);
                 self.out
-                    .push((start, format!("{} {key}", method.to_uppercase()), key));
+                    .push((start, format!("{stage} {what}"), key.to_string(), "Queue"));
             }
         }
         walk::walk_call_expression(self, c);

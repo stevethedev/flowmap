@@ -4,7 +4,7 @@ use flowmap_core::suggest::suggest;
 use std::path::PathBuf;
 
 #[test]
-fn routes_and_stages_are_found_and_tests_are_not() {
+fn routes_stages_and_stage_events_are_found_and_tests_are_not() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/project/src");
     let found = suggest(&dir).unwrap();
     let rows: Vec<String> = found
@@ -26,6 +26,8 @@ fn routes_and_stages_are_found_and_tests_are_not() {
             "decision-route | POST DECISION_ROUTE | routes/decisions.ts#decisionRoutes | Client | routes/decisions.ts:DECISION_ROUTE",
             "decisions-id | GET /decisions/:id | routes/decisions.ts#decisionRoutes | Client | routes/decisions.ts:/decisions/:id",
             "delivery-stage | DeliveryStage | stages/delivery.ts#DeliveryStage.handle | Queue | -",
+            "delivery-completed | delivery completed | worker/main.ts#main | Queue | worker/main.ts:delivery:completed",
+            "delivery-failed | delivery failed | worker/main.ts#main | Queue | worker/main.ts:delivery:failed",
         ],
         "{rows:#?}"
     );

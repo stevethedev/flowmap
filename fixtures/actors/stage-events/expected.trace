@@ -1,0 +1,9 @@
+actor Queue : handler main.ts:social-ingestion-score:completed
+actor Queue : receives dispatch
+exchange actor:Queue -> handlers.ts#createHandlers : {_, context} -> ∅
+exchange handlers.ts#createHandlers -> actor:Queue : {data, prefix} -> ∅
+exchange handlers.ts#createHandlers -> handlers.ts#logOnly : {data} -> {data}
+annotate handlers.ts#createHandlers : delivers {data, prefix}
+annotate main.ts#main : creates {prefix}
+name data : handlers.ts#createHandlers=data handlers.ts#logOnly=id
+part data of _

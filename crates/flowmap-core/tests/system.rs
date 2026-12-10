@@ -80,3 +80,44 @@ fn many_use_cases_from_one_parse_match_each_on_its_own() {
         );
     }
 }
+
+#[test]
+fn a_stage_event_hands_its_job_to_the_queue_it_names() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/stage-events");
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin()
+        .with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let src = dir.join("src");
+    let case = |event: &str| {
+        let e = Entry {
+            entry: "main.ts#main".into(),
+            actor: "Queue".into(),
+            event: None,
+            site: Some(format!("main.ts:{event}")),
+        };
+        Case {
+            id: event.into(),
+            title: event.into(),
+            touches: analyze_model(&src, &e, &opts).unwrap().touches(),
+        }
+    };
+    let v = system(&[
+        case("social-ingestion-score:completed"),
+        case("social-ingestion-filter:completed"),
+        case("social-ingestion-deduplicate:failed"),
+    ]);
+    let lines: Vec<String> = v
+        .exchanges
+        .iter()
+        .map(|x| format!("{} -> {}", x.asker, x.answerer))
+        .collect();
+    for want in [
+        "actor:Queue.social-ingestion-score -> case:social-ingestion-score:completed",
+        "case:social-ingestion-score:completed -> actor:Queue.social-ingestion-filter",
+        "actor:Queue.social-ingestion-filter -> case:social-ingestion-filter:completed",
+        "case:social-ingestion-filter:completed -> actor:Queue.social-ingestion-deduplicate",
+        "actor:Queue.social-ingestion-deduplicate -> case:social-ingestion-deduplicate:failed",
+    ] {
+        assert!(lines.contains(&want.to_string()), "{want}\n{lines:#?}");
+    }
+}
