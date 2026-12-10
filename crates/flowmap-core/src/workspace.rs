@@ -378,6 +378,18 @@ impl<'a> Workspace<'a> {
 
     /// Whether a specifier names a workspace file rather than an outside package: a
     /// relative path, or a workspace package's name.
+    /// The workspace package a file is in: the `package.json` name of the deepest folder
+    /// above it that has one (Rule 1.14).
+    pub fn package_of(&self, file: usize) -> Option<String> {
+        let rel = &self.files[file].rel;
+        self.lookup
+            .packages
+            .iter()
+            .filter(|(_, dir)| dir.is_empty() || rel.starts_with(&format!("{dir}/")))
+            .max_by_key(|(_, dir)| dir.len())
+            .map(|(n, _)| n.clone())
+    }
+
     pub fn is_workspace_specifier(&self, spec: &str) -> bool {
         spec.starts_with('.')
             || self

@@ -1,0 +1,14 @@
+actor HubSpot : answers Providers.hubspot.createDeal
+actor Queue : entry app/stage.ts#DeliveryStage.handle
+exchange actor:Queue -> app/stage.ts#DeliveryStage.handle : {job} -> {deal, reason, status}
+exchange app/stage.ts#DeliveryStage.handle -> packages/crm/src/index.ts#CreateDealCommand.constructor : {job} -> ∅
+exchange app/stage.ts#DeliveryStage.handle -> packages/crm/src/index.ts#CrmClient.execute : {command} -> {deal}
+exchange packages/crm/src/index.ts#CreateDealCommand.constructor -> store:packages/crm/src/index.ts#CreateDealCommand.#name : {job} -> ∅
+exchange packages/crm/src/index.ts#CreateDealCommand.invoke -> actor:HubSpot : {name} -> {deal}
+exchange packages/crm/src/index.ts#CreateDealCommand.invoke -> store:packages/crm/src/index.ts#CreateDealCommand.#name : ∅ -> {name}
+exchange packages/crm/src/index.ts#CrmClient.execute -> packages/crm/src/index.ts#CreateDealCommand.invoke : {providers} -> {deal}
+annotate app/stage.ts#DeliveryStage.handle : creates {reason}
+annotate app/stage.ts#DeliveryStage.handle : creates {status}
+annotate packages/crm/src/index.ts#CreateDealCommand.invoke : reads {name}
+annotate store:packages/crm/src/index.ts#CreateDealCommand.#name : updates {name} from {job}
+name job : app/stage.ts#DeliveryStage.handle=job packages/crm/src/index.ts#CreateDealCommand.constructor=name

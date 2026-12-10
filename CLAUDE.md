@@ -131,6 +131,11 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    fixture actors/transaction). Rule 6.12: `[[handler]]` (parameter types for a function a framework will call)
    and `[[fluent]]` (returns its receiver) catalog entries; typed lookups also on call results; a catalog module
    matches its own paths. Built-in Fastify entries: the Client gets what `reply.send` delivers (actors/fastify-reply).
+   A handler parameter whose type has a sink method (the reply) is not something the actor gives.
+   change-outreach HubSpot delivery trial: a field's written type types what is read from it (destructured
+   config clients), workspace types are named by package for the catalog (`@outreach/crm` Providers), and
+   output fields (Rule 2.13): a key with different values across returns is one datum for the actor
+   (actors/crm-delivery).
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;

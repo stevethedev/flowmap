@@ -150,6 +150,10 @@ struct Datum {
     /// The expression that made it, without the call path: data made at one site by
     /// different callers share a label (Rule 2.12).
     site: Option<String>,
+    /// An output field made for the use case's actor: it takes the plain name (Rule 2.13).
+    output: bool,
+    /// For an object literal made into one datum: its keys and what each held (Rule 2.13).
+    fields: Vec<(String, BTreeSet<D>)>,
     /// The name the code gives it, while a name from the app replaces it (Rule 2.11).
     code_name: Option<Option<String>>,
     /// `n` when it shares its name with another datum in some box: written `name#n` (Rule 2.7).
@@ -508,20 +512,7 @@ pub fn run<'w>(
     } else {
         // An object literal returned to the actor has no name to take (Rule 2.3): the
         // actor gets what it holds, `{ uid }` gives uid.
-        let mut got = BTreeSet::new();
-        for d in frame.ret.iter().flat_map(Val::data) {
-            let x = &r.data[d];
-            let unnamed = x.name.is_none() && x.literal.is_none() && x.hint.is_none();
-            if unnamed
-                && x.created_in.as_deref() == Some(entry.entry.as_str())
-                && !x.deps.is_empty()
-            {
-                got.extend(x.deps.clone());
-            } else {
-                got.insert(d);
-            }
-        }
-        got
+        r.returned(&frame, &entry.entry.clone())
     };
     for (d, from) in std::mem::take(&mut frame.updated) {
         r.updates
@@ -1014,16 +1005,20 @@ impl<'a> Run<'_, 'a> {
     /// Turns an object literal that is being stored or returned into one datum.
     fn materialize(&mut self, frame: &Frame, v: Val) -> Val {
         match v {
-            Val::Group(_, file, start) if file == frame.file => {
+            Val::Group(ref items, file, start) => {
+                let fields: Vec<(String, BTreeSet<D>)> =
+                    items.iter().map(|(k, iv)| (k.clone(), iv.data())).collect();
                 let deps = v.data();
-                Val::one(self.fresh(frame, start, deps))
-            }
-            Val::Group(..) => {
-                let deps = v.data();
-                let origin = self.site(frame.file, u32::MAX - self.data.len() as u32);
-                let d = self.datum(origin);
-                self.data[d].created_in = Some(frame.box_id.clone());
-                self.data[d].deps = deps;
+                let d = if file == frame.file {
+                    self.fresh(frame, start, deps)
+                } else {
+                    let origin = self.site(frame.file, u32::MAX - self.data.len() as u32);
+                    let d = self.datum(origin);
+                    self.data[d].created_in = Some(frame.box_id.clone());
+                    self.data[d].deps = deps;
+                    d
+                };
+                self.data[d].fields = fields;
                 Val::one(d)
             }
             other => other,
@@ -2140,11 +2135,7 @@ impl<'a> Run<'_, 'a> {
                 .get(class)
                 .and_then(|c| c.field_types.get(&field))
         {
-            let module = file
-                .imports
-                .get(t)
-                .map(|i| i.module.clone())
-                .unwrap_or_default();
+            let module = self.type_module(frame.file, t);
             let mut names: Vec<&str> = rest.to_vec();
             names.reverse();
             names.insert(0, t);
@@ -2233,25 +2224,57 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    /// The module a type name in `file` comes from, for the catalog: a workspace file's
+    /// package by its `package.json` name, so `../providers.js` in packages/crm is
+    /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
+    fn type_module(&self, file: usize, name: &str) -> String {
+        match self.ws.files[file].imports.get(name) {
+            Some(i) => i
+                .file
+                .and_then(|t| self.ws.package_of(t))
+                .unwrap_or_else(|| i.module.clone()),
+            None => String::new(),
+        }
+    }
+
+    /// The members an interface or type literal declares, each with its type.
+    fn members_ty(&self, file: usize, sigs: &[TSSignature], depth: u8) -> Ty {
+        let mut out = Ty::default();
+        for m in sigs {
+            if let TSSignature::TSPropertySignature(p) = m
+                && let Some(k) = key_name(&p.key)
+            {
+                let mut mt = match &p.type_annotation {
+                    Some(a) => self.ty_in(file, &a.type_annotation, depth + 1),
+                    None => Ty::default(),
+                };
+                mt.optional |= p.optional;
+                out.members.insert(k, mt);
+            }
+        }
+        out
+    }
+
+    /// The type a name in `file` stands for: an interface or alias it declares, or a type
+    /// it imports, by module and name (Rule 1.15).
+    fn ty_named(&self, file: usize, name: &str) -> Ty {
+        use crate::workspace::TypeDef;
+        let f = &self.ws.files[file];
+        match f.types.get(name) {
+            Some(TypeDef::Alias(t)) => self.ty_in(file, t, 1),
+            Some(TypeDef::Interface(body)) => self.members_ty(file, &body.body, 1),
+            None => Ty {
+                named: Some((self.type_module(file, name), name.to_string())),
+                class: self.ws.resolve_class(file, name),
+                ..Ty::default()
+            },
+        }
+    }
+
     fn ty_in(&self, file: usize, t: &TSType, depth: u8) -> Ty {
         use crate::workspace::TypeDef;
         let f = &self.ws.files[file];
-        let members_of = |sigs: &[TSSignature], depth: u8| {
-            let mut out = Ty::default();
-            for m in sigs {
-                if let TSSignature::TSPropertySignature(p) = m
-                    && let Some(k) = key_name(&p.key)
-                {
-                    let mut mt = match &p.type_annotation {
-                        Some(a) => self.ty_in(file, &a.type_annotation, depth + 1),
-                        None => Ty::default(),
-                    };
-                    mt.optional |= p.optional;
-                    out.members.insert(k, mt);
-                }
-            }
-            out
-        };
+        let members_of = |sigs: &[TSSignature], depth: u8| self.members_ty(file, sigs, depth);
         match t {
             TSType::TSTypeReference(r) => {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else {
@@ -2263,13 +2286,7 @@ impl<'a> Run<'_, 'a> {
                     Some(TypeDef::Interface(body)) if depth < 4 => members_of(&body.body, depth),
                     Some(_) => Ty::default(),
                     None => Ty {
-                        named: Some((
-                            f.imports
-                                .get(name)
-                                .map(|i| i.module.clone())
-                                .unwrap_or_default(),
-                            name.to_string(),
-                        )),
+                        named: Some((self.type_module(file, name), name.to_string())),
                         class: self.ws.resolve_class(file, name),
                         ..Ty::default()
                     },
@@ -2362,12 +2379,39 @@ impl<'a> Run<'_, 'a> {
     /// A field read holds an object of the field's class, when it has one: the tag goes
     /// with the data into the calls it is given.
     fn tag_field_class(&mut self, frame: &Frame, e: &Expression, v: &Val) {
-        let Some(k) = self.class_of(frame, e) else {
+        if let Some(k) = self.class_of(frame, e) {
+            for d in v.data() {
+                if self.data[d].class.is_none() {
+                    self.data[d].class = Some(k.clone());
+                }
+            }
+        }
+        // `const { crmClient } = this.#config`: the field's written type gives the value
+        // its members, so what is destructured from it is typed too (Rule 1.15).
+        let Some((obj, field)) = member_of(e) else {
             return;
         };
+        let Some((cf, class)) = self.class_of(frame, obj) else {
+            return;
+        };
+        let Some(t) = self.ws.files[cf]
+            .classes
+            .get(&class)
+            .and_then(|c| c.field_types.get(&field))
+        else {
+            return;
+        };
+        let ty = self.ty_named(cf, &t.clone());
         for d in v.data() {
-            if self.data[d].class.is_none() {
-                self.data[d].class = Some(k.clone());
+            let x = &mut self.data[d];
+            if x.ty.members.is_empty() {
+                x.ty.members = ty.members.clone();
+            }
+            if x.ty.named.is_none() {
+                x.ty.named.clone_from(&ty.named);
+            }
+            if x.ty.class.is_none() {
+                x.ty.class.clone_from(&ty.class);
             }
         }
     }
@@ -3330,6 +3374,50 @@ impl<'a> Run<'_, 'a> {
 }
 
 impl<'a> Run<'_, 'a> {
+    /// What a use case's actor gets back from its entry box: what it returns, without what
+    /// sink calls returned. A returned object literal gives what it holds (Rule 2.10); a key
+    /// that holds a different value in different returns is one datum, the output's field,
+    /// made from all of them: `{ status: "failed" }` and `{ status: "skipped" }` give status
+    /// (Rule 2.13).
+    fn returned(&mut self, frame: &Frame, box_id: &str) -> BTreeSet<D> {
+        let mut got = BTreeSet::new();
+        let mut objects = false;
+        for d in frame.ret.iter().flat_map(Val::data) {
+            if self.sink_results.contains(&d) {
+                continue;
+            }
+            let x = &self.data[d];
+            let unnamed = x.name.is_none() && x.literal.is_none() && x.hint.is_none();
+            if unnamed && x.created_in.as_deref() == Some(box_id) && !x.deps.is_empty() {
+                objects = true;
+                got.extend(x.deps.clone());
+            } else {
+                got.insert(d);
+            }
+        }
+        if !objects {
+            return got;
+        }
+        let mut by_key: BTreeMap<String, BTreeSet<D>> = BTreeMap::new();
+        for d in frame.ret.iter().flat_map(Val::data) {
+            for (k, ds) in self.data[d].fields.clone() {
+                by_key.entry(k).or_default().extend(ds);
+            }
+        }
+        for (k, ds) in by_key.into_iter().filter(|(_, ds)| ds.len() > 1) {
+            let field = self.datum(Origin::Event(format!("{box_id}=>{k}")));
+            self.data[field].name = Some(k.clone());
+            self.data[field].output = true;
+            self.data[field].created_in = Some(box_id.to_string());
+            self.data[field].deps.extend(ds.iter().copied());
+            for d in &ds {
+                got.remove(d);
+            }
+            got.insert(field);
+        }
+        got
+    }
+
     /// Runs a function handed to something outside as its own use case: the entry's actor
     /// gives its parameters and gets what it returns or delivers (Rule 6.10).
     fn run_site_handler(&mut self, h: &Handler, t: Target<'a>) {
@@ -3369,20 +3457,7 @@ impl<'a> Run<'_, 'a> {
                 .or_default()
                 .extend(from);
         }
-        // A returned object literal gives what it holds (Rule 2.10).
-        let mut got = BTreeSet::new();
-        for d in frame.ret.iter().flat_map(Val::data) {
-            if self.sink_results.contains(&d) {
-                continue;
-            }
-            let x = &self.data[d];
-            let unnamed = x.name.is_none() && x.literal.is_none() && x.hint.is_none();
-            if unnamed && x.created_in.as_deref() == Some(t.box_id.as_str()) && !x.deps.is_empty() {
-                got.extend(x.deps.clone());
-            } else {
-                got.insert(d);
-            }
-        }
+        let mut got = self.returned(&frame, &t.box_id);
         got.extend(&frame.delivered);
         self.exchange(&format!("actor:{actor}"), &t.box_id, given, got);
     }
@@ -3713,6 +3788,8 @@ impl Model {
         for mut same in sets.into_values() {
             same.sort_unstable();
             same.dedup();
+            // An output field comes first, so it keeps the plain name (Rule 2.13).
+            same.sort_by_key(|d| !self.data[*d].output);
             // Twins take one number: the order their first member was made. A set of
             // twins only is not numbered at all.
             let distinct: HashSet<_> = same.iter().map(|d| twin(*d).ok_or(*d)).collect();

@@ -1,0 +1,1 @@
+{ "extends": "../../_stubs/tsconfig.base.json", "compilerOptions": { "paths": { "@acme/crm": ["./src/packages/crm/src/index.ts"] } }, "files": ["../../_stubs/server.d.ts"], "include": ["src"] }

@@ -1,0 +1,4 @@
+[[exchange]]
+module = "@acme/crm"
+function = "Providers.hubspot.*"
+actor = "HubSpot"
