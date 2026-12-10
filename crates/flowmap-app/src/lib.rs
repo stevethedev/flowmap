@@ -331,8 +331,14 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
     let Ok(mut watcher) = notify::recommended_watcher(handler) else {
         return;
     };
-    for dir in dirs {
-        let _ = watcher.watch(&dir, notify::RecursiveMode::NonRecursive);
+    // All at once: on macOS each single `watch` stops and restarts the FSEvents stream
+    // with every path so far, which took seconds on a project of 450 folders.
+    {
+        let mut paths = watcher.paths_mut();
+        for dir in &dirs {
+            let _ = paths.add(dir, notify::RecursiveMode::NonRecursive);
+        }
+        let _ = paths.commit();
     }
     // Replacing the watcher drops the old one, whose channel then closes its thread.
     *state.watcher.lock().unwrap() = Some(watcher);

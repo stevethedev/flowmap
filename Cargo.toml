@@ -21,3 +21,12 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The analyzer is slow unoptimized (about 5x on a 3,000-file repo), and `tauri dev`
+# builds debug: optimize it and its dependencies even there. The app shell stays quick to
+# rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.flowmap-core]
+opt-level = 2
