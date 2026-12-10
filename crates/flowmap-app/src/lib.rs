@@ -38,6 +38,10 @@ struct App {
     /// The Tier 2 compiler, kept between re-analyses and told which files changed, so a
     /// save does not start it again (design: Performance targets).
     compiler: Mutex<Option<Compiler>>,
+    /// The folder open now, with or without use cases, for suggesting them.
+    root: Mutex<Option<PathBuf>>,
+    /// The use cases suggested for it last, by id.
+    suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
 }
 
 struct Compiler {
@@ -113,6 +117,8 @@ fn tsc(app: &AppHandle) -> Option<PathBuf> {
 
 fn opened(state: &App, root: &std::path::Path) -> Opened {
     *state.analysis.lock().unwrap() = None;
+    *state.root.lock().unwrap() = root.canonicalize().ok();
+    state.suggestions.lock().unwrap().clear();
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
@@ -702,6 +708,85 @@ fn rename(state: State<'_, App>, open: Vec<String>, datum: String, name: String)
     })
 }
 
+/// A use case the code seems to have (spec: Rule 6.13), for the webview to offer.
+#[derive(Serialize, ts_rs::TS)]
+struct SuggestedUseCase {
+    id: String,
+    title: String,
+    entry: String,
+    actor: String,
+    site: Option<String>,
+    /// `file:line` of what was found.
+    at: String,
+}
+
+/// Finds use cases in the open folder by reading its code. Nothing is run or analyzed.
+#[tauri::command]
+async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> {
+    let root = state
+        .root
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("no folder is open")?;
+    let found = tauri::async_runtime::spawn_blocking(move || flowmap_core::suggest::suggest(&root))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let known: BTreeSet<String> = state
+        .project
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| {
+            p.cases
+                .values()
+                .map(|c| format!("{}|{:?}", c.entry.entry, c.entry.site))
+                .collect()
+        })
+        .unwrap_or_default();
+    let found: Vec<_> = found
+        .into_iter()
+        .filter(|s| !known.contains(&format!("{}|{:?}", s.entry.entry, s.entry.site)))
+        .collect();
+    let out = found
+        .iter()
+        .map(|s| SuggestedUseCase {
+            id: s.id.clone(),
+            title: s.title.clone(),
+            entry: s.entry.entry.clone(),
+            actor: s.entry.actor.clone(),
+            site: s.entry.site.clone(),
+            at: s.at.clone(),
+        })
+        .collect();
+    *state.suggestions.lock().unwrap() = found;
+    Ok(out)
+}
+
+/// Adds a suggested use case to `.flowmap/use-cases.toml`, by id, and opens the project
+/// again with it.
+#[tauri::command]
+fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
+    let root = state
+        .root
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("no folder is open")?;
+    let s = state
+        .suggestions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+        .ok_or("no such suggestion")?;
+    project::append_use_case(&root, &s.id, &s.to_toml(".")).map_err(|e| e.to_string())?;
+    let o = opened(&state, &root);
+    Ok(o)
+}
+
 /// What a datum is made from and what it becomes, in the current view.
 #[tauri::command]
 fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<DatumPath> {
@@ -732,7 +817,9 @@ pub fn run() {
             save_view,
             export_view,
             datum_path,
-            rename
+            rename,
+            suggest_use_cases,
+            add_use_case
         ])
         .run(tauri::generate_context!())
         .expect("error while running Flowmap");
@@ -763,6 +850,7 @@ mod bindings {
             Analyzed::decl(&cfg),
             Shown::decl(&cfg),
             Renamed::decl(&cfg),
+            SuggestedUseCase::decl(&cfg),
             Updated::decl(&cfg),
             flowmap_core::diagnostics::Diagnostics::decl(&cfg),
             flowmap_core::diagnostics::Broken::decl(&cfg),

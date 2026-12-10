@@ -65,6 +65,12 @@ export type Shown = { open: Array<string>, view: View, };
 
 export type Renamed = { shown: Shown, label: string | null, };
 
+export type SuggestedUseCase = { id: string, title: string, entry: string, actor: string, site: string | null, 
+/**
+ * `file:line` of what was found.
+ */
+at: string, };
+
 export type Updated = { tier: number, millis: number, 
 /**
  * Why the re-analysis failed; the previous analysis stays on screen.

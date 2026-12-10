@@ -180,3 +180,17 @@ aside p { margin: 6px 0; }
 .rename input:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 .rename .row { display: flex; gap: 6px; flex-wrap: wrap; }
 .rename .error { color: var(--red); font-size: 12px; margin: 0; }
+
+/* Finding use cases (Rule 6.13) */
+.suggest .filter { display: block; }
+.suggest label.filter { font-size: 12px; color: var(--mute); margin-top: 8px; }
+.suggest input.filter { width: 100%; font: 13px var(--mono); padding: 4px 6px; border: 1px solid var(--edge); border-radius: 4px; background: var(--bg); color: var(--ink); margin-bottom: 8px; }
+.suggest input.filter:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.suggest h3 small { color: var(--mute); font-weight: normal; }
+.suggest .error { color: var(--red); font-size: 12px; }
+.suggestions { list-style: none; padding: 0; margin: 0 0 12px; }
+.suggestions li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+.suggestions .what { display: grid; flex: 1; min-width: 0; }
+.suggestions .what strong { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.suggestions .what small { color: var(--mute); font: 11px var(--mono); overflow-wrap: anywhere; }
+.suggestions .act.small { margin-left: 0; }

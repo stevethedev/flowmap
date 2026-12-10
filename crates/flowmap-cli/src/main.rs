@@ -3,6 +3,7 @@
 //!   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
 //!                  [--open <box-id>]... [--format mermaid|markdown|json]
 //!                                         print the view with these boxes open (JSON by default)
+//!   flowmap suggest <src-dir>      print use cases found in the code, as use-cases.toml tables
 //!   flowmap check-trace <file>     validate a trace and report whether it is canonical
 //!   flowmap fmt-trace <file>       print a trace in canonical form
 
@@ -15,6 +16,7 @@ const USAGE: &str = "usage:
   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
                   [--tsconfig <tsconfig.json>] [--tsc <path>] [--catalog <catalog.toml>] [--names <names.toml>]
                   [--open <box-id>]... [--format mermaid|markdown|json]
+  flowmap suggest <src-dir>
   flowmap check-trace <file>
   flowmap fmt-trace <file>
 
@@ -34,6 +36,15 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     match cmd.as_str() {
+        "suggest" => {
+            let src = rest.first().ok_or(USAGE)?;
+            let found = flowmap_core::suggest::suggest(std::path::Path::new(src))
+                .map_err(|e| e.to_string())?;
+            for s in found {
+                println!("# {}\n{}", s.at, s.to_toml("."));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         "analyze" => {
             let mut src = None;
             let mut entry = None;

@@ -30,7 +30,17 @@ import {
   type Changes,
   type Placed,
 } from "./layout";
-import type { Analyzed, DatumPath, Diagnostics, Exchange, Note, Opened, View, VisibleBox } from "./types";
+import type {
+  Analyzed,
+  DatumPath,
+  Diagnostics,
+  Exchange,
+  Note,
+  Opened,
+  SuggestedUseCase,
+  View,
+  VisibleBox,
+} from "./types";
 
 const MIN_READABLE = 0.5;
 
@@ -379,6 +389,97 @@ function Outline({
 }
 
 /** What the run says about itself (design: Edge cases, "Trust"). */
+/** Use cases the code seems to have, to add to .flowmap/use-cases.toml (spec: Rule 6.13). */
+function SuggestionsPanel({
+  found,
+  onAdd,
+  onClose,
+}: {
+  found: SuggestedUseCase[] | null;
+  onAdd: (id: string) => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const [filter, setFilter] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [adding, setAdding] = useState<string | null>(null);
+  const shown = (found ?? []).filter((s) =>
+    `${s.title} ${s.entry} ${s.actor}`.toLowerCase().includes(filter.trim().toLowerCase()),
+  );
+  const groups: [string, SuggestedUseCase[]][] = [
+    ["Routes", shown.filter((s) => s.actor === "Client")],
+    ["Queue stages", shown.filter((s) => s.actor === "Queue")],
+  ];
+  return (
+    <aside className="suggest" aria-label="Find use cases">
+      <h2>Find use cases</h2>
+      <p className="kind">
+        Read from the code; nothing runs. Adding one writes it to <code>.flowmap/use-cases.toml</code> and opens it.
+      </p>
+      <p>
+        <button className="act ghost" onClick={onClose}>
+          Back to the inspector
+        </button>
+      </p>
+      {found === null ? (
+        <p className="kind" role="status">
+          Reading the code…
+        </p>
+      ) : found.length === 0 ? (
+        <p className="kind">No routes or queue stages found. A use case can still be added by hand.</p>
+      ) : (
+        <>
+          <label className="filter" htmlFor="suggest-filter">
+            Filter
+          </label>
+          <input
+            id="suggest-filter"
+            className="filter"
+            value={filter}
+            spellCheck={false}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+          {groups
+            .filter(([, xs]) => xs.length > 0)
+            .map(([name, xs]) => (
+              <section key={name}>
+                <h3>
+                  {name} <small>{xs.length}</small>
+                </h3>
+                <ul className="suggestions">
+                  {xs.map((s) => (
+                    <li key={s.id}>
+                      <div className="what">
+                        <strong>{s.title}</strong>
+                        <small>{s.at}</small>
+                      </div>
+                      <button
+                        className="act small"
+                        disabled={adding !== null}
+                        aria-label={`Add ${s.title}`}
+                        onClick={async () => {
+                          setAdding(s.id);
+                          setError(await onAdd(s.id));
+                          setAdding(null);
+                        }}
+                      >
+                        {adding === s.id ? "Adding…" : "Add"}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))}
+        </>
+      )}
+    </aside>
+  );
+}
+
 function DiagnosticsPanel({
   diag,
   view,
@@ -692,6 +793,8 @@ function Diagram() {
   const [diag, setDiag] = useState<Diagnostics | null>(null);
   const [stale, setStale] = useState<string | null>(null);
   const [showDiag, setShowDiag] = useState(false);
+  const [suggested, setSuggested] = useState<SuggestedUseCase[] | null>(null);
+  const [showSuggest, setShowSuggest] = useState(false);
   const [mode, setMode] = useState<"diagram" | "outline">("diagram");
   const [changed, setChanged] = useState<Changes | null>(null);
   const changedTimer = useRef<number | undefined>(undefined);
@@ -972,6 +1075,32 @@ function Diagram() {
   // Named, so a use case can find it by name: `site = "App.tsx:openFolder"`.
   const openFolder = () => backend.openProject().then(opened, fail);
 
+  const findUseCases = useCallback(async () => {
+    setShowSuggest(true);
+    setShowDiag(false);
+    setSuggested(null);
+    try {
+      setSuggested(await backend.suggestUseCases());
+    } catch (e) {
+      setShowSuggest(false);
+      fail(e);
+    }
+  }, []);
+  const addUseCase = useCallback(
+    async (id: string) => {
+      try {
+        const p = await backend.addUseCase(id);
+        setShowSuggest(false);
+        setProject(p);
+        setStatus(p.problem ?? "");
+        if (p.cases.some((c) => c.id === id)) void runCase(id);
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [runCase],
+  );
   const path = sel?.kind === "box" ? crumbs(sel.id, boxOf) : [];
 
   return (
@@ -1003,6 +1132,11 @@ function Diagram() {
             <option value="svg">SVG image</option>
             <option value="json">JSON</option>
           </select>
+        )}
+        {project && (
+          <button className="act ghost" disabled={busy} onClick={() => void findUseCases()}>
+            Find use cases
+          </button>
         )}
         <button className="act" disabled={busy} onClick={openFolder}>
           Open folder…
@@ -1076,7 +1210,12 @@ function Diagram() {
                   <h2>No use cases here</h2>
                   <p>{project.problem}.</p>
                   <p>
-                    Add <code>.flowmap/use-cases.toml</code> with one table per use case: <code>source</code>,{" "}
+                    <button className="act" onClick={() => void findUseCases()}>
+                      Find use cases in the code
+                    </button>
+                  </p>
+                  <p>
+                    Or add <code>.flowmap/use-cases.toml</code> with one table per use case: <code>source</code>,{" "}
                     <code>tsconfig</code>, <code>entry</code>, <code>actor</code>, and optionally <code>event</code>{" "}
                     and <code>site</code>.
                   </p>
@@ -1090,7 +1229,9 @@ function Diagram() {
             </div>
           )}
         </div>
-        {showDiag && diag ? (
+        {showSuggest ? (
+          <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={() => setShowSuggest(false)} />
+        ) : showDiag && diag ? (
           <DiagnosticsPanel diag={diag} view={view} stale={stale} onClose={() => setShowDiag(false)} />
         ) : view ? (
           <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />

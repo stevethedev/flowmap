@@ -1,6 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { Analyzed, DatumPath, LabelAt, Opened, Placed, Renamed, SavedView, Shown, Updated } from "./types";
+import type {
+  Analyzed,
+  DatumPath,
+  LabelAt,
+  Opened,
+  Placed,
+  Renamed,
+  SavedView,
+  Shown,
+  SuggestedUseCase,
+  Updated,
+} from "./types";
 
 // Every command takes ids, never paths (design: Security).
 export const backend = {
@@ -13,6 +24,10 @@ export const backend = {
   /** Names a datum on every line; an empty name gives back the code's name (Rule 2.11). */
   rename: (open: string[], datum: string, name: string) =>
     invoke<Renamed>("rename", { open, datum, name }),
+  /** Use cases the open folder's code seems to have; reads the code, runs nothing. */
+  suggestUseCases: () => invoke<SuggestedUseCase[]>("suggest_use_cases"),
+  /** Appends a suggested use case to .flowmap/use-cases.toml and reopens the project. */
+  addUseCase: (id: string) => invoke<Opened>("add_use_case", { id }),
   refresh: (open: string[]) => invoke<Shown>("refresh", { open }),
   saveView: (view: SavedView) => invoke<void>("save_view", { view }),
   /** Asks where to save, in Rust; resolves to the file's name, or null if cancelled. */

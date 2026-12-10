@@ -111,6 +111,49 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
         .map_err(|e| ProjectError::Io(e.to_string()))
 }
 
+/// Adds a use case table to `use-cases.toml`, creating `.flowmap/` and the file if needed.
+/// The new table goes after what is there, so the person's comments and order stay; the
+/// file is written through a temporary file and a rename. `.flowmap` may not be a link.
+pub fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), ProjectError> {
+    let root = root
+        .canonicalize()
+        .map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
+    let dir = root.join(".flowmap");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(ProjectError::Config(
+                ".flowmap: must be a plain folder".into(),
+            ));
+        }
+        Err(_) => {
+            std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?
+        }
+    }
+    let path = root.join(CONFIG);
+    let mut text = read_config(&path)?.unwrap_or_default();
+    if !text.is_empty() {
+        let existing: toml::Table =
+            toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+        if existing.contains_key(id) {
+            return Err(ProjectError::Config(format!(
+                "{CONFIG}: `{id}` is already a use case"
+            )));
+        }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+    } else {
+        text.push_str(&format!("version = {FORMAT}\n\n"));
+    }
+    text.push_str(table);
+    // What is written must still read back.
+    toml::from_str::<toml::Table>(&text)
+        .map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CONFIG}: {e}")))
+}
+
 /// Reads `names.toml`: an optional `version`, then a table of names per use case.
 fn read_names(text: &str) -> Result<BTreeMap<String, Names>, ProjectError> {
     let bad = |e: String| ProjectError::Config(format!("{NAMES}: {e}"));
@@ -290,6 +333,26 @@ mod tests {
 
         let (dir, p) = project("[x]\nsource = \"..\"\nentry = \"a.ts#f\"\nactor = \"Host\"\n");
         assert!(matches!(p, Err(ProjectError::Outside(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_suggested_use_case_is_appended_and_read() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("flowmap-app-append-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let table = "[stage]\nsource = \"src\"\nentry = \"a.ts#S.handle\"\nactor = \"Queue\"\n";
+        append_use_case(&dir, "stage", table).unwrap();
+        let p = Project::open(&dir).unwrap();
+        assert_eq!(p.cases["stage"].entry.actor, "Queue");
+        // A second table keeps the first, and the same id twice is refused.
+        let more = "[route]\nsource = \"src\"\nentry = \"r.ts#routes\"\nactor = \"Client\"\nsite = \"r.ts:/x\"\n";
+        append_use_case(&dir, "route", more).unwrap();
+        assert_eq!(Project::open(&dir).unwrap().cases.len(), 2);
+        assert!(append_use_case(&dir, "route", more).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

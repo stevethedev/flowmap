@@ -90,6 +90,33 @@ fn ann_ty(a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Ty {
         .unwrap_or_default()
 }
 
+/// A literal's source text as the trace can hold it (Rule 2.4): a `"…"` string as written,
+/// unless a quote inside it would end it early; otherwise quotes become `'` and braces become
+/// parentheses, so `/[",\r\n]/u` reads `/[',\r\n]/u` and the line still parses.
+fn safe_literal(text: &str) -> String {
+    let inner_ok = text.len() >= 2
+        && text.starts_with('"')
+        && text.ends_with('"')
+        && !text[1..text.len() - 1].contains('"');
+    if inner_ok {
+        return text.replace('\n', " ");
+    }
+    text.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '{' => '(',
+            '}' => ')',
+            '\n' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// A property key's name, for other stages.
+pub(crate) fn key_text(k: &PropertyKey) -> Option<String> {
+    key_name(k)
+}
+
 fn key_name(k: &PropertyKey) -> Option<String> {
     match k {
         PropertyKey::StaticIdentifier(i) => Some(i.name.to_string()),
@@ -331,6 +358,8 @@ struct Run<'w, 'a> {
     site_handler: bool,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
+    /// The keys of the calls being evaluated, innermost last, for naming handlers.
+    call_keys: Vec<Option<String>>,
     /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
     param_types: HashMap<usize, (String, Vec<String>)>,
     /// Results of sink calls, which the use case's actor does not get back.
@@ -436,6 +465,7 @@ pub fn run<'w>(
         call_at: None,
         site_handler: entry.event.is_none() && entry.site.is_some(),
         entry_actor: entry.actor.clone(),
+        call_keys: Vec::new(),
         param_types: HashMap::new(),
         sink_results: BTreeSet::new(),
         resolved: Vec::new(),
@@ -1536,9 +1566,17 @@ impl<'a> Run<'_, 'a> {
         // An entry whose site is a function made on that line, with no event: the function
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
         // (Rule 6.10).
+        // A site names it by line, or by the key of the call it is handed to, which does not
+        // move when lines above it change: `enrichment-queue.ts:SUBMIT_ROUTE`.
+        let by_key = self
+            .call_keys
+            .last()
+            .cloned()
+            .flatten()
+            .map(|k| format!("{}:{k}", self.ws.files[frame.file].rel));
         if self.site_handler
             && let Some(s) = &self.site
-            && self.line_of(frame.file, def.span_start()) == *s
+            && (self.line_of(frame.file, def.span_start()) == *s || by_key.as_deref() == Some(s))
             && self.handler_sites.insert(s.clone())
         {
             self.handlers.push(Handler {
@@ -2735,7 +2773,51 @@ impl<'a> Run<'_, 'a> {
         return Val::one(r);
     }
 
+    /// A call's key for naming the handlers it is handed, read from the code: its first
+    /// argument when that is a name or a string (`app.get("/x", h)`), or the `url` or `path`
+    /// of an object argument (`f.route({ url: SUBMIT_ROUTE, handler })`) (Rule 6.10).
+    fn call_key(&self, frame: &Frame, c: &CallExpression) -> Option<String> {
+        let text = |e: &Expression| -> Option<String> {
+            match e.without_parentheses() {
+                Expression::StringLiteral(sl) => sl.value.as_str().map(str::to_string),
+                Expression::Identifier(id) => Some(id.name.to_string()),
+                Expression::StaticMemberExpression(m) => {
+                    let sp = m.span;
+                    self.ws.files[frame.file]
+                        .text
+                        .get(sp.start as usize..sp.end as usize)
+                        .map(str::to_string)
+                }
+                _ => None,
+            }
+        };
+        let first = c.arguments.first()?.as_expression()?;
+        if let Expression::ObjectExpression(o) = first.without_parentheses() {
+            return o.properties.iter().find_map(|p| match p {
+                ObjectPropertyKind::ObjectProperty(p)
+                    if matches!(key_name(&p.key).as_deref(), Some("url" | "path")) =>
+                {
+                    text(&p.value)
+                }
+                _ => None,
+            });
+        }
+        text(first).filter(|k| !k.is_empty() && !k.contains(char::is_whitespace))
+    }
+
     fn call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
+        let key = if self.site_handler {
+            self.call_key(frame, c)
+        } else {
+            None
+        };
+        self.call_keys.push(key);
+        let v = self.call_inner(frame, c);
+        self.call_keys.pop();
+        v
+    }
+
+    fn call_inner(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         let at = Some((frame.file, c.span.start));
         if let Some(hook) = self.hook_name(frame, &c.callee) {
             let args = self.eval_args(frame, &c.arguments);
@@ -3641,7 +3723,7 @@ impl Model {
         datum
             .name
             .clone()
-            .or_else(|| datum.literal.clone())
+            .or_else(|| datum.literal.as_deref().map(safe_literal))
             .or_else(|| datum.hint.clone())
             .unwrap_or_else(|| "_".into())
     }

@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod diagnostics;
 pub mod export;
 pub mod flow;
+pub mod suggest;
 pub mod trace;
 pub mod tsgo;
 pub mod view;
@@ -116,7 +117,7 @@ impl fmt::Display for AnalyzeError {
             AnalyzeError::BadEntry(p, e) => write!(f, "{}: bad entry.json: {e}", p.display()),
             AnalyzeError::EntryNotFound(e) => write!(f, "entry `{e}` not found"),
             AnalyzeError::SiteNotFound(s) => {
-                write!(f, "no event handler at site `{s}`: has the code moved?")
+                write!(f, "no handler at site `{s}`: has the code moved?")
             }
             AnalyzeError::NotImplemented(stage) => write!(f, "not implemented yet: {stage}"),
             AnalyzeError::Tier2(e) => write!(f, "Tier 2 unavailable: {e}"),

@@ -14,6 +14,7 @@ export type {
   Renamed,
   SavedView,
   Shown,
+  SuggestedUseCase,
   Updated,
   UseCaseSummary,
   Verb,

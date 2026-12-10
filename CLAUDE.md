@@ -136,6 +136,11 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    config clients), workspace types are named by package for the catalog (`@outreach/crm` Providers), and
    output fields (Rule 2.13): a key with different values across returns is one datum for the actor
    (actors/crm-delivery).
+   Finding use cases (Rule 6.13): `flowmap_core::suggest` reads the code for route registrations (Client,
+   site `file:KEY`) and queue stages (`handle(job)`, Queue), skipping tests; `flowmap suggest <src>` prints
+   them; the app's "Find use cases" lists them and Add appends to `.flowmap/use-cases.toml` (atomic, creating
+   `.flowmap/` if needed). Sites can name a handler by the key of the call it is handed to. Every suggestion on
+   change-outreach (161) analyzes; that run found literals the trace couldn't hold (identity/odd-literals).
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;
