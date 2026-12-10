@@ -110,6 +110,12 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    `@calcom/prisma`'s PrismaClient. It added Rules 1.14 (workspace packages by `package.json` name), 1.15 (written
    types, field types, catalog lookups by type with `*`, optional chaining), 2.10, 3.8 (constructor writes are
    initialization) and 8.8 (requests to actors are outputs). `gaps-only none` allows no gap.
+   change-outreach trial (the user's own repo, private: not vendored, no acceptance test): Petition enrichment,
+   `PetitionEnrichmentStage.handle`, Tier 1, about 0.5 s over 3,240 files; reaches OpenAI and the Database. It
+   added `export default` as an export, package entries from `package.json` (`dist/` read as `src/`), Rules 1.16
+   (injected objects: a field's one `new` class or its written type), 1.17 (functions handed to unseen callees
+   run), 1.18 (array destructuring, `Promise.all`) and 6.9 (tagged templates are calls). Fixture
+   `exchanges/injected-clients` carries them. The repo is read only; nothing from it runs.
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;

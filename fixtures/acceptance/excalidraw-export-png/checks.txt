@@ -26,9 +26,12 @@ line exchange actor:User -> components/ImageExportDialog.tsx#ImageExportModal : 
 edge components/ImageExportDialog.tsx#ImageExportModal -> data/index.ts#prepareElementsForExport
 line exchange components/ImageExportDialog.tsx#ImageExportModal -> components/App.tsx#App.onExportImage : {EXPORT_IMAGE_TYPES.png, exportedElements, exportingFrame} -> {blob, blob#2}
 line exchange components/App.tsx#App.onExportImage -> components/App.tsx#App.getName : ∅ -> {name#3}
-# this.renderEnvironment is a getter (Rule 1.11): it runs, and reads store App.host.
-line exchange components/App.tsx#App.onExportImage -> components/App.tsx#App.renderEnvironment : ∅ -> {renderEnvironment}
-line exchange components/App.tsx#App.onExportImage -> data/index.ts#exportCanvas : {EXPORT_IMAGE_TYPES.png, exportedElements, exportingFrame, files, fontResolvers, name#3, renderEnvironment, state} -> {blob, blob#2, fileHandle}
+# this.renderEnvironment is a getter (Rule 1.11): it runs, and runs AppHost's getter in
+# turn, since the field host holds `new AppHost(this)`. That getter answers the host's
+# props.renderEnvironment or the one it keeps in _renderEnvironment.
+line exchange components/App.tsx#App.onExportImage -> components/App.tsx#App.renderEnvironment : ∅ -> {_renderEnvironment, renderEnvironment}
+line exchange components/App.tsx#App.renderEnvironment -> components/App.host.ts#AppHost.renderEnvironment : ∅ -> {_renderEnvironment, renderEnvironment}
+line exchange components/App.tsx#App.onExportImage -> data/index.ts#exportCanvas : {EXPORT_IMAGE_TYPES.png, _renderEnvironment, exportedElements, exportingFrame, files, fontResolvers, name#3, renderEnvironment, state} -> {blob, blob#2, fileHandle}
 line exchange data/index.ts#exportCanvas -> scene/export.ts#exportScene : {config#2, data, type} -> {canvas}
 line exchange scene/export.ts#exportScene -> scene/export.ts#exportToCanvas : {config#3, data#2, type} -> {canvas}
 line part exportedElements of data
@@ -55,5 +58,7 @@ no-line annotate components/App.tsx#App.onExportImage : updates {frameRendering}
 # Rule 7.6: App's props are given by the Host at render, not a store
 line exchange actor:Host -> components/App.tsx#App.getName : {name#2} -> ∅
 forbid App.props
-# Check 3: balance holds everywhere; the one gap is a real computed call
-gaps-only dynamic-dispatch data/restore.ts:1321
+# Check 3: balance holds everywhere; the gaps are real: a computed call, and in the font
+# cache (reached through this.fonts, a field of class Fonts) a queued resolve function and
+# a FontResolver parameter, both called without the walk seeing which function they are.
+gaps-only dynamic-dispatch data/restore.ts:1321, unresolved-call fonts/FontsCache.ts:100, unresolved-call fonts/FontsCache.ts:121

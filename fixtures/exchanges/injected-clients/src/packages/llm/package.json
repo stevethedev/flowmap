@@ -1,0 +1,1 @@
+{ "name": "@acme/llm", "exports": { ".": "./dist/index.js" } }

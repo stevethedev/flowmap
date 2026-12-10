@@ -42,6 +42,8 @@ struct Ty {
     /// A type the file names but does not declare: its module (`""` for a global) and
     /// name, for the catalog (Rule 1.15).
     named: Option<(String, String)>,
+    /// The workspace class the written type names, for its methods (Rule 1.15).
+    class: Option<(usize, String)>,
 }
 
 fn ty_of(t: &TSType) -> Ty {
@@ -1020,6 +1022,9 @@ impl<'a> Run<'_, 'a> {
                             if self.data[d].ty.named.is_none() {
                                 self.data[d].ty.named.clone_from(&ty.named);
                             }
+                            if self.data[d].ty.class.is_none() {
+                                self.data[d].ty.class.clone_from(&ty.class);
+                            }
                         }
                     }
                     Val::Group(items, ..) if kind == Bind::Param => {
@@ -1048,7 +1053,19 @@ impl<'a> Run<'_, 'a> {
                             .map(|(_, iv)| iv.clone())
                             .unwrap_or(Val::Unknown),
                         Val::Data(ds) => {
-                            Val::Data(ds.iter().map(|p| self.part(*p, &k, false, &mty)).collect())
+                            let mut parts = BTreeSet::new();
+                            for p in ds {
+                                let part = self.part(*p, &k, false, &mty);
+                                // `send({ openai }: Providers)` given a ProvidersContainer:
+                                // openai is that class's field, and holds its class.
+                                if self.data[part].class.is_none()
+                                    && let Some((cf, c)) = self.data[*p].class.clone()
+                                {
+                                    self.data[part].class = self.field_class(cf, &c, &k);
+                                }
+                                parts.insert(part);
+                            }
+                            Val::Data(parts)
                         }
                         Val::Module(f) => self.export(*f, &k),
                         _ => Val::Unknown,
@@ -1057,7 +1074,24 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             BindingPattern::AssignmentPattern(a) => self.bind_pattern(frame, &a.left, v, ty, kind),
-            BindingPattern::ArrayPattern(_) => {}
+            // `const [a, b] = pair`: each element is a part of its parent (Rule 4.4); from
+            // `Promise.all([…])`, each is that element's own value.
+            BindingPattern::ArrayPattern(arr) => {
+                for (i, el) in arr.elements.iter().enumerate() {
+                    let Some(el) = el else { continue };
+                    let sub = match &v {
+                        Val::Group(items, ..) => items
+                            .iter()
+                            .find(|(ik, _)| *ik == i.to_string())
+                            .map_or(Val::Unknown, |(_, iv)| iv.clone()),
+                        other => other.clone(),
+                    };
+                    self.bind_pattern(frame, el, sub, &Ty::default(), kind);
+                }
+                if let Some(rest) = &arr.rest {
+                    self.bind_pattern(frame, &rest.argument, v.clone(), &Ty::default(), kind);
+                }
+            }
         }
     }
 
@@ -1325,7 +1359,11 @@ impl<'a> Run<'_, 'a> {
                 Some(init) => self.eval(frame, init),
                 None => Val::Unknown,
             };
-            let val = self.materialize(frame, val);
+            // `const [a, b] = await Promise.all([…])` takes the elements apart unmade.
+            let val = match (&d.id, &val) {
+                (BindingPattern::ArrayPattern(_), Val::Group(..)) => val,
+                _ => self.materialize(frame, val),
+            };
             let ty = self.ann_ty_in(frame.file, &d.type_annotation);
             self.bind_pattern(frame, &d.id, val, &ty, Bind::Var);
         }
@@ -1528,12 +1566,18 @@ impl<'a> Run<'_, 'a> {
                 self.field_functions(frame, e)
             }
             Expression::PrivateFieldExpression(_) => match self.store_chain(frame, e) {
-                Some(chain) => self.store_read(frame, &chain, None),
+                Some(chain) => {
+                    let v = self.store_read(frame, &chain, None);
+                    self.tag_field_class(frame, e, &v);
+                    v
+                }
                 None => Val::Unknown,
             },
             Expression::StaticMemberExpression(_) if self.store_chain(frame, e).is_some() => {
                 let chain = self.store_chain(frame, e).unwrap_or_default();
-                self.store_read(frame, &chain, None)
+                let v = self.store_read(frame, &chain, None);
+                self.tag_field_class(frame, e, &v);
+                v
             }
             Expression::StaticMemberExpression(m) => match self.eval(frame, &m.object) {
                 // A member of something unknown that Tier 2 types as a literal is that
@@ -1721,6 +1765,20 @@ impl<'a> Run<'_, 'a> {
                 last
             }
             Expression::AssignmentExpression(a) => self.assign(frame, a),
+            // ``client.$executeRaw`UPDATE … ${patch}` ``: a call given the template's values.
+            Expression::TaggedTemplateExpression(t) => {
+                let args: Vec<Val> = t
+                    .quasi
+                    .expressions
+                    .iter()
+                    .map(|x| self.eval(frame, x))
+                    .collect();
+                if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
+                    return self.ask_actor(frame, &actor, &function, args, t.span.start);
+                }
+                let deps = args.iter().flat_map(Val::data).collect();
+                Val::one(self.fresh(frame, t.span.start, deps))
+            }
             // `res?.setHeader(…)`, `req?.cookies?.uid`: read as the plain call or access.
             Expression::ChainExpression(ch) => match &ch.expression {
                 ChainElement::CallExpression(c) => self.call(frame, c),
@@ -2004,14 +2062,29 @@ impl<'a> Run<'_, 'a> {
         {
             return Some((module.clone(), format!("{class}.{m}")));
         }
-        // `this.prismaClient.selectedSlots.findFirst(…)`: the field's written type.
-        if let Expression::ThisExpression(_) = e
-            && let Some((field, rest)) = path.split_last()
+        // `this.prismaClient.selectedSlots.findFirst(…)`, `this.#client.responses.create(…)`:
+        // the field's written type.
+        let private = match e {
+            Expression::PrivateFieldExpression(p)
+                if matches!(p.object, Expression::ThisExpression(_)) =>
+            {
+                Some(format!("#{}", p.field.name))
+            }
+            _ => None,
+        };
+        let this_field: Option<(String, &[&str])> = match (&private, e) {
+            (Some(f), _) => Some((f.clone(), path.as_slice())),
+            (None, Expression::ThisExpression(_)) => {
+                path.split_last().map(|(f, rest)| ((*f).to_string(), rest))
+            }
+            _ => None,
+        };
+        if let Some((field, rest)) = this_field
             && let Some(class) = &frame.class
             && let Some(t) = file
                 .classes
                 .get(class)
-                .and_then(|c| c.field_types.get(*field))
+                .and_then(|c| c.field_types.get(&field))
         {
             let module = file
                 .imports
@@ -2143,6 +2216,7 @@ impl<'a> Run<'_, 'a> {
                                 .unwrap_or_default(),
                             name.to_string(),
                         )),
+                        class: self.ws.resolve_class(file, name),
                         ..Ty::default()
                     },
                 }
@@ -2150,6 +2224,7 @@ impl<'a> Run<'_, 'a> {
             TSType::TSUnionType(u) => {
                 let mut out = Ty::default();
                 let mut named = Vec::new();
+                let mut classes = Vec::new();
                 for m in &u.types {
                     match m {
                         TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_) => {
@@ -2159,11 +2234,15 @@ impl<'a> Run<'_, 'a> {
                             let inner = self.ty_in(file, other, depth);
                             out.members.extend(inner.members);
                             named.extend(inner.named);
+                            classes.extend(inner.class);
                         }
                     }
                 }
                 if named.len() == 1 {
                     out.named = named.pop();
+                }
+                if classes.len() == 1 {
+                    out.class = classes.pop();
                 }
                 out
             }
@@ -2185,10 +2264,57 @@ impl<'a> Run<'_, 'a> {
                     .then_some((frame.file, class))
             }
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
-                Some(Val::Data(ds)) => ds.iter().find_map(|d| self.data[*d].class.clone()),
+                Some(Val::Data(ds)) => ds
+                    .iter()
+                    .find_map(|d| self.data[*d].class.clone())
+                    .or_else(|| ds.iter().find_map(|d| self.data[*d].ty.class.clone())),
                 _ => None,
             },
+            // `this.#llmClient`, `providers.openai`: the class the field holds.
+            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_) => {
+                let (obj, field) = member_of(e)?;
+                let (cf, class) = self.class_of(frame, obj)?;
+                self.field_class(cf, &class, &field)
+            }
             _ => None,
+        }
+    }
+
+    /// The workspace class a field holds: the one class the code puts in it with `new`, or
+    /// the class its written type names.
+    /// A field given `new` and something else (`router ?? new Simple()`) holds no one class:
+    /// the call goes through every value, with a gap (Rule 1.11).
+    fn field_class(&self, cf: usize, class: &str, field: &str) -> Option<(usize, String)> {
+        let values = self.ws.field_values(cf, class, field);
+        let news: Vec<_> = values
+            .iter()
+            .filter_map(|(vf, v)| match v {
+                FieldValue::New(n) => self.ws.resolve_class(*vf, n),
+                _ => None,
+            })
+            .collect();
+        if !news.is_empty() {
+            let one = news.iter().all(|k| *k == news[0]) && news.len() == values.len();
+            return one.then(|| news[0].clone());
+        }
+        let t = self.ws.files[cf]
+            .classes
+            .get(class)?
+            .field_types
+            .get(field)?;
+        self.ws.resolve_class(cf, t)
+    }
+
+    /// A field read holds an object of the field's class, when it has one: the tag goes
+    /// with the data into the calls it is given.
+    fn tag_field_class(&mut self, frame: &Frame, e: &Expression, v: &Val) {
+        let Some(k) = self.class_of(frame, e) else {
+            return;
+        };
+        for d in v.data() {
+            if self.data[d].class.is_none() {
+                self.data[d].class = Some(k.clone());
+            }
         }
     }
 
@@ -2240,6 +2366,41 @@ impl<'a> Run<'_, 'a> {
         Val::OneOf(fns, unknown)
     }
 
+    /// An exchange with the actor that answers a call (Rule 6.7). The actor makes its
+    /// answer from what it was given: the slice keeps the request.
+    fn ask_actor(
+        &mut self,
+        frame: &mut Frame,
+        actor: &str,
+        function: &str,
+        args: Vec<Val>,
+        at: u32,
+    ) -> Val {
+        let given = self.shown_args(frame, &args);
+        let d = self.datum(self.site(frame.file, at));
+        let request: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+        self.data[d]
+            .deps
+            .extend(request.into_iter().filter(|x| *x != d));
+        self.data[d].hint.get_or_insert_with(|| {
+            format!("{}()", function.rsplit('.').next().unwrap_or(function))
+        });
+        let line = format!("actor {actor} : answers {function}");
+        if !self.actors.contains(&line) {
+            self.actors.push(line);
+        }
+        let conds = frame.conds.clone();
+        self.exchange_when(
+            &frame.box_id,
+            &format!("actor:{actor}"),
+            given,
+            BTreeSet::from([d]),
+            &conds,
+        );
+        frame.inset.insert(d);
+        Val::one(d)
+    }
+
     /// Calls each function a field may hold; a gap when it may hold others.
     fn call_one_of(
         &mut self,
@@ -2262,6 +2423,18 @@ impl<'a> Run<'_, 'a> {
             self.dispatch_gap(frame, c);
         }
         if !called {
+            // `this.#limit(() => this.#createResponse(…))`: a function handed to a callee the
+            // walk cannot see still runs, and its result is the call's (Rule 1.12).
+            let mut ran = BTreeSet::new();
+            for a in &args {
+                if let Some(t) = self.target(a.clone()) {
+                    self.call_at = Some((frame.file, c.span.start));
+                    ran.extend(self.invoke(frame, t, Vec::new()).data());
+                }
+            }
+            if !ran.is_empty() {
+                return Val::Data(ran);
+            }
             return Val::one(self.opaque(frame, c.span.start));
         }
         Val::Data(out)
@@ -2340,8 +2513,11 @@ impl<'a> Run<'_, 'a> {
         }
         // Only a field given a workspace object: `this.routes.find(…)` on an array is a
         // call outside the workspace (Rule 1.6).
+        // A `new Map()` is not a workspace object either: only classes the workspace defines.
         let values = self.ws.field_values(cf, &class, &field);
-        if !values.iter().any(|(_, v)| matches!(v, FieldValue::New(_))) {
+        if !values.iter().any(
+            |(vf, v)| matches!(v, FieldValue::New(n) if self.ws.resolve_class(*vf, n).is_some()),
+        ) {
             return None;
         }
         let args = self.eval_args(frame, &c.arguments);
@@ -2466,30 +2642,7 @@ impl<'a> Run<'_, 'a> {
         // A call an actor answers is an exchange with that actor (Rule 6.7).
         if let Some((actor, function)) = self.answering_actor(frame, &c.callee) {
             let args = self.eval_args(frame, &c.arguments);
-            let given = self.shown_args(frame, &args);
-            let d = self.datum(self.site(frame.file, c.span.start));
-            // The actor makes its answer, from what it was given: the slice keeps the request.
-            let request: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-            self.data[d]
-                .deps
-                .extend(request.into_iter().filter(|x| *x != d));
-            self.data[d].hint.get_or_insert_with(|| {
-                format!("{}()", function.rsplit('.').next().unwrap_or(&function))
-            });
-            let line = format!("actor {actor} : answers {function}");
-            if !self.actors.contains(&line) {
-                self.actors.push(line);
-            }
-            let conds = frame.conds.clone();
-            self.exchange_when(
-                &frame.box_id,
-                &format!("actor:{actor}"),
-                given,
-                BTreeSet::from([d]),
-                &conds,
-            );
-            frame.inset.insert(d);
-            return Val::one(d);
+            return self.ask_actor(frame, &actor, &function, args, c.span.start);
         }
         // A parameter given a field's functions: `onError(error, context)` (Rule 1.11).
         if let Expression::Identifier(id) = &c.callee
@@ -2585,6 +2738,22 @@ impl<'a> Run<'_, 'a> {
                 self.invoke(frame, t, args);
             }
             return Val::Unknown;
+        }
+        // `Promise.all([a(), b()])`: each element keeps its own value, for `const [x, y] = …`.
+        if let Expression::StaticMemberExpression(m) = &c.callee
+            && matches!(&m.object, Expression::Identifier(o) if o.name == "Promise")
+            && matches!(m.property.name.as_str(), "all" | "allSettled")
+            && let Some(Expression::ArrayExpression(arr)) =
+                c.arguments.first().and_then(|a| a.as_expression())
+        {
+            let mut items = Vec::new();
+            for (i, el) in arr.elements.iter().enumerate() {
+                if let Some(x) = el.as_expression() {
+                    let v = self.eval(frame, x);
+                    items.push((i.to_string(), v));
+                }
+            }
+            return Val::Group(items, frame.file, c.span.start);
         }
         if let Some(v) = self.member_call(frame, c) {
             return v;

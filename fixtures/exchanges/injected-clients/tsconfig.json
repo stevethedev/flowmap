@@ -1,0 +1,1 @@
+{ "extends": "../../_stubs/tsconfig.base.json", "compilerOptions": { "paths": { "@acme/llm": ["./src/packages/llm/src/index.ts"], "@acme/repo": ["./src/packages/repo/src/index.ts"] } }, "files": ["../../_stubs/server.d.ts", "../../_stubs/clients.d.ts"], "include": ["src"] }

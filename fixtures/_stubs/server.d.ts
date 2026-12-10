@@ -1,5 +1,6 @@
 declare module "@prisma/client" {
   export class PrismaClient {
+    $executeRaw(query: TemplateStringsArray, ...values: unknown[]): Promise<number>;
     slot: {
       findFirst(args: { where: { uid: string } }): Promise<{ uid: string } | null>;
       create(args: { data: { uid: string } }): Promise<{ uid: string }>;

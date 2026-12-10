@@ -23,6 +23,57 @@ pub struct Sources {
     /// Workspace packages: each `package.json`'s `name` and its folder, relative to the
     /// root (`""` for the root itself). Only the name is read (Rule 1.14).
     pub packages: Vec<(String, String)>,
+    /// Each package's entry files, by name: what `exports`, `module`, `main` and `types`
+    /// name, read as data, with a build folder (`dist/`) mapped to `src/` (Rule 1.14).
+    pub entries: HashMap<String, Vec<String>>,
+}
+
+/// The files a package's manifest says it starts from, relative to its folder and without
+/// extensions: the build output it names is mapped back to the source it was built from.
+fn package_entries(json: &serde_json::Value) -> Vec<String> {
+    let mut named = Vec::new();
+    let mut push = |v: Option<&serde_json::Value>| {
+        if let Some(t) = v.and_then(|v| v.as_str()) {
+            named.push(t.to_string());
+        }
+    };
+    let dot = json.get("exports").map(|e| e.get(".").unwrap_or(e));
+    match dot {
+        Some(serde_json::Value::String(_)) => push(dot),
+        Some(o @ serde_json::Value::Object(_)) => {
+            for k in ["types", "import", "default", "require"] {
+                push(o.get(k));
+            }
+        }
+        _ => {}
+    }
+    for k in ["types", "typings", "module", "main"] {
+        push(json.get(k));
+    }
+    let mut out = Vec::new();
+    for t in named {
+        let t = t.trim_start_matches("./");
+        let t = t
+            .strip_suffix(".d.ts")
+            .or_else(|| t.strip_suffix(".js"))
+            .or_else(|| t.strip_suffix(".mjs"))
+            .or_else(|| t.strip_suffix(".cjs"))
+            .unwrap_or(t);
+        if t.contains("..") {
+            continue;
+        }
+        out.push(t.to_string());
+        for build in ["dist/", "build/", "lib/", "out/"] {
+            if let Some(rest) = t.strip_prefix(build) {
+                out.push(format!("src/{rest}"));
+            }
+        }
+    }
+    out.push("src/index".to_string());
+    out.push("index".to_string());
+    let mut seen = HashSet::new();
+    out.retain(|e| seen.insert(e.clone()));
+    out
 }
 
 impl Sources {
@@ -33,6 +84,7 @@ impl Sources {
         paths.sort();
         manifests.sort();
         let mut packages = Vec::new();
+        let mut entries = HashMap::new();
         for m in manifests {
             let Ok(meta) = std::fs::symlink_metadata(&m) else {
                 continue;
@@ -54,6 +106,7 @@ impl Sources {
                 .and_then(|d| d.strip_prefix(root).ok())
                 .map(|d| d.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
+            entries.insert(name.to_string(), package_entries(&json));
             packages.push((name.to_string(), dir));
         }
         let mut rels = Vec::new();
@@ -78,6 +131,7 @@ impl Sources {
             rels,
             paths: kept,
             texts,
+            entries,
             packages,
         })
     }
@@ -226,6 +280,7 @@ pub struct Workspace<'a> {
 pub struct Lookup {
     files: HashMap<String, usize>,
     packages: Vec<(String, String)>,
+    entries: HashMap<String, Vec<String>>,
 }
 
 impl Lookup {
@@ -280,6 +335,7 @@ impl<'a> Workspace<'a> {
                 .map(|(i, r)| (r.clone(), i))
                 .collect(),
             packages: sources.packages.clone(),
+            entries: sources.entries.clone(),
         };
         let mut files = Vec::new();
         for (i, program) in programs.iter().enumerate() {
@@ -568,14 +624,29 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
             }
         }
         Statement::ExportDeclaration(e) => index_declaration(file, &e.declaration),
-        Statement::ExportDefaultDeclaration(e) => {
-            if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &e.declaration {
+        // `export default function f`, `export default class C`, `export default x`: the
+        // module's default export is that name.
+        Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                 let name =
                     f.id.as_ref()
                         .map_or("default".to_string(), |id| id.name.to_string());
+                if name != "default" {
+                    file.exports.insert("default".into(), name.clone());
+                }
                 file.fns.insert(name, FnDef::Func(f));
             }
-        }
+            ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    file.exports.insert("default".into(), id.name.to_string());
+                }
+                index_class(file, c);
+            }
+            ExportDefaultDeclarationKind::Identifier(id) => {
+                file.exports.insert("default".into(), id.name.to_string());
+            }
+            _ => {}
+        },
         Statement::FunctionDeclaration(f) => index_function(file, f),
         Statement::VariableDeclaration(v) => {
             index_requires(file, v, by_rel);
@@ -1060,13 +1131,35 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &Lookup) -> Option<usize> {
             .filter(|(n, _)| spec == n || spec.starts_with(&format!("{n}/")))
             .max_by_key(|(n, _)| n.len())?;
         let rest = spec[name.len()..].trim_start_matches('/');
-        match (dir.is_empty(), rest.is_empty()) {
-            (true, true) => "index".to_string(),
-            (true, false) => rest.to_string(),
-            (false, true) => dir.clone(),
-            (false, false) => format!("{dir}/{rest}"),
-        }
+        let join = |p: &str| match dir.is_empty() {
+            true => p.to_string(),
+            false => format!("{dir}/{p}"),
+        };
+        // The package itself: the entries its manifest names. A path inside it: that path,
+        // or the same path under `src/` when it names build output.
+        let bases: Vec<String> = if rest.is_empty() {
+            by_rel
+                .entries
+                .get(name.as_str())
+                .map(|es| es.iter().map(|e| join(e)).collect())
+                .unwrap_or_else(|| vec![join("index")])
+        } else {
+            let mut v = vec![join(rest)];
+            for build in ["dist/", "build/", "lib/", "out/"] {
+                if let Some(r) = rest.strip_prefix(build) {
+                    v.push(join(&format!("src/{r}")));
+                }
+            }
+            v.push(join(&format!("src/{rest}")));
+            v
+        };
+        return bases.iter().find_map(|b| candidates(b, by_rel));
     };
+    candidates(&base, by_rel)
+}
+
+fn candidates(base: &str, by_rel: &Lookup) -> Option<usize> {
+    let base = base.to_string();
 
     let stem = base.strip_suffix(".js").unwrap_or(&base);
     for cand in [

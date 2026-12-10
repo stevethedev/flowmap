@@ -75,6 +75,26 @@ module = "@prisma/client"
 function = "PrismaClient.*.*"
 actor = "Database"
 
+[[exchange]]
+module = "@prisma/client"
+function = "PrismaClient.$executeRaw"
+actor = "Database"
+
+[[exchange]]
+module = "@prisma/client"
+function = "PrismaClient.$executeRawUnsafe"
+actor = "Database"
+
+[[exchange]]
+module = "@prisma/client"
+function = "PrismaClient.$queryRaw"
+actor = "Database"
+
+[[exchange]]
+module = "@prisma/client"
+function = "PrismaClient.$queryRawUnsafe"
+actor = "Database"
+
 # Methods that change their receiver in place (Rule 5.2).
 [[mutator]]
 methods = ["push", "pop", "splice", "sort", "reverse", "fill", "set", "add", "delete", "clear"]

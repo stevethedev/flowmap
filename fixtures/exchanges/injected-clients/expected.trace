@@ -1,0 +1,46 @@
+actor Database : answers PrismaClient.$executeRaw
+actor OpenAI : answers OpenAI.responses.create
+actor Queue : entry app/stage.ts#EnrichmentStage.handle
+exchange actor:Queue -> app/stage.ts#EnrichmentStage.handle : {job} -> {answer, answer#2}
+exchange app/stage.ts#EnrichmentStage.handle -> packages/llm/src/client.ts#LlmClient.send : {command#2} -> {answer#2}
+exchange app/stage.ts#EnrichmentStage.handle -> packages/llm/src/client.ts#LlmClient.send : {command} -> {answer}
+exchange app/stage.ts#EnrichmentStage.handle -> packages/llm/src/commands.ts#SummarizeCommand.constructor : {job} -> ∅
+exchange app/stage.ts#EnrichmentStage.handle -> packages/llm/src/commands.ts#TopicsCommand.constructor : {job} -> ∅
+exchange app/stage.ts#EnrichmentStage.handle -> packages/repo/src/index.ts#Repository.send : {command#3} -> {$executeRaw()}
+exchange app/stage.ts#EnrichmentStage.handle -> packages/repo/src/index.ts#SaveEnrichmentCommand.constructor : {job, patch} -> ∅
+exchange packages/llm/src/client.ts#LlmClient.send -> packages/llm/src/commands.ts#SummarizeCommand.send : {providers} -> {answer}
+exchange packages/llm/src/client.ts#LlmClient.send -> packages/llm/src/commands.ts#TopicsCommand.send : {providers} -> {answer#2}
+exchange packages/llm/src/client.ts#OpenAIProvider.request -> actor:OpenAI : {prompt#2} -> {answer}
+exchange packages/llm/src/client.ts#OpenAIProvider.request -> actor:OpenAI : {prompt#4} -> {answer#2}
+exchange packages/llm/src/commands.ts#SummarizeCommand.constructor -> store:packages/llm/src/commands.ts#SummarizeCommand.#prompt : {prompt} -> ∅
+exchange packages/llm/src/commands.ts#SummarizeCommand.send -> packages/llm/src/client.ts#OpenAIProvider.request : {prompt#2} -> {answer}
+exchange packages/llm/src/commands.ts#SummarizeCommand.send -> store:packages/llm/src/commands.ts#SummarizeCommand.#prompt : ∅ -> {prompt#2}
+exchange packages/llm/src/commands.ts#TopicsCommand.constructor -> store:packages/llm/src/commands.ts#TopicsCommand.#prompt : {prompt#3} -> ∅
+exchange packages/llm/src/commands.ts#TopicsCommand.send -> packages/llm/src/client.ts#OpenAIProvider.request : {prompt#4} -> {answer#2}
+exchange packages/llm/src/commands.ts#TopicsCommand.send -> store:packages/llm/src/commands.ts#TopicsCommand.#prompt : ∅ -> {prompt#4}
+exchange packages/repo/src/index.ts#Repository.send -> packages/repo/src/index.ts#SaveEnrichmentCommand.invoke : {client} -> {$executeRaw()}
+exchange packages/repo/src/index.ts#SaveEnrichmentCommand.constructor -> store:packages/repo/src/index.ts#SaveEnrichmentCommand.#id : {job} -> ∅
+exchange packages/repo/src/index.ts#SaveEnrichmentCommand.constructor -> store:packages/repo/src/index.ts#SaveEnrichmentCommand.#patch : {patch} -> ∅
+exchange packages/repo/src/index.ts#SaveEnrichmentCommand.invoke -> actor:Database : {id, patch#2} -> {$executeRaw()}
+exchange packages/repo/src/index.ts#SaveEnrichmentCommand.invoke -> store:packages/repo/src/index.ts#SaveEnrichmentCommand.#id : ∅ -> {id}
+exchange packages/repo/src/index.ts#SaveEnrichmentCommand.invoke -> store:packages/repo/src/index.ts#SaveEnrichmentCommand.#patch : ∅ -> {patch#2}
+annotate app/stage.ts#EnrichmentStage.handle : creates {patch} from {answer, answer#2}
+annotate packages/llm/src/commands.ts#SummarizeCommand.constructor : creates {prompt} from {job}
+annotate packages/llm/src/commands.ts#SummarizeCommand.send : reads {prompt#2}
+annotate packages/llm/src/commands.ts#TopicsCommand.constructor : creates {prompt#3} from {job}
+annotate packages/llm/src/commands.ts#TopicsCommand.send : reads {prompt#4}
+annotate packages/repo/src/index.ts#SaveEnrichmentCommand.invoke : reads {id, patch#2}
+annotate store:packages/llm/src/commands.ts#SummarizeCommand.#prompt : updates {prompt#2} from {prompt}
+annotate store:packages/llm/src/commands.ts#TopicsCommand.#prompt : updates {prompt#4} from {prompt#3}
+annotate store:packages/repo/src/index.ts#SaveEnrichmentCommand.#id : updates {id} from {job}
+annotate store:packages/repo/src/index.ts#SaveEnrichmentCommand.#patch : updates {patch#2} from {patch}
+name answer : app/stage.ts#EnrichmentStage.handle=summary at=packages/llm/src/client.ts:16 packages/llm/src/client.ts#OpenAIProvider.request=answer
+name answer#2 : app/stage.ts#EnrichmentStage.handle=topics at=packages/llm/src/client.ts:16 packages/llm/src/client.ts#OpenAIProvider.request=answer
+name command : at=app/stage.ts:18 packages/llm/src/client.ts#LlmClient.send=command
+name command#2 : at=app/stage.ts:19 packages/llm/src/client.ts#LlmClient.send=command
+name command#3 : at=app/stage.ts:21 packages/repo/src/index.ts#Repository.send=command
+name job : app/stage.ts#EnrichmentStage.handle=job packages/llm/src/commands.ts#SummarizeCommand.constructor=text packages/llm/src/commands.ts#TopicsCommand.constructor=text packages/repo/src/index.ts#SaveEnrichmentCommand.constructor=id
+name patch : at=app/stage.ts:21 packages/repo/src/index.ts#SaveEnrichmentCommand.constructor=patch
+name prompt : at=packages/llm/src/commands.ts:12
+name prompt#3 : at=packages/llm/src/commands.ts:26
+gap packages/llm/src/client.ts#OpenAIProvider.request : dynamic-dispatch packages/llm/src/client.ts:16 this.#limit(() => this.#client.responses.create({ input: prompt }))
