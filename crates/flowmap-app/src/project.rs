@@ -4,6 +4,7 @@
 
 use flowmap_core::Entry;
 use flowmap_core::catalog::Catalog;
+use flowmap_core::flow::Names;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -11,6 +12,9 @@ use std::path::{Component, Path, PathBuf};
 pub const CONFIG: &str = ".flowmap/use-cases.toml";
 /// The project's additions to the built-in catalog, if any (spec: Rule 6).
 pub const CATALOG: &str = ".flowmap/catalog.toml";
+/// Names given to data in the app, one table per use case (spec: Rule 2.11). Flowmap
+/// writes this file; it holds only `"box=local" = "name"` pairs.
+pub const NAMES: &str = ".flowmap/names.toml";
 const MAX_CONFIG: u64 = 256 * 1024;
 /// The `.flowmap/` file format this Flowmap reads. A file may say `version = 1` at the top;
 /// a newer version is refused rather than misread (design: Config).
@@ -61,6 +65,8 @@ pub struct Project {
     pub cases: BTreeMap<String, UseCase>,
     /// The built-in catalog with the project's entries added.
     pub catalog: Catalog,
+    /// Each use case's names from `names.toml`.
+    pub names: BTreeMap<String, Names>,
 }
 
 #[derive(Debug)]
@@ -105,6 +111,44 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
         .map_err(|e| ProjectError::Io(e.to_string()))
 }
 
+/// Reads `names.toml`: an optional `version`, then a table of names per use case.
+fn read_names(text: &str) -> Result<BTreeMap<String, Names>, ProjectError> {
+    let bad = |e: String| ProjectError::Config(format!("{NAMES}: {e}"));
+    let mut table: toml::Table = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
+    match table.remove("version") {
+        None => {}
+        Some(toml::Value::Integer(v)) if v == FORMAT => {}
+        Some(v) => {
+            return Err(bad(format!(
+                "version {v} is not one this Flowmap reads ({FORMAT})"
+            )));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (case, v) in table {
+        let toml::Value::Table(t) = v else {
+            return Err(bad(format!("{case} must be a table")));
+        };
+        out.insert(case, Names::from_table(&t).map_err(bad)?);
+    }
+    Ok(out)
+}
+
+/// `names.toml` as Flowmap writes it: keys quoted, use cases and names in order.
+fn write_names(names: &BTreeMap<String, Names>) -> String {
+    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let mut out = format!(
+        "# Names given to data in Flowmap. Each key is box=local: the datum that box calls that.\nversion = {FORMAT}\n"
+    );
+    for (case, n) in names.iter().filter(|(_, n)| !n.0.is_empty()) {
+        out.push_str(&format!("\n[{}]\n", q(case)));
+        for (k, v) in &n.0 {
+            out.push_str(&format!("{} = {}\n", q(k), q(v)));
+        }
+    }
+    out
+}
+
 impl Project {
     pub fn open(root: &Path) -> Result<Project, ProjectError> {
         let root = root
@@ -137,6 +181,10 @@ impl Project {
             ),
             None => Catalog::builtin(),
         };
+        let names = match read_config(&root.join(NAMES))? {
+            Some(t) => read_names(&t)?,
+            None => BTreeMap::new(),
+        };
         let name = root
             .file_name()
             .map_or("project".into(), |n| n.to_string_lossy().into_owned());
@@ -145,6 +193,7 @@ impl Project {
             name,
             cases,
             catalog,
+            names,
         };
         for c in p.cases.values() {
             p.inside(&c.source)?;
@@ -172,6 +221,29 @@ impl Project {
         } else {
             Err(outside())
         }
+    }
+
+    /// Names the datum known by `key` in `case` (`None` gives it back its code's name),
+    /// drops older keys for the same datum (`others`), and saves `names.toml` through a
+    /// temporary file and a rename.
+    pub fn set_name(
+        &mut self,
+        case: &str,
+        key: &str,
+        others: &[String],
+        name: Option<&str>,
+    ) -> Result<(), ProjectError> {
+        let entry = self.names.entry(case.to_string()).or_default();
+        for k in others {
+            entry.0.remove(k);
+        }
+        if let Some(n) = name {
+            entry.0.insert(key.to_string(), n.to_string());
+        }
+        // The folder must be the project's own: `.flowmap` itself may not lead elsewhere.
+        let dir = self.inside(".flowmap")?;
+        crate::write_atomic(&dir.join("names.toml"), &write_names(&self.names))
+            .map_err(|e| ProjectError::Io(format!("{NAMES}: {e}")))
     }
 
     pub fn summaries(&self) -> Vec<UseCaseSummary> {
@@ -218,6 +290,34 @@ mod tests {
 
         let (dir, p) = project("[x]\nsource = \"..\"\nentry = \"a.ts#f\"\nactor = \"Host\"\n");
         assert!(matches!(p, Err(ProjectError::Outside(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn names_are_saved_and_read_back() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, p) = project(case);
+        let mut p = p.unwrap();
+        p.set_name("save", "app.ts#onSave=r", &[], Some("receipt"))
+            .unwrap();
+        p.set_name("save", "app.ts#onSave=d", &[], Some("draft"))
+            .unwrap();
+        // Renaming a datum again replaces its older key.
+        p.set_name(
+            "save",
+            "app.ts#onSave=d2",
+            &["app.ts#onSave=d".into()],
+            Some("doc"),
+        )
+        .unwrap();
+        let again = Project::open(&dir).unwrap();
+        let n = &again.names["save"].0;
+        assert_eq!(n.len(), 2);
+        assert_eq!(n["app.ts#onSave=r"], "receipt");
+        assert_eq!(n["app.ts#onSave=d2"], "doc");
+        // A name the trace cannot hold is refused when read.
+        std::fs::write(dir.join(NAMES), "[save]\n\"a#f=x\" = \"two words\"\n").unwrap();
+        assert!(matches!(Project::open(&dir), Err(ProjectError::Config(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 

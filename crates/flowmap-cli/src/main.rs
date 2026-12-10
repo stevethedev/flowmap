@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
-                  [--tsconfig <tsconfig.json>] [--tsc <path>] [--catalog <catalog.toml>]
+                  [--tsconfig <tsconfig.json>] [--tsc <path>] [--catalog <catalog.toml>] [--names <names.toml>]
                   [--open <box-id>]... [--format mermaid|markdown|json]
   flowmap check-trace <file>
   flowmap fmt-trace <file>
@@ -42,6 +42,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut tsconfig = None;
             let mut tsc = None;
             let mut catalog = Catalog::builtin();
+            let mut names = flowmap_core::flow::Names::default();
             let mut open: Option<std::collections::BTreeSet<String>> = None;
             let mut format: Option<String> = None;
             let mut it = rest.iter();
@@ -81,6 +82,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         let more = Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?;
                         catalog = catalog.with(more);
                     }
+                    // `"box=local" = "name"` pairs, as one use case's table in names.toml.
+                    "--names" => {
+                        let path = it.next().ok_or("--names needs a path")?;
+                        let text =
+                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        names = flowmap_core::flow::Names::parse(&text)
+                            .map_err(|e| format!("{path}: {e}"))?;
+                    }
                     "--level" => {
                         level = it
                             .next()
@@ -103,6 +112,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 tsconfig,
                 tsc,
                 catalog,
+                names,
                 ..Options::new(tier, level)
             };
             if open.is_some() || format.is_some() {

@@ -172,3 +172,11 @@ aside p { margin: 6px 0; }
 @media (prefers-reduced-motion: reduce) {
   .box.is-changed, .xedge.is-changed, .xlabel.is-changed { animation: none; outline: 2px solid var(--red); }
 }
+
+/* Renaming a datum (Rule 2.11) */
+.rename { display: grid; gap: 6px; margin: 8px 0 12px; }
+.rename label { font-size: 12px; color: var(--mute); }
+.rename input { font: 13px var(--mono); padding: 4px 6px; border: 1px solid var(--edge); border-radius: 4px; background: var(--bg); color: var(--ink); }
+.rename input:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.rename .row { display: flex; gap: 6px; flex-wrap: wrap; }
+.rename .error { color: var(--red); font-size: 12px; margin: 0; }

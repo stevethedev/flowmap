@@ -63,6 +63,8 @@ diagnostics: Diagnostics, };
 
 export type Shown = { open: Array<string>, view: View, };
 
+export type Renamed = { shown: Shown, label: string | null, };
+
 export type Updated = { tier: number, millis: number, 
 /**
  * Why the re-analysis failed; the previous analysis stays on screen.

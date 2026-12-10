@@ -78,6 +78,8 @@ pub struct Options {
     pub tsc: Option<PathBuf>,
     /// What calls leaving the workspace mean: the built-in catalog, plus a project's.
     pub catalog: catalog::Catalog,
+    /// Names given in the app (Rule 2.11).
+    pub names: flow::Names,
 }
 
 impl Options {
@@ -88,6 +90,7 @@ impl Options {
             tsconfig: None,
             tsc: None,
             catalog: catalog::Catalog::builtin(),
+            names: flow::Names::default(),
         }
     }
 }
@@ -290,6 +293,7 @@ fn stages(
             eprintln!("{:>10}: {} files", "sources", sources.texts.len());
         }
         let model = model.map(|mut m| {
+            m.rename(&opts.names);
             m.diagnostics = diagnose(&ws, broken, laps.take());
             m
         });

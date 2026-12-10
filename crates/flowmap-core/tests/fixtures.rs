@@ -100,12 +100,18 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
         Ok(text) => Catalog::builtin().with(Catalog::parse(&text)?),
         Err(_) => Catalog::builtin(),
     };
+    // And name data, as the app's .flowmap/names.toml does for one use case (Rule 2.11).
+    let names = match std::fs::read_to_string(dir.join("names.toml")) {
+        Ok(text) => flowmap_core::flow::Names::parse(&text)?,
+        Err(_) => Default::default(),
+    };
     let mut runs = Vec::new();
     for tier in [Tier::One, Tier::Two] {
         let opts = Options {
             tsconfig: Some(dir.join("tsconfig.json")),
             tsc: tsc(),
             catalog: catalog.clone(),
+            names: names.clone(),
             ..Options::new(tier, level)
         };
         let got = analyze(&src, &entry, &opts)

@@ -147,6 +147,8 @@ struct Datum {
     members: BTreeSet<D>,
     /// Where it was made, `file:line`, for telling same-name data apart (Rule 2.7).
     at: Option<String>,
+    /// The name the code gives it, while a name from the app replaces it (Rule 2.11).
+    code_name: Option<Option<String>>,
     /// `n` when it shares its name with another datum in some box: written `name#n` (Rule 2.7).
     number: usize,
     /// The workspace class of an object made by `new C()`, for its methods (Rule 1.11).
@@ -3230,7 +3232,127 @@ pub fn container(b: &str, level: Level) -> String {
     }
 }
 
+/// Names a person gave data in the app, keyed `box=local`: the datum that box calls that
+/// (Rule 2.11). A rename holds on every line, like the name it replaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Names(pub BTreeMap<String, String>);
+
+impl Names {
+    /// Reads one use case's names: a flat TOML table of `"box=local" = "name"`.
+    pub fn parse(text: &str) -> Result<Names, String> {
+        let t: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        Names::from_table(&t)
+    }
+
+    /// Reads `"box=local" = "name"` pairs from a TOML table. A key without `=` or a name
+    /// the trace cannot hold is refused.
+    pub fn from_table(t: &toml::Table) -> Result<Names, String> {
+        let mut out = BTreeMap::new();
+        for (k, v) in t {
+            let Some(name) = v.as_str() else {
+                return Err(format!("name for {k} must be a string"));
+            };
+            if !k.contains('=') {
+                return Err(format!("{k}: a key is box=local"));
+            }
+            if !valid_name(name) {
+                return Err(format!("{name:?} is not a name the trace can hold"));
+            }
+            out.insert(k.clone(), name.to_string());
+        }
+        Ok(Names(out))
+    }
+}
+
+/// Whether a name can be written in the trace: letters, digits, `_`, `$` and `.`, not
+/// starting with a digit or `.`, at most 64 characters.
+pub fn valid_name(n: &str) -> bool {
+    let mut cs = n.chars();
+    let Some(first) = cs.next() else { return false };
+    n.chars().count() <= 64
+        && (first.is_alphabetic() || first == '_' || first == '$')
+        && cs.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+}
+
 impl Model {
+    /// Gives data the names in `names`, the whole set for this use case: a datum renamed
+    /// before and not in `names` gets its code's name back. Then numbers them again (Rule 2.7).
+    pub fn rename(&mut self, names: &Names) {
+        let mut changed = false;
+        for d in &mut self.data {
+            if let Some(code) = d.code_name.take() {
+                d.name = code;
+                changed = true;
+            }
+        }
+        for (key, name) in &names.0 {
+            let Some((b, local)) = key.split_once('=') else {
+                continue;
+            };
+            if !valid_name(name) {
+                continue;
+            }
+            for d in &mut self.data {
+                if d.locals.iter().any(|(db, dl)| db == b && dl == local) {
+                    if d.code_name.is_none() {
+                        d.code_name = Some(d.name.clone());
+                    }
+                    d.name = Some(name.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            for d in &mut self.data {
+                d.number = 0;
+            }
+            self.number();
+        }
+    }
+
+    /// The label of the datum a `box=local` key picks out, after names are given.
+    pub fn label_of(&self, key: &str) -> Option<String> {
+        let (b, l) = key.split_once('=')?;
+        (0..self.data.len())
+            .find(|d| {
+                self.data[*d].part_of.is_none()
+                    && self.data[*d]
+                        .locals
+                        .iter()
+                        .any(|(db, dl)| db == b && dl == l)
+            })
+            .map(|d| self.base_label(d))
+    }
+
+    /// The key a rename of the datum labelled `label` is saved under: a box and that box's
+    /// name for it that no other datum shares, so the rename finds it again after the code
+    /// changes, and every `box=local` it goes by, so older keys for it can be dropped.
+    /// `None` when no box names it on its own.
+    pub fn name_key(&self, label: &str) -> Option<(String, Vec<String>)> {
+        let d = (0..self.data.len()).find(|d| {
+            !self.called.contains(d)
+                && self.data[*d].part_of.is_none()
+                && self.base_label(*d) == label
+        })?;
+        let shared = |b: &str, l: &str| {
+            self.data
+                .iter()
+                .enumerate()
+                .filter(|(i, x)| *i != d && x.locals.iter().any(|(xb, xl)| xb == b && xl == l))
+                .count()
+        };
+        let all = self.data[d]
+            .locals
+            .iter()
+            .map(|(b, l)| format!("{b}={l}"))
+            .collect();
+        self.data[d]
+            .locals
+            .iter()
+            .find(|(b, l)| shared(b, l) == 0)
+            .map(|(b, l)| (format!("{b}={l}"), all))
+    }
+
     /// The trace at one of the fixed levels.
     pub fn trace_at(&self, level: Level) -> Trace {
         self.trace(&|b: &str| container(b, level))

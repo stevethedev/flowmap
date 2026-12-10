@@ -1,0 +1,5 @@
+actor User : entry app.ts#onOpen
+exchange actor:User -> app.ts#onOpen : {id} -> {profile}
+exchange app.ts#onOpen -> service.ts#fetchUser : {id} -> {profile}
+annotate service.ts#fetchUser : creates {profile} from {id}
+name profile : app.ts#onOpen=profile service.ts#fetchUser=result

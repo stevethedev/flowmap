@@ -116,6 +116,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    (injected objects: a field's one `new` class or its written type), 1.17 (functions handed to unseen callees
    run), 1.18 (array destructuring, `Promise.all`) and 6.9 (tagged templates are calls). Fixture
    `exchanges/injected-clients` carries them. The repo is read only; nothing from it runs.
+   Names from the app (Rule 2.11): the Inspector's Rename, while tracing a datum, names it on every line and
+   saves `"box=local" = "name"` under the use case in `.flowmap/names.toml` (Flowmap writes it, atomically).
+   Core: `flow::Names`, `Model::{rename, name_key, label_of}`, `Options.names`; CLI `--names <file>` takes
+   one use case's flat table; fixtures may carry `names.toml` (identity/names-from-the-app, tests/names.rs).
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;

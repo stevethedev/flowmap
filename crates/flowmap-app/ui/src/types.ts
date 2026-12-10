@@ -11,6 +11,7 @@ export type {
   Opened,
   Path as DatumPath,
   Placed,
+  Renamed,
   SavedView,
   Shown,
   Updated,

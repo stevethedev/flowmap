@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { Analyzed, DatumPath, LabelAt, Opened, Placed, SavedView, Shown, Updated } from "./types";
+import type { Analyzed, DatumPath, LabelAt, Opened, Placed, Renamed, SavedView, Shown, Updated } from "./types";
 
 // Every command takes ids, never paths (design: Security).
 export const backend = {
@@ -10,6 +10,9 @@ export const backend = {
   toggle: (open: string[], id: string, opening: boolean) =>
     invoke<Shown>("toggle", { open, id, opening }),
   datumPath: (open: string[], datum: string) => invoke<DatumPath>("datum_path", { open, datum }),
+  /** Names a datum on every line; an empty name gives back the code's name (Rule 2.11). */
+  rename: (open: string[], datum: string, name: string) =>
+    invoke<Renamed>("rename", { open, datum, name }),
   refresh: (open: string[]) => invoke<Shown>("refresh", { open }),
   saveView: (view: SavedView) => invoke<void>("save_view", { view }),
   /** Asks where to save, in Rust; resolves to the file's name, or null if cancelled. */

@@ -65,6 +65,7 @@ struct Job {
     entry: flowmap_core::Entry,
     name: String,
     catalog: flowmap_core::catalog::Catalog,
+    names: flowmap_core::flow::Names,
 }
 
 struct Analysis {
@@ -184,6 +185,7 @@ fn job(state: &App, case: &str) -> Res<Job> {
         entry: c.entry.clone(),
         name,
         catalog: p.catalog.clone(),
+        names: p.names.get(case).cloned().unwrap_or_default(),
     })
 }
 
@@ -205,6 +207,7 @@ fn run_job(
         tsconfig: job.tsconfig.clone(),
         tsc: tsc.clone(),
         catalog: job.catalog,
+        names: job.names,
         ..Options::new(tier, Level::Function)
     };
     // The kept compiler if it is for this project, updated; else the analysis starts a new
@@ -527,6 +530,13 @@ struct Shown {
     view: View,
 }
 
+/// The view after a rename, and the datum's label now, to keep tracing it.
+#[derive(Serialize, ts_rs::TS)]
+struct Renamed {
+    shown: Shown,
+    label: Option<String>,
+}
+
 /// The view after opening or closing one box. `open` is the webview's current set.
 #[tauri::command]
 fn toggle(state: State<'_, App>, open: Vec<String>, id: String, opening: bool) -> Res<Shown> {
@@ -628,7 +638,7 @@ async fn export_view(
 
 /// Writes through a temporary file beside `path` and a rename, so a symlink at `path`
 /// is replaced, never written through (design: Security).
-fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(std::path::Path::new("."));
     let name = path
         .file_name()
@@ -638,6 +648,51 @@ fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Names a datum on every line (spec: Rule 2.11), or gives it back its code's name when
+/// `name` is empty. The name is saved in `.flowmap/names.toml` under the box and local
+/// name that pick it out, so it holds after the code changes. Returns the view again.
+#[tauri::command]
+fn rename(state: State<'_, App>, open: Vec<String>, datum: String, name: String) -> Res<Renamed> {
+    let name = name.trim();
+    if !name.is_empty() && !flowmap_core::flow::valid_name(name) {
+        return Err(format!(
+            "`{name}` can't be a name: use letters, digits, _, $ or ., not starting with a digit"
+        ));
+    }
+    let case = state
+        .case
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("nothing is analyzed")?;
+    let mut guard = state.analysis.lock().unwrap();
+    let a = guard.as_mut().ok_or("nothing is analyzed")?;
+    let (key, others) = a.model.name_key(&datum).ok_or_else(|| {
+        format!(
+            "`{datum}` has no name of its own in any box, so a new name could not find it again"
+        )
+    })?;
+    let names = {
+        let mut p = state.project.lock().unwrap();
+        let p = p.as_mut().ok_or("no project is open")?;
+        p.set_name(&case, &key, &others, (!name.is_empty()).then_some(name))
+            .map_err(|e| e.to_string())?;
+        p.names.get(&case).cloned().unwrap_or_default()
+    };
+    a.model.rename(&names);
+    let set: BTreeSet<String> = open
+        .into_iter()
+        .filter(|o| a.tree.nodes.contains_key(o))
+        .collect();
+    Ok(Renamed {
+        label: a.model.label_of(&key),
+        shown: Shown {
+            view: view::view(&a.model, &a.tree, &set),
+            open: set.into_iter().collect(),
+        },
     })
 }
 
@@ -670,7 +725,8 @@ pub fn run() {
             refresh,
             save_view,
             export_view,
-            datum_path
+            datum_path,
+            rename
         ])
         .run(tauri::generate_context!())
         .expect("error while running Flowmap");
@@ -700,6 +756,7 @@ mod bindings {
             Opened::decl(&cfg),
             Analyzed::decl(&cfg),
             Shown::decl(&cfg),
+            Renamed::decl(&cfg),
             Updated::decl(&cfg),
             flowmap_core::diagnostics::Diagnostics::decl(&cfg),
             flowmap_core::diagnostics::Broken::decl(&cfg),

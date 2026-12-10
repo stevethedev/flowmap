@@ -55,6 +55,8 @@ interface Ui {
   madeAt: (datum: string) => string | null;
   /** What the last save changed, for a few seconds. */
   changed: Changes | null;
+  /** Names the traced datum on every line; "" gives back the code's name. An error, or null. */
+  rename: (datum: string, name: string) => Promise<string | null>;
 }
 
 const UiContext = createContext<Ui | null>(null);
@@ -457,6 +459,70 @@ function DiagnosticsPanel({
   );
 }
 
+/** Gives the traced datum a name that holds on every line, saved in .flowmap/names.toml. */
+function RenameDatum({ datum }: { datum: string }) {
+  const ui = useUi();
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(datum.replace(/#\d+$/, ""));
+  const [error, setError] = useState<string | null>(null);
+  const save = async (n: string) => {
+    const e = await ui.rename(datum, n);
+    setError(e);
+    if (!e) setEditing(false);
+  };
+  if (!editing) {
+    return (
+      <p>
+        <button className="act ghost" onClick={() => setEditing(true)}>
+          Rename
+        </button>
+      </p>
+    );
+  }
+  return (
+    <form
+      className="rename"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save(name);
+      }}
+    >
+      <label htmlFor="rename-datum">Name on every line</label>
+      <input
+        id="rename-datum"
+        value={name}
+        autoFocus
+        spellCheck={false}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? "rename-error" : undefined}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            setEditing(false);
+          }
+        }}
+      />
+      <div className="row">
+        <button className="act" type="submit">
+          Save
+        </button>
+        <button className="act ghost" type="button" onClick={() => void save("")}>
+          Use the code's name
+        </button>
+        <button className="act ghost" type="button" onClick={() => setEditing(false)}>
+          Cancel
+        </button>
+      </div>
+      {error && (
+        <p id="rename-error" className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
 function Inspector({
   view,
   sel,
@@ -476,6 +542,7 @@ function Inspector({
         Tracing <code className="m-datum">{ui.trace.datum}</code>
       </h3>
       {ui.madeAt(ui.trace.datum) && <p className="ev">made at {ui.madeAt(ui.trace.datum)}</p>}
+      <RenameDatum key={ui.trace.datum} datum={ui.trace.datum} />
       <p className="kind">Made from</p>
       <DataSet items={ui.trace.path.upstream} max={50} />
       <p className="kind">Becomes</p>
@@ -824,6 +891,21 @@ function Diagram() {
     [open, trace],
   );
 
+  const rename = useCallback(
+    async (datum: string, name: string) => {
+      try {
+        const r = await backend.rename(open, datum, name);
+        await show(r.shown.view, r.shown.open, undefined, true);
+        const label = r.label ?? datum;
+        setTrace({ datum: label, path: await backend.datumPath(r.shown.open, label) });
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [open, show],
+  );
+
   const boxOf = useMemo(() => new Map((view?.boxes ?? []).map((b) => [b.id, b])), [view]);
   const ui: Ui = useMemo(() => {
     const notesOf = new Map<string, Note[]>();
@@ -832,8 +914,8 @@ function Diagram() {
     for (const g of view?.gaps ?? []) gapsOf.set(g.box, [...(gapsOf.get(g.box) ?? []), g.text]);
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
     const madeAt = (d: string) => at.get(d) ?? null;
-    return { trace, mark: (d) => markOf(trace, d), pickDatum, toggle, notesOf, gapsOf, madeAt, changed };
-  }, [view, trace, pickDatum, toggle, changed]);
+    return { trace, mark: (d) => markOf(trace, d), pickDatum, toggle, notesOf, gapsOf, madeAt, changed, rename };
+  }, [view, trace, pickDatum, toggle, changed, rename]);
 
   // React Flow owns the node and edge state (it measures them); layout replaces them.
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
