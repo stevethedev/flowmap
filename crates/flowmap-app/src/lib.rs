@@ -860,6 +860,33 @@ async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
     })
 }
 
+/// Boxes and data of the current use case whose names hold `query` (design: Search).
+#[tauri::command]
+fn search(state: State<'_, App>, query: String) -> Res<Vec<view::Hit>> {
+    let guard = state.analysis.lock().unwrap();
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    Ok(view::search(&a.model, &a.tree, &query, 30))
+}
+
+/// The view with every container of box `id` opened as well, so the box shows.
+#[tauri::command]
+fn reveal(state: State<'_, App>, open: Vec<String>, id: String) -> Res<Shown> {
+    let guard = state.analysis.lock().unwrap();
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    if !a.tree.nodes.contains_key(&id) {
+        return Err(format!("no box {id}"));
+    }
+    let mut set: BTreeSet<String> = open
+        .into_iter()
+        .filter(|o| a.tree.nodes.contains_key(o))
+        .collect();
+    a.tree.reveal(&mut set, &id);
+    Ok(Shown {
+        view: view::view(&a.model, &a.tree, &set),
+        open: set.into_iter().collect(),
+    })
+}
+
 /// What a datum is made from and what it becomes, in the current view.
 #[tauri::command]
 fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<DatumPath> {
@@ -893,7 +920,9 @@ pub fn run() {
             rename,
             suggest_use_cases,
             add_use_case,
-            system_view
+            system_view,
+            search,
+            reveal
         ])
         .run(tauri::generate_context!())
         .expect("error while running Flowmap");
@@ -919,6 +948,8 @@ mod bindings {
             v::Name::decl(&cfg),
             v::View::decl(&cfg),
             v::Path::decl(&cfg),
+            v::HitKind::decl(&cfg),
+            v::Hit::decl(&cfg),
             UseCaseSummary::decl(&cfg),
             Opened::decl(&cfg),
             Analyzed::decl(&cfg),

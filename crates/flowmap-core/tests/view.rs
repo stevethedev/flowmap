@@ -60,3 +60,42 @@ fn views_of_a_fixture() {
     let q = path(&open, &note.from[0]);
     assert!(q.downstream.contains(&note.data[0]));
 }
+
+#[test]
+fn search_finds_boxes_and_data_and_reveal_shows_them() {
+    use flowmap_core::view::{HitKind, search};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mutation/through-callees");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let model = analyze_model(
+        &dir.join("src"),
+        &entry,
+        &Options::new(Tier::One, Level::Function),
+    )
+    .unwrap();
+    let tree = Tree::from_trace(&model.trace_at(Level::Function), "demo");
+
+    // A function inside a closed file: a whole-name match comes first.
+    let hits = search(&model, &tree, "addline", 10);
+    assert_eq!(hits[0].kind, HitKind::Box);
+    assert_eq!(hits[0].box_id, "canvas.ts#addLine");
+    assert_eq!(hits[0].detail, "canvas.ts");
+    // A datum, shown where it is made.
+    let hits = search(&model, &tree, "canvas", 10);
+    let d = hits.iter().find(|h| h.kind == HitKind::Datum).unwrap();
+    assert_eq!(d.datum.as_deref(), Some("canvas"));
+    assert_eq!(d.box_id, "canvas.ts#onRender");
+    // The datum's whole name matches; the file's name only starts with it.
+    assert_eq!(hits[0].kind, HitKind::Datum);
+    assert_eq!(hits[1].box_id, "canvas.ts");
+    assert!(search(&model, &tree, "  ", 10).is_empty());
+
+    // Revealing a box opens its containers and nothing else.
+    let mut open = BTreeSet::new();
+    tree.reveal(&mut open, "canvas.ts#addLine");
+    assert_eq!(
+        open,
+        BTreeSet::from([".".to_string(), "canvas.ts".to_string()])
+    );
+    let v = view(&model, &tree, &open);
+    assert!(v.boxes.iter().any(|b| b.id == "canvas.ts#addLine"));
+}

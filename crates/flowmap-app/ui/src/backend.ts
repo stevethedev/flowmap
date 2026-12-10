@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Analyzed,
   DatumPath,
+  Hit,
   LabelAt,
   Opened,
   Placed,
@@ -20,6 +21,10 @@ export const backend = {
   analyze: (useCase: string) => invoke<Analyzed>("analyze", { case: useCase }),
   toggle: (open: string[], id: string, opening: boolean) =>
     invoke<Shown>("toggle", { open, id, opening }),
+  /** Boxes and data of the use case whose names hold `query`, best first. */
+  search: (query: string) => invoke<Hit[]>("search", { query }),
+  /** The view with every container of box `id` opened too, so it shows. */
+  reveal: (open: string[], id: string) => invoke<Shown>("reveal", { open, id }),
   datumPath: (open: string[], datum: string) => invoke<DatumPath>("datum_path", { open, datum }),
   /** Names a datum on every line; an empty name gives back the code's name (Rule 2.11). */
   rename: (open: string[], datum: string, name: string) =>

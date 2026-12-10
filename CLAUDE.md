@@ -172,6 +172,14 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    unlinked consumers are mostly cron schedules. With shared setups: 33 of 53 linked, 9 s on two cloud cores
    for all 215 (17 s when each stage event ran `main` itself); one stage event alone takes about 1.7 s. Route
    handlers by key now get their catalog parameter types again (Fastify reply is the way back, not given).
+   Search (design: Search): `view::search(model, tree, query, limit)` ranks boxes (label, a function's method
+   name, then its path) and data (label, then a name the code gives it) case-blind: whole name, starts with,
+   holds, elsewhere. A datum's box is where it is made, else the code box that first passes it. `Tree::reveal`
+   opens a box's containers. App commands `search` and `reveal`; the webview's search box (`/` or Ctrl/Cmd+F,
+   arrows, Enter) reveals, centres at most 1.1x (`MAX_FOCUS`), selects, and for a datum traces it. In the system
+   view the webview filters its own boxes. CLI `analyze … --search <q>` prints hits, `--reveal <id>` opens a
+   box's containers. Checked in Chromium against a mocked IPC with change-outreach's decision route; not yet in
+   the Tauri window.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

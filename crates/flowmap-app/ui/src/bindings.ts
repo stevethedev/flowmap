@@ -39,6 +39,23 @@ export type View = { actors: Array<string>, boxes: Array<VisibleBox>, exchanges:
 
 export type Path = { upstream: Array<string>, downstream: Array<string>, };
 
+export type HitKind = "box" | "datum";
+
+export type Hit = { kind: HitKind, 
+/**
+ * The box to show: the box itself, or where the datum is made or first passed.
+ */
+box: string, 
+/**
+ * What matched: the box's label, or the datum's.
+ */
+label: string, 
+/**
+ * Where it is: the box's container, or for a datum the box it is shown in and, when
+ * that is what matched, the name the code calls it there.
+ */
+detail: string, datum: string | null, };
+
 export type UseCaseSummary = { id: string, title: string, entry: string, actor: string, };
 
 export type Opened = { name: string, cases: Array<UseCaseSummary>, 

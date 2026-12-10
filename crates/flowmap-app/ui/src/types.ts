@@ -5,6 +5,8 @@ export type {
   Diagnostics,
   Exchange,
   Gap,
+  Hit,
+  HitKind,
   LabelAt,
   Name,
   Note,

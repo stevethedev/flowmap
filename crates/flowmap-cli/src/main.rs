@@ -1,8 +1,10 @@
 //! `flowmap`: command-line interface.
 //!
 //!   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
-//!                  [--open <box-id>]... [--format mermaid|markdown|json]
-//!                                         print the view with these boxes open (JSON by default)
+//!                  [--open <box-id>]... [--reveal <box-id>]... [--format mermaid|markdown|json]
+//!                                         print the view with these boxes open (JSON by default),
+//!                                         and the containers of each revealed box
+//!                  --search <query>       print the boxes and data whose names hold it, as JSON
 //!   flowmap suggest <src-dir>      print use cases found in the code, as use-cases.toml tables
 //!   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>]
 //!                                  print the system view: each use case's exchanges with actors
@@ -17,7 +19,8 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
                   [--tsconfig <tsconfig.json>] [--tsc <path>] [--catalog <catalog.toml>] [--names <names.toml>]
-                  [--open <box-id>]... [--format mermaid|markdown|json]
+                  [--open <box-id>]... [--reveal <box-id>]... [--format mermaid|markdown|json]
+                  [--search <query>]
   flowmap suggest <src-dir>
   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>] [--tier 1|2]
   flowmap check-trace <file>
@@ -131,6 +134,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut names = flowmap_core::flow::Names::default();
             let mut open: Option<std::collections::BTreeSet<String>> = None;
             let mut format: Option<String> = None;
+            let mut reveal: Vec<String> = Vec::new();
+            let mut search: Option<String> = None;
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -159,6 +164,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     "--open" => {
                         let id = it.next().ok_or("--open needs a box id")?;
                         open.get_or_insert_with(Default::default).insert(id.clone());
+                    }
+                    "--reveal" => {
+                        reveal.push(it.next().ok_or("--reveal needs a box id")?.clone());
+                        open.get_or_insert_with(Default::default);
+                    }
+                    "--search" => {
+                        search = Some(it.next().ok_or("--search needs a query")?.clone());
+                        open.get_or_insert_with(Default::default);
                     }
                     "--tsc" => tsc = Some(PathBuf::from(it.next().ok_or("--tsc needs a path")?)),
                     "--catalog" => {
@@ -210,6 +223,18 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     .map_or("system".into(), |n| n.to_string_lossy());
                 let tree =
                     flowmap_core::view::Tree::from_trace(&model.trace_at(Level::Function), &name);
+                if let Some(q) = search {
+                    let hits = flowmap_core::view::search(&model, &tree, &q, 30);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let mut open = open;
+                for id in &reveal {
+                    tree.reveal(&mut open, id);
+                }
                 let v = flowmap_core::view::view(&model, &tree, &open);
                 match format.as_deref() {
                     Some("mermaid") => print!("{}", flowmap_core::export::mermaid(&v)),

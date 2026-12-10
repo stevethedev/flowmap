@@ -35,6 +35,7 @@ import type {
   DatumPath,
   Diagnostics,
   Exchange,
+  Hit,
   Note,
   Opened,
   SuggestedUseCase,
@@ -43,6 +44,8 @@ import type {
 } from "./types";
 
 const MIN_READABLE = 0.5;
+/** The most a box chosen by opening or searching is zoomed to. */
+const MAX_FOCUS = 1.1;
 
 type Selection = { kind: "box"; id: string } | { kind: "exchange"; id: number } | null;
 
@@ -67,6 +70,8 @@ interface Ui {
   changed: Changes | null;
   /** Names the traced datum on every line; "" gives back the code's name. An error, or null. */
   rename: (datum: string, name: string) => Promise<string | null>;
+  /** The selected box, which a search can choose as well as a click. */
+  selectedBox: string | null;
 }
 
 /** The use-case picker's entry for the system view (design: System view). */
@@ -151,7 +156,7 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
     "box",
     `k-${b.kind}`,
     b.open ? "is-open" : "is-closed",
-    selected ? "is-selected" : "",
+    selected || ui.selectedBox === b.id ? "is-selected" : "",
     gaps.length > 0 ? "has-gap" : "",
     faded && !b.open ? "is-faded" : "",
     ui.changed?.boxes.has(b.id) ? "is-changed" : "",
@@ -394,6 +399,140 @@ function Outline({
 
 /** What the run says about itself (design: Edge cases, "Trust"). */
 /** Use cases the code seems to have, to add to .flowmap/use-cases.toml (spec: Rule 6.13). */
+const HIT_KIND: Record<string, string> = {
+  function: "fn",
+  file: "file",
+  folder: "folder",
+  store: "store",
+  actor: "actor",
+  usecase: "case",
+};
+
+/** Finds a box or a datum by name and jumps to it (design: Search). `/` or ⌘F focuses it. */
+function SearchBox({
+  find,
+  kindOf,
+  onJump,
+}: {
+  find: (q: string) => Promise<Hit[]>;
+  kindOf: (box: string) => string;
+  onJump: (h: Hit) => void;
+}) {
+  const [q, setQ] = useState("");
+  const [hits, setHits] = useState<Hit[] | null>(null);
+  const [active, setActive] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const asked = useRef(0);
+  // The latest `find`, so a new view does not ask again for what is typed.
+  const findRef = useRef(find);
+  findRef.current = find;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
+      if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") || (e.key === "/" && !typing)) {
+        e.preventDefault();
+        input.current?.focus();
+        input.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  useEffect(() => {
+    if (!q.trim()) {
+      setHits(null);
+      return;
+    }
+    // The newest question wins: an older answer arriving late is dropped.
+    const n = ++asked.current;
+    const t = window.setTimeout(() => {
+      findRef.current(q).then(
+        (h) => {
+          if (n !== asked.current) return;
+          setHits(h);
+          setActive(0);
+        },
+        () => n === asked.current && setHits([]),
+      );
+    }, 120);
+    return () => window.clearTimeout(t);
+  }, [q]);
+  const jump = (h: Hit | undefined) => {
+    if (!h) return;
+    // An answer still on its way is for the question just answered.
+    asked.current++;
+    onJump(h);
+    setHits(null);
+    input.current?.blur();
+  };
+  return (
+    <div className="search">
+      <input
+        ref={input}
+        type="search"
+        value={q}
+        placeholder="Find a function or datum  /"
+        aria-label="Find a function or datum"
+        aria-expanded={hits !== null}
+        aria-controls="search-hits"
+        aria-activedescendant={hits?.length ? `hit-${active}` : undefined}
+        role="combobox"
+        spellCheck={false}
+        onChange={(e) => setQ(e.target.value)}
+        onFocus={() => {
+          if (!q.trim()) return;
+          const n = ++asked.current;
+          find(q).then((h) => n === asked.current && setHits(h), () => {});
+        }}
+        onBlur={() => window.setTimeout(() => setHits(null), 150)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setActive((a) => Math.min(a + 1, (hits?.length ?? 1) - 1));
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setActive((a) => Math.max(a - 1, 0));
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            jump(hits?.[active]);
+          } else if (e.key === "Escape") {
+            setQ("");
+            setHits(null);
+            input.current?.blur();
+          }
+        }}
+      />
+      {hits !== null && (
+        <ul className="hits" id="search-hits" role="listbox">
+          {hits.length === 0 ? (
+            <li className="none">Nothing in this use case is called that</li>
+          ) : (
+            hits.map((h, i) => (
+              <li
+                key={`${h.kind}:${h.box}:${h.label}`}
+                id={`hit-${i}`}
+                role="option"
+                aria-selected={i === active}
+                onMouseEnter={() => setActive(i)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  jump(h);
+                }}
+              >
+                <span className={`hk ${h.kind === "datum" ? "hk-datum" : ""}`}>
+                  {h.kind === "datum" ? "data" : (HIT_KIND[kindOf(h.box)] ?? "box")}
+                </span>
+                <span className="hl">{h.label}</span>
+                {h.detail && <small>{h.detail}</small>}
+              </li>
+            ))
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function SuggestionsPanel({
   found,
   onAdd,
@@ -863,7 +1002,13 @@ function Diagram() {
     const stage = stageRef.current?.getBoundingClientRect();
     const fit = stage ? Math.min(stage.width / rect.width, stage.height / rect.height) * 0.92 : 1;
     requestAnimationFrame(() => {
-      if (stage && fit < MIN_READABLE) {
+      if (stage && focus && fit > MAX_FOCUS) {
+        // One small box: shown at a comfortable size, centred, not blown up to fill.
+        const z = MAX_FOCUS;
+        const x = rect.x + rect.width / 2 - stage.width / 2 / z;
+        const y = rect.y + rect.height / 2 - stage.height / 2 / z;
+        void flow.setViewport({ x: -x * z, y: -y * z, zoom: z }, { duration: 250 });
+      } else if (stage && fit < MIN_READABLE) {
         const z = MIN_READABLE;
         const y = rect.y + rect.height / 2 - stage.height / 2 / z;
         void flow.setViewport({ x: -(rect.x - 16) * z, y: -y * z, zoom: z }, { duration: 250 });
@@ -1039,6 +1184,50 @@ function Diagram() {
   );
 
   const boxOf = useMemo(() => new Map((view?.boxes ?? []).map((b) => [b.id, b])), [view]);
+
+  // Search: the system view's boxes are all on screen, so it is searched here; a use case
+  // asks Rust, which knows the boxes inside closed ones too.
+  const find = useCallback(
+    async (q: string): Promise<Hit[]> => {
+      if (useCase !== SYSTEM_CASE) return backend.search(q);
+      const n = q.trim().toLowerCase();
+      return (view?.boxes ?? [])
+        .filter((b) => b.label.toLowerCase().includes(n))
+        .sort((a, b) => Number(!a.label.toLowerCase().startsWith(n)) - Number(!b.label.toLowerCase().startsWith(n)))
+        .slice(0, 30)
+        .map((b) => ({ kind: "box" as const, box: b.id, label: b.label, detail: b.parent ?? "", datum: null }));
+    },
+    [useCase, view],
+  );
+  const kinds = useRef(new Map<string, string>());
+  for (const b of view?.boxes ?? []) kinds.current.set(b.id, b.kind);
+  const kindOf = useCallback((id: string) => {
+    if (id.startsWith("actor:")) return "actor";
+    if (id.startsWith("store:")) return "store";
+    if (id.startsWith("case:")) return "usecase";
+    if (id.includes("#")) return "function";
+    if (id.endsWith("/")) return "folder";
+    return kinds.current.get(id) ?? "file";
+  }, []);
+  const jump = useCallback(
+    async (h: Hit) => {
+      try {
+        if (useCase === SYSTEM_CASE) {
+          setSel({ kind: "box", id: h.box });
+          fitTo.current = h.box;
+          setPlaced((p) => new Map(p));
+          return;
+        }
+        const s = await backend.reveal(open, h.box);
+        await show(s.view, s.open, h.box);
+        setSel({ kind: "box", id: h.box });
+        if (h.datum) setTrace({ datum: h.datum, path: await backend.datumPath(s.open, h.datum) });
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [useCase, open, show],
+  );
   const ui: Ui = useMemo(() => {
     const notesOf = new Map<string, Note[]>();
     const gapsOf = new Map<string, string[]>();
@@ -1046,8 +1235,20 @@ function Diagram() {
     for (const g of view?.gaps ?? []) gapsOf.set(g.box, [...(gapsOf.get(g.box) ?? []), g.text]);
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
     const madeAt = (d: string) => at.get(d) ?? null;
-    return { trace, mark: (d) => markOf(trace, d), pickDatum, toggle, notesOf, gapsOf, madeAt, changed, rename };
-  }, [view, trace, pickDatum, toggle, changed, rename]);
+    const selectedBox = sel?.kind === "box" ? sel.id : null;
+    return {
+      trace,
+      mark: (d) => markOf(trace, d),
+      pickDatum,
+      toggle,
+      notesOf,
+      gapsOf,
+      madeAt,
+      changed,
+      rename,
+      selectedBox,
+    };
+  }, [view, trace, pickDatum, toggle, changed, rename, sel]);
 
   // React Flow owns the node and edge state (it measures them); layout replaces them.
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
@@ -1181,6 +1382,7 @@ function Diagram() {
             </span>
           ))}
         </div>
+        {view && <SearchBox find={find} kindOf={kindOf} onJump={(h) => void jump(h)} />}
         <span className="status">{status}</span>
         {stale && (
           <button className="badge" title={stale} onClick={() => setShowDiag(true)}>

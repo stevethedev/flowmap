@@ -36,10 +36,34 @@ h1 { margin: 0; font-size: 22px; line-height: 1; letter-spacing: -0.02em; font-w
   display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;
   padding: 6px 16px; border-bottom: 1px solid var(--line); font-size: 13px; min-height: 34px;
 }
+.crumbs { flex: 1 1 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .crumbs button { border: 0; background: none; padding: 2px 4px; cursor: pointer; border-radius: 4px; }
 .crumbs button:hover { background: var(--soft); }
 .crumbs b { color: var(--mute); font-weight: 400; }
 .status { margin-left: auto; color: var(--mute); }
+
+/* Search */
+.search { position: relative; flex: 0 1 300px; }
+.search input {
+  width: 100%; height: 28px; border: 1.5px solid var(--line); border-radius: 6px; background: var(--bg);
+  color: var(--ink); padding: 0 10px; font: inherit; font-size: 13px;
+}
+.search input:focus { outline: none; border-color: var(--ink); }
+.hits {
+  position: absolute; z-index: 20; top: 32px; left: 0; width: max(100%, 420px); max-height: 60vh; overflow: auto;
+  margin: 0; padding: 4px; list-style: none; background: var(--bg); border: 1.5px solid var(--ink); border-radius: 8px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.18);
+}
+.hits li {
+  display: grid; grid-template-columns: 44px minmax(0, 1fr); column-gap: 8px; align-items: baseline;
+  padding: 5px 8px; border-radius: 5px; cursor: pointer;
+}
+.hits li[aria-selected="true"] { background: var(--soft); }
+.hits li.none { display: block; color: var(--mute); cursor: default; }
+.hits .hk { color: var(--mute); font-size: 11px; text-transform: lowercase; }
+.hits .hk-datum { color: var(--red); }
+.hits .hl { font-family: var(--mono); font-size: 12.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hits small { grid-column: 2; color: var(--mute); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; min-height: 0; }
 .stage { position: relative; min-height: 0; outline: none; }
