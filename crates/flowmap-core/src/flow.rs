@@ -3350,7 +3350,14 @@ impl<'a> Run<'_, 'a> {
             }
             let d = self.datum(Origin::Event(format!("{}/{i}", h.site)));
             self.data[d].optional = p.optional || ty.optional;
-            given.insert(d);
+            // A reply is the way back to the actor, not something the actor gives.
+            let channel = ty
+                .named
+                .as_ref()
+                .is_some_and(|(m, t)| self.ws.catalog.sink_type(m, t));
+            if !channel {
+                given.insert(d);
+            }
             self.bind_pattern(&mut frame, &p.pattern, Val::one(d), &ty, Bind::Param);
         }
         frame.inset.extend(&given);

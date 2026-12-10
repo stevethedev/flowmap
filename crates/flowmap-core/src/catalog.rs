@@ -144,6 +144,15 @@ impl Catalog {
             .any(|c| module_is(&c.module, module) && matches(&c.function, function))
     }
 
+    /// Whether a type is a way back to an actor: some method of it is a sink, as
+    /// `FastifyReply.send` is (Rule 6.12).
+    pub fn sink_type(&self, module: &str, ty: &str) -> bool {
+        let prefix = format!("{ty}.");
+        self.sink
+            .iter()
+            .any(|s| module_is(&s.module, module) && s.function.starts_with(&prefix))
+    }
+
     /// Whether `module`'s `function` returns its receiver.
     pub fn fluent(&self, module: &str, function: &str) -> bool {
         self.fluent
