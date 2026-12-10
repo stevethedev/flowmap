@@ -125,6 +125,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    Lineage keeps them apart. change-outreach 873 to 438 lines, excalidraw 1,422 to 549, same box-to-box edges.
    One call, many callers (Rule 1.19): exchanges keep their call site; the same call reached by several call
    paths (same boxes, same condition) is one line with the union of what each gave and got.
+   change-outreach API trial (submit enrichment decision, a Fastify route): an entry with `site` and no `event`
+   names any function made on that line (Rule 6.10, fixture actors/route-handler); `[[callback]]` catalog entries
+   run the function a call is given with a value of the receiver's type (Rule 6.11, Prisma `$transaction`,
+   fixture actors/transaction). Still open: Tier 1 doesn't know Fastify's `reply`, so the Client gets `code()`.
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;

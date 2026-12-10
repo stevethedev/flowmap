@@ -1,0 +1,8 @@
+actor Database : answers PrismaClient.slot.create
+actor Database : answers PrismaClient.slot.findFirst
+actor Host : entry reviews.ts#reserve
+exchange actor:Host -> reviews.ts#reserve : {prisma, uid} -> {slot, taken}
+exchange reviews.ts#reserve -> actor:Database : {data} -> {slot}
+exchange reviews.ts#reserve -> actor:Database : {where} -> {taken}
+part uid of data
+part uid of where

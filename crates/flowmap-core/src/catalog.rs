@@ -31,6 +31,16 @@ pub struct ActorCall {
     pub actor: String,
 }
 
+/// A method that runs the function it is given with a value like its receiver, and gives
+/// back what that returns: `prisma.$transaction(async (tx) => …)` (Rule 6.11).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Callback {
+    pub module: String,
+    /// `Type.method`; the function's first parameter has the type `Type`.
+    pub function: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Mutators {
@@ -49,6 +59,8 @@ pub struct Catalog {
     pub exchange: Vec<ActorCall>,
     #[serde(default)]
     pub mutator: Vec<Mutators>,
+    #[serde(default)]
+    pub callback: Vec<Callback>,
 }
 
 impl Catalog {
@@ -79,6 +91,7 @@ impl Catalog {
         self.sink.extend(more.sink);
         self.exchange.extend(more.exchange);
         self.mutator.extend(more.mutator);
+        self.callback.extend(more.callback);
         self
     }
 
@@ -94,6 +107,13 @@ impl Catalog {
             .iter()
             .find(|x| x.module == module && matches(&x.function, function))
             .map(|x| x.actor.as_str())
+    }
+
+    /// Whether `module`'s `function` runs the function it is given (Rule 6.11).
+    pub fn callback(&self, module: &str, function: &str) -> bool {
+        self.callback
+            .iter()
+            .any(|c| c.module == module && matches(&c.function, function))
     }
 
     pub fn mutates(&self, method: &str) -> bool {

@@ -1,0 +1,6 @@
+actor Client : handler routes.ts:14
+exchange actor:Client -> routes.ts#decisionRoutes : {request} -> {record}
+exchange routes.ts#decisionRoutes -> decisions.ts#saveDecision : {request} -> {record}
+annotate decisions.ts#saveDecision : creates {record} from {request}
+name record : decisions.ts#saveDecision=record routes.ts#decisionRoutes=decision
+name request : decisions.ts#saveDecision=id routes.ts#decisionRoutes=request

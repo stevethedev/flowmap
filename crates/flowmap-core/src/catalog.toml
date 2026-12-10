@@ -95,6 +95,12 @@ module = "@prisma/client"
 function = "PrismaClient.$queryRawUnsafe"
 actor = "Database"
 
+# An interactive transaction runs its function with a client for the transaction, like
+# the one it was called on (Rule 6.11).
+[[callback]]
+module = "@prisma/client"
+function = "PrismaClient.$transaction"
+
 # Methods that change their receiver in place (Rule 5.2).
 [[mutator]]
 methods = ["push", "pop", "splice", "sort", "reverse", "fill", "set", "add", "delete", "clear"]

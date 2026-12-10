@@ -177,6 +177,14 @@ pub enum FnDef<'a> {
 }
 
 impl<'a> FnDef<'a> {
+    /// Byte offset where the function starts.
+    pub fn span_start(&self) -> u32 {
+        match self {
+            FnDef::Func(f) => f.span.start,
+            FnDef::Arrow(a) => a.span.start,
+        }
+    }
+
     /// Byte offset where the function ends.
     pub fn span_end(&self) -> usize {
         match self {

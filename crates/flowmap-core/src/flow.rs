@@ -225,6 +225,8 @@ struct Target<'a> {
 #[derive(Clone)]
 struct Handler {
     closure: usize,
+    /// The DOM event prop, `onClick`; empty for a function handed to something outside,
+    /// such as a route handler (Rule 6.10).
     prop: String,
     site: String,
 }
@@ -321,6 +323,10 @@ struct Run<'w, 'a> {
     sites: Vec<(usize, u32)>,
     /// The call site the next `invoke` enters from.
     call_at: Option<(usize, u32)>,
+    /// The entry names a function by its line, not a DOM event: any function made there.
+    site_handler: bool,
+    /// The use case's actor, as the entry names it.
+    entry_actor: String,
     /// Values passed to each `new Promise` executor's `resolve`.
     resolved: Vec<BTreeSet<D>>,
     /// Sink arguments other than the payload: they shape a delivery (Rule 8.4).
@@ -420,6 +426,8 @@ pub fn run<'w>(
         literal_types: HashMap::new(),
         sites: Vec::new(),
         call_at: None,
+        site_handler: entry.event.is_none() && entry.site.is_some(),
+        entry_actor: entry.actor.clone(),
         resolved: Vec::new(),
         sink_inputs: BTreeSet::new(),
         setup_given: None,
@@ -1523,7 +1531,22 @@ impl<'a> Run<'_, 'a> {
             box_id: frame.box_id.clone(),
             env: frame.locals.clone(),
         });
-        Val::Closure(self.closures.len() - 1)
+        let c = self.closures.len() - 1;
+        // An entry whose site is a function made on that line, with no event: the function
+        // is the use case, handed to something outside (`f.route({ handler })`) that calls it
+        // (Rule 6.10).
+        if self.site_handler
+            && let Some(s) = &self.site
+            && self.line_of(frame.file, def.span_start()) == *s
+            && self.handler_sites.insert(s.clone())
+        {
+            self.handlers.push(Handler {
+                closure: c,
+                prop: String::new(),
+                site: s.clone(),
+            });
+        }
+        Val::Closure(c)
     }
 
     fn eval(&mut self, frame: &mut Frame, e: &'a Expression<'a>) -> Val {
@@ -1791,8 +1814,18 @@ impl<'a> Run<'_, 'a> {
                 if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
                     return self.ask_actor(frame, &actor, &function, args, t.span.start);
                 }
+                // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
                 let deps = args.iter().flat_map(Val::data).collect();
-                Val::one(self.fresh(frame, t.span.start, deps))
+                let d = self.fresh(frame, t.span.start, deps);
+                let tag = match &t.tag {
+                    Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+                    Expression::Identifier(id) => Some(id.name.as_str()),
+                    _ => None,
+                };
+                if let Some(tag) = tag {
+                    self.data[d].hint.get_or_insert_with(|| format!("{tag}()"));
+                }
+                Val::one(d)
             }
             // `res?.setHeader(…)`, `req?.cookies?.uid`: read as the plain call or access.
             Expression::ChainExpression(ch) => match &ch.expression {
@@ -2654,6 +2687,26 @@ impl<'a> Run<'_, 'a> {
             }
             return Val::one(self.fresh(frame, c.span.start, BTreeSet::new()));
         }
+        // `prisma.$transaction(async (tx) => …)`: the function runs, given a value of the
+        // receiver's type, and the call gives back what it returns (Rule 6.11).
+        if let Some((module, function)) = self.boundary_name(frame, &c.callee)
+            && self.ws.catalog.callback(&module, &function)
+        {
+            let args = self.eval_args(frame, &c.arguments);
+            let ty = function.split('.').next().unwrap_or(&function).to_string();
+            let mut out = BTreeSet::new();
+            for a in &args {
+                if let Some(t) = self.target(a.clone()) {
+                    let given = self.fresh(frame, c.span.start, BTreeSet::new());
+                    self.data[given].ty.named = Some((module.clone(), ty.clone()));
+                    self.call_at = Some((frame.file, c.span.start));
+                    out.extend(self.invoke(frame, t, vec![Val::one(given)]).data());
+                }
+            }
+            if !out.is_empty() {
+                return Val::Data(out);
+            }
+        }
         // A call an actor answers is an exchange with that actor (Rule 6.7).
         if let Some((actor, function)) = self.answering_actor(frame, &c.callee) {
             let args = self.eval_args(frame, &c.arguments);
@@ -3179,6 +3232,9 @@ impl<'a> Run<'_, 'a> {
         let Some(t) = self.target(Val::Closure(h.closure)) else {
             return;
         };
+        if h.prop.is_empty() {
+            return self.run_site_handler(h, t);
+        }
         let event = &h.prop[2..];
         let ev = self.event_datum(&h.site, event);
         self.actors
@@ -3205,6 +3261,48 @@ impl<'a> Run<'_, 'a> {
         }
         let got = frame.delivered.clone();
         self.exchange("actor:User", &t.box_id, BTreeSet::from([ev]), got);
+    }
+}
+
+impl<'a> Run<'_, 'a> {
+    /// Runs a function handed to something outside as its own use case: the entry's actor
+    /// gives its parameters and gets what it returns or delivers (Rule 6.10).
+    fn run_site_handler(&mut self, h: &Handler, t: Target<'a>) {
+        let actor = self.entry_actor.clone();
+        self.actors
+            .push(format!("actor {actor} : handler {}", h.site));
+        let mut frame = Frame::new(t.file, t.box_id.clone());
+        frame.locals = t.env;
+        let mut given = BTreeSet::new();
+        for (i, p) in t.def.params().items.iter().enumerate() {
+            let ty = self.ann_ty_in(t.file, &p.type_annotation);
+            let d = self.datum(Origin::Event(format!("{}/{i}", h.site)));
+            self.data[d].optional = p.optional || ty.optional;
+            given.insert(d);
+            self.bind_pattern(&mut frame, &p.pattern, Val::one(d), &ty, Bind::Param);
+        }
+        frame.inset.extend(&given);
+        self.stack = vec![t.box_id.clone()];
+        self.exec_body(&mut frame, t.def);
+        for (d, from) in std::mem::take(&mut frame.updated) {
+            self.updates
+                .entry((t.box_id.clone(), d))
+                .or_default()
+                .extend(from);
+        }
+        // A returned object literal gives what it holds (Rule 2.10).
+        let mut got = BTreeSet::new();
+        for d in frame.ret.iter().flat_map(Val::data) {
+            let x = &self.data[d];
+            let unnamed = x.name.is_none() && x.literal.is_none() && x.hint.is_none();
+            if unnamed && x.created_in.as_deref() == Some(t.box_id.as_str()) && !x.deps.is_empty() {
+                got.extend(x.deps.clone());
+            } else {
+                got.insert(d);
+            }
+        }
+        got.extend(&frame.delivered);
+        self.exchange(&format!("actor:{actor}"), &t.box_id, given, got);
     }
 }
 
