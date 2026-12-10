@@ -236,6 +236,75 @@ pub fn analyze_keeping(
     model
 }
 
+/// Several use cases of one folder at Tier 1, for the system view (design: System view):
+/// the folder is loaded, parsed and indexed once, and each entry walked on its own. Each result is what `analyze_model` gives for that entry with those names.
+pub fn analyze_many(
+    src: &Path,
+    cases: &[(Entry, flow::Names)],
+    catalog: &catalog::Catalog,
+) -> Result<Vec<Result<flow::Model, AnalyzeError>>, AnalyzeError> {
+    let sources = workspace::Sources::load(src)?;
+    let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
+    // The parsed code cannot be shared across threads, so each thread parses its own copy
+    // of the shared text and walks its share of the cases: a parse costs less than a walk
+    // when there are many. At most four copies, to bound memory.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(4)
+        .min(cases.len().div_ceil(8))
+        .max(1);
+    let walk_share = |share: &[(usize, &(Entry, flow::Names))]| {
+        let allocs: Vec<oxc_allocator::Allocator> =
+            sources.texts.iter().map(|_| Default::default()).collect();
+        let mut broken = Vec::new();
+        let programs = workspace::parse(&sources, &allocs, &mut broken);
+        let ws = workspace::Workspace::index(&sources, &programs, catalog);
+        share
+            .iter()
+            .map(|(i, (entry, names))| {
+                let m = flow::run(&ws, entry, &root, None).map(|mut m| {
+                    m.rename(names);
+                    m
+                });
+                (*i, m)
+            })
+            .collect::<Vec<_>>()
+    };
+    let indexed: Vec<(usize, &(Entry, flow::Names))> = cases.iter().enumerate().collect();
+    let shares: Vec<Vec<(usize, &(Entry, flow::Names))>> = (0..threads)
+        .map(|t| {
+            indexed
+                .iter()
+                .filter(|(i, _)| i % threads == t)
+                .copied()
+                .collect()
+        })
+        .collect();
+    let mut results: Vec<Option<Result<flow::Model, AnalyzeError>>> =
+        cases.iter().map(|_| None).collect();
+    if threads == 1 {
+        for (i, m) in walk_share(&shares[0]) {
+            results[i] = Some(m);
+        }
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = shares
+                .iter()
+                .map(|sh| scope.spawn(|| walk_share(sh)))
+                .collect();
+            for h in handles {
+                for (i, m) in h.join().expect("a walk thread panicked") {
+                    results[i] = Some(m);
+                }
+            }
+        });
+    }
+    Ok(results
+        .into_iter()
+        .map(|r| r.expect("every case is walked"))
+        .collect())
+}
+
 /// The analysis, and the compiler it started when none was kept.
 fn stages(
     src: &Path,

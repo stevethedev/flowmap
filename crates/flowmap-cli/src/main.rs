@@ -82,11 +82,19 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 catalog,
                 ..Options::new(tier, Level::Function)
             };
+            let loaded: Vec<(Entry, flowmap_core::flow::Names)> = entries
+                .iter()
+                .map(|p| {
+                    Entry::load(p)
+                        .map(|e| (e, Default::default()))
+                        .map_err(|e| e.to_string())
+                })
+                .collect::<Result<_, _>>()?;
+            let models = flowmap_core::analyze_many(&src, &loaded, &opts.catalog)
+                .map_err(|e| e.to_string())?;
             let mut cases = Vec::new();
-            for path in &entries {
-                let entry = Entry::load(path).map_err(|e| e.to_string())?;
-                let model = flowmap_core::analyze_model(&src, &entry, &opts)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            for (path, model) in entries.iter().zip(models) {
+                let model = model.map_err(|e| format!("{}: {e}", path.display()))?;
                 let id = path
                     .file_stem()
                     .map_or("case".into(), |s| s.to_string_lossy().into_owned());

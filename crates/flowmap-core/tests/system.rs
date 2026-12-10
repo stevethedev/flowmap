@@ -46,3 +46,37 @@ fn a_job_one_use_case_adds_reaches_the_stage_that_runs_it() {
         "{lines:#?}"
     );
 }
+
+#[test]
+fn many_use_cases_from_one_parse_match_each_on_its_own() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");
+    let entries: Vec<Entry> = [
+        ("decide.ts#onDecide", "Client"),
+        ("deliver.ts#DeliveryStage.handle", "Queue"),
+        ("decide.ts#onDecide", "Host"),
+    ]
+    .into_iter()
+    .map(|(e, a)| Entry {
+        entry: e.into(),
+        actor: a.into(),
+        event: None,
+        site: None,
+    })
+    .collect();
+    // Enough cases for several threads, each with its own parse.
+    let cases: Vec<_> = (0..20)
+        .map(|i| (entries[i % entries.len()].clone(), Default::default()))
+        .collect();
+    let opts = Options::new(Tier::One, Level::Function);
+    let many = flowmap_core::analyze_many(&src, &cases, &opts.catalog).unwrap();
+    assert_eq!(many.len(), cases.len());
+    for ((e, _), m) in cases.iter().zip(many) {
+        let alone = analyze_model(&src, e, &opts).unwrap();
+        assert_eq!(
+            m.unwrap().trace_at(Level::Function).to_string(),
+            alone.trace_at(Level::Function).to_string(),
+            "{}",
+            e.entry
+        );
+    }
+}

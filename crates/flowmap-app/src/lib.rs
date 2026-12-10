@@ -42,6 +42,8 @@ struct App {
     root: Mutex<Option<PathBuf>>,
     /// The use cases suggested for it last, by id.
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
+    /// The system view, until a file in the project or its use cases change.
+    system: Mutex<Option<View>>,
 }
 
 struct Compiler {
@@ -119,6 +121,7 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *state.analysis.lock().unwrap() = None;
     *state.root.lock().unwrap() = root.canonicalize().ok();
     state.suggestions.lock().unwrap().clear();
+    *state.system.lock().unwrap() = None;
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
@@ -357,6 +360,8 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
                 note(&app, &mut changes, ev);
             }
             if !changes.is_empty() {
+                // Any change can change any use case: the system view is made again.
+                *app.state::<App>().system.lock().unwrap() = None;
                 reanalyze(&app, &changes);
             }
         }
@@ -695,6 +700,7 @@ fn rename(state: State<'_, App>, open: Vec<String>, datum: String, name: String)
         p.names.get(&case).cloned().unwrap_or_default()
     };
     a.model.rename(&names);
+    *state.system.lock().unwrap() = None;
     let set: BTreeSet<String> = open
         .into_iter()
         .filter(|o| a.tree.nodes.contains_key(o))
@@ -791,7 +797,15 @@ fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
 /// actors they share, each use case a box the webview opens as its own diagram. The use case
 /// on screen is cleared, so saving the view and re-analysis leave the use cases alone.
 #[tauri::command]
-async fn system_view(state: State<'_, App>) -> Res<Shown> {
+async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
+    state.generation.fetch_add(1, Ordering::SeqCst);
+    *state.case.lock().unwrap() = None;
+    if let Some(v) = state.system.lock().unwrap().clone() {
+        return Ok(Shown {
+            view: v,
+            open: Vec::new(),
+        });
+    }
     let jobs: Vec<(String, String, Job)> = {
         let guard = state.project.lock().unwrap();
         let p = guard.as_ref().ok_or("no project is open")?;
@@ -802,24 +816,46 @@ async fn system_view(state: State<'_, App>) -> Res<Shown> {
             .map(|c| job(&state, &c.id).map(|j| (c.id.clone(), c.title.clone(), j)))
             .collect::<Res<_>>()?
     };
-    state.generation.fetch_add(1, Ordering::SeqCst);
-    *state.case.lock().unwrap() = None;
     let cases = tauri::async_runtime::spawn_blocking(move || {
-        let mut cases = Vec::new();
-        for (id, title, job) in jobs {
-            // One failing use case is shown without its exchanges, not as an error.
-            let touches = match run_job(job, None, None, &FileChanges::default()).0 {
-                Ok((a, _)) => a.model.touches(),
-                Err(_) => Vec::new(),
-            };
-            cases.push(flowmap_core::system::Case { id, title, touches });
+        // Use cases that read the same folder share one parse (`analyze_many`).
+        let mut by_src: std::collections::BTreeMap<PathBuf, Vec<usize>> = Default::default();
+        for (i, (_, _, j)) in jobs.iter().enumerate() {
+            by_src.entry(j.src.clone()).or_default().push(i);
         }
-        cases
+        let mut touches: Vec<Vec<flowmap_core::flow::Touch>> =
+            jobs.iter().map(|_| Vec::new()).collect();
+        for (src, idx) in by_src {
+            let catalog = jobs[idx[0]].2.catalog.clone();
+            let cases: Vec<_> = idx
+                .iter()
+                .map(|i| (jobs[*i].2.entry.clone(), jobs[*i].2.names.clone()))
+                .collect();
+            // One failing use case is shown without its exchanges, not as an error.
+            if let Ok(models) = flowmap_core::analyze_many(&src, &cases, &catalog) {
+                for (i, m) in idx.iter().zip(models) {
+                    if let Ok(m) = m {
+                        touches[*i] = m.touches();
+                    }
+                }
+            }
+        }
+        jobs.into_iter()
+            .zip(touches)
+            .map(|((id, title, _), touches)| flowmap_core::system::Case { id, title, touches })
+            .collect::<Vec<_>>()
     })
     .await
     .map_err(|e| e.to_string())?;
+    let view = flowmap_core::system::system(&cases);
+    *state.system.lock().unwrap() = Some(view.clone());
+    // Opened before any use case: watch the project, so a change makes the view again.
+    if state.watcher.lock().unwrap().is_none()
+        && let Some(root) = state.root()
+    {
+        watch(&app, &state, std::path::Path::new(&root));
+    }
     Ok(Shown {
-        view: flowmap_core::system::system(&cases),
+        view,
         open: Vec::new(),
     })
 }

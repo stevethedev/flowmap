@@ -153,6 +153,9 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    parameters and fields (`arg_paths`, `param_paths`, `field_paths`), kebab case, suffix match when unique
    (`system::join_queues`). Test tests/system.rs on fixtures/system/project. change-outreach: 15 of 19 named
    producer queues reach their stage. Wiring code and schedules are not followed yet.
+   Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
+   parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
+   same output. The app caches the system view until a file changes, the project reopens, or a name is given.
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;
