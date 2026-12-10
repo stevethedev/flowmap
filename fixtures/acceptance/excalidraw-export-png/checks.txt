@@ -33,7 +33,7 @@ line exchange components/App.tsx#App.onExportImage -> components/App.tsx#App.ren
 line exchange components/App.tsx#App.renderEnvironment -> components/App.host.ts#AppHost.renderEnvironment : ∅ -> {_renderEnvironment, renderEnvironment}
 line exchange components/App.tsx#App.onExportImage -> data/index.ts#exportCanvas : {EXPORT_IMAGE_TYPES.png, _renderEnvironment, exportedElements, exportingFrame, files, fontResolvers, name#3, renderEnvironment, state} -> {blob, blob#2, fileHandle}
 line exchange data/index.ts#exportCanvas -> scene/export.ts#exportScene : {config#2, data, type} -> {canvas}
-line exchange scene/export.ts#exportScene -> scene/export.ts#exportToCanvas : {config#3, data#2, type} -> {canvas}
+line exchange scene/export.ts#exportScene -> scene/export.ts#exportToCanvas : {config#2, data, type} -> {canvas}
 line part exportedElements of data
 line part config of config#2
 edge scene/export.ts#exportToCanvas -> renderer/staticScene.ts#renderStaticScene

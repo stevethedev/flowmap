@@ -147,6 +147,9 @@ struct Datum {
     members: BTreeSet<D>,
     /// Where it was made, `file:line`, for telling same-name data apart (Rule 2.7).
     at: Option<String>,
+    /// The expression that made it, without the call path: data made at one site by
+    /// different callers share a label (Rule 2.12).
+    site: Option<String>,
     /// The name the code gives it, while a name from the app replaces it (Rule 2.11).
     code_name: Option<Option<String>>,
     /// `n` when it shares its name with another datum in some box: written `name#n` (Rule 2.7).
@@ -586,6 +589,11 @@ impl<'a> Run<'_, 'a> {
         });
         if let Origin::Site(file, start, _) = &origin {
             self.sites_of.push((d, *file, *start));
+            self.data[d].site = Some(format!("{file}:{start}"));
+        }
+        // A part of a datum made at a site is made there too: `result.openaiResponse`.
+        if let Origin::Part(p, k) = &origin {
+            self.data[d].site = self.data[*p].site.as_ref().map(|s| format!("{s}.{k}"));
         }
         self.intern.insert(origin, d);
         d
@@ -3338,7 +3346,12 @@ impl Model {
             self.data
                 .iter()
                 .enumerate()
-                .filter(|(i, x)| *i != d && x.locals.iter().any(|(xb, xl)| xb == b && xl == l))
+                // Twins share a label and every local name (Rule 2.12): they are one datum here.
+                .filter(|(i, x)| {
+                    *i != d
+                        && self.base_label(*i) != label
+                        && x.locals.iter().any(|(xb, xl)| xb == b && xl == l)
+                })
                 .count()
         };
         let all = self.data[d]
@@ -3418,6 +3431,77 @@ impl Model {
             parent.insert(d, r);
             r
         }
+        // One site reached by several call paths: one label, so a box's work shows once
+        // however many callers reach it (Rule 2.12). Twins that some box holds together stay
+        // apart: summary and topics, both made by one provider call, both reach the stage.
+        let site_key: Vec<Option<(String, Option<String>)>> = self
+            .data
+            .iter()
+            .map(|x| {
+                x.name
+                    .as_ref()
+                    .and(x.site.clone())
+                    .map(|s| (s, x.name.clone()))
+            })
+            .collect();
+        let mut by_site: BTreeMap<(String, Option<String>), Vec<D>> = BTreeMap::new();
+        for d in held.values().flatten().filter(|d| !self.called.contains(d)) {
+            if let Some(k) = &site_key[*d] {
+                by_site.entry(k.clone()).or_default().push(*d);
+            }
+        }
+        // Twins that one line holds together stay apart: the same exchange, or what one
+        // datum is made from.
+        let mut together: HashSet<(D, D)> = HashSet::new();
+        let mut facts: Vec<Vec<D>> = Vec::new();
+        for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
+            facts.push(x.given.iter().chain(&x.got).copied().collect());
+        }
+        for d in held.values().flatten() {
+            facts.push(self.data[*d].deps.iter().copied().collect());
+        }
+        for ds in &facts {
+            let mut in_fact: HashMap<&(String, Option<String>), Vec<D>> = HashMap::new();
+            for d in ds {
+                if let Some(k) = &site_key[*d] {
+                    in_fact.entry(k).or_default().push(*d);
+                }
+            }
+            for same in in_fact.values().filter(|s| s.len() > 1) {
+                for a in same {
+                    for b in same {
+                        if a != b {
+                            together.insert((*a, *b));
+                        }
+                    }
+                }
+            }
+        }
+        // Each twin joins the first class of its site that holds nothing it meets.
+        let mut class_of: HashMap<D, (String, Option<String>, usize)> = HashMap::new();
+        for (k, same) in by_site.iter_mut() {
+            same.sort_unstable();
+            same.dedup();
+            let mut classes: Vec<Vec<D>> = Vec::new();
+            for d in same.iter() {
+                let i = classes
+                    .iter()
+                    .position(|c| c.iter().all(|o| !together.contains(&(*d, *o))))
+                    .unwrap_or_else(|| {
+                        classes.push(Vec::new());
+                        classes.len() - 1
+                    });
+                classes[i].push(*d);
+                class_of.insert(*d, (k.0.clone(), k.1.clone(), i));
+            }
+            for c in classes.iter().filter(|c| c.len() > 1) {
+                for d in c {
+                    let (a, b) = (root(&mut parent, c[0]), root(&mut parent, *d));
+                    parent.insert(a.max(b), a.min(b));
+                }
+            }
+        }
+        let twin = |d: D| class_of.get(&d).cloned();
         for ds in held.values() {
             let mut by: BTreeMap<&str, Vec<D>> = BTreeMap::new();
             for d in ds.iter().filter(|d| !self.called.contains(d)) {
@@ -3437,12 +3521,34 @@ impl Model {
             let r = root(&mut parent, d);
             sets.entry(r).or_default().push(d);
         }
+        let mut numbered = Vec::new();
         for mut same in sets.into_values() {
             same.sort_unstable();
             same.dedup();
-            for (i, d) in same.into_iter().enumerate() {
-                self.data[d].number = i + 1;
+            // Twins take one number: the order their first member was made. A set of
+            // twins only is not numbered at all.
+            let distinct: HashSet<_> = same.iter().map(|d| twin(*d).ok_or(*d)).collect();
+            if distinct.len() < 2 {
+                continue;
             }
+            let mut numbers: HashMap<(String, Option<String>, usize), usize> = HashMap::new();
+            let mut next = 0;
+            for d in same {
+                let n = match twin(d) {
+                    Some(k) => *numbers.entry(k).or_insert_with(|| {
+                        next += 1;
+                        next
+                    }),
+                    None => {
+                        next += 1;
+                        next
+                    }
+                };
+                numbered.push((d, n));
+            }
+        }
+        for (d, n) in numbered {
+            self.data[d].number = n;
         }
     }
 
