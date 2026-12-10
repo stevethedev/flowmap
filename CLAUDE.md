@@ -141,6 +141,9 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    them; the app's "Find use cases" lists them and Add appends to `.flowmap/use-cases.toml` (atomic, creating
    `.flowmap/` if needed). Sites can name a handler by the key of the call it is handed to. Every suggestion on
    change-outreach (161) analyzes; that run found literals the trace couldn't hold (identity/odd-literals).
+   Returned choices (Rule 2.14): `return c ? a : b` is a or b (not bound choices, not constants-only), null and
+   undefined drop out of a function's result, and data a box returns from different statements are alternatives
+   that share a label (identity/returned-choices). Contact bio-link stage 802 to 716 lines.
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;

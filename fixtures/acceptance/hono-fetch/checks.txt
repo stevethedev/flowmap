@@ -21,7 +21,8 @@ edge context.ts#Context.constructor -> store:context.ts#Context.#matchResult
 # 8. not found
 edge hono-base.ts#Hono.#dispatch -> hono-base.ts#notFoundHandler
 # #dispatch and compose both reach notFoundHandler; its one c.text call is one line (Rule 1.19).
-line exchange hono-base.ts#notFoundHandler -> context.ts#Context.text : {'404 Not Found', 404} -> {res#8, text()}
+# text returns `cond ? new Response(text) : this.#newResponse(…)`: the reply is either (Rule 2.14).
+line exchange hono-base.ts#notFoundHandler -> context.ts#Context.text : {'404 Not Found', 404} -> {createResponseInstance(), res#10, res#9, text()}
 # 9. the Response
 edge context.ts#Context.text -> context.ts#Context.#newResponse
 edge context.ts#Context.text -> context.ts#setDefaultContentType
@@ -63,7 +64,8 @@ edge context.ts#Context.constructor -> store:context.ts#Context.#matchResult
 # 8. not found
 edge hono-base.ts#Hono.#dispatch -> hono-base.ts#notFoundHandler
 # #dispatch and compose both reach notFoundHandler; its one c.text call is one line (Rule 1.19).
-line exchange hono-base.ts#notFoundHandler -> context.ts#Context.text : {'404 Not Found', 404} -> {res#8, text()}
+# text returns `cond ? new Response(text) : this.#newResponse(…)`: the reply is either (Rule 2.14).
+line exchange hono-base.ts#notFoundHandler -> context.ts#Context.text : {'404 Not Found', 404} -> {createResponseInstance(), res#10, res#9, text()}
 # 9. the Response
 edge context.ts#Context.text -> context.ts#Context.#newResponse
 edge context.ts#Context.text -> context.ts#setDefaultContentType

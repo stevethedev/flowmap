@@ -1,0 +1,7 @@
+actor User : entry page.ts#onParse
+exchange actor:User -> page.ts#onParse : {url} -> {found}
+exchange links.ts#toProfile -> links.ts#profile : {'x', url} -> {found} when host === 'x.com' && host.length > 0
+exchange links.ts#toProfile -> links.ts#profile : {'youtube', url} -> {found} when host === 'youtube.com'
+exchange page.ts#onParse -> links.ts#toProfile : {url} -> {found}
+annotate links.ts#profile : creates {found} from {url}
+name url : links.ts#profile=value links.ts#toProfile=url page.ts#onParse=url

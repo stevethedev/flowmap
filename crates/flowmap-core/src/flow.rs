@@ -177,6 +177,9 @@ struct Datum {
     /// The expression that made it, without the call path: data made at one site by
     /// different callers share a label (Rule 2.12).
     site: Option<String>,
+    /// The return statements that returned it, by box and where the statement starts: twins
+    /// that a box returns from different statements are alternatives (Rule 2.12).
+    returns: Vec<(String, u32)>,
     /// An output field made for the use case's actor: it takes the plain name (Rule 2.13).
     output: bool,
     /// For an object literal made into one datum: its keys and what each held (Rule 2.13).
@@ -358,6 +361,8 @@ struct Run<'w, 'a> {
     site_handler: bool,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
+    /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
+    return_at: Option<u32>,
     /// The keys of the calls being evaluated, innermost last, for naming handlers.
     call_keys: Vec<Option<String>>,
     /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
@@ -466,6 +471,7 @@ pub fn run<'w>(
         site_handler: entry.event.is_none() && entry.site.is_some(),
         entry_actor: entry.actor.clone(),
         call_keys: Vec::new(),
+        return_at: None,
         param_types: HashMap::new(),
         sink_results: BTreeSet::new(),
         resolved: Vec::new(),
@@ -1209,8 +1215,16 @@ impl<'a> Run<'_, 'a> {
             }
             Statement::ReturnStatement(r) => {
                 if let Some(arg) = &r.argument {
+                    self.return_at = Some(arg.without_parentheses().span().start);
                     let v = self.eval(frame, arg);
+                    self.return_at = None;
                     let v = self.materialize(frame, v);
+                    for d in v.data() {
+                        let at = (frame.box_id.clone(), r.span.start);
+                        if !self.data[d].returns.contains(&at) {
+                            self.data[d].returns.push(at);
+                        }
+                    }
                     frame.ret.push(v);
                 }
                 frame.done |= frame.uncertain == 0;
@@ -1791,8 +1805,9 @@ impl<'a> Run<'_, 'a> {
                     LogicalOperator::Coalesce => format!("{left} == null"),
                 };
                 frame.conds.push(cond);
-                deps.extend(self.eval(frame, &b.right).data());
+                let right = self.eval(frame, &b.right);
                 frame.conds.pop();
+                deps.extend(right.data());
                 Val::one(self.fresh(frame, b.span.start, deps))
             }
             Expression::ConditionalExpression(c) => {
@@ -1801,14 +1816,28 @@ impl<'a> Run<'_, 'a> {
                     Some(false) => return self.eval(frame, &c.alternate),
                     None => {}
                 }
+                let returned = self.return_at == Some(c.span.start);
                 let mut deps = self.eval(frame, &c.test).data();
                 let cond = self.cond_text(frame, &c.test);
                 frame.conds.push(cond.clone());
-                deps.extend(self.eval(frame, &c.consequent).data());
+                if returned {
+                    self.return_at = Some(c.consequent.without_parentheses().span().start);
+                }
+                let yes = self.eval(frame, &c.consequent);
                 frame.conds.pop();
                 frame.conds.push(Self::negate(&cond));
-                deps.extend(self.eval(frame, &c.alternate).data());
+                if returned {
+                    self.return_at = Some(c.alternate.without_parentheses().span().start);
+                }
+                let no = self.eval(frame, &c.alternate);
                 frame.conds.pop();
+                // `return c ? a : b` gives a or b; the test decides which, it is not part of
+                // what is returned (Rule 2.14). A choice that is bound stays one named value.
+                if returned && let Some(v) = self.choice(&[yes.clone(), no.clone()]) {
+                    return v;
+                }
+                deps.extend(yes.data());
+                deps.extend(no.data());
                 Val::one(self.fresh(frame, c.span.start, deps))
             }
             Expression::UnaryExpression(u) => {
@@ -2773,6 +2802,28 @@ impl<'a> Run<'_, 'a> {
         return Val::one(r);
     }
 
+    /// The value of a choice between `vals` (Rule 2.14): each one's data, without `null` and
+    /// `undefined`, which carry none. `None` when a value is not plain data (an object
+    /// literal, a function) or all are constants, so the caller makes one datum as before.
+    fn choice(&self, vals: &[Val]) -> Option<Val> {
+        let mut out = BTreeSet::new();
+        for v in vals {
+            match v {
+                Val::Data(ds) => out.extend(ds.iter().copied().filter(|d| {
+                    !matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"))
+                })),
+                Val::Unknown => {}
+                _ => return None,
+            }
+        }
+        // Only constants (`theme === "dark" ? "light" : "dark"`): a value worked out from
+        // the test, one datum as before.
+        if out.iter().all(|d| self.data[*d].literal.is_some()) {
+            return None;
+        }
+        Some(Val::Data(out))
+    }
+
     /// A call's key for naming the handlers it is handed, read from the code: its first
     /// argument when that is a name or a string (`app.get("/x", h)`), or the `url` or `path`
     /// of an object argument (`f.route({ url: SUBMIT_ROUTE, handler })`) (Rule 6.10).
@@ -3365,7 +3416,18 @@ impl<'a> Run<'_, 'a> {
         }
         let result = match callee.ret.as_slice() {
             [single @ (Val::Closure(_) | Val::Func(..) | Val::Group(..))] => single.clone(),
-            rets => Val::Data(rets.iter().flat_map(Val::data).collect()),
+            rets => {
+                // A function that sometimes returns `null` or `undefined` gives what else it
+                // returns: those carry no data (Rule 2.14).
+                let all: BTreeSet<D> = rets.iter().flat_map(Val::data).collect();
+                let empty =
+                    |d: &D| matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"));
+                if all.iter().any(|d| !empty(d)) {
+                    Val::Data(all.into_iter().filter(|d| !empty(d)).collect())
+                } else {
+                    Val::Data(all)
+                }
+            }
         };
         if inline {
             for (d, from) in callee.updated {
@@ -3798,14 +3860,41 @@ impl Model {
         // Twins that one line holds together stay apart: the same exchange, or what one
         // datum is made from.
         let mut together: HashSet<(D, D)> = HashSet::new();
-        let mut facts: Vec<Vec<D>> = Vec::new();
+        // What an exchange gets back may list alternatives: twins its answerer returns from
+        // different return statements (`return a ? profile(x) : null` in twenty places) can
+        // share a label there, unlike twins one statement returns together.
+        let mut facts: Vec<(Vec<D>, Option<&str>)> = Vec::new();
         for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
-            facts.push(x.given.iter().chain(&x.got).copied().collect());
+            facts.push((x.given.iter().copied().collect(), None));
+            facts.push((x.got.iter().copied().collect(), Some(x.answerer.as_str())));
         }
         for d in held.values().flatten() {
-            facts.push(self.data[*d].deps.iter().copied().collect());
+            facts.push((self.data[*d].deps.iter().copied().collect(), None));
         }
-        for ds in &facts {
+        // Two data some box returns only from different statements are outcomes of different
+        // paths: they never hold together, so above that box they can share a label too.
+        let alternatives = |a: D, b: D, _bx: &str| {
+            let boxes = |d: D| -> BTreeSet<&str> {
+                self.data[d]
+                    .returns
+                    .iter()
+                    .map(|(rb, _)| rb.as_str())
+                    .collect()
+            };
+            boxes(a).intersection(&boxes(b)).any(|bx| {
+                let at = |d: D| -> Vec<u32> {
+                    self.data[d]
+                        .returns
+                        .iter()
+                        .filter(|(rb, _)| rb == bx)
+                        .map(|(_, s)| *s)
+                        .collect()
+                };
+                let (sa, sb) = (at(a), at(b));
+                sa.iter().all(|x| !sb.contains(x))
+            })
+        };
+        for (ds, answerer) in &facts {
             let mut in_fact: HashMap<&(String, Option<String>), Vec<D>> = HashMap::new();
             for d in ds {
                 if let Some(k) = &site_key[*d] {
@@ -3815,7 +3904,7 @@ impl Model {
             for same in in_fact.values().filter(|s| s.len() > 1) {
                 for a in same {
                     for b in same {
-                        if a != b {
+                        if a != b && !answerer.is_some_and(|bx| alternatives(*a, *b, bx)) {
                             together.insert((*a, *b));
                         }
                     }

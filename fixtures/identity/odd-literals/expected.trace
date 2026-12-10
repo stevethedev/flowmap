@@ -1,4 +1,6 @@
 actor User : entry csv.ts#onImport
-exchange actor:User -> csv.ts#onImport : {text} -> {rows}
-exchange csv.ts#onImport -> split.ts#split : {'(none)', /[',\r\n]/u, text} -> {rows}
-annotate split.ts#split : creates {rows} from {text}
+exchange actor:User -> csv.ts#onImport : {text} -> {parts, rows}
+exchange csv.ts#onImport -> split.ts#split : {'(none)', /[',\r\n]/u, text} -> {parts, rows}
+annotate split.ts#split : creates {parts} from {text}
+annotate split.ts#split : creates {rows}
+name parts : csv.ts#onImport=rows split.ts#split=parts
