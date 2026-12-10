@@ -155,17 +155,23 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    producer queues reach their stage.
    Stage events (wiring): `suggest` also finds `x.on("<stage>:completed"|":failed", handler)` (Queue, site
    `file:<stage>:<event>`); a site handler by call key may be any function the call is handed, made elsewhere
-   (`handlers.filterCompleted`). Such a use case consumes `<stage>` (`event_of_site`). A site handler's setup
-   stops once the handler is found by key (`Run::halt`), and its own effects, gaps and deliveries are dropped
-   (case-0 exchanges kept only for what they compute: `lineage`). Rule 1.21: an object literal a function
+   (`handlers.filterCompleted`, read by `peek_fn` without running anything). Such a use case consumes `<stage>`
+   (`event_of_site`). A site handler's setup runs whole, and its own effects, gaps and deliveries are dropped
+   (case-0 exchanges kept only for what they compute: `lineage`). Shared setups: `flow::setup` collects the
+   handlers of every wanted site, `flow::finish` runs one site's on a clone (`Run` is Clone; a clone has no
+   Tier 2 compiler, `TsgoSlot`). `run` goes the same way for a single site, so a use case reads the same alone
+   and in `analyze_many`, which groups site entries by entry and actor (`run_sites`; test in tests/system.rs).
+   Parameter paths are per call: a call with no path for a parameter clears the last one's; a string argument
+   is its own path. Rule 1.21: an object literal a function
    returns keeps its functions callable through the datum (`fn_fields`). Destructuring defaults that name a
    function apply when the key is missing. Rule 6.14: a `[[sink]]` may name its target argument (`target_arg`),
    and `module = "*"` matches a method on a value the code was handed (`context.dispatch(QueueName.X, job)`);
    targets read by `Enum.Member` resolve to the enum's value (`queue_name`), through parameters and object
    properties (`arg_field_paths`). Fixture actors/stage-events, tests/system.rs, tests/suggest.rs.
    change-outreach (215 use cases with the dispatch sink in its catalog): 31 of 53 queues linked (was 15 of 48);
-   unlinked consumers are mostly cron schedules and a route-kind dispatch. 17 s on two cloud cores: each stage
-   event re-runs `main` up to its `.on`.
+   unlinked consumers are mostly cron schedules. With shared setups: 33 of 53 linked, 9 s on two cloud cores
+   for all 215 (17 s when each stage event ran `main` itself); one stage event alone takes about 1.7 s. Route
+   handlers by key now get their catalog parameter types again (Fastify reply is the way back, not given).
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

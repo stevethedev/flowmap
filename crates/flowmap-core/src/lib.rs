@@ -253,33 +253,60 @@ pub fn analyze_many(
         .min(4)
         .min(cases.len().div_ceil(8))
         .max(1);
-    let walk_share = |share: &[(usize, &(Entry, flow::Names))]| {
+    // Use cases that are sites of one entry and actor (a worker's stage events) share one
+    // setup: a job is one such group, or one use case on its own.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_entry: std::collections::HashMap<(&str, &str), usize> = Default::default();
+    for (i, (e, _)) in cases.iter().enumerate() {
+        if e.site.is_some() && e.event.is_none() {
+            let g = *by_entry
+                .entry((e.entry.as_str(), e.actor.as_str()))
+                .or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+            groups[g].push(i);
+        } else {
+            groups.push(vec![i]);
+        }
+    }
+    let walk_share = |share: &[&Vec<usize>]| {
         let allocs: Vec<oxc_allocator::Allocator> =
             sources.texts.iter().map(|_| Default::default()).collect();
         let mut broken = Vec::new();
         let programs = workspace::parse(&sources, &allocs, &mut broken);
         let ws = workspace::Workspace::index(&sources, &programs, catalog);
-        share
-            .iter()
-            .map(|(i, (entry, names))| {
-                let m = flow::run(&ws, entry, &root, None).map(|mut m| {
-                    m.rename(names);
-                    m
-                });
-                (*i, m)
-            })
-            .collect::<Vec<_>>()
+        let mut out = Vec::new();
+        for job in share {
+            let models = if job.len() == 1 {
+                vec![flow::run(&ws, &cases[job[0]].0, &root, None)]
+            } else {
+                let entries: Vec<Entry> = job.iter().map(|i| cases[*i].0.clone()).collect();
+                flow::run_sites(&ws, &entries, &root)
+            };
+            for (i, m) in job.iter().zip(models) {
+                out.push((
+                    *i,
+                    m.map(|mut m| {
+                        m.rename(&cases[*i].1);
+                        m
+                    }),
+                ));
+            }
+        }
+        out
     };
-    let indexed: Vec<(usize, &(Entry, flow::Names))> = cases.iter().enumerate().collect();
-    let shares: Vec<Vec<(usize, &(Entry, flow::Names))>> = (0..threads)
-        .map(|t| {
-            indexed
-                .iter()
-                .filter(|(i, _)| i % threads == t)
-                .copied()
-                .collect()
-        })
-        .collect();
+    // Largest jobs first, each to the thread with the least work so far.
+    let mut order: Vec<&Vec<usize>> = groups.iter().collect();
+    order.sort_by_key(|g| std::cmp::Reverse(g.len()));
+    let mut shares: Vec<Vec<&Vec<usize>>> = vec![Vec::new(); threads];
+    let mut load = vec![0usize; threads];
+    for g in order {
+        let t = (0..threads).min_by_key(|t| load[*t]).unwrap_or(0);
+        // A shared setup costs about as much as a few use cases on their own.
+        load[t] += if g.len() == 1 { 1 } else { 4 + g.len() / 4 };
+        shares[t].push(g);
+    }
     let mut results: Vec<Option<Result<flow::Model, AnalyzeError>>> =
         cases.iter().map(|_| None).collect();
     if threads == 1 {

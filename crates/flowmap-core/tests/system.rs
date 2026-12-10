@@ -121,3 +121,43 @@ fn a_stage_event_hands_its_job_to_the_queue_it_names() {
         assert!(lines.contains(&want.to_string()), "{want}\n{lines:#?}");
     }
 }
+
+#[test]
+fn stage_events_with_one_setup_read_as_each_alone() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/stage-events");
+    let catalog = Catalog::builtin()
+        .with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = catalog.clone();
+    let src = dir.join("src");
+    let cases: Vec<_> = [
+        "social-ingestion-score:completed",
+        "social-ingestion-filter:completed",
+        "social-ingestion-deduplicate:failed",
+    ]
+    .into_iter()
+    .map(|ev| {
+        (
+            Entry {
+                entry: "main.ts#main".into(),
+                actor: "Queue".into(),
+                event: None,
+                site: Some(format!("main.ts:{ev}")),
+            },
+            Default::default(),
+        )
+    })
+    .collect();
+    let many = flowmap_core::analyze_many(&src, &cases, &catalog).unwrap();
+    for ((e, _), m) in cases.iter().zip(many) {
+        assert_eq!(
+            m.unwrap().trace_at(Level::Function).to_string(),
+            analyze_model(&src, e, &opts)
+                .unwrap()
+                .trace_at(Level::Function)
+                .to_string(),
+            "{:?}",
+            e.site
+        );
+    }
+}

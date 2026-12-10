@@ -249,7 +249,7 @@ enum Origin {
     Event(String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Datum {
     /// Name from the first binding along the flow (Rule 2.2, 2.3).
     name: Option<String>,
@@ -348,6 +348,7 @@ impl Val {
 
 /// A function expression with the variables it closes over. It belongs to the box that
 /// encloses it (spec: "Paths").
+#[derive(Clone)]
 struct Closure<'a> {
     def: FnDef<'a>,
     file: usize,
@@ -372,6 +373,8 @@ struct Handler {
     /// such as a route handler (Rule 6.10).
     prop: String,
     site: String,
+    /// The site the entry named it by, when not `site`: `App.tsx:openFolder`.
+    named: Option<String>,
 }
 
 struct Frame {
@@ -420,6 +423,7 @@ impl Frame {
     }
 }
 
+#[derive(Clone)]
 struct Exchange {
     asker: String,
     answerer: String,
@@ -441,11 +445,22 @@ struct Exchange {
     target: Option<String>,
 }
 
+/// The Tier 2 compiler a run may ask. A copy of a run asks none: copies are made only of
+/// Tier 1 runs, for stage events that share one setup.
+struct TsgoSlot<'w>(Option<&'w mut Tsgo>);
+
+impl Clone for TsgoSlot<'_> {
+    fn clone(&self) -> Self {
+        TsgoSlot(None)
+    }
+}
+
+#[derive(Clone)]
 struct Run<'w, 'a> {
     ws: &'w Workspace<'a>,
     /// Absolute path of the workspace root, for Tier 2 queries.
     root: &'w Path,
-    tsgo: Option<&'w mut Tsgo>,
+    tsgo: TsgoSlot<'w>,
     /// Data used as callees: functions, not data (Rule 1.2).
     called: BTreeSet<D>,
     /// `(box, kind and detail)`.
@@ -467,6 +482,8 @@ struct Run<'w, 'a> {
     handler_sites: HashSet<String>,
     /// `file:line` of the one handler an entry with a `site` runs.
     site: Option<String>,
+    /// Sites of several use cases with one setup, whose handlers the setup collects.
+    wanted: HashSet<String>,
     literal_types: HashMap<(usize, u32), Option<String>>,
     /// Call sites on the way to the current frame: part of each datum's identity.
     sites: Vec<(usize, u32)>,
@@ -491,9 +508,6 @@ struct Run<'w, 'a> {
     sink_target: Option<Option<String>>,
     /// The functions an object literal held when it became a datum (Rule 1.21).
     fn_fields: HashMap<D, Vec<(String, Val)>>,
-    /// The setup has found the handler a site names by its call key: nothing after it can
-    /// change what the handler was handed, so the setup stops there (Rule 6.10).
-    halt: bool,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
     /// The keys of the calls being evaluated, innermost last, for naming handlers.
@@ -575,13 +589,62 @@ pub fn run<'w>(
     root: &'w Path,
     tsgo: Option<&'w mut Tsgo>,
 ) -> Result<Model, AnalyzeError> {
+    // An entry with a site and no event runs the same setup however many use cases share it,
+    // so a use case reads the same alone and in the system view.
+    if entry.site.is_some() && entry.event.is_none() {
+        let base = Entry {
+            site: None,
+            ..entry.clone()
+        };
+        let wanted = entry.site.iter().cloned().collect();
+        let (r, file) = setup(ws, &base, root, tsgo, wanted)?;
+        return finish(r, entry, file);
+    }
+    let (r, file) = setup(ws, entry, root, tsgo, HashSet::new())?;
+    finish(r, entry, file)
+}
+
+/// Several use cases with one entry and actor, each a site of a function it hands out
+/// (stage events, routes): the setup runs once, collecting every site's handler, and each
+/// use case runs its own handler on a copy of it (Rule 6.10). Tier 1 only.
+pub fn run_sites<'w>(
+    ws: &'w Workspace,
+    entries: &[Entry],
+    root: &'w Path,
+) -> Vec<Result<Model, AnalyzeError>> {
+    let Some(first) = entries.first() else {
+        return Vec::new();
+    };
+    let wanted: HashSet<String> = entries.iter().filter_map(|e| e.site.clone()).collect();
+    let base = Entry {
+        site: None,
+        ..first.clone()
+    };
+    match setup(ws, &base, root, None, wanted) {
+        Ok((r, file)) => entries.iter().map(|e| finish(r.clone(), e, file)).collect(),
+        // The error is each use case's own: run them one by one for it.
+        Err(_) => entries.iter().map(|e| run(ws, e, root, None)).collect(),
+    }
+}
+
+/// Runs the entry's own body: the use case itself, or for an entry with a site, the setup
+/// that hands its handler out.
+fn setup<'w, 'a>(
+    ws: &'w Workspace<'a>,
+    entry: &Entry,
+    root: &'w Path,
+    tsgo: Option<&'w mut Tsgo>,
+    wanted: HashSet<String>,
+) -> Result<(Run<'w, 'a>, usize), AnalyzeError> {
     let (file, def) = ws
         .find(&entry.entry)
         .ok_or(AnalyzeError::EntryNotFound(entry.entry.clone()))?;
+    let shared = !wanted.is_empty();
     let mut r = Run {
         ws,
         root,
-        tsgo,
+        tsgo: TsgoSlot(tsgo),
+        wanted,
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
         data: Vec::new(),
@@ -601,7 +664,7 @@ pub fn run<'w>(
         literal_types: HashMap::new(),
         sites: Vec::new(),
         call_at: None,
-        site_handler: entry.event.is_none() && entry.site.is_some(),
+        site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
         entry_actor: entry.actor.clone(),
         call_keys: Vec::new(),
         return_at: None,
@@ -612,7 +675,6 @@ pub fn run<'w>(
         write_path: None,
         sink_target: None,
         fn_fields: HashMap::new(),
-        halt: false,
         param_types: HashMap::new(),
         sink_results: BTreeSet::new(),
         resolved: Vec::new(),
@@ -701,7 +763,7 @@ pub fn run<'w>(
         }
     }
     got.extend(&frame.delivered);
-    if r.site.is_some() {
+    if r.site.is_some() || shared {
         // The render only sets up the handler at the entry's site; it is not a use case
         // (Rule 6.2). What the entry's box read from stores while rendering reaches the
         // handler as the render saw it, like its props, so it is given to the box rather
@@ -743,7 +805,23 @@ pub fn run<'w>(
             target: None,
         });
     }
-    r.halt = false;
+    Ok((r, file))
+}
+
+/// Runs the handlers the setup collected, for `entry`'s site when it has one, and closes
+/// the run into its model.
+fn finish(mut r: Run, entry: &Entry, file: usize) -> Result<Model, AnalyzeError> {
+    let ws = r.ws;
+    if !r.wanted.is_empty() {
+        let site = entry.site.clone().unwrap_or_default();
+        r.handlers
+            .retain(|h| h.named.as_ref().unwrap_or(&h.site) == &site);
+        if r.handlers.is_empty() {
+            return Err(AnalyzeError::SiteNotFound(site));
+        }
+        r.wanted.clear();
+        r.site = entry.site.clone();
+    }
     let mut i = 0;
     while i < r.handlers.len() && i < MAX_HANDLERS {
         let h = r.handlers[i].clone();
@@ -1400,7 +1478,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn exec(&mut self, frame: &mut Frame, stmt: &'a Statement<'a>) {
-        if frame.done || self.halt {
+        if frame.done {
             return;
         }
         match stmt {
@@ -1703,6 +1781,7 @@ impl<'a> Run<'_, 'a> {
         let path = self.root.join(&file.rel);
         let ty = self
             .tsgo
+            .0
             .as_mut()?
             .type_string_at(&path, pos)
             .ok()
@@ -1784,15 +1863,16 @@ impl<'a> Run<'_, 'a> {
             .flatten()
             .map(|k| format!("{}:{k}", self.ws.files[frame.file].rel));
         if self.site_handler
-            && let Some(s) = &self.site
-            && (self.line_of(frame.file, def.span_start()) == *s || by_key.as_deref() == Some(s))
+            && let Some(s) = self
+                .site_match(&self.line_of(frame.file, def.span_start()))
+                .or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
             && self.handler_sites.insert(s.clone())
         {
-            self.halt |= by_key.as_deref() == Some(s);
             self.handlers.push(Handler {
                 closure: c,
                 prop: String::new(),
-                site: s.clone(),
+                site: s,
+                named: None,
             });
         }
         Val::Closure(c)
@@ -1869,7 +1949,7 @@ impl<'a> Run<'_, 'a> {
             Expression::StaticMemberExpression(m) => match self.eval(frame, &m.object) {
                 // A member of something unknown that Tier 2 types as a literal is that
                 // constant, named by its source text (Rule 2.4).
-                Val::Unknown if self.tsgo.is_some() => {
+                Val::Unknown if self.tsgo.0.is_some() => {
                     match self.literal_type(frame, m.property.span.start) {
                         Some(c) => {
                             let v = self.literal(frame, m.span);
@@ -2298,15 +2378,23 @@ impl<'a> Run<'_, 'a> {
                             .map(|h| format!("{}:{h}", self.ws.files[frame.file].rel));
                         // An entry with a site runs only that handler, on any element;
                         // otherwise DOM events on elements are User entries.
-                        let wanted = match &self.site {
-                            Some(s) => *s == site || by_name.as_deref() == Some(s.as_str()),
-                            None => component.is_none(),
+                        let (wanted, named) = if self.site.is_some() || !self.wanted.is_empty() {
+                            match self.site_match(&site) {
+                                Some(_) => (true, None),
+                                None => {
+                                    let n = by_name.as_deref().and_then(|n| self.site_match(n));
+                                    (n.is_some(), n)
+                                }
+                            }
+                        } else {
+                            (component.is_none(), None)
                         };
                         if wanted && self.handler_sites.insert(site.clone()) {
                             self.handlers.push(Handler {
                                 closure: c,
                                 prop: name.clone(),
                                 site,
+                                named,
                             });
                         }
                     }
@@ -2482,6 +2570,42 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The function a datum's `name` field held, when it was an object literal of one.
+    /// The function an argument names, read without running anything: a local or imported
+    /// function, or one held by an object (`handlers.filterCompleted`, Rule 1.21).
+    fn peek_fn(&self, frame: &Frame, e: &Expression) -> Option<Val> {
+        match e.without_parentheses() {
+            Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
+                Some(f @ (Val::Func(..) | Val::Closure(_))) => Some(f.clone()),
+                Some(_) => None,
+                None => self
+                    .ws
+                    .resolve(frame.file, id.name.as_str())
+                    .map(|(f, n)| Val::Func(f, n)),
+            },
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(id) = &m.object else {
+                    return None;
+                };
+                match frame.locals.get(id.name.as_str())? {
+                    Val::Data(ds) => self.fn_field(ds, &m.property.name),
+                    Val::Group(items, ..) => items
+                        .iter()
+                        .find(|(k, _)| k == m.property.name.as_str())
+                        .map(|(_, v)| v.clone())
+                        .filter(|v| matches!(v, Val::Func(..) | Val::Closure(_))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.
+    fn site_match(&self, candidate: &str) -> Option<String> {
+        (self.site.as_deref() == Some(candidate) || self.wanted.contains(candidate))
+            .then(|| candidate.to_string())
+    }
+
     fn fn_field(&self, ds: &BTreeSet<D>, name: &str) -> Option<Val> {
         let [d] = ds.iter().collect::<Vec<_>>()[..] else {
             return None;
@@ -3087,6 +3211,12 @@ impl<'a> Run<'_, 'a> {
                 .param_paths
                 .get(&(frame.box_id.clone(), id.name.to_string()))
                 .cloned(),
+            // `target: "social-ingestion-engagement-score"`: the name as written.
+            Expression::StringLiteral(sl) => sl
+                .value
+                .as_str()
+                .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+                .map(str::to_string),
             _ => None,
         }
     }
@@ -3263,41 +3393,34 @@ impl<'a> Run<'_, 'a> {
         };
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
-        if let (Some(k), Some(site)) = (&key, self.site.clone())
-            && site == format!("{}:{k}", self.ws.files[frame.file].rel)
+        if let Some(k) = &key
+            && let Some(site) = self.site_match(&format!("{}:{k}", self.ws.files[frame.file].rel))
             && !self.handler_sites.contains(&site)
         {
-            self.call_keys.push(key);
-            let args = self.eval_args(frame, &c.arguments);
-            self.call_keys.pop();
-            for a in args {
-                if self.handler_sites.contains(&site) {
-                    break;
-                }
-                let closure = match a {
-                    Val::Closure(cl) => Some(cl),
-                    f @ Val::Func(..) => self.target(f).map(|t| {
-                        self.closures.push(Closure {
-                            def: t.def,
-                            file: t.file,
-                            box_id: t.box_id,
-                            env: t.env,
-                        });
-                        self.closures.len() - 1
-                    }),
-                    _ => None,
-                };
-                if let Some(cl) = closure {
-                    self.halt = true;
-                    self.handler_sites.insert(site.clone());
-                    self.handlers.push(Handler {
-                        closure: cl,
-                        prop: String::new(),
-                        site: site.clone(),
-                    });
-                }
+            // Read without running anything, so the setup is the same whichever sites it
+            // collects; a function made in the call is found as it is made.
+            let handed = c
+                .arguments
+                .iter()
+                .filter_map(|a| a.as_expression())
+                .find_map(|e| self.peek_fn(frame, e));
+            if let Some(f) = handed
+                && let Some(t) = self.target(f)
+            {
+                self.closures.push(Closure {
+                    def: t.def,
+                    file: t.file,
+                    box_id: t.box_id,
+                    env: t.env,
+                });
+                self.handler_sites.insert(site.clone());
+                self.handlers.push(Handler {
+                    closure: self.closures.len() - 1,
+                    prop: String::new(),
+                    site,
+                    named: None,
+                });
             }
-            return Val::Unknown;
         }
         self.call_keys.push(key);
         self.note_arg_paths(frame, c.span.start, &c.arguments);
@@ -3736,7 +3859,7 @@ impl<'a> Run<'_, 'a> {
     /// Tier 2: the workspace function behind the type of the value at `start`, when the
     /// checker names exactly one.
     fn resolve_tier2(&mut self, frame: &Frame, start: u32) -> Option<Val> {
-        let tsgo = self.tsgo.as_mut()?;
+        let tsgo = self.tsgo.0.as_mut()?;
         let file = &self.ws.files[frame.file];
         let pos = utf16_offset(file.text, start as usize);
         let decls = tsgo
@@ -3829,12 +3952,22 @@ impl<'a> Run<'_, 'a> {
             .cloned();
         let site = self.sites.last().copied();
         for (i, p) in t.def.params().items.iter().enumerate() {
-            if let (Some(Some(path)), BindingPattern::BindingIdentifier(id)) = (
-                paths.as_ref().map(|ps| ps.get(i).cloned().flatten()),
-                &p.pattern,
-            ) {
-                self.param_paths
-                    .insert((t.box_id.clone(), id.name.to_string()), path);
+            // Each call says what its own arguments were read by: one from an earlier call
+            // never stands in.
+            if let BindingPattern::BindingIdentifier(id) = &p.pattern {
+                let key = (t.box_id.clone(), id.name.to_string());
+                match paths.as_ref().and_then(|ps| ps.get(i).cloned().flatten()) {
+                    Some(path) => self.param_paths.insert(key, path),
+                    None => self.param_paths.remove(&key),
+                };
+            }
+            if let BindingPattern::ObjectPattern(op) = &p.pattern {
+                for prop in &op.properties {
+                    if let BindingPattern::BindingIdentifier(id) = &prop.value {
+                        self.param_paths
+                            .remove(&(t.box_id.clone(), id.name.to_string()));
+                    }
+                }
             }
             if let BindingPattern::ObjectPattern(op) = &p.pattern
                 && let Some((f, at)) = site
