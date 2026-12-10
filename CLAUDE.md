@@ -161,6 +161,11 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    - A file mid-edit: when a re-analysis finds a syntax error and a diagram is on screen, the app keeps that last
      good diagram, marks it Stale and says which file and line; the next clean save replaces it. This is the
      design's "keep last good facts" at the level of the whole diagram, not per file.
+   - The watcher reads every `.gitignore` it meets while listing folders (plain file, at most 1 MB, data only, via
+     the `ignore` crate): ignored folders are not watched and ignored files do not trigger a re-analysis. The
+     analysis itself still reads every source under the use case's folder.
+   - `.flowmap/use-cases.toml` and `.flowmap/catalog.toml` may start with `version = 1` (`project::FORMAT`); a
+     newer version is refused with a message to update Flowmap.
    - Change pulse: after a save, `changes` (`ui/src/layout.ts`) compares the old and new view: new boxes, boxes
      whose annotations or gaps changed, and exchanges that are new or carry other data (matched by what they say,
      not their index). Those pulse red and fade over 3.5 s; with reduced motion they get a plain red outline.

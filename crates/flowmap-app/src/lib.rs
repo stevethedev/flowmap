@@ -315,9 +315,12 @@ struct Updated {
 fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
     use notify::Watcher;
     let (tx, rx) = std::sync::mpsc::channel::<notify::Event>();
+    let (dirs, ignores) = folders(root);
+    let ignores = std::sync::Arc::new(ignores);
+    let kept = ignores.clone();
     let handler = move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
-            && ev.paths.iter().any(|p| watched(p))
+            && ev.paths.iter().any(|p| watched(p) && !ignored(&kept, p))
         {
             let _ = tx.send(ev);
         }
@@ -325,7 +328,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
     let Ok(mut watcher) = notify::recommended_watcher(handler) else {
         return;
     };
-    for dir in folders(root) {
+    for dir in dirs {
         let _ = watcher.watch(&dir, notify::RecursiveMode::NonRecursive);
     }
     // Replacing the watcher drops the old one, whose channel then closes its thread.
@@ -350,16 +353,30 @@ fn watched(p: &std::path::Path) -> bool {
     flowmap_core::tsgo::is_source(p) || p.extension().is_none()
 }
 
-/// `root` and the folders under it, without skipped folders or symlinks.
-fn folders(root: &std::path::Path) -> Vec<PathBuf> {
+/// `root` and the folders under it, without skipped folders, folders a `.gitignore`
+/// ignores, or symlinks; and the `.gitignore` files found on the way (design: Live
+/// updates, Filter). A `.gitignore` is read as data: a plain file of at most 1 MB.
+fn folders(root: &std::path::Path) -> (Vec<PathBuf>, Vec<ignore::gitignore::Gitignore>) {
     let mut out = vec![root.to_path_buf()];
+    let mut ignores = Vec::new();
     let mut i = 0;
     while i < out.len() {
-        if let Ok(entries) = std::fs::read_dir(&out[i]) {
+        let dir = out[i].clone();
+        let file = dir.join(".gitignore");
+        if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
+            let mut b = ignore::gitignore::GitignoreBuilder::new(&dir);
+            if b.add(&file).is_none()
+                && let Ok(gi) = b.build()
+            {
+                ignores.push(gi);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let keep = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
-                    && !name.to_str().is_none_or(flowmap_core::tsgo::skipped_dir);
+                    && !name.to_str().is_none_or(flowmap_core::tsgo::skipped_dir)
+                    && !ignored(&ignores, &e.path());
                 if keep {
                     out.push(e.path());
                 }
@@ -367,7 +384,15 @@ fn folders(root: &std::path::Path) -> Vec<PathBuf> {
         }
         i += 1;
     }
-    out
+    (out, ignores)
+}
+
+/// Whether a `.gitignore` in a folder above `p` ignores it.
+fn ignored(ignores: &[ignore::gitignore::Gitignore], p: &std::path::Path) -> bool {
+    let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    ignores
+        .iter()
+        .any(|gi| p.starts_with(gi.path()) && gi.matched_path_or_any_parents(p, is_dir).is_ignore())
 }
 
 /// Adds a watcher event's source files to `changes`, as the compiler names them: real
@@ -385,7 +410,7 @@ fn note(app: &AppHandle, changes: &mut FileChanges, ev: notify::Event) {
         if is_dir && matches!(ev.kind, EventKind::Create(_)) && !skipped {
             let state = app.state::<App>();
             let mut guard = state.watcher.lock().unwrap();
-            for dir in folders(&p) {
+            for dir in folders(&p).0 {
                 if let Some(w) = guard.as_mut() {
                     let _ = w.watch(&dir, notify::RecursiveMode::NonRecursive);
                 }
@@ -709,5 +734,41 @@ mod bindings {
             have == want,
             "ui/src/bindings.ts is out of date: run FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings"
         );
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn the_watcher_skips_what_gitignore_ignores() {
+        let root = std::env::temp_dir().join(format!("flowmap-gi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["src/gen", "src/app", "out", "node_modules/x"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "/out\n*.log\n").unwrap();
+        std::fs::write(root.join("src/.gitignore"), "gen/\n").unwrap();
+        let (dirs, ignores) = folders(&root);
+        let rel: Vec<String> = dirs
+            .iter()
+            .map(|d| {
+                d.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(rel.contains(&"src/app".to_string()), "{rel:?}");
+        assert!(
+            !rel.iter()
+                .any(|r| r == "out" || r == "src/gen" || r.starts_with("node_modules")),
+            "{rel:?}"
+        );
+        assert!(ignored(&ignores, &root.join("src/app/debug.log")));
+        assert!(ignored(&ignores, &root.join("src/gen/a.ts")));
+        assert!(!ignored(&ignores, &root.join("src/app/a.ts")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

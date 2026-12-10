@@ -40,6 +40,9 @@ pub struct Mutators {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
+    /// The file format; this analyzer reads 1, and refuses a newer one.
+    #[serde(default)]
+    pub version: Option<i64>,
     #[serde(default)]
     pub sink: Vec<Sink>,
     #[serde(default)]
@@ -56,6 +59,13 @@ impl Catalog {
 
     pub fn parse(text: &str) -> Result<Catalog, String> {
         let c: Catalog = toml::from_str(text).map_err(|e| e.to_string())?;
+        match c.version {
+            None | Some(1) => {}
+            Some(v) if v > 1 => {
+                return Err(format!("version {v} is newer than this Flowmap reads (1)"));
+            }
+            Some(v) => return Err(format!("version must be 1, not {v}")),
+        }
         for x in &c.exchange {
             if x.actor.is_empty() || !x.actor.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
                 return Err(format!("actor `{}` must be one word", x.actor));
@@ -104,6 +114,16 @@ fn matches(pattern: &str, function: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_version_is_refused() {
+        assert!(Catalog::parse("version = 1\n").is_ok());
+        assert!(
+            Catalog::parse("version = 2\n")
+                .unwrap_err()
+                .contains("newer")
+        );
+    }
 
     #[test]
     fn a_star_matches_one_name() {

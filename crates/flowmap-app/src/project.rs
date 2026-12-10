@@ -12,6 +12,9 @@ pub const CONFIG: &str = ".flowmap/use-cases.toml";
 /// The project's additions to the built-in catalog, if any (spec: Rule 6).
 pub const CATALOG: &str = ".flowmap/catalog.toml";
 const MAX_CONFIG: u64 = 256 * 1024;
+/// The `.flowmap/` file format this Flowmap reads. A file may say `version = 1` at the top;
+/// a newer version is refused rather than misread (design: Config).
+pub const FORMAT: i64 = 1;
 
 /// One use case, as written in `use-cases.toml`:
 ///
@@ -109,8 +112,25 @@ impl Project {
             .map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
         let config = root.join(CONFIG);
         let text = read_config(&config)?.ok_or(ProjectError::NoConfig)?;
-        let cases: BTreeMap<String, UseCase> =
+        let mut table: toml::Table =
             toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+        match table.remove("version") {
+            None => {}
+            Some(toml::Value::Integer(v)) if v == FORMAT => {}
+            Some(toml::Value::Integer(v)) if v > FORMAT => {
+                return Err(ProjectError::Config(format!(
+                    "{CONFIG}: version {v} is newer than this Flowmap reads ({FORMAT}); update Flowmap"
+                )));
+            }
+            Some(v) => {
+                return Err(ProjectError::Config(format!(
+                    "{CONFIG}: version must be {FORMAT}, not {v}"
+                )));
+            }
+        }
+        let cases: BTreeMap<String, UseCase> = toml::Value::Table(table)
+            .try_into()
+            .map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
         let catalog = match read_config(&root.join(CATALOG))? {
             Some(t) => Catalog::builtin().with(
                 Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?,
@@ -172,7 +192,10 @@ mod tests {
     use super::*;
 
     fn project(config: &str) -> (PathBuf, Result<Project, ProjectError>) {
-        let dir = std::env::temp_dir().join(format!("flowmap-app-test-{}", std::process::id()));
+        // One folder per call: the tests run in parallel.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("flowmap-app-test-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -195,6 +218,17 @@ mod tests {
 
         let (dir, p) = project("[x]\nsource = \"..\"\nentry = \"a.ts#f\"\nactor = \"Host\"\n");
         assert!(matches!(p, Err(ProjectError::Outside(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_version_key_is_read_and_a_newer_one_refused() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, p) = project(&format!("version = 1\n{case}"));
+        assert_eq!(p.unwrap().cases.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, p) = project(&format!("version = 2\n{case}"));
+        assert!(matches!(p, Err(ProjectError::Config(e)) if e.contains("newer")));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
