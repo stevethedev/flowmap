@@ -128,7 +128,9 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    change-outreach API trial (submit enrichment decision, a Fastify route): an entry with `site` and no `event`
    names any function made on that line (Rule 6.10, fixture actors/route-handler); `[[callback]]` catalog entries
    run the function a call is given with a value of the receiver's type (Rule 6.11, Prisma `$transaction`,
-   fixture actors/transaction). Still open: Tier 1 doesn't know Fastify's `reply`, so the Client gets `code()`.
+   fixture actors/transaction). Rule 6.12: `[[handler]]` (parameter types for a function a framework will call)
+   and `[[fluent]]` (returns its receiver) catalog entries; typed lookups also on call results; a catalog module
+   matches its own paths. Built-in Fastify entries: the Client gets what `reply.send` delivers (actors/fastify-reply).
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;

@@ -101,6 +101,84 @@ actor = "Database"
 module = "@prisma/client"
 function = "PrismaClient.$transaction"
 
+# Fastify: a route handler is given a request and a reply; what it sends with the reply goes
+# to the use case's actor, the Client. Setting a code, status or header returns the reply
+# (Rule 6.12).
+[[sink]]
+module = "fastify"
+function = "FastifyReply.send"
+payload = 0
+
+[[fluent]]
+module = "fastify"
+function = "FastifyReply.code"
+
+[[fluent]]
+module = "fastify"
+function = "FastifyReply.status"
+
+[[fluent]]
+module = "fastify"
+function = "FastifyReply.header"
+
+[[fluent]]
+module = "fastify"
+function = "FastifyReply.headers"
+
+[[fluent]]
+module = "fastify"
+function = "FastifyReply.type"
+
+[[fluent]]
+module = "fastify"
+function = "FastifyInstance.withTypeProvider"
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.route"
+option = "handler"
+params = ["FastifyRequest", "FastifyReply"]
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.get"
+params = ["FastifyRequest", "FastifyReply"]
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.post"
+params = ["FastifyRequest", "FastifyReply"]
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.put"
+params = ["FastifyRequest", "FastifyReply"]
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.patch"
+params = ["FastifyRequest", "FastifyReply"]
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.delete"
+params = ["FastifyRequest", "FastifyReply"]
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.head"
+params = ["FastifyRequest", "FastifyReply"]
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.options"
+params = ["FastifyRequest", "FastifyReply"]
+
+[[handler]]
+module = "fastify"
+function = "FastifyInstance.all"
+params = ["FastifyRequest", "FastifyReply"]
+
 # Methods that change their receiver in place (Rule 5.2).
 [[mutator]]
 methods = ["push", "pop", "splice", "sort", "reverse", "fill", "set", "add", "delete", "clear"]

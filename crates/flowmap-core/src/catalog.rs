@@ -41,6 +41,28 @@ pub struct Callback {
     pub function: String,
 }
 
+/// A method that returns its receiver: `reply.code(201)` is `reply` (Rule 6.12).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Fluent {
+    pub module: String,
+    pub function: String,
+}
+
+/// A method that is handed a function it will call with parameters of known types, such
+/// as a route handler given `(request, reply)` (Rule 6.12).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Handler {
+    pub module: String,
+    pub function: String,
+    /// The handler is this key of an object argument; without one, any function argument.
+    #[serde(default)]
+    pub option: Option<String>,
+    /// The handler's parameter types, in order, from `module`.
+    pub params: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Mutators {
@@ -61,6 +83,10 @@ pub struct Catalog {
     pub mutator: Vec<Mutators>,
     #[serde(default)]
     pub callback: Vec<Callback>,
+    #[serde(default)]
+    pub fluent: Vec<Fluent>,
+    #[serde(default)]
+    pub handler: Vec<Handler>,
 }
 
 impl Catalog {
@@ -92,20 +118,22 @@ impl Catalog {
         self.exchange.extend(more.exchange);
         self.mutator.extend(more.mutator);
         self.callback.extend(more.callback);
+        self.fluent.extend(more.fluent);
+        self.handler.extend(more.handler);
         self
     }
 
     pub fn sink(&self, module: &str, function: &str) -> Option<&Sink> {
         self.sink
             .iter()
-            .find(|s| s.module == module && matches(&s.function, function))
+            .find(|s| module_is(&s.module, module) && matches(&s.function, function))
     }
 
     /// The actor that answers `module`'s `function`, if the catalog names one.
     pub fn actor(&self, module: &str, function: &str) -> Option<&str> {
         self.exchange
             .iter()
-            .find(|x| x.module == module && matches(&x.function, function))
+            .find(|x| module_is(&x.module, module) && matches(&x.function, function))
             .map(|x| x.actor.as_str())
     }
 
@@ -113,7 +141,21 @@ impl Catalog {
     pub fn callback(&self, module: &str, function: &str) -> bool {
         self.callback
             .iter()
-            .any(|c| c.module == module && matches(&c.function, function))
+            .any(|c| module_is(&c.module, module) && matches(&c.function, function))
+    }
+
+    /// Whether `module`'s `function` returns its receiver.
+    pub fn fluent(&self, module: &str, function: &str) -> bool {
+        self.fluent
+            .iter()
+            .any(|f| module_is(&f.module, module) && matches(&f.function, function))
+    }
+
+    /// The handler entry for `module`'s `function`, if any.
+    pub fn handler(&self, module: &str, function: &str) -> Option<&Handler> {
+        self.handler
+            .iter()
+            .find(|h| module_is(&h.module, module) && matches(&h.function, function))
     }
 
     pub fn mutates(&self, method: &str) -> bool {
@@ -121,6 +163,15 @@ impl Catalog {
             .iter()
             .any(|m| m.methods.iter().any(|x| x == method))
     }
+}
+
+/// Whether an import specifier is a catalog module: the package itself or a path inside
+/// it (`fastify/types/instance.js` is `fastify`).
+fn module_is(entry: &str, module: &str) -> bool {
+    module == entry
+        || module
+            .strip_prefix(entry)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether a catalog function matches a called one: the same dotted names, where `*`
@@ -134,6 +185,14 @@ fn matches(pattern: &str, function: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_module_matches_its_own_paths_only() {
+        assert!(module_is("fastify", "fastify"));
+        assert!(module_is("fastify", "fastify/types/instance.js"));
+        assert!(!module_is("fastify", "fastify-type-provider-zod"));
+        assert!(!module_is("fastify", "fast"));
+    }
 
     #[test]
     fn a_newer_version_is_refused() {

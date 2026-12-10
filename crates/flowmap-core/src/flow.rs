@@ -327,6 +327,10 @@ struct Run<'w, 'a> {
     site_handler: bool,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
+    /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
+    param_types: HashMap<usize, (String, Vec<String>)>,
+    /// Results of sink calls, which the use case's actor does not get back.
+    sink_results: BTreeSet<D>,
     /// Values passed to each `new Promise` executor's `resolve`.
     resolved: Vec<BTreeSet<D>>,
     /// Sink arguments other than the payload: they shape a delivery (Rule 8.4).
@@ -428,6 +432,8 @@ pub fn run<'w>(
         call_at: None,
         site_handler: entry.event.is_none() && entry.site.is_some(),
         entry_actor: entry.actor.clone(),
+        param_types: HashMap::new(),
+        sink_results: BTreeSet::new(),
         resolved: Vec::new(),
         sink_inputs: BTreeSet::new(),
         setup_given: None,
@@ -2630,6 +2636,61 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    /// A call the catalog names a sink: it delivers its payload argument (Rule 6.3), to its
+    /// own actor when it names one (Rule 6.8).
+    fn sink_call(
+        &mut self,
+        frame: &mut Frame,
+        payload: usize,
+        actor: Option<String>,
+        function: &str,
+        args: Vec<Val>,
+        start: u32,
+    ) -> Val {
+        let delivered = args.get(payload).map(Val::data).unwrap_or_default();
+        // A sink with its own actor: an exchange with that actor, which receives the
+        // payload; the use case's actor gets nothing back from it (Rule 6.8).
+        if let Some(actor) = actor {
+            let given = self.shown_args(frame, &args);
+            let line = format!("actor {actor} : receives {function}");
+            if !self.actors.contains(&line) {
+                self.actors.push(line);
+            }
+            let conds = frame.conds.clone();
+            self.exchange_when(
+                &frame.box_id,
+                &format!("actor:{actor}"),
+                given,
+                BTreeSet::new(),
+                &conds,
+            );
+            if !delivered.is_empty() {
+                self.delivers
+                    .entry(frame.box_id.clone())
+                    .or_default()
+                    .extend(delivered);
+            }
+            return Val::Unknown;
+        }
+        for (i, a) in args.iter().enumerate() {
+            if i != payload {
+                self.sink_inputs.extend(a.data());
+            }
+        }
+        frame.delivered.extend(&delivered);
+        if !delivered.is_empty() {
+            self.delivers
+                .entry(frame.box_id.clone())
+                .or_default()
+                .extend(delivered);
+        }
+        // What the sink call itself returns (a file handle, the reply again) is not
+        // what it delivers: the actor does not get it back (Rule 6.12).
+        let r = self.fresh(frame, start, BTreeSet::new());
+        self.sink_results.insert(r);
+        return Val::one(r);
+    }
+
     fn call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         let at = Some((frame.file, c.span.start));
         if let Some(hook) = self.hook_name(frame, &c.callee) {
@@ -2648,44 +2709,7 @@ impl<'a> Run<'_, 'a> {
         }
         if let Some((payload, actor, function)) = self.sink(frame, &c.callee) {
             let args = self.eval_args(frame, &c.arguments);
-            let delivered = args.get(payload).map(Val::data).unwrap_or_default();
-            // A sink with its own actor: an exchange with that actor, which receives the
-            // payload; the use case's actor gets nothing back from it (Rule 6.8).
-            if let Some(actor) = actor {
-                let given = self.shown_args(frame, &args);
-                let line = format!("actor {actor} : receives {function}");
-                if !self.actors.contains(&line) {
-                    self.actors.push(line);
-                }
-                let conds = frame.conds.clone();
-                self.exchange_when(
-                    &frame.box_id,
-                    &format!("actor:{actor}"),
-                    given,
-                    BTreeSet::new(),
-                    &conds,
-                );
-                if !delivered.is_empty() {
-                    self.delivers
-                        .entry(frame.box_id.clone())
-                        .or_default()
-                        .extend(delivered);
-                }
-                return Val::Unknown;
-            }
-            for (i, a) in args.iter().enumerate() {
-                if i != payload {
-                    self.sink_inputs.extend(a.data());
-                }
-            }
-            frame.delivered.extend(&delivered);
-            if !delivered.is_empty() {
-                self.delivers
-                    .entry(frame.box_id.clone())
-                    .or_default()
-                    .extend(delivered);
-            }
-            return Val::one(self.fresh(frame, c.span.start, BTreeSet::new()));
+            return self.sink_call(frame, payload, actor, &function, args, c.span.start);
         }
         // `prisma.$transaction(async (tx) => …)`: the function runs, given a value of the
         // receiver's type, and the call gives back what it returns (Rule 6.11).
@@ -2956,6 +2980,47 @@ impl<'a> Run<'_, 'a> {
             Some(m) => self.eval(frame, &m.object).data(),
             None => BTreeSet::new(),
         };
+        // A method of a value whose type the catalog knows, whatever expression gave the
+        // value: `reply.code(201).send(result)` (Rule 6.12).
+        if let Some(m) = method
+            && let Some((module, ty)) = receiver.iter().find_map(|d| self.data[*d].ty.named.clone())
+        {
+            let function = format!("{ty}.{}", m.property.name);
+            if self.ws.catalog.fluent(&module, &function) {
+                self.eval_args(frame, &c.arguments);
+                return Val::Data(receiver);
+            }
+            if let Some(sk) = self.ws.catalog.sink(&module, &function).cloned() {
+                let args = self.eval_args(frame, &c.arguments);
+                return self.sink_call(frame, sk.payload, sk.actor, &function, args, c.span.start);
+            }
+            if let Some(h) = self.ws.catalog.handler(&module, &function).cloned() {
+                // The handler is called later, by the framework: here it only learns its
+                // parameters' types, and does not run as part of the setup.
+                let args = self.eval_args(frame, &c.arguments);
+                let mut fns = Vec::new();
+                for a in &args {
+                    match (a, &h.option) {
+                        (Val::Closure(cl), None) => fns.push(*cl),
+                        (Val::Group(items, ..), Some(key)) => {
+                            for (k, v) in items {
+                                if k == key
+                                    && let Val::Closure(cl) = v
+                                {
+                                    fns.push(*cl);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for cl in fns {
+                    self.param_types
+                        .insert(cl, (h.module.clone(), h.params.clone()));
+                }
+                return Val::Unknown;
+            }
+        }
         if let Some(m) = method {
             // `canvas.getContext("2d")` is a part of the canvas.
             if m.property.name == "getContext" {
@@ -3274,8 +3339,15 @@ impl<'a> Run<'_, 'a> {
         let mut frame = Frame::new(t.file, t.box_id.clone());
         frame.locals = t.env;
         let mut given = BTreeSet::new();
+        let given_types = self.param_types.get(&h.closure).cloned();
         for (i, p) in t.def.params().items.iter().enumerate() {
-            let ty = self.ann_ty_in(t.file, &p.type_annotation);
+            let mut ty = self.ann_ty_in(t.file, &p.type_annotation);
+            if ty.named.is_none()
+                && let Some((module, types)) = &given_types
+                && let Some(name) = types.get(i)
+            {
+                ty.named = Some((module.clone(), name.clone()));
+            }
             let d = self.datum(Origin::Event(format!("{}/{i}", h.site)));
             self.data[d].optional = p.optional || ty.optional;
             given.insert(d);
@@ -3293,6 +3365,9 @@ impl<'a> Run<'_, 'a> {
         // A returned object literal gives what it holds (Rule 2.10).
         let mut got = BTreeSet::new();
         for d in frame.ret.iter().flat_map(Val::data) {
+            if self.sink_results.contains(&d) {
+                continue;
+            }
             let x = &self.data[d];
             let unnamed = x.name.is_none() && x.literal.is_none() && x.hint.is_none();
             if unnamed && x.created_in.as_deref() == Some(t.box_id.as_str()) && !x.deps.is_empty() {
