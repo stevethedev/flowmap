@@ -28,6 +28,8 @@ export const backend = {
   suggestUseCases: () => invoke<SuggestedUseCase[]>("suggest_use_cases"),
   /** Appends a suggested use case to .flowmap/use-cases.toml and reopens the project. */
   addUseCase: (id: string) => invoke<Opened>("add_use_case", { id }),
+  /** Every use case as one box, joined by the actors and tables they share. */
+  systemView: () => invoke<Shown>("system_view"),
   refresh: (open: string[]) => invoke<Shown>("refresh", { open }),
   saveView: (view: SavedView) => invoke<void>("save_view", { view }),
   /** Asks where to save, in Rust; resolves to the file's name, or null if cancelled. */

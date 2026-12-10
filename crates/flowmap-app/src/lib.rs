@@ -787,6 +787,43 @@ fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
     Ok(o)
 }
 
+/// The system view (design: System view): every use case analyzed at Tier 1, joined by the
+/// actors they share, each use case a box the webview opens as its own diagram. The use case
+/// on screen is cleared, so saving the view and re-analysis leave the use cases alone.
+#[tauri::command]
+async fn system_view(state: State<'_, App>) -> Res<Shown> {
+    let jobs: Vec<(String, String, Job)> = {
+        let guard = state.project.lock().unwrap();
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let summaries = p.summaries();
+        drop(guard);
+        summaries
+            .into_iter()
+            .map(|c| job(&state, &c.id).map(|j| (c.id.clone(), c.title.clone(), j)))
+            .collect::<Res<_>>()?
+    };
+    state.generation.fetch_add(1, Ordering::SeqCst);
+    *state.case.lock().unwrap() = None;
+    let cases = tauri::async_runtime::spawn_blocking(move || {
+        let mut cases = Vec::new();
+        for (id, title, job) in jobs {
+            // One failing use case is shown without its exchanges, not as an error.
+            let touches = match run_job(job, None, None, &FileChanges::default()).0 {
+                Ok((a, _)) => a.model.touches(),
+                Err(_) => Vec::new(),
+            };
+            cases.push(flowmap_core::system::Case { id, title, touches });
+        }
+        cases
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(Shown {
+        view: flowmap_core::system::system(&cases),
+        open: Vec::new(),
+    })
+}
+
 /// What a datum is made from and what it becomes, in the current view.
 #[tauri::command]
 fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<DatumPath> {
@@ -819,7 +856,8 @@ pub fn run() {
             datum_path,
             rename,
             suggest_use_cases,
-            add_use_case
+            add_use_case,
+            system_view
         ])
         .run(tauri::generate_context!())
         .expect("error while running Flowmap");

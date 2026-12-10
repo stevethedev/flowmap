@@ -96,6 +96,7 @@ aside p { margin: 6px 0; }
 .k-actor { background: var(--ink); color: var(--bg); }
 .k-actor .box-label { color: var(--bg); }
 .k-function { border-radius: 12px; }
+.k-usecase { border-width: 2px; border-radius: 14px; }
 .k-store { border-right: 0; background: var(--store); }
 .box.is-open { background: transparent; border-style: solid; border-color: var(--line); border-width: 1.5px; }
 .box.is-open .box-label { color: var(--mute); }

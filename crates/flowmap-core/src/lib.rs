@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod export;
 pub mod flow;
 pub mod suggest;
+pub mod system;
 pub mod trace;
 pub mod tsgo;
 pub mod view;

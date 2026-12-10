@@ -1,7 +1,7 @@
 // Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`.
 // Do not edit by hand.
 
-export type BoxKind = "actor" | "system" | "folder" | "file" | "function" | "store";
+export type BoxKind = "actor" | "system" | "usecase" | "folder" | "file" | "function" | "store";
 
 export type Verb = "reads" | "creates" | "updates" | "delivers";
 

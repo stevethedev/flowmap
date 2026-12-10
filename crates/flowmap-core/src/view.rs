@@ -18,6 +18,8 @@ pub const SYSTEM: &str = ".";
 pub enum BoxKind {
     Actor,
     System,
+    /// A use case, in the system view: opening it shows its own diagram.
+    UseCase,
     Folder,
     File,
     Function,
@@ -91,6 +93,7 @@ fn label_of(id: &str, system: &str) -> String {
     match kind_of(id) {
         BoxKind::Actor => id["actor:".len()..].to_string(),
         BoxKind::System => system.to_string(),
+        BoxKind::UseCase => id.strip_prefix("case:").unwrap_or(id).to_string(),
         BoxKind::Function | BoxKind::Store => id.split_once('#').map_or(id, |(_, m)| m).to_string(),
         BoxKind::Folder => {
             id.trim_end_matches('/')

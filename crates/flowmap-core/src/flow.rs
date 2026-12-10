@@ -324,6 +324,9 @@ struct Exchange {
     /// The call in the code, for a call to a box: the same call reached by several
     /// callers is one line (Rule 1.19).
     site: Option<(usize, u32)>,
+    /// For an exchange with an actor: the catalog function it was, such as
+    /// `PrismaClient.enrichmentReview.create` (design: System view).
+    function: Option<String>,
 }
 
 struct Run<'w, 'a> {
@@ -587,6 +590,7 @@ pub fn run<'w>(
             when: None,
             written: None,
             site: None,
+            function: None,
         });
     }
     let mut i = 0;
@@ -904,6 +908,7 @@ impl<'a> Run<'_, 'a> {
             when,
             written: None,
             site: None,
+            function: None,
         });
     }
 
@@ -2562,6 +2567,9 @@ impl<'a> Run<'_, 'a> {
             BTreeSet::from([d]),
             &conds,
         );
+        if let Some(x) = self.exchanges.last_mut() {
+            x.function = Some(function.to_string());
+        }
         frame.inset.insert(d);
         Val::one(d)
     }
@@ -2775,6 +2783,9 @@ impl<'a> Run<'_, 'a> {
                 BTreeSet::new(),
                 &conds,
             );
+            if let Some(x) = self.exchanges.last_mut() {
+                x.function = Some(function.to_string());
+            }
             if !delivered.is_empty() {
                 self.delivers
                     .entry(frame.box_id.clone())
@@ -3689,7 +3700,49 @@ pub fn valid_name(n: &str) -> bool {
         && cs.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
 }
 
+/// One exchange of a use case with an actor, for the system view: the actor, the catalog
+/// function when there is one, and the labels given and got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Touch {
+    pub actor: String,
+    pub function: Option<String>,
+    /// The actor asked the use case (its entry), rather than being asked.
+    pub from_actor: bool,
+    pub given: BTreeSet<String>,
+    pub got: BTreeSet<String>,
+}
+
 impl Model {
+    /// Every kept exchange with an actor (design: System view).
+    pub fn touches(&self) -> Vec<Touch> {
+        let (_, kept) = self.lineage();
+        let labels = |ds: &BTreeSet<D>| -> BTreeSet<String> {
+            ds.iter()
+                .filter(|d| !self.called.contains(d))
+                .map(|d| self.label(*d))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
+            let (actor, from_actor) = match (
+                x.asker.strip_prefix("actor:"),
+                x.answerer.strip_prefix("actor:"),
+            ) {
+                (_, Some(a)) => (a, false),
+                (Some(a), None) => (a, true),
+                (None, None) => continue,
+            };
+            out.push(Touch {
+                actor: actor.to_string(),
+                function: x.function.clone(),
+                from_actor,
+                given: labels(&x.given),
+                got: labels(&x.got),
+            });
+        }
+        out
+    }
+
     /// Gives data the names in `names`, the whole set for this use case: a datum renamed
     /// before and not in `names` gets its code's name back. Then numbers them again (Rule 2.7).
     pub fn rename(&mut self, names: &Names) {

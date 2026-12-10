@@ -69,6 +69,9 @@ interface Ui {
   rename: (datum: string, name: string) => Promise<string | null>;
 }
 
+/** The use-case picker's entry for the system view (design: System view). */
+const SYSTEM_CASE = "__system__";
+
 const UiContext = createContext<Ui | null>(null);
 const useUi = () => useContext(UiContext)!;
 
@@ -178,7 +181,8 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
           </button>
         )}
       </div>
-      {!b.open && b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && (
+      {b.kind === "usecase" && <div className="box-sub">use case · open to see its diagram</div>}
+      {!b.open && b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && b.kind !== "usecase" && (
         <div className="box-sub">
           {b.functions} {b.functions === 1 ? "function" : "functions"}
         </div>
@@ -725,7 +729,9 @@ function Inspector({
       <h2>{b.label}</h2>
       <p className="kind">
         {b.kind}
-        {b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" ? ` · ${b.functions} functions` : ""}
+        {b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && b.kind !== "usecase"
+          ? ` · ${b.functions} functions`
+          : ""}
       </p>
       <p className="ev">{b.id}</p>
       {b.children > 0 && (
@@ -872,6 +878,22 @@ function Diagram() {
       setUseCase(id);
       setBusy(true);
       setStatus("Analyzing…");
+      if (id === SYSTEM_CASE) {
+        try {
+          const s = await backend.systemView();
+          await show(s.view, s.open);
+          setSel(null);
+          setDiag(null);
+          setStale(null);
+          const n = s.view.boxes.filter((b) => b.kind === "usecase").length;
+          setStatus(`System · ${n} use cases · open one to see its own diagram`);
+        } catch (e) {
+          fail(e);
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
       try {
         const a: Analyzed = await backend.analyze(id);
         // Back where this use case was left: camera and selection (design: Persistence).
@@ -968,6 +990,11 @@ function Diagram() {
 
   const toggle = useCallback(
     async (id: string, opening: boolean) => {
+      // In the system view a use case opens as its own diagram.
+      if (id.startsWith("case:")) {
+        if (opening) void runCase(id.slice("case:".length));
+        return;
+      }
       try {
         const s = await backend.toggle(open, id, opening);
         await show(s.view, s.open, opening ? id : undefined);
@@ -976,11 +1003,13 @@ function Diagram() {
         fail(e);
       }
     },
-    [open, show],
+    [open, show, runCase],
   );
 
   const pickDatum = useCallback(
     async (d: string) => {
+      // Labels in the system view are each use case's own: there is no one path to trace.
+      if (useCase === SYSTEM_CASE) return;
       if (trace?.datum === d) {
         setTrace(null);
         return;
@@ -991,7 +1020,7 @@ function Diagram() {
         fail(e);
       }
     },
-    [open, trace],
+    [open, trace, useCase],
   );
 
   const rename = useCallback(
@@ -1110,6 +1139,7 @@ function Diagram() {
         <span className="meta">{project ? project.name : "No folder open"}</span>
         {project && project.cases.length > 0 && (
           <select value={useCase} disabled={busy} onChange={(e) => void runCase(e.target.value)} aria-label="Use case">
+            {project.cases.length > 1 && <option value={SYSTEM_CASE}>System: all use cases</option>}
             {project.cases.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.title}
@@ -1118,7 +1148,7 @@ function Diagram() {
           </select>
         )}
         <span className="grow" />
-        {view && (
+        {view && useCase !== SYSTEM_CASE && (
           <select
             className="export"
             value=""

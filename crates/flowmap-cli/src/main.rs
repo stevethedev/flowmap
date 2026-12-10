@@ -4,6 +4,8 @@
 //!                  [--open <box-id>]... [--format mermaid|markdown|json]
 //!                                         print the view with these boxes open (JSON by default)
 //!   flowmap suggest <src-dir>      print use cases found in the code, as use-cases.toml tables
+//!   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>]
+//!                                  print the system view: each use case's exchanges with actors
 //!   flowmap check-trace <file>     validate a trace and report whether it is canonical
 //!   flowmap fmt-trace <file>       print a trace in canonical form
 
@@ -17,6 +19,7 @@ const USAGE: &str = "usage:
                   [--tsconfig <tsconfig.json>] [--tsc <path>] [--catalog <catalog.toml>] [--names <names.toml>]
                   [--open <box-id>]... [--format mermaid|markdown|json]
   flowmap suggest <src-dir>
+  flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>] [--tier 1|2]
   flowmap check-trace <file>
   flowmap fmt-trace <file>
 
@@ -42,6 +45,70 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
             for s in found {
                 println!("# {}\n{}", s.at, s.to_toml("."));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "system" => {
+            let mut src = None;
+            let mut entries = Vec::new();
+            let mut catalog = Catalog::builtin();
+            let mut tier = Tier::One;
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--entry" => {
+                        entries.push(PathBuf::from(it.next().ok_or("--entry needs a path")?))
+                    }
+                    "--catalog" => {
+                        let path = it.next().ok_or("--catalog needs a path")?;
+                        let text =
+                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        catalog = catalog
+                            .with(Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?);
+                    }
+                    "--tier" => {
+                        tier = match it.next().map(String::as_str) {
+                            Some("1") => Tier::One,
+                            Some("2") => Tier::Two,
+                            _ => return Err("--tier takes 1 or 2".into()),
+                        }
+                    }
+                    _ if src.is_none() && !a.starts_with('-') => src = Some(PathBuf::from(a)),
+                    _ => return Err(format!("unexpected argument `{a}`\n{USAGE}")),
+                }
+            }
+            let src = src.ok_or(USAGE)?;
+            let opts = Options {
+                catalog,
+                ..Options::new(tier, Level::Function)
+            };
+            let mut cases = Vec::new();
+            for path in &entries {
+                let entry = Entry::load(path).map_err(|e| e.to_string())?;
+                let model = flowmap_core::analyze_model(&src, &entry, &opts)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let id = path
+                    .file_stem()
+                    .map_or("case".into(), |s| s.to_string_lossy().into_owned());
+                cases.push(flowmap_core::system::Case {
+                    title: id.clone(),
+                    id,
+                    touches: model.touches(),
+                });
+            }
+            let v = flowmap_core::system::system(&cases);
+            let set = |xs: &[String]| match xs.is_empty() {
+                true => "∅".to_string(),
+                false => format!("{{{}}}", xs.join(", ")),
+            };
+            for x in &v.exchanges {
+                println!(
+                    "{} -> {} : {} -> {}",
+                    x.asker,
+                    x.answerer,
+                    set(&x.given),
+                    set(&x.got)
+                );
             }
             Ok(ExitCode::SUCCESS)
         }

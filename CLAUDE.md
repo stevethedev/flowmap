@@ -144,6 +144,11 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    Returned choices (Rule 2.14): `return c ? a : b` is a or b (not bound choices, not constants-only), null and
    undefined drop out of a function's result, and data a box returns from different statements are alternatives
    that share a label (identity/returned-choices). Contact bio-link stage 802 to 716 lines.
+   System view (design: System view): `Model::touches()` lists a use case's exchanges with actors (with the catalog
+   function); `flowmap_core::system::system` joins use cases into one View, a Prisma model per actor
+   (`Database.enrichmentReview`), each use case a `BoxKind::UseCase` box `case:<id>`. App command `system_view`
+   (Tier 1, all use cases); the picker's "System: all use cases"; opening a case box runs that use case.
+   CLI `flowmap system <src> --entry …`. Queues are one actor until queue names are joined.
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;

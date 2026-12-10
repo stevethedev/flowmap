@@ -50,6 +50,7 @@ export function leafSize(b: VisibleBox, notes: Note[], gaps: number): { w: numbe
   const sub = b.kind === "function" || b.kind === "store" || b.kind === "actor" ? 0 : 1;
   const w = Math.max(
     width(b.label.length, TEXT) + (b.children > 0 ? 64 : 0),
+    b.kind === "usecase" ? width("use case · open to see its diagram".length, TEXT) : 0,
     ...lines.map((l) => width(l.length, MONO)),
     b.kind === "actor" ? 110 : 150,
   );
