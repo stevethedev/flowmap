@@ -285,6 +285,9 @@ struct Exchange {
     when: Option<String>,
     /// For a store write: the store's datum.
     written: Option<D>,
+    /// The call in the code, for a call to a box: the same call reached by several
+    /// callers is one line (Rule 1.19).
+    site: Option<(usize, u32)>,
 }
 
 struct Run<'w, 'a> {
@@ -542,6 +545,7 @@ pub fn run<'w>(
             case: 0,
             when: None,
             written: None,
+            site: None,
         });
     }
     let mut i = 0;
@@ -858,6 +862,7 @@ impl<'a> Run<'_, 'a> {
             case: self.case,
             when,
             written: None,
+            site: None,
         });
     }
 
@@ -3160,6 +3165,9 @@ impl<'a> Run<'_, 'a> {
         if !quiet || !shown.is_empty() || !got.is_empty() {
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &t.box_id, shown, got.clone(), &conds);
+            if let Some(x) = self.exchanges.last_mut() {
+                x.site = self.sites.last().copied().filter(|s| s.1 != u32::MAX);
+            }
         }
         frame.inset.extend(&got);
         result
@@ -3818,6 +3826,11 @@ impl Model {
             .cloned()
             .collect();
         let mut ctx = Shown::default();
+        // One call in the code reached by several callers is one line, holding what each
+        // call gave and got (Rule 1.19).
+        type Merged =
+            BTreeMap<(String, String, Option<String>, (usize, u32)), (BTreeSet<D>, BTreeSet<D>)>;
+        let mut merged: Merged = BTreeMap::new();
         for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
             let (asker, answerer) = (c(&x.asker), c(&x.answerer));
             if asker == answerer {
@@ -3840,10 +3853,34 @@ impl Model {
                 .as_ref()
                 .map(|w| format!(" when {w}"))
                 .unwrap_or_default();
+            if let Some(site) = x.site {
+                let e = merged
+                    .entry((
+                        asker.to_string(),
+                        answerer.to_string(),
+                        x.when.clone(),
+                        site,
+                    ))
+                    .or_default();
+                e.0.extend(&x.given);
+                e.1.extend(&x.got);
+                continue;
+            }
             lines.push(format!(
                 "exchange {asker} -> {answerer} : {} -> {}{when}",
                 self.set(&x.given),
                 self.set(&x.got)
+            ));
+        }
+        for ((asker, answerer, when, _), (given, got)) in &merged {
+            let when = when
+                .as_ref()
+                .map(|w| format!(" when {w}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "exchange {asker} -> {answerer} : {} -> {}{when}",
+                self.set(given),
+                self.set(got)
             ));
         }
         for ds in self.delivers.values() {

@@ -2,8 +2,7 @@ actor User : entry app.ts#onSave
 exchange actor:User -> app.ts#onSave : {body, title} -> {heading, text}
 exchange app.ts#onSave -> format.ts#label : {body} -> {text}
 exchange app.ts#onSave -> format.ts#label : {title} -> {heading}
-exchange format.ts#label -> format.ts#wrap : {trimmed} -> {heading}
-exchange format.ts#label -> format.ts#wrap : {trimmed} -> {text}
+exchange format.ts#label -> format.ts#wrap : {trimmed} -> {heading, text}
 annotate format.ts#label : creates {trimmed} from {body}
 annotate format.ts#label : creates {trimmed} from {title}
 annotate format.ts#wrap : creates {heading} from {trimmed}
