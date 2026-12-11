@@ -53,6 +53,24 @@ jobs:
         working-directory: sidecar
       - run: node scripts/check-fixtures.mjs
 
+  ui:
+    name: UI (check and test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/flowmap-app/ui
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      # Types, type-aware lint, formatting, and unused code and dependencies ("check:*").
+      - run: npm run check
+      - run: npm test
+
   bundle:
     name: App bundle (${{ matrix.os }})
     # Installers take a while: on main and by hand, not on every pull request.
