@@ -1,6 +1,7 @@
 //! Flowmap core: reads a TypeScript workspace without executing anything in it and
 //! produces the data flow trace defined in `docs/analyzer-spec.md`.
 
+mod arena;
 pub mod catalog;
 pub mod compare;
 pub mod diagnostics;
@@ -265,6 +266,7 @@ pub fn analyze_many(
     cases: &[(Entry, flow::Names)],
     catalog: &catalog::Catalog,
 ) -> Result<Vec<Result<flow::Model, AnalyzeError>>, AnalyzeError> {
+    type Job<'c> = Vec<(usize, &'c (Entry, flow::Names))>;
     let sources = Sources::load(src)?;
     let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
     // The parsed code cannot be shared across threads, so each thread parses its own copy
@@ -272,38 +274,40 @@ pub fn analyze_many(
     // when there are many. At most four copies, to bound memory.
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(4).min(cases.len().div_ceil(8)).max(1);
     // Use cases that are sites of one entry and actor (a worker's stage events) share one
-    // setup: a job is one such group, or one use case on its own.
-    let mut groups: Vec<Vec<usize>> = Vec::new();
+    // setup: a job is one such group, or one use case on its own. Each case keeps its index,
+    // so the results come back in the order of `cases`.
+    let mut groups: arena::Arena<Job<'_>> = arena::Arena::new();
     let mut by_entry: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
-    for (i, (e, _)) in cases.iter().enumerate() {
+    for (i, case) in cases.iter().enumerate() {
+        let e = &case.0;
         if e.site.is_some() && e.event.is_none() {
             let g = *by_entry.entry((e.entry.as_str(), e.actor.as_str())).or_insert_with(|| {
                 groups.push(Vec::new());
                 groups.len() - 1
             });
-            groups[g].push(i);
+            groups.at_mut(g).push((i, case));
         } else {
-            groups.push(vec![i]);
+            groups.push(vec![(i, case)]);
         }
     }
-    let walk_share = |share: &[&Vec<usize>]| {
+    let walk_share = |share: &[&Job<'_>]| {
         let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
         let mut broken = Vec::new();
         let programs = workspace::parse(&sources, &allocs, &mut broken);
         let ws = workspace::Workspace::index(&sources, &programs, catalog);
         let mut out = Vec::new();
         for job in share {
-            let models = if job.len() == 1 {
-                vec![flow::run(&ws, &cases[job[0]].0, &root, None)]
+            let models = if let [(_, (entry, _))] = job.as_slice() {
+                vec![flow::run(&ws, entry, &root, None)]
             } else {
-                let entries: Vec<Entry> = job.iter().map(|i| cases[*i].0.clone()).collect();
+                let entries: Vec<Entry> = job.iter().map(|(_, (e, _))| e.clone()).collect();
                 flow::run_sites(&ws, &entries, &root)
             };
-            for (i, m) in job.iter().zip(models) {
+            for ((i, (_, names)), m) in job.iter().zip(models) {
                 out.push((
                     *i,
                     m.map(|mut m| {
-                        m.rename(&cases[*i].1);
+                        m.rename(names);
                         m
                     }),
                 ));
@@ -312,34 +316,28 @@ pub fn analyze_many(
         out
     };
     // Largest jobs first, each to the thread with the least work so far.
-    let mut order: Vec<&Vec<usize>> = groups.iter().collect();
+    let mut order: Vec<&Job<'_>> = groups.iter().collect();
     order.sort_by_key(|g| std::cmp::Reverse(g.len()));
-    let mut shares: Vec<Vec<&Vec<usize>>> = vec![Vec::new(); threads];
-    let mut load = vec![0usize; threads];
+    let mut shares: Vec<(usize, Vec<&Job<'_>>)> = vec![(0, Vec::new()); threads];
     for g in order {
-        let t = (0..threads).min_by_key(|t| load[*t]).unwrap_or(0);
-        // A shared setup costs about as much as a few use cases on their own.
-        load[t] += if g.len() == 1 { 1 } else { 4 + g.len() / 4 };
-        shares[t].push(g);
-    }
-    let mut results: Vec<Option<Result<flow::Model, AnalyzeError>>> = cases.iter().map(|_| None).collect();
-    if threads == 1 {
-        for (i, m) in walk_share(&shares[0]) {
-            results[i] = Some(m);
+        if let Some((load, share)) = shares.iter_mut().min_by_key(|(load, _)| *load) {
+            // A shared setup costs about as much as a few use cases on their own.
+            *load += if g.len() == 1 { 1 } else { 4 + g.len() / 4 };
+            share.push(g);
         }
+    }
+    let mut walked: Vec<(usize, Result<flow::Model, AnalyzeError>)> = if threads == 1 {
+        shares.iter().flat_map(|(_, share)| walk_share(share)).collect()
     } else {
         std::thread::scope(|scope| {
-            let handles: Vec<_> = shares.iter().map(|sh| scope.spawn(|| walk_share(sh))).collect();
-            for h in handles {
-                for (i, m) in h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)) {
-                    results[i] = Some(m);
-                }
-            }
-        });
-    }
-    #[expect(clippy::expect_used, reason = "the groups split the cases, so each is walked once")]
-    let models = results.into_iter().map(|r| r.expect("every case is walked")).collect();
-    Ok(models)
+            #[expect(clippy::needless_collect, reason = "every thread starts before the first join, so the walks run side by side")]
+            let handles: Vec<_> = shares.iter().map(|(_, share)| scope.spawn(|| walk_share(share))).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        })
+    };
+    walked.sort_by_key(|(i, _)| *i);
+    debug_assert!(walked.iter().map(|(i, _)| *i).eq(0..cases.len()), "each case is in exactly one job");
+    Ok(walked.into_iter().map(|(_, m)| m).collect())
 }
 
 /// The analysis, and the compiler it started when none was kept.

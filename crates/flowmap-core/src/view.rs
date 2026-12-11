@@ -57,8 +57,11 @@ pub(crate) fn chain(b: &str) -> Vec<String> {
     let folder_only = file.ends_with('/');
     let dirs: Vec<&str> = file.trim_end_matches('/').split('/').collect();
     let n = if folder_only { dirs.len() } else { dirs.len() - 1 };
-    for i in 0..n {
-        out.push(format!("{}/", dirs[..=i].join("/")));
+    let mut folder = String::new();
+    for d in dirs.iter().take(n) {
+        folder.push_str(d);
+        folder.push('/');
+        out.push(folder.clone());
     }
     if !folder_only && !file.is_empty() {
         out.push(file.to_string());
@@ -122,9 +125,8 @@ impl Tree {
                 t.add(b, system);
             }
         }
-        let functions: Vec<String> = t.nodes.values().filter(|n| n.kind == BoxKind::Function).map(|n| n.id.clone()).collect();
-        for f in functions {
-            let mut p = t.nodes[&f].parent.clone();
+        let parents: Vec<Option<String>> = t.nodes.values().filter(|n| n.kind == BoxKind::Function).map(|n| n.parent.clone()).collect();
+        for mut p in parents {
             while let Some(id) = p.take() {
                 #[expect(clippy::expect_used, reason = "`add` puts every box's parents in the tree")]
                 let n = t.nodes.get_mut(&id).expect("parent exists");
@@ -136,12 +138,12 @@ impl Tree {
     }
 
     fn add(&mut self, b: &str, system: &str) {
-        let c = chain(b);
-        for (i, id) in c.iter().enumerate() {
-            if self.nodes.contains_key(id) {
+        let mut parent: Option<String> = None;
+        for id in chain(b) {
+            if self.nodes.contains_key(&id) {
+                parent = Some(id);
                 continue;
             }
-            let parent = i.checked_sub(1).map(|j| c[j].clone());
             if let Some(p) = &parent {
                 #[expect(clippy::expect_used, reason = "the chain is walked from the root, so the parent was added on the step before")]
                 let kids = &mut self.nodes.get_mut(p).expect("parent added first").children;
@@ -150,7 +152,14 @@ impl Tree {
             }
             self.nodes.insert(
                 id.clone(),
-                TreeNode { id: id.clone(), kind: kind_of(id), label: label_of(id, system), parent, children: Vec::new(), functions: 0 },
+                TreeNode {
+                    id: id.clone(),
+                    kind: kind_of(&id),
+                    label: label_of(&id, system),
+                    parent: parent.replace(id),
+                    children: Vec::new(),
+                    functions: 0,
+                },
             );
         }
     }
@@ -168,7 +177,7 @@ impl Tree {
             }
             open.insert(cur.clone());
             match n.children.as_slice() {
-                [only] if !self.nodes[only].children.is_empty() => cur = only.clone(),
+                [only] if self.nodes.get(only).is_some_and(|o| !o.children.is_empty()) => cur = only.clone(),
                 _ => return,
             }
         }
@@ -184,8 +193,11 @@ impl Tree {
     #[must_use]
     pub fn fold(b: &str, open: &BTreeSet<String>) -> String {
         let c = chain(b);
-        let mut cur = &c[0];
-        for next in &c[1..] {
+        // A chain starts at the system, or is an actor on its own: never empty.
+        let Some((mut cur, below)) = c.split_first() else {
+            return b.to_string();
+        };
+        for next in below {
             if !open.contains(cur) {
                 break;
             }
@@ -403,7 +415,8 @@ impl Tree {
     /// Opens every container of `id`, so the box itself shows (design: Search).
     pub fn reveal(&self, open: &mut BTreeSet<String>, id: &str) {
         let c = chain(id);
-        for a in &c[..c.len().saturating_sub(1)] {
+        let containers = c.split_last().map(|(_, up)| up).unwrap_or_default();
+        for a in containers {
             if self.nodes.get(a).is_some_and(|n| !n.children.is_empty()) {
                 open.insert(a.clone());
             }

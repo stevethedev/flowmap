@@ -239,23 +239,23 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
                     self.out.push((start, format!("{verb} {key}"), key, "Client"));
                 }
             } else if ROUTE_METHODS.contains(&method)
-                && args.len() >= 2
-                && let Some(key) = self.text(args[0])
+                && let [path, .., handler] = args.as_slice()
+                && let Some(key) = self.text(path)
                 // A string key must look like a path: `cache.get("x", () => …)` is not a route.
-                && (!matches!(args[0].without_parentheses(), Expression::StringLiteral(_)) || key.starts_with('/'))
-                && let Some(start) = args.last().and_then(|a| function_start(a))
+                && (!matches!(path.without_parentheses(), Expression::StringLiteral(_)) || key.starts_with('/'))
+                && let Some(start) = function_start(handler)
             {
                 self.out.push((start, format!("{} {key}", method.to_uppercase()), key, "Client"));
             } else if method == "on"
-                && args.len() == 2
-                && let Expression::StringLiteral(ev) = args[0].without_parentheses()
+                && let [event, handler] = args.as_slice()
+                && let Expression::StringLiteral(ev) = event.without_parentheses()
                 && let Some(key) = ev.value.as_str()
                 && let Some((stage, what)) = key.rsplit_once(':')
                 && matches!(what, "completed" | "failed")
                 && !stage.is_empty()
             {
                 // The handler may be made here or elsewhere: `handlers.filterCompleted`.
-                let start = function_start(args[1]).unwrap_or_else(|| args[1].span().start);
+                let start = function_start(handler).unwrap_or_else(|| handler.span().start);
                 self.out.push((start, format!("{stage} {what}"), key.to_string(), "Queue"));
             }
         }

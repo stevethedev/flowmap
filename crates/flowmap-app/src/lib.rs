@@ -356,8 +356,7 @@ fn folders(root: &std::path::Path) -> (Vec<PathBuf>, Vec<ignore::gitignore::Giti
     let mut out = vec![root.to_path_buf()];
     let mut ignores = Vec::new();
     let mut i = 0;
-    while i < out.len() {
-        let dir = out[i].clone();
+    while let Some(dir) = out.get(i).cloned() {
         let file = dir.join(".gitignore");
         if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
             let mut b = ignore::gitignore::GitignoreBuilder::new(&dir);
@@ -460,14 +459,9 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
         // A file mid-edit: keep the last good diagram, say where (design: Edge cases).
         Ok((analysis, tier)) if !analysis.model.diagnostics.broken.is_empty() && lock(&state.analysis).is_some() => {
             let d = analysis.model.diagnostics;
-            let b = &d.broken[0];
-            Updated {
-                tier,
-                millis: millis(started),
-                problem: Some(format!("{}:{} does not parse ({}); showing the last good diagram", b.file, b.line, b.message)),
-                diagnostics: Some(d),
-                stale: true,
-            }
+            let problem =
+                d.broken.first().map(|b| format!("{}:{} does not parse ({}); showing the last good diagram", b.file, b.line, b.message));
+            Updated { tier, millis: millis(started), problem, diagnostics: Some(d), stale: true }
         }
         Ok((analysis, tier)) => {
             let d = analysis.model.diagnostics.clone();
@@ -689,24 +683,27 @@ async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
     };
     let cases = tauri::async_runtime::spawn_blocking(move || {
         // Use cases that read the same folder share one parse (`analyze_many`).
-        let mut by_src: std::collections::BTreeMap<PathBuf, Vec<usize>> = std::collections::BTreeMap::new();
+        let mut by_src: std::collections::BTreeMap<&std::path::Path, Vec<(usize, &Job)>> = std::collections::BTreeMap::new();
         for (i, (_, _, j)) in jobs.iter().enumerate() {
-            by_src.entry(j.src.clone()).or_default().push(i);
+            by_src.entry(j.src.as_path()).or_default().push((i, j));
         }
-        let mut touches: Vec<Vec<flowmap_core::flow::Touch>> = jobs.iter().map(|_| Vec::new()).collect();
-        for (src, idx) in by_src {
-            let catalog = jobs[idx[0]].2.catalog.clone();
-            let cases: Vec<_> = idx.iter().map(|i| (jobs[*i].2.entry.clone(), jobs[*i].2.names.clone())).collect();
+        let mut touches: std::collections::BTreeMap<usize, Vec<flowmap_core::flow::Touch>> = std::collections::BTreeMap::new();
+        for (src, group) in by_src {
+            let Some((_, first)) = group.first() else { continue };
+            let cases: Vec<_> = group.iter().map(|(_, j)| (j.entry.clone(), j.names.clone())).collect();
             // One failing use case is shown without its exchanges, not as an error.
-            if let Ok(models) = flowmap_core::analyze_many(&src, &cases, &catalog) {
-                for (i, m) in idx.iter().zip(models) {
+            if let Ok(models) = flowmap_core::analyze_many(src, &cases, &first.catalog) {
+                for ((i, _), m) in group.iter().zip(models) {
                     if let Ok(m) = m {
-                        touches[*i] = m.touches();
+                        touches.insert(*i, m.touches());
                     }
                 }
             }
         }
-        jobs.into_iter().zip(touches).map(|((id, title, _), touches)| flowmap_core::system::Case { id, title, touches }).collect::<Vec<_>>()
+        jobs.into_iter()
+            .enumerate()
+            .map(|(i, (id, title, _))| flowmap_core::system::Case { id, title, touches: touches.remove(&i).unwrap_or_default() })
+            .collect::<Vec<_>>()
     })
     .await
     .map_err(|e| e.to_string())?;

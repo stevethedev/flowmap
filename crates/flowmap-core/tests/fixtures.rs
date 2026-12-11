@@ -114,7 +114,10 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
         runs.push(got);
     }
     if bless {
-        let merged = Trace::merge_tiers(&runs[0], &runs[1]);
+        let [one, two] = runs.as_slice() else {
+            return Err(format!("expected a trace from each tier, got {}", runs.len()));
+        };
+        let merged = Trace::merge_tiers(one, two);
         fs::write(&golden_path, merged.to_string()).map_err(|e| e.to_string())?;
         return Ok(());
     }

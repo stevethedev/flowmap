@@ -122,7 +122,7 @@ impl Trace {
 
     #[must_use]
     pub fn is_canonical(&self) -> bool {
-        self.lines.windows(2).all(|w| w[0].sort_key() < w[1].sort_key())
+        self.lines.is_sorted_by(|a, b| a.sort_key() < b.sort_key())
     }
 
     /// The lines expected in a run at `tier`, prefixes stripped, in canonical order.
@@ -297,8 +297,8 @@ fn items(inner: &str) -> Vec<&str> {
     let mut start = 0;
     let bytes = inner.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&b) = bytes.get(i) {
+        match b {
             b'"' => in_quote = !in_quote,
             b',' if !in_quote && bytes.get(i + 1) == Some(&b' ') => {
                 out.push(&inner[start..i]);

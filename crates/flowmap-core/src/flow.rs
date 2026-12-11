@@ -17,6 +17,7 @@ use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use crate::arena::Arena;
 use crate::catalog::Sink;
 use crate::trace::{EMPTY_SET, Trace};
 use crate::tsgo::{self, Tsgo, utf16_offset};
@@ -85,7 +86,7 @@ fn ann_ty(a: Option<&TSTypeAnnotation<'_>>) -> Ty {
 /// string, a constant the file declares, or an enum member such as `QueueName.PetitionEnrichment`
 /// (design: System view). Read as text; nothing runs.
 fn stage_queue(ws: &Workspace<'_>, file: usize) -> Option<String> {
-    let text = ws.files[file].text;
+    let text = ws.files.at(file).text;
     let value = text.lines().find_map(|l| {
         let t = l.trim();
         let t = ["readonly ", "public ", "static ", "override "].iter().fold(t, |t, m| t.strip_prefix(m).unwrap_or(t));
@@ -133,7 +134,7 @@ fn resolve_const(ws: &Workspace<'_>, file: usize, expr: &str, depth: u8) -> Opti
         return None;
     }
     if ident(e) {
-        let text = ws.files[file].text;
+        let text = ws.files.at(file).text;
         let decl = format!("const {e}");
         let line = text.lines().find(|l| {
             let t = l.trim_start().trim_start_matches("export ");
@@ -447,9 +448,9 @@ struct Run<'w, 'a> {
     called: BTreeSet<D>,
     /// `(box, kind and detail)`.
     gaps: BTreeSet<(String, String)>,
-    data: Vec<Datum>,
+    data: Arena<Datum>,
     intern: HashMap<Origin, D>,
-    closures: Vec<Closure<'a>>,
+    closures: Arena<Closure<'a>>,
     exchanges: Vec<Exchange>,
     stack: Vec<String>,
     inline_depth: usize,
@@ -502,7 +503,7 @@ struct Run<'w, 'a> {
     /// Results of sink calls, which the use case's actor does not get back.
     sink_results: BTreeSet<D>,
     /// Values passed to each `new Promise` executor's `resolve`.
-    resolved: Vec<BTreeSet<D>>,
+    resolved: Arena<BTreeSet<D>>,
     /// Sink arguments other than the payload: they shape a delivery (Rule 8.4).
     sink_inputs: BTreeSet<D>,
     /// For an entry with a site: the props its render was given.
@@ -620,9 +621,9 @@ fn setup<'w, 'a>(
         wanted,
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
-        data: Vec::new(),
+        data: Arena::new(),
         intern: HashMap::new(),
-        closures: Vec::new(),
+        closures: Arena::new(),
         exchanges: Vec::new(),
         stack: vec![entry.entry.clone()],
         inline_depth: 0,
@@ -651,7 +652,7 @@ fn setup<'w, 'a>(
         cur: None,
         param_types: HashMap::new(),
         sink_results: BTreeSet::new(),
-        resolved: Vec::new(),
+        resolved: Arena::new(),
         sink_inputs: BTreeSet::new(),
         setup_given: None,
         sites_of: Vec::new(),
@@ -682,15 +683,15 @@ fn setup<'w, 'a>(
                     };
                     let mty = ty.members.get(&k).cloned().unwrap_or_default();
                     let d = r.datum(Origin::Entry(i, k.clone()));
-                    r.data[d].optional = mty.optional;
-                    r.data[d].ty = mty.clone();
+                    r.data.at_mut(d).optional = mty.optional;
+                    r.data.at_mut(d).ty = mty.clone();
                     given.insert(d);
                     r.bind_pattern(&mut frame, &prop.value, Val::one(d), &mty, Bind::Param);
                 }
                 continue;
             }
             let d = r.datum(Origin::Entry(i, String::new()));
-            r.data[d].optional = p.optional || ty.optional;
+            r.data.at_mut(d).optional = p.optional || ty.optional;
             given.insert(d);
             r.bind_pattern(&mut frame, &p.pattern, Val::one(d), &ty, Bind::Param);
         }
@@ -778,22 +779,24 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         r.wanted.clear();
         r.site.clone_from(&entry.site);
     }
+    // Running a handler can add more (functions handed to unseen callees, Rule 1.17).
     let mut i = 0;
-    while i < r.handlers.len() && i < MAX_HANDLERS {
-        let h = r.handlers[i].clone();
+    while i < MAX_HANDLERS
+        && let Some(h) = r.handlers.get(i).cloned()
+    {
         i += 1;
         r.run_handler(&h);
     }
     for (d, file, start) in std::mem::take(&mut r.sites_of) {
-        let f = &ws.files[file];
+        let f = ws.files.at(file);
         // Some sites are synthetic (past the end of the text): they have no line.
         if let Some(before) = f.text.get(..start as usize) {
             let line = before.matches('\n').count() + 1;
-            r.data[d].at = Some(format!("{}:{line}", f.rel));
+            r.data.at_mut(d).at = Some(format!("{}:{line}", f.rel));
         }
     }
     let line_at = |file: usize, start: u32| {
-        let f = &ws.files[file];
+        let f = ws.files.at(file);
         let before = f.text.get(..start as usize)?;
         Some(format!("{}:{}", f.rel, before.matches('\n').count() + 1))
     };
@@ -822,7 +825,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
             let (rel, name) = path.split_once('#').unwrap_or((path, ""));
             ws.files.iter().position(|f| f.rel == rel).and_then(|i| {
                 let last = name.rsplit('.').next().unwrap_or(name);
-                let pos = (!last.is_empty()).then(|| ws.files[i].text.find(last)).flatten().unwrap_or(0);
+                let pos = (!last.is_empty()).then(|| ws.files.at(i).text.find(last)).flatten().unwrap_or(0);
                 #[expect(clippy::cast_possible_truncation, reason = "files are at most 1 MB, so offsets fit in u32")]
                 line_at(i, pos as u32)
             })
@@ -864,11 +867,11 @@ impl<'a> Run<'_, 'a> {
         self.data.push(Datum { case: self.case, ..Datum::default() });
         if let Origin::Site(file, start, _) = &origin {
             self.sites_of.push((d, *file, *start));
-            self.data[d].site = Some(format!("{file}:{start}"));
+            self.data.at_mut(d).site = Some(format!("{file}:{start}"));
         }
         // A part of a datum made at a site is made there too: `result.openaiResponse`.
         if let Origin::Part(p, k) = &origin {
-            self.data[d].site = self.data[*p].site.as_ref().map(|s| format!("{s}.{k}"));
+            self.data.at_mut(d).site = self.data.at(*p).site.as_ref().map(|s| format!("{s}.{k}"));
         }
         self.intern.insert(origin, d);
         d
@@ -876,7 +879,7 @@ impl<'a> Run<'_, 'a> {
 
     fn opaque(&mut self, frame: &Frame, start: u32) -> D {
         let d = self.datum(self.site(frame.file, start));
-        self.data[d].opaque = true;
+        self.data.at_mut(d).opaque = true;
         d
     }
 
@@ -890,7 +893,7 @@ impl<'a> Run<'_, 'a> {
 
     fn event_datum(&mut self, site: &str, event: &str) -> D {
         let d = self.datum(Origin::Event(site.to_string()));
-        self.data[d].name.get_or_insert_with(|| event.to_string());
+        self.data.at_mut(d).name.get_or_insert_with(|| event.to_string());
         d
     }
 
@@ -920,7 +923,7 @@ impl<'a> Run<'_, 'a> {
             return members;
         }
         let g = self.datum(self.site(*file, *start));
-        let datum = &mut self.data[g];
+        let datum = self.data.at_mut(g);
         datum.name.get_or_insert_with(|| key.to_string());
         datum.created_in.get_or_insert_with(|| frame.box_id.clone());
         datum.members.extend(members);
@@ -930,7 +933,7 @@ impl<'a> Run<'_, 'a> {
     /// A value made in `frame`'s box at `start`, from `deps`.
     fn fresh(&mut self, frame: &Frame, start: u32, deps: BTreeSet<D>) -> D {
         let d = self.datum(self.site(frame.file, start));
-        let datum = &mut self.data[d];
+        let datum = self.data.at_mut(d);
         datum.created_in.get_or_insert_with(|| frame.box_id.clone());
         datum.deps.extend(deps.into_iter().filter(|x| *x != d));
         d
@@ -938,17 +941,17 @@ impl<'a> Run<'_, 'a> {
 
     fn part(&mut self, parent: D, key: &str, elem: bool, ty: &Ty) -> D {
         let d = self.datum(Origin::Part(parent, key.to_string()));
-        self.data[d].part_of = Some((parent, elem));
-        self.data[d].part_key = Some(key.to_string());
-        self.data[d].optional |= ty.optional;
-        if self.data[d].ty.members.is_empty() {
-            self.data[d].ty = ty.clone();
+        self.data.at_mut(d).part_of = Some((parent, elem));
+        self.data.at_mut(d).part_key = Some(key.to_string());
+        self.data.at_mut(d).optional |= ty.optional;
+        if self.data.at(d).ty.members.is_empty() {
+            self.data.at_mut(d).ty = ty.clone();
         }
         d
     }
 
     fn line_of(&self, file: usize, start: u32) -> String {
-        let f = &self.ws.files[file];
+        let f = self.ws.files.at(file);
         let line = f.text[..start as usize].matches('\n').count() + 1;
         format!("{}:{line}", f.rel)
     }
@@ -959,7 +962,7 @@ impl<'a> Run<'_, 'a> {
     /// module store binding `name.a.b`.
     #[expect(clippy::many_single_char_names, reason = "one-letter names for AST nodes, as in the rest of the walk")]
     fn store_chain(&self, frame: &Frame, e: &Expression<'_>) -> Option<Chain> {
-        let file = &self.ws.files[frame.file];
+        let file = self.ws.files.at(frame.file);
         match e {
             Expression::Identifier(id) => {
                 let n = id.name.as_str();
@@ -1000,12 +1003,12 @@ impl<'a> Run<'_, 'a> {
     fn store_datum(&mut self, chain: &Chain) -> D {
         let (store, root, props) = chain;
         let mut d = self.datum(Origin::Store(store.clone()));
-        self.data[d].name.get_or_insert_with(|| root.trim_start_matches('#').to_string());
-        self.data[d].store = Some(store.clone());
+        self.data.at_mut(d).name.get_or_insert_with(|| root.trim_start_matches('#').to_string());
+        self.data.at_mut(d).store = Some(store.clone());
         for p in props {
             d = self.part(d, p, false, &Ty::default());
-            self.data[d].name.get_or_insert_with(|| p.trim_start_matches('#').to_string());
-            self.data[d].store = Some(store.clone());
+            self.data.at_mut(d).name.get_or_insert_with(|| p.trim_start_matches('#').to_string());
+            self.data.at_mut(d).store = Some(store.clone());
         }
         d
     }
@@ -1016,13 +1019,13 @@ impl<'a> Run<'_, 'a> {
         let d = self.store_datum(chain);
         let mut cur = Some(d);
         while let Some(x) = cur {
-            self.data[x].store = None;
-            cur = self.data[x].part_of.map(|(p, _)| p);
+            self.data.at_mut(x).store = None;
+            cur = self.data.at(x).part_of.map(|(p, _)| p);
         }
         if let Some(l) = local {
             self.bind(d, Bind::Var, &frame.box_id.clone(), l);
         }
-        let rel = self.ws.files[frame.file].rel.clone();
+        let rel = self.ws.files.at(frame.file).rel.clone();
         let actor = format!("actor Host : render {rel}#{class}");
         if !self.actors.contains(&actor) {
             self.actors.push(actor);
@@ -1053,9 +1056,9 @@ impl<'a> Run<'_, 'a> {
         }
         // A value with no name takes the field it is written to: `this.#routers = [router]`
         // (Rule 2.3).
-        let field = self.data[d].name.clone();
+        let field = self.data.at(d).name.clone();
         for w in &written {
-            let w = &mut self.data[*w];
+            let w = self.data.at_mut(*w);
             if w.name.is_none() && w.literal.is_none() && w.hint.is_none() {
                 w.name.clone_from(&field);
             }
@@ -1106,7 +1109,7 @@ impl<'a> Run<'_, 'a> {
     /// The source text of a condition, on one line and at most 80 characters (Rule 8.6).
     fn cond_text(&self, frame: &Frame, e: &Expression<'_>) -> String {
         let span = e.span();
-        let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
+        let text = &self.ws.files.at(frame.file).text[span.start as usize..span.end as usize];
         let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if one.chars().count() > 80 { format!("{}…", one.chars().take(79).collect::<String>()) } else { one }
     }
@@ -1132,8 +1135,8 @@ impl<'a> Run<'_, 'a> {
         let ds: BTreeSet<D> = ds
             .into_iter()
             .map(|mut d| {
-                while let Some((p, _)) = self.data[d].part_of {
-                    if self.data[d].store.is_some() {
+                while let Some((p, _)) = self.data.at(d).part_of {
+                    if self.data.at(d).store.is_some() {
                         break;
                     }
                     d = p;
@@ -1142,12 +1145,12 @@ impl<'a> Run<'_, 'a> {
             })
             .collect();
         for d in ds {
-            if let Some(store) = self.data[d].store.clone() {
+            if let Some(store) = self.data.at(d).store.clone() {
                 self.store_write(frame, &store, d, from.clone());
-            } else if self.data[d].created_in.as_deref() == Some(frame.box_id.as_str()) {
+            } else if self.data.at(d).created_in.as_deref() == Some(frame.box_id.as_str()) {
                 // Changing what this box created is part of creating it (Rule 4.3).
                 let add: Vec<D> = from.iter().copied().filter(|x| *x != d).collect();
-                self.data[d].deps.extend(add);
+                self.data.at_mut(d).deps.extend(add);
             } else {
                 let r = self.resolve_in(frame, from);
                 frame.updated.entry(d).or_default().extend(r);
@@ -1173,7 +1176,7 @@ impl<'a> Run<'_, 'a> {
             out.insert(y);
             return;
         }
-        let datum = &self.data[y];
+        let datum = self.data.at(y);
         if let Some((parent, _)) = datum.part_of {
             return self.res_in(frame, parent, seen, out);
         }
@@ -1192,7 +1195,7 @@ impl<'a> Run<'_, 'a> {
     // ----- binding (Rule 2) -----
 
     fn bind(&mut self, d: D, kind: Bind, box_id: &str, local: &str) {
-        let datum = &mut self.data[d];
+        let datum = self.data.at_mut(d);
         match kind {
             // A key names only a new value: one nothing has named yet, made in this box (Rule 2.5).
             Bind::Key if datum.name.is_some() || datum.created_in.as_deref() != Some(box_id) => {
@@ -1238,11 +1241,11 @@ impl<'a> Run<'_, 'a> {
                     #[expect(clippy::cast_possible_truncation, reason = "a run makes far fewer than 2^32 data")]
                     let origin = self.site(frame.file, u32::MAX - self.data.len() as u32);
                     let d = self.datum(origin);
-                    self.data[d].created_in = Some(frame.box_id.clone());
-                    self.data[d].deps = deps;
+                    self.data.at_mut(d).created_in = Some(frame.box_id.clone());
+                    self.data.at_mut(d).deps = deps;
                     d
                 };
-                self.data[d].fields = fields;
+                self.data.at_mut(d).fields = fields;
                 // `return { aiScoreCompleted: (context, job) => … }`: the functions it holds
                 // stay callable through the datum (Rule 1.21).
                 let fns: Vec<(String, Val)> =
@@ -1264,14 +1267,14 @@ impl<'a> Run<'_, 'a> {
                     Val::Data(ds) => {
                         for d in ds.clone() {
                             self.bind(d, kind, &frame.box_id.clone(), name);
-                            if self.data[d].ty.members.is_empty() {
-                                self.data[d].ty.members = ty.members.clone();
+                            if self.data.at(d).ty.members.is_empty() {
+                                self.data.at_mut(d).ty.members = ty.members.clone();
                             }
-                            if self.data[d].ty.named.is_none() {
-                                self.data[d].ty.named.clone_from(&ty.named);
+                            if self.data.at(d).ty.named.is_none() {
+                                self.data.at_mut(d).ty.named.clone_from(&ty.named);
                             }
-                            if self.data[d].ty.class.is_none() {
-                                self.data[d].ty.class.clone_from(&ty.class);
+                            if self.data.at(d).ty.class.is_none() {
+                                self.data.at_mut(d).ty.class.clone_from(&ty.class);
                             }
                         }
                     }
@@ -1288,7 +1291,7 @@ impl<'a> Run<'_, 'a> {
                         continue;
                     };
                     let declared = |r: &Self, ds: &BTreeSet<D>| {
-                        ty.members.get(&k).cloned().or_else(|| ds.iter().find_map(|d| r.data[*d].ty.members.get(&k).cloned()))
+                        ty.members.get(&k).cloned().or_else(|| ds.iter().find_map(|d| r.data.at(*d).ty.members.get(&k).cloned()))
                     };
                     let mty = declared(self, &v.data()).unwrap_or_default();
                     let sub = match &v {
@@ -1299,10 +1302,10 @@ impl<'a> Run<'_, 'a> {
                                 let field = self.part(*p, &k, false, &mty);
                                 // `send({ openai }: Providers)` given a ProvidersContainer:
                                 // openai is that class's field, and holds its class.
-                                if self.data[field].class.is_none()
-                                    && let Some((cf, c)) = self.data[*p].class.clone()
+                                if self.data.at(field).class.is_none()
+                                    && let Some((cf, c)) = self.data.at(*p).class.clone()
                                 {
-                                    self.data[field].class = self.field_class(cf, &c, &k);
+                                    self.data.at_mut(field).class = self.field_class(cf, &c, &k);
                                 }
                                 fields.insert(field);
                             }
@@ -1390,7 +1393,7 @@ impl<'a> Run<'_, 'a> {
             {
                 let v = self.closure(frame, FnDef::Func(f));
                 if let Val::Closure(i) = v {
-                    self.closures[i].env.insert(id.name.to_string(), Val::Closure(i));
+                    self.closures.at_mut(i).env.insert(id.name.to_string(), Val::Closure(i));
                 }
                 frame.locals.insert(id.name.to_string(), v);
             }
@@ -1415,8 +1418,8 @@ impl<'a> Run<'_, 'a> {
                     let v = self.materialize(frame, v);
                     for d in v.data() {
                         let at = (frame.box_id.clone(), r.span.start);
-                        if !self.data[d].returns.contains(&at) {
-                            self.data[d].returns.push(at);
+                        if !self.data.at(d).returns.contains(&at) {
+                            self.data.at_mut(d).returns.push(at);
                         }
                     }
                     frame.ret.push(v);
@@ -1574,7 +1577,7 @@ impl<'a> Run<'_, 'a> {
                     .collect();
                 if let Some(Some(state)) = names.first() {
                     let chain =
-                        (format!("store:{}#{}.{state}", self.ws.files[frame.file].rel, frame.fn_name()), state.to_string(), Vec::new());
+                        (format!("store:{}#{}.{state}", self.ws.files.at(frame.file).rel, frame.fn_name()), state.to_string(), Vec::new());
                     frame.locals.insert(state.to_string(), Val::StoreRef(chain.clone()));
                     if let Some(Some(setter)) = names.get(1) {
                         frame.locals.insert(setter.to_string(), Val::Setter(chain));
@@ -1596,11 +1599,11 @@ impl<'a> Run<'_, 'a> {
     // ----- expressions -----
 
     fn literal(&mut self, frame: &Frame, span: Span) -> Val {
-        let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
+        let text = &self.ws.files.at(frame.file).text[span.start as usize..span.end as usize];
         let d = self.fresh(frame, span.start, BTreeSet::new());
-        self.data[d].literal.get_or_insert_with(|| text.to_string());
+        self.data.at_mut(d).literal.get_or_insert_with(|| text.to_string());
         let unquoted = text.strip_prefix(['"', '\'', '`']).and_then(|t| t.strip_suffix(['"', '\'', '`'])).unwrap_or(text);
-        self.data[d].constant.get_or_insert_with(|| unquoted.to_string());
+        self.data.at_mut(d).constant.get_or_insert_with(|| unquoted.to_string());
         Val::one(d)
     }
 
@@ -1613,7 +1616,7 @@ impl<'a> Run<'_, 'a> {
             Expression::NullLiteral(_) => Some("null".into()),
             Expression::ParenthesizedExpression(p) => self.constant(frame, &p.expression),
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
-                Some(Val::Data(ds)) if ds.len() == 1 => ds.iter().next().and_then(|d| self.data[*d].constant.clone()),
+                Some(Val::Data(ds)) if ds.len() == 1 => ds.iter().next().and_then(|d| self.data.at(*d).constant.clone()),
                 _ => None,
             },
             // A property of a local object literal, else (`EXPORT_IMAGE_TYPES.png`) the
@@ -1623,7 +1626,7 @@ impl<'a> Run<'_, 'a> {
                     Some(Val::Group(items, ..)) => {
                         let v = items.iter().find(|(k, _)| k == m.property.name.as_str())?.1.clone();
                         let ds = v.data();
-                        (ds.len() == 1).then(|| ds.iter().next().and_then(|d| self.data[*d].constant.clone())).flatten()
+                        (ds.len() == 1).then(|| ds.iter().next().and_then(|d| self.data.at(*d).constant.clone())).flatten()
                     }
                     _ => None,
                 },
@@ -1639,7 +1642,7 @@ impl<'a> Run<'_, 'a> {
         if let Some(v) = self.literal_types.get(&key) {
             return v.clone();
         }
-        let file = &self.ws.files[frame.file];
+        let file = self.ws.files.at(frame.file);
         let pos = utf16_offset(file.text, start as usize);
         let path = self.root.join(&file.rel);
         let ty = self.tsgo.0.as_mut()?.type_string_at(&path, pos).ok().flatten();
@@ -1703,7 +1706,7 @@ impl<'a> Run<'_, 'a> {
         // (Rule 6.10).
         // A site names it by line, or by the key of the call it is handed to, which does not
         // move when lines above it change: `enrichment-queue.ts:SUBMIT_ROUTE`.
-        let by_key = self.call_keys.last().cloned().flatten().map(|k| format!("{}:{k}", self.ws.files[frame.file].rel));
+        let by_key = self.call_keys.last().cloned().flatten().map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
         if self.site_handler
             && let Some(s) =
                 self.site_match(&self.line_of(frame.file, def.span_start())).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
@@ -1777,7 +1780,7 @@ impl<'a> Run<'_, 'a> {
                     Some(c) => {
                         let v = self.literal(frame, m.span);
                         for d in v.data() {
-                            self.data[d].constant = Some(c.clone());
+                            self.data.at_mut(d).constant = Some(c.clone());
                         }
                         v
                     }
@@ -1811,7 +1814,7 @@ impl<'a> Run<'_, 'a> {
                     self.resolved.push(BTreeSet::new());
                     self.resolved.push(BTreeSet::new());
                     self.invoke(frame, t, &[Val::Resolver(r), Val::Resolver(r + 1)]);
-                    let value = self.resolved[r].clone();
+                    let value = self.resolved.at(r).clone();
                     if !value.is_empty() {
                         return Val::Data(value);
                     }
@@ -1834,7 +1837,7 @@ impl<'a> Run<'_, 'a> {
                 }
                 let d = self.fresh(frame, n.span.start, deps);
                 if class.is_some() {
-                    self.data[d].class = class;
+                    self.data.at_mut(d).class = class;
                 }
                 Val::one(d)
             }
@@ -1844,7 +1847,7 @@ impl<'a> Run<'_, 'a> {
             Expression::JSXFragment(fr) => {
                 let deps = self.eval_children(frame, &fr.children);
                 let d = self.fresh(frame, fr.span.start, deps);
-                self.data[d].name.get_or_insert_with(|| "<>".into());
+                self.data.at_mut(d).name.get_or_insert_with(|| "<>".into());
                 Val::one(d)
             }
             Expression::ObjectExpression(o) => {
@@ -1972,7 +1975,7 @@ impl<'a> Run<'_, 'a> {
                     _ => None,
                 };
                 if let Some(tag) = tag {
-                    self.data[d].hint.get_or_insert_with(|| format!("{tag}()"));
+                    self.data.at_mut(d).hint.get_or_insert_with(|| format!("{tag}()"));
                 }
                 Val::one(d)
             }
@@ -2004,7 +2007,7 @@ impl<'a> Run<'_, 'a> {
     fn assign_inner(&mut self, frame: &mut Frame, a: &'a AssignmentExpression<'a>) -> Val {
         let right = self.eval(frame, &a.right);
         let right = self.materialize(frame, right);
-        let file = &self.ws.files[frame.file];
+        let file = self.ws.files.at(frame.file);
         if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
             && !frame.locals.contains_key(id.name.as_str())
             && file.stores.contains(id.name.as_str())
@@ -2066,9 +2069,9 @@ impl<'a> Run<'_, 'a> {
             } else if let Some(cur) = frame.locals.get(name) {
                 // An accumulator stays one creation (Rule 4.3).
                 for d in cur.data() {
-                    if self.data[d].created_in.as_deref() == Some(frame.box_id.as_str()) {
+                    if self.data.at(d).created_in.as_deref() == Some(frame.box_id.as_str()) {
                         let add: Vec<D> = right.data().into_iter().filter(|x| *x != d).collect();
-                        self.data[d].deps.extend(add);
+                        self.data.at_mut(d).deps.extend(add);
                     }
                 }
             }
@@ -2141,7 +2144,7 @@ impl<'a> Run<'_, 'a> {
                         let site = self.line_of(frame.file, a.span.start);
                         // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
                         // not move when lines above it change (Rule 6.2).
-                        let by_name = handler_name(a).map(|h| format!("{}:{h}", self.ws.files[frame.file].rel));
+                        let by_name = handler_name(a).map(|h| format!("{}:{h}", self.ws.files.at(frame.file).rel));
                         // An entry with a site runs only that handler, on any element;
                         // otherwise DOM events on elements are User entries.
                         let (wanted, named) = if self.site.is_some() || !self.wanted.is_empty() {
@@ -2178,7 +2181,7 @@ impl<'a> Run<'_, 'a> {
             let mut deps: BTreeSet<D> = items.iter().flat_map(|(_, v)| v.data()).collect();
             deps.extend(kids);
             let d = self.fresh(frame, el.span.start, deps);
-            self.data[d].name.get_or_insert_with(|| format!("<{tag}>"));
+            self.data.at_mut(d).name.get_or_insert_with(|| format!("<{tag}>"));
             Val::one(d)
         }
     }
@@ -2187,7 +2190,7 @@ impl<'a> Run<'_, 'a> {
 
     /// The name of a React hook or wrapper when `callee` is one imported from `react`.
     fn hook_name(&self, frame: &Frame, callee: &Expression<'_>) -> Option<String> {
-        let file = &self.ws.files[frame.file];
+        let file = self.ws.files.at(frame.file);
         match callee {
             Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
                 file.imports.get(id.name.as_str()).filter(|i| i.module == "react").map(|i| i.name.clone())
@@ -2206,7 +2209,7 @@ impl<'a> Run<'_, 'a> {
     /// or `("globalThis", "navigator.clipboard.write")` for a global the code does not
     /// define (Rule 6.6).
     fn boundary_name(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
-        let file = &self.ws.files[frame.file];
+        let file = self.ws.files.at(frame.file);
         let mut path: Vec<&str> = Vec::new();
         let mut e = callee;
         while let Expression::StaticMemberExpression(m) = e {
@@ -2252,7 +2255,7 @@ impl<'a> Run<'_, 'a> {
         let root = id.name.as_str();
         // `prisma.eventType.findUnique(…)`, prisma a `PrismaClient`: the value's written type.
         if let Some(Val::Data(ds)) = frame.locals.get(root)
-            && let Some((module, t)) = ds.iter().find_map(|d| self.data[*d].ty.named.clone())
+            && let Some((module, t)) = ds.iter().find_map(|d| self.data.at(*d).ty.named.clone())
         {
             let mut names: Vec<&str> = path.clone();
             names.reverse();
@@ -2267,7 +2270,7 @@ impl<'a> Run<'_, 'a> {
             // An imported function, called directly; a workspace module by its specifier.
             Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
             // `mime.contentType(v)`, mime from `require('mime-types')`.
-            Some(imp) if imp.name == "*" && imp.file.is_none() => Some((imp.module.clone(), path[1..].join("."))),
+            Some(imp) if imp.name == "*" && imp.file.is_none() => path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join("."))),
             Some(_) => None,
             None => Some(("globalThis".to_string(), path.join("."))),
         }
@@ -2393,7 +2396,9 @@ impl<'a> Run<'_, 'a> {
     /// package by its `package.json` name, so `../providers.js` in packages/crm is
     /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
     fn type_module(&self, file: usize, name: &str) -> String {
-        self.ws.files[file]
+        self.ws
+            .files
+            .at(file)
             .imports
             .get(name)
             .map_or_else(String::new, |i| i.file.and_then(|t| self.ws.package_of(t)).unwrap_or_else(|| i.module.clone()))
@@ -2418,7 +2423,7 @@ impl<'a> Run<'_, 'a> {
     /// it imports, by module and name (Rule 1.15).
     fn ty_named(&self, file: usize, name: &str) -> Ty {
         use crate::workspace::TypeDef;
-        let f = &self.ws.files[file];
+        let f = self.ws.files.at(file);
         match f.types.get(name) {
             Some(TypeDef::Alias(t)) => self.ty_in(file, t, 1),
             Some(TypeDef::Interface(body)) => self.members_ty(file, &body.body, 1),
@@ -2432,7 +2437,7 @@ impl<'a> Run<'_, 'a> {
 
     fn ty_in(&self, file: usize, t: &TSType<'_>, depth: u8) -> Ty {
         use crate::workspace::TypeDef;
-        let f = &self.ws.files[file];
+        let f = self.ws.files.at(file);
         let members_of = |sigs: &[TSSignature<'_>], depth: u8| self.members_ty(file, sigs, depth);
         match t {
             TSType::TSTypeReference(r) => {
@@ -2486,12 +2491,13 @@ impl<'a> Run<'_, 'a> {
         match e.without_parentheses() {
             Expression::ThisExpression(_) => {
                 let class = frame.class.clone()?;
-                self.ws.files[frame.file].classes.contains_key(&class).then_some((frame.file, class))
+                self.ws.files.at(frame.file).classes.contains_key(&class).then_some((frame.file, class))
             }
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
-                Some(Val::Data(ds)) => {
-                    ds.iter().find_map(|d| self.data[*d].class.clone()).or_else(|| ds.iter().find_map(|d| self.data[*d].ty.class.clone()))
-                }
+                Some(Val::Data(ds)) => ds
+                    .iter()
+                    .find_map(|d| self.data.at(*d).class.clone())
+                    .or_else(|| ds.iter().find_map(|d| self.data.at(*d).ty.class.clone())),
                 _ => None,
             },
             // `this.#llmClient`, `providers.openai`: the class the field holds.
@@ -2517,11 +2523,11 @@ impl<'a> Run<'_, 'a> {
                 _ => None,
             })
             .collect();
-        if !news.is_empty() {
-            let one = news.iter().all(|k| *k == news[0]) && news.len() == values.len();
-            return one.then(|| news[0].clone());
+        if let Some(first) = news.first() {
+            let one = news.iter().all(|k| k == first) && news.len() == values.len();
+            return one.then(|| first.clone());
         }
-        let t = self.ws.files[cf].classes.get(class)?.field_types.get(field)?;
+        let t = self.ws.files.at(cf).classes.get(class)?.field_types.get(field)?;
         self.ws.resolve_class(cf, t)
     }
 
@@ -2530,8 +2536,8 @@ impl<'a> Run<'_, 'a> {
     fn tag_field_class(&mut self, frame: &Frame, e: &Expression<'_>, v: &Val) {
         if let Some(k) = self.class_of(frame, e) {
             for d in v.data() {
-                if self.data[d].class.is_none() {
-                    self.data[d].class = Some(k.clone());
+                if self.data.at(d).class.is_none() {
+                    self.data.at_mut(d).class = Some(k.clone());
                 }
             }
         }
@@ -2543,12 +2549,12 @@ impl<'a> Run<'_, 'a> {
         let Some((cf, class)) = self.class_of(frame, obj) else {
             return;
         };
-        let Some(t) = self.ws.files[cf].classes.get(&class).and_then(|c| c.field_types.get(&field)) else {
+        let Some(t) = self.ws.files.at(cf).classes.get(&class).and_then(|c| c.field_types.get(&field)) else {
             return;
         };
         let ty = self.ty_named(cf, &t.clone());
         for d in v.data() {
-            let x = &mut self.data[d];
+            let x = self.data.at_mut(d);
             if x.ty.members.is_empty() {
                 x.ty.members = ty.members.clone();
             }
@@ -2566,7 +2572,7 @@ impl<'a> Run<'_, 'a> {
         let (obj, name) = member_of(e)?;
         let (cf, class) = self.class_of(frame, obj)?;
         let (f, m) = self.ws.method(cf, &class, &name)?;
-        self.ws.files[f].getters.contains(&m).then_some((f, m))
+        self.ws.files.at(f).getters.contains(&m).then_some((f, m))
     }
 
     /// Whether `this.field` is a field the code gives a workspace function.
@@ -2617,8 +2623,8 @@ impl<'a> Run<'_, 'a> {
         let given = self.shown_args(frame, args);
         let d = self.datum(self.site(frame.file, at));
         let request: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-        self.data[d].deps.extend(request.into_iter().filter(|x| *x != d));
-        self.data[d].hint.get_or_insert_with(|| format!("{}()", function.rsplit('.').next().unwrap_or(function)));
+        self.data.at_mut(d).deps.extend(request.into_iter().filter(|x| *x != d));
+        self.data.at_mut(d).hint.get_or_insert_with(|| format!("{}()", function.rsplit('.').next().unwrap_or(function)));
         let line = format!("actor {actor} : answers {function}");
         if !self.actors.contains(&line) {
             self.actors.push(line);
@@ -2677,7 +2683,7 @@ impl<'a> Run<'_, 'a> {
 
     /// Writes a dynamic-dispatch gap for call `c` in the asker's box (Rule 9.4).
     fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression<'_>) {
-        let text = &self.ws.files[frame.file].text[c.span.start as usize..c.span.end as usize];
+        let text = &self.ws.files.at(frame.file).text[c.span.start as usize..c.span.end as usize];
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let site = self.line_of(frame.file, c.span.start);
         self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
@@ -2692,7 +2698,7 @@ impl<'a> Run<'_, 'a> {
         if let Some((cf, class)) = self.class_of(frame, obj) {
             if let Some((f, m)) = self.ws.method(cf, &class, &name) {
                 let args = self.eval_args(frame, &c.arguments);
-                if self.ws.files[f].getters.contains(&m) {
+                if self.ws.files.at(f).getters.contains(&m) {
                     // `c.text(body)`: run the getter for its function, then call that.
                     self.quiet = true;
                     self.call_at = at;
@@ -2771,11 +2777,11 @@ impl<'a> Run<'_, 'a> {
     fn target(&self, v: Val) -> Option<Target<'a>> {
         match v {
             Val::Func(file, name) => {
-                let def = *self.ws.files[file].fns.get(&name)?;
+                let def = *self.ws.files.at(file).fns.get(&name)?;
                 Some(Target { def, file, box_id: self.ws.box_id(file, &name), env: HashMap::new(), closure: false })
             }
             Val::Closure(c) => {
-                let cl = &self.closures[c];
+                let cl = self.closures.at(c);
                 Some(Target { def: cl.def, file: cl.file, box_id: cl.box_id.clone(), env: cl.env.clone(), closure: true })
             }
             _ => None,
@@ -2908,7 +2914,7 @@ impl<'a> Run<'_, 'a> {
     fn queue_key(&self, receiver: &BTreeSet<D>) -> Option<String> {
         // A field written from a value read by name: `this.#deliveryQueue = deliveryQueue`,
         // given `fastify.queues.enrichmentHubspotDelivery`.
-        if let Some(p) = receiver.iter().find_map(|d| self.data[*d].store.as_ref().and_then(|s| self.field_paths.get(s))) {
+        if let Some(p) = receiver.iter().find_map(|d| self.data.at(*d).store.as_ref().and_then(|s| self.field_paths.get(s))) {
             return Some(self.queue_name(p));
         }
         let mut todo: Vec<(D, u8)> = receiver.iter().map(|d| (*d, 0)).collect();
@@ -2917,7 +2923,7 @@ impl<'a> Run<'_, 'a> {
             if !seen.insert(d) || depth > 6 {
                 continue;
             }
-            if let Some(k) = &self.data[d].part_key
+            if let Some(k) = &self.data.at(d).part_key
                 && k != "[]"
             {
                 return Some(kebab_name(k));
@@ -2931,7 +2937,7 @@ impl<'a> Run<'_, 'a> {
         // A local or parameter's own name, `dmReplyStopQueue`, or a field's, `#retryQueue`,
         // when nothing in the use case says what it was given.
         receiver.iter().find_map(|d| {
-            let x = &self.data[*d];
+            let x = self.data.at(*d);
             x.locals.first().map(|(_, l)| l.as_str()).or_else(|| x.store.as_ref().and(x.name.as_deref())).map(kebab_name)
         })
     }
@@ -2944,7 +2950,7 @@ impl<'a> Run<'_, 'a> {
         for v in vals {
             match v {
                 Val::Data(ds) => {
-                    out.extend(ds.iter().copied().filter(|d| !matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"))));
+                    out.extend(ds.iter().copied().filter(|d| !matches!(self.data.at(*d).literal.as_deref(), Some("null" | "undefined"))));
                 }
                 Val::Unknown => {}
                 _ => return None,
@@ -2952,7 +2958,7 @@ impl<'a> Run<'_, 'a> {
         }
         // Only constants (`theme === "dark" ? "light" : "dark"`): a value worked out from
         // the test, one datum as before.
-        if out.iter().all(|d| self.data[*d].literal.is_some()) {
+        if out.iter().all(|d| self.data.at(*d).literal.is_some()) {
             return None;
         }
         Some(Val::Data(out))
@@ -2968,7 +2974,7 @@ impl<'a> Run<'_, 'a> {
                 Expression::Identifier(id) => Some(id.name.to_string()),
                 Expression::StaticMemberExpression(m) => {
                     let sp = m.span;
-                    self.ws.files[frame.file].text.get(sp.start as usize..sp.end as usize).map(str::to_string)
+                    self.ws.files.at(frame.file).text.get(sp.start as usize..sp.end as usize).map(str::to_string)
                 }
                 _ => None,
             }
@@ -2997,7 +3003,7 @@ impl<'a> Run<'_, 'a> {
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         if let Some(k) = &key
-            && let Some(site) = self.site_match(&format!("{}:{k}", self.ws.files[frame.file].rel))
+            && let Some(site) = self.site_match(&format!("{}:{k}", self.ws.files.at(frame.file).rel))
             && !self.handler_sites.contains(&site)
         {
             // Read without running anything, so the setup is the same whichever sites it
@@ -3050,7 +3056,7 @@ impl<'a> Run<'_, 'a> {
             for a in &args {
                 if let Some(t) = self.target(a.clone()) {
                     let given = self.fresh(frame, c.span.start, BTreeSet::new());
-                    self.data[given].ty.named = Some((module.clone(), ty.clone()));
+                    self.data.at_mut(given).ty.named = Some((module.clone(), ty.clone()));
                     self.call_at = Some((frame.file, c.span.start));
                     out.extend(self.invoke(frame, t, &[Val::one(given)]).data());
                 }
@@ -3092,7 +3098,7 @@ impl<'a> Run<'_, 'a> {
             // A function an actor or a store gave is not data (Rule 1.2). A value a box
             // made and then calls an element of (`middleware[i][0][0]`) stays data: it is
             // more than the function in it.
-            let given: Vec<D> = v.data().into_iter().filter(|d| self.data[*d].created_in.is_none()).collect();
+            let given: Vec<D> = v.data().into_iter().filter(|d| self.data.at(*d).created_in.is_none()).collect();
             self.called.extend(given);
             let args = self.eval_args(frame, &c.arguments);
             if let Some(t) = self.resolve_tier2(frame, id.span.start).and_then(|f| self.target(f)) {
@@ -3126,7 +3132,7 @@ impl<'a> Run<'_, 'a> {
             self.eval(frame, &m.object);
             self.eval(frame, &m.expression);
             self.eval_args(frame, &c.arguments);
-            let text = &self.ws.files[frame.file].text[c.span.start as usize..c.span.end as usize];
+            let text = &self.ws.files.at(frame.file).text[c.span.start as usize..c.span.end as usize];
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let site = self.line_of(frame.file, c.span.start);
             self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
@@ -3171,7 +3177,7 @@ impl<'a> Run<'_, 'a> {
             Expression::StaticMemberExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => {
                 frame.class.as_ref().and_then(|class| {
                     let n = format!("{class}.{}", m.property.name);
-                    self.ws.files[frame.file].box_name(&n).map(|n| Val::Func(frame.file, n))
+                    self.ws.files.at(frame.file).box_name(&n).map(|n| Val::Func(frame.file, n))
                 })
             }
             // `(await import("./image")).decodePngMetadata(blob)` (Rule 1.9), and a function
@@ -3192,7 +3198,7 @@ impl<'a> Run<'_, 'a> {
         if let Some(Val::Resolver(r)) = &callee {
             let args = self.eval_args(frame, &c.arguments);
             let value: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-            self.resolved[*r].extend(value);
+            self.resolved.at_mut(*r).extend(value);
             return Val::Unknown;
         }
         if let Some(Val::Setter(chain)) = &callee {
@@ -3217,7 +3223,7 @@ impl<'a> Run<'_, 'a> {
             && matches!(m.object, Expression::ThisExpression(_))
             && let Some(class) = frame.class.clone()
         {
-            let file = &self.ws.files[frame.file];
+            let file = self.ws.files.at(frame.file);
             if !file.fns.contains_key(&format!("{class}.setState")) {
                 let chain = (format!("store:{}#{class}.state", file.rel), "state".to_string(), Vec::new());
                 let args = self.eval_args(frame, &c.arguments);
@@ -3280,7 +3286,7 @@ impl<'a> Run<'_, 'a> {
         // A method of a value whose type the catalog knows, whatever expression gave the
         // value: `reply.code(201).send(result)` (Rule 6.12).
         if let Some(m) = method
-            && let Some((module, ty)) = receiver.iter().find_map(|d| self.data[*d].ty.named.clone())
+            && let Some((module, ty)) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())
         {
             let function = format!("{ty}.{}", m.property.name);
             if self.ws.catalog.fluent(&module, &function) {
@@ -3327,14 +3333,14 @@ impl<'a> Run<'_, 'a> {
                     .iter()
                     .map(|r| {
                         let p = self.part(*r, "context", false, &Ty::default());
-                        self.data[p].context = true;
+                        self.data.at_mut(p).context = true;
                         p
                     })
                     .collect();
                 return Val::Data(parts);
             }
             // Any method called on a context draws on its canvas.
-            if receiver.iter().any(|r| self.data[*r].context) {
+            if receiver.iter().any(|r| self.data.at(*r).context) {
                 let args = self.eval_args(frame, &c.arguments);
                 let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
                 self.mutate(frame, receiver.clone(), &written);
@@ -3352,7 +3358,7 @@ impl<'a> Run<'_, 'a> {
             _ => None,
         };
         if let Some(n) = callee_name {
-            self.data[result].hint.get_or_insert_with(|| format!("{n}()"));
+            self.data.at_mut(result).hint.get_or_insert_with(|| format!("{n}()"));
         }
         // A callback passed to it runs here: an array method hands it the elements, anything
         // else the call's own result (`canvas.toBlob((blob) => …)`).
@@ -3368,7 +3374,7 @@ impl<'a> Run<'_, 'a> {
             };
             let out = self.invoke(frame, t, &[arg]).data();
             let out: Vec<D> = out.into_iter().filter(|d| *d != result).collect();
-            self.data[result].deps.extend(out);
+            self.data.at_mut(result).deps.extend(out);
         }
         Val::one(result)
     }
@@ -3377,14 +3383,14 @@ impl<'a> Run<'_, 'a> {
     /// checker names exactly one.
     fn resolve_tier2(&mut self, frame: &Frame, start: u32) -> Option<Val> {
         let tsgo = self.tsgo.0.as_mut()?;
-        let file = &self.ws.files[frame.file];
+        let file = self.ws.files.at(frame.file);
         let pos = utf16_offset(file.text, start as usize);
         let decls = tsgo.callee_declarations(&self.root.join(&file.rel), pos).ok()?;
         let mut found = None;
         for d in decls {
             let rels = self.ws.files.iter().map(|f| f.rel.as_str());
             let idx = tsgo::workspace_file(self.root, &d.path, rels, tsgo::CASE_INSENSITIVE)?;
-            let f = &self.ws.files[idx];
+            let f = self.ws.files.at(idx);
             // Match the declaration's end first (it names anonymous functions too), then its name.
             let by_end = d.end.and_then(|end| {
                 let mut hits = f.fns.iter().filter(|(_, def)| utf16_offset(f.text, def.span_end()) == end);
@@ -3488,7 +3494,7 @@ impl<'a> Run<'_, 'a> {
                     && let BindingPattern::BindingIdentifier(id) = &p.pattern
                 {
                     let written = args.get(i).map(Val::data).unwrap_or_default();
-                    let rel = self.ws.files[t.file].rel.clone();
+                    let rel = self.ws.files.at(t.file).rel.clone();
                     let chain = (format!("store:{rel}#{class}.{}", id.name), id.name.to_string(), Vec::new());
                     let d = self.store_datum(&chain);
                     self.store_write(&callee, &chain.0, d, written);
@@ -3523,7 +3529,7 @@ impl<'a> Run<'_, 'a> {
                 // A function that sometimes returns `null` or `undefined` gives what else it
                 // returns: those carry no data (Rule 2.14).
                 let all: BTreeSet<D> = rets.iter().flat_map(Val::data).collect();
-                let empty = |d: &D| matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"));
+                let empty = |d: &D| matches!(self.data.at(*d).literal.as_deref(), Some("null" | "undefined"));
                 if all.iter().any(|d| !empty(d)) { Val::Data(all.into_iter().filter(|d| !empty(d)).collect()) } else { Val::Data(all) }
             }
         };
@@ -3537,8 +3543,8 @@ impl<'a> Run<'_, 'a> {
         }
         let fn_name = t.box_id.rsplit_once(['#', '.']).map_or(t.box_id.as_str(), |(_, n)| n);
         for d in result.data() {
-            if self.data[d].name.is_none() {
-                self.data[d].hint.get_or_insert_with(|| format!("{fn_name}()"));
+            if self.data.at(d).name.is_none() {
+                self.data.at_mut(d).hint.get_or_insert_with(|| format!("{fn_name}()"));
             }
         }
         let mut got = result.data();
@@ -3550,7 +3556,7 @@ impl<'a> Run<'_, 'a> {
             }
             // The caller updates only what it had before the call: a datum made and changed
             // below it is part of what the call made (Rule 5.6).
-            if d < born && self.data[d].created_in.as_deref() != Some(frame.box_id.as_str()) {
+            if d < born && self.data.at(d).created_in.as_deref() != Some(frame.box_id.as_str()) {
                 let r = self.resolve_in(frame, &from);
                 frame.updated.entry(d).or_default().extend(r);
             }
@@ -3610,7 +3616,7 @@ impl<'a> Run<'_, 'a> {
             if self.sink_results.contains(&d) {
                 continue;
             }
-            let x = &self.data[d];
+            let x = self.data.at(d);
             let unnamed = x.name.is_none() && x.literal.is_none() && x.hint.is_none();
             if unnamed && x.created_in.as_deref() == Some(box_id) && !x.deps.is_empty() {
                 objects = true;
@@ -3624,16 +3630,16 @@ impl<'a> Run<'_, 'a> {
         }
         let mut by_key: BTreeMap<String, BTreeSet<D>> = BTreeMap::new();
         for d in frame.ret.iter().flat_map(Val::data) {
-            for (k, ds) in self.data[d].fields.clone() {
+            for (k, ds) in self.data.at(d).fields.clone() {
                 by_key.entry(k).or_default().extend(ds);
             }
         }
         for (k, ds) in by_key.into_iter().filter(|(_, ds)| ds.len() > 1) {
             let field = self.datum(Origin::Event(format!("{box_id}=>{k}")));
-            self.data[field].name = Some(k.clone());
-            self.data[field].output = true;
-            self.data[field].created_in = Some(box_id.to_string());
-            self.data[field].deps.extend(ds.iter().copied());
+            self.data.at_mut(field).name = Some(k.clone());
+            self.data.at_mut(field).output = true;
+            self.data.at_mut(field).created_in = Some(box_id.to_string());
+            self.data.at_mut(field).deps.extend(ds.iter().copied());
             for d in &ds {
                 got.remove(d);
             }
@@ -3660,7 +3666,7 @@ impl<'a> Run<'_, 'a> {
                 ty.named = Some((module.clone(), name.clone()));
             }
             let d = self.datum(Origin::Event(format!("{}/{i}", h.site)));
-            self.data[d].optional = p.optional || ty.optional;
+            self.data.at_mut(d).optional = p.optional || ty.optional;
             // A reply is the way back to the actor, not something the actor gives.
             let channel = ty.named.as_ref().is_some_and(|(m, t)| self.ws.catalog.sink_type(m, t));
             if !channel {
@@ -3686,7 +3692,7 @@ impl<'a> Run<'_, 'a> {
 pub struct Model {
     called: BTreeSet<D>,
     gaps: BTreeSet<(String, String)>,
-    data: Vec<Datum>,
+    data: Arena<Datum>,
     exchanges: Vec<Exchange>,
     actors: Vec<String>,
     sink_inputs: BTreeSet<D>,
@@ -3897,7 +3903,7 @@ impl Model {
     pub fn label_of(&self, key: &str) -> Option<String> {
         let (b, l) = key.split_once('=')?;
         (0..self.data.len())
-            .find(|d| self.data[*d].part_of.is_none() && self.data[*d].locals.iter().any(|(db, dl)| db == b && dl == l))
+            .find(|d| self.data.at(*d).part_of.is_none() && self.data.at(*d).locals.iter().any(|(db, dl)| db == b && dl == l))
             .map(|d| self.base_label(d))
     }
 
@@ -3907,8 +3913,8 @@ impl Model {
     /// `None` when no box names it on its own.
     #[must_use]
     pub fn name_key(&self, label: &str) -> Option<(String, Vec<String>)> {
-        let d =
-            (0..self.data.len()).find(|d| !self.called.contains(d) && self.data[*d].part_of.is_none() && self.base_label(*d) == label)?;
+        let d = (0..self.data.len())
+            .find(|d| !self.called.contains(d) && self.data.at(*d).part_of.is_none() && self.base_label(*d) == label)?;
         let shared = |b: &str, l: &str| {
             self.data
                 .iter()
@@ -3917,8 +3923,8 @@ impl Model {
                 .filter(|(i, x)| *i != d && self.base_label(*i) != label && x.locals.iter().any(|(xb, xl)| xb == b && xl == l))
                 .count()
         };
-        let all = self.data[d].locals.iter().map(|(b, l)| format!("{b}={l}")).collect();
-        self.data[d].locals.iter().find(|(b, l)| shared(b, l) == 0).map(|(b, l)| (format!("{b}={l}"), all))
+        let all = self.data.at(d).locals.iter().map(|(b, l)| format!("{b}={l}")).collect();
+        self.data.at(d).locals.iter().find(|(b, l)| shared(b, l) == 0).map(|(b, l)| (format!("{b}={l}"), all))
     }
 
     /// The trace at one of the fixed levels.
@@ -3930,7 +3936,7 @@ impl Model {
     // ----- writing the trace -----
 
     fn plain_label(&self, d: D) -> String {
-        let datum = &self.data[d];
+        let datum = self.data.at(d);
         datum
             .name
             .clone()
@@ -3940,7 +3946,7 @@ impl Model {
     }
 
     fn base_label(&self, d: D) -> String {
-        match self.data[d].number {
+        match self.data.at(d).number {
             0 | 1 => self.plain_label(d),
             n => format!("{}#{n}", self.plain_label(d)),
         }
@@ -3976,8 +3982,8 @@ impl Model {
         // Creations as the trace shows them: of data that cross an exchange.
         let crossing: BTreeSet<D> = held.values().flatten().copied().collect();
         for d in crossing {
-            if let Some(b) = &self.data[d].created_in {
-                held.entry(b).or_default().extend(self.data[d].deps.iter().chain([&d]));
+            if let Some(b) = &self.data.at(d).created_in {
+                held.entry(b).or_default().extend(self.data.at(d).deps.iter().chain([&d]));
             }
         }
         // Data that meet under one name in some box are joined; each joined set is numbered
@@ -3987,11 +3993,11 @@ impl Model {
         // One site reached by several call paths: one label, so a box's work shows once
         // however many callers reach it (Rule 2.12). Twins that some box holds together stay
         // apart: summary and topics, both made by one provider call, both reach the stage.
-        let site_key: Vec<Option<(String, Option<String>)>> =
+        let site_key: Arena<Option<(String, Option<String>)>> =
             self.data.iter().map(|x| x.name.as_ref().and_then(|_| x.site.clone()).map(|s| (s, x.name.clone()))).collect();
         let mut by_site: BTreeMap<(String, Option<String>), Vec<D>> = BTreeMap::new();
         for d in held.values().flatten().filter(|d| !self.called.contains(d)) {
-            if let Some(k) = &site_key[*d] {
+            if let Some(k) = site_key.at(*d) {
                 by_site.entry(k.clone()).or_default().push(*d);
             }
         }
@@ -4007,14 +4013,14 @@ impl Model {
             facts.push((x.got.iter().copied().collect(), Some(x.answerer.as_str())));
         }
         for d in held.values().flatten() {
-            facts.push((self.data[*d].deps.iter().copied().collect(), None));
+            facts.push((self.data.at(*d).deps.iter().copied().collect(), None));
         }
         // Two data some box returns only from different statements are outcomes of different
         // paths: they never hold together, so above that box they can share a label too.
         let alternatives = |a: D, b: D, _bx: &str| {
-            let boxes = |d: D| -> BTreeSet<&str> { self.data[d].returns.iter().map(|(rb, _)| rb.as_str()).collect() };
+            let boxes = |d: D| -> BTreeSet<&str> { self.data.at(d).returns.iter().map(|(rb, _)| rb.as_str()).collect() };
             boxes(a).intersection(&boxes(b)).any(|bx| {
-                let at = |d: D| -> Vec<u32> { self.data[d].returns.iter().filter(|(rb, _)| rb == bx).map(|(_, s)| *s).collect() };
+                let at = |d: D| -> Vec<u32> { self.data.at(d).returns.iter().filter(|(rb, _)| rb == bx).map(|(_, s)| *s).collect() };
                 let (sa, sb) = (at(a), at(b));
                 sa.iter().all(|x| !sb.contains(x))
             })
@@ -4022,7 +4028,7 @@ impl Model {
         for (ds, answerer) in &facts {
             let mut in_fact: HashMap<&(String, Option<String>), Vec<D>> = HashMap::new();
             for d in ds {
-                if let Some(k) = &site_key[*d] {
+                if let Some(k) = site_key.at(*d) {
                     in_fact.entry(k).or_default().push(*d);
                 }
             }
@@ -4043,16 +4049,20 @@ impl Model {
             same.dedup();
             let mut classes: Vec<Vec<D>> = Vec::new();
             for d in same.iter() {
-                let i = classes.iter().position(|c| c.iter().all(|o| !together.contains(&(*d, *o)))).unwrap_or_else(|| {
-                    classes.push(Vec::new());
+                let free = classes.iter_mut().enumerate().find(|(_, c)| c.iter().all(|o| !together.contains(&(*d, *o))));
+                let i = if let Some((i, c)) = free {
+                    c.push(*d);
+                    i
+                } else {
+                    classes.push(vec![*d]);
                     classes.len() - 1
-                });
-                classes[i].push(*d);
+                };
                 class_of.insert(*d, (k.0.clone(), k.1.clone(), i));
             }
             for c in classes.iter().filter(|c| c.len() > 1) {
+                let Some(&first) = c.first() else { continue };
                 for d in c {
-                    let (a, b) = (root(&mut parent, c[0]), root(&mut parent, *d));
+                    let (a, b) = (root(&mut parent, first), root(&mut parent, *d));
                     parent.insert(a.max(b), a.min(b));
                 }
             }
@@ -4061,13 +4071,14 @@ impl Model {
         for ds in held.values() {
             let mut by: BTreeMap<&str, Vec<D>> = BTreeMap::new();
             for d in ds.iter().filter(|d| !self.called.contains(d)) {
-                if let Some(n) = &self.data[*d].name {
+                if let Some(n) = &self.data.at(*d).name {
                     by.entry(n).or_default().push(*d);
                 }
             }
             for same in by.values().filter(|s| s.len() > 1) {
+                let Some(&first) = same.first() else { continue };
                 for d in same {
-                    let (a, b) = (root(&mut parent, same[0]), root(&mut parent, *d));
+                    let (a, b) = (root(&mut parent, first), root(&mut parent, *d));
                     parent.insert(a.max(b), a.min(b));
                 }
             }
@@ -4083,7 +4094,7 @@ impl Model {
             same.sort_unstable();
             same.dedup();
             // An output field comes first, so it keeps the plain name (Rule 2.13).
-            same.sort_by_key(|d| !self.data[*d].output);
+            same.sort_by_key(|d| !self.data.at(*d).output);
             // Twins take one number: the order their first member was made. A set of
             // twins only is not numbered at all.
             let distinct: HashSet<_> = same.iter().map(|d| twin(*d).ok_or(*d)).collect();
@@ -4106,13 +4117,13 @@ impl Model {
             }
         }
         for (d, n) in numbered {
-            self.data[d].number = n;
+            self.data.at_mut(d).number = n;
         }
     }
 
     fn label(&self, d: D) -> String {
         let base = self.base_label(d);
-        if self.data[d].optional { format!("{base}?") } else { base }
+        if self.data.at(d).optional { format!("{base}?") } else { base }
     }
 
     /// A label where the trace needs one word: whitespace becomes `_`.
@@ -4133,8 +4144,8 @@ impl Model {
         if dep == owner || !seen.insert(dep) || self.called.contains(&dep) {
             return;
         }
-        let datum = &self.data[dep];
-        let case = self.data[owner].case;
+        let datum = self.data.at(dep);
+        let case = self.data.at(owner).case;
         if let Some((parent, true)) = datum.part_of
             && !ctx.by_case.get(case).is_some_and(|c| c.contains(&dep))
         {
@@ -4157,7 +4168,7 @@ impl Model {
     /// deliveries, store writes), and which exchanges carry them or lead to a box that does.
     /// Whether group `g` holds `d`, at any depth.
     fn holds(&self, g: D, d: D) -> bool {
-        let ms = &self.data[g].members;
+        let ms = &self.data.at(g).members;
         ms.contains(&d) || ms.iter().any(|m| self.holds(*m, d))
     }
 
@@ -4193,7 +4204,7 @@ impl Model {
             if !lin.insert(d) {
                 continue;
             }
-            let datum = &self.data[d];
+            let datum = self.data.at(d);
             todo.extend(&datum.deps);
             if let Some((parent, _)) = datum.part_of {
                 todo.push(parent);
@@ -4239,22 +4250,20 @@ impl Model {
         // call a box that does. A call to one is kept whatever its result (Rule 8.4).
         let mut effects: HashSet<String> = HashSet::new();
         loop {
-            for (i, x) in self.exchanges.iter().enumerate() {
-                if kept[i] {
-                    busy.insert(x.asker.clone());
-                    if x.answerer.starts_with("actor:")
-                        || (x.answerer.starts_with("store:") && !x.given.is_empty())
-                        || effects.contains(&x.answerer)
-                    {
-                        effects.insert(x.asker.clone());
-                    }
+            for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
+                busy.insert(x.asker.clone());
+                if x.answerer.starts_with("actor:")
+                    || (x.answerer.starts_with("store:") && !x.given.is_empty())
+                    || effects.contains(&x.answerer)
+                {
+                    effects.insert(x.asker.clone());
                 }
             }
             let mut changed = false;
-            for (i, x) in self.exchanges.iter().enumerate() {
+            for (x, k) in self.exchanges.iter().zip(&mut kept) {
                 // Only a call that gets nothing back is kept for its effects alone.
-                if !kept[i] && !setup(x) && (x.got.is_empty() || effects.contains(&x.answerer)) && busy.contains(&x.answerer) {
-                    kept[i] = true;
+                if !*k && !setup(x) && (x.got.is_empty() || effects.contains(&x.answerer)) && busy.contains(&x.answerer) {
+                    *k = true;
                     changed = true;
                 }
             }
@@ -4295,7 +4304,7 @@ impl Model {
             let covered = |d: D| {
                 let mut cur = Some(d);
                 while let Some(c) = cur {
-                    let datum = &self.data[c];
+                    let datum = self.data.at(c);
                     // A member of a group the box was given came with it (Rule 2.5).
                     if inset.iter().any(|g| self.holds(*g, c))
                         || inset.contains(&c)
@@ -4354,8 +4363,10 @@ impl Model {
             if ctx.by_case.len() <= x.case {
                 ctx.by_case.resize(x.case + 1, BTreeSet::new());
             }
+            #[expect(clippy::indexing_slicing, reason = "resized above to reach x.case")]
+            let in_case = &mut ctx.by_case[x.case];
             for d in x.given.iter().chain(&x.got).filter(|d| !self.called.contains(d)) {
-                ctx.by_case[x.case].insert(*d);
+                in_case.insert(*d);
                 ctx.any.insert(*d);
             }
             let when = x.when.as_ref().map(|w| format!(" when {w}")).unwrap_or_default();
@@ -4376,10 +4387,10 @@ impl Model {
         }
         // A datum whose part crosses counts as crossing for its own creation (Rule 4.2).
         for d in ctx.any.clone() {
-            let mut p = self.data[d].part_of;
+            let mut p = self.data.at(d).part_of;
             while let Some((parent, _)) = p {
                 ctx.any.insert(parent);
-                p = self.data[parent].part_of;
+                p = self.data.at(parent).part_of;
             }
         }
         let mut shown: BTreeSet<D> = ctx.by_case.iter().flatten().copied().collect();
@@ -4423,7 +4434,7 @@ impl Model {
         for (b, ds) in &self.reads {
             let cont = c(b);
             for d in ds {
-                let inside = self.data[*d].store.as_deref().is_some_and(|s| c(s) == cont);
+                let inside = self.data.at(*d).store.as_deref().is_some_and(|s| c(s) == cont);
                 if lin.contains(d) && !inside {
                     reads.entry(cont.clone()).or_default().insert(*d);
                 }
@@ -4447,7 +4458,7 @@ impl Model {
             if !lin.contains(d) {
                 continue;
             }
-            let created_here = self.data[*d].created_in.as_deref().map(&c) == Some(cont.clone());
+            let created_here = self.data.at(*d).created_in.as_deref().map(&c) == Some(cont.clone());
             if cont != *b && created_here {
                 continue;
             }
@@ -4467,7 +4478,7 @@ impl Model {
             lines.push(format!("annotate {b} : updates {} from {}", self.set(&BTreeSet::from([*d])), self.set(from)));
         }
         for d in &shown {
-            let datum = &self.data[*d];
+            let datum = self.data.at(*d);
             if let Some((parent, _)) = datum.part_of {
                 lines.push(format!("part {} of {}", self.word(*d), self.word(parent)));
             }

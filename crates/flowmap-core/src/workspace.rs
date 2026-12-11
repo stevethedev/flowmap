@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::AnalyzeError;
+use crate::arena::Arena;
 
 /// Files larger than this are skipped (design doc, Security).
 pub(crate) const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -224,7 +225,7 @@ impl<'a> FnDef<'a> {
 }
 
 #[derive(Debug)]
-pub struct Import {
+pub(crate) struct Import {
     /// Index of the workspace file the import resolves to; `None` for packages.
     pub file: Option<usize>,
     /// The specifier as written, e.g. `react` or `./cards`.
@@ -233,7 +234,7 @@ pub struct Import {
 }
 
 #[derive(Debug)]
-pub struct File<'a> {
+pub(crate) struct File<'a> {
     pub rel: String,
     pub text: &'a str,
     pub fns: HashMap<String, FnDef<'a>>,
@@ -260,14 +261,14 @@ pub struct File<'a> {
 
 /// A type the file declares.
 #[derive(Debug, Clone, Copy)]
-pub enum TypeDef<'a> {
+pub(crate) enum TypeDef<'a> {
     Alias(&'a TSType<'a>),
     Interface(&'a TSInterfaceBody<'a>),
 }
 
 impl File<'_> {
     /// The box a function name in this file is: itself, or the box it is another name for.
-    pub fn box_name(&self, name: &str) -> Option<String> {
+    pub(crate) fn box_name(&self, name: &str) -> Option<String> {
         if self.fns.contains_key(name) {
             return Some(name.to_string());
         }
@@ -288,7 +289,7 @@ pub enum FieldValue {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ClassInfo {
+pub(crate) struct ClassInfo {
     /// The `extends` name as written in the file.
     pub superclass: Option<String>,
     pub fields: HashMap<String, Vec<FieldValue>>,
@@ -301,7 +302,7 @@ pub struct ClassInfo {
 
 #[derive(Debug)]
 pub struct Workspace<'a> {
-    pub files: Vec<File<'a>>,
+    pub(crate) files: Arena<File<'a>>,
     pub catalog: &'a Catalog,
     lookup: Lookup,
 }
@@ -352,12 +353,12 @@ impl<'a> Workspace<'a> {
             packages: sources.packages.clone(),
             entries: sources.entries.clone(),
         };
-        let mut files = Vec::new();
-        for (i, program) in programs.iter().enumerate() {
-            let rel = sources.rels[i].clone();
+        let mut files = Arena::new();
+        // `parse` makes one program per source, in the same order.
+        for ((program, rel), text) in programs.iter().zip(&sources.rels).zip(&sources.texts) {
             let mut file = File {
                 rel: rel.clone(),
-                text: &sources.texts[i],
+                text,
                 fns: HashMap::new(),
                 imports: HashMap::new(),
                 stores: HashSet::new(),
@@ -384,7 +385,7 @@ impl<'a> Workspace<'a> {
     /// The workspace package a file is in: the `package.json` name of the deepest folder
     /// above it that has one (Rule 1.14).
     pub fn package_of(&self, file: usize) -> Option<String> {
-        let rel = &self.files[file].rel;
+        let rel = &self.files.at(file).rel;
         self.lookup
             .packages
             .iter()
@@ -398,24 +399,24 @@ impl<'a> Workspace<'a> {
     }
 
     pub fn box_id(&self, file: usize, name: &str) -> String {
-        format!("{}#{}", self.files[file].rel, name)
+        format!("{}#{}", self.files.at(file).rel, name)
     }
 
     /// Finds a function by box id (`file#name`).
     pub fn find(&self, box_id: &str) -> Option<(usize, FnDef<'a>)> {
         let (rel, name) = box_id.split_once('#')?;
         let i = self.files.iter().position(|f| f.rel == rel)?;
-        self.files[i].fns.get(name).map(|d| (i, *d))
+        self.files.at(i).fns.get(name).map(|d| (i, *d))
     }
 
     /// The workspace file a relative specifier written in `file` names, as for `import()`.
     pub fn resolve_module(&self, file: usize, spec: &str) -> Option<usize> {
-        resolve_specifier(&self.files[file].rel, spec, &self.lookup)
+        resolve_specifier(&self.files.at(file).rel, spec, &self.lookup)
     }
 
     /// Resolves a name used as a callee in `file` to a workspace function.
     pub fn resolve(&self, file: usize, name: &str) -> Option<(usize, String)> {
-        let f = &self.files[file];
+        let f = self.files.at(file);
         if let Some(n) = f.box_name(name) {
             return Some((file, n));
         }
@@ -429,7 +430,7 @@ impl<'a> Workspace<'a> {
         // with `module.exports = res` (Rule 1.13).
         let (target, full) = if imp.name == "*" {
             let t = imp.file?;
-            let whole = self.files[t].exports.get("*").cloned();
+            let whole = self.files.at(t).exports.get("*").cloned();
             let full = match (whole, rest) {
                 (Some(obj), Some(m)) => format!("{obj}.{m}"),
                 (Some(obj), None) => obj,
@@ -446,25 +447,25 @@ impl<'a> Workspace<'a> {
             };
             (target, full)
         };
-        let n = self.files[target].box_name(&full)?;
+        let n = self.files.at(target).box_name(&full)?;
         Some((target, n))
     }
 
     /// The class a name in `file` refers to: declared there, or imported.
     pub fn resolve_class(&self, file: usize, name: &str) -> Option<(usize, String)> {
-        let f = &self.files[file];
+        let f = self.files.at(file);
         if f.classes.contains_key(name) {
             return Some((file, name.to_string()));
         }
         let imp = f.imports.get(name)?;
         let (target, local) = self.follow(imp.file?, &imp.name, 0)?;
-        self.files[target].classes.contains_key(&local).then_some((target, local))
+        self.files.at(target).classes.contains_key(&local).then_some((target, local))
     }
 
     /// Where a name exported by `file` is defined: through `export { a as b }`,
     /// `export { b } from "./m"` and `export * from "./m"`.
     fn follow(&self, file: usize, name: &str, depth: usize) -> Option<(usize, String)> {
-        let f = &self.files[file];
+        let f = self.files.at(file);
         let root = name.split('.').next().unwrap_or(name);
         let defines = |f: &File<'_>, n: &str| {
             f.fns.contains_key(n) || f.classes.contains_key(n) || f.fns.keys().any(|k| k.starts_with(&format!("{n}.")))
@@ -480,7 +481,7 @@ impl<'a> Workspace<'a> {
         }
         for &t in &f.star_exports {
             if let Some((tf, n)) = self.follow(t, name, depth + 1)
-                && defines(&self.files[tf], n.split('.').next().unwrap_or(&n))
+                && defines(self.files.at(tf), n.split('.').next().unwrap_or(&n))
             {
                 return Some((tf, n));
             }
@@ -490,7 +491,7 @@ impl<'a> Workspace<'a> {
 
     /// The superclass of a class, when it is in the workspace.
     pub fn superclass(&self, file: usize, class: &str) -> Option<(usize, String)> {
-        let sup = self.files[file].classes.get(class)?.superclass.as_ref()?;
+        let sup = self.files.at(file).classes.get(class)?.superclass.as_ref()?;
         self.resolve_class(file, sup)
     }
 
@@ -498,7 +499,7 @@ impl<'a> Workspace<'a> {
     pub fn method(&self, file: usize, class: &str, m: &str) -> Option<(usize, String)> {
         let (mut f, mut c) = (file, class.to_string());
         for _ in 0..16 {
-            if let Some(name) = self.files[f].box_name(&format!("{c}.{m}")) {
+            if let Some(name) = self.files.at(f).box_name(&format!("{c}.{m}")) {
                 return Some((f, name));
             }
             (f, c) = self.superclass(f, &c)?;
@@ -510,7 +511,7 @@ impl<'a> Workspace<'a> {
     pub fn has_field(&self, file: usize, class: &str, name: &str) -> bool {
         let (mut f, mut c) = (file, class.to_string());
         for _ in 0..16 {
-            if self.files[f].classes.get(&c).is_some_and(|i| i.fields.contains_key(name)) {
+            if self.files.at(f).classes.get(&c).is_some_and(|i| i.fields.contains_key(name)) {
                 return true;
             }
             match self.superclass(f, &c) {
@@ -553,7 +554,7 @@ impl<'a> Workspace<'a> {
         }
         let mut out = Vec::new();
         for (fi, c) in family {
-            let Some(info) = self.files[fi].classes.get(&c) else {
+            let Some(info) = self.files.at(fi).classes.get(&c) else {
                 continue;
             };
             if info.assigns_any {
@@ -659,10 +660,13 @@ fn require_of<'x>(e: &'x Expression<'_>) -> Option<&'x str> {
     let Expression::Identifier(id) = &c.callee else {
         return None;
     };
-    if id.name != "require" || c.arguments.len() != 1 {
+    let [arg] = c.arguments.as_slice() else {
+        return None;
+    };
+    if id.name != "require" {
         return None;
     }
-    match c.arguments[0].as_expression()? {
+    match arg.as_expression()? {
         Expression::StringLiteral(s) => s.value.as_str(),
         _ => None,
     }
@@ -967,7 +971,10 @@ pub(crate) fn type_name(a: Option<&TSTypeAnnotation<'_>>) -> Option<String> {
             },
             TSType::TSUnionType(u) => {
                 let named: Vec<String> = u.types.iter().filter_map(of).collect();
-                (named.len() == 1).then(|| named[0].clone())
+                match named.as_slice() {
+                    [only] => Some(only.clone()),
+                    _ => None,
+                }
             }
             TSType::TSParenthesizedType(p) => of(&p.type_annotation),
             _ => None,

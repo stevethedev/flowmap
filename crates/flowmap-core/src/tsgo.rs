@@ -211,8 +211,12 @@ impl Tsgo {
         let mut t = Self { child, stdin, stdout, snapshot: 0, project: 0, files: std::collections::HashMap::new() };
         t.request("initialize", &Value::Null)?;
         let snap = t.request("createSnapshot", &json!({ "openProjects": [for_tsc(tsconfig)] }))?;
-        t.snapshot = snap["snapshot"].as_u64().ok_or_else(|| TsgoError::Protocol("createSnapshot: no snapshot".into()))?;
-        t.project = snap["projects"][0]["handle"].as_u64().ok_or_else(|| TsgoError::Protocol("createSnapshot: no project".into()))?;
+        t.snapshot =
+            snap.get("snapshot").and_then(Value::as_u64).ok_or_else(|| TsgoError::Protocol("createSnapshot: no snapshot".into()))?;
+        t.project = snap
+            .pointer("/projects/0/handle")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| TsgoError::Protocol("createSnapshot: no project".into()))?;
         Ok(t)
     }
 
@@ -236,9 +240,9 @@ impl Tsgo {
                 } }
             }),
         )?;
-        let next = snap["snapshot"].as_u64().ok_or_else(|| TsgoError::Protocol("updateSnapshot: no snapshot".into()))?;
+        let next = snap.get("snapshot").and_then(Value::as_u64).ok_or_else(|| TsgoError::Protocol("updateSnapshot: no snapshot".into()))?;
         // Only replaced projects come back; an empty list keeps the handle.
-        if let Some(h) = snap["projects"][0]["handle"].as_u64() {
+        if let Some(h) = snap.pointer("/projects/0/handle").and_then(Value::as_u64) {
             self.project = h;
         }
         if next != self.snapshot {
@@ -262,7 +266,7 @@ impl Tsgo {
             &json!({ "snapshot": self.snapshot, "project": self.project,
                     "file": for_tsc(file), "position": position }),
         )?;
-        let Some(ty) = ty["id"].as_u64() else {
+        let Some(ty) = ty.get("id").and_then(Value::as_u64) else {
             return Ok(Vec::new());
         };
         let sigs =
@@ -283,7 +287,7 @@ impl Tsgo {
                         "location": format!("{index}.{key}") }),
             )?;
             let end = index.parse::<usize>().ok().and_then(|i| self.node_end(path, i).ok().flatten());
-            if let Some(name) = sym["name"].as_str() {
+            if let Some(name) = sym.get("name").and_then(Value::as_str) {
                 out.push(Declaration { path: PathBuf::from(path), name: name.to_string(), end });
             }
         }
@@ -301,7 +305,7 @@ impl Tsgo {
             &json!({ "snapshot": self.snapshot, "project": self.project,
                     "file": for_tsc(file), "position": position }),
         )?;
-        let Some(ty) = ty["id"].as_u64() else {
+        let Some(ty) = ty.get("id").and_then(Value::as_u64) else {
             return Ok(None);
         };
         let s = self.request("typeToString", &json!({ "snapshot": self.snapshot, "project": self.project, "type": ty }))?;
@@ -315,8 +319,9 @@ impl Tsgo {
             let bytes = self.request_raw("getSourceFile", &json!({ "snapshot": self.snapshot, "project": self.project, "file": path }))?;
             self.files.insert(key.clone(), bytes);
         }
+        #[expect(clippy::indexing_slicing, reason = "the file's bytes were put in just above")]
         let b = &self.files[&key];
-        let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize);
+        let u32_at = |o: usize| b.get(o..o + 4).and_then(|x| <[u8; 4]>::try_from(x).ok()).map(|x| u32::from_le_bytes(x) as usize);
         let Some(nodes) = u32_at(HEADER_OFFSET_NODES) else {
             return Ok(None);
         };
