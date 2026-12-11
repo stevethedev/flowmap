@@ -131,7 +131,7 @@ pub const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
 /// the verbatim prefix `canonicalize` gives Windows paths (`\\?\C:\…`), without a trailing `/`,
 /// and lowercased when tsc is told file names are case-insensitive, since it returns them
 /// lowercased then (`/users/me/…` for `/Users/me/…`).
-pub fn path_key(path: &str, case_insensitive: bool) -> String {
+fn path_key(path: &str, case_insensitive: bool) -> String {
     let slashed = path.replace('\\', "/");
     let plain = slashed.strip_prefix("//?/").unwrap_or(&slashed).trim_end_matches('/');
     if case_insensitive { plain.to_lowercase() } else { plain.to_string() }
