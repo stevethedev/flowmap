@@ -99,3 +99,40 @@ fn search_finds_boxes_and_data_and_reveal_shows_them() {
     let v = view(&model, &tree, &open);
     assert!(v.boxes.iter().any(|b| b.id == "canvas.ts#addLine"));
 }
+
+#[test]
+fn boxes_and_lines_know_where_they_are_in_the_code() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mutation/through-callees");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let model = analyze_model(
+        &dir.join("src"),
+        &entry,
+        &Options::new(Tier::One, Level::Function),
+    )
+    .unwrap();
+    // A function where it starts; its file at the top; a folder or an actor nowhere.
+    assert_eq!(
+        model.code_of("canvas.ts#addLine").as_deref(),
+        Some("canvas.ts:13")
+    );
+    assert_eq!(model.code_of("canvas.ts").as_deref(), Some("canvas.ts:1"));
+    assert_eq!(model.code_of("actor:Host"), None);
+    // A line is each call it stands for: paint calls addLine once, in its loop.
+    let all = |b: &str| b.to_string();
+    assert_eq!(
+        model.calls_between(&all, "canvas.ts#paint", "canvas.ts#addLine"),
+        ["canvas.ts:10"]
+    );
+    // With the file closed, the calls inside it fold into the file.
+    let file = |b: &str| {
+        if b.starts_with("actor:") {
+            b.to_string()
+        } else {
+            "canvas.ts".to_string()
+        }
+    };
+    assert_eq!(
+        model.calls_between(&file, "canvas.ts", "canvas.ts"),
+        ["canvas.ts:5", "canvas.ts:10"]
+    );
+}

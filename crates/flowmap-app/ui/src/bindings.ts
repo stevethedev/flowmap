@@ -83,6 +83,14 @@ title: string, author: string,
  */
 time: bigint, };
 
+export type CodeTarget = { "kind": "box", id: string, } | { "kind": "line", asker: string, answerer: string, };
+
+export type EditorChoice = { chosen: string, 
+/**
+ * Id and name of each.
+ */
+known: Array<[string, string]>, };
+
 export type Hit = { kind: HitKind, 
 /**
  * The box to show: the box itself, or where the datum is made or first passed.

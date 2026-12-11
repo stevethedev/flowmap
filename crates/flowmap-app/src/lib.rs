@@ -4,6 +4,7 @@
 //! Commands take box ids and use-case ids, never paths. The only path comes from the
 //! native folder picker, which runs here, not in the webview.
 
+mod editor;
 mod project;
 mod store;
 
@@ -13,7 +14,7 @@ use flowmap_core::tsgo::FileChanges;
 use flowmap_core::view::{self, Path as DatumPath, Tree, View};
 use flowmap_core::{Level, Options, Tier};
 use project::{Project, UseCaseSummary};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -869,6 +870,102 @@ async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
     })
 }
 
+/// Where in the code a box or a line is: a box where it is written, a line each call it
+/// stands for, `rel:line` within the use case's source folder.
+#[tauri::command]
+fn code_places(state: State<'_, App>, target: CodeTarget, open: Vec<String>) -> Res<Vec<String>> {
+    let guard = state.analysis.lock().unwrap();
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    Ok(places(a, &target, open))
+}
+
+fn places(a: &Analysis, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
+    match target {
+        CodeTarget::Box { id } => a.model.code_of(id).into_iter().collect(),
+        CodeTarget::Line { asker, answerer } => {
+            let set: BTreeSet<String> = open.into_iter().collect();
+            let fold = |b: &str| Tree::fold(b, &set);
+            let mut v = a.model.calls_between(&fold, asker, answerer);
+            // A line from an actor to the entry: the entry where it is written.
+            if v.is_empty() && asker.starts_with("actor:") {
+                v.extend(a.model.code_of(answerer));
+            }
+            v
+        }
+    }
+}
+
+/// A box, or the line between two boxes, to find in the code.
+#[derive(Deserialize, ts_rs::TS)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum CodeTarget {
+    Box { id: String },
+    Line { asker: String, answerer: String },
+}
+
+/// Opens the `nth` place of `target` in the chosen editor. The path is found again here,
+/// from the analysis, and must be a file inside the source folder reached through no link.
+#[tauri::command]
+fn open_code(state: State<'_, App>, target: CodeTarget, open: Vec<String>, nth: usize) -> Res<()> {
+    let place = {
+        let guard = state.analysis.lock().unwrap();
+        let a = guard.as_ref().ok_or("nothing is analyzed")?;
+        places(a, &target, open)
+            .into_iter()
+            .nth(nth)
+            .ok_or("that is not in the code")?
+    };
+    let (rel, line) = place.rsplit_once(':').ok_or("no line")?;
+    let line: u32 = line.parse().map_err(|_| "no line")?;
+    let case = state
+        .case
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("no use case is shown")?;
+    let j = job(&state, &case)?;
+    let path = editor::inside(&j.src, rel)?;
+    let chosen = state
+        .with_store(|s| s.setting("editor"))
+        .flatten()
+        .filter(|e| editor::known(e))
+        .unwrap_or_else(|| "vscode".into());
+    editor::open(&editor::target(&chosen, &path, line)?)
+}
+
+/// The editor code opens in, and the ones Flowmap knows.
+#[tauri::command]
+fn editors(state: State<'_, App>) -> EditorChoice {
+    EditorChoice {
+        chosen: state
+            .with_store(|s| s.setting("editor"))
+            .flatten()
+            .filter(|e| editor::known(e))
+            .unwrap_or_else(|| "vscode".into()),
+        known: editor::EDITORS
+            .iter()
+            .map(|(id, label)| (id.to_string(), label.to_string()))
+            .collect(),
+    }
+}
+
+#[derive(Serialize, ts_rs::TS)]
+struct EditorChoice {
+    chosen: String,
+    /// Id and name of each.
+    known: Vec<(String, String)>,
+}
+
+#[tauri::command]
+fn set_editor(state: State<'_, App>, editor: String) -> Res<()> {
+    if !editor::known(&editor) {
+        return Err(format!("unknown editor {editor}"));
+    }
+    state
+        .with_store(|s| s.set_setting("editor", &editor))
+        .ok_or_else(|| "the setting could not be saved".to_string())
+}
+
 /// The commits of the open folder's repository, newest first, from the one checked out.
 #[tauri::command]
 fn commits(state: State<'_, App>) -> Res<Vec<flowmap_core::history::Commit>> {
@@ -1046,7 +1143,11 @@ pub fn run() {
             search,
             reveal,
             commits,
-            compare
+            compare,
+            code_places,
+            open_code,
+            editors,
+            set_editor
         ])
         .run(tauri::generate_context!())
         .expect("error while running Flowmap");
@@ -1078,6 +1179,8 @@ mod bindings {
             flowmap_core::compare::ExchangeChange::decl(&cfg),
             flowmap_core::compare::Comparison::decl(&cfg),
             flowmap_core::history::Commit::decl(&cfg),
+            CodeTarget::decl(&cfg),
+            EditorChoice::decl(&cfg),
             v::Hit::decl(&cfg),
             UseCaseSummary::decl(&cfg),
             Opened::decl(&cfg),

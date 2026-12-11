@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS views (
     selection TEXT,
     PRIMARY KEY (root, use_case)
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ";
 
 /// Saved JSON stays small: a view larger than this is not stored.
@@ -101,6 +105,24 @@ impl Store {
             "INSERT INTO projects (root, last_case, opened_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(root) DO UPDATE SET last_case = excluded.last_case",
             params![root, case, now()],
+        )?;
+        Ok(())
+    }
+
+    /// A personal setting, such as the editor code opens in.
+    pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        self.db
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
         )?;
         Ok(())
     }

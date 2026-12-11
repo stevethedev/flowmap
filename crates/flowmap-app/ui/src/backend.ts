@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Analyzed,
+  CodeTarget,
   Commit,
   Comparison,
   DatumPath,
@@ -23,6 +24,13 @@ export const backend = {
   analyze: (useCase: string) => invoke<Analyzed>("analyze", { case: useCase }),
   toggle: (open: string[], id: string, opening: boolean) =>
     invoke<Shown>("toggle", { open, id, opening }),
+  /** Where a box or a line is in the code: `file:line` within the source folder. */
+  codePlaces: (target: CodeTarget, open: string[]) => invoke<string[]>("code_places", { target, open }),
+  /** Opens the `nth` of those places in the chosen editor. */
+  openCode: (target: CodeTarget, open: string[], nth: number) => invoke<void>("open_code", { target, open, nth }),
+  /** The editor code opens in, and the ones Flowmap knows. */
+  editors: () => invoke<{ chosen: string; known: [string, string][] }>("editors"),
+  setEditor: (editor: string) => invoke<void>("set_editor", { editor }),
   /** The folder's commits, newest first, from the one checked out; fails outside a repository. */
   commits: () => invoke<Commit[]>("commits"),
   /** What differs in the use case on screen since commit `rev`, for these open boxes. */

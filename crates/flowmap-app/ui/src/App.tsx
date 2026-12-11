@@ -32,6 +32,7 @@ import {
 } from "./layout";
 import type {
   Analyzed,
+  CodeTarget,
   Commit,
   Comparison,
   DatumPath,
@@ -76,6 +77,8 @@ interface Ui {
   selectedBox: string | null;
   /** Against an earlier commit: how a box or an exchange differs, if it does. */
   since: Since | null;
+  /** The boxes open now, for finding a line's calls in the code. */
+  open: string[];
 }
 
 /** What differs from an earlier commit, by box and by exchange (design: Comparing commits). */
@@ -817,6 +820,81 @@ function RenameDatum({ datum }: { datum: string }) {
 }
 
 /** Since an earlier commit: how many lines changed, and what is gone, which the diagram cannot show. */
+/** Where a box or a line is in the code, each place a button that opens it in the editor. */
+function CodePlaces({ target }: { target: CodeTarget }) {
+  const ui = useUi();
+  const [places, setPlaces] = useState<string[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editors, setEditors] = useState<{ chosen: string; known: [string, string][] } | null>(null);
+  const key = JSON.stringify(target);
+  useEffect(() => {
+    let live = true;
+    setPlaces(null);
+    setError(null);
+    backend.codePlaces(target, ui.open).then(
+      (p) => live && setPlaces(p),
+      () => live && setPlaces([]),
+    );
+    return () => {
+      live = false;
+    };
+    // `key` stands for `target`, which is a new object on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, ui.open]);
+  useEffect(() => {
+    backend.editors().then(setEditors, () => {});
+  }, []);
+  if (!places || places.length === 0) return null;
+  const shown = places.slice(0, 12);
+  return (
+    <section className="code">
+      <h3>In the code</h3>
+      <div className="code-places">
+        {shown.map((p, i) => (
+          <button
+            key={p}
+            className="link"
+            title={`Open ${p}`}
+            onClick={() => {
+              setError(null);
+              backend.openCode(target, ui.open, i).catch((e) => setError(String(e)));
+            }}
+          >
+            {p}
+          </button>
+        ))}
+        {places.length > shown.length && <small>+{places.length - shown.length} more</small>}
+      </div>
+      {editors && (
+        <label className="editor-pick">
+          Opens in{" "}
+          <select
+            value={editors.chosen}
+            onChange={(e) => {
+              const chosen = e.target.value;
+              backend.setEditor(chosen).then(
+                () => setEditors({ ...editors, chosen }),
+                (err) => setError(String(err)),
+              );
+            }}
+          >
+            {editors.known.map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function SinceSummary({
   since,
   label,
@@ -965,6 +1043,7 @@ function Inspector({
         <DataSet items={x.given} max={100} />
         <h3>Got back</h3>
         <DataSet items={x.got} max={100} />
+        <CodePlaces target={{ kind: "line", asker: x.asker, answerer: x.answerer }} />
       </aside>
     );
   }
@@ -998,6 +1077,7 @@ function Inspector({
           : ""}
       </p>
       <p className="ev">{b.id}</p>
+      <CodePlaces target={{ kind: "box", id: b.id }} />
       {b.children > 0 && (
         <button className="act" onClick={() => ui.toggle(b.id, !b.open)}>
           {b.open ? "Close" : "Open"}
@@ -1405,8 +1485,9 @@ function Diagram() {
       rename,
       selectedBox,
       since,
+      open,
     };
-  }, [view, trace, pickDatum, toggle, changed, rename, sel, since]);
+  }, [view, trace, pickDatum, toggle, changed, rename, sel, since, open]);
 
   // React Flow owns the node and edge state (it measures them); layout replaces them.
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);

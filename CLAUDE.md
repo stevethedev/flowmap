@@ -195,6 +195,15 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    (`use-case.json`, so the fixture walks skip it), tests/compare.rs (builds a two-commit repository with git).
    Fixed on the way: `placeLabels` could move a label up and down between two others for ever (hono's fetch
    with hono-base.ts open hung the webview); a label now only moves down.
+   Jumping to the code (design: Jumping to the code): each flow `Exchange` keeps the call it was made in (`Run::cur`,
+   set around every `call`; `site` wins) as `line` = `rel:line` at the end of the run; `Model::code_of(box)` (a
+   function where it starts, a store where its name is first written, a file at line 1) and
+   `Model::calls_between(fold, asker, answerer)` (sorted by file and line). App: `code_places(target, open)` and
+   `open_code(target, open, nth)` take a `CodeTarget` (`box` id, or a `line`'s asker and answerer), never a path;
+   `open_code` finds the place again, checks it with `editor::inside` (inside the source folder, no `..`, no link,
+   a file) and hands one URL or path to `open` / `xdg-open` / `rundll32` as a single argument. Editors by URL
+   scheme (`editor::EDITORS`: vscode, cursor, idea, webstorm, zed, default), chosen in the inspector and kept in
+   the store's `settings` table. Webview `CodePlaces` in the inspector for a box or a line.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

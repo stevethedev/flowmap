@@ -5,6 +5,7 @@ export type {
   Diagnostics,
   Exchange,
   BoxChange,
+  CodeTarget,
   Change,
   Commit,
   Comparison,

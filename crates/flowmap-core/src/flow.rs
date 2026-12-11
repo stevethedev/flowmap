@@ -443,6 +443,10 @@ struct Exchange {
     /// What the actor's side is called, when the code says: the queue a job is added to,
     /// `enrichment-hubspot-delivery` (design: System view).
     target: Option<String>,
+    /// The call it was made in, while the run goes on; `rel:line` once it ends (design:
+    /// Jumping to the code).
+    at: Option<(usize, u32)>,
+    line: Option<String>,
 }
 
 /// The Tier 2 compiler a run may ask. A copy of a run asks none: copies are made only of
@@ -508,6 +512,8 @@ struct Run<'w, 'a> {
     sink_target: Option<Option<String>>,
     /// The functions an object literal held when it became a datum (Rule 1.21).
     fn_fields: HashMap<D, Vec<(String, Val)>>,
+    /// The call being made, for the exchanges made in it.
+    cur: Option<(usize, u32)>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
     /// The keys of the calls being evaluated, innermost last, for naming handlers.
@@ -675,6 +681,7 @@ fn setup<'w, 'a>(
         write_path: None,
         sink_target: None,
         fn_fields: HashMap::new(),
+        cur: None,
         param_types: HashMap::new(),
         sink_results: BTreeSet::new(),
         resolved: Vec::new(),
@@ -803,6 +810,8 @@ fn setup<'w, 'a>(
             site: None,
             function: None,
             target: None,
+            at: None,
+            line: None,
         });
     }
     Ok((r, file))
@@ -836,7 +845,50 @@ fn finish(mut r: Run, entry: &Entry, file: usize) -> Result<Model, AnalyzeError>
             r.data[d].at = Some(format!("{}:{line}", f.rel));
         }
     }
+    let line_at = |file: usize, start: u32| {
+        let f = &ws.files[file];
+        let before = f.text.get(..start as usize)?;
+        Some(format!("{}:{}", f.rel, before.matches('\n').count() + 1))
+    };
+    for x in &mut r.exchanges {
+        x.line = x.site.or(x.at).and_then(|(f, s)| line_at(f, s));
+    }
+    // Where each box of the code is written, to open it at (design: Jumping to the code).
+    let mut code = BTreeMap::new();
+    let boxes = r
+        .exchanges
+        .iter()
+        .flat_map(|x| [&x.asker, &x.answerer])
+        .chain(r.reads.keys())
+        .chain(r.delivers.keys())
+        .chain(r.updates.keys().map(|(b, _)| b))
+        .chain(r.store_updates.keys().map(|(b, _)| b));
+    for b in boxes {
+        if code.contains_key(b) || b.starts_with("actor:") {
+            continue;
+        }
+        let at = match ws.find(b) {
+            Some((f, def)) => line_at(f, def.span_start()),
+            None => {
+                // A store, `store:file#field`: where the name is first written in its file.
+                let path = b.strip_prefix("store:").unwrap_or(b);
+                let (rel, name) = path.split_once('#').unwrap_or((path, ""));
+                ws.files.iter().position(|f| f.rel == rel).and_then(|i| {
+                    let last = name.rsplit('.').next().unwrap_or(name);
+                    let pos = (!last.is_empty())
+                        .then(|| ws.files[i].text.find(last))
+                        .flatten()
+                        .unwrap_or(0);
+                    line_at(i, pos as u32)
+                })
+            }
+        };
+        if let Some(at) = at {
+            code.insert(b.clone(), at);
+        }
+    }
     let mut model = Model {
+        code,
         called: r.called,
         gaps: r.gaps,
         data: r.data,
@@ -1150,6 +1202,8 @@ impl<'a> Run<'_, 'a> {
             site: None,
             function: None,
             target: None,
+            at: self.cur,
+            line: None,
         });
     }
 
@@ -3386,6 +3440,15 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
+        // Every exchange made while this call runs was made in it, unless a call inside it
+        // says otherwise.
+        let was = self.cur.replace((frame.file, c.span.start));
+        let v = self.call_here(frame, c);
+        self.cur = was;
+        v
+    }
+
+    fn call_here(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         let key = if self.site_handler {
             self.call_key(frame, c)
         } else {
@@ -4260,6 +4323,8 @@ pub struct Model {
     pub diagnostics: crate::diagnostics::Diagnostics,
     /// For a Queue use case: the queue its stage runs from (design: System view).
     consumes: Option<String>,
+    /// Where each box of the code is written, `rel:line` (design: Jumping to the code).
+    code: BTreeMap<String, String>,
 }
 
 /// Maps a box to the box that shows it: itself when open, else its nearest closed ancestor.
@@ -4340,6 +4405,46 @@ pub struct Touch {
 }
 
 impl Model {
+    /// Where box `id` is written, `rel:line` relative to the source folder: a function
+    /// where it starts, a store where its name is first written, a file at its top. A
+    /// closed folder or an actor has none.
+    pub fn code_of(&self, id: &str) -> Option<String> {
+        if let Some(at) = self.code.get(id) {
+            return Some(at.clone());
+        }
+        // A file shown closed: its top, if a box of the code is in it.
+        let file = id.strip_prefix("store:").unwrap_or(id);
+        (!file.ends_with('/') && !id.starts_with("actor:") && !file.is_empty() && file != ".")
+            .then(|| {
+                self.code
+                    .keys()
+                    .any(|b| b.strip_prefix("store:").unwrap_or(b).split('#').next() == Some(file))
+                    .then(|| format!("{file}:1"))
+            })
+            .flatten()
+    }
+
+    /// The calls in the code that the line from `asker` to `answerer` stands for, with the
+    /// boxes folded by `fold`, each `rel:line` once, by file and line.
+    pub fn calls_between(&self, fold: Fold, asker: &str, answerer: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for x in &self.exchanges {
+            if fold(&x.asker) == asker
+                && fold(&x.answerer) == answerer
+                && let Some(l) = &x.line
+                && !out.contains(l)
+            {
+                out.push(l.clone());
+            }
+        }
+        let key = |l: &String| {
+            let (f, n) = l.rsplit_once(':').unwrap_or((l, "0"));
+            (f.to_string(), n.parse::<u32>().unwrap_or(0))
+        };
+        out.sort_by_key(key);
+        out
+    }
+
     /// Every kept exchange with an actor (design: System view).
     pub fn touches(&self) -> Vec<Touch> {
         let (_, kept) = self.lineage();

@@ -240,3 +240,8 @@ aside p { margin: 6px 0; }
 .since { border-bottom: 1px solid var(--line); padding-bottom: 10px; margin-bottom: 12px; }
 .since .gone { color: var(--mute); text-decoration: line-through; }
 .since .gone code { text-decoration: line-through; }
+
+/* Jumping to the code */
+.code-places { display: flex; flex-wrap: wrap; gap: 4px 12px; font-family: var(--mono); font-size: 12px; }
+.code-places small { color: var(--mute); }
+.editor-pick { display: block; margin-top: 6px; color: var(--mute); font-size: 12px; }
