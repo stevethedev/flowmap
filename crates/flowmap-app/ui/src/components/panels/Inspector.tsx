@@ -1,0 +1,173 @@
+import { fmtSet } from "../../layout";
+import { countsFunctions } from "../../model/boxes";
+import type { Selection } from "../../model/selection";
+import type { Exchange, View, VisibleBox } from "../../types";
+import { useUi } from "../../ui";
+import { DataSet, NoteLine } from "../DataSet";
+import { CodePlaces } from "./CodePlaces";
+import { RenameDatum } from "./RenameDatum";
+import { SinceSummary } from "./SinceSummary";
+
+export function Inspector({
+  view,
+  sel,
+  boxOf,
+  onSelect,
+}: {
+  view: View;
+  sel: Selection;
+  boxOf: Map<string, VisibleBox>;
+  onSelect: (s: Selection) => void;
+}): React.JSX.Element {
+  const ui = useUi();
+  const label = (id: string): string => boxOf.get(id)?.label ?? id;
+  const traced = ui.trace;
+  const traceBlock = traced && (
+    <section className="tracing">
+      <h3>
+        Tracing <code className="m-datum">{traced.datum}</code>
+      </h3>
+      {ui.madeAt(traced.datum) && <p className="ev">made at {ui.madeAt(traced.datum)}</p>}
+      <RenameDatum key={traced.datum} datum={traced.datum} />
+      <p className="kind">Made from</p>
+      <DataSet items={traced.path.upstream} max={50} />
+      <p className="kind">Becomes</p>
+      <DataSet items={traced.path.downstream} max={50} />
+      <p>
+        <button
+          className="act ghost"
+          onClick={() => {
+            ui.pickDatum(traced.datum);
+          }}
+        >
+          Stop tracing
+        </button>
+      </p>
+    </section>
+  );
+  const sinceBlock = ui.since && <SinceSummary since={ui.since} label={label} onSelect={onSelect} />;
+  if (!sel) {
+    return (
+      <aside>
+        {traceBlock}
+        {sinceBlock}
+        <h2>{view.actors.length > 0 ? "Use case" : "Nothing selected"}</h2>
+        {view.actors.map((a) => (
+          <p key={a} className="ev">
+            {a}
+          </p>
+        ))}
+        <p className="kind">
+          Select a box or a line. Open a box with its Open button or by double-clicking it. Click a datum to trace its path.
+        </p>
+      </aside>
+    );
+  }
+  if (sel.kind === "exchange") {
+    const x = view.exchanges.find((e) => e.id === sel.id);
+    if (!x) return <aside>{traceBlock}</aside>;
+    return (
+      <aside>
+        {traceBlock}
+        <h2>Exchange</h2>
+        <p className="kind">
+          <button
+            className="link"
+            onClick={() => {
+              onSelect({ kind: "box", id: x.asker });
+            }}
+          >
+            {label(x.asker)}
+          </button>{" "}
+          asks{" "}
+          <button
+            className="link"
+            onClick={() => {
+              onSelect({ kind: "box", id: x.answerer });
+            }}
+          >
+            {label(x.answerer)}
+          </button>
+        </p>
+        {x.when && (
+          <p className="ann cond">
+            Only when <code>{x.when}</code>
+          </p>
+        )}
+        <h3>Given</h3>
+        <DataSet items={x.given} max={100} />
+        <h3>Got back</h3>
+        <DataSet items={x.got} max={100} />
+        <CodePlaces target={{ kind: "line", asker: x.asker, answerer: x.answerer }} />
+      </aside>
+    );
+  }
+  const b = boxOf.get(sel.id);
+  if (!b) return <aside>{traceBlock}</aside>;
+  const notes = ui.notesOf.get(b.id) ?? [];
+  const gaps = ui.gapsOf.get(b.id) ?? [];
+  const asks = view.exchanges.filter((x) => x.asker === b.id);
+  const answers = view.exchanges.filter((x) => x.answerer === b.id);
+  const names = view.names.filter((n) => n.locals.some(([box]) => box === b.id));
+  const exchangeList = (xs: Exchange[], other: (x: Exchange) => string): React.JSX.Element => (
+    <div className="list">
+      {xs.map((x) => (
+        <button
+          key={x.id}
+          onClick={() => {
+            onSelect({ kind: "exchange", id: x.id });
+          }}
+        >
+          {label(other(x))}
+          <small>
+            Exchange {fmtSet(x.given)} For {fmtSet(x.got)}
+          </small>
+        </button>
+      ))}
+    </div>
+  );
+  return (
+    <aside>
+      {traceBlock}
+      <h2>{b.label}</h2>
+      <p className="kind">
+        {b.kind}
+        {countsFunctions(b.kind) ? ` · ${b.functions} functions` : ""}
+      </p>
+      <p className="ev">{b.id}</p>
+      <CodePlaces target={{ kind: "box", id: b.id }} />
+      {b.children > 0 && (
+        <button
+          className="act"
+          onClick={() => {
+            ui.toggle(b.id, !b.open);
+          }}
+        >
+          {b.open ? "Close" : "Open"}
+        </button>
+      )}
+      {notes.length > 0 && <h3>Annotations</h3>}
+      {notes.map((n, i) => (
+        <div key={i} className="ann">
+          <NoteLine n={n} max={100} />
+        </div>
+      ))}
+      {gaps.length > 0 && <h3>Gaps</h3>}
+      {gaps.map((g, i) => (
+        <p key={i} className="gap-line">
+          {g}
+        </p>
+      ))}
+      {asks.length > 0 && <h3>Asks</h3>}
+      {exchangeList(asks, (x) => x.answerer)}
+      {answers.length > 0 && <h3>Answers</h3>}
+      {exchangeList(answers, (x) => x.asker)}
+      {names.length > 0 && <h3>Local names</h3>}
+      {names.map((n) => (
+        <p key={n.datum} className="ev">
+          {n.datum} is {n.locals.find(([box]) => box === b.id)?.[1]} here
+        </p>
+      ))}
+    </aside>
+  );
+}

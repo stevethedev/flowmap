@@ -1,8 +1,10 @@
 // The types the commands return, generated from Rust into bindings.ts.
 export type {
   Analyzed,
+  BoxKind,
   Diagnostics,
   Exchange,
+  ExchangeChange,
   CodeTarget,
   Commit,
   Comparison,
