@@ -341,6 +341,7 @@ pub fn analyze_many(
 }
 
 /// The analysis, and the compiler it started when none was kept.
+#[expect(clippy::print_stderr, reason = "FLOWMAP_TIMING=1 asks for each stage's time on stderr; it is off by default")]
 fn stages(
     src: &Path,
     entry: &Entry,

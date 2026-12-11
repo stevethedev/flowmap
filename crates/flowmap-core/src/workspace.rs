@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::AnalyzeError;
 
 /// Files larger than this are skipped (design doc, Security).
-pub const MAX_FILE_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_FILE_BYTES: u64 = 1 << 20;
 
 /// Source text of every file, loaded before parsing so the ASTs can borrow it.
 #[derive(Debug)]
@@ -151,7 +151,7 @@ impl Sources {
 
 /// Whether the folder walk keeps a file at this relative path: no `node_modules` or dot
 /// folders, and a source file (not `.d.ts`, not `.min.js`) or a `package.json`.
-pub fn is_kept(rel: &str) -> bool {
+pub(crate) fn is_kept(rel: &str) -> bool {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let Some(name) = parts.pop() else {
         return false;
@@ -308,7 +308,7 @@ pub struct Workspace<'a> {
 
 /// What a specifier can name: the workspace's files, and its packages by name.
 #[derive(Debug)]
-pub struct Lookup {
+pub(crate) struct Lookup {
     files: HashMap<String, usize>,
     packages: Vec<(String, String)>,
     entries: HashMap<String, Vec<String>>,
@@ -323,7 +323,7 @@ impl Lookup {
 /// Parses every source. The allocators and the returned programs must outlive the workspace.
 /// One thread: oxc's trees live in single-threaded arenas, and parsing excalidraw's 536
 /// files takes about 65 ms, well inside the compiler's start, which runs alongside.
-pub fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator], broken: &mut Vec<crate::diagnostics::Broken>) -> Vec<Program<'a>> {
+pub(crate) fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator], broken: &mut Vec<crate::diagnostics::Broken>) -> Vec<Program<'a>> {
     sources
         .texts
         .iter()
@@ -958,7 +958,7 @@ fn prototype_of(file: &File<'_>, e: &Expression<'_>) -> Option<(String, String)>
 
 /// The name of a written type reference: `PrismaClient` in `p: PrismaClient`, or in
 /// `PrismaClient | undefined`.
-pub fn type_name(a: Option<&TSTypeAnnotation<'_>>) -> Option<String> {
+pub(crate) fn type_name(a: Option<&TSTypeAnnotation<'_>>) -> Option<String> {
     fn of(t: &TSType<'_>) -> Option<String> {
         match t {
             TSType::TSTypeReference(r) => match &r.type_name {
@@ -1199,7 +1199,7 @@ impl<'a> Visit<'a> for Mutated<'_> {
 }
 
 /// React wrappers whose first argument is the component itself (Rule 7.1).
-pub const WRAPPERS: [&str; 2] = ["memo", "forwardRef"];
+pub(crate) const WRAPPERS: [&str; 2] = ["memo", "forwardRef"];
 
 fn unwrap_wrapper<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
     let Expression::CallExpression(c) = e else {

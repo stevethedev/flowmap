@@ -9,7 +9,7 @@ use std::path::Path;
 /// What the webview restores for a use case. Camera and selection are the webview's own
 /// presentation state, kept as it sent them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
-pub struct SavedView {
+pub(crate) struct SavedView {
     pub open: Vec<String>,
     /// `{ x, y, zoom }` as JSON, if a camera was saved.
     pub camera: Option<String>,
@@ -17,7 +17,7 @@ pub struct SavedView {
     pub selection: Option<String>,
 }
 
-pub struct Store {
+pub(crate) struct Store {
     db: Connection,
 }
 
@@ -49,7 +49,7 @@ fn now() -> i64 {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+    pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(dir) = path.parent() {
             drop(std::fs::create_dir_all(dir));
         }
@@ -66,7 +66,7 @@ impl Store {
     }
 
     /// Records that `root` was opened now, keeping its last use case.
-    pub fn opened(&self, root: &str) -> rusqlite::Result<()> {
+    pub(crate) fn opened(&self, root: &str) -> rusqlite::Result<()> {
         self.db.execute(
             "INSERT INTO projects (root, opened_at) VALUES (?1, ?2)
              ON CONFLICT(root) DO UPDATE SET opened_at = excluded.opened_at",
@@ -76,15 +76,15 @@ impl Store {
     }
 
     /// The most recently opened project.
-    pub fn last_project(&self) -> rusqlite::Result<Option<String>> {
+    pub(crate) fn last_project(&self) -> rusqlite::Result<Option<String>> {
         self.db.query_row("SELECT root FROM projects ORDER BY opened_at DESC LIMIT 1", [], |r| r.get(0)).optional()
     }
 
-    pub fn last_case(&self, root: &str) -> rusqlite::Result<Option<String>> {
+    pub(crate) fn last_case(&self, root: &str) -> rusqlite::Result<Option<String>> {
         Ok(self.db.query_row("SELECT last_case FROM projects WHERE root = ?1", [root], |r| r.get(0)).optional()?.flatten())
     }
 
-    pub fn set_last_case(&self, root: &str, case: &str) -> rusqlite::Result<()> {
+    pub(crate) fn set_last_case(&self, root: &str, case: &str) -> rusqlite::Result<()> {
         self.db.execute(
             "INSERT INTO projects (root, last_case, opened_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(root) DO UPDATE SET last_case = excluded.last_case",
@@ -94,11 +94,11 @@ impl Store {
     }
 
     /// A personal setting, such as the editor code opens in.
-    pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
+    pub(crate) fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()
     }
 
-    pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+    pub(crate) fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         self.db.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -107,7 +107,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn view(&self, root: &str, case: &str) -> rusqlite::Result<Option<SavedView>> {
+    pub(crate) fn view(&self, root: &str, case: &str) -> rusqlite::Result<Option<SavedView>> {
         self.db
             .query_row("SELECT open, camera, selection FROM views WHERE root = ?1 AND use_case = ?2", [root, case], |r| {
                 let open: String = r.get(0)?;
@@ -116,7 +116,7 @@ impl Store {
             .optional()
     }
 
-    pub fn save_view(&self, root: &str, case: &str, v: &SavedView) -> rusqlite::Result<()> {
+    pub(crate) fn save_view(&self, root: &str, case: &str, v: &SavedView) -> rusqlite::Result<()> {
         let open = serde_json::to_string(&v.open).unwrap_or_else(|_| "[]".into());
         let size = open.len() + v.camera.as_ref().map_or(0, String::len) + v.selection.as_ref().map_or(0, String::len);
         if size > MAX_JSON {

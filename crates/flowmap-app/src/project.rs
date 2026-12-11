@@ -10,16 +10,16 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
-pub const CONFIG: &str = ".flowmap/use-cases.toml";
+pub(crate) const CONFIG: &str = ".flowmap/use-cases.toml";
 /// The project's additions to the built-in catalog, if any (spec: Rule 6).
-pub const CATALOG: &str = ".flowmap/catalog.toml";
+pub(crate) const CATALOG: &str = ".flowmap/catalog.toml";
 /// Names given to data in the app, one table per use case (spec: Rule 2.11). Flowmap
 /// writes this file; it holds only `"box=local" = "name"` pairs.
-pub const NAMES: &str = ".flowmap/names.toml";
+pub(crate) const NAMES: &str = ".flowmap/names.toml";
 const MAX_CONFIG: u64 = 256 * 1024;
 /// The `.flowmap/` file format this Flowmap reads. A file may say `version = 1` at the top;
 /// a newer version is refused rather than misread (design: Config).
-pub const FORMAT: i64 = 1;
+pub(crate) const FORMAT: i64 = 1;
 
 /// One use case, as written in `use-cases.toml`:
 ///
@@ -35,7 +35,7 @@ pub const FORMAT: i64 = 1;
 /// ```
 /// Unknown keys are refused by the flattened entry.
 #[derive(Clone, Debug, Deserialize)]
-pub struct UseCase {
+pub(crate) struct UseCase {
     #[serde(default)]
     pub title: Option<String>,
     /// The analyzed folder, relative to the project.
@@ -53,14 +53,14 @@ fn here() -> String {
 }
 
 #[derive(Clone, Debug, Serialize, ts_rs::TS)]
-pub struct UseCaseSummary {
+pub(crate) struct UseCaseSummary {
     pub id: String,
     pub title: String,
     pub entry: String,
     pub actor: String,
 }
 
-pub struct Project {
+pub(crate) struct Project {
     pub root: PathBuf,
     pub name: String,
     pub cases: BTreeMap<String, UseCase>,
@@ -71,7 +71,7 @@ pub struct Project {
 }
 
 #[derive(Debug)]
-pub enum ProjectError {
+pub(crate) enum ProjectError {
     NoConfig,
     Io(String),
     Config(String),
@@ -106,7 +106,7 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
 /// Adds a use case table to `use-cases.toml`, creating `.flowmap/` and the file if needed.
 /// The new table goes after what is there, so the person's comments and order stay; the
 /// file is written through a temporary file and a rename. `.flowmap` may not be a link.
-pub fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), ProjectError> {
+pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), ProjectError> {
     let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
     let dir = root.join(".flowmap");
     match std::fs::symlink_metadata(&dir) {
@@ -171,7 +171,7 @@ fn write_names(names: &BTreeMap<String, Names>) -> String {
 }
 
 impl Project {
-    pub fn open(root: &Path) -> Result<Self, ProjectError> {
+    pub(crate) fn open(root: &Path) -> Result<Self, ProjectError> {
         let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
         let config = root.join(CONFIG);
         let text = read_config(&config)?.ok_or(ProjectError::NoConfig)?;
@@ -211,7 +211,7 @@ impl Project {
 
     /// `rel` resolved inside the project, following no way out: no absolute paths, no `..`,
     /// and no symlink that leads elsewhere.
-    pub fn inside(&self, rel: &str) -> Result<PathBuf, ProjectError> {
+    pub(crate) fn inside(&self, rel: &str) -> Result<PathBuf, ProjectError> {
         let outside = || ProjectError::Outside(rel.to_string());
         let path = Path::new(rel);
         if path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
@@ -224,7 +224,7 @@ impl Project {
     /// Names the datum known by `key` in `case` (`None` gives it back its code's name),
     /// drops older keys for the same datum (`others`), and saves `names.toml` through a
     /// temporary file and a rename.
-    pub fn set_name(&mut self, case: &str, key: &str, others: &[String], name: Option<&str>) -> Result<(), ProjectError> {
+    pub(crate) fn set_name(&mut self, case: &str, key: &str, others: &[String], name: Option<&str>) -> Result<(), ProjectError> {
         let entry = self.names.entry(case.to_string()).or_default();
         for k in others {
             entry.0.remove(k);
@@ -237,7 +237,7 @@ impl Project {
         crate::write_atomic(&dir.join("names.toml"), &write_names(&self.names)).map_err(|e| ProjectError::Io(format!("{NAMES}: {e}")))
     }
 
-    pub fn summaries(&self) -> Vec<UseCaseSummary> {
+    pub(crate) fn summaries(&self) -> Vec<UseCaseSummary> {
         self.cases
             .iter()
             .map(|(id, c)| UseCaseSummary {

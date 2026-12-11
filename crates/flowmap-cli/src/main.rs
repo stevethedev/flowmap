@@ -15,6 +15,8 @@
 //!   flowmap check-trace <file>     validate a trace and report whether it is canonical
 //!   flowmap fmt-trace <file>       print a trace in canonical form
 
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "a command-line tool: what it prints is its output")]
+
 use flowmap_core::catalog::Catalog;
 use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
 use std::path::PathBuf;

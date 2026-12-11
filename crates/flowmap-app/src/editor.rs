@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The editors Flowmap knows, by the id the webview and the settings use.
-pub const EDITORS: &[(&str, &str)] = &[
+pub(crate) const EDITORS: &[(&str, &str)] = &[
     ("vscode", "VS Code"),
     ("cursor", "Cursor"),
     ("idea", "IntelliJ IDEA"),
@@ -17,12 +17,12 @@ pub const EDITORS: &[(&str, &str)] = &[
     ("default", "The file's default app"),
 ];
 
-pub fn known(editor: &str) -> bool {
+pub(crate) fn known(editor: &str) -> bool {
     EDITORS.iter().any(|(id, _)| *id == editor)
 }
 
 /// `rel` inside `src`, as a file that is there and reached through no link.
-pub fn inside(src: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn inside(src: &Path, rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|p| p == ".." || p.is_empty()) {
         return Err(format!("not a path inside the source folder: {rel}"));
     }
@@ -55,7 +55,7 @@ fn encode(s: &str, keep_slash: bool) -> String {
 
 /// What the system opener is handed for `editor`: a URL that opens `path` at `line`, or
 /// the path itself for the default app.
-pub fn target(editor: &str, path: &Path, line: u32) -> Result<String, String> {
+pub(crate) fn target(editor: &str, path: &Path, line: u32) -> Result<String, String> {
     let p = path.to_str().ok_or("the path is not text")?;
     // On Windows a drive path is `/C:/…` in a URL.
     let url_path = if p.starts_with('/') { encode(p, true) } else { format!("/{}", encode(&p.replace('\\', "/"), true)) };
@@ -68,7 +68,7 @@ pub fn target(editor: &str, path: &Path, line: u32) -> Result<String, String> {
 }
 
 /// Hands `target` to the system's opener.
-pub fn open(target: &str) -> Result<(), String> {
+pub(crate) fn open(target: &str) -> Result<(), String> {
     let mut cmd = if cfg!(target_os = "macos") {
         Command::new("open")
     } else if cfg!(target_os = "windows") {
