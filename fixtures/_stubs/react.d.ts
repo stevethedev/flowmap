@@ -8,6 +8,7 @@ declare module "react" {
     state: S;
     setState(patch: Partial<S>): void;
   }
+  export function useCallback<T>(f: T, deps: unknown[]): T;
   export function useMemo<T>(f: () => T, deps: unknown[]): T;
   export function useState<S>(init: S): [S, (next: S) => void];
   export function createElement(type: unknown, props: unknown, ...children: unknown[]): ReactElement;
