@@ -1,0 +1,4 @@
+# Check text out with LF on every platform. Fixture goldens record lines and byte offsets of
+# their sources, and tests compare generated files (ui/src/bindings.ts) byte for byte, so a
+# CRLF checkout (core.autocrlf on Windows) would fail them. Git still detects binary files.
+* text=auto eol=lf
