@@ -167,7 +167,8 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
    and in `analyze_many`, which groups site entries by entry and actor (`run_sites`; test in tests/system.rs).
    Parameter paths are per call: a call with no path for a parameter clears the last one's; a string argument
    is its own path. Rule 1.21: an object literal a function
-   returns keeps its functions callable through the datum (`fn_fields`). Destructuring defaults that name a
+   returns keeps its functions callable through the datum (`fn_fields`), and when destructured from it
+   (`const { mark } = useMarker()`, fixture react/hook-callbacks). Destructuring defaults that name a
    function apply when the key is missing. Rule 6.14: a `[[sink]]` may name its target argument (`target_arg`),
    and `module = "*"` matches a method on a value the code was handed (`context.dispatch(QueueName.X, job)`);
    targets read by `Enum.Member` resolve to the enum's value (`queue_name`), through parameters and object
