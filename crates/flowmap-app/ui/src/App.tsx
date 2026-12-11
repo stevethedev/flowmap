@@ -30,12 +30,18 @@ import {
   type Changes,
   type Placed,
 } from "./layout";
+import { boxFacts, countsFunctions, crumbs, groupBy, kindOfId, type BoxFacts } from "./model/boxes";
+import { focusRect, shotOf } from "./model/camera";
+import { outlineKey, outlineRows, type Row } from "./model/outline";
+import { asCamera, asSelection, parseJson, type Camera } from "./model/saved";
+import { searchBoxes } from "./model/search";
+import { markOf, strongest, type Mark, type Selection, type Trace } from "./model/selection";
+import { SINCE_BADGE, sinceOf, sinceSentence, xkey, type Since } from "./model/since";
 import type {
   Analyzed,
+  BoxKind,
   CodeTarget,
   Commit,
-  Comparison,
-  DatumPath,
   Diagnostics,
   Exchange,
   Hit,
@@ -47,27 +53,11 @@ import type {
   VisibleBox,
 } from "./types";
 
-const MIN_READABLE = 0.5;
-/** The most a box chosen by opening or searching is zoomed to. */
-const MAX_FOCUS = 1.1;
-
-type Selection = { kind: "box"; id: string } | { kind: "exchange"; id: number } | null;
-
-interface Trace {
-  datum: string;
-  path: DatumPath;
-}
-
-/** How a datum draws: the traced one red, its path bold, the rest plain or faded. */
-type Mark = "datum" | "path" | "plain" | "faded";
-
-interface Ui {
+interface Ui extends BoxFacts {
   trace: Trace | null;
   mark: (datum: string) => Mark;
   pickDatum: (d: string) => void;
   toggle: (id: string, opening: boolean) => void;
-  notesOf: Map<string, Note[]>;
-  gapsOf: Map<string, string[]>;
   /** Where a numbered datum was made (Rule 2.7). */
   madeAt: (datum: string) => string | null;
   /** What the last save changed, for a few seconds. */
@@ -82,38 +72,6 @@ interface Ui {
   open: string[];
 }
 
-/** What differs from an earlier commit, by box and by exchange (design: Comparing commits). */
-type Since = {
-  commit: Commit;
-  boxes: Map<string, "added" | "changed" | "inside">;
-  /** By `xkey`: the change, and for a changed one what it gave and got then. */
-  exchanges: Map<string, { change: "added" | "changed"; was: [string, string] | null }>;
-  cmp: Comparison;
-};
-
-/** An exchange by what it is, not its place in a list: the same in both analyses. */
-function xkey(asker: string, answerer: string, given: string[], got: string[]): string {
-  return `${asker}>${answerer}:${given.join(",")}=>${got.join(",")}`;
-}
-
-function sinceOf(commit: Commit, cmp: Comparison): Since {
-  const boxes = new Map<string, "added" | "changed" | "inside">();
-  for (const b of cmp.boxes) if (b.change === "added") boxes.set(b.id, "added");
-  for (const id of cmp.changed) boxes.set(id, "changed");
-  for (const id of cmp.inside) if (!boxes.has(id)) boxes.set(id, "inside");
-  const exchanges: Since["exchanges"] = new Map();
-  for (const x of cmp.exchanges) {
-    if (x.change === "removed") continue;
-    exchanges.set(xkey(x.asker, x.answerer, x.given, x.got), {
-      change: x.change,
-      was: x.change === "changed" ? edgeLabel(x.was_given, x.was_got) : null,
-    });
-  }
-  return { commit, boxes, exchanges, cmp };
-}
-
-const SINCE_BADGE = { added: "new", changed: "changed", inside: "changed inside" } as const;
-
 /** The use-case picker's entry for the system view (design: System view). */
 const SYSTEM_CASE = "__system__";
 
@@ -123,13 +81,6 @@ const useUi = (): Ui => {
   if (!ui) throw new Error("useUi outside UiContext.Provider");
   return ui;
 };
-
-function markOf(trace: Trace | null, d: string): Mark {
-  if (!trace) return "plain";
-  if (d === trace.datum) return "datum";
-  if (trace.path.upstream.includes(d) || trace.path.downstream.includes(d)) return "path";
-  return "faded";
-}
 
 /** A set, each datum clickable; long sets show their first items and a count. */
 function DataSet({ items, max = 3 }: { items: string[]; max?: number }): React.JSX.Element {
@@ -234,7 +185,7 @@ function BoxView({ data, selected }: NodeProps<BoxNode>): React.JSX.Element {
         )}
       </div>
       {b.kind === "usecase" && <div className="box-sub">use case · open to see its diagram</div>}
-      {!b.open && b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && b.kind !== "usecase" && (
+      {!b.open && countsFunctions(b.kind) && (
         <div className="box-sub">
           {b.functions} {b.functions === 1 ? "function" : "functions"}
         </div>
@@ -263,8 +214,10 @@ function ExchangeEdge(props: EdgeProps<XEdge>): React.JSX.Element | null {
   const lx = at?.x ?? mx;
   const ly = at?.y ?? my;
   const tied = Math.abs(ly - my) > 18;
-  const carried = [...x.given, ...x.got].map((d) => ui.mark(d));
-  const mark: Mark = carried.includes("datum") ? "datum" : carried.includes("path") ? "path" : ui.trace ? "faded" : "plain";
+  const mark = strongest(
+    [...x.given, ...x.got].map((d) => ui.mark(d)),
+    ui.trace !== null,
+  );
   const [a, b] = edgeLabel(x.given, x.got);
   const when = whenLabel(x.when);
   const cond = x.when ? "is-cond" : "";
@@ -288,15 +241,15 @@ function ExchangeEdge(props: EdgeProps<XEdge>): React.JSX.Element | null {
             onPick(x.id);
           }}
           title={`${a} ${b}${x.when ? ` when ${x.when}` : ""}${
-            compared && was?.was ? `\nat ${compared.commit.short}: ${was.was[0]} ${was.was[1]}` : ""
+            compared && was?.was ? `\nat ${compared.commit.short}: ${edgeLabel(was.was.given, was.was.got).join(" ")}` : ""
           }`}
         >
-          {was && <span className="since-badge">{was.change === "added" ? "new" : "changed"}</span>}
+          {was && <span className="since-badge">{SINCE_BADGE[was.change]}</span>}
           <span>{a}</span>
           <span>{b}</span>
           {was?.was && (
             <span className="since-was">
-              was {was.was[0].replace(/^Exchange /, "")} {was.was[1].replace(/^For /, "")}
+              was {fmtSet(was.was.given)} {fmtSet(was.was.got)}
             </span>
           )}
           {when && <span className="when">{when}</span>}
@@ -308,35 +261,6 @@ function ExchangeEdge(props: EdgeProps<XEdge>): React.JSX.Element | null {
 
 const nodeTypes = { box: BoxView };
 const edgeTypes = { exchange: ExchangeEdge };
-
-/** One row of the outline: a box, or an exchange under the box that asks. */
-type Row =
-  | { kind: "box"; key: string; level: number; box: VisibleBox; parent: string | null }
-  | { kind: "exchange"; key: string; level: number; x: Exchange; parent: string };
-
-/** The diagram's boxes and exchanges as a tree (design: Edge cases, Accessibility). */
-function outlineRows(view: View): Row[] {
-  const kids = new Map<string | null, VisibleBox[]>();
-  for (const b of view.boxes) kids.set(b.parent, [...(kids.get(b.parent) ?? []), b]);
-  const asks = new Map<string, Exchange[]>();
-  for (const x of view.exchanges) asks.set(x.asker, [...(asks.get(x.asker) ?? []), x]);
-  const rows: Row[] = [];
-  const walk = (parent: string | null, level: number): void => {
-    // Actors first, then the rest, each in label order.
-    const list = [...(kids.get(parent) ?? [])].sort(
-      (a, b) => Number(b.kind === "actor") - Number(a.kind === "actor") || a.label.localeCompare(b.label),
-    );
-    for (const b of list) {
-      rows.push({ kind: "box", key: `b:${b.id}`, level, box: b, parent });
-      if (b.open) walk(b.id, level + 1);
-      for (const x of asks.get(b.id) ?? []) {
-        rows.push({ kind: "exchange", key: `x:${x.id}`, level: level + 1, x, parent: b.id });
-      }
-    }
-  };
-  walk(null, 1);
-  return rows;
-}
 
 /**
  * The same diagram for the keyboard and screen readers: a WAI-ARIA tree. Up and Down move,
@@ -365,8 +289,7 @@ function Outline({
     if (current < 0 && rows.length > 0) setFocus(rows[0].key);
   }, [current, rows]);
   const move = (i: number): void => {
-    // No row when the outline is empty.
-    const r = rows.at(Math.max(0, Math.min(rows.length - 1, i)));
+    const r = rows.at(i);
     if (!r) return;
     setFocus(r.key);
     refs.current.get(r.key)?.focus();
@@ -376,39 +299,14 @@ function Outline({
     onSelect(r.kind === "box" ? { kind: "box", id: r.box.id } : { kind: "exchange", id: r.x.id });
   };
   const onKey = (e: React.KeyboardEvent): void => {
-    const r = rows.at(at);
-    if (!r) return;
-    const parentRow = (): number => rows.findIndex((p) => p.kind === "box" && p.box.id === r.parent);
-    switch (e.key) {
-      case "ArrowDown":
-        move(at + 1);
-        break;
-      case "ArrowUp":
-        move(at - 1);
-        break;
-      case "Home":
-        move(0);
-        break;
-      case "End":
-        move(rows.length - 1);
-        break;
-      case "ArrowRight":
-        if (r.kind === "box" && r.box.children > 0 && !r.box.open) onToggle(r.box.id, true);
-        else if (r.kind === "box" && r.box.open) move(at + 1);
-        break;
-      case "ArrowLeft":
-        if (r.kind === "box" && r.box.open) onToggle(r.box.id, false);
-        else if (r.parent) move(parentRow());
-        break;
-      case "Enter":
-      case " ":
-        select(r);
-        break;
-      default:
-        return;
-    }
+    const step = outlineKey(rows, at, e.key);
+    if (!step) return;
+    if ("to" in step) move(step.to);
+    else if ("toggle" in step) onToggle(step.toggle, step.opening);
+    else select(step.select);
     e.preventDefault();
   };
+
   return (
     <div className="outline">
       <ul role="tree" aria-label="Diagram outline" onKeyDown={onKey}>
@@ -461,9 +359,9 @@ function Outline({
   );
 }
 
-/** What the run says about itself (design: Edge cases, "Trust"). */
-/** Use cases the code seems to have, to add to .flowmap/use-cases.toml (spec: Rule 6.13). */
-const HIT_KIND: Record<string, string> = {
+/** The short kind a search hit shows. */
+const HIT_KIND: Readonly<Record<BoxKind, string>> = {
+  system: "box",
   function: "fn",
   file: "file",
   folder: "folder",
@@ -479,7 +377,7 @@ function SearchBox({
   onJump,
 }: {
   find: (q: string) => Promise<Hit[]>;
-  kindOf: (box: string) => string;
+  kindOf: (box: string) => BoxKind;
   onJump: (h: Hit) => void;
 }): React.JSX.Element {
   const [q, setQ] = useState("");
@@ -603,7 +501,7 @@ function SearchBox({
                 }}
               >
                 <span className={`hk ${h.kind === "datum" ? "hk-datum" : ""}`}>
-                  {h.kind === "datum" ? "data" : (HIT_KIND[kindOf(h.box)] ?? "box")}
+                  {h.kind === "datum" ? "data" : HIT_KIND[kindOf(h.box)]}
                 </span>
                 <span className="hl">{h.label}</span>
                 {h.detail && <small>{h.detail}</small>}
@@ -616,6 +514,7 @@ function SearchBox({
   );
 }
 
+/** Use cases the code seems to have, to add to .flowmap/use-cases.toml (spec: Rule 6.13). */
 function SuggestionsPanel({
   found,
   onAdd,
@@ -711,6 +610,7 @@ function SuggestionsPanel({
   );
 }
 
+/** What the run says about itself (design: Edge cases, "Trust"). */
 function DiagnosticsPanel({
   diag,
   view,
@@ -868,7 +768,6 @@ function RenameDatum({ datum }: { datum: string }): React.JSX.Element {
   );
 }
 
-/** Since an earlier commit: how many lines changed, and what is gone, which the diagram cannot show. */
 /** Where a box or a line is in the code, each place a button that opens it in the editor. */
 function CodePlaces({ target }: { target: CodeTarget }): React.JSX.Element | null {
   const ui = useUi();
@@ -954,6 +853,7 @@ function CodePlaces({ target }: { target: CodeTarget }): React.JSX.Element | nul
   );
 }
 
+/** Since an earlier commit: how many lines changed, and what is gone, which the diagram cannot show. */
 function SinceSummary({
   since,
   label,
@@ -964,7 +864,6 @@ function SinceSummary({
   onSelect: (s: Selection) => void;
 }): React.JSX.Element {
   const { cmp, commit } = since;
-  const count = (c: string): number => cmp.exchanges.filter((x) => x.change === c).length;
   const removedBoxes = cmp.boxes.filter((b) => b.change === "removed");
   const removed = cmp.exchanges.filter((x) => x.change === "removed");
   const added = cmp.boxes.filter((b) => b.change === "added");
@@ -979,12 +878,7 @@ function SinceSummary({
         <p className="kind">Nothing shown here differs. Open boxes to look inside them.</p>
       ) : (
         <>
-          <p className="kind">
-            {added.length} new and {cmp.changed.length} changed {added.length + cmp.changed.length === 1 ? "box" : "boxes"},{" "}
-            {count("added")} new and {count("changed")} changed {count("added") + count("changed") === 1 ? "line" : "lines"},{" "}
-            {removedBoxes.length + removed.length} gone
-            {cmp.inside.length > 0 && `, ${cmp.inside.length} closed ${cmp.inside.length === 1 ? "box" : "boxes"} changed inside`}.
-          </p>
+          <p className="kind">{sinceSentence(cmp)}</p>
           {added.map((b) => (
             <p key={b.id} className="ev">
               <span className="since-badge">new</span>{" "}
@@ -1159,7 +1053,7 @@ function Inspector({
       <h2>{b.label}</h2>
       <p className="kind">
         {b.kind}
-        {b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && b.kind !== "usecase" ? ` · ${b.functions} functions` : ""}
+        {countsFunctions(b.kind) ? ` · ${b.functions} functions` : ""}
       </p>
       <p className="ev">{b.id}</p>
       <CodePlaces target={{ kind: "box", id: b.id }} />
@@ -1197,46 +1091,6 @@ function Inspector({
       ))}
     </aside>
   );
-}
-
-/** A saved JSON value, or null when absent or unreadable. */
-function parseJson(text: string | null | undefined): unknown {
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
-type Camera = { x: number; y: number; zoom: number };
-
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
-
-/** A saved camera, or null when the saved value is not one. */
-function asCamera(v: unknown): Camera | null {
-  if (!isRecord(v)) return null;
-  const { x, y, zoom } = v;
-  return typeof x === "number" && typeof y === "number" && typeof zoom === "number" ? { x, y, zoom } : null;
-}
-
-/** A saved selection, or null when the saved value is not one. */
-function asSelection(v: unknown): Selection {
-  if (!isRecord(v)) return null;
-  const { kind, id } = v;
-  if (kind === "box" && typeof id === "string") return { kind, id };
-  if (kind === "exchange" && typeof id === "number") return { kind, id };
-  return null;
-}
-
-function crumbs(id: string, boxOf: Map<string, VisibleBox>): VisibleBox[] {
-  const out: VisibleBox[] = [];
-  let cur = boxOf.get(id);
-  while (cur) {
-    out.unshift(cur);
-    cur = cur.parent ? boxOf.get(cur.parent) : undefined;
-  }
-  return out;
 }
 
 function Diagram(): React.JSX.Element {
@@ -1304,47 +1158,12 @@ function Diagram(): React.JSX.Element {
     }
     const focus = fitTo.current;
     fitTo.current = undefined;
-    const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
-    const abs = (id: string): { x: number; y: number } => {
-      let x = 0;
-      let y = 0;
-      for (let cur: string | null | undefined = id; cur; cur = parentOf.get(cur)) {
-        const p = placed.get(cur);
-        x += p?.x ?? 0;
-        y += p?.y ?? 0;
-      }
-      return { x, y };
-    };
-    let rect;
-    const p = focus ? placed.get(focus) : undefined;
-    if (focus && p) {
-      rect = { ...abs(focus), width: p.w, height: p.h };
-    } else {
-      const tops = view.boxes.filter((b) => !b.parent).flatMap((b) => placed.get(b.id) ?? []);
-      const x0 = Math.min(...tops.map((p) => p.x));
-      const y0 = Math.min(...tops.map((p) => p.y));
-      const x1 = Math.max(...tops.map((p) => p.x + p.w));
-      const y1 = Math.max(...tops.map((p) => p.y + p.h));
-      rect = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
-    }
-    // After React Flow has taken the new nodes. Text stays readable: below half size,
-    // show the left of the box (where the asking starts) at half size instead.
-    const stage = stageRef.current?.getBoundingClientRect();
-    const fit = stage ? Math.min(stage.width / rect.width, stage.height / rect.height) * 0.92 : 1;
+    const rect = focusRect(view, placed, focus);
+    // After React Flow has taken the new nodes.
+    const shot = shotOf(rect, stageRef.current?.getBoundingClientRect() ?? null, focus !== null);
     requestAnimationFrame(() => {
-      if (stage && focus && fit > MAX_FOCUS) {
-        // One small box: shown at a comfortable size, centred, not blown up to fill.
-        const z = MAX_FOCUS;
-        const x = rect.x + rect.width / 2 - stage.width / 2 / z;
-        const y = rect.y + rect.height / 2 - stage.height / 2 / z;
-        void flow.setViewport({ x: -x * z, y: -y * z, zoom: z }, { duration: 250 });
-      } else if (stage && fit < MIN_READABLE) {
-        const z = MIN_READABLE;
-        const y = rect.y + rect.height / 2 - stage.height / 2 / z;
-        void flow.setViewport({ x: -(rect.x - 16) * z, y: -y * z, zoom: z }, { duration: 250 });
-      } else {
-        void flow.fitBounds(rect, { padding: 0.08, duration: 250 });
-      }
+      if ("camera" in shot) void flow.setViewport(shot.camera, { duration: 250 });
+      else void flow.fitBounds(shot.fit, { padding: 0.08, duration: 250 });
     });
   }, [placed, view, flow]);
 
@@ -1529,12 +1348,7 @@ function Diagram(): React.JSX.Element {
   const find = useCallback(
     async (q: string): Promise<Hit[]> => {
       if (useCase !== SYSTEM_CASE) return backend.search(q);
-      const n = q.trim().toLowerCase();
-      return (view?.boxes ?? [])
-        .filter((b) => b.label.toLowerCase().includes(n))
-        .sort((a, b) => Number(!a.label.toLowerCase().startsWith(n)) - Number(!b.label.toLowerCase().startsWith(n)))
-        .slice(0, 30)
-        .map((b) => ({ kind: "box" as const, box: b.id, label: b.label, detail: b.parent ?? "", datum: null }));
+      return searchBoxes(view?.boxes ?? [], q);
     },
     [useCase, view],
   );
@@ -1561,16 +1375,9 @@ function Diagram(): React.JSX.Element {
       live = false;
     };
   }, [sinceId, commits, view, open, useCase]);
-  const kinds = useRef(new Map<string, string>());
+  const kinds = useRef(new Map<string, BoxKind>());
   for (const b of view?.boxes ?? []) kinds.current.set(b.id, b.kind);
-  const kindOf = useCallback((id: string) => {
-    if (id.startsWith("actor:")) return "actor";
-    if (id.startsWith("store:")) return "store";
-    if (id.startsWith("case:")) return "usecase";
-    if (id.includes("#")) return "function";
-    if (id.endsWith("/")) return "folder";
-    return kinds.current.get(id) ?? "file";
-  }, []);
+  const kindOf = useCallback((id: string) => kindOfId(id, kinds.current), []);
   const jump = useCallback(
     async (h: Hit) => {
       try {
@@ -1591,10 +1398,6 @@ function Diagram(): React.JSX.Element {
     [useCase, open, show],
   );
   const ui: Ui = useMemo(() => {
-    const notesOf = new Map<string, Note[]>();
-    const gapsOf = new Map<string, string[]>();
-    for (const n of view?.notes ?? []) notesOf.set(n.box, [...(notesOf.get(n.box) ?? []), n]);
-    for (const g of view?.gaps ?? []) gapsOf.set(g.box, [...(gapsOf.get(g.box) ?? []), g.text]);
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
     const madeAt = (d: string): string | null => at.get(d) ?? null;
     const selectedBox = sel?.kind === "box" ? sel.id : null;
@@ -1603,8 +1406,7 @@ function Diagram(): React.JSX.Element {
       mark: (d) => markOf(trace, d),
       pickDatum,
       toggle,
-      notesOf,
-      gapsOf,
+      ...boxFacts(view),
       madeAt,
       changed,
       rename,
@@ -1624,8 +1426,7 @@ function Diagram(): React.JSX.Element {
     }
     // Parents before children, as React Flow needs.
     const out: BoxNode[] = [];
-    const kids = new Map<string | null, VisibleBox[]>();
-    for (const b of view.boxes) kids.set(b.parent, [...(kids.get(b.parent) ?? []), b]);
+    const kids = groupBy(view.boxes, (b) => b.parent);
     const add = (b: VisibleBox): void => {
       const p = placed.get(b.id);
       if (!p) return;

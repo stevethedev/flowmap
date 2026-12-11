@@ -2,6 +2,7 @@
 // large view never blocks the window.
 import ELK, { type ElkExtendedEdge, type ElkNode } from "elkjs/lib/elk-api.js";
 import workerUrl from "elkjs/lib/elk-worker.min.js?url";
+import { groupBy } from "./model/boxes";
 import type { Exchange, Note, View, VisibleBox } from "./types";
 
 // Made on the first layout: ELK starts its worker when constructed, and the pure helpers
@@ -12,7 +13,7 @@ const ROOT = "__root";
 export const EMPTY = "∅";
 
 /** `{a, b, c, +4}`: at most `max` items, then how many more. */
-export function fmtSet(items: string[], max = 3): string {
+export function fmtSet(items: readonly string[], max = 3): string {
   if (items.length === 0) return EMPTY;
   const shown = items.slice(0, max);
   const more = items.length - shown.length;
@@ -39,13 +40,13 @@ export const MAX_NOTES = 4;
 const ORDER = { delivers: 0, updates: 1, creates: 2, reads: 3 };
 
 /** The annotations a box draws: deliveries first, then updates, creations, reads. */
-export function shownNotes(notes: Note[]): { shown: Note[]; more: number } {
+export function shownNotes(notes: readonly Note[]): { shown: Note[]; more: number } {
   const sorted = notes.slice().sort((a, b) => ORDER[a.verb] - ORDER[b.verb]);
   return { shown: sorted.slice(0, MAX_NOTES), more: Math.max(0, notes.length - MAX_NOTES) };
 }
 
 /** How big a closed box or function draws: its title, then one line per annotation shown. */
-export function leafSize(b: VisibleBox, notes: Note[], gaps: number): { w: number; h: number } {
+export function leafSize(b: VisibleBox, notes: readonly Note[], gaps: number): { w: number; h: number } {
   const { shown, more } = shownNotes(notes);
   const lines = shown.map(noteText);
   if (more > 0) lines.push(`+${more} more`);
@@ -60,7 +61,7 @@ export function leafSize(b: VisibleBox, notes: Note[], gaps: number): { w: numbe
   return { w, h };
 }
 
-export function edgeLabel(given: string[], got: string[]): [string, string] {
+export function edgeLabel(given: readonly string[], got: readonly string[]): [string, string] {
   return [`Exchange ${fmtSet(given)}`, `For ${fmtSet(got)}`];
 }
 
@@ -78,7 +79,7 @@ export function labelWidth(l1: string, l2: string): number {
 }
 
 /** Absolute positions of every visible box. */
-export function absolute(view: View, placed: Map<string, Placed>): Map<string, Placed> {
+export function absolute(view: View, placed: ReadonlyMap<string, Placed>): Map<string, Placed> {
   const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
   const out = new Map<string, Placed>();
   for (const [id, p] of placed) {
@@ -98,7 +99,7 @@ export function absolute(view: View, placed: Map<string, Placed>): Map<string, P
  * Where each exchange's label sits: at the middle of its line, moved down just enough
  * not to cover a label already placed. Returns centres, in absolute coordinates.
  */
-export function placeLabels(view: View, placed: Map<string, Placed>): Map<number, { x: number; y: number }> {
+export function placeLabels(view: View, placed: ReadonlyMap<string, Placed>): Map<number, { x: number; y: number }> {
   const abs = absolute(view, placed);
   const want = view.exchanges
     .map((x) => {
@@ -151,16 +152,9 @@ export interface Placed {
 
 /** Positions for every visible box, each relative to the open box that holds it. */
 export async function layout(view: View): Promise<Map<string, Placed>> {
-  const byParent = new Map<string | null, VisibleBox[]>();
-  for (const b of view.boxes) {
-    const list = byParent.get(b.parent) ?? [];
-    list.push(b);
-    byParent.set(b.parent, list);
-  }
-  const notesOf = new Map<string, Note[]>();
-  for (const n of view.notes) notesOf.set(n.box, [...(notesOf.get(n.box) ?? []), n]);
-  const gapsOf = new Map<string, number>();
-  for (const g of view.gaps) gapsOf.set(g.box, (gapsOf.get(g.box) ?? 0) + 1);
+  const byParent = groupBy(view.boxes, (b) => b.parent);
+  const notesOf = groupBy(view.notes, (n) => n.box);
+  const gapsOf = groupBy(view.gaps, (g) => g.box);
 
   // Each open box is laid out on its own, so long chains can wrap inside it. An exchange
   // between boxes in different open boxes is laid out as an edge between the two boxes
@@ -224,7 +218,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
         edges: edgesIn.get(b.id) ?? [],
       };
     }
-    const s = leafSize(b, notesOf.get(b.id) ?? [], gapsOf.get(b.id) ?? 0);
+    const s = leafSize(b, notesOf.get(b.id) ?? [], gapsOf.get(b.id)?.length ?? 0);
     return { id: b.id, width: s.w, height: s.h };
   };
   const tops = (byParent.get(null) ?? []).slice().sort((a, c) => {
