@@ -2,7 +2,7 @@
 title = "Open folder"
 source = "crates/flowmap-app/ui/src"
 tsconfig = "crates/flowmap-app/ui/tsconfig.json"
-entry = "App.tsx#Diagram"
+entry = "App.tsx#Workspace"
 actor = "User"
 event = "Click"
 site = "App.tsx:openFolder"

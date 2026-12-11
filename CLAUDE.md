@@ -271,7 +271,7 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
    - Change pulse: after a save, `changes` (`ui/src/layout.ts`) compares the old and new view: new boxes, boxes
      whose annotations or gaps changed, and exchanges that are new or carry other data (matched by what they say,
      not their index). Those pulse red and fade over 3.5 s; with reduced motion they get a plain red outline.
-   - Outline (`Outline` in `ui/src/App.tsx`): the Diagram/Outline switch shows the same view as a WAI-ARIA tree for
+   - Outline (`ui/src/components/Outline.tsx`): the Diagram/Outline switch shows the same view as a WAI-ARIA tree for
      the keyboard and screen readers. Boxes nest as they do in the diagram (actors first), each followed by the
      exchanges it asks. Up/Down move, Right opens a box or steps in, Left closes it or steps out, Enter selects
      (the inspector follows), Home/End jump.
