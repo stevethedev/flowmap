@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_refused() {
-        assert!(Catalog::parse("version = 1\n").is_ok());
+        Catalog::parse("version = 1\n").unwrap();
         assert!(Catalog::parse("version = 2\n").unwrap_err().contains("newer"));
     }
 
@@ -225,13 +225,13 @@ mod tests {
         assert_eq!(c.sink("browser-fs-access", "fileSave").map(|s| s.payload), Some(0));
         assert!(c.mutates("push") && !c.mutates("map"));
         assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
-        assert!(Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n").is_err());
+        Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n").unwrap_err();
         let more =
             Catalog::parse("[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n")
                 .unwrap();
         let c = c.with(more);
         assert_eq!(c.sink("./save", "download").map(|s| s.payload), Some(1));
         assert!(c.mutates("draw"));
-        assert!(Catalog::parse("[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n").is_err());
+        Catalog::parse("[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n").unwrap_err();
     }
 }

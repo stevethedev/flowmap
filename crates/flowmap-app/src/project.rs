@@ -88,6 +88,12 @@ impl std::fmt::Display for ProjectError {
     }
 }
 
+impl From<std::fmt::Error> for ProjectError {
+    fn from(e: std::fmt::Error) -> Self {
+        Self::Io(format!("writing {CONFIG}: {e}"))
+    }
+}
+
 /// A config file's text: `None` when it is absent. It must be a plain file (a symlink
 /// could point anywhere) of at most 256 KB.
 fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
@@ -114,12 +120,13 @@ pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), 
         Ok(_) => {
             return Err(ProjectError::Config(".flowmap: must be a plain folder".into()));
         }
+        #[expect(clippy::create_dir, reason = "only .flowmap itself: the project root exists, and nothing above it is made")]
         Err(_) => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
     }
     let path = root.join(CONFIG);
     let mut text = read_config(&path)?.unwrap_or_default();
     if text.is_empty() {
-        let _ = write!(text, "version = {FORMAT}\n\n");
+        write!(text, "version = {FORMAT}\n\n")?;
     } else {
         let existing: toml::Table = toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
         if existing.contains_key(id) {
@@ -158,16 +165,16 @@ fn read_names(text: &str) -> Result<BTreeMap<String, Names>, ProjectError> {
 }
 
 /// `names.toml` as Flowmap writes it: keys quoted, use cases and names in order.
-fn write_names(names: &BTreeMap<String, Names>) -> String {
-    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+fn write_names(names: &BTreeMap<String, Names>) -> Result<String, std::fmt::Error> {
+    let q = |s: &str| toml::Value::String(s.to_owned()).to_string();
     let mut out = format!("# Names given to data in Flowmap. Each key is box=local: the datum that box calls that.\nversion = {FORMAT}\n");
     for (case, n) in names.iter().filter(|(_, n)| !n.0.is_empty()) {
-        let _ = write!(out, "\n[{}]\n", q(case));
+        write!(out, "\n[{}]\n", q(case))?;
         for (k, v) in &n.0 {
-            let _ = writeln!(out, "{} = {}", q(k), q(v));
+            writeln!(out, "{} = {}", q(k), q(v))?;
         }
     }
-    out
+    Ok(out)
 }
 
 impl Project {
@@ -212,12 +219,12 @@ impl Project {
     /// `rel` resolved inside the project, following no way out: no absolute paths, no `..`,
     /// and no symlink that leads elsewhere.
     pub(crate) fn inside(&self, rel: &str) -> Result<PathBuf, ProjectError> {
-        let outside = || ProjectError::Outside(rel.to_string());
+        let outside = || ProjectError::Outside(rel.to_owned());
         let path = Path::new(rel);
         if path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
             return Err(outside());
         }
-        let full = self.root.join(path).canonicalize().map_err(|_| outside())?;
+        let full = self.root.join(path).canonicalize().map_err(|e| ProjectError::Io(format!("{rel}: {e}")))?;
         if full.starts_with(&self.root) { Ok(full) } else { Err(outside()) }
     }
 
@@ -225,16 +232,16 @@ impl Project {
     /// drops older keys for the same datum (`others`), and saves `names.toml` through a
     /// temporary file and a rename.
     pub(crate) fn set_name(&mut self, case: &str, key: &str, others: &[String], name: Option<&str>) -> Result<(), ProjectError> {
-        let entry = self.names.entry(case.to_string()).or_default();
+        let entry = self.names.entry(case.to_owned()).or_default();
         for k in others {
             entry.0.remove(k);
         }
         if let Some(n) = name {
-            entry.0.insert(key.to_string(), n.to_string());
+            entry.0.insert(key.to_owned(), n.to_owned());
         }
         // The folder must be the project's own: `.flowmap` itself may not lead elsewhere.
         let dir = self.inside(".flowmap")?;
-        crate::write_atomic(&dir.join("names.toml"), &write_names(&self.names)).map_err(|e| ProjectError::Io(format!("{NAMES}: {e}")))
+        crate::write_atomic(&dir.join("names.toml"), &write_names(&self.names)?).map_err(|e| ProjectError::Io(format!("{NAMES}: {e}")))
     }
 
     pub(crate) fn summaries(&self) -> Vec<UseCaseSummary> {
@@ -272,9 +279,9 @@ mod tests {
         let (dir, p) = project("[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\nevent = \"Click\"\n");
         let p = p.unwrap();
         assert_eq!(p.summaries()[0].title, "save");
-        assert!(p.inside("src").is_ok());
-        assert!(p.inside("../etc").is_err());
-        assert!(p.inside("/etc").is_err());
+        p.inside("src").unwrap();
+        p.inside("../etc").unwrap_err();
+        p.inside("/etc").unwrap_err();
         drop(std::fs::remove_dir_all(dir));
 
         let (dir, p) = project("[x]\nsource = \"..\"\nentry = \"a.ts#f\"\nactor = \"Host\"\n");
@@ -297,7 +304,7 @@ mod tests {
         let more = "[route]\nsource = \"src\"\nentry = \"r.ts#routes\"\nactor = \"Client\"\nsite = \"r.ts:/x\"\n";
         append_use_case(&dir, "route", more).unwrap();
         assert_eq!(Project::open(&dir).unwrap().cases.len(), 2);
-        assert!(append_use_case(&dir, "route", more).is_err());
+        append_use_case(&dir, "route", more).unwrap_err();
         drop(std::fs::remove_dir_all(dir));
     }
 

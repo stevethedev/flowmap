@@ -60,7 +60,7 @@ fn search_finds_boxes_and_data_and_reveal_shows_them() {
     // Revealing a box opens its containers and nothing else.
     let mut open = BTreeSet::new();
     tree.reveal(&mut open, "canvas.ts#addLine");
-    assert_eq!(open, BTreeSet::from([".".to_string(), "canvas.ts".to_string()]));
+    assert_eq!(open, BTreeSet::from([".".to_owned(), "canvas.ts".to_owned()]));
     let v = view(&model, &tree, &open);
     assert!(v.boxes.iter().any(|b| b.id == "canvas.ts#addLine"));
 }
@@ -75,11 +75,11 @@ fn boxes_and_lines_know_where_they_are_in_the_code() {
     assert_eq!(model.code_of("canvas.ts").as_deref(), Some("canvas.ts:1"));
     assert_eq!(model.code_of("actor:Host"), None);
     // A line is each call it stands for: paint calls addLine once, in its loop.
-    let all = |b: &str| b.to_string();
+    let all = |b: &str| b.to_owned();
     assert_eq!(model.calls_between(&all, "canvas.ts#paint", "canvas.ts#addLine"), ["canvas.ts:10"]);
     // With the file closed, the calls inside it fold into the file.
     let file = |b: &str| {
-        if b.starts_with("actor:") { b.to_string() } else { "canvas.ts".to_string() }
+        if b.starts_with("actor:") { b.to_owned() } else { "canvas.ts".to_owned() }
     };
     assert_eq!(model.calls_between(&file, "canvas.ts", "canvas.ts"), ["canvas.ts:5", "canvas.ts:10"]);
 }

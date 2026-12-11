@@ -17,8 +17,8 @@ fn a_job_one_use_case_adds_reaches_the_stage_that_runs_it() {
     };
     let v = system(&[case("decide", "decide.ts#onDecide", "Client"), case("deliver", "deliver.ts#DeliveryStage.handle", "Queue")]);
     let lines: Vec<String> = v.exchanges.iter().map(|x| format!("{} -> {}", x.asker, x.answerer)).collect();
-    assert!(lines.contains(&"case:decide -> actor:Queue.delivery".to_string()), "{lines:#?}");
-    assert!(lines.contains(&"actor:Queue.delivery -> case:deliver".to_string()), "{lines:#?}");
+    assert!(lines.contains(&"case:decide -> actor:Queue.delivery".to_owned()), "{lines:#?}");
+    assert!(lines.contains(&"actor:Queue.delivery -> case:deliver".to_owned()), "{lines:#?}");
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn a_stage_event_hands_its_job_to_the_queue_it_names() {
         "case:social-ingestion-filter:completed -> actor:Queue.social-ingestion-deduplicate",
         "actor:Queue.social-ingestion-deduplicate -> case:social-ingestion-deduplicate:failed",
     ] {
-        assert!(lines.contains(&want.to_string()), "{want}\n{lines:#?}");
+        assert!(lines.contains(&want.to_owned()), "{want}\n{lines:#?}");
     }
 }
 

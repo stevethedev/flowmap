@@ -357,7 +357,7 @@ fn stages(
         if timing {
             eprintln!("{stage:>10}: {ms:>5} ms");
         }
-        laps.borrow_mut().push(diagnostics::Stage { name: stage.to_string(), millis: u32::try_from(ms).unwrap_or(u32::MAX) });
+        laps.borrow_mut().push(diagnostics::Stage { name: stage.to_owned(), millis: u32::try_from(ms).unwrap_or(u32::MAX) });
         t = std::time::Instant::now();
     };
     // A new compiler takes most of a cold run (about 1 s on excalidraw): it starts while

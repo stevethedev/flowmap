@@ -164,10 +164,9 @@ impl fmt::Display for Trace {
 fn parse_line(raw: &str) -> Result<Line, String> {
     let (only, rest) =
         [Tier::One, Tier::Two].into_iter().find_map(|t| raw.strip_prefix(t.prefix()).map(|r| (Some(t), r))).unwrap_or((None, raw));
-    let keyword = rest.split(' ').next().unwrap_or("");
+    let (keyword, body) = rest.split_once(' ').map_or((rest, None), |(k, b)| (k, Some(b)));
     let kind = Kind::from_keyword(keyword).ok_or_else(|| format!("unknown fact `{keyword}`"))?;
-    let body = &rest[keyword.len()..];
-    let body = body.strip_prefix(' ').ok_or_else(|| format!("`{keyword}` needs a body"))?;
+    let body = body.ok_or_else(|| format!("`{keyword}` needs a body"))?;
     let fact = match kind {
         Kind::Actor => {
             let (name, reason) = split_colon(body)?;
@@ -197,11 +196,11 @@ fn parse_line(raw: &str) -> Result<Line, String> {
         Kind::Annotate => {
             let (bx, verb_part) = split_colon(body)?;
             word(bx, "box")?;
-            let verb = verb_part.split(' ').next().unwrap_or("");
+            let (verb, args) = verb_part.split_once(' ').map_or((verb_part, None), |(v, a)| (v, Some(a)));
             if !VERBS.contains(&verb) {
                 return Err(format!("unknown verb `{verb}`"));
             }
-            let args = verb_part[verb.len()..].strip_prefix(' ').ok_or("verb needs a set")?;
+            let args = args.ok_or("verb needs a set")?;
             let (set, from) = match args.split_once(" from ") {
                 Some((s, f)) => (s, Some(f)),
                 None => (args, None),
@@ -241,12 +240,12 @@ fn parse_line(raw: &str) -> Result<Line, String> {
         Kind::Gap => {
             let (bx, rest) = split_colon(body)?;
             word(bx, "box")?;
-            let gap_kind = rest.split(' ').next().unwrap_or("");
+            let (gap_kind, detail) = rest.split_once(' ').map_or((rest, None), |(k, d)| (k, Some(d)));
             if !GAP_KINDS.contains(&gap_kind) {
                 return Err(format!("unknown gap kind `{gap_kind}`"));
             }
-            let detail = rest[gap_kind.len()..].strip_prefix(' ').ok_or("gap needs a detail")?;
-            let detail = if gap_kind == "unbalanced" { canonical_set(detail)? } else { detail.to_string() };
+            let detail = detail.ok_or("gap needs a detail")?;
+            let detail = if gap_kind == "unbalanced" { canonical_set(detail)? } else { detail.to_owned() };
             format!("gap {bx} : {gap_kind} {detail}")
         }
     };
@@ -259,9 +258,10 @@ fn split_colon(s: &str) -> Result<(&str, &str), String> {
 
 fn split_sets(s: &str) -> Result<(&str, &str), String> {
     // The given set never contains " -> " outside braces, so split at the first one after it closes.
-    let end = set_end(s)?;
-    let rest = s[end..].strip_prefix(" -> ").ok_or_else(|| format!("missing ` -> ` between sets in `{s}`"))?;
-    Ok((&s[..end], rest))
+    let missing = || format!("missing ` -> ` between sets in `{s}`");
+    let (given, after) = s.split_at_checked(set_end(s)?).ok_or_else(missing)?;
+    let rest = after.strip_prefix(" -> ").ok_or_else(missing)?;
+    Ok((given, rest))
 }
 
 fn set_end(s: &str) -> Result<usize, String> {
@@ -284,33 +284,36 @@ fn set_end(s: &str) -> Result<usize, String> {
 
 /// Reads the set at the start of `s`: its items (none for `∅`) and the text after it.
 pub fn split_set(s: &str) -> Option<(Vec<String>, &str)> {
-    let end = set_end(s).ok()?;
-    let set = &s[..end];
-    let it = if set == EMPTY_SET { Vec::new() } else { items(&set[1..set.len() - 1]).into_iter().map(String::from).collect() };
-    Some((it, &s[end..]))
+    let (set, after) = s.split_at_checked(set_end(s).ok()?)?;
+    let it = braced(set).map_or_else(Vec::new, |inner| items(inner).into_iter().map(String::from).collect());
+    Some((it, after))
 }
 
-/// Splits set items on ", " outside double quotes.
+/// The text inside a set's braces.
+fn braced(set: &str) -> Option<&str> {
+    set.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+}
+
+/// Splits set items on ", " outside double quotes. Items close their quotes, so each one
+/// starts outside them.
 fn items(inner: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut in_quote = false;
-    let mut start = 0;
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
-        match b {
-            b'"' => in_quote = !in_quote,
-            b',' if !in_quote && bytes.get(i + 1) == Some(&b' ') => {
-                out.push(&inner[start..i]);
-                start = i + 2;
-                i += 1;
+    let mut rest = inner;
+    loop {
+        let mut in_quote = false;
+        let comma = rest.char_indices().find(|&(i, c)| {
+            if c == '"' {
+                in_quote = !in_quote;
             }
-            _ => {}
-        }
-        i += 1;
+            !in_quote && c == ',' && rest.get(i + 1..).is_some_and(|r| r.starts_with(' '))
+        });
+        let Some((item, after)) = comma.and_then(|(i, _)| rest.split_at_checked(i)) else {
+            out.push(rest);
+            return out;
+        };
+        out.push(item);
+        rest = after.strip_prefix(", ").unwrap_or(after);
     }
-    out.push(&inner[start..]);
-    out
 }
 
 /// A set in canonical form: `∅`, or items sorted by code point.
@@ -320,12 +323,12 @@ fn items(inner: &str) -> Vec<&str> {
 /// When `s` is not `∅` or a braced set.
 pub fn canonical_set(s: &str) -> Result<String, String> {
     if s == EMPTY_SET {
-        return Ok(s.to_string());
+        return Ok(s.to_owned());
     }
     if set_end(s)? != s.len() {
         return Err(format!("trailing text after set `{s}`"));
     }
-    let inner = &s[1..s.len() - 1];
+    let inner = braced(s).ok_or_else(|| format!("expected a set in `{s}`"))?;
     if inner.is_empty() {
         return Err(format!("write an empty set as {EMPTY_SET}, not {{}}"));
     }
@@ -342,7 +345,7 @@ pub fn canonical_set(s: &str) -> Result<String, String> {
 
 /// `from` sets also accept `*` (matches any set; used by acceptance checks).
 fn canonical_from(s: &str) -> Result<String, String> {
-    if s == "*" { Ok(s.to_string()) } else { canonical_set(s) }
+    if s == "*" { Ok(s.to_owned()) } else { canonical_set(s) }
 }
 
 fn word(s: &str, what: &str) -> Result<(), String> {
@@ -362,7 +365,7 @@ mod tests {
         assert_eq!(canonical_set("{name, email, phone?}").unwrap(), "{email, name, phone?}");
         assert_eq!(canonical_set("{doc, \"png\"}").unwrap(), "{\"png\", doc}");
         assert_eq!(canonical_set("\u{2205}").unwrap(), "\u{2205}");
-        assert!(canonical_set("{}").is_err());
+        canonical_set("{}").unwrap_err();
     }
 
     #[test]

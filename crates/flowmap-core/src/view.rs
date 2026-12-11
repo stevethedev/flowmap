@@ -46,9 +46,9 @@ pub struct Tree {
 /// The chain of containers from the system down to `b`, `b` included.
 pub(crate) fn chain(b: &str) -> Vec<String> {
     if b.starts_with("actor:") {
-        return vec![b.to_string()];
+        return vec![b.to_owned()];
     }
-    let mut out = vec![SYSTEM.to_string()];
+    let mut out = vec![SYSTEM.to_owned()];
     let path = b.strip_prefix("store:").unwrap_or(b);
     let (file, member) = match path.split_once('#') {
         Some((f, _)) => (f, true),
@@ -64,10 +64,10 @@ pub(crate) fn chain(b: &str) -> Vec<String> {
         out.push(folder.clone());
     }
     if !folder_only && !file.is_empty() {
-        out.push(file.to_string());
+        out.push(file.to_owned());
     }
     if member {
-        out.push(b.to_string());
+        out.push(b.to_owned());
     }
     out
 }
@@ -90,12 +90,12 @@ fn kind_of(id: &str) -> BoxKind {
 
 fn label_of(id: &str, system: &str) -> String {
     match kind_of(id) {
-        BoxKind::Actor => id["actor:".len()..].to_string(),
-        BoxKind::System => system.to_string(),
-        BoxKind::UseCase => id.strip_prefix("case:").unwrap_or(id).to_string(),
-        BoxKind::Function | BoxKind::Store => id.split_once('#').map_or(id, |(_, m)| m).to_string(),
-        BoxKind::Folder => id.trim_end_matches('/').rsplit('/').next().unwrap_or(id).to_string() + "/",
-        BoxKind::File => id.rsplit('/').next().unwrap_or(id).to_string(),
+        BoxKind::Actor => id.strip_prefix("actor:").unwrap_or(id).to_owned(),
+        BoxKind::System => system.to_owned(),
+        BoxKind::UseCase => id.strip_prefix("case:").unwrap_or(id).to_owned(),
+        BoxKind::Function | BoxKind::Store => id.split_once('#').map_or(id, |(_, m)| m).to_owned(),
+        BoxKind::Folder => id.trim_end_matches('/').rsplit('/').next().unwrap_or(id).to_owned() + "/",
+        BoxKind::File => id.rsplit('/').next().unwrap_or(id).to_owned(),
     }
 }
 
@@ -167,7 +167,7 @@ impl Tree {
     /// Opens `id`, and with it every chain of boxes below that each hold one box
     /// (design: Expansion). Functions and stores have nothing to open.
     pub fn open(&self, open: &mut BTreeSet<String>, id: &str) {
-        let mut cur = id.to_string();
+        let mut cur = id.to_owned();
         loop {
             let Some(n) = self.nodes.get(&cur) else {
                 return;
@@ -195,7 +195,7 @@ impl Tree {
         let c = chain(b);
         // A chain starts at the system, or is an actor on its own: never empty.
         let Some((mut cur, below)) = c.split_first() else {
-            return b.to_string();
+            return b.to_owned();
         };
         for next in below {
             if !open.contains(cur) {
@@ -303,7 +303,7 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
         let rest = f.split_once(' ').map_or("", |(_, r)| r);
         let (head, tail) = rest.split_once(" : ").unwrap_or((rest, ""));
         match l.kind {
-            Kind::Actor => v.actors.push(head.to_string()),
+            Kind::Actor => v.actors.push(head.to_owned()),
             Kind::Exchange => {
                 let (asker, answerer) = head.split_once(" -> ").unwrap_or((head, ""));
                 let Some((given, r)) = split_set(tail) else {
@@ -312,13 +312,13 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 let Some((got, rest)) = r.strip_prefix(" -> ").and_then(split_set) else {
                     continue;
                 };
-                let when = rest.strip_prefix(" when ").map(str::to_string);
-                visible.insert(asker.to_string());
-                visible.insert(answerer.to_string());
+                let when = rest.strip_prefix(" when ").map(str::to_owned);
+                visible.insert(asker.to_owned());
+                visible.insert(answerer.to_owned());
                 v.exchanges.push(Exchange {
                     id: v.exchanges.len(),
-                    asker: asker.to_string(),
-                    answerer: answerer.to_string(),
+                    asker: asker.to_owned(),
+                    answerer: answerer.to_owned(),
                     given,
                     got,
                     when,
@@ -339,16 +339,16 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                     continue;
                 };
                 let from = r.strip_prefix(" from ").and_then(split_set).map(|(s, _)| s).unwrap_or_default();
-                visible.insert(head.to_string());
-                v.notes.push(Note { box_id: head.to_string(), verb, data, from });
+                visible.insert(head.to_owned());
+                v.notes.push(Note { box_id: head.to_owned(), verb, data, from });
             }
             Kind::Gap => {
-                visible.insert(head.to_string());
-                v.gaps.push(Gap { box_id: head.to_string(), text: tail.to_string() });
+                visible.insert(head.to_owned());
+                v.gaps.push(Gap { box_id: head.to_owned(), text: tail.to_owned() });
             }
             Kind::Part => {
                 if let Some((p, w)) = rest.split_once(" of ") {
-                    v.parts.push((p.to_string(), w.to_string()));
+                    v.parts.push((p.to_owned(), w.to_owned()));
                 }
             }
             Kind::Name => {
@@ -356,12 +356,12 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 let mut locals = Vec::new();
                 for (b, n) in tail.split(' ').filter_map(|kv| kv.split_once('=')) {
                     if b == "at" {
-                        at = Some(n.to_string());
+                        at = Some(n.to_owned());
                     } else {
-                        locals.push((b.to_string(), n.to_string()));
+                        locals.push((b.to_owned(), n.to_owned()));
                     }
                 }
-                v.names.push(Name { datum: head.to_string(), at, locals });
+                v.names.push(Name { datum: head.to_owned(), at, locals });
             }
         }
     }
@@ -498,7 +498,7 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
     let locals: BTreeMap<&str, &Vec<(String, String)>> = v.names.iter().map(|n| (n.datum.as_str(), &n.locals)).collect();
     for (d, b) in home {
         let bare = d.split('#').next().unwrap_or(d);
-        let label_of = |b: &str| tree.nodes.get(b).map_or_else(|| b.to_string(), |n| n.label.clone());
+        let label_of = |b: &str| tree.nodes.get(b).map_or_else(|| b.to_owned(), |n| n.label.clone());
         let (score, detail) = if let Some(s) = rank(bare).or_else(|| rank(d)) {
             (s, format!("in {}", label_of(b)))
         } else {
@@ -507,7 +507,7 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
             };
             (3, format!("{ln} in {}", label_of(lb)))
         };
-        hits.push((score, Hit { kind: HitKind::Datum, box_id: b.to_string(), label: d.to_string(), detail, datum: Some(d.to_string()) }));
+        hits.push((score, Hit { kind: HitKind::Datum, box_id: b.to_owned(), label: d.to_owned(), detail, datum: Some(d.to_owned()) }));
     }
     hits.sort_by(|(a, x), (b, y)| {
         a.cmp(b).then(x.label.len().cmp(&y.label.len())).then(x.label.cmp(&y.label)).then(x.box_id.cmp(&y.box_id))
@@ -596,11 +596,11 @@ mod tests {
         let mut open = BTreeSet::new();
         t.open(&mut open, ".");
         // The system holds only a/, which holds b/ and c.ts: stop there.
-        assert_eq!(open, [".".to_string(), "a/".to_string()].into());
+        assert_eq!(open, [".".to_owned(), "a/".to_owned()].into());
         t.open(&mut open, "a/b/");
         assert!(open.contains("a/b/x.ts"));
         t.close(&mut open, "a/");
-        assert_eq!(open, [".".to_string()].into());
+        assert_eq!(open, [".".to_owned()].into());
         assert_eq!(t.nodes["."].functions, 2);
         assert_eq!(t.nodes["a/b/"].label, "b/");
     }

@@ -56,7 +56,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let src = rest.first().ok_or(USAGE)?;
             let found = flowmap_core::suggest::suggest(std::path::Path::new(src)).map_err(|e| e.to_string())?;
             for s in found {
-                println!("# {}\n{}", s.at, s.to_toml("."));
+                println!("# {}\n{}", s.at, s.to_toml(".").map_err(|e| e.to_string())?);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -112,7 +112,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?);
             } else {
-                print!("{}", flowmap_core::compare::summary(&c));
+                print!("{}", flowmap_core::compare::summary(&c).map_err(|e| e.to_string())?);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -155,7 +155,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 cases.push(flowmap_core::system::Case { title: id.clone(), id, touches: model.touches() });
             }
             let v = flowmap_core::system::system(&cases);
-            let set = |xs: &[String]| if xs.is_empty() { "∅".to_string() } else { format!("{{{}}}", xs.join(", ")) };
+            let set = |xs: &[String]| if xs.is_empty() { "∅".to_owned() } else { format!("{{{}}}", xs.join(", ")) };
             for x in &v.exchanges {
                 println!("{} -> {} : {} -> {}", x.asker, x.answerer, set(&x.given), set(&x.got));
             }
@@ -243,9 +243,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
                 let v = flowmap_core::view::view(&model, &tree, &open);
                 match format.as_deref() {
-                    Some("mermaid") => print!("{}", flowmap_core::export::mermaid(&v)),
+                    Some("mermaid") => print!("{}", flowmap_core::export::mermaid(&v).map_err(|e| e.to_string())?),
                     Some("markdown") => {
-                        print!("{}", flowmap_core::export::markdown(&v, &entry.entry));
+                        print!("{}", flowmap_core::export::markdown(&v, &entry.entry).map_err(|e| e.to_string())?);
                     }
                     _ => println!("{}", flowmap_core::export::json(&v)),
                 }

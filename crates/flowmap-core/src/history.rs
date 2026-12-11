@@ -45,7 +45,7 @@ fn open(folder: &Path) -> Result<(gix::Repository, String), HistoryError> {
         gix::discover::upwards::Options::default(),
         gix::sec::trust::Mapping { full: opts.clone(), reduced: opts },
     )
-    .map_err(|_| HistoryError(format!("{} is not in a git repository", folder.display())))?
+    .map_err(|e| HistoryError(format!("{} is not in a git repository ({e})", folder.display())))?
     .to_thread_local();
     let top = repo.workdir().ok_or_else(|| HistoryError("the repository has no working folder".into()))?;
     let top = std::fs::canonicalize(top).map_err(err)?;
@@ -69,9 +69,9 @@ pub fn commits(folder: &Path, limit: usize) -> Result<Vec<Commit>, HistoryError>
         let sig = c.author().map_err(err)?;
         let id = c.id().to_string();
         out.push(Commit {
-            short: id[..7.min(id.len())].to_string(),
+            short: id.get(..7).unwrap_or(&id).to_owned(),
             id,
-            title: msg.title.to_string().trim().to_string(),
+            title: msg.title.to_string().trim().to_owned(),
             author: sig.name.to_string(),
             time: sig.time().map_or(0, |t| t.seconds),
         });
@@ -89,7 +89,7 @@ pub fn sources_at(folder: &Path, rev: &str) -> Result<Sources, HistoryError> {
     let (repo, prefix) = open(folder)?;
     let commit = repo
         .rev_parse_single(rev)
-        .map_err(|_| HistoryError(format!("no commit {rev}")))?
+        .map_err(|e| HistoryError(format!("no commit {rev} ({e})")))?
         .object()
         .map_err(err)?
         .peel_to_commit()

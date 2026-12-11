@@ -40,29 +40,30 @@ pub(crate) fn inside(src: &Path, rel: &str) -> Result<PathBuf, String> {
 }
 
 /// Bytes outside the unreserved set, and `/` in a query value, as `%XX`.
-fn encode(s: &str, keep_slash: bool) -> String {
+fn encode(s: &str, keep_slash: bool) -> Result<String, std::fmt::Error> {
     let mut out = String::new();
     for b in s.bytes() {
         let keep = b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (keep_slash && b == b'/');
         if keep {
             out.push(b as char);
         } else {
-            let _ = write!(out, "%{b:02X}");
+            write!(out, "%{b:02X}")?;
         }
     }
-    out
+    Ok(out)
 }
 
 /// What the system opener is handed for `editor`: a URL that opens `path` at `line`, or
 /// the path itself for the default app.
 pub(crate) fn target(editor: &str, path: &Path, line: u32) -> Result<String, String> {
     let p = path.to_str().ok_or("the path is not text")?;
+    let encode = |s: &str, keep_slash| encode(s, keep_slash).map_err(|e| e.to_string());
     // On Windows a drive path is `/C:/…` in a URL.
-    let url_path = if p.starts_with('/') { encode(p, true) } else { format!("/{}", encode(&p.replace('\\', "/"), true)) };
+    let url_path = if p.starts_with('/') { encode(p, true)? } else { format!("/{}", encode(&p.replace('\\', "/"), true)?) };
     Ok(match editor {
         "vscode" | "cursor" | "zed" => format!("{editor}://file{url_path}:{line}"),
-        "idea" | "webstorm" => format!("{editor}://open?file={}&line={line}", encode(p, false)),
-        "default" => p.to_string(),
+        "idea" | "webstorm" => format!("{editor}://open?file={}&line={line}", encode(p, false)?),
+        "default" => p.to_owned(),
         other => return Err(format!("unknown editor {other}")),
     })
 }
@@ -101,7 +102,7 @@ mod tests {
         assert_eq!(target("vscode", p, 12).unwrap(), "vscode://file/Users/me/my%20app/src/a%23b.ts:12");
         assert_eq!(target("idea", p, 3).unwrap(), "idea://open?file=%2FUsers%2Fme%2Fmy%20app%2Fsrc%2Fa%23b.ts&line=3");
         assert_eq!(target("default", p, 3).unwrap(), "/Users/me/my app/src/a#b.ts");
-        assert!(target("vim -c", p, 1).is_err());
+        target("vim -c", p, 1).unwrap_err();
     }
 
     #[test]
@@ -112,14 +113,14 @@ mod tests {
         std::fs::write(tmp.join("src/a/x.ts"), "x").unwrap();
         std::fs::write(tmp.join("secret.ts"), "s").unwrap();
         let src = tmp.join("src");
-        assert!(inside(&src, "a/x.ts").is_ok());
-        assert!(inside(&src, "../secret.ts").is_err());
-        assert!(inside(&src, "/etc/passwd").is_err());
-        assert!(inside(&src, "a").is_err());
+        inside(&src, "a/x.ts").unwrap();
+        inside(&src, "../secret.ts").unwrap_err();
+        inside(&src, "/etc/passwd").unwrap_err();
+        inside(&src, "a").unwrap_err();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(tmp.join("secret.ts"), src.join("link.ts")).unwrap();
-            assert!(inside(&src, "link.ts").is_err());
+            inside(&src, "link.ts").unwrap_err();
         }
         drop(std::fs::remove_dir_all(&tmp));
     }

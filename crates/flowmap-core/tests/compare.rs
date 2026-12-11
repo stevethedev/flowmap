@@ -26,7 +26,7 @@ fn what_was_added_changed_and_is_gone() {
     let all: BTreeSet<String> = tn.nodes.keys().cloned().collect();
     let c = compare(&then, &tt, &now, &tn, &all);
     assert_eq!(
-        summary(&c),
+        summary(&c).unwrap(),
         "\
 + box rules.ts
 + box rules.ts#validate
@@ -38,7 +38,7 @@ fn what_was_added_changed_and_is_gone() {
 "
     );
     // The same at a glance, with the files closed: the new file, and the changed lines.
-    let closed = BTreeSet::from([".".to_string()]);
+    let closed = BTreeSet::from([".".to_owned()]);
     let c = compare(&then, &tt, &now, &tn, &closed);
     assert!(c.boxes.iter().any(|b| b.id == "rules.ts" && b.change == Change::Added));
     assert!(c.exchanges.iter().any(|x| x.answerer == "rules.ts" && x.change == Change::Added));
@@ -88,7 +88,7 @@ fn an_earlier_commit_reads_as_that_code() {
     let at = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let (then, _) = model(&dir().join("then"));
     assert_eq!(at.trace_at(Level::Function).to_string(), then.trace_at(Level::Function).to_string());
-    assert!(flowmap_core::history::sources_at(&src, "0123456789abcdef").is_err());
+    flowmap_core::history::sources_at(&src, "0123456789abcdef").unwrap_err();
     drop(std::fs::remove_dir_all(&tmp));
 }
 
@@ -97,7 +97,7 @@ fn a_closed_box_changed_inside() {
     // Only store.ts's insides differ: closed, its own lines are the same.
     let (then, tt) = model(&dir().join("then"));
     let (now, tn) = model(&dir().join("refactored"));
-    let open = BTreeSet::from([".".to_string(), "app.ts".to_string()]);
+    let open = BTreeSet::from([".".to_owned(), "app.ts".to_owned()]);
     let c = compare(&then, &tt, &now, &tn, &open);
-    assert_eq!(summary(&c), "* box store.ts\n");
+    assert_eq!(summary(&c).unwrap(), "* box store.ts\n");
 }

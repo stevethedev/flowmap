@@ -3,6 +3,13 @@
 //!
 //! Commands take box ids and use-case ids, never paths. The only path comes from the
 //! native folder picker, which runs here, not in the webview.
+// The commands live in this crate's root, so this covers the whole crate; in a module of their
+// own (as domino has them) it would cover only them.
+#![allow(
+    clippy::unreachable,
+    clippy::let_underscore_must_use,
+    reason = "#[tauri::command] expands async commands to module-level code using unreachable! and `let _ =`; which of them appears varies by Tauri version and platform"
+)]
 #![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
 
 mod editor;
@@ -545,8 +552,8 @@ async fn export_view(
         drop(guard);
         let case = lock(&state.case).clone().unwrap_or_else(|| "view".into());
         let text = match format.as_str() {
-            "mermaid" => flowmap_core::export::markdown(&v, &case),
-            "svg" => flowmap_core::export::svg(&v, &boxes, &labels),
+            "mermaid" => flowmap_core::export::markdown(&v, &case).map_err(|e| e.to_string())?,
+            "svg" => flowmap_core::export::svg(&v, &boxes, &labels).map_err(|e| e.to_string())?,
             "json" => flowmap_core::export::json(&v),
             _ => return Err(format!("unknown export format `{format}`")),
         };
@@ -658,7 +665,7 @@ async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> 
 fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
-    project::append_use_case(&root, &s.id, &s.to_toml(".")).map_err(|e| e.to_string())?;
+    project::append_use_case(&root, &s.id, &s.to_toml(".").map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let o = opened(&state, &root);
     Ok(o)
 }
@@ -765,7 +772,7 @@ fn open_code(state: State<'_, App>, target: CodeTarget, open: Vec<String>, nth: 
         place.ok_or("that is not in the code")?
     };
     let (rel, line) = place.rsplit_once(':').ok_or("no line")?;
-    let line: u32 = line.parse().map_err(|_| "no line")?;
+    let line: u32 = line.parse().map_err(|e| format!("no line ({e})"))?;
     let case = lock(&state.case).clone().ok_or("no use case is shown")?;
     let j = job(&state, &case)?;
     let path = editor::inside(&j.src, rel)?;
@@ -794,7 +801,7 @@ fn set_editor(state: State<'_, App>, editor: String) -> Res<()> {
     if !editor::known(&editor) {
         return Err(format!("unknown editor {editor}"));
     }
-    state.with_store(|s| s.set_setting("editor", &editor)).ok_or_else(|| "the setting could not be saved".to_string())
+    state.with_store(|s| s.set_setting("editor", &editor)).ok_or_else(|| "the setting could not be saved".to_owned())
 }
 
 /// The commits of the open folder's repository, newest first, from the one checked out.
@@ -909,6 +916,7 @@ fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<Da
 /// # Errors
 ///
 /// If Tauri cannot start the app.
+#[allow(clippy::exit, reason = "Tauri's event loop exits the process; whether the lint sees it varies by platform")]
 pub fn run() -> tauri::Result<()> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1029,7 +1037,7 @@ mod watch_tests {
         std::fs::write(root.join("src/.gitignore"), "gen/\n").unwrap();
         let (dirs, ignores) = folders(&root);
         let rel: Vec<String> = dirs.iter().map(|d| d.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")).collect();
-        assert!(rel.contains(&"src/app".to_string()), "{rel:?}");
+        assert!(rel.contains(&"src/app".to_owned()), "{rel:?}");
         assert!(!rel.iter().any(|r| r == "out" || r == "src/gen" || r.starts_with("node_modules")), "{rel:?}");
         assert!(ignored(&ignores, &root.join("src/app/debug.log")));
         assert!(ignored(&ignores, &root.join("src/gen/a.ts")));

@@ -146,7 +146,7 @@ fn random_edit_sequences_match_a_fresh_analysis() {
         let mut kept = open_tsgo(&opts).unwrap();
         // Prime the kept compiler, as the app does on open.
         drop(analyze_with(&src, &entry, &opts, Some(&mut kept)));
-        let entry_file = entry.entry.split('#').next().unwrap_or("").to_string();
+        let entry_file = entry.entry.split('#').next().unwrap_or("").to_owned();
         let mut extras: Vec<PathBuf> = Vec::new();
         let mut removed: Option<(PathBuf, String)> = None;
         let mut log = Vec::new();
@@ -159,7 +159,7 @@ fn random_edit_sequences_match_a_fresh_analysis() {
                 0 | 1 => {
                     let f = &files[rng.below(files.len())];
                     let mut text = fs::read_to_string(f).unwrap();
-                    let _ = write!(text, "\n// edit {step}\n");
+                    write!(text, "\n// edit {step}\n").unwrap();
                     fs::write(f, text).unwrap();
                     log.push(format!("edit {}", f.file_name().unwrap().to_string_lossy()));
                     changes.changed.push(canon(f));

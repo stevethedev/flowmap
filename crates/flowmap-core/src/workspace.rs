@@ -41,7 +41,7 @@ fn package_entries(json: &serde_json::Value) -> Vec<String> {
     let mut named = Vec::new();
     let mut push = |v: Option<&serde_json::Value>| {
         if let Some(t) = v.and_then(|v| v.as_str()) {
-            named.push(t.to_string());
+            named.push(t.to_owned());
         }
     };
     let dot = json.get("exports").map(|e| e.get(".").unwrap_or(e));
@@ -69,15 +69,15 @@ fn package_entries(json: &serde_json::Value) -> Vec<String> {
         if t.contains("..") {
             continue;
         }
-        out.push(t.to_string());
+        out.push(t.to_owned());
         for build in ["dist/", "build/", "lib/", "out/"] {
             if let Some(rest) = t.strip_prefix(build) {
                 out.push(format!("src/{rest}"));
             }
         }
     }
-    out.push("src/index".to_string());
-    out.push("index".to_string());
+    out.push("src/index".to_owned());
+    out.push("index".to_owned());
     let mut seen = HashSet::new();
     out.retain(|e| seen.insert(e.clone()));
     out
@@ -137,9 +137,9 @@ impl Sources {
                 let Some(name) = json.get("name").and_then(|n| n.as_str()) else {
                     continue;
                 };
-                let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
-                entries.insert(name.to_string(), package_entries(&json));
-                packages.push((name.to_string(), dir));
+                let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+                entries.insert(name.to_owned(), package_entries(&json));
+                packages.push((name.to_owned(), dir));
                 continue;
             }
             paths.push(root.join(&rel));
@@ -267,10 +267,16 @@ pub(crate) enum TypeDef<'a> {
 }
 
 impl File<'_> {
+    /// The source text of a span oxc gave for this file.
+    #[expect(clippy::string_slice, reason = "oxc's spans of this text fall on its char boundaries")]
+    pub(crate) fn source(&self, span: oxc_span::Span) -> &str {
+        &self.text[span.start as usize..span.end as usize]
+    }
+
     /// The box a function name in this file is: itself, or the box it is another name for.
     pub(crate) fn box_name(&self, name: &str) -> Option<String> {
         if self.fns.contains_key(name) {
-            return Some(name.to_string());
+            return Some(name.to_owned());
         }
         self.aliases.get(name).filter(|n| self.fns.contains_key(*n)).cloned()
     }
@@ -434,7 +440,7 @@ impl<'a> Workspace<'a> {
             let full = match (whole, rest) {
                 (Some(obj), Some(m)) => format!("{obj}.{m}"),
                 (Some(obj), None) => obj,
-                (None, Some(m)) => m.to_string(),
+                (None, Some(m)) => m.to_owned(),
                 (None, None) => return None,
             };
             let (t, n) = self.follow(t, &full, 0)?;
@@ -455,7 +461,7 @@ impl<'a> Workspace<'a> {
     pub fn resolve_class(&self, file: usize, name: &str) -> Option<(usize, String)> {
         let f = self.files.at(file);
         if f.classes.contains_key(name) {
-            return Some((file, name.to_string()));
+            return Some((file, name.to_owned()));
         }
         let imp = f.imports.get(name)?;
         let (target, local) = self.follow(imp.file?, &imp.name, 0)?;
@@ -474,7 +480,7 @@ impl<'a> Workspace<'a> {
             return Some((file, local.clone()));
         }
         if defines(f, root) || depth > 8 {
-            return Some((file, name.to_string()));
+            return Some((file, name.to_owned()));
         }
         if let Some((t, n)) = f.reexports.get(name) {
             return self.follow((*t)?, n, depth + 1);
@@ -486,7 +492,7 @@ impl<'a> Workspace<'a> {
                 return Some((tf, n));
             }
         }
-        Some((file, name.to_string()))
+        Some((file, name.to_owned()))
     }
 
     /// The superclass of a class, when it is in the workspace.
@@ -497,7 +503,7 @@ impl<'a> Workspace<'a> {
 
     /// The box of method `m` of a class or the nearest superclass that defines it.
     pub fn method(&self, file: usize, class: &str, m: &str) -> Option<(usize, String)> {
-        let (mut f, mut c) = (file, class.to_string());
+        let (mut f, mut c) = (file, class.to_owned());
         for _ in 0..16 {
             if let Some(name) = self.files.at(f).box_name(&format!("{c}.{m}")) {
                 return Some((f, name));
@@ -509,7 +515,7 @@ impl<'a> Workspace<'a> {
 
     /// Whether a class or one of its superclasses declares field `name`.
     pub fn has_field(&self, file: usize, class: &str, name: &str) -> bool {
-        let (mut f, mut c) = (file, class.to_string());
+        let (mut f, mut c) = (file, class.to_owned());
         for _ in 0..16 {
             if self.files.at(f).classes.get(&c).is_some_and(|i| i.fields.contains_key(name)) {
                 return true;
@@ -525,8 +531,8 @@ impl<'a> Workspace<'a> {
     /// Every value the workspace assigns to field `name` of a class: in the class, its
     /// superclasses and its subclasses (Rule 1.11). Each comes with the file it is written in.
     pub fn field_values(&self, file: usize, class: &str, name: &str) -> Vec<(usize, FieldValue)> {
-        let mut family = vec![(file, class.to_string())];
-        let mut cur = (file, class.to_string());
+        let mut family = vec![(file, class.to_owned())];
+        let mut cur = (file, class.to_owned());
         while let Some(up) = self.superclass(cur.0, &cur.1) {
             if family.contains(&up) || family.len() > 16 {
                 break;
@@ -542,7 +548,7 @@ impl<'a> Workspace<'a> {
                     let Some(up) = self.superclass(at.0, &at.1) else {
                         break;
                     };
-                    if up == (file, class.to_string()) {
+                    if up == (file, class.to_owned()) {
                         if !family.contains(&(fi, c.clone())) {
                             family.push((fi, c.clone()));
                         }
@@ -573,7 +579,7 @@ impl<'a> Workspace<'a> {
 fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lookup) {
     match stmt {
         Statement::ImportDeclaration(imp) => {
-            let module = imp.source.value.as_str().unwrap_or("").to_string();
+            let module = imp.source.value.as_str().unwrap_or("").to_owned();
             let target = resolve_specifier(&file.rel, &module, by_rel);
             for spec in imp.specifiers.iter().flatten() {
                 match spec {
@@ -581,7 +587,7 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
                         let name = match &s.imported {
                             ModuleExportName::IdentifierName(n) => n.name.to_string(),
                             ModuleExportName::IdentifierReference(n) => n.name.to_string(),
-                            ModuleExportName::StringLiteral(n) => n.value.as_str().unwrap_or("").to_string(),
+                            ModuleExportName::StringLiteral(n) => n.value.as_str().unwrap_or("").to_owned(),
                         };
                         file.imports.insert(s.local.name.to_string(), Import { file: target, module: module.clone(), name });
                     }
@@ -614,7 +620,7 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
         // module's default export is that name.
         Statement::ExportDefaultDeclaration(e) => match &e.declaration {
             ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                let name = f.id.as_ref().map_or_else(|| "default".to_string(), |id| id.name.to_string());
+                let name = f.id.as_ref().map_or_else(|| "default".to_owned(), |id| id.name.to_string());
                 if name != "default" {
                     file.exports.insert("default".into(), name.clone());
                 }
@@ -683,11 +689,11 @@ fn index_requires(file: &mut File<'_>, v: &VariableDeclaration<'_>, by_rel: &Loo
                 None => continue,
             },
             e => match require_of(e) {
-                Some(s) => (s, "*".to_string()),
+                Some(s) => (s, "*".to_owned()),
                 None => continue,
             },
         };
-        let module = spec.to_string();
+        let module = spec.to_owned();
         let target = resolve_specifier(&file.rel, spec, by_rel);
         match &d.id {
             BindingPattern::BindingIdentifier(id) => {
@@ -709,7 +715,7 @@ fn index_requires(file: &mut File<'_>, v: &VariableDeclaration<'_>, by_rel: &Loo
 fn key_name(k: &PropertyKey<'_>) -> Option<String> {
     match k {
         PropertyKey::StaticIdentifier(k) => Some(k.name.to_string()),
-        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_owned),
         _ => None,
     }
 }
@@ -760,8 +766,8 @@ fn index_assignment<'a>(file: &mut File<'a>, a: &'a AssignmentExpression<'a>) {
     let export_of = |n: &str| -> Option<String> {
         let rest = n.strip_prefix("module.exports").or_else(|| n.strip_prefix("exports"))?;
         match rest.strip_prefix('.') {
-            Some(r) => Some(r.to_string()),
-            None if rest.is_empty() => Some("*".to_string()),
+            Some(r) => Some(r.to_owned()),
+            None if rest.is_empty() => Some("*".to_owned()),
             None => None,
         }
     };
@@ -769,7 +775,7 @@ fn index_assignment<'a>(file: &mut File<'a>, a: &'a AssignmentExpression<'a>) {
     for n in &names {
         match export_of(n) {
             Some(e) => match (&def, &local) {
-                (Some(_), _) => boxes.push(if e == "*" { "default".to_string() } else { e }),
+                (Some(_), _) => boxes.push(if e == "*" { "default".to_owned() } else { e }),
                 (None, Some(l)) => {
                     file.exports.insert(e, l.clone());
                 }
@@ -786,7 +792,7 @@ fn index_assignment<'a>(file: &mut File<'a>, a: &'a AssignmentExpression<'a>) {
         file.aliases.insert(other.clone(), first.clone());
     }
     if names.iter().any(|n| export_of(n).as_deref() == Some("*")) {
-        file.exports.insert("*".to_string(), first);
+        file.exports.insert("*".to_owned(), first);
     }
 }
 
@@ -1080,8 +1086,8 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &Lookup) -> Option<usize> {
         // The longest package name that is the specifier or a folder above it.
         let (name, dir) =
             by_rel.packages.iter().filter(|(n, _)| spec == n || spec.starts_with(&format!("{n}/"))).max_by_key(|(n, _)| n.len())?;
-        let rest = spec[name.len()..].trim_start_matches('/');
-        let join = |p: &str| if dir.is_empty() { p.to_string() } else { format!("{dir}/{p}") };
+        let rest = spec.strip_prefix(name.as_str()).unwrap_or(spec).trim_start_matches('/');
+        let join = |p: &str| if dir.is_empty() { p.to_owned() } else { format!("{dir}/{p}") };
         // The package itself: the entries its manifest names. A path inside it: that path,
         // or the same path under `src/` when it names build output.
         let bases: Vec<String> = if rest.is_empty() {
@@ -1102,7 +1108,7 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &Lookup) -> Option<usize> {
 }
 
 fn candidates(base: &str, by_rel: &Lookup) -> Option<usize> {
-    let base = base.to_string();
+    let base = base.to_owned();
 
     let stem = base.strip_suffix(".js").unwrap_or(&base);
     for cand in [

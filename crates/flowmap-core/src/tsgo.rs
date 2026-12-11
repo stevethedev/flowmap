@@ -137,7 +137,7 @@ pub const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
 fn path_key(path: &str, case_insensitive: bool) -> String {
     let slashed = path.replace('\\', "/");
     let plain = slashed.strip_prefix("//?/").unwrap_or(&slashed).trim_end_matches('/');
-    if case_insensitive { plain.to_lowercase() } else { plain.to_string() }
+    if case_insensitive { plain.to_lowercase() } else { plain.to_owned() }
 }
 
 /// A path as tsc is given it: without the verbatim prefix `canonicalize` gives Windows paths
@@ -148,7 +148,7 @@ fn for_tsc(path: &Path) -> String {
     if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{share}");
     }
-    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
 }
 
 /// Which of `files` (relative to `root`, `/`-separated) `path` names, `path` being a path tsc
@@ -163,7 +163,7 @@ pub fn workspace_file<'a>(root: &Path, path: &Path, files: impl IntoIterator<Ite
 /// UTF-16 offset of the UTF-8 byte offset `byte` in `text`.
 #[must_use]
 pub fn utf16_offset(text: &str, byte: usize) -> usize {
-    text[..byte.min(text.len())].encode_utf16().count()
+    text.char_indices().take_while(|(i, _)| *i < byte).map(|(_, c)| c.len_utf16()).sum()
 }
 
 impl Tsgo {
@@ -288,7 +288,7 @@ impl Tsgo {
             )?;
             let end = index.parse::<usize>().ok().and_then(|i| self.node_end(path, i).ok().flatten());
             if let Some(name) = sym.get("name").and_then(Value::as_str) {
-                out.push(Declaration { path: PathBuf::from(path), name: name.to_string(), end });
+                out.push(Declaration { path: PathBuf::from(path), name: name.to_owned(), end });
             }
         }
         Ok(out)
@@ -309,7 +309,7 @@ impl Tsgo {
             return Ok(None);
         };
         let s = self.request("typeToString", &json!({ "snapshot": self.snapshot, "project": self.project, "type": ty }))?;
-        Ok(s.as_str().map(str::to_string))
+        Ok(s.as_str().map(str::to_owned))
     }
 
     /// The end offset of node `index` in `path`'s binary source file.
@@ -342,7 +342,7 @@ impl Tsgo {
         write_bin(&mut self.stdin, method.as_bytes())?;
         write_bin(&mut self.stdin, &payload)?;
         self.stdin.flush()?;
-        let mut head = [0u8; 2];
+        let mut head = [0_u8; 2];
         self.stdout.read_exact(&mut head)?;
         if head[0] != 0x93 {
             return Err(TsgoError::Protocol(format!("expected 0x93, got {:#x}", head[0])));
@@ -361,7 +361,7 @@ impl Tsgo {
     }
 
     fn byte(&mut self) -> Result<u8, TsgoError> {
-        let mut b = [0u8; 1];
+        let mut b = [0_u8; 1];
         self.stdout.read_exact(&mut b)?;
         Ok(b[0])
     }
@@ -370,18 +370,18 @@ impl Tsgo {
         let len = match self.byte()? {
             0xc4 => self.byte()? as usize,
             0xc5 => {
-                let mut b = [0u8; 2];
+                let mut b = [0_u8; 2];
                 self.stdout.read_exact(&mut b)?;
                 u16::from_be_bytes(b) as usize
             }
             0xc6 => {
-                let mut b = [0u8; 4];
+                let mut b = [0_u8; 4];
                 self.stdout.read_exact(&mut b)?;
                 u32::from_be_bytes(b) as usize
             }
             m => return Err(TsgoError::Protocol(format!("expected bin, got {m:#x}"))),
         };
-        let mut buf = vec![0u8; len];
+        let mut buf = vec![0_u8; len];
         self.stdout.read_exact(&mut buf)?;
         Ok(buf)
     }
@@ -395,8 +395,8 @@ fn write_bin(w: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
         w.write_all(&[0xc5])?;
         w.write_all(&n.to_be_bytes())?;
     } else {
-        let n =
-            u32::try_from(n).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a MessagePack bin holds at most 4 GiB"))?;
+        let n = u32::try_from(n)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("a MessagePack bin holds at most 4 GiB ({e})")))?;
         w.write_all(&[0xc6])?;
         w.write_all(&n.to_be_bytes())?;
     }

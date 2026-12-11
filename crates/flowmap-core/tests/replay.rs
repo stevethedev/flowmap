@@ -54,7 +54,7 @@ fn excalidraw_history_replay() {
 
     let mut steps: Vec<PathBuf> = fs::read_dir(dir.join("steps")).unwrap().flatten().map(|e| e.path()).collect();
     steps.sort();
-    let (mut reopened, mut slowest) = (0, 0u128);
+    let (mut reopened, mut slowest) = (0, 0_u128);
     for step in &steps {
         let commit = fs::read_to_string(step.join("commit")).unwrap();
         let mut changes = FileChanges::default();

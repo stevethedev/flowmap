@@ -44,44 +44,6 @@ struct Ty {
     class: Option<(usize, String)>,
 }
 
-fn ty_of(t: &TSType<'_>) -> Ty {
-    match t {
-        TSType::TSUnionType(u) => {
-            let mut out = Ty::default();
-            for m in &u.types {
-                match m {
-                    TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_) => out.optional = true,
-                    other => {
-                        let inner = ty_of(other);
-                        out.members.extend(inner.members);
-                    }
-                }
-            }
-            out
-        }
-        TSType::TSParenthesizedType(p) => ty_of(&p.type_annotation),
-        TSType::TSTypeLiteral(lit) => {
-            let mut out = Ty::default();
-            for m in &lit.members {
-                if let TSSignature::TSPropertySignature(p) = m
-                    && let Some(k) = key_name(&p.key)
-                {
-                    let mut mt = p.type_annotation.as_ref().map(|a| ty_of(&a.type_annotation)).unwrap_or_default();
-                    mt.optional |= p.optional;
-                    out.members.insert(k, mt);
-                }
-            }
-            out
-        }
-        _ => Ty::default(),
-    }
-}
-
-#[allow(dead_code)]
-fn ann_ty(a: Option<&TSTypeAnnotation<'_>>) -> Ty {
-    a.as_ref().map(|a| ty_of(&a.type_annotation)).unwrap_or_default()
-}
-
 /// The queue a stage runs from, read from its file: a class's `name = X`, where X is a
 /// string, a constant the file declares, or an enum member such as `QueueName.PetitionEnrichment`
 /// (design: System view). Read as text; nothing runs.
@@ -96,7 +58,7 @@ fn stage_queue(ws: &Workspace<'_>, file: usize) -> Option<String> {
             Some(r) => r.split_once('=')?.1,
             None => rest.strip_prefix('=')?,
         };
-        Some(rest.trim().trim_end_matches(';').trim().to_string())
+        Some(rest.trim().trim_end_matches(';').trim().to_owned())
     })?;
     resolve_const(ws, file, &value, 0).map(|v| kebab_name(&v))
 }
@@ -107,8 +69,8 @@ fn resolve_const(ws: &Workspace<'_>, file: usize, expr: &str, depth: u8) -> Opti
         return None;
     }
     for q in ['"', '\'', '`'] {
-        if e.len() >= 2 && e.starts_with(q) && e.ends_with(q) {
-            return Some(e[1..e.len() - 1].to_string());
+        if let Some(inner) = e.strip_prefix(q).and_then(|e| e.strip_suffix(q)) {
+            return Some(inner.to_owned());
         }
     }
     let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
@@ -118,11 +80,10 @@ fn resolve_const(ws: &Workspace<'_>, file: usize, expr: &str, depth: u8) -> Opti
     {
         // `QueueName.PetitionEnrichment`: the member's value in `enum QueueName { … }`.
         for f in &ws.files {
-            let Some(at) = f.text.find(&format!("enum {en} {{")) else {
+            let Some((_, body)) = f.text.split_once(&format!("enum {en} {{")) else {
                 continue;
             };
-            let body = &f.text[at..];
-            let body = &body[..body.find('}').unwrap_or(body.len())];
+            let body = body.split('}').next().unwrap_or(body);
             for l in body.lines() {
                 if let Some((k, v)) = l.trim().trim_end_matches(',').split_once('=')
                     && k.trim() == member
@@ -138,7 +99,7 @@ fn resolve_const(ws: &Workspace<'_>, file: usize, expr: &str, depth: u8) -> Opti
         let decl = format!("const {e}");
         let line = text.lines().find(|l| {
             let t = l.trim_start().trim_start_matches("export ");
-            t.starts_with(&decl) && t[decl.len()..].trim_start().starts_with(['=', ':'])
+            t.strip_prefix(&decl).is_some_and(|r| r.trim_start().starts_with(['=', ':']))
         })?;
         let rhs = line.split_once('=')?.1.trim().trim_end_matches(';');
         return resolve_const(ws, file, rhs, depth + 1);
@@ -176,14 +137,14 @@ pub fn kebab_name(s: &str) -> String {
         }
     }
     let out = out.trim_matches('-');
-    out.strip_suffix("-queue").unwrap_or(out).to_string()
+    out.strip_suffix("-queue").unwrap_or(out).to_owned()
 }
 
 /// A literal's source text as the trace can hold it (Rule 2.4): a `"…"` string as written,
 /// unless a quote inside it would end it early; otherwise quotes become `'` and braces become
 /// parentheses, so `/[",\r\n]/u` reads `/[',\r\n]/u` and the line still parses.
 fn safe_literal(text: &str) -> String {
-    let inner_ok = text.len() >= 2 && text.starts_with('"') && text.ends_with('"') && !text[1..text.len() - 1].contains('"');
+    let inner_ok = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).is_some_and(|inner| !inner.contains('"'));
     if inner_ok {
         return text.replace('\n', " ");
     }
@@ -206,13 +167,13 @@ pub(crate) fn key_text(k: &PropertyKey<'_>) -> Option<String> {
 fn key_name(k: &PropertyKey<'_>) -> Option<String> {
     match k {
         PropertyKey::StaticIdentifier(i) => Some(i.name.to_string()),
-        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_owned),
         _ => None,
     }
 }
 
 fn is_event_prop(name: &str) -> bool {
-    name.len() > 2 && name.starts_with("on") && name[2..].starts_with(|c: char| c.is_ascii_uppercase())
+    name.strip_prefix("on").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -380,7 +341,7 @@ struct Frame {
 impl Frame {
     fn new(file: usize, box_id: String) -> Self {
         let fname = box_id.split_once('#').map_or("", |(_, n)| n);
-        let class = fname.split_once('.').map(|(c, _)| c.to_string());
+        let class = fname.split_once('.').map(|(c, _)| c.to_owned());
         Self {
             file,
             box_id,
@@ -560,7 +521,7 @@ fn props_of(chain: &Chain) -> Option<String> {
     let (store, root, _) = chain;
     let member = store.strip_prefix("store:")?.rsplit_once('#')?.1;
     let (class, field) = member.rsplit_once('.')?;
-    (root == "props" && field == "props").then(|| class.to_string())
+    (root == "props" && field == "props").then(|| class.to_owned())
 }
 
 const MAX_DEPTH: usize = 64;
@@ -892,8 +853,8 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn event_datum(&mut self, site: &str, event: &str) -> D {
-        let d = self.datum(Origin::Event(site.to_string()));
-        self.data.at_mut(d).name.get_or_insert_with(|| event.to_string());
+        let d = self.datum(Origin::Event(site.to_owned()));
+        self.data.at_mut(d).name.get_or_insert_with(|| event.to_owned());
         d
     }
 
@@ -924,7 +885,7 @@ impl<'a> Run<'_, 'a> {
         }
         let g = self.datum(self.site(*file, *start));
         let datum = self.data.at_mut(g);
-        datum.name.get_or_insert_with(|| key.to_string());
+        datum.name.get_or_insert_with(|| key.to_owned());
         datum.created_in.get_or_insert_with(|| frame.box_id.clone());
         datum.members.extend(members);
         BTreeSet::from([g])
@@ -940,9 +901,9 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn part(&mut self, parent: D, key: &str, elem: bool, ty: &Ty) -> D {
-        let d = self.datum(Origin::Part(parent, key.to_string()));
+        let d = self.datum(Origin::Part(parent, key.to_owned()));
         self.data.at_mut(d).part_of = Some((parent, elem));
-        self.data.at_mut(d).part_key = Some(key.to_string());
+        self.data.at_mut(d).part_key = Some(key.to_owned());
         self.data.at_mut(d).optional |= ty.optional;
         if self.data.at(d).ty.members.is_empty() {
             self.data.at_mut(d).ty = ty.clone();
@@ -952,7 +913,7 @@ impl<'a> Run<'_, 'a> {
 
     fn line_of(&self, file: usize, start: u32) -> String {
         let f = self.ws.files.at(file);
-        let line = f.text[..start as usize].matches('\n').count() + 1;
+        let line = f.text.bytes().take(start as usize).filter(|b| *b == b'\n').count() + 1;
         format!("{}:{line}", f.rel)
     }
 
@@ -967,7 +928,7 @@ impl<'a> Run<'_, 'a> {
             Expression::Identifier(id) => {
                 let n = id.name.as_str();
                 (!frame.locals.contains_key(n) && file.stores.contains(n))
-                    .then(|| (format!("store:{}#{n}", file.rel), n.to_string(), Vec::new()))
+                    .then(|| (format!("store:{}#{n}", file.rel), n.to_owned(), Vec::new()))
             }
             Expression::PrivateFieldExpression(m) => {
                 let p = format!("#{}", m.field.name);
@@ -1003,11 +964,11 @@ impl<'a> Run<'_, 'a> {
     fn store_datum(&mut self, chain: &Chain) -> D {
         let (store, root, props) = chain;
         let mut d = self.datum(Origin::Store(store.clone()));
-        self.data.at_mut(d).name.get_or_insert_with(|| root.trim_start_matches('#').to_string());
+        self.data.at_mut(d).name.get_or_insert_with(|| root.trim_start_matches('#').to_owned());
         self.data.at_mut(d).store = Some(store.clone());
         for p in props {
             d = self.part(d, p, false, &Ty::default());
-            self.data.at_mut(d).name.get_or_insert_with(|| p.trim_start_matches('#').to_string());
+            self.data.at_mut(d).name.get_or_insert_with(|| p.trim_start_matches('#').to_owned());
             self.data.at_mut(d).store = Some(store.clone());
         }
         d
@@ -1052,7 +1013,7 @@ impl<'a> Run<'_, 'a> {
 
     fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>) {
         if let Some(p) = self.write_path.take() {
-            self.field_paths.insert(store.to_string(), p);
+            self.field_paths.insert(store.to_owned(), p);
         }
         // A value with no name takes the field it is written to: `this.#routers = [router]`
         // (Rule 2.3).
@@ -1075,13 +1036,13 @@ impl<'a> Run<'_, 'a> {
             .split_once('#')
             .and_then(|(_, n)| n.strip_suffix(".constructor"))
             .is_some_and(|class| store.contains(&format!("#{class}.")));
-        let key = (store.to_string(), d);
+        let key = (store.to_owned(), d);
         if own {
             self.inits.insert(key);
         } else {
             self.later.insert(key);
         }
-        self.store_updates.entry((store.to_string(), d)).or_default().extend(written);
+        self.store_updates.entry((store.to_owned(), d)).or_default().extend(written);
     }
 
     fn exchange(&mut self, asker: &str, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>) {
@@ -1091,8 +1052,8 @@ impl<'a> Run<'_, 'a> {
     fn exchange_when(&mut self, asker: &str, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>, conds: &[String]) {
         let when = (!conds.is_empty()).then(|| conds.join(" && "));
         self.exchanges.push(Exchange {
-            asker: asker.to_string(),
-            answerer: answerer.to_string(),
+            asker: asker.to_owned(),
+            answerer: answerer.to_owned(),
             given,
             got,
             case: self.case,
@@ -1109,7 +1070,7 @@ impl<'a> Run<'_, 'a> {
     /// The source text of a condition, on one line and at most 80 characters (Rule 8.6).
     fn cond_text(&self, frame: &Frame, e: &Expression<'_>) -> String {
         let span = e.span();
-        let text = &self.ws.files.at(frame.file).text[span.start as usize..span.end as usize];
+        let text = self.ws.files.at(frame.file).source(span);
         let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if one.chars().count() > 80 { format!("{}…", one.chars().take(79).collect::<String>()) } else { one }
     }
@@ -1121,7 +1082,7 @@ impl<'a> Run<'_, 'a> {
         } else if let Some(inner) =
             text.strip_prefix('!').filter(|t| t.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '#')))
         {
-            inner.to_string()
+            inner.to_owned()
         } else {
             format!("!({text})")
         }
@@ -1206,10 +1167,10 @@ impl<'a> Run<'_, 'a> {
             _ => {}
         }
         if datum.name.is_none() {
-            datum.name = Some(local.to_string());
+            datum.name = Some(local.to_owned());
         }
         if !datum.locals.iter().any(|(b, _)| b == box_id) {
-            datum.locals.push((box_id.to_string(), local.to_string()));
+            datum.locals.push((box_id.to_owned(), local.to_owned()));
         }
     }
 
@@ -1283,7 +1244,7 @@ impl<'a> Run<'_, 'a> {
                     }
                     _ => {}
                 }
-                frame.locals.insert(name.to_string(), v);
+                frame.locals.insert(name.to_owned(), v);
             }
             BindingPattern::ObjectPattern(obj) => {
                 for prop in &obj.properties {
@@ -1599,18 +1560,18 @@ impl<'a> Run<'_, 'a> {
     // ----- expressions -----
 
     fn literal(&mut self, frame: &Frame, span: Span) -> Val {
-        let text = &self.ws.files.at(frame.file).text[span.start as usize..span.end as usize];
+        let text = self.ws.files.at(frame.file).source(span);
         let d = self.fresh(frame, span.start, BTreeSet::new());
-        self.data.at_mut(d).literal.get_or_insert_with(|| text.to_string());
+        self.data.at_mut(d).literal.get_or_insert_with(|| text.to_owned());
         let unquoted = text.strip_prefix(['"', '\'', '`']).and_then(|t| t.strip_suffix(['"', '\'', '`'])).unwrap_or(text);
-        self.data.at_mut(d).constant.get_or_insert_with(|| unquoted.to_string());
+        self.data.at_mut(d).constant.get_or_insert_with(|| unquoted.to_owned());
         Val::one(d)
     }
 
     /// The constant value of `e`, when the forward pass knows it (Rule 8.2).
     fn constant(&mut self, frame: &Frame, e: &Expression<'_>) -> Option<String> {
         match e {
-            Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
             Expression::NumericLiteral(n) => Some(n.value.to_string()),
             Expression::BooleanLiteral(b) => Some(b.value.to_string()),
             Expression::NullLiteral(_) => Some("null".into()),
@@ -1648,7 +1609,7 @@ impl<'a> Run<'_, 'a> {
         let ty = self.tsgo.0.as_mut()?.type_string_at(&path, pos).ok().flatten();
         let v = ty.and_then(|t| {
             if let Some(q) = t.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-                return Some(q.to_string());
+                return Some(q.to_owned());
             }
             (t == "true" || t == "false" || t.parse::<f64>().is_ok()).then_some(t)
         });
@@ -2065,7 +2026,7 @@ impl<'a> Run<'_, 'a> {
                 for d in right.data() {
                     self.bind(d, Bind::Var, &frame.box_id.clone(), name);
                 }
-                frame.locals.insert(name.to_string(), right.clone());
+                frame.locals.insert(name.to_owned(), right.clone());
             } else if let Some(cur) = frame.locals.get(name) {
                 // An accumulator stays one creation (Rule 4.3).
                 for d in cur.data() {
@@ -2116,9 +2077,9 @@ impl<'a> Run<'_, 'a> {
                     Some(Val::Closure(c)) => Some(Val::Closure(*c)),
                     _ => self.ws.resolve(frame.file, name).map(|(f, n)| Val::Func(f, n)),
                 };
-                (name.to_string(), target)
+                (name.to_owned(), target)
             }
-            _ => ("?".to_string(), None),
+            _ => ("?".to_owned(), None),
         };
         let mut items: Vec<(String, Val)> = Vec::new();
         for attr in &open.attributes {
@@ -2236,7 +2197,7 @@ impl<'a> Run<'_, 'a> {
         };
         let this_field: Option<(String, &[&str])> = match (&private, e) {
             (Some(f), _) => Some((f.clone(), path.as_slice())),
-            (None, Expression::ThisExpression(_)) => path.split_last().map(|(f, rest)| ((*f).to_string(), rest)),
+            (None, Expression::ThisExpression(_)) => path.split_last().map(|(f, rest)| ((*f).to_owned(), rest)),
             _ => None,
         };
         if let Some((field, rest)) = this_field
@@ -2272,7 +2233,7 @@ impl<'a> Run<'_, 'a> {
             // `mime.contentType(v)`, mime from `require('mime-types')`.
             Some(imp) if imp.name == "*" && imp.file.is_none() => path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join("."))),
             Some(_) => None,
-            None => Some(("globalThis".to_string(), path.join("."))),
+            None => Some(("globalThis".to_owned(), path.join("."))),
         }
     }
 
@@ -2333,7 +2294,7 @@ impl<'a> Run<'_, 'a> {
 
     /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.
     fn site_match(&self, candidate: &str) -> Option<String> {
-        (self.site.as_deref() == Some(candidate) || self.wanted.contains(candidate)).then(|| candidate.to_string())
+        (self.site.as_deref() == Some(candidate) || self.wanted.contains(candidate)).then(|| candidate.to_owned())
     }
 
     fn fn_field(&self, ds: &BTreeSet<D>, name: &str) -> Option<Val> {
@@ -2348,7 +2309,7 @@ impl<'a> Run<'_, 'a> {
     fn arg_name(&self, frame: &Frame, args: &[Argument<'_>], i: Option<usize>) -> Option<String> {
         let e = args.get(i?)?.as_expression()?;
         match e.without_parentheses() {
-            Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
             other => self.path_of(frame, other),
         }
     }
@@ -2356,7 +2317,7 @@ impl<'a> Run<'_, 'a> {
     /// The actor the catalog says answers `callee` (Rule 6.7).
     fn answering_actor(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
         let (module, function) = self.boundary_name(frame, callee)?;
-        let actor = self.ws.catalog.actor(&module, &function)?.to_string();
+        let actor = self.ws.catalog.actor(&module, &function)?.to_owned();
         Some((actor, function))
     }
 
@@ -2428,7 +2389,7 @@ impl<'a> Run<'_, 'a> {
             Some(TypeDef::Alias(t)) => self.ty_in(file, t, 1),
             Some(TypeDef::Interface(body)) => self.members_ty(file, &body.body, 1),
             None => Ty {
-                named: Some((self.type_module(file, name), name.to_string())),
+                named: Some((self.type_module(file, name), name.to_owned())),
                 class: self.ws.resolve_class(file, name),
                 ..Ty::default()
             },
@@ -2450,7 +2411,7 @@ impl<'a> Run<'_, 'a> {
                     Some(TypeDef::Interface(body)) if depth < 4 => members_of(&body.body, depth),
                     Some(_) => Ty::default(),
                     None => Ty {
-                        named: Some((self.type_module(file, name), name.to_string())),
+                        named: Some((self.type_module(file, name), name.to_owned())),
                         class: self.ws.resolve_class(file, name),
                         ..Ty::default()
                     },
@@ -2632,7 +2593,7 @@ impl<'a> Run<'_, 'a> {
         let conds = frame.conds.clone();
         self.exchange_when(&frame.box_id, &format!("actor:{actor}"), given, BTreeSet::from([d]), &conds);
         if let Some(x) = self.exchanges.last_mut() {
-            x.function = Some(function.to_string());
+            x.function = Some(function.to_owned());
         }
         frame.inset.insert(d);
         Val::one(d)
@@ -2683,7 +2644,7 @@ impl<'a> Run<'_, 'a> {
 
     /// Writes a dynamic-dispatch gap for call `c` in the asker's box (Rule 9.4).
     fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression<'_>) {
-        let text = &self.ws.files.at(frame.file).text[c.span.start as usize..c.span.end as usize];
+        let text = self.ws.files.at(frame.file).source(c.span);
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let site = self.line_of(frame.file, c.span.start);
         self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
@@ -2810,7 +2771,7 @@ impl<'a> Run<'_, 'a> {
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &format!("actor:{actor}"), given, BTreeSet::new(), &conds);
             if let Some(x) = self.exchanges.last_mut() {
-                x.function = Some(function.to_string());
+                x.function = Some(function.to_owned());
                 x.target = target;
             }
             if !delivered.is_empty() {
@@ -2848,7 +2809,7 @@ impl<'a> Run<'_, 'a> {
             Expression::Identifier(id) => self.param_paths.get(&(frame.box_id.clone(), id.name.to_string())).cloned(),
             // `target: "social-ingestion-engagement-score"`: the name as written.
             Expression::StringLiteral(sl) => {
-                sl.value.as_str().filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)).map(str::to_string)
+                sl.value.as_str().filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)).map(str::to_owned)
             }
             _ => None,
         }
@@ -2970,11 +2931,11 @@ impl<'a> Run<'_, 'a> {
     fn call_key(&self, frame: &Frame, c: &CallExpression<'_>) -> Option<String> {
         let text = |e: &Expression<'_>| -> Option<String> {
             match e.without_parentheses() {
-                Expression::StringLiteral(sl) => sl.value.as_str().map(str::to_string),
+                Expression::StringLiteral(sl) => sl.value.as_str().map(str::to_owned),
                 Expression::Identifier(id) => Some(id.name.to_string()),
                 Expression::StaticMemberExpression(m) => {
                     let sp = m.span;
-                    self.ws.files.at(frame.file).text.get(sp.start as usize..sp.end as usize).map(str::to_string)
+                    self.ws.files.at(frame.file).text.get(sp.start as usize..sp.end as usize).map(str::to_owned)
                 }
                 _ => None,
             }
@@ -3051,7 +3012,7 @@ impl<'a> Run<'_, 'a> {
             && self.ws.catalog.callback(&module, &function)
         {
             let args = self.eval_args(frame, &c.arguments);
-            let ty = function.split('.').next().unwrap_or(&function).to_string();
+            let ty = function.split('.').next().unwrap_or(&function).to_owned();
             let mut out = BTreeSet::new();
             for a in &args {
                 if let Some(t) = self.target(a.clone()) {
@@ -3132,7 +3093,7 @@ impl<'a> Run<'_, 'a> {
             self.eval(frame, &m.object);
             self.eval(frame, &m.expression);
             self.eval_args(frame, &c.arguments);
-            let text = &self.ws.files.at(frame.file).text[c.span.start as usize..c.span.end as usize];
+            let text = self.ws.files.at(frame.file).source(c.span);
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let site = self.line_of(frame.file, c.span.start);
             self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
@@ -3225,7 +3186,7 @@ impl<'a> Run<'_, 'a> {
         {
             let file = self.ws.files.at(frame.file);
             if !file.fns.contains_key(&format!("{class}.setState")) {
-                let chain = (format!("store:{}#{class}.state", file.rel), "state".to_string(), Vec::new());
+                let chain = (format!("store:{}#{class}.state", file.rel), "state".to_owned(), Vec::new());
                 let args = self.eval_args(frame, &c.arguments);
                 let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
                 let d = self.store_datum(&chain);
@@ -3584,7 +3545,8 @@ impl<'a> Run<'_, 'a> {
         if h.prop.is_empty() {
             return self.run_site_handler(h, t);
         }
-        let event = &h.prop[2..];
+        // An event prop: `on` and the event (`onClick`).
+        let event = h.prop.strip_prefix("on").unwrap_or(&h.prop);
         let ev = self.event_datum(&h.site, event);
         self.actors.push(format!("actor User : dom-event {} {}", h.prop, h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
@@ -3638,7 +3600,7 @@ impl<'a> Run<'_, 'a> {
             let field = self.datum(Origin::Event(format!("{box_id}=>{k}")));
             self.data.at_mut(field).name = Some(k.clone());
             self.data.at_mut(field).output = true;
-            self.data.at_mut(field).created_in = Some(box_id.to_string());
+            self.data.at_mut(field).created_in = Some(box_id.to_owned());
             self.data.at_mut(field).deps.extend(ds.iter().copied());
             for d in &ds {
                 got.remove(d);
@@ -3719,15 +3681,15 @@ pub type Fold<'f> = &'f dyn Fn(&str) -> String;
 #[must_use]
 pub fn container(b: &str, level: Level) -> String {
     if level == Level::Function || b.starts_with("actor:") {
-        return b.to_string();
+        return b.to_owned();
     }
     let file = b.strip_prefix("store:").unwrap_or(b);
     let file = file.split_once('#').map_or(file, |(f, _)| f);
     match level {
-        Level::File => file.to_string(),
+        Level::File => file.to_owned(),
         _ => match file.rsplit_once('/') {
             Some((dir, _)) => format!("{dir}/"),
-            None => "./".to_string(),
+            None => "./".to_owned(),
         },
     }
 }
@@ -3766,7 +3728,7 @@ impl Names {
             if !valid_name(name) {
                 return Err(format!("{name:?} is not a name the trace can hold"));
             }
-            out.insert(k.clone(), name.to_string());
+            out.insert(k.clone(), name.to_owned());
         }
         Ok(Self(out))
     }
@@ -3831,7 +3793,7 @@ impl Model {
         }
         let key = |l: &String| {
             let (f, n) = l.rsplit_once(':').unwrap_or((l, "0"));
-            (f.to_string(), n.parse::<u32>().unwrap_or(0))
+            (f.to_owned(), n.parse::<u32>().unwrap_or(0))
         };
         out.sort_by_key(key);
         out
@@ -3852,7 +3814,7 @@ impl Model {
             };
             let target = if from_actor && actor == "Queue" { self.consumes.clone() } else { x.target.clone() };
             out.push(Touch {
-                actor: actor.to_string(),
+                actor: actor.to_owned(),
                 function: x.function.clone(),
                 from_actor,
                 target,
@@ -4133,13 +4095,16 @@ impl Model {
 
     fn set(&self, ds: &BTreeSet<D>) -> String {
         let labels: BTreeSet<String> = ds.iter().filter(|d| !self.called.contains(d)).map(|d| self.label(*d)).collect();
-        if labels.is_empty() { EMPTY_SET.to_string() } else { format!("{{{}}}", labels.into_iter().collect::<Vec<_>>().join(", ")) }
+        if labels.is_empty() { EMPTY_SET.to_owned() } else { format!("{{{}}}", labels.into_iter().collect::<Vec<_>>().join(", ")) }
     }
 
     /// Dependencies of a creation, traced through data local to `cont` to box-level data
     /// (Rule 4.1). A loop element is traced to its collection unless it crosses an exchange
     /// in the use case where the creation happened (Rule 4.4).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one step of a recursive walk: the dependency, its owner and container, the fold, what is shown, what was seen, and the output"
+    )]
     fn resolve(&self, dep: D, owner: D, cont: &str, fold: Fold<'_>, ctx: &Shown, seen: &mut BTreeSet<D>, out: &mut BTreeSet<D>) {
         if dep == owner || !seen.insert(dep) || self.called.contains(&dep) {
             return;
@@ -4346,7 +4311,7 @@ impl Model {
             .actors
             .iter()
             .filter(|l| {
-                let (name, reason) = l["actor ".len()..].split_once(" : ").unwrap_or(("", ""));
+                let (name, reason) = l.strip_prefix("actor ").unwrap_or(l).split_once(" : ").unwrap_or(("", ""));
                 !(reason.starts_with("answers ") || reason.starts_with("render ")) || met.contains(format!("actor:{name}").as_str())
             })
             .cloned()

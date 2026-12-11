@@ -33,9 +33,12 @@ pub struct Suggestion {
 impl Suggestion {
     /// The suggestion as a `use-cases.toml` table, its source folder `source` relative to
     /// the project.
-    #[must_use]
-    pub fn to_toml(&self, source: &str) -> String {
-        let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    ///
+    /// # Errors
+    ///
+    /// `fmt::Error` from writing the text, which writing to a `String` never gives.
+    pub fn to_toml(&self, source: &str) -> Result<String, std::fmt::Error> {
+        let q = |s: &str| toml::Value::String(s.to_owned()).to_string();
         let mut out = format!(
             "[{}]\ntitle = {}\nsource = {}\nentry = {}\nactor = {}\n",
             q(&self.id),
@@ -45,9 +48,9 @@ impl Suggestion {
             q(&self.entry.actor)
         );
         if let Some(site) = &self.entry.site {
-            let _ = writeln!(out, "site = {}", q(site));
+            writeln!(out, "site = {}", q(site))?;
         }
-        out
+        Ok(out)
     }
 }
 
@@ -165,7 +168,7 @@ fn stage(f: &workspace::File<'_>, name: &str, def: &FnDef<'_>) -> Option<Suggest
     let start = def_span(def).0;
     Some(Suggestion {
         id: slug(class),
-        title: class.to_string(),
+        title: class.to_owned(),
         entry: Entry { entry: format!("{}#{name}", f.rel), actor: "Queue".into(), event: None, site: None },
         at: format!("{}:{}", f.rel, line(f.text, start)),
     })
@@ -189,7 +192,7 @@ fn slug(s: &str) -> String {
             }
         }
     }
-    let out = out.trim_matches('-').to_string();
+    let out = out.trim_matches('-').to_owned();
     if out.is_empty() { "use-case".into() } else { out }
 }
 
@@ -202,9 +205,9 @@ struct Routes<'f, 'a> {
 impl Routes<'_, '_> {
     fn text(&self, e: &Expression<'_>) -> Option<String> {
         match e.without_parentheses() {
-            Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
             Expression::Identifier(id) => Some(id.name.to_string()),
-            Expression::StaticMemberExpression(m) => self.file.text.get(m.span.start as usize..m.span.end as usize).map(str::to_string),
+            Expression::StaticMemberExpression(m) => self.file.text.get(m.span.start as usize..m.span.end as usize).map(str::to_owned),
             _ => None,
         }
     }
@@ -219,10 +222,10 @@ fn function_start(e: &Expression<'_>) -> Option<u32> {
 }
 
 impl<'a> Visit<'a> for Routes<'_, 'a> {
-    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
-        if let Expression::StaticMemberExpression(m) = &c.callee {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(m) = &it.callee {
             let method = m.property.name.as_str();
-            let args: Vec<&Expression<'_>> = c.arguments.iter().filter_map(|a| a.as_expression()).collect();
+            let args: Vec<&Expression<'_>> = it.arguments.iter().filter_map(|a| a.as_expression()).collect();
             if method == "route"
                 && let Some(Expression::ObjectExpression(o)) = args.first().map(|a| a.without_parentheses())
             {
@@ -256,10 +259,10 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
             {
                 // The handler may be made here or elsewhere: `handlers.filterCompleted`.
                 let start = function_start(handler).unwrap_or_else(|| handler.span().start);
-                self.out.push((start, format!("{stage} {what}"), key.to_string(), "Queue"));
+                self.out.push((start, format!("{stage} {what}"), key.to_owned(), "Queue"));
             }
         }
-        walk::walk_call_expression(self, c);
+        walk::walk_call_expression(self, it);
     }
 }
 

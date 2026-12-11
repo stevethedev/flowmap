@@ -23,7 +23,7 @@ fn a_rename_holds_on_every_line_and_can_be_given_back() {
     assert_eq!(all, ["app.ts#onOpen=profile", "service.ts#fetchUser=result"]);
     assert!(all.contains(&key));
 
-    let names = Names([(key.clone(), "userProfile".to_string())].into());
+    let names = Names([(key.clone(), "userProfile".to_owned())].into());
     model.rename(&names);
     let after = model.trace_at(Level::Function).to_string();
     assert!(after.contains("creates {userProfile} from {id}"), "{after}");
@@ -45,8 +45,8 @@ fn names_the_trace_cannot_hold_are_refused() {
     for bad in ["", "two words", "1st", ".x", "a{b}", "a#2", "a=b", "a,b", &"x".repeat(65)] {
         assert!(!valid_name(bad), "{bad:?}");
     }
-    assert!(Names::parse("\"a.ts#f=x\" = \"two words\"").is_err());
-    assert!(Names::parse("\"no-equals\" = \"x\"").is_err());
+    Names::parse("\"a.ts#f=x\" = \"two words\"").unwrap_err();
+    Names::parse("\"no-equals\" = \"x\"").unwrap_err();
     assert_eq!(Names::parse("\"a.ts#f=x\" = \"y\"").unwrap().0.len(), 1);
 }
 
@@ -64,7 +64,7 @@ fn a_datum_one_site_makes_for_several_callers_is_renamed_as_one() {
     assert!(trace.contains("OpenAIProvider.request -> actor:OpenAI : {prompt#4} -> {answer#2}"), "{trace}");
     // answer and answer#2 meet at the stage, so they stay apart; each is renamed alone.
     let (key, _) = model.name_key("answer").unwrap();
-    model.rename(&Names([(key, "summary".to_string())].into()));
+    model.rename(&Names([(key, "summary".to_owned())].into()));
     let after = model.trace_at(Level::Function).to_string();
     assert!(after.contains("-> {answer, summary}"), "{after}");
 }

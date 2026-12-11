@@ -71,8 +71,8 @@ impl Comparison {
 /// `config#2` as `config`: a datum's name without its number.
 fn bare(d: &str) -> String {
     match d.rsplit_once('#') {
-        Some((n, k)) if !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()) => n.to_string(),
-        _ => d.to_string(),
+        Some((n, k)) if !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()) => n.to_owned(),
+        _ => d.to_owned(),
     }
 }
 
@@ -225,19 +225,22 @@ pub fn compare(
 
 /// The comparison as text, a line a change: `+` added, `-` removed, `~` changed, `*` changed
 /// inside.
-#[must_use]
-pub fn summary(c: &Comparison) -> String {
+///
+/// # Errors
+///
+/// `fmt::Error` from writing the text, which writing to a `String` never gives.
+pub fn summary(c: &Comparison) -> Result<String, std::fmt::Error> {
     let set = |ds: &[String]| format!("{{{}}}", ds.join(", "));
     let mut out = String::new();
     for b in &c.boxes {
         let mark = if b.change == Change::Added { '+' } else { '-' };
-        let _ = writeln!(out, "{mark} box {}", b.id);
+        writeln!(out, "{mark} box {}", b.id)?;
     }
     for id in &c.changed {
-        let _ = writeln!(out, "~ box {id}");
+        writeln!(out, "~ box {id}")?;
     }
     for id in &c.inside {
-        let _ = writeln!(out, "* box {id}");
+        writeln!(out, "* box {id}")?;
     }
     for x in &c.exchanges {
         let line = match x.change {
@@ -256,5 +259,5 @@ pub fn summary(c: &Comparison) -> String {
         out.push_str(&line);
         out.push('\n');
     }
-    out
+    Ok(out)
 }

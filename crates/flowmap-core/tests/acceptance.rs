@@ -68,7 +68,10 @@ fn check(trace: &Trace, checks: &[&str]) -> Vec<String> {
                 }
                 continue;
             }
-            _ => panic!("unknown check: {c}"),
+            _ => {
+                fails.push(format!("unknown check: {c}"));
+                continue;
+            }
         };
         if !ok {
             fails.push(format!("missing: {c}"));

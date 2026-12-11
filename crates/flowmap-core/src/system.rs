@@ -131,7 +131,7 @@ mod tests {
     fn touch(actor: &str, function: Option<&str>, from_actor: bool, given: &[&str], got: &[&str]) -> Touch {
         Touch {
             actor: actor.into(),
-            function: function.map(str::to_string),
+            function: function.map(str::to_owned),
             from_actor,
             target: match (actor, from_actor) {
                 ("Queue", true) => Some("enrichment-hubspot-delivery".into()),

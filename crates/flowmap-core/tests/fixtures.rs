@@ -70,12 +70,12 @@ fn diff(expected: &Trace, got: &Trace) -> String {
     let mut out = String::new();
     for l in &e {
         if !g.contains(l) {
-            let _ = writeln!(out, "  - {l}");
+            writeln!(out, "  - {l}").unwrap();
         }
     }
     for l in &g {
         if !e.contains(l) {
-            let _ = writeln!(out, "  + {l}");
+            writeln!(out, "  + {l}").unwrap();
         }
     }
     out
@@ -125,7 +125,7 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
     for (tier, got) in [Tier::One, Tier::Two].into_iter().zip(&runs) {
         let want = golden.for_tier(tier);
         if &want != got {
-            let _ = write!(report, "tier {tier:?}:\n{}", diff(&want, got));
+            write!(report, "tier {tier:?}:\n{}", diff(&want, got)).unwrap();
         }
     }
     if report.is_empty() { Ok(()) } else { Err(report) }

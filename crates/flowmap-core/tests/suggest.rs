@@ -23,7 +23,7 @@ fn routes_stages_and_stage_events_are_found_and_tests_are_not() {
         "{rows:#?}"
     );
     // A suggestion is a use-cases.toml table the app can append as it is.
-    let toml = found[0].to_toml("src");
+    let toml = found[0].to_toml("src").unwrap();
     assert!(toml.starts_with("[\"decision-route\"]\n"), "{toml}");
     assert!(toml.contains("site = \"routes/decisions.ts:DECISION_ROUTE\"\n"), "{toml}");
 }
