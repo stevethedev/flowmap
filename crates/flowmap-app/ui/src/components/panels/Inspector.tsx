@@ -1,4 +1,4 @@
-import { fmtSet } from "../../layout";
+import { fmtSet } from "../../model/text";
 import { countsFunctions } from "../../model/boxes";
 import type { Selection } from "../../model/selection";
 import type { Exchange, View, VisibleBox } from "../../types";

@@ -14,7 +14,8 @@ import { useCamera } from "./hooks/useCamera";
 import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
 import { useSaveView } from "./hooks/useSaveView";
-import { absolute, changes, layout, placeLabels, type Placed } from "./layout";
+import { absolute, changes, layout, type Placed, type Route } from "./layout";
+import { linksOf } from "./model/links";
 import { boxFacts, crumbs, kindOfId } from "./model/boxes";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -40,6 +41,7 @@ function Workspace(): React.JSX.Element {
   const [view, setView] = useState<View | null>(null);
   const [open, setOpen] = useState<readonly string[]>([]);
   const [placed, setPlaced] = useState<ReadonlyMap<string, Placed>>(new Map());
+  const [routes, setRoutes] = useState<ReadonlyMap<string, Route>>(new Map());
   const [sel, setSel] = useState<Selection>(null);
   const [trace, setTrace] = useState<Trace | null>(null);
   const [diag, setDiag] = useState<Diagnostics | null>(null);
@@ -61,10 +63,11 @@ function Workspace(): React.JSX.Element {
   /** Lays out a view and shows it; after a source change (`keep`) the camera, selection and trace stay. */
   const show = useCallback(
     async (v: View, o: readonly string[], focus?: string, keep = false) => {
-      const p = await layout(v);
+      const l = await layout(v);
       setView(v);
       setOpen(o);
-      setPlaced(p);
+      setPlaced(l.boxes);
+      setRoutes(l.routes);
       if (!keep) {
         setTrace(null);
         frameNext(focus ?? null);
@@ -259,6 +262,7 @@ function Workspace(): React.JSX.Element {
       changed,
       rename,
       selectedBox: sel?.kind === "box" ? sel.id : null,
+      selectedExchange: sel?.kind === "exchange" ? sel.id : null,
       since: comparing.since,
       open,
     };
@@ -268,9 +272,12 @@ function Workspace(): React.JSX.Element {
   const exportAs = async (format: ExportFormat): Promise<void> => {
     if (!view) return;
     const boxes = [...absolute(view, placed).values()];
-    const labels = [...placeLabels(view, placed)].map(([id, at]) => ({ id, x: at.x, y: at.y }));
+    const lines = linksOf(view).map((l) => {
+      const r = routes.get(l.key);
+      return { exchanges: l.exchanges.map((x) => x.id), points: [...(r?.points ?? [])], card: r?.card ?? null };
+    });
     try {
-      const name = await backend.exportView(format, open, boxes, labels);
+      const name = await backend.exportView(format, open, boxes, lines);
       if (name) say(`Exported ${name}`);
     } catch (e) {
       fail(e);
@@ -359,7 +366,7 @@ function Workspace(): React.JSX.Element {
           {view && mode === "outline" ? (
             <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggle(id, o)} />
           ) : view ? (
-            <Canvas view={view} placed={placed} onSelect={setSel} onMoveEnd={saveSoon} />
+            <Canvas view={view} placed={placed} routes={routes} onSelect={setSel} onMoveEnd={saveSoon} />
           ) : (
             <EmptyState problem={project?.problem ?? null} onFindUseCases={() => void findUseCases()} />
           )}

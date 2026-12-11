@@ -1,0 +1,111 @@
+import { memo } from "react";
+import { BaseEdge, EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps } from "@xyflow/react";
+import type { Route } from "../layout";
+import { roundedPath, rowLines, type Link } from "../model/links";
+import { strongest, type Mark } from "../model/selection";
+import { SINCE_BADGE, xkey, type ExchangeSince } from "../model/since";
+import { edgeLabel, fmtSet } from "../model/text";
+import type { Exchange } from "../types";
+import { useUi } from "../ui";
+
+export type LinkData = { link: Link; route: Route | undefined; onPick: (id: number) => void };
+export type LinkEdgeType = Edge<LinkData, "link">;
+
+/** One row of a card: one exchange, which a click selects. */
+export function Row({
+  x,
+  mark,
+  since,
+  changed,
+  selected,
+  commit,
+  onPick,
+}: {
+  x: Exchange;
+  mark: Mark;
+  since: ExchangeSince | undefined;
+  changed: boolean;
+  selected: boolean;
+  commit: string | undefined;
+  onPick: (id: number) => void;
+}): React.JSX.Element {
+  const [a, b, when] = rowLines(x);
+  const cls = ["xrow", `m-${mark}`, changed ? "is-changed" : "", since ? `since-${since.change}` : "", selected ? "is-selected" : ""];
+  const was = since?.was;
+  return (
+    <button
+      className={cls.join(" ")}
+      aria-pressed={selected}
+      onClick={(e) => {
+        // The card is a portal inside the line: a click would reach the line's handler too,
+        // which selects the line's first exchange.
+        e.stopPropagation();
+        onPick(x.id);
+      }}
+      title={`${edgeLabel(x.given, x.got).join(" ")}${x.when ? ` when ${x.when}` : ""}${
+        commit && was ? `\nat ${commit}: ${edgeLabel(was.given, was.got).join(" ")}` : ""
+      }`}
+    >
+      {since && <span className="since-badge">{SINCE_BADGE[since.change]}</span>}
+      <span>{a}</span>
+      <span>{b}</span>
+      {was && (
+        <span className="since-was">
+          was {fmtSet(was.given)} {fmtSet(was.got)}
+        </span>
+      )}
+      {when && <span className="when">{when}</span>}
+    </button>
+  );
+}
+
+/**
+ * Every exchange one box asks another: one line, routed around the boxes between, and one
+ * card with a row per exchange. Memoized, as React Flow asks of custom edges.
+ */
+export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): React.JSX.Element | null {
+  const ui = useUi();
+  if (!props.data) return null;
+  const { link, route, onPick } = props.data;
+  const tracing = ui.trace !== null;
+  const rows = link.exchanges.map((x) => ({
+    x,
+    mark: strongest(
+      [...x.given, ...x.got].map((d) => ui.mark(d)),
+      tracing,
+    ),
+    since: ui.since?.exchanges.get(xkey(x.asker, x.answerer, x.given, x.got)),
+    changed: ui.changed?.exchanges.has(x.id) ?? false,
+    selected: ui.selectedExchange === x.id,
+  }));
+  const mark = strongest(
+    rows.map((r) => r.mark),
+    tracing,
+  );
+  // Before ELK has routed it (or when one end holds the other), a curve end to end.
+  const [curve, mx, my] = getBezierPath(props);
+  const path = route ? roundedPath(route.points) : curve;
+  const card = route?.card ?? null;
+  const lineCls = [
+    "xedge",
+    `m-${mark}`,
+    // Dashed only when every exchange on it is conditional (Rule 8.6).
+    rows.every((r) => r.x.when) ? "is-cond" : "",
+    rows.some((r) => r.changed) ? "is-changed" : "",
+    rows.some((r) => r.since) ? `since-${rows.every((r) => r.since?.change === "added") ? "added" : "changed"}` : "",
+    rows.some((r) => r.selected) ? "is-selected" : "",
+  ];
+  const at = card ? `translate(${card.x}px, ${card.y}px)` : `translate(-50%, -50%) translate(${mx}px, ${my}px)`;
+  return (
+    <>
+      <BaseEdge path={path} markerEnd={props.markerEnd} className={lineCls.join(" ")} />
+      <EdgeLabelRenderer>
+        <div className={`xcard nodrag nopan m-${mark}`} style={{ transform: at, width: card?.w }} role="group">
+          {rows.map((r) => (
+            <Row key={r.x.id} {...r} commit={ui.since?.commit.short} onPick={onPick} />
+          ))}
+        </div>
+      </EdgeLabelRenderer>
+    </>
+  );
+});

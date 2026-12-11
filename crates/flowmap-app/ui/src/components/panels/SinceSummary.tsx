@@ -1,4 +1,4 @@
-import { edgeLabel } from "../../layout";
+import { edgeLabel } from "../../model/text";
 import type { Selection } from "../../model/selection";
 import { sinceSentence, type Since } from "../../model/since";
 

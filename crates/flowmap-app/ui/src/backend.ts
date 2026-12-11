@@ -7,7 +7,7 @@ import type {
   Comparison,
   DatumPath,
   Hit,
-  LabelAt,
+  Line,
   Opened,
   Placed,
   Renamed,
@@ -56,8 +56,8 @@ export const backend = {
   refresh: (open: readonly string[]): Promise<Shown> => invoke<Shown>("refresh", { open }),
   saveView: (view: SavedView): Promise<null> => invoke<null>("save_view", { view }),
   /** Asks where to save, in Rust; resolves to the file's name, or null if cancelled. */
-  exportView: (format: "mermaid" | "svg" | "json", open: readonly string[], boxes: Placed[], labels: LabelAt[]): Promise<string | null> =>
-    invoke<string | null>("export_view", { format, open, boxes, labels }),
+  exportView: (format: "mermaid" | "svg" | "json", open: readonly string[], boxes: Placed[], lines: Line[]): Promise<string | null> =>
+    invoke<string | null>("export_view", { format, open, boxes, lines }),
   /** Called after the backend re-analyzed a source change. */
   onUpdated: (f: (u: Updated) => void): Promise<UnlistenFn> =>
     listen<Updated>("flowmap://updated", (e) => {

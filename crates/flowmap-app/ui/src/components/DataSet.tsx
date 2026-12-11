@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { EMPTY } from "../layout";
+import { EMPTY } from "../model/text";
 import type { Note } from "../types";
 import { useUi } from "../ui";
 
