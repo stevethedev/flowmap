@@ -37,6 +37,7 @@ export function RenameDatum({ datum }: { datum: string }): React.JSX.Element {
       <label htmlFor="rename-datum">Name on every line</label>
       <input
         id="rename-datum"
+        className="field"
         value={name}
         autoFocus
         spellCheck={false}

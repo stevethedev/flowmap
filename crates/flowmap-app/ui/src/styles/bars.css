@@ -1,0 +1,186 @@
+/* The top bar (TopBar) and the view bar under it (ViewBar). */
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  padding: 10px 16px;
+  border-top: 6px solid var(--ink);
+  border-bottom: 1px solid var(--line);
+}
+h1 {
+  margin: 0;
+  font-size: var(--text-xl);
+  line-height: 1;
+  letter-spacing: -0.02em;
+  font-weight: 800;
+}
+.meta {
+  color: var(--mute);
+  font-size: var(--text-md);
+}
+.top select {
+  height: var(--control-h);
+  border: var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  padding: 0 8px;
+}
+.top .grow {
+  flex: 1;
+}
+
+.bar2 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  align-items: center;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-md);
+  min-height: 34px;
+}
+.crumbs {
+  flex: 1 1 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.crumbs button {
+  border: 0;
+  background: none;
+  padding: 2px 4px;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+.crumbs button:hover {
+  background: var(--soft);
+}
+.crumbs b {
+  color: var(--mute);
+  font-weight: 400;
+}
+.status {
+  margin-left: auto;
+  color: var(--mute);
+}
+
+/* The Stale badge, for a file mid-edit. */
+.badge {
+  border: 0;
+  border-radius: 3px;
+  padding: 1px 8px;
+  margin-left: 8px;
+  background: var(--red);
+  color: var(--on-signal);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+/* Diagram or Outline, one segmented control. */
+.modes {
+  display: inline-flex;
+  gap: 0;
+  margin-left: 8px;
+}
+.modes .act.small {
+  margin-left: 0;
+  border-radius: 0;
+}
+.modes .act.small:first-child {
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+}
+.modes .act.small:last-child {
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border-left: 0;
+}
+
+/* Compare with an earlier commit. */
+.since-pick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mute);
+  font-size: var(--text-sm);
+}
+.since-pick select {
+  max-width: 260px;
+}
+
+/* Search (design: Search). */
+.search {
+  position: relative;
+  flex: 0 1 300px;
+}
+.search input {
+  width: 100%;
+  height: 28px;
+  border: var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--ink);
+  padding: 0 10px;
+  font-size: var(--text-md);
+}
+.search input:focus {
+  outline: none;
+  border-color: var(--ink);
+}
+.hits {
+  position: absolute;
+  z-index: 20;
+  top: 32px;
+  left: 0;
+  width: max(100%, 420px);
+  max-height: 60vh;
+  overflow: auto;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--bg);
+  border: 1.5px solid var(--ink);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop);
+}
+.hits li {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: baseline;
+  padding: 5px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.hits li[aria-selected="true"] {
+  background: var(--soft);
+}
+.hits li.none {
+  display: block;
+  color: var(--mute);
+  cursor: default;
+}
+.hits .hk {
+  color: var(--mute);
+  font-size: var(--text-xs);
+  text-transform: lowercase;
+}
+.hits .hk-datum {
+  color: var(--red);
+}
+.hits .hl {
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hits small {
+  grid-column: 2;
+  color: var(--mute);
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

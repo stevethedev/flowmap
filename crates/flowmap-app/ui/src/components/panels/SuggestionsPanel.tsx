@@ -43,7 +43,7 @@ export function SuggestionsPanel({
           </label>
           <input
             id="suggest-filter"
-            className="filter"
+            className="field filter"
             value={filter}
             spellCheck={false}
             onChange={(e) => {

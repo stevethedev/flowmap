@@ -1,0 +1,204 @@
+/* The side panel: the inspector, and the Find use cases and Diagnostics panels. */
+aside {
+  border-left: 1px solid var(--line);
+  overflow: auto;
+  padding: 16px 18px 28px;
+}
+aside h2 {
+  margin: 0 0 4px;
+  font-size: var(--text-lg);
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-weight: 800;
+  overflow-wrap: anywhere;
+}
+aside h3 {
+  margin: 18px 0 6px;
+  font-size: var(--text-md);
+  font-weight: 700;
+}
+aside p {
+  margin: 6px 0;
+}
+.kind {
+  color: var(--mute);
+  font-size: var(--text-md);
+}
+
+/* Annotations and lists of exchanges. */
+.ann {
+  border-left: 3px solid var(--ink);
+  padding: 3px 0 3px 10px;
+  margin: 6px 0;
+}
+.ann.cond {
+  border-left-style: dashed;
+}
+.list {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0;
+}
+.list button {
+  display: block;
+  text-align: left;
+  border: var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  padding: 6px 10px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+}
+.list button:hover {
+  border-color: var(--ink);
+}
+.list button small {
+  display: block;
+  color: var(--mute);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+/* Tracing a datum, and renaming it (Rule 2.11). */
+.tracing {
+  border: 1.5px solid var(--red);
+  border-radius: var(--radius-lg);
+  padding: 4px 12px 8px;
+  margin-bottom: 16px;
+}
+.tracing h3 {
+  margin-top: 8px;
+}
+.rename {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 12px;
+}
+.rename label {
+  font-size: var(--text-sm);
+  color: var(--mute);
+}
+.rename .row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rename .error {
+  margin: 0;
+}
+
+/* Since an earlier commit. */
+.since {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+}
+.since .gone,
+.since .gone code {
+  color: var(--mute);
+  text-decoration: line-through;
+}
+
+/* Jumping to the code. */
+.code-places {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+}
+.code-places small {
+  color: var(--mute);
+}
+.editor-pick {
+  display: block;
+  margin-top: 6px;
+  color: var(--mute);
+  font-size: var(--text-sm);
+}
+
+/* Finding use cases (Rule 6.13). */
+.suggest label.filter {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--mute);
+  margin-top: 8px;
+}
+.suggest input.filter {
+  display: block;
+  width: 100%;
+  margin-bottom: 8px;
+}
+.suggest h3 small {
+  color: var(--mute);
+  font-weight: normal;
+}
+.suggestions {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 12px;
+}
+.suggestions li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+.suggestions .what {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.suggestions .what strong {
+  font-weight: 600;
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+.suggestions .what small {
+  color: var(--mute);
+  font: var(--text-xs) var(--mono);
+  overflow-wrap: anywhere;
+}
+.suggestions .act.small {
+  margin-left: 0;
+}
+
+/* Diagnostics (design: Edge cases, "Trust"). */
+.stale-note {
+  border-left: 3px solid var(--red);
+  padding-left: 8px;
+}
+.diag ul {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+.diag li {
+  margin: 3px 0;
+  overflow-wrap: anywhere;
+}
+.stages {
+  border-collapse: collapse;
+  font-size: var(--text-md);
+}
+.stages td {
+  padding: 1px 12px 1px 0;
+}
+.stages .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--mute);
+}
+
+/* A narrow window stacks the side panel under the stage. */
+@media (max-width: 900px) {
+  main {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) 40%;
+  }
+  aside {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}

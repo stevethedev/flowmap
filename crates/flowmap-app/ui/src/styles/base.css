@@ -1,0 +1,104 @@
+/* The page, its grid, and the controls every part shares. */
+* {
+  box-sizing: border-box;
+  min-width: 0;
+}
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: var(--text-base) / 1.45 var(--sans);
+  overflow: hidden;
+}
+#root {
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+}
+button,
+select,
+input {
+  font: inherit;
+  color: inherit;
+}
+code,
+.ev {
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+}
+:where(button, select, input, a, [tabindex]):focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Buttons: solid (.act), outlined (.act.ghost), small, and plain links. */
+.act {
+  height: var(--control-h);
+  padding: 0 14px;
+  border: 1.5px solid var(--ink);
+  border-radius: var(--radius);
+  background: var(--ink);
+  color: var(--bg);
+  cursor: pointer;
+}
+.act:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.act.ghost {
+  background: var(--bg);
+  color: var(--ink);
+}
+.act.small {
+  padding: 2px 10px;
+  font-size: var(--text-sm);
+  margin-left: 8px;
+}
+.act[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--bg);
+}
+.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  color: var(--ink);
+}
+
+/* Text fields: one look for search, renaming and filtering. */
+.field {
+  font: var(--text-md) var(--mono);
+  padding: 4px 6px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--ink);
+}
+.field:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.error {
+  color: var(--red);
+  font-size: var(--text-sm);
+}
+
+/* A failure before React draws, shown instead of a blank window (main.tsx). */
+.fatal {
+  position: fixed;
+  z-index: 99;
+  inset: auto 0 0 0;
+  margin: 0;
+  padding: 8px 16px;
+  background: var(--red);
+  color: var(--on-signal);
+  font: var(--text-sm) / 1.4 var(--mono);
+  white-space: pre-wrap;
+}
