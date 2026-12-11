@@ -1,17 +1,10 @@
 //! Flowmap's Tauri shell: a thin wrapper that exposes flowmap-core to the webview
 //! (design: Process split). Rust owns the truth; the webview owns presentation.
 //!
-//! Commands take box ids and use-case ids, never paths. The only path comes from the
-//! native folder picker, which runs here, not in the webview.
-// The commands live in this crate's root, so this covers the whole crate; in a module of their
-// own (as domino has them) it would cover only them.
-#![allow(
-    clippy::unreachable,
-    clippy::let_underscore_must_use,
-    reason = "#[tauri::command] expands async commands to module-level code using unreachable! and `let _ =`; which of them appears varies by Tauri version and platform"
-)]
-#![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
+//! The webview's commands are in `commands`; this module holds the app's state, the
+//! analysis jobs they run, and the watcher that re-runs them.
 
+mod commands;
 mod editor;
 mod project;
 mod store;
@@ -19,7 +12,7 @@ mod store;
 use flowmap_core::diagnostics::Diagnostics;
 use flowmap_core::flow::Model;
 use flowmap_core::tsgo::FileChanges;
-use flowmap_core::view::{self, Path as DatumPath, Tree, View};
+use flowmap_core::view::{Tree, View};
 use flowmap_core::{Level, Options, Tier};
 use project::{Project, UseCaseSummary};
 use serde::{Deserialize, Serialize};
@@ -28,8 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use store::{SavedView, Store};
-use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri::{AppHandle, Emitter, Manager};
 
 /// A lock on the app's state, also after a command panicked while holding it: one failed
 /// command should not make every later one fail. What it left behind is replaced by the
@@ -165,25 +157,6 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     }
 }
 
-/// The folder named on the command line (`flowmap-app <folder>`), else the project
-/// open last time, if any.
-#[tauri::command]
-fn startup(state: State<'_, App>) -> Option<Opened> {
-    let root =
-        std::env::args_os().nth(1).map(PathBuf::from).or_else(|| state.with_store(Store::last_project).flatten().map(PathBuf::from))?;
-    Some(opened(&state, &root))
-}
-
-/// Asks for a folder with the native picker and reads its use cases.
-#[tauri::command]
-async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<Option<Opened>> {
-    let Some(picked) = app.dialog().file().blocking_pick_folder() else {
-        return Ok(None);
-    };
-    let root = picked.into_path().map_err(|e| e.to_string())?;
-    Ok(Some(opened(&state, &root)))
-}
-
 fn job(state: &App, case: &str) -> Res<Job> {
     let guard = lock(&state.project);
     let p = guard.as_ref().ok_or("no project is open")?;
@@ -251,42 +224,6 @@ fn run_job(
 
 fn millis(started: std::time::Instant) -> u32 {
     u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
-}
-
-/// Analyzes one use case of the open project and returns its top view. From then on,
-/// a change to its sources re-analyzes it (see `watch`).
-#[tauri::command]
-async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
-    let job = job(&state, &case)?;
-    let tsc = tsc(&app);
-    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let started = std::time::Instant::now();
-    // Opening a use case starts the compiler afresh: files outside the watched folder
-    // may have changed since the last one.
-    *lock(&state.compiler) = None;
-    let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
-        .await
-        .map_err(|e| e.to_string())?;
-    *lock(&state.compiler) = compiler;
-    let (analysis, tier) = result?;
-    if state.generation.load(Ordering::SeqCst) != generation {
-        return Err("superseded by a newer analysis".into());
-    }
-    // Where this use case was left; else the top level: the actors and the system as
-    // one box (design: Core view). Boxes that no longer exist are dropped.
-    let root = state.root().unwrap_or_default();
-    state.with_store(|s| s.set_last_case(&root, &case));
-    let saved = state.with_store(|s| s.view(&root, &case)).flatten();
-    let open: BTreeSet<String> =
-        saved.iter().flat_map(|v| v.open.iter().cloned()).filter(|o| analysis.tree.nodes.contains_key(o)).collect();
-    let v = view::view(&analysis.model, &analysis.tree, &open);
-    let diagnostics = analysis.model.diagnostics.clone();
-    *lock(&state.analysis) = Some(analysis);
-    *lock(&state.case) = Some(case);
-    // The whole project: the compiler reads files outside the use case's source folder
-    // (other packages, tsconfig), and must hear when they change.
-    watch(&app, &state, std::path::Path::new(&root));
-    Ok(Analyzed { tier, millis: millis(started), open: open.into_iter().collect(), view: v, saved, diagnostics })
 }
 
 /// Sent to the webview when a source change was re-analyzed.
@@ -480,18 +417,6 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
     drop(app.emit("flowmap://updated", updated));
 }
 
-/// The view of the current analysis for the webview's open boxes, after an update.
-/// Boxes that no longer exist are dropped from the set.
-#[tauri::command]
-fn refresh(state: State<'_, App>, open: Vec<String>) -> Res<Shown> {
-    let guard = lock(&state.analysis);
-    let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
-    let view = view::view(&a.model, &a.tree, &set);
-    drop(guard);
-    Ok(Shown { view, open: set.into_iter().collect() })
-}
-
 #[derive(Serialize, ts_rs::TS)]
 struct Shown {
     open: Vec<String>,
@@ -503,74 +428,6 @@ struct Shown {
 struct Renamed {
     shown: Shown,
     label: Option<String>,
-}
-
-/// The view after opening or closing one box. `open` is the webview's current set.
-#[tauri::command]
-fn toggle(state: State<'_, App>, open: Vec<String>, id: String, opening: bool) -> Res<Shown> {
-    let guard = lock(&state.analysis);
-    let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let mut set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
-    if opening {
-        a.tree.open(&mut set, &id);
-    } else {
-        a.tree.close(&mut set, &id);
-    }
-    let view = view::view(&a.model, &a.tree, &set);
-    drop(guard);
-    Ok(Shown { view, open: set.into_iter().collect() })
-}
-
-/// Remembers the view on screen for the current use case. The webview calls it after
-/// opening or closing a box and when the camera comes to rest.
-#[tauri::command]
-fn save_view(state: State<'_, App>, view: SavedView) -> Res<()> {
-    let root = state.root().ok_or("no project is open")?;
-    let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
-    state.with_store(|s| s.save_view(&root, &case, &view));
-    Ok(())
-}
-
-/// Exports the view on screen (design: Notation and export). Rust asks where to save
-/// with the native dialog; the webview sends only the format, its open boxes and, for
-/// SVG, where it drew each box and label. Returns the saved file's name, or nothing if
-/// the person cancelled.
-#[tauri::command]
-async fn export_view(
-    app: AppHandle,
-    state: State<'_, App>,
-    format: String,
-    open: Vec<String>,
-    boxes: Vec<flowmap_core::export::Placed>,
-    labels: Vec<flowmap_core::export::LabelAt>,
-) -> Res<Option<String>> {
-    let (text, case) = {
-        let guard = lock(&state.analysis);
-        let a = guard.as_ref().ok_or("nothing is analyzed")?;
-        let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
-        let v = view::view(&a.model, &a.tree, &set);
-        drop(guard);
-        let case = lock(&state.case).clone().unwrap_or_else(|| "view".into());
-        let text = match format.as_str() {
-            "mermaid" => flowmap_core::export::markdown(&v, &case).map_err(|e| e.to_string())?,
-            "svg" => flowmap_core::export::svg(&v, &boxes, &labels).map_err(|e| e.to_string())?,
-            "json" => flowmap_core::export::json(&v),
-            _ => return Err(format!("unknown export format `{format}`")),
-        };
-        (text, case)
-    };
-    let (ext, label) = match format.as_str() {
-        "mermaid" => ("md", "Markdown with Mermaid"),
-        "svg" => ("svg", "SVG image"),
-        _ => ("json", "JSON"),
-    };
-    let safe: String = case.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-    let Some(picked) = app.dialog().file().set_file_name(format!("{safe}.{ext}")).add_filter(label, &[ext]).blocking_save_file() else {
-        return Ok(None);
-    };
-    let path = picked.into_path().map_err(|e| e.to_string())?;
-    write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(path.file_name().map(|n| n.to_string_lossy().into_owned()))
 }
 
 /// Writes through a temporary file beside `path` and a rename, so a symlink at `path`
@@ -585,40 +442,6 @@ pub(crate) fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Resul
     })
 }
 
-/// Names a datum on every line (spec: Rule 2.11), or gives it back its code's name when
-/// `name` is empty. The name is saved in `.flowmap/names.toml` under the box and local
-/// name that pick it out, so it holds after the code changes. Returns the view again.
-#[tauri::command]
-fn rename(state: State<'_, App>, open: Vec<String>, datum: String, name: String) -> Res<Renamed> {
-    let name = name.trim();
-    if !name.is_empty() && !flowmap_core::flow::valid_name(name) {
-        return Err(format!("`{name}` can't be a name: use letters, digits, _, $ or ., not starting with a digit"));
-    }
-    let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
-    let mut guard = lock(&state.analysis);
-    let a = guard.as_mut().ok_or("nothing is analyzed")?;
-    let (key, others) = a
-        .model
-        .name_key(&datum)
-        .ok_or_else(|| format!("`{datum}` has no name of its own in any box, so a new name could not find it again"))?;
-    let names = {
-        let mut project = lock(&state.project);
-        let p = project.as_mut().ok_or("no project is open")?;
-        p.set_name(&case, &key, &others, (!name.is_empty()).then_some(name)).map_err(|e| e.to_string())?;
-        let names = p.names.get(&case).cloned().unwrap_or_default();
-        drop(project);
-        names
-    };
-    a.model.rename(&names);
-    *lock(&state.system) = None;
-    *lock(&state.earlier) = None;
-    let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
-    let label = a.model.label_of(&key);
-    let view = view::view(&a.model, &a.tree, &set);
-    drop(guard);
-    Ok(Renamed { label, shown: Shown { view, open: set.into_iter().collect() } })
-}
-
 /// A use case the code seems to have (spec: Rule 6.13), for the webview to offer.
 #[derive(Serialize, ts_rs::TS)]
 struct SuggestedUseCase {
@@ -629,111 +452,6 @@ struct SuggestedUseCase {
     site: Option<String>,
     /// `file:line` of what was found.
     at: String,
-}
-
-/// Finds use cases in the open folder by reading its code. Nothing is run or analyzed.
-#[tauri::command]
-async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> {
-    let root = lock(&state.root).clone().ok_or("no folder is open")?;
-    let found = tauri::async_runtime::spawn_blocking(move || flowmap_core::suggest::suggest(&root))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let known: BTreeSet<String> = lock(&state.project)
-        .as_ref()
-        .map(|p| p.cases.values().map(|c| format!("{}|{:?}", c.entry.entry, c.entry.site)).collect())
-        .unwrap_or_default();
-    let found: Vec<_> = found.into_iter().filter(|s| !known.contains(&format!("{}|{:?}", s.entry.entry, s.entry.site))).collect();
-    let out = found
-        .iter()
-        .map(|s| SuggestedUseCase {
-            id: s.id.clone(),
-            title: s.title.clone(),
-            entry: s.entry.entry.clone(),
-            actor: s.entry.actor.clone(),
-            site: s.entry.site.clone(),
-            at: s.at.clone(),
-        })
-        .collect();
-    *lock(&state.suggestions) = found;
-    Ok(out)
-}
-
-/// Adds a suggested use case to `.flowmap/use-cases.toml`, by id, and opens the project
-/// again with it.
-#[tauri::command]
-fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
-    let root = lock(&state.root).clone().ok_or("no folder is open")?;
-    let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
-    project::append_use_case(&root, &s.id, &s.to_toml(".").map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let o = opened(&state, &root);
-    Ok(o)
-}
-
-/// The system view (design: System view): every use case analyzed at Tier 1, joined by the
-/// actors they share, each use case a box the webview opens as its own diagram. The use case
-/// on screen is cleared, so saving the view and re-analysis leave the use cases alone.
-#[tauri::command]
-async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
-    state.generation.fetch_add(1, Ordering::SeqCst);
-    *lock(&state.case) = None;
-    let cached = lock(&state.system).clone();
-    if let Some(v) = cached {
-        return Ok(Shown { view: v, open: Vec::new() });
-    }
-    let jobs: Vec<(String, String, Job)> = {
-        let guard = lock(&state.project);
-        let p = guard.as_ref().ok_or("no project is open")?;
-        let summaries = p.summaries();
-        drop(guard);
-        summaries.into_iter().map(|c| job(&state, &c.id).map(|j| (c.id.clone(), c.title.clone(), j))).collect::<Res<_>>()?
-    };
-    let cases = tauri::async_runtime::spawn_blocking(move || {
-        // Use cases that read the same folder share one parse (`analyze_many`).
-        let mut by_src: std::collections::BTreeMap<&std::path::Path, Vec<(usize, &Job)>> = std::collections::BTreeMap::new();
-        for (i, (_, _, j)) in jobs.iter().enumerate() {
-            by_src.entry(j.src.as_path()).or_default().push((i, j));
-        }
-        let mut touches: std::collections::BTreeMap<usize, Vec<flowmap_core::flow::Touch>> = std::collections::BTreeMap::new();
-        for (src, group) in by_src {
-            let Some((_, first)) = group.first() else { continue };
-            let cases: Vec<_> = group.iter().map(|(_, j)| (j.entry.clone(), j.names.clone())).collect();
-            // One failing use case is shown without its exchanges, not as an error.
-            if let Ok(models) = flowmap_core::analyze_many(src, &cases, &first.catalog) {
-                for ((i, _), m) in group.iter().zip(models) {
-                    if let Ok(m) = m {
-                        touches.insert(*i, m.touches());
-                    }
-                }
-            }
-        }
-        jobs.into_iter()
-            .enumerate()
-            .map(|(i, (id, title, _))| flowmap_core::system::Case { id, title, touches: touches.remove(&i).unwrap_or_default() })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let view = flowmap_core::system::system(&cases);
-    *lock(&state.system) = Some(view.clone());
-    // Opened before any use case: watch the project, so a change makes the view again.
-    if lock(&state.watcher).is_none()
-        && let Some(root) = state.root()
-    {
-        watch(&app, &state, std::path::Path::new(&root));
-    }
-    Ok(Shown { view, open: Vec::new() })
-}
-
-/// Where in the code a box or a line is: a box where it is written, a line each call it
-/// stands for, `rel:line` within the use case's source folder.
-#[tauri::command]
-fn code_places(state: State<'_, App>, target: CodeTarget, open: Vec<String>) -> Res<Vec<String>> {
-    let guard = lock(&state.analysis);
-    let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let places = places(a, &target, open);
-    drop(guard);
-    Ok(places)
 }
 
 fn places(a: &Analysis, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
@@ -760,157 +478,11 @@ enum CodeTarget {
     Line { asker: String, answerer: String },
 }
 
-/// Opens the `nth` place of `target` in the chosen editor. The path is found again here,
-/// from the analysis, and must be a file inside the source folder reached through no link.
-#[tauri::command]
-fn open_code(state: State<'_, App>, target: CodeTarget, open: Vec<String>, nth: usize) -> Res<()> {
-    let place = {
-        let guard = lock(&state.analysis);
-        let a = guard.as_ref().ok_or("nothing is analyzed")?;
-        let place = places(a, &target, open).into_iter().nth(nth);
-        drop(guard);
-        place.ok_or("that is not in the code")?
-    };
-    let (rel, line) = place.rsplit_once(':').ok_or("no line")?;
-    let line: u32 = line.parse().map_err(|e| format!("no line ({e})"))?;
-    let case = lock(&state.case).clone().ok_or("no use case is shown")?;
-    let j = job(&state, &case)?;
-    let path = editor::inside(&j.src, rel)?;
-    let chosen = state.with_store(|s| s.setting("editor")).flatten().filter(|e| editor::known(e)).unwrap_or_else(|| "vscode".into());
-    editor::open(&editor::target(&chosen, &path, line)?)
-}
-
-/// The editor code opens in, and the ones Flowmap knows.
-#[tauri::command]
-fn editors(state: State<'_, App>) -> EditorChoice {
-    EditorChoice {
-        chosen: state.with_store(|s| s.setting("editor")).flatten().filter(|e| editor::known(e)).unwrap_or_else(|| "vscode".into()),
-        known: editor::EDITORS.iter().map(|(id, label)| (id.to_string(), label.to_string())).collect(),
-    }
-}
-
 #[derive(Serialize, ts_rs::TS)]
 struct EditorChoice {
     chosen: String,
     /// Id and name of each.
     known: Vec<(String, String)>,
-}
-
-#[tauri::command]
-fn set_editor(state: State<'_, App>, editor: String) -> Res<()> {
-    if !editor::known(&editor) {
-        return Err(format!("unknown editor {editor}"));
-    }
-    state.with_store(|s| s.set_setting("editor", &editor)).ok_or_else(|| "the setting could not be saved".to_owned())
-}
-
-/// The commits of the open folder's repository, newest first, from the one checked out.
-#[tauri::command]
-fn commits(state: State<'_, App>) -> Res<Vec<flowmap_core::history::Commit>> {
-    let root = state.root().ok_or("no project is open")?;
-    flowmap_core::history::commits(std::path::Path::new(&root), 40).map_err(|e| e.to_string())
-}
-
-/// What differs in the use case on screen since commit `rev`, for the boxes in `open`
-/// (design: Comparing commits). Both sides are read at Tier 1, since no compiler reads an
-/// earlier commit.
-#[tauri::command]
-async fn compare(state: State<'_, App>, rev: String, open: Vec<String>) -> Res<flowmap_core::compare::Comparison> {
-    // A commit id, never a name the repository could define.
-    if !(4..=64).contains(&rev.len()) || !rev.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("not a commit id: {rev}"));
-    }
-    let case = lock(&state.case).clone().ok_or("no use case is shown")?;
-    let generation = state.generation.load(Ordering::SeqCst);
-    let have = {
-        let earlier = lock(&state.earlier);
-        let have = earlier.as_ref().map(|e| (e.rev == rev && e.case == case, e.now.as_ref().is_some_and(|(g, _)| *g == generation)));
-        drop(earlier);
-        have
-    };
-    let (have_then, have_now) = have.unwrap_or((false, false));
-    let shown_tier = lock(&state.analysis).as_ref().map(|a| a.tier);
-    let need_now = shown_tier != Some(1) && !(have_then && have_now);
-    if !have_then || need_now {
-        let j = job(&state, &case)?;
-        let rev2 = rev.clone();
-        let (then, now) = tauri::async_runtime::spawn_blocking(move || -> Res<_> {
-            let opts = Options { catalog: j.catalog.clone(), names: j.names.clone(), ..Options::new(Tier::One, Level::Function) };
-            let made = |m: Model| Analysis { tree: Tree::from_trace(&m.trace_at(Level::Function), &j.name), model: m, tier: 1 };
-            let then = if have_then {
-                None
-            } else {
-                let sources = flowmap_core::history::sources_at(&j.src, &rev2).map_err(|e| e.to_string())?;
-                let root = j.src.canonicalize().map_err(|e| e.to_string())?;
-                let m = flowmap_core::analyze_sources(&sources, &root, &j.entry, &opts)
-                    .map_err(|e| format!("This use case cannot be read at that commit: {e}"))?;
-                Some(made(m))
-            };
-            let now =
-                if need_now { Some(made(flowmap_core::analyze_model(&j.src, &j.entry, &opts).map_err(|e| e.to_string())?)) } else { None };
-            Ok((then, now))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        let mut e = lock(&state.earlier);
-        match then {
-            Some(then) => *e = Some(Earlier { rev: rev.clone(), case: case.clone(), then, now: now.map(|n| (generation, n)) }),
-            None => {
-                if let (Some(e), Some(n)) = (e.as_mut(), now) {
-                    e.now = Some((generation, n));
-                }
-            }
-        }
-    }
-    let earlier = lock(&state.earlier);
-    let e = earlier.as_ref().ok_or("the comparison was dropped")?;
-    let shown = lock(&state.analysis);
-    let now = match (&e.now, shown.as_ref()) {
-        (_, Some(a)) if a.tier == 1 => a,
-        (Some((_, n)), _) => n,
-        _ => return Err("nothing is analyzed".into()),
-    };
-    let set: BTreeSet<String> = open.into_iter().filter(|o| now.tree.nodes.contains_key(o)).collect();
-    let comparison = flowmap_core::compare::compare(&e.then.model, &e.then.tree, &now.model, &now.tree, &set);
-    drop(shown);
-    drop(earlier);
-    Ok(comparison)
-}
-
-/// Boxes and data of the current use case whose names hold `query` (design: Search).
-#[tauri::command]
-fn search(state: State<'_, App>, query: String) -> Res<Vec<view::Hit>> {
-    let guard = lock(&state.analysis);
-    let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let hits = view::search(&a.model, &a.tree, &query, 30);
-    drop(guard);
-    Ok(hits)
-}
-
-/// The view with every container of box `id` opened as well, so the box shows.
-#[tauri::command]
-fn reveal(state: State<'_, App>, open: Vec<String>, id: String) -> Res<Shown> {
-    let guard = lock(&state.analysis);
-    let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    if !a.tree.nodes.contains_key(&id) {
-        return Err(format!("no box {id}"));
-    }
-    let mut set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
-    a.tree.reveal(&mut set, &id);
-    let view = view::view(&a.model, &a.tree, &set);
-    drop(guard);
-    Ok(Shown { view, open: set.into_iter().collect() })
-}
-
-/// What a datum is made from and what it becomes, in the current view.
-#[tauri::command]
-fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<DatumPath> {
-    let guard = lock(&state.analysis);
-    let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let set: BTreeSet<String> = open.into_iter().collect();
-    let v = view::view(&a.model, &a.tree, &set);
-    drop(guard);
-    Ok(view::path(&v, &datum))
 }
 
 /// # Errors
@@ -929,26 +501,26 @@ pub fn run() -> tauri::Result<()> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            startup,
-            open_project,
-            analyze,
-            toggle,
-            refresh,
-            save_view,
-            export_view,
-            datum_path,
-            rename,
-            suggest_use_cases,
-            add_use_case,
-            system_view,
-            search,
-            reveal,
-            commits,
-            compare,
-            code_places,
-            open_code,
-            editors,
-            set_editor
+            commands::startup,
+            commands::open_project,
+            commands::analyze,
+            commands::toggle,
+            commands::refresh,
+            commands::save_view,
+            commands::export_view,
+            commands::datum_path,
+            commands::rename,
+            commands::suggest_use_cases,
+            commands::add_use_case,
+            commands::system_view,
+            commands::search,
+            commands::reveal,
+            commands::commits,
+            commands::compare,
+            commands::code_places,
+            commands::open_code,
+            commands::editors,
+            commands::set_editor
         ])
         .run(tauri::generate_context!())
 }

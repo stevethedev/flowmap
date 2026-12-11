@@ -301,7 +301,7 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
   functions: a helper elsewhere in a test file allows it with a file-level `#![expect]`.
 - A lint suppression has a reason. Prefer `#[expect(lint, reason = "…")]` (it fails once the lint stops firing);
   `#[allow]` only where firing depends on the platform or on a dependency's macro (Tauri's `#[tauri::command]`
-  and event loop, in `flowmap-app/src/lib.rs`).
+  in `flowmap-app/src/commands.rs`, which holds every command for that reason, and its event loop in `run`).
 - No panics in app code. Analyzed input (source text, call arguments, tsc's JSON, trace files) is read with
   `get`, `strip_prefix`, `split_once`, `split_at_checked` or slice patterns, and a miss is an error or a gap, never
   silently skipped. An index the code guarantees is iteration, or an `#[expect]` saying why.
