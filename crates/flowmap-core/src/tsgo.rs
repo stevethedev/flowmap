@@ -260,7 +260,7 @@ impl Tsgo {
         let ty = self.request(
             "getTypeAtPosition",
             &json!({ "snapshot": self.snapshot, "project": self.project,
-                    "file": file.to_string_lossy(), "position": position }),
+                    "file": for_tsc(file), "position": position }),
         )?;
         let Some(ty) = ty["id"].as_u64() else {
             return Ok(Vec::new());
@@ -299,7 +299,7 @@ impl Tsgo {
         let ty = self.request(
             "getTypeAtPosition",
             &json!({ "snapshot": self.snapshot, "project": self.project,
-                    "file": file.to_string_lossy(), "position": position }),
+                    "file": for_tsc(file), "position": position }),
         )?;
         let Some(ty) = ty["id"].as_u64() else {
             return Ok(None);
