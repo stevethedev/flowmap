@@ -117,8 +117,8 @@ pub(crate) fn save_view(state: State<'_, App>, view: SavedView) -> Res<()> {
 
 /// Exports the view on screen (design: Notation and export). Rust asks where to save
 /// with the native dialog; the webview sends only the format, its open boxes and, for
-/// SVG, where it drew each box and label. Returns the saved file's name, or nothing if
-/// the person cancelled.
+/// SVG, where it drew each box, and each line with its card. Returns the saved file's
+/// name, or nothing if the person cancelled.
 #[tauri::command]
 pub(crate) async fn export_view(
     app: AppHandle,
@@ -126,7 +126,7 @@ pub(crate) async fn export_view(
     format: String,
     open: Vec<String>,
     boxes: Vec<flowmap_core::export::Placed>,
-    labels: Vec<flowmap_core::export::LabelAt>,
+    lines: Vec<flowmap_core::export::Line>,
 ) -> Res<Option<String>> {
     let (text, case) = {
         let guard = lock(&state.analysis);
@@ -137,7 +137,7 @@ pub(crate) async fn export_view(
         let case = lock(&state.case).clone().unwrap_or_else(|| "view".into());
         let text = match format.as_str() {
             "mermaid" => flowmap_core::export::markdown(&v, &case).map_err(|e| e.to_string())?,
-            "svg" => flowmap_core::export::svg(&v, &boxes, &labels).map_err(|e| e.to_string())?,
+            "svg" => flowmap_core::export::svg(&v, &boxes, &lines).map_err(|e| e.to_string())?,
             "json" => flowmap_core::export::json(&v),
             _ => return Err(format!("unknown export format `{format}`")),
         };

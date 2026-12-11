@@ -18,6 +18,8 @@ export interface Ui extends BoxFacts {
   readonly rename: (datum: string, name: string) => Promise<string | null>;
   /** The selected box, which a search can choose as well as a click. */
   readonly selectedBox: string | null;
+  /** The selected exchange, whose row on its line's card is marked. */
+  readonly selectedExchange: number | null;
   /** Against an earlier commit: how a box or an exchange differs, if it does. */
   readonly since: Since | null;
   /** The boxes open now, for finding a line's calls in the code. */

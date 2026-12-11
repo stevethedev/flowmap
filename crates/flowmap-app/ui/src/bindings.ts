@@ -201,4 +201,8 @@ selection: string | null, };
 
 export type Placed = { id: string, x: number, y: number, w: number, h: number, };
 
-export type LabelAt = { id: number, x: number, y: number, };
+export type Point = { x: number, y: number, };
+
+export type Rect = { x: number, y: number, w: number, h: number, };
+
+export type Line = { exchanges: Array<number>, points: Array<Point>, card: Rect | null, };

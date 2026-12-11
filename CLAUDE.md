@@ -5,7 +5,8 @@ zoomable **data flow diagram** (DFD). It is not a dependency graph and not a seq
 
 - Top level: actors (User, Host application, Server) exchange data with the system, drawn as one box.
   Double-click opens a box: system → package → folder → file → functions and stores. Expansion is explicit only.
-- Every line is one exchange, caller (asker) to callee (answerer): `Exchange {given} For {got back}`.
+- Every exchange is one row, caller (asker) to callee (answerer): `Exchange {given} For {got back}`. The
+  exchanges between one asker and one answerer share a line, with a card holding a row each.
   Sets use braces, `∅` is nothing, `x?` is optional.
 - Labels come only from names in the code. A datum keeps one name from its origin through every rename.
 - Box bodies annotate: `reads {x}`, `creates {x}`, `creates {x} from {y}`, `updates {x} from {y}`, `delivers {x}`.
@@ -198,9 +199,8 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
    lists what is gone in the side panel; it matches exchanges by `xkey` (asker, answerer, data), not by id.
    CLI `commits <src>`, `compare <src> --entry --rev [--open|--reveal] [--json]`. Fixture fixtures/compare
    (`use-case.json`, so the fixture walks skip it), tests/compare.rs (builds a two-commit repository with git).
-   Fixed on the way: `placeLabels` could move a label to the same place for ever, when rounding left it still
-   touching the label it had cleared (hono's fetch with hono-base.ts open hung the webview); a label now moves
-   only when that lowers it (`layout.test.ts` pins it).
+   Fixed on the way: the old label placer could move a label to the same place for ever (hono's fetch with
+   hono-base.ts open hung the webview); ELK places the cards now (see Webview).
    Jumping to the code (design: Jumping to the code): each flow `Exchange` keeps the call it was made in (`Run::cur`,
    set around every `call`; `site` wins) as `line` = `rel:line` at the end of the run; `Model::code_of(box)` (a
    function where it starts, a store where its name is first written, a file at line 1) and
@@ -224,7 +224,12 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
      use-case and box ids, never paths. Use cases come from `.flowmap/use-cases.toml`; every path in it must stay
      inside the project.
    - Webview (`ui/`): Vite, React, React Flow, ELK in a worker. Each open box is laid out on its own, so long
-     chains wrap; edge labels are kept out of ELK (they stop wrapping) and placed apart by `placeLabels`.
+     chains wrap. One line per asker and answerer (`model/links.ts`), its card an inline ELK label (ELK leaves
+     room only for a label with text). A line that leaves an open box goes through a port on its border; each
+     piece is routed in its own box and `readLayout` joins them, so lines go round boxes. ELK fails on some
+     graphs that wrap and carry labels: those are laid out again without wrapping. `layout.test.ts` runs real ELK
+     and checks no line crosses a box and no card covers a box or another card. The SVG export takes the same
+     routes and cards (`export::Line`).
    - Types: `ui/src/bindings.ts` is generated from the Rust types with ts-rs (core feature `ts`). A test fails
      when it is stale; `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings` rewrites it. ts-rs, not tauri-specta:
      tauri-specta is still a release candidate, and the commands are few enough to wrap by hand (`ui/src/backend.ts`).

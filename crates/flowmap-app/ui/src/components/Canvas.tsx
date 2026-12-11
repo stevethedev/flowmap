@@ -1,14 +1,15 @@
 import { MarkerType, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
 import { useEffect } from "react";
-import { placeLabels, type Placed } from "../layout";
+import type { Placed, Route } from "../layout";
 import { groupBy } from "../model/boxes";
+import { linksOf } from "../model/links";
 import type { Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";
 import { BoxView, type BoxNode } from "./BoxView";
-import { ExchangeEdge, type XEdge } from "./ExchangeEdge";
+import { LinkEdge, type LinkEdgeType } from "./LinkEdge";
 
 const nodeTypes = { box: BoxView };
-const edgeTypes = { exchange: ExchangeEdge };
+const edgeTypes = { link: LinkEdge };
 
 /** React Flow's nodes for a layout: parents before children, as React Flow needs. */
 function nodesOf(view: View, placed: ReadonlyMap<string, Placed>): BoxNode[] {
@@ -37,40 +38,39 @@ function nodesOf(view: View, placed: ReadonlyMap<string, Placed>): BoxNode[] {
 export function Canvas({
   view,
   placed,
+  routes,
   onSelect,
   onMoveEnd,
 }: {
   view: View;
   placed: ReadonlyMap<string, Placed>;
+  /** By link key, from the same layout as `placed`. */
+  routes: ReadonlyMap<string, Route>;
   /** Stable across renders: the edges hold it. */
   onSelect: (s: Selection) => void;
   onMoveEnd: () => void;
 }): React.JSX.Element {
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<XEdge>([]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<LinkEdgeType>([]);
   useEffect(() => {
-    const labels = placeLabels(view, placed);
+    const onPick = (id: number): void => {
+      onSelect({ kind: "exchange", id });
+    };
     setNodes(nodesOf(view, placed));
     setEdges(
-      view.exchanges.map((x) => ({
-        id: `x${x.id}`,
-        source: x.asker,
-        target: x.answerer,
-        type: "exchange",
-        data: {
-          x,
-          at: labels.get(x.id),
-          onPick: (id: number): void => {
-            onSelect({ kind: "exchange", id });
-          },
-        },
+      linksOf(view).map((link) => ({
+        id: link.key,
+        source: link.asker,
+        target: link.answerer,
+        type: "link",
+        data: { link, route: routes.get(link.key), onPick },
         markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
       })),
     );
-  }, [view, placed, setNodes, setEdges, onSelect]);
+  }, [view, placed, routes, setNodes, setEdges, onSelect]);
 
   return (
-    <ReactFlow<BoxNode, XEdge>
+    <ReactFlow<BoxNode, LinkEdgeType>
       nodes={nodes}
       edges={edges}
       onNodesChange={onNodesChange}
@@ -84,7 +84,8 @@ export function Canvas({
         onSelect({ kind: "box", id: n.id });
       }}
       onEdgeClick={(_, e) => {
-        if (e.data) onSelect({ kind: "exchange", id: e.data.x.id });
+        // The line selects its first exchange; each row of its card selects its own.
+        if (e.data) onSelect({ kind: "exchange", id: e.data.link.exchanges[0].id });
       }}
       onPaneClick={() => {
         onSelect(null);

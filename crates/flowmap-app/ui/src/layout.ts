@@ -1,24 +1,13 @@
 // Layered layout with nested boxes (design: Web worker). ELK runs in its own worker so a
 // large view never blocks the window.
-import ELK, { type ElkExtendedEdge, type ElkNode } from "elkjs/lib/elk-api.js";
+import ELK, { type ElkExtendedEdge, type ElkNode, type ElkPort } from "elkjs/lib/elk-api.js";
 import workerUrl from "elkjs/lib/elk-worker.min.js?url";
 import { groupBy } from "./model/boxes";
+import { cardSize, linksOf, type Point } from "./model/links";
+import { fmtSet } from "./model/text";
 import type { Exchange, Note, View, VisibleBox } from "./types";
 
-// Made on the first layout: ELK starts its worker when constructed, and the pure helpers
-// below are also used where there is no worker (the tests).
-let elk: InstanceType<typeof ELK> | undefined;
 const ROOT = "__root";
-
-export const EMPTY = "∅";
-
-/** `{a, b, c, +4}`: at most `max` items, then how many more. */
-export function fmtSet(items: readonly string[], max = 3): string {
-  if (items.length === 0) return EMPTY;
-  const shown = items.slice(0, max);
-  const more = items.length - shown.length;
-  return `{${shown.join(", ")}${more > 0 ? `, +${more}` : ""}}`;
-}
 
 export function noteText(n: Note): string {
   const base = `${n.verb} ${fmtSet(n.data)}`;
@@ -61,21 +50,26 @@ export function leafSize(b: VisibleBox, notes: readonly Note[], gaps: number): {
   return { w, h };
 }
 
-export function edgeLabel(given: readonly string[], got: readonly string[]): [string, string] {
-  return [`Exchange ${fmtSet(given)}`, `For ${fmtSet(got)}`];
+export interface Placed {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
-/** `when …`, cut to fit a label. */
-export function whenLabel(when: string | null): string | null {
-  if (!when) return null;
-  return when.length > 40 ? `when ${when.slice(0, 39)}…` : `when ${when}`;
+/** A line's way from asker to answerer, around the boxes between, and where its card sits. */
+export interface Route {
+  readonly points: readonly Point[];
+  /** The card's top-left corner and size; null when no card was placed. */
+  readonly card: Readonly<Placed> | null;
 }
 
-const LABEL_MAX = 300;
-const LABEL_H = 34;
-
-export function labelWidth(l1: string, l2: string): number {
-  return Math.min(LABEL_MAX, Math.ceil(Math.max(l1.length, l2.length) * 6.7) + 16);
+export interface Layout {
+  /** Every visible box, relative to the open box that holds it. */
+  readonly boxes: ReadonlyMap<string, Placed>;
+  /** By link key, in absolute coordinates. */
+  readonly routes: ReadonlyMap<string, Route>;
 }
 
 /** Absolute positions of every visible box. */
@@ -95,70 +89,49 @@ export function absolute(view: View, placed: ReadonlyMap<string, Placed>): Map<s
   return out;
 }
 
+/** One part of a line, laid out inside one open box (or the diagram), in the order the line runs. */
+interface Piece {
+  readonly edge: string;
+  readonly container: string;
+}
+
+/** The graph ELK lays out, and for each link the pieces its route is made of. */
+export interface Graph {
+  readonly graph: ElkNode;
+  readonly pieces: ReadonlyMap<string, readonly Piece[]>;
+}
+
+const LAYERED = {
+  "elk.algorithm": "layered",
+  "elk.direction": "RIGHT",
+  "elk.edgeRouting": "ORTHOGONAL",
+  "elk.spacing.nodeNode": "36",
+  "elk.layered.spacing.nodeNodeBetweenLayers": "48",
+  "elk.spacing.edgeNode": "16",
+  "elk.layered.spacing.edgeNodeBetweenLayers": "16",
+  "elk.spacing.edgeEdge": "12",
+  "elk.spacing.edgeLabel": "4",
+  "elk.edgeLabels.placement": "CENTER",
+  "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
+  // A box sits level with the middle of what it exchanges with: lines a quarter shorter
+  // than the default on the webview's own views, for a few more bends.
+  "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
+  "elk.layered.nodePlacement.bk.fixedAlignment": "BALANCED",
+  "elk.aspectRatio": "1.6",
+};
+// Long chains wrap into rows, so a view fits a window instead of one long strip.
+const WRAPPING = { "elk.layered.wrapping.strategy": "MULTI_EDGE" };
+
 /**
- * Where each exchange's label sits: at the middle of its line, moved down just enough
- * not to cover a label already placed. Returns centres, in absolute coordinates.
+ * Each open box is laid out on its own, so long chains can wrap inside it. A line that
+ * leaves an open box goes through a port on its border: ELK routes each piece inside its
+ * own box, around the boxes there, and the pieces join at the ports. Its card is ELK's
+ * label on the piece in the box that holds both ends, so ELK leaves room for it.
  */
-export function placeLabels(view: View, placed: ReadonlyMap<string, Placed>): Map<number, { x: number; y: number }> {
-  const abs = absolute(view, placed);
-  const want = view.exchanges
-    .map((x) => {
-      const s = abs.get(x.asker);
-      const t = abs.get(x.answerer);
-      if (!s || !t) return null;
-      const [l1, l2] = edgeLabel(x.given, x.got);
-      const l3 = whenLabel(x.when) ?? "";
-      return {
-        id: x.id,
-        x: (s.x + s.w + t.x) / 2,
-        y: (s.y + s.h / 2 + t.y + t.h / 2) / 2,
-        w: Math.max(labelWidth(l1, l2), labelWidth(l3, "")),
-        h: l3 ? LABEL_H + 14 : LABEL_H,
-      };
-    })
-    .filter((w) => w !== null)
-    .sort((a, b) => a.y - b.y || a.x - b.x || a.id - b.id);
-  const done: { x: number; y: number; w: number; h: number }[] = [];
-  const out = new Map<number, { x: number; y: number }>();
-  for (const l of want) {
-    let y = l.y;
-    for (let moved = true; moved;) {
-      moved = false;
-      for (const d of done) {
-        if (Math.abs(d.x - l.x) < (d.w + l.w) / 2 + 4 && Math.abs(d.y - y) < (d.h + l.h) / 2 + 4) {
-          // Only when that lowers it: after a move, rounding can leave the label still
-          // touching the one it cleared, and moving it to the same place again never ends.
-          const below = d.y + (d.h + l.h) / 2 + 4;
-          if (below > y) {
-            y = below;
-            moved = true;
-          }
-        }
-      }
-    }
-    done.push({ x: l.x, y, w: l.w, h: l.h });
-    out.set(l.id, { x: l.x, y });
-  }
-  return out;
-}
-
-export interface Placed {
-  id: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-/** Positions for every visible box, each relative to the open box that holds it. */
-export async function layout(view: View): Promise<Map<string, Placed>> {
+export function elkGraph(view: View, wrap: boolean): Graph {
   const byParent = groupBy(view.boxes, (b) => b.parent);
   const notesOf = groupBy(view.notes, (n) => n.box);
   const gapsOf = groupBy(view.gaps, (g) => g.box);
-
-  // Each open box is laid out on its own, so long chains can wrap inside it. An exchange
-  // between boxes in different open boxes is laid out as an edge between the two boxes
-  // that hold them side by side; React Flow still draws it end to end.
   const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
   const ancestry = (id: string): string[] => {
     const out: string[] = [];
@@ -166,40 +139,58 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
     return out;
   };
   const edgesIn = new Map<string, ElkExtendedEdge[]>();
-  const seen = new Set<string>();
-  // Labels are not given to ELK (they stop it wrapping); the gap between layers leaves
-  // room for the widest one instead, and placeLabels keeps them apart.
-  const labelRoom = new Map<string, number>();
-  for (const x of view.exchanges) {
-    const a = ancestry(x.asker);
-    const b = ancestry(x.answerer);
+  const portsOf = new Map<string, ElkPort[]>();
+  const addEdge = (container: string, e: ElkExtendedEdge): void => {
+    edgesIn.set(container, [...(edgesIn.get(container) ?? []), e]);
+  };
+  const addPort = (box: string, id: string, side: "EAST" | "WEST"): void => {
+    portsOf.set(box, [...(portsOf.get(box) ?? []), { id, width: 1, height: 1, layoutOptions: { "elk.port.side": side } }]);
+  };
+  const pieces = new Map<string, Piece[]>();
+  linksOf(view).forEach((link, n) => {
+    const a = ancestry(link.asker);
+    const b = ancestry(link.answerer);
     let i = 0;
     while (i < a.length && i < b.length && a[i] === b[i]) i++;
-    if (i >= a.length || i >= b.length) continue;
-    const container = i === 0 ? ROOT : a[i - 1];
-    const key = `${container} ${a[i]} ${b[i]}`;
-    const [l1, l2] = edgeLabel(x.given, x.got);
-    const w = labelWidth(l1, l2);
-    labelRoom.set(container, Math.max(labelRoom.get(container) ?? 0, w));
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const list = edgesIn.get(container) ?? [];
-    list.push({ id: `x${x.id}`, sources: [a[i]], targets: [b[i]] });
-    edgesIn.set(container, list);
-  }
-  const wrapping = {
-    "elk.algorithm": "layered",
-    "elk.direction": "RIGHT",
-    "elk.spacing.nodeNode": "36",
-    "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
-    // Long chains wrap into rows, so a view fits a window instead of one long strip.
-    "elk.layered.wrapping.strategy": "MULTI_EDGE",
-    "elk.aspectRatio": "1.6",
-  };
-
-  const between = (container: string): Record<string, string> => ({
-    "elk.layered.spacing.nodeNodeBetweenLayers": String(Math.min(LABEL_MAX, (labelRoom.get(container) ?? 40) + 40)),
+    // One end holds the other (or both are one box): there is nothing between them to route.
+    if (i >= a.length || i >= b.length) return;
+    const id = `l${n}`;
+    const out: Piece[] = [];
+    // Up from the asker to the box beside the answerer's side, through each open box's east border.
+    let from = link.asker;
+    for (let j = a.length - 1; j > i; j--) {
+      const c = a[j - 1];
+      const port = `${id}:out:${c}`;
+      addPort(c, port, "EAST");
+      addEdge(c, { id: `${id}:${c}`, sources: [from], targets: [port] });
+      out.push({ edge: `${id}:${c}`, container: c });
+      from = port;
+    }
+    // Down to the answerer, through each open box's west border.
+    const down: Piece[] = [];
+    let to = link.answerer;
+    for (let j = b.length - 1; j > i; j--) {
+      const c = b[j - 1];
+      const port = `${id}:in:${c}`;
+      addPort(c, port, "WEST");
+      addEdge(c, { id: `${id}:in:${c}`, sources: [port], targets: [to] });
+      down.unshift({ edge: `${id}:in:${c}`, container: c });
+      to = port;
+    }
+    const top = i === 0 ? ROOT : a[i - 1];
+    const card = cardSize(link);
+    // ELK leaves room for a label only when it has text; the text itself is never drawn.
+    // Inline: the line runs into the card and out, where beside it a card between two lines
+    // could belong to either.
+    addEdge(top, {
+      id: `${id}:${top}`,
+      sources: [from],
+      targets: [to],
+      labels: [{ id: `${id}:card`, text: link.key, width: card.w, height: card.h, layoutOptions: { "elk.edgeLabels.inline": "true" } }],
+    });
+    pieces.set(link.key, [...out, { edge: `${id}:${top}`, container: top }, ...down]);
   });
+  const options = wrap ? { ...LAYERED, ...WRAPPING } : LAYERED;
 
   // Sorted by id so every teammate sees the same diagram (design: Determinism).
   const build = (b: VisibleBox): ElkNode => {
@@ -208,12 +199,13 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
       return {
         id: b.id,
         layoutOptions: {
-          ...wrapping,
-          ...between(b.id),
+          ...options,
+          "elk.portConstraints": "FIXED_SIDE",
           "elk.padding": `[top=${HEADER + 12},left=20,bottom=20,right=20]`,
           "elk.nodeSize.constraints": "MINIMUM_SIZE",
           "elk.nodeSize.minimum": `(${width(b.label.length, TEXT) + 80}, 80)`,
         },
+        ports: portsOf.get(b.id) ?? [],
         children: kids.map(build),
         edges: edgesIn.get(b.id) ?? [],
       };
@@ -229,21 +221,73 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
   });
   const graph: ElkNode = {
     id: ROOT,
-    layoutOptions: { ...wrapping, ...between(ROOT), "elk.hierarchyHandling": "SEPARATE_CHILDREN" },
+    layoutOptions: { ...options, "elk.hierarchyHandling": "SEPARATE_CHILDREN" },
     children: tops.map(build),
     edges: edgesIn.get(ROOT) ?? [],
   };
-  elk ??= new ELK({ workerUrl });
-  const out = await elk.layout(graph);
-  const placed = new Map<string, Placed>();
-  const walk = (n: ElkNode): void => {
+  return { graph, pieces };
+}
+
+/** Boxes and routes from ELK's answer: each piece's points moved out of its box, joined end to end. */
+export function readLayout(out: ElkNode, pieces: ReadonlyMap<string, readonly Piece[]>): Layout {
+  const boxes = new Map<string, Placed>();
+  const origin = new Map<string, Point>([[ROOT, { x: 0, y: 0 }]]);
+  const edges = new Map<string, ElkExtendedEdge>();
+  const walk = (n: ElkNode, ox: number, oy: number): void => {
+    for (const e of n.edges ?? []) edges.set(e.id, e);
     for (const c of n.children ?? []) {
-      placed.set(c.id, { id: c.id, x: c.x ?? 0, y: c.y ?? 0, w: c.width ?? 0, h: c.height ?? 0 });
-      walk(c);
+      boxes.set(c.id, { id: c.id, x: c.x ?? 0, y: c.y ?? 0, w: c.width ?? 0, h: c.height ?? 0 });
+      const x = ox + (c.x ?? 0);
+      const y = oy + (c.y ?? 0);
+      origin.set(c.id, { x, y });
+      walk(c, x, y);
     }
   };
-  walk(out);
-  return placed;
+  walk(out, 0, 0);
+  const routes = new Map<string, Route>();
+  for (const [key, parts] of pieces) {
+    const points: Point[] = [];
+    let card: Placed | null = null;
+    for (const { edge, container } of parts) {
+      const e = edges.get(edge);
+      const o = origin.get(container);
+      const s = e?.sections?.[0];
+      if (!e || !o || !s) continue;
+      for (const p of [s.startPoint, ...(s.bendPoints ?? []), s.endPoint]) {
+        const q = { x: p.x + o.x, y: p.y + o.y };
+        const last = points.at(-1);
+        // Where two pieces join at a port, the point is there twice.
+        if (!last || Math.hypot(last.x - q.x, last.y - q.y) > 1.5) points.push(q);
+      }
+      const l = e.labels?.[0];
+      if (l) card = { id: key, x: (l.x ?? 0) + o.x, y: (l.y ?? 0) + o.y, w: l.width ?? 0, h: l.height ?? 0 };
+    }
+    if (points.length >= 2) routes.set(key, { points, card });
+  }
+  return { boxes, routes };
+}
+
+/** What lays a graph out: ELK in a worker in the app, ELK in the test's own thread in tests. */
+export interface Engine {
+  layout(graph: ElkNode): Promise<ElkNode>;
+}
+
+// Made on the first layout: ELK starts its worker when constructed.
+let worker: Engine | undefined;
+
+/**
+ * Positions for every box and a route for every line. ELK fails on some graphs when long
+ * chains wrap and lines carry labels; those are laid out again without wrapping.
+ */
+export async function layout(view: View, engine?: Engine): Promise<Layout> {
+  const elk = engine ?? (worker ??= new ELK({ workerUrl }));
+  const wrapped = elkGraph(view, true);
+  try {
+    return readLayout(await elk.layout(wrapped.graph), wrapped.pieces);
+  } catch {
+    const flat = elkGraph(view, false);
+    return readLayout(await elk.layout(flat.graph), flat.pieces);
+  }
 }
 
 /** What changed between two views of the same open boxes, for the pulse after a save. */

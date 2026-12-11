@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { BoxKind, ExchangeChange } from "../types";
 import { boxFacts, countsFunctions, crumbs, groupBy, kindOfId } from "./boxes";
 import { MAX_FOCUS, MIN_READABLE, focusRect, shotOf } from "./camera";
+import { CARD, cardSize, linkKey, linksOf, roundedPath, rowLines } from "./links";
 import { outlineKey, outlineRows } from "./outline";
 import { asCamera, asSelection, parseJson } from "./saved";
 import { searchBoxes } from "./search";
@@ -285,5 +286,77 @@ describe("camera", () => {
   it("shows the left of something too big at half size", () => {
     const shot = shotOf({ x: 40, y: 0, width: 5000, height: 400 }, stage, false);
     expect(shot).toEqual({ camera: { x: -(40 - 16) * MIN_READABLE, y: -(200 - 400 / MIN_READABLE) * MIN_READABLE, zoom: MIN_READABLE } });
+  });
+});
+
+describe("links", () => {
+  it("draws every exchange one box asks another as one line, in the view's order", () => {
+    const v = view({
+      exchanges: [exchange(0, "a", "b"), exchange(1, "b", "a"), exchange(2, "a", "b", { given: ["x"] }), exchange(3, "a", "c")],
+    });
+    const links = linksOf(v);
+    expect(links.map((l) => [l.asker, l.answerer, l.exchanges.map((x) => x.id)])).toEqual([
+      ["a", "b", [0, 2]],
+      ["a", "c", [3]],
+      ["b", "a", [1]],
+    ]);
+  });
+
+  it("keeps two boxes apart however their ids read together", () => {
+    expect(linkKey("a b", "c")).not.toBe(linkKey("a", "b c"));
+  });
+
+  it("writes a row as what is given, what comes back, and when", () => {
+    expect(rowLines(exchange(0, "a", "b", { given: ["id"] }))).toEqual(["Exchange {id}", "For ∅"]);
+    expect(rowLines(exchange(0, "a", "b", { when: "ready" }))).toEqual(["Exchange ∅", "For ∅", "when ready"]);
+  });
+
+  it("sizes a card by its longest line and one row per exchange", () => {
+    const [one] = linksOf(view({ exchanges: [exchange(0, "a", "b", { given: ["abc"] })] }));
+    const [two] = linksOf(view({ exchanges: [exchange(0, "a", "b", { given: ["abc"] }), exchange(1, "a", "b", { when: "ready" })] }));
+    const row = 2 * CARD.line + CARD.padY;
+    expect(cardSize(one)).toEqual({ w: Math.ceil("Exchange {abc}".length * CARD.char) + 2 * CARD.padX + 2, h: row + 2 });
+    // The second row has a third line, and a 1px rule above it.
+    expect(cardSize(two).h).toBe(row + (3 * CARD.line + CARD.padY) + 1 + 2);
+  });
+
+  it("is never wider than a card draws", () => {
+    const [l] = linksOf(view({ exchanges: [exchange(0, "a", "b", { given: ["x".repeat(500)] })] }));
+    expect(cardSize(l).w).toBe(CARD.maxW);
+  });
+});
+
+describe("roundedPath", () => {
+  it("draws nothing without points, and a straight line between two", () => {
+    expect(roundedPath([])).toBe("");
+    expect(
+      roundedPath([
+        { x: 0, y: 0 },
+        { x: 10, y: 0 },
+      ]),
+    ).toBe("M0,0 L10,0");
+  });
+
+  it("rounds a corner, by no more than half of the shorter side", () => {
+    expect(
+      roundedPath(
+        [
+          { x: 0, y: 0 },
+          { x: 100, y: 0 },
+          { x: 100, y: 100 },
+        ],
+        8,
+      ),
+    ).toBe("M0,0 L92,0 Q100,0 100,8 L100,100");
+    expect(
+      roundedPath(
+        [
+          { x: 0, y: 0 },
+          { x: 100, y: 0 },
+          { x: 100, y: 6 },
+        ],
+        8,
+      ),
+    ).toBe("M0,0 L97,0 Q100,0 100,3 L100,6");
   });
 });

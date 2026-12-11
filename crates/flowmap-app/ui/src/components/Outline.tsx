@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { fmtSet } from "../layout";
+import { fmtSet } from "../model/text";
 import { outlineKey, outlineRows, type Row } from "../model/outline";
 import type { Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";

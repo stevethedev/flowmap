@@ -9,7 +9,7 @@ export type {
   Commit,
   Comparison,
   Hit,
-  LabelAt,
+  Line,
   Note,
   Opened,
   Path as DatumPath,

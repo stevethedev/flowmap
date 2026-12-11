@@ -155,7 +155,7 @@ main {
   text-overflow: ellipsis;
 }
 
-/* Exchanges: the line, its label, and a dashed tie when the label moved off its line. */
+/* Exchanges: one line per pair of boxes, routed around the boxes between, and its card. */
 .xedge {
   stroke: var(--edge) !important;
   stroke-width: 1.4;
@@ -179,50 +179,80 @@ main {
 .xedge.is-cond {
   stroke-dasharray: 6 4;
 }
-.xtie {
-  fill: none;
-  stroke: var(--edge);
-  stroke-width: 1;
-  stroke-dasharray: 2 3;
+/*
+ * The card: one row per exchange. Sizes match CARD in model/links.ts, which ELK leaves room
+ * for: 11px monospace, 14px lines, rows padded 3px top and bottom and 6px at the sides,
+ * a 1px rule between rows and a 1px border. Cards sit above every line (React Flow raises
+ * the lines inside an open box above it) and never on a box, so nothing covers them.
+ */
+.react-flow__edgelabel-renderer {
+  z-index: 2000;
 }
-.xtie.m-faded {
-  opacity: 0.25;
-}
-.xlabel {
+.xcard {
   position: absolute;
+  top: 0;
+  left: 0;
   pointer-events: all;
-  display: grid;
-  text-align: left;
-  font-family: var(--mono);
-  font-size: var(--text-xs);
-  line-height: 1.3;
-  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  max-width: 300px;
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  padding: 2px 6px;
+  overflow: hidden;
+}
+.xcard.m-path {
+  border-color: var(--ink);
+}
+.xcard.m-datum {
+  border-color: var(--red);
+}
+.xcard.m-faded {
+  opacity: 0.3;
+}
+.xrow {
+  display: grid;
+  margin: 0;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 14px;
+  color: var(--ink);
   cursor: pointer;
-  max-width: 300px;
+}
+.xrow + .xrow {
+  border-top: 1px solid var(--line);
+}
+.xrow > span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.xlabel.m-datum {
+.xrow:hover {
+  background: var(--soft);
+}
+.xrow:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+.xrow.m-datum {
   color: var(--red);
-  border-color: var(--red);
 }
-.xlabel.m-path {
+.xrow.m-path {
   font-weight: 700;
-  border-color: var(--ink);
 }
-.xlabel.m-faded {
-  opacity: 0.3;
+.xrow.m-faded {
+  opacity: 0.45;
 }
-.xlabel.is-selected {
-  border-color: var(--ink);
-  box-shadow: 0 0 0 1.5px var(--ink);
+.xrow.is-selected {
+  box-shadow: inset 3px 0 0 var(--ink);
+  background: var(--soft);
 }
-.xlabel .when {
+.xrow .when {
   color: var(--mute);
   font-style: italic;
 }
@@ -261,13 +291,13 @@ main {
 .xedge.is-changed {
   animation: pulse-line 3.5s ease-out 1;
 }
-.xlabel.is-changed {
+.xrow.is-changed {
   animation: pulse-label 3.5s ease-out 1;
 }
 @media (prefers-reduced-motion: reduce) {
   .box.is-changed,
   .xedge.is-changed,
-  .xlabel.is-changed {
+  .xrow.is-changed {
     animation: none;
     outline: 2px solid var(--red);
   }
@@ -299,13 +329,12 @@ main {
 .box.since-inside {
   box-shadow: 0 0 0 3px var(--amber);
 }
-.xlabel.since-added {
-  border-color: var(--add);
-  border-width: 2px;
+/* Inset, so a marked row keeps the size ELK left room for. */
+.xrow.since-added {
+  box-shadow: inset 3px 0 0 var(--add);
 }
-.xlabel.since-changed {
-  border-color: var(--amber);
-  border-width: 2px;
+.xrow.since-changed {
+  box-shadow: inset 3px 0 0 var(--amber);
 }
 .xedge.since-added {
   stroke: var(--add);
@@ -313,15 +342,15 @@ main {
 .xedge.since-changed {
   stroke: var(--amber);
 }
-.xlabel .since-was {
+.xrow .since-was {
   display: block;
   color: var(--mute);
   font-size: var(--text-xs);
   text-decoration: line-through;
 }
-.xlabel .since-badge {
+.xrow .since-badge {
   margin: 0 0 2px;
-  align-self: flex-start;
+  justify-self: start;
 }
 
 /* The outline: the same diagram as a tree for the keyboard and screen readers. */

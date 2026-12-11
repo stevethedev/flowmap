@@ -7,7 +7,7 @@
 
 use crate::view::{BoxKind, Exchange, Note, View, VisibleBox};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
 /// At most this many annotations per box, as the diagram draws them.
@@ -174,13 +174,32 @@ pub struct Placed {
     pub h: f64,
 }
 
-/// The centre of an exchange's label, in absolute diagram coordinates.
-#[derive(Clone, Debug, Deserialize)]
+/// A point on a line, in absolute diagram coordinates.
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct LabelAt {
-    pub id: usize,
+pub struct Point {
     pub x: f64,
     pub y: f64,
+}
+
+/// A card's top-left corner and size, in absolute diagram coordinates.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// One line as the webview drew it: the exchanges between one asker and one answerer (by
+/// id, in the card's row order), the way it runs, and where its card sits.
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Line {
+    pub exchanges: Vec<usize>,
+    pub points: Vec<Point>,
+    pub card: Option<Rect>,
 }
 
 fn xml(s: &str) -> String {
@@ -219,17 +238,27 @@ fn num(f: f64) -> String {
     if f.is_finite() { format!("{f:.1}") } else { "0".into() }
 }
 
-/// The view as the webview laid it out: boxes where it drew them, exchanges as curves
-/// from asker to answerer, labels where it placed them. Text only, no fonts embedded.
+/// The view as the webview laid it out, as text with no fonts embedded.
+///
+/// Boxes are where it drew them, and each line runs along its route with its card of
+/// exchanges where the webview placed it. An exchange on no line draws as a curve from
+/// asker to answerer.
 ///
 /// # Errors
 ///
 /// `fmt::Error` from writing the text, which writing to a `String` never gives.
 #[expect(clippy::too_many_lines, reason = "draws the SVG's parts in paint order: frame, lines, boxes, labels")]
 #[expect(clippy::many_single_char_names, reason = "x, y, w and h are coordinates and sizes, as in the drawing")]
-pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> Result<String, fmt::Error> {
+pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Error> {
     let at: BTreeMap<&str, &Placed> = boxes.iter().map(|p| (p.id.as_str(), p)).collect();
-    let label_at: BTreeMap<usize, &LabelAt> = labels.iter().map(|l| (l.id, l)).collect();
+    let by_id: BTreeMap<usize, &Exchange> = v.exchanges.iter().map(|x| (x.id, x)).collect();
+    let drawn: BTreeSet<usize> = lines.iter().flat_map(|l| l.exchanges.iter().copied()).collect();
+    let alone: Vec<Line> = v
+        .exchanges
+        .iter()
+        .filter(|x| !drawn.contains(&x.id))
+        .map(|x| Line { exchanges: vec![x.id], points: Vec::new(), card: None })
+        .collect();
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for p in at.values() {
         x0 = x0.min(p.x);
@@ -237,11 +266,19 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> Result<String, fmt
         x1 = x1.max(p.x + p.w);
         y1 = y1.max(p.y + p.h);
     }
-    for l in labels {
-        x0 = x0.min(l.x - 160.0);
-        x1 = x1.max(l.x + 160.0);
-        y0 = y0.min(l.y - 30.0);
-        y1 = y1.max(l.y + 30.0);
+    for l in lines {
+        for p in l.points.iter().filter(|p| p.x.is_finite() && p.y.is_finite()) {
+            x0 = x0.min(p.x);
+            x1 = x1.max(p.x);
+            y0 = y0.min(p.y);
+            y1 = y1.max(p.y);
+        }
+        if let Some(c) = l.card.filter(|c| [c.x, c.y, c.w, c.h].iter().all(|n| n.is_finite())) {
+            x0 = x0.min(c.x);
+            x1 = x1.max(c.x + c.w);
+            y0 = y0.min(c.y);
+            y1 = y1.max(c.y + c.h);
+        }
     }
     if x0 > x1 {
         (x0, y0, x1, y1) = (0.0, 0.0, 100.0, 100.0);
@@ -289,35 +326,71 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> Result<String, fmt
             xml(&b.label)
         )?;
     }
-    let mut placed_labels: Vec<(f64, f64, Vec<String>)> = Vec::new();
-    for x in &v.exchanges {
-        let (Some(s), Some(t)) = (at.get(x.asker.as_str()), at.get(x.answerer.as_str())) else {
+    // Each line along its route, or a curve end to end; its card's rows, to draw after the boxes.
+    let mut cards: Vec<(Rect, Vec<Vec<String>>)> = Vec::new();
+    for l in lines.iter().chain(&alone) {
+        let xs: Vec<&Exchange> = l.exchanges.iter().filter_map(|id| by_id.get(id).copied()).collect();
+        let Some(first) = xs.first() else {
             continue;
         };
-        let (sx, sy, tx, ty) = (s.x + s.w, s.y + s.h / 2.0, t.x, t.y + t.h / 2.0);
-        let bend = ((tx - sx).abs() / 2.0).max(40.0);
-        let dash = if x.when.is_some() { r#" stroke-dasharray="6 4""# } else { "" };
-        writeln!(
-            out,
-            r##"<path d="M{} {} C{} {} {} {} {} {}" fill="none" stroke="#7a7a7a" stroke-width="1.4"{dash} marker-end="url(#arrow)"/>"##,
-            num(sx),
-            num(sy),
-            num(sx + bend),
-            num(sy),
-            num(tx - bend),
-            num(ty),
-            num(tx),
-            num(ty)
-        )?;
-        let (lx, ly) = match label_at.get(&x.id) {
-            Some(l) if l.x.is_finite() && l.y.is_finite() => (l.x, l.y),
-            _ => (f64::midpoint(sx, tx), f64::midpoint(sy, ty)),
+        // Dashed only when every exchange on it is conditional (Rule 8.6).
+        let dash = if xs.iter().all(|x| x.when.is_some()) { r#" stroke-dasharray="6 4""# } else { "" };
+        let route: Vec<Point> = l.points.iter().copied().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
+        let (mx, my) = if let [start, .., end] = route.as_slice() {
+            let mut d = format!("M{} {}", num(start.x), num(start.y));
+            for p in route.iter().skip(1) {
+                write!(d, " L{} {}", num(p.x), num(p.y))?;
+            }
+            writeln!(
+                out,
+                r##"<path d="{d}" fill="none" stroke="#7a7a7a" stroke-width="1.4" stroke-linejoin="round"{dash} marker-end="url(#arrow)"/>"##
+            )?;
+            (f64::midpoint(start.x, end.x), f64::midpoint(start.y, end.y))
+        } else {
+            let (Some(s), Some(t)) = (at.get(first.asker.as_str()), at.get(first.answerer.as_str())) else {
+                continue;
+            };
+            let (sx, sy, tx, ty) = (s.x + s.w, s.y + s.h / 2.0, t.x, t.y + t.h / 2.0);
+            let bend = ((tx - sx).abs() / 2.0).max(40.0);
+            writeln!(
+                out,
+                r##"<path d="M{} {} C{} {} {} {} {} {}" fill="none" stroke="#7a7a7a" stroke-width="1.4"{dash} marker-end="url(#arrow)"/>"##,
+                num(sx),
+                num(sy),
+                num(sx + bend),
+                num(sy),
+                num(tx - bend),
+                num(ty),
+                num(tx),
+                num(ty)
+            )?;
+            (f64::midpoint(sx, tx), f64::midpoint(sy, ty))
         };
-        let mut lines = vec![format!("Exchange {}", fmt_set(&x.given, 3)), format!("For {}", fmt_set(&x.got, 3))];
-        if let Some(w) = &x.when {
-            lines.push(fit(&format!("when {w}"), 300.0, 6.6));
-        }
-        placed_labels.push((lx, ly, lines));
+        let rows: Vec<Vec<String>> = xs
+            .iter()
+            .map(|x| {
+                let mut r = vec![format!("Exchange {}", fmt_set(&x.given, 3)), format!("For {}", fmt_set(&x.got, 3))];
+                if let Some(w) = &x.when {
+                    r.push(fit(&format!("when {w}"), 300.0, 6.6));
+                }
+                r
+            })
+            .collect();
+        let card = match l.card {
+            Some(c) if [c.x, c.y, c.w, c.h].iter().all(|n| n.is_finite()) => c,
+            _ => {
+                #[expect(clippy::cast_precision_loss, reason = "a card's lines and their length: a few dozen at most")]
+                let (longest, count) = (
+                    rows.iter().flatten().map(|t| t.chars().count()).max().unwrap_or(0) as f64,
+                    rows.iter().map(Vec::len).sum::<usize>() as f64,
+                );
+                #[expect(clippy::cast_precision_loss, reason = "a card has a few rows")]
+                let h = count.mul_add(14.0, 6.0 * rows.len() as f64) + 2.0;
+                let w = longest.mul_add(6.7, 14.0).min(300.0);
+                Rect { x: mx - w / 2.0, y: my - h / 2.0, w, h }
+            }
+        };
+        cards.push((card, rows));
     }
     for b in v.boxes.iter().filter(|b| !b.open) {
         let Some(p) = at.get(b.id.as_str()) else {
@@ -387,29 +460,35 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> Result<String, fmt
             writeln!(out, r##"<text x="{}" y="{}" fill="#666666" font-size="12">+{more} more</text>"##, num(p.x + 14.0), num(ty))?;
         }
     }
-    for (lx, ly, lines) in placed_labels {
-        #[expect(clippy::cast_precision_loss, reason = "a label line's length, a few dozen characters")]
-        let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
-        let lw = (longest * 6.7 + 16.0).min(320.0);
-        #[expect(clippy::cast_precision_loss, reason = "a label has at most three lines")]
-        let lh = (lines.len() as f64).mul_add(14.3, 6.0);
+    // Cards last, over the lines, as the app draws them.
+    for (c, rows) in cards {
         writeln!(
             out,
             r##"<rect x="{}" y="{}" width="{}" height="{}" rx="4" fill="#ffffff" stroke="#d9d9d9"/>"##,
-            num(lx - lw / 2.0),
-            num(ly - lh / 2.0),
-            num(lw),
-            num(lh)
+            num(c.x),
+            num(c.y),
+            num(c.w),
+            num(c.h)
         )?;
-        for (i, l) in (0_u32..).zip(&lines) {
-            let fill = if i == 2 { "#666666" } else { "#111111" };
-            writeln!(
-                out,
-                r#"<text x="{}" y="{}" fill="{fill}" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">{}</text>"#,
-                num(lx - lw / 2.0 + 8.0),
-                num(f64::from(i).mul_add(14.3, ly - lh / 2.0 + 14.0)),
-                xml(&fit(l, 304.0, 6.7))
-            )?;
+        let mut top = c.y + 1.0;
+        for (n, row) in rows.iter().enumerate() {
+            if n > 0 {
+                writeln!(out, r##"<path d="M{} {} H{}" stroke="#d9d9d9"/>"##, num(c.x), num(top), num(c.x + c.w))?;
+                top += 1.0;
+            }
+            for (i, t) in (0_u32..).zip(row) {
+                let fill = if i == 2 { "#666666" } else { "#111111" };
+                writeln!(
+                    out,
+                    r#"<text x="{}" y="{}" fill="{fill}" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">{}</text>"#,
+                    num(c.x + 7.0),
+                    num(f64::from(i).mul_add(14.0, top + 14.0)),
+                    xml(&fit(t, (c.w - 14.0).max(28.0), 6.7))
+                )?;
+            }
+            #[expect(clippy::cast_precision_loss, reason = "a row has at most three lines")]
+            let h = (row.len() as f64).mul_add(14.0, 6.0);
+            top += h;
         }
     }
     out.push_str("</svg>\n");
@@ -496,10 +575,36 @@ mod tests {
         let v = hostile_view();
         let boxes: Vec<Placed> =
             (0_u32..).zip(&v.boxes).map(|(i, b)| Placed { id: b.id.clone(), x: f64::from(i) * 200.0, y: 0.0, w: 180.0, h: 90.0 }).collect();
-        let s = svg(&v, &boxes, &[LabelAt { id: 1, x: 100.0, y: f64::NAN }]).unwrap();
+        let line = Line { exchanges: vec![1], points: vec![Point { x: 100.0, y: f64::NAN }, Point { x: 300.0, y: 20.0 }], card: None };
+        let s = svg(&v, &boxes, &[line]).unwrap();
         for bad in ["<script", "<foreignObject", "<iframe", "<img", "href=", "NaN", "<a "] {
             assert!(!s.contains(bad), "{bad} in svg");
         }
         assert!(s.starts_with("<svg ") && s.ends_with("</svg>\n"));
+    }
+
+    #[test]
+    fn svg_draws_a_line_along_its_route_with_a_row_per_exchange() {
+        let v = hostile_view();
+        let boxes: Vec<Placed> =
+            (0_u32..).zip(&v.boxes).map(|(i, b)| Placed { id: b.id.clone(), x: f64::from(i) * 200.0, y: 0.0, w: 180.0, h: 90.0 }).collect();
+        let line = Line {
+            exchanges: vec![1, 2],
+            points: vec![
+                Point { x: 180.0, y: 45.0 },
+                Point { x: 190.0, y: 45.0 },
+                Point { x: 190.0, y: 120.0 },
+                Point { x: 400.0, y: 120.0 },
+            ],
+            card: Some(Rect { x: 250.0, y: 100.0, w: 200.0, h: 90.0 }),
+        };
+        let s = svg(&v, &boxes, &[line]).unwrap();
+        assert!(s.contains(r#"d="M180.0 45.0 L190.0 45.0 L190.0 120.0 L400.0 120.0""#), "the route: {s}");
+        assert!(s.contains(r#"<rect x="250.0" y="100.0" width="200.0" height="90.0""#), "the card");
+        // Two rows on the one card, with a rule between them.
+        assert_eq!(s.matches(r#"<path d="M250.0 "#).count(), 1);
+        // Exchanges 3 to 5 are on no line: each is still drawn, as its own curve.
+        assert_eq!(s.matches("marker-end=").count(), 4);
+        assert_eq!(s.matches(r#"stroke-linejoin="round""#).count(), 1);
     }
 }

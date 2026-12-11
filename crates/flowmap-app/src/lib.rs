@@ -567,7 +567,9 @@ mod bindings {
             flowmap_core::diagnostics::Stage::decl(&cfg),
             SavedView::decl(&cfg),
             flowmap_core::export::Placed::decl(&cfg),
-            flowmap_core::export::LabelAt::decl(&cfg),
+            flowmap_core::export::Point::decl(&cfg),
+            flowmap_core::export::Rect::decl(&cfg),
+            flowmap_core::export::Line::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`.\n\
