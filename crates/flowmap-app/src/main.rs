@@ -1,6 +1,6 @@
 // No console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() {
-    flowmap_app::run();
+fn main() -> tauri::Result<()> {
+    flowmap_app::run()
 }

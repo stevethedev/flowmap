@@ -40,6 +40,9 @@ redundant_pub_crate = "allow"
 dbg_macro = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
+# restriction: a panic in app code is a bug; failures are errors or gaps
+unwrap_used = "warn"
+expect_used = "warn"
 
 # The analyzer is slow unoptimized (about 5x on a 3,000-file repo), and `tauri dev`
 # builds debug: optimize it and its dependencies even there. The app shell stays quick to

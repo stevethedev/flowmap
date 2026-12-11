@@ -4324,7 +4324,7 @@ impl Model {
     /// # Panics
     ///
     /// If the model's data and exchanges do not refer to each other consistently, which `run`
-    /// ensures.
+    /// ensures, or if a line it writes is not in the trace format (an analyzer bug).
     #[expect(clippy::too_many_lines, reason = "the trace's sections share one lineage and one fold")]
     pub fn trace(&self, fold: Fold<'_>) -> Trace {
         type Merged = BTreeMap<(String, String, Option<String>, (usize, u32)), (BTreeSet<D>, BTreeSet<D>)>;
@@ -4497,7 +4497,9 @@ impl Model {
             self.gaps.iter().chain(&self.balance(&kept)).map(|(b, rest)| format!("gap {} : {rest}", c(b))).collect();
         lines.extend(gaps);
         let text = lines.join("\n");
-        Trace::parse(&text).expect("analyzer wrote an invalid trace line").canonical()
+        #[expect(clippy::expect_used, reason = "each line above is written in the trace format; a failure is an analyzer bug")]
+        let trace = Trace::parse(&text).expect("analyzer wrote an invalid trace line");
+        trace.canonical()
     }
 }
 

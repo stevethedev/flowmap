@@ -4,6 +4,8 @@
 //! is not vendored: set `FLOWMAP_EXCALIDRAW` to a checkout of excalidraw (commit 4372494d,
 //! dependencies installed with `pnpm install --ignore-scripts`). Unset, the test skips.
 
+#![expect(clippy::expect_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
 use std::fs;
 use std::path::{Path, PathBuf};

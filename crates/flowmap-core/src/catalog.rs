@@ -100,6 +100,7 @@ impl Catalog {
     /// # Panics
     ///
     /// If the catalog built into the analyzer does not parse, which its tests rule out.
+    #[expect(clippy::expect_used, reason = "the built-in catalog is a constant, and its tests parse it")]
     #[must_use]
     pub fn builtin() -> Self {
         Self::parse(BUILTIN).expect("the built-in catalog parses")

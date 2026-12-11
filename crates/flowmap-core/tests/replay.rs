@@ -6,6 +6,8 @@
 //! `FLOWMAP_REPLAY=<dir>`. `FLOWMAP_REPLAY_EVERY=1` also compares after every commit.
 //! The run changes `<dir>/base`; prepare again to replay again.
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::tsgo::{FileChanges, dev_binary, is_source};
 use flowmap_core::{AnalyzeError, Entry, Level, Options, Tier, analyze_model, analyze_with};
 use std::fs;

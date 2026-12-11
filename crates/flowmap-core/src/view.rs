@@ -126,6 +126,7 @@ impl Tree {
         for f in functions {
             let mut p = t.nodes[&f].parent.clone();
             while let Some(id) = p.take() {
+                #[expect(clippy::expect_used, reason = "`add` puts every box's parents in the tree")]
                 let n = t.nodes.get_mut(&id).expect("parent exists");
                 n.functions += 1;
                 p.clone_from(&n.parent);
@@ -142,6 +143,7 @@ impl Tree {
             }
             let parent = i.checked_sub(1).map(|j| c[j].clone());
             if let Some(p) = &parent {
+                #[expect(clippy::expect_used, reason = "the chain is walked from the root, so the parent was added on the step before")]
                 let kids = &mut self.nodes.get_mut(p).expect("parent added first").children;
                 kids.push(id.clone());
                 kids.sort();

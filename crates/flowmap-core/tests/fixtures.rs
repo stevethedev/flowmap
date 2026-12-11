@@ -11,6 +11,8 @@
 //! - `FLOWMAP_BLESS=1 cargo test --test fixtures` rewrites goldens from the analyzer's output.
 //! - `FLOWMAP_FIXTURE=identity/rename` runs one fixture.
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::catalog::Catalog;
 use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
 use std::collections::BTreeSet;

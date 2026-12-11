@@ -331,13 +331,15 @@ pub fn analyze_many(
         std::thread::scope(|scope| {
             let handles: Vec<_> = shares.iter().map(|sh| scope.spawn(|| walk_share(sh))).collect();
             for h in handles {
-                for (i, m) in h.join().expect("a walk thread panicked") {
+                for (i, m) in h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)) {
                     results[i] = Some(m);
                 }
             }
         });
     }
-    Ok(results.into_iter().map(|r| r.expect("every case is walked")).collect())
+    #[expect(clippy::expect_used, reason = "the groups split the cases, so each is walked once")]
+    let models = results.into_iter().map(|r| r.expect("every case is walked")).collect();
+    Ok(models)
 }
 
 /// The analysis, and the compiler it started when none was kept.
@@ -376,7 +378,7 @@ fn stages(
         let ws = workspace::Workspace::index(&sources, &programs, &opts.catalog);
         lap("index");
         // Stage 2: Tier 2 answers what the walk cannot resolve from the code alone.
-        let mut opened = match opening.map(|h| h.join().expect("the compiler thread panicked")) {
+        let mut opened = match opening.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))) {
             Some(Ok(t)) => Some(t),
             Some(Err(e)) => return (Err(e), None),
             None => None,

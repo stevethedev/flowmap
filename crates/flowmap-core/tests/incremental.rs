@@ -1,6 +1,8 @@
 //! A compiler kept between analyses and told what changed gives the same trace as a fresh
 //! one (design: Incremental). Needs `sidecar/node_modules`, like the Tier 2 fixtures.
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::tsgo::{FileChanges, dev_binary};
 use flowmap_core::{Entry, Level, Options, Tier, analyze_model, analyze_with, open_tsgo};
 use std::fmt::Write as _;

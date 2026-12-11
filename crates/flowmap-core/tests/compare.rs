@@ -1,5 +1,7 @@
 //! Comparing a use case at two commits (design: Comparing commits).
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::compare::{Change, compare, summary};
 use flowmap_core::view::Tree;
 use flowmap_core::{Entry, Level, Options, Tier, analyze_model};

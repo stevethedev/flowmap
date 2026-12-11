@@ -18,11 +18,18 @@ use project::{Project, UseCaseSummary};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use store::{SavedView, Store};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+
+/// A lock on the app's state, also after a command panicked while holding it: one failed
+/// command should not make every later one fail. What it left behind is replaced by the
+/// next analysis, which the user can start by saving or reopening.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Default)]
 struct App {
@@ -68,11 +75,11 @@ struct Compiler {
 impl App {
     /// Runs `f` on the store, ignoring failures: view state is a convenience.
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> rusqlite::Result<T>) -> Option<T> {
-        self.store.lock().unwrap().as_ref().and_then(|s| f(s).ok())
+        lock(&self.store).as_ref().and_then(|s| f(s).ok())
     }
 
     fn root(&self) -> Option<String> {
-        let p = self.project.lock().unwrap();
+        let p = lock(&self.project);
         p.as_ref().map(|p| p.root.to_string_lossy().into_owned())
     }
 }
@@ -125,22 +132,22 @@ fn tsc(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn opened(state: &App, root: &std::path::Path) -> Opened {
-    *state.analysis.lock().unwrap() = None;
-    *state.root.lock().unwrap() = root.canonicalize().ok();
-    state.suggestions.lock().unwrap().clear();
-    *state.system.lock().unwrap() = None;
-    *state.earlier.lock().unwrap() = None;
+    *lock(&state.analysis) = None;
+    *lock(&state.root) = root.canonicalize().ok();
+    lock(&state.suggestions).clear();
+    *lock(&state.system) = None;
+    *lock(&state.earlier) = None;
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
             state.with_store(|s| s.opened(&key));
             let last_case = state.with_store(|s| s.last_case(&key)).flatten().filter(|c| p.cases.contains_key(c));
             let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
-            *state.project.lock().unwrap() = Some(p);
+            *lock(&state.project) = Some(p);
             o
         }
         Err(e) => {
-            *state.project.lock().unwrap() = None;
+            *lock(&state.project) = None;
             Opened {
                 name: root.file_name().map_or_else(|| "folder".into(), |n| n.to_string_lossy().into_owned()),
                 cases: Vec::new(),
@@ -171,7 +178,7 @@ async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<Option<Opene
 }
 
 fn job(state: &App, case: &str) -> Res<Job> {
-    let guard = state.project.lock().unwrap();
+    let guard = lock(&state.project);
     let p = guard.as_ref().ok_or("no project is open")?;
     let c = p.cases.get(case).ok_or("no such use case")?;
     let src = p.inside(&c.source).map_err(|e| e.to_string())?;
@@ -249,11 +256,11 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
     let started = std::time::Instant::now();
     // Opening a use case starts the compiler afresh: files outside the watched folder
     // may have changed since the last one.
-    *state.compiler.lock().unwrap() = None;
+    *lock(&state.compiler) = None;
     let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
         .await
         .map_err(|e| e.to_string())?;
-    *state.compiler.lock().unwrap() = compiler;
+    *lock(&state.compiler) = compiler;
     let (analysis, tier) = result?;
     if state.generation.load(Ordering::SeqCst) != generation {
         return Err("superseded by a newer analysis".into());
@@ -267,8 +274,8 @@ async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Ana
         saved.iter().flat_map(|v| v.open.iter().cloned()).filter(|o| analysis.tree.nodes.contains_key(o)).collect();
     let v = view::view(&analysis.model, &analysis.tree, &open);
     let diagnostics = analysis.model.diagnostics.clone();
-    *state.analysis.lock().unwrap() = Some(analysis);
-    *state.case.lock().unwrap() = Some(case);
+    *lock(&state.analysis) = Some(analysis);
+    *lock(&state.case) = Some(case);
     // The whole project: the compiler reads files outside the use case's source folder
     // (other packages, tsconfig), and must hear when they change.
     watch(&app, &state, std::path::Path::new(&root));
@@ -319,7 +326,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
         drop(paths.commit());
     }
     // Replacing the watcher drops the old one, whose channel then closes its thread.
-    *state.watcher.lock().unwrap() = Some(watcher);
+    *lock(&state.watcher) = Some(watcher);
     let app = app.clone();
     std::thread::spawn(move || {
         while let Ok(first) = rx.recv() {
@@ -330,7 +337,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             }
             if !changes.is_empty() {
                 // Any change can change any use case: the system view is made again.
-                *app.state::<App>().system.lock().unwrap() = None;
+                *lock(&app.state::<App>().system) = None;
                 reanalyze(&app, &changes);
             }
         }
@@ -394,7 +401,7 @@ fn note(app: &AppHandle, changes: &mut FileChanges, ev: notify::Event) {
         if is_dir && matches!(ev.kind, EventKind::Create(_)) && !skipped {
             let dirs = folders(&p).0;
             let state = app.state::<App>();
-            let mut guard = state.watcher.lock().unwrap();
+            let mut guard = lock(&state.watcher);
             if let Some(w) = guard.as_mut() {
                 for dir in &dirs {
                     drop(w.watch(dir, notify::RecursiveMode::NonRecursive));
@@ -432,16 +439,16 @@ fn note(app: &AppHandle, changes: &mut FileChanges, ev: notify::Event) {
 
 fn reanalyze(app: &AppHandle, changes: &FileChanges) {
     let state = app.state::<App>();
-    let Some(case) = state.case.lock().unwrap().clone() else {
+    let Some(case) = lock(&state.case).clone() else {
         return;
     };
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
-    let kept = state.compiler.lock().unwrap().take();
+    let kept = lock(&state.compiler).take();
     let result = match job(&state, &case) {
         Ok(j) => {
             let (result, compiler) = run_job(j, tsc(app).as_deref(), kept, changes);
-            *state.compiler.lock().unwrap() = compiler;
+            *lock(&state.compiler) = compiler;
             result
         }
         Err(e) => Err(e),
@@ -451,7 +458,7 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
     }
     let updated = match result {
         // A file mid-edit: keep the last good diagram, say where (design: Edge cases).
-        Ok((analysis, tier)) if !analysis.model.diagnostics.broken.is_empty() && state.analysis.lock().unwrap().is_some() => {
+        Ok((analysis, tier)) if !analysis.model.diagnostics.broken.is_empty() && lock(&state.analysis).is_some() => {
             let d = analysis.model.diagnostics;
             let b = &d.broken[0];
             Updated {
@@ -464,7 +471,7 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
         }
         Ok((analysis, tier)) => {
             let d = analysis.model.diagnostics.clone();
-            *state.analysis.lock().unwrap() = Some(analysis);
+            *lock(&state.analysis) = Some(analysis);
             Updated { tier, millis: millis(started), problem: None, stale: !d.broken.is_empty(), diagnostics: Some(d) }
         }
         Err(e) => Updated { tier: 0, millis: millis(started), problem: Some(e), diagnostics: None, stale: false },
@@ -476,7 +483,7 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
 /// Boxes that no longer exist are dropped from the set.
 #[tauri::command]
 fn refresh(state: State<'_, App>, open: Vec<String>) -> Res<Shown> {
-    let guard = state.analysis.lock().unwrap();
+    let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
     let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     let view = view::view(&a.model, &a.tree, &set);
@@ -500,7 +507,7 @@ struct Renamed {
 /// The view after opening or closing one box. `open` is the webview's current set.
 #[tauri::command]
 fn toggle(state: State<'_, App>, open: Vec<String>, id: String, opening: bool) -> Res<Shown> {
-    let guard = state.analysis.lock().unwrap();
+    let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
     let mut set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     if opening {
@@ -518,7 +525,7 @@ fn toggle(state: State<'_, App>, open: Vec<String>, id: String, opening: bool) -
 #[tauri::command]
 fn save_view(state: State<'_, App>, view: SavedView) -> Res<()> {
     let root = state.root().ok_or("no project is open")?;
-    let case = state.case.lock().unwrap().clone().ok_or("nothing is analyzed")?;
+    let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
     state.with_store(|s| s.save_view(&root, &case, &view));
     Ok(())
 }
@@ -537,12 +544,12 @@ async fn export_view(
     labels: Vec<flowmap_core::export::LabelAt>,
 ) -> Res<Option<String>> {
     let (text, case) = {
-        let guard = state.analysis.lock().unwrap();
+        let guard = lock(&state.analysis);
         let a = guard.as_ref().ok_or("nothing is analyzed")?;
         let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
         let v = view::view(&a.model, &a.tree, &set);
         drop(guard);
-        let case = state.case.lock().unwrap().clone().unwrap_or_else(|| "view".into());
+        let case = lock(&state.case).clone().unwrap_or_else(|| "view".into());
         let text = match format.as_str() {
             "mermaid" => flowmap_core::export::markdown(&v, &case),
             "svg" => flowmap_core::export::svg(&v, &boxes, &labels),
@@ -586,15 +593,15 @@ fn rename(state: State<'_, App>, open: Vec<String>, datum: String, name: String)
     if !name.is_empty() && !flowmap_core::flow::valid_name(name) {
         return Err(format!("`{name}` can't be a name: use letters, digits, _, $ or ., not starting with a digit"));
     }
-    let case = state.case.lock().unwrap().clone().ok_or("nothing is analyzed")?;
-    let mut guard = state.analysis.lock().unwrap();
+    let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
+    let mut guard = lock(&state.analysis);
     let a = guard.as_mut().ok_or("nothing is analyzed")?;
     let (key, others) = a
         .model
         .name_key(&datum)
         .ok_or_else(|| format!("`{datum}` has no name of its own in any box, so a new name could not find it again"))?;
     let names = {
-        let mut project = state.project.lock().unwrap();
+        let mut project = lock(&state.project);
         let p = project.as_mut().ok_or("no project is open")?;
         p.set_name(&case, &key, &others, (!name.is_empty()).then_some(name)).map_err(|e| e.to_string())?;
         let names = p.names.get(&case).cloned().unwrap_or_default();
@@ -602,8 +609,8 @@ fn rename(state: State<'_, App>, open: Vec<String>, datum: String, name: String)
         names
     };
     a.model.rename(&names);
-    *state.system.lock().unwrap() = None;
-    *state.earlier.lock().unwrap() = None;
+    *lock(&state.system) = None;
+    *lock(&state.earlier) = None;
     let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     let label = a.model.label_of(&key);
     let view = view::view(&a.model, &a.tree, &set);
@@ -626,15 +633,12 @@ struct SuggestedUseCase {
 /// Finds use cases in the open folder by reading its code. Nothing is run or analyzed.
 #[tauri::command]
 async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> {
-    let root = state.root.lock().unwrap().clone().ok_or("no folder is open")?;
+    let root = lock(&state.root).clone().ok_or("no folder is open")?;
     let found = tauri::async_runtime::spawn_blocking(move || flowmap_core::suggest::suggest(&root))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let known: BTreeSet<String> = state
-        .project
-        .lock()
-        .unwrap()
+    let known: BTreeSet<String> = lock(&state.project)
         .as_ref()
         .map(|p| p.cases.values().map(|c| format!("{}|{:?}", c.entry.entry, c.entry.site)).collect())
         .unwrap_or_default();
@@ -650,7 +654,7 @@ async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> 
             at: s.at.clone(),
         })
         .collect();
-    *state.suggestions.lock().unwrap() = found;
+    *lock(&state.suggestions) = found;
     Ok(out)
 }
 
@@ -658,8 +662,8 @@ async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> 
 /// again with it.
 #[tauri::command]
 fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
-    let root = state.root.lock().unwrap().clone().ok_or("no folder is open")?;
-    let s = state.suggestions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
+    let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
     project::append_use_case(&root, &s.id, &s.to_toml(".")).map_err(|e| e.to_string())?;
     let o = opened(&state, &root);
     Ok(o)
@@ -671,13 +675,13 @@ fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
 #[tauri::command]
 async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
     state.generation.fetch_add(1, Ordering::SeqCst);
-    *state.case.lock().unwrap() = None;
-    let cached = state.system.lock().unwrap().clone();
+    *lock(&state.case) = None;
+    let cached = lock(&state.system).clone();
     if let Some(v) = cached {
         return Ok(Shown { view: v, open: Vec::new() });
     }
     let jobs: Vec<(String, String, Job)> = {
-        let guard = state.project.lock().unwrap();
+        let guard = lock(&state.project);
         let p = guard.as_ref().ok_or("no project is open")?;
         let summaries = p.summaries();
         drop(guard);
@@ -707,9 +711,9 @@ async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
     .await
     .map_err(|e| e.to_string())?;
     let view = flowmap_core::system::system(&cases);
-    *state.system.lock().unwrap() = Some(view.clone());
+    *lock(&state.system) = Some(view.clone());
     // Opened before any use case: watch the project, so a change makes the view again.
-    if state.watcher.lock().unwrap().is_none()
+    if lock(&state.watcher).is_none()
         && let Some(root) = state.root()
     {
         watch(&app, &state, std::path::Path::new(&root));
@@ -721,7 +725,7 @@ async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
 /// stands for, `rel:line` within the use case's source folder.
 #[tauri::command]
 fn code_places(state: State<'_, App>, target: CodeTarget, open: Vec<String>) -> Res<Vec<String>> {
-    let guard = state.analysis.lock().unwrap();
+    let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
     let places = places(a, &target, open);
     drop(guard);
@@ -757,7 +761,7 @@ enum CodeTarget {
 #[tauri::command]
 fn open_code(state: State<'_, App>, target: CodeTarget, open: Vec<String>, nth: usize) -> Res<()> {
     let place = {
-        let guard = state.analysis.lock().unwrap();
+        let guard = lock(&state.analysis);
         let a = guard.as_ref().ok_or("nothing is analyzed")?;
         let place = places(a, &target, open).into_iter().nth(nth);
         drop(guard);
@@ -765,7 +769,7 @@ fn open_code(state: State<'_, App>, target: CodeTarget, open: Vec<String>, nth: 
     };
     let (rel, line) = place.rsplit_once(':').ok_or("no line")?;
     let line: u32 = line.parse().map_err(|_| "no line")?;
-    let case = state.case.lock().unwrap().clone().ok_or("no use case is shown")?;
+    let case = lock(&state.case).clone().ok_or("no use case is shown")?;
     let j = job(&state, &case)?;
     let path = editor::inside(&j.src, rel)?;
     let chosen = state.with_store(|s| s.setting("editor")).flatten().filter(|e| editor::known(e)).unwrap_or_else(|| "vscode".into());
@@ -812,16 +816,16 @@ async fn compare(state: State<'_, App>, rev: String, open: Vec<String>) -> Res<f
     if !(4..=64).contains(&rev.len()) || !rev.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("not a commit id: {rev}"));
     }
-    let case = state.case.lock().unwrap().clone().ok_or("no use case is shown")?;
+    let case = lock(&state.case).clone().ok_or("no use case is shown")?;
     let generation = state.generation.load(Ordering::SeqCst);
     let have = {
-        let earlier = state.earlier.lock().unwrap();
+        let earlier = lock(&state.earlier);
         let have = earlier.as_ref().map(|e| (e.rev == rev && e.case == case, e.now.as_ref().is_some_and(|(g, _)| *g == generation)));
         drop(earlier);
         have
     };
     let (have_then, have_now) = have.unwrap_or((false, false));
-    let shown_tier = state.analysis.lock().unwrap().as_ref().map(|a| a.tier);
+    let shown_tier = lock(&state.analysis).as_ref().map(|a| a.tier);
     let need_now = shown_tier != Some(1) && !(have_then && have_now);
     if !have_then || need_now {
         let j = job(&state, &case)?;
@@ -844,7 +848,7 @@ async fn compare(state: State<'_, App>, rev: String, open: Vec<String>) -> Res<f
         })
         .await
         .map_err(|e| e.to_string())??;
-        let mut e = state.earlier.lock().unwrap();
+        let mut e = lock(&state.earlier);
         match then {
             Some(then) => *e = Some(Earlier { rev: rev.clone(), case: case.clone(), then, now: now.map(|n| (generation, n)) }),
             None => {
@@ -854,9 +858,9 @@ async fn compare(state: State<'_, App>, rev: String, open: Vec<String>) -> Res<f
             }
         }
     }
-    let earlier = state.earlier.lock().unwrap();
+    let earlier = lock(&state.earlier);
     let e = earlier.as_ref().ok_or("the comparison was dropped")?;
-    let shown = state.analysis.lock().unwrap();
+    let shown = lock(&state.analysis);
     let now = match (&e.now, shown.as_ref()) {
         (_, Some(a)) if a.tier == 1 => a,
         (Some((_, n)), _) => n,
@@ -872,7 +876,7 @@ async fn compare(state: State<'_, App>, rev: String, open: Vec<String>) -> Res<f
 /// Boxes and data of the current use case whose names hold `query` (design: Search).
 #[tauri::command]
 fn search(state: State<'_, App>, query: String) -> Res<Vec<view::Hit>> {
-    let guard = state.analysis.lock().unwrap();
+    let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
     let hits = view::search(&a.model, &a.tree, &query, 30);
     drop(guard);
@@ -882,7 +886,7 @@ fn search(state: State<'_, App>, query: String) -> Res<Vec<view::Hit>> {
 /// The view with every container of box `id` opened as well, so the box shows.
 #[tauri::command]
 fn reveal(state: State<'_, App>, open: Vec<String>, id: String) -> Res<Shown> {
-    let guard = state.analysis.lock().unwrap();
+    let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
     if !a.tree.nodes.contains_key(&id) {
         return Err(format!("no box {id}"));
@@ -897,7 +901,7 @@ fn reveal(state: State<'_, App>, open: Vec<String>, id: String) -> Res<Shown> {
 /// What a datum is made from and what it becomes, in the current view.
 #[tauri::command]
 fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<DatumPath> {
-    let guard = state.analysis.lock().unwrap();
+    let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
     let set: BTreeSet<String> = open.into_iter().collect();
     let v = view::view(&a.model, &a.tree, &set);
@@ -905,17 +909,17 @@ fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String) -> Res<Da
     Ok(view::path(&v, &datum))
 }
 
-/// # Panics
+/// # Errors
 ///
-/// If Tauri cannot start the app, or the saved-views lock is poisoned at startup.
-pub fn run() {
+/// If Tauri cannot start the app.
+pub fn run() -> tauri::Result<()> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {
                 let store = Store::open(&dir.join("views.sqlite")).ok();
-                *app.state::<App>().store.lock().unwrap() = store;
+                *lock(&app.state::<App>().store) = store;
             }
             Ok(())
         })
@@ -942,7 +946,6 @@ pub fn run() {
             set_editor
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Flowmap");
 }
 
 #[cfg(test)]
