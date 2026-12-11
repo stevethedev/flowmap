@@ -137,6 +137,18 @@ fn path_key(path: &str, case_insensitive: bool) -> String {
     if case_insensitive { plain.to_lowercase() } else { plain.to_string() }
 }
 
+/// A path as tsc is given it: without the verbatim prefix `canonicalize` gives Windows paths
+/// (`\\?\C:\…`, `\\?\UNC\server\share\…`), which tsc finds no project at
+/// (`createSnapshot` returned none on Windows CI).
+fn for_tsc(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    }
+}
+
 /// Which of `files` (relative to `root`, `/`-separated) `path` names, `path` being a path tsc
 /// returned. Paths are compared by `path_key`.
 pub fn workspace_file<'a>(root: &Path, path: &Path, files: impl IntoIterator<Item = &'a str>, case_insensitive: bool) -> Option<usize> {
@@ -156,7 +168,11 @@ impl Tsgo {
     pub fn open(tsc: &Path, tsconfig: &Path) -> Result<Tsgo, TsgoError> {
         let cwd = tsconfig.parent().unwrap_or(Path::new("."));
         let mut cmd = Command::new(tsc);
-        cmd.arg("--api").arg("--cwd").arg(cwd).arg(format!("--useCaseSensitiveFileNames={}", !CASE_INSENSITIVE)).stderr(Stdio::null());
+        cmd.arg("--api")
+            .arg("--cwd")
+            .arg(for_tsc(cwd))
+            .arg(format!("--useCaseSensitiveFileNames={}", !CASE_INSENSITIVE))
+            .stderr(Stdio::null());
         let (child, reader, writer) = if cfg!(windows) {
             // On Windows the server talks over a named pipe it creates (`--pipe`).
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -186,7 +202,7 @@ impl Tsgo {
         let stdout = BufReader::new(reader);
         let mut t = Tsgo { child, stdin, stdout, snapshot: 0, project: 0, files: std::collections::HashMap::new() };
         t.request("initialize", Value::Null)?;
-        let snap = t.request("createSnapshot", json!({ "openProjects": [tsconfig.to_string_lossy()] }))?;
+        let snap = t.request("createSnapshot", json!({ "openProjects": [for_tsc(tsconfig)] }))?;
         t.snapshot = snap["snapshot"].as_u64().ok_or_else(|| TsgoError::Protocol("createSnapshot: no snapshot".into()))?;
         t.project = snap["projects"][0]["handle"].as_u64().ok_or_else(|| TsgoError::Protocol("createSnapshot: no project".into()))?;
         Ok(t)
@@ -195,7 +211,7 @@ impl Tsgo {
     /// Moves to a new snapshot that sees the files that changed on disk since the last
     /// one; the compiler re-checks only what they affect. The old snapshot is released.
     pub fn update(&mut self, changes: &FileChanges) -> Result<(), TsgoError> {
-        let list = |v: &[PathBuf]| v.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let list = |v: &[PathBuf]| v.iter().map(|p| for_tsc(p)).collect::<Vec<_>>();
         let snap = self.request(
             "updateSnapshot",
             json!({
@@ -419,6 +435,13 @@ mod tests {
         // `canonicalize` gives Windows roots a verbatim prefix; tsc's paths have none.
         assert_eq!(file(r"\\?\C:\Users\me\app", "c:/users/me/app/app.ts"), Some(0));
         assert_eq!(file("/", "app.ts"), None);
+    }
+
+    #[test]
+    fn tsc_is_given_paths_without_the_verbatim_prefix() {
+        assert_eq!(for_tsc(Path::new(r"\\?\D:\a\flowmap\tsconfig.json")), r"D:\a\flowmap\tsconfig.json");
+        assert_eq!(for_tsc(Path::new(r"\\?\UNC\server\share\tsconfig.json")), r"\\server\share\tsconfig.json");
+        assert_eq!(for_tsc(Path::new("/Users/me/app/tsconfig.json")), "/Users/me/app/tsconfig.json");
     }
 
     #[test]
