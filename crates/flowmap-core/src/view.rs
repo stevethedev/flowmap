@@ -434,7 +434,7 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
         let score = [Some(n.label.as_str()), method]
             .into_iter()
             .flatten()
-            .filter_map(|l| rank(l))
+            .filter_map(rank)
             .min()
             .or_else(|| path.to_lowercase().contains(&q).then_some(3));
         if let Some(score) = score {

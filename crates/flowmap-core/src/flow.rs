@@ -10,6 +10,7 @@ use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use crate::catalog::Sink;
 use crate::trace::{EMPTY_SET, Trace};
 use crate::tsgo::{Tsgo, utf16_offset};
 use crate::workspace::{FieldValue, FnDef, WRAPPERS, Workspace};
@@ -2285,12 +2286,12 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// The boundary-catalog sink `callee` names, with its payload argument (Rule 6.3).
-    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<(usize, Option<String>, String, Option<usize>)> {
+    /// The boundary-catalog sink `callee` names, and the function name it is called by (Rule 6.3).
+    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<(Sink, String)> {
         if let Some((module, function)) = self.boundary_name(frame, callee)
             && let Some(s) = self.ws.catalog.sink(&module, &function)
         {
-            return Some((s.payload, s.actor.clone(), function, s.target_arg));
+            return Some((s.clone(), function));
         }
         // `context.dispatch(…)`, context a value the code was handed and cannot see into:
         // a sink the catalog names by its method alone, `module = "*"` (Rule 6.14).
@@ -2309,7 +2310,7 @@ impl<'a> Run<'_, 'a> {
         }
         let function = m.property.name.to_string();
         let s = self.ws.catalog.sink("*", &function)?;
-        Some((s.payload, s.actor.clone(), function, s.target_arg))
+        Some((s.clone(), function))
     }
 
     /// The function a datum's `name` field held, when it was an object literal of one.
@@ -2809,16 +2810,8 @@ impl<'a> Run<'_, 'a> {
 
     /// A call the catalog names a sink: it delivers its payload argument (Rule 6.3), to its
     /// own actor when it names one (Rule 6.8).
-    fn sink_call(
-        &mut self,
-        frame: &mut Frame,
-        payload: usize,
-        actor: Option<String>,
-        function: &str,
-        args: Vec<Val>,
-        start: u32,
-        receiver: &BTreeSet<D>,
-    ) -> Val {
+    fn sink_call(&mut self, frame: &mut Frame, sink: &Sink, function: &str, args: Vec<Val>, start: u32, receiver: &BTreeSet<D>) -> Val {
+        let payload = sink.payload;
         let delivered = args.get(payload).map(Val::data).unwrap_or_default();
         // A sink whose argument names its target goes there, or nowhere known (Rule 6.14).
         let target = match self.sink_target.take() {
@@ -2828,7 +2821,7 @@ impl<'a> Run<'_, 'a> {
         };
         // A sink with its own actor: an exchange with that actor, which receives the
         // payload; the use case's actor gets nothing back from it (Rule 6.8).
-        if let Some(actor) = actor {
+        if let Some(actor) = &sink.actor {
             let given = self.shown_args(frame, &args);
             let line = format!("actor {actor} : receives {function}");
             if !self.actors.contains(&line) {
@@ -2858,7 +2851,7 @@ impl<'a> Run<'_, 'a> {
         // what it delivers: the actor does not get it back (Rule 6.12).
         let r = self.fresh(frame, start, BTreeSet::new());
         self.sink_results.insert(r);
-        return Val::one(r);
+        Val::one(r)
     }
 
     /// The name a value is read by, for naming queues: the last key of a member path, or what
@@ -3067,12 +3060,12 @@ impl<'a> Run<'_, 'a> {
                 _ => Val::Unknown,
             };
         }
-        if let Some((payload, actor, function, target_arg)) = self.sink(frame, &c.callee) {
+        if let Some((sk, function)) = self.sink(frame, &c.callee) {
             let receiver = self.receiver_data(frame, &c.callee);
-            let named = target_arg.map(|_| self.arg_name(frame, &c.arguments, target_arg));
+            let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
             let args = self.eval_args(frame, &c.arguments);
             self.sink_target = named;
-            return self.sink_call(frame, payload, actor, &function, args, c.span.start, &receiver);
+            return self.sink_call(frame, &sk, &function, args, c.span.start, &receiver);
         }
         // `prisma.$transaction(async (tx) => …)`: the function runs, given a value of the
         // receiver's type, and the call gives back what it returns (Rule 6.11).
@@ -3329,7 +3322,7 @@ impl<'a> Run<'_, 'a> {
                 let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
                 let args = self.eval_args(frame, &c.arguments);
                 self.sink_target = named;
-                return self.sink_call(frame, sk.payload, sk.actor, &function, args, c.span.start, &receiver);
+                return self.sink_call(frame, &sk, &function, args, c.span.start, &receiver);
             }
             if let Some(h) = self.ws.catalog.handler(&module, &function).cloned() {
                 // The handler is called later, by the framework: here it only learns its

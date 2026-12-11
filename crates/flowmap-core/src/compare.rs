@@ -11,6 +11,9 @@ use crate::view::{self, BoxKind, Exchange, Tree, View, chain};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The exchanges between one asker and one answerer: then, and now.
+type ThenNow<'a> = (Vec<&'a Exchange>, Vec<&'a Exchange>);
+
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -122,7 +125,7 @@ fn differ(then: &View, now: &View) -> (Vec<BoxChange>, Vec<ExchangeChange>, Vec<
             });
         }
     }
-    let mut pairs: BTreeMap<(&str, &str), (Vec<&Exchange>, Vec<&Exchange>)> = BTreeMap::new();
+    let mut pairs: BTreeMap<(&str, &str), ThenNow<'_>> = BTreeMap::new();
     for x in &then.exchanges {
         pairs.entry((&x.asker, &x.answerer)).or_default().0.push(x);
     }
