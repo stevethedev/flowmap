@@ -20,19 +20,8 @@ type D = usize;
 /// Array methods whose callback receives the elements.
 /// Methods that hand their callback parts of the receiver, not the call's result:
 /// elements of an array, matches of a string.
-const ELEMENT_CALLBACKS: [&str; 11] = [
-    "replace",
-    "replaceAll",
-    "map",
-    "forEach",
-    "filter",
-    "find",
-    "findIndex",
-    "some",
-    "every",
-    "flatMap",
-    "findLast",
-];
+const ELEMENT_CALLBACKS: [&str; 11] =
+    ["replace", "replaceAll", "map", "forEach", "filter", "find", "findIndex", "some", "every", "flatMap", "findLast"];
 
 /// Declared type, as far as Tier 1 can read it from written annotations.
 #[derive(Clone, Default, Debug)]
@@ -68,11 +57,7 @@ fn ty_of(t: &TSType) -> Ty {
                 if let TSSignature::TSPropertySignature(p) = m
                     && let Some(k) = key_name(&p.key)
                 {
-                    let mut mt = p
-                        .type_annotation
-                        .as_ref()
-                        .map(|a| ty_of(&a.type_annotation))
-                        .unwrap_or_default();
+                    let mut mt = p.type_annotation.as_ref().map(|a| ty_of(&a.type_annotation)).unwrap_or_default();
                     mt.optional |= p.optional;
                     out.members.insert(k, mt);
                 }
@@ -85,9 +70,7 @@ fn ty_of(t: &TSType) -> Ty {
 
 #[allow(dead_code)]
 fn ann_ty(a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Ty {
-    a.as_ref()
-        .map(|a| ty_of(&a.type_annotation))
-        .unwrap_or_default()
+    a.as_ref().map(|a| ty_of(&a.type_annotation)).unwrap_or_default()
 }
 
 /// The queue a stage runs from, read from its file: a class's `name = X`, where X is a
@@ -97,9 +80,7 @@ fn stage_queue(ws: &Workspace, file: usize) -> Option<String> {
     let text = ws.files[file].text;
     let value = text.lines().find_map(|l| {
         let t = l.trim();
-        let t = ["readonly ", "public ", "static ", "override "]
-            .iter()
-            .fold(t, |t, m| t.strip_prefix(m).unwrap_or(t));
+        let t = ["readonly ", "public ", "static ", "override "].iter().fold(t, |t, m| t.strip_prefix(m).unwrap_or(t));
         let rest = t.strip_prefix("name")?;
         let rest = rest.trim_start();
         let rest = match rest.strip_prefix(':') {
@@ -112,12 +93,7 @@ fn stage_queue(ws: &Workspace, file: usize) -> Option<String> {
 }
 
 fn resolve_const(ws: &Workspace, file: usize, expr: &str, depth: u8) -> Option<String> {
-    let e = expr
-        .split(" satisfies ")
-        .next()
-        .unwrap_or(expr)
-        .trim_end_matches(" as const")
-        .trim();
+    let e = expr.split(" satisfies ").next().unwrap_or(expr).trim_end_matches(" as const").trim();
     if depth > 3 {
         return None;
     }
@@ -126,11 +102,7 @@ fn resolve_const(ws: &Workspace, file: usize, expr: &str, depth: u8) -> Option<S
             return Some(e[1..e.len() - 1].to_string());
         }
     }
-    let ident = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-    };
+    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
     if let Some((en, member)) = e.split_once('.')
         && ident(en)
         && ident(member)
@@ -201,10 +173,7 @@ pub fn kebab_name(s: &str) -> String {
 /// unless a quote inside it would end it early; otherwise quotes become `'` and braces become
 /// parentheses, so `/[",\r\n]/u` reads `/[',\r\n]/u` and the line still parses.
 fn safe_literal(text: &str) -> String {
-    let inner_ok = text.len() >= 2
-        && text.starts_with('"')
-        && text.ends_with('"')
-        && !text[1..text.len() - 1].contains('"');
+    let inner_ok = text.len() >= 2 && text.starts_with('"') && text.ends_with('"') && !text[1..text.len() - 1].contains('"');
     if inner_ok {
         return text.replace('\n', " ");
     }
@@ -233,9 +202,7 @@ fn key_name(k: &PropertyKey) -> Option<String> {
 }
 
 fn is_event_prop(name: &str) -> bool {
-    name.len() > 2
-        && name.starts_with("on")
-        && name[2..].starts_with(|c: char| c.is_ascii_uppercase())
+    name.len() > 2 && name.starts_with("on") && name[2..].starts_with(|c: char| c.is_ascii_uppercase())
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -567,9 +534,7 @@ fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
             }
             Some(cur) => {
                 let (a, b) = (cur.data(), v.data());
-                if a != b
-                    && (matches!(cur, Val::Data(_) | Val::Group(..)) || matches!(v, Val::Data(_)))
-                {
+                if a != b && (matches!(cur, Val::Data(_) | Val::Group(..)) || matches!(v, Val::Data(_))) {
                     *cur = Val::Data(a.union(&b).copied().collect());
                 }
             }
@@ -589,19 +554,11 @@ const MAX_DEPTH: usize = 64;
 const MAX_INLINE: usize = 32;
 const MAX_HANDLERS: usize = 256;
 
-pub fn run<'w>(
-    ws: &'w Workspace,
-    entry: &Entry,
-    root: &'w Path,
-    tsgo: Option<&'w mut Tsgo>,
-) -> Result<Model, AnalyzeError> {
+pub fn run<'w>(ws: &'w Workspace, entry: &Entry, root: &'w Path, tsgo: Option<&'w mut Tsgo>) -> Result<Model, AnalyzeError> {
     // An entry with a site and no event runs the same setup however many use cases share it,
     // so a use case reads the same alone and in the system view.
     if entry.site.is_some() && entry.event.is_none() {
-        let base = Entry {
-            site: None,
-            ..entry.clone()
-        };
+        let base = Entry { site: None, ..entry.clone() };
         let wanted = entry.site.iter().cloned().collect();
         let (r, file) = setup(ws, &base, root, tsgo, wanted)?;
         return finish(r, entry, file);
@@ -613,19 +570,12 @@ pub fn run<'w>(
 /// Several use cases with one entry and actor, each a site of a function it hands out
 /// (stage events, routes): the setup runs once, collecting every site's handler, and each
 /// use case runs its own handler on a copy of it (Rule 6.10). Tier 1 only.
-pub fn run_sites<'w>(
-    ws: &'w Workspace,
-    entries: &[Entry],
-    root: &'w Path,
-) -> Vec<Result<Model, AnalyzeError>> {
+pub fn run_sites<'w>(ws: &'w Workspace, entries: &[Entry], root: &'w Path) -> Vec<Result<Model, AnalyzeError>> {
     let Some(first) = entries.first() else {
         return Vec::new();
     };
     let wanted: HashSet<String> = entries.iter().filter_map(|e| e.site.clone()).collect();
-    let base = Entry {
-        site: None,
-        ..first.clone()
-    };
+    let base = Entry { site: None, ..first.clone() };
     match setup(ws, &base, root, None, wanted) {
         Ok((r, file)) => entries.iter().map(|e| finish(r.clone(), e, file)).collect(),
         // The error is each use case's own: run them one by one for it.
@@ -642,9 +592,7 @@ fn setup<'w, 'a>(
     tsgo: Option<&'w mut Tsgo>,
     wanted: HashSet<String>,
 ) -> Result<(Run<'w, 'a>, usize), AnalyzeError> {
-    let (file, def) = ws
-        .find(&entry.entry)
-        .ok_or(AnalyzeError::EntryNotFound(entry.entry.clone()))?;
+    let (file, def) = ws.find(&entry.entry).ok_or(AnalyzeError::EntryNotFound(entry.entry.clone()))?;
     let shared = !wanted.is_empty();
     let mut r = Run {
         ws,
@@ -701,13 +649,7 @@ fn setup<'w, 'a>(
         let d = r.event_datum(&entry.entry, event);
         given.insert(d);
         if let Some(p) = def.params().items.first() {
-            r.bind_pattern(
-                &mut frame,
-                &p.pattern,
-                Val::one(d),
-                &Ty::default(),
-                Bind::Param,
-            );
+            r.bind_pattern(&mut frame, &p.pattern, Val::one(d), &Ty::default(), Bind::Param);
         }
     } else {
         // The actor gives the entry's parameters (Rule 1.8); a destructured props object
@@ -737,13 +679,7 @@ fn setup<'w, 'a>(
         if let Some(rest) = &def.params().rest {
             let d = r.datum(Origin::Entry(def.params().items.len(), String::new()));
             given.insert(d);
-            r.bind_pattern(
-                &mut frame,
-                &rest.rest.argument,
-                Val::one(d),
-                &Ty::default(),
-                Bind::Param,
-            );
+            r.bind_pattern(&mut frame, &rest.rest.argument, Val::one(d), &Ty::default(), Bind::Param);
         }
     }
     frame.inset.extend(&given);
@@ -761,10 +697,7 @@ fn setup<'w, 'a>(
         r.returned(&frame, &entry.entry.clone())
     };
     for (d, from) in std::mem::take(&mut frame.updated) {
-        r.updates
-            .entry((entry.entry.clone(), d))
-            .or_default()
-            .extend(from);
+        r.updates.entry((entry.entry.clone(), d)).or_default().extend(from);
         if given.contains(&d) {
             got.insert(d);
         }
@@ -779,18 +712,14 @@ fn setup<'w, 'a>(
         // What the setup itself sends out (a server's other handlers, run as functions
         // handed to unseen callees) is not this use case: only what it computes stays, for
         // the handler to use.
-        r.exchanges.retain(|x| {
-            !(x.answerer.starts_with("actor:")
-                || (x.answerer.starts_with("store:") && !x.given.is_empty()))
-        });
+        r.exchanges.retain(|x| !(x.answerer.starts_with("actor:") || (x.answerer.starts_with("store:") && !x.given.is_empty())));
         r.sink_inputs.clear();
         r.delivers.clear();
         r.gaps.clear();
         r.store_updates.clear();
         let entry_box = entry.entry.clone();
         r.exchanges.retain(|x| {
-            let read =
-                x.asker == entry_box && x.answerer.starts_with("store:") && x.given.is_empty();
+            let read = x.asker == entry_box && x.answerer.starts_with("store:") && x.given.is_empty();
             if read {
                 given.extend(&x.got);
             }
@@ -823,8 +752,7 @@ fn finish(mut r: Run, entry: &Entry, file: usize) -> Result<Model, AnalyzeError>
     let ws = r.ws;
     if !r.wanted.is_empty() {
         let site = entry.site.clone().unwrap_or_default();
-        r.handlers
-            .retain(|h| h.named.as_ref().unwrap_or(&h.site) == &site);
+        r.handlers.retain(|h| h.named.as_ref().unwrap_or(&h.site) == &site);
         if r.handlers.is_empty() {
             return Err(AnalyzeError::SiteNotFound(site));
         }
@@ -875,10 +803,7 @@ fn finish(mut r: Run, entry: &Entry, file: usize) -> Result<Model, AnalyzeError>
                 let (rel, name) = path.split_once('#').unwrap_or((path, ""));
                 ws.files.iter().position(|f| f.rel == rel).and_then(|i| {
                     let last = name.rsplit('.').next().unwrap_or(name);
-                    let pos = (!last.is_empty())
-                        .then(|| ws.files[i].text.find(last))
-                        .flatten()
-                        .unwrap_or(0);
+                    let pos = (!last.is_empty()).then(|| ws.files[i].text.find(last)).flatten().unwrap_or(0);
                     line_at(i, pos as u32)
                 })
             }
@@ -920,10 +845,7 @@ impl<'a> Run<'_, 'a> {
             return *d;
         }
         let d = self.data.len();
-        self.data.push(Datum {
-            case: self.case,
-            ..Datum::default()
-        });
+        self.data.push(Datum { case: self.case, ..Datum::default() });
         if let Origin::Site(file, start, _) = &origin {
             self.sites_of.push((d, *file, *start));
             self.data[d].site = Some(format!("{file}:{start}"));
@@ -977,10 +899,7 @@ impl<'a> Run<'_, 'a> {
         let Val::Group(inner, file, start) = v else {
             return v.data();
         };
-        let members: BTreeSet<D> = inner
-            .iter()
-            .flat_map(|(k, v)| self.shown_item(frame, k, v))
-            .collect();
+        let members: BTreeSet<D> = inner.iter().flat_map(|(k, v)| self.shown_item(frame, k, v)).collect();
         if members.is_empty() {
             return members;
         }
@@ -1064,15 +983,11 @@ impl<'a> Run<'_, 'a> {
     fn store_datum(&mut self, chain: &Chain) -> D {
         let (store, root, props) = chain;
         let mut d = self.datum(Origin::Store(store.clone()));
-        self.data[d]
-            .name
-            .get_or_insert_with(|| root.trim_start_matches('#').to_string());
+        self.data[d].name.get_or_insert_with(|| root.trim_start_matches('#').to_string());
         self.data[d].store = Some(store.clone());
         for p in props {
             d = self.part(d, p, false, &Ty::default());
-            self.data[d]
-                .name
-                .get_or_insert_with(|| p.trim_start_matches('#').to_string());
+            self.data[d].name.get_or_insert_with(|| p.trim_start_matches('#').to_string());
             self.data[d].store = Some(store.clone());
         }
         d
@@ -1080,13 +995,7 @@ impl<'a> Run<'_, 'a> {
 
     /// `this.props…` in a class component: data its renderer gave it, not a store (Rule 7.6).
     /// The Host gives them to the method that reads them, at render.
-    fn props_read(
-        &mut self,
-        frame: &mut Frame,
-        chain: &Chain,
-        class: String,
-        local: Option<&str>,
-    ) -> Val {
+    fn props_read(&mut self, frame: &mut Frame, chain: &Chain, class: String, local: Option<&str>) -> Val {
         let d = self.store_datum(chain);
         let mut cur = Some(d);
         while let Some(x) = cur {
@@ -1101,12 +1010,7 @@ impl<'a> Run<'_, 'a> {
         if !self.actors.contains(&actor) {
             self.actors.push(actor);
         }
-        self.exchange(
-            "actor:Host",
-            &frame.box_id.clone(),
-            BTreeSet::from([d]),
-            BTreeSet::new(),
-        );
+        self.exchange("actor:Host", &frame.box_id.clone(), BTreeSet::from([d]), BTreeSet::new());
         frame.inset.insert(d);
         Val::one(d)
     }
@@ -1120,17 +1024,8 @@ impl<'a> Run<'_, 'a> {
             self.bind(d, Bind::Var, &frame.box_id.clone(), l);
         }
         let conds = frame.conds.clone();
-        self.exchange_when(
-            &frame.box_id,
-            &chain.0,
-            BTreeSet::new(),
-            BTreeSet::from([d]),
-            &conds,
-        );
-        self.reads
-            .entry(frame.box_id.clone())
-            .or_default()
-            .insert(d);
+        self.exchange_when(&frame.box_id, &chain.0, BTreeSet::new(), BTreeSet::from([d]), &conds);
+        self.reads.entry(frame.box_id.clone()).or_default().insert(d);
         frame.inset.insert(d);
         Val::one(d)
     }
@@ -1149,13 +1044,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         let conds = frame.conds.clone();
-        self.exchange_when(
-            &frame.box_id,
-            store,
-            written.clone(),
-            BTreeSet::new(),
-            &conds,
-        );
+        self.exchange_when(&frame.box_id, store, written.clone(), BTreeSet::new(), &conds);
         if let Some(x) = self.exchanges.last_mut() {
             x.written = Some(d);
         }
@@ -1172,24 +1061,14 @@ impl<'a> Run<'_, 'a> {
         } else {
             self.later.insert(key.clone());
         }
-        self.store_updates
-            .entry((store.to_string(), d))
-            .or_default()
-            .extend(written);
+        self.store_updates.entry((store.to_string(), d)).or_default().extend(written);
     }
 
     fn exchange(&mut self, asker: &str, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>) {
         self.exchange_when(asker, answerer, given, got, &[]);
     }
 
-    fn exchange_when(
-        &mut self,
-        asker: &str,
-        answerer: &str,
-        given: BTreeSet<D>,
-        got: BTreeSet<D>,
-        conds: &[String],
-    ) {
+    fn exchange_when(&mut self, asker: &str, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>, conds: &[String]) {
         let when = (!conds.is_empty()).then(|| conds.join(" && "));
         self.exchanges.push(Exchange {
             asker: asker.to_string(),
@@ -1212,24 +1091,16 @@ impl<'a> Run<'_, 'a> {
         let span = e.span();
         let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
         let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if one.chars().count() > 80 {
-            format!("{}…", one.chars().take(79).collect::<String>())
-        } else {
-            one
-        }
+        if one.chars().count() > 80 { format!("{}…", one.chars().take(79).collect::<String>()) } else { one }
     }
 
     /// `!x` for a plain name or member, `!(…)` otherwise.
     fn negate(text: &str) -> String {
-        if text
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
-        {
+        if text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$') {
             format!("!{text}")
-        } else if let Some(inner) = text.strip_prefix('!').filter(|t| {
-            t.chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '#'))
-        }) {
+        } else if let Some(inner) =
+            text.strip_prefix('!').filter(|t| t.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '#')))
+        {
             inner.to_string()
         } else {
             format!("!({text})")
@@ -1342,8 +1213,7 @@ impl<'a> Run<'_, 'a> {
     fn materialize(&mut self, frame: &Frame, v: Val) -> Val {
         match v {
             Val::Group(ref items, file, start) => {
-                let fields: Vec<(String, BTreeSet<D>)> =
-                    items.iter().map(|(k, iv)| (k.clone(), iv.data())).collect();
+                let fields: Vec<(String, BTreeSet<D>)> = items.iter().map(|(k, iv)| (k.clone(), iv.data())).collect();
                 let deps = v.data();
                 let d = if file == frame.file {
                     self.fresh(frame, start, deps)
@@ -1357,11 +1227,8 @@ impl<'a> Run<'_, 'a> {
                 self.data[d].fields = fields;
                 // `return { aiScoreCompleted: (context, job) => … }`: the functions it holds
                 // stay callable through the datum (Rule 1.21).
-                let fns: Vec<(String, Val)> = items
-                    .iter()
-                    .filter(|(_, iv)| matches!(iv, Val::Closure(_) | Val::Func(..)))
-                    .cloned()
-                    .collect();
+                let fns: Vec<(String, Val)> =
+                    items.iter().filter(|(_, iv)| matches!(iv, Val::Closure(_) | Val::Func(..))).cloned().collect();
                 if !fns.is_empty() {
                     self.fn_fields.insert(d, fns);
                 }
@@ -1371,14 +1238,7 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn bind_pattern(
-        &mut self,
-        frame: &mut Frame,
-        pat: &BindingPattern,
-        v: Val,
-        ty: &Ty,
-        kind: Bind,
-    ) {
+    fn bind_pattern(&mut self, frame: &mut Frame, pat: &BindingPattern, v: Val, ty: &Ty, kind: Bind) {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 let name = id.name.as_str();
@@ -1410,18 +1270,11 @@ impl<'a> Run<'_, 'a> {
                         continue;
                     };
                     let declared = |r: &Self, ds: &BTreeSet<D>| {
-                        ty.members.get(&k).cloned().or_else(|| {
-                            ds.iter()
-                                .find_map(|d| r.data[*d].ty.members.get(&k).cloned())
-                        })
+                        ty.members.get(&k).cloned().or_else(|| ds.iter().find_map(|d| r.data[*d].ty.members.get(&k).cloned()))
                     };
                     let mty = declared(self, &v.data()).unwrap_or_default();
                     let sub = match &v {
-                        Val::Group(items, ..) => items
-                            .iter()
-                            .find(|(ik, _)| *ik == k)
-                            .map(|(_, iv)| iv.clone())
-                            .unwrap_or(Val::Unknown),
+                        Val::Group(items, ..) => items.iter().find(|(ik, _)| *ik == k).map(|(_, iv)| iv.clone()).unwrap_or(Val::Unknown),
                         Val::Data(ds) => {
                             let mut parts = BTreeSet::new();
                             for p in ds {
@@ -1447,16 +1300,14 @@ impl<'a> Run<'_, 'a> {
                 // `{ dispatchCompleted = dispatchAfterBioLinkCompleted }` given no such key:
                 // the default, when it names a function.
                 let v = match (&v, a.right.without_parentheses()) {
-                    (Val::Unknown, Expression::Identifier(id)) => {
-                        match frame.locals.get(id.name.as_str()) {
-                            Some(f @ (Val::Func(..) | Val::Closure(_))) => f.clone(),
-                            Some(_) => v,
-                            None => match self.ws.resolve(frame.file, id.name.as_str()) {
-                                Some((f, n)) => Val::Func(f, n),
-                                None => v,
-                            },
-                        }
-                    }
+                    (Val::Unknown, Expression::Identifier(id)) => match frame.locals.get(id.name.as_str()) {
+                        Some(f @ (Val::Func(..) | Val::Closure(_))) => f.clone(),
+                        Some(_) => v,
+                        None => match self.ws.resolve(frame.file, id.name.as_str()) {
+                            Some((f, n)) => Val::Func(f, n),
+                            None => v,
+                        },
+                    },
                     _ => v,
                 };
                 self.bind_pattern(frame, &a.left, v, ty, kind)
@@ -1467,10 +1318,9 @@ impl<'a> Run<'_, 'a> {
                 for (i, el) in arr.elements.iter().enumerate() {
                     let Some(el) = el else { continue };
                     let sub = match &v {
-                        Val::Group(items, ..) => items
-                            .iter()
-                            .find(|(ik, _)| *ik == i.to_string())
-                            .map_or(Val::Unknown, |(_, iv)| iv.clone()),
+                        Val::Group(items, ..) => {
+                            items.iter().find(|(ik, _)| *ik == i.to_string()).map_or(Val::Unknown, |(_, iv)| iv.clone())
+                        }
                         other => other.clone(),
                     };
                     self.bind_pattern(frame, el, sub, &Ty::default(), kind);
@@ -1522,9 +1372,7 @@ impl<'a> Run<'_, 'a> {
             {
                 let v = self.closure(frame, FnDef::Func(f));
                 if let Val::Closure(i) = v {
-                    self.closures[i]
-                        .env
-                        .insert(id.name.to_string(), Val::Closure(i));
+                    self.closures[i].env.insert(id.name.to_string(), Val::Closure(i));
                 }
                 frame.locals.insert(id.name.to_string(), v);
             }
@@ -1599,11 +1447,7 @@ impl<'a> Run<'_, 'a> {
                     self.eval(frame, &sw.discriminant);
                     frame.uncertain += 1;
                 }
-                let tests: Vec<Option<String>> = sw
-                    .cases
-                    .iter()
-                    .map(|c| c.test.as_ref().and_then(|t| self.constant(frame, t)))
-                    .collect();
+                let tests: Vec<Option<String>> = sw.cases.iter().map(|c| c.test.as_ref().and_then(|t| self.constant(frame, t))).collect();
                 let any_matches = value.is_some() && tests.contains(&value);
                 let mut running = false;
                 for (case, test) in sw.cases.iter().zip(&tests) {
@@ -1618,11 +1462,7 @@ impl<'a> Run<'_, 'a> {
                     }
                     let pushed = value.is_none() && case.test.is_some();
                     if let Some(t) = case.test.as_ref().filter(|_| pushed) {
-                        let cond = format!(
-                            "{} === {}",
-                            self.cond_text(frame, &sw.discriminant),
-                            self.cond_text(frame, t)
-                        );
+                        let cond = format!("{} === {}", self.cond_text(frame, &sw.discriminant), self.cond_text(frame, t));
                         frame.conds.push(cond);
                     }
                     for s in &case.consequent {
@@ -1632,12 +1472,7 @@ impl<'a> Run<'_, 'a> {
                         }
                         self.exec(frame, s);
                         // A decided case also ends at `return` or `throw`.
-                        if value.is_some()
-                            && matches!(
-                                s,
-                                Statement::ReturnStatement(_) | Statement::ThrowStatement(_)
-                            )
-                        {
+                        if value.is_some() && matches!(s, Statement::ReturnStatement(_) | Statement::ThrowStatement(_)) {
                             running = false;
                             break;
                         }
@@ -1655,10 +1490,7 @@ impl<'a> Run<'_, 'a> {
             }
             Statement::ForOfStatement(f) => {
                 let coll = self.eval(frame, &f.right).data();
-                let elems: BTreeSet<D> = coll
-                    .iter()
-                    .map(|c| self.part(*c, "[]", true, &Ty::default()))
-                    .collect();
+                let elems: BTreeSet<D> = coll.iter().map(|c| self.part(*c, "[]", true, &Ty::default())).collect();
                 if let ForStatementLeft::VariableDeclaration(decl) = &f.left
                     && let Some(d) = decl.declarations.first()
                 {
@@ -1681,13 +1513,7 @@ impl<'a> Run<'_, 'a> {
                     frame.conds.push("throws".into());
                     if let Some(p) = &h.param {
                         let err = self.fresh(frame, h.span.start, BTreeSet::new());
-                        self.bind_pattern(
-                            frame,
-                            &p.pattern,
-                            Val::one(err),
-                            &Ty::default(),
-                            Bind::Var,
-                        );
+                        self.bind_pattern(frame, &p.pattern, Val::one(err), &Ty::default(), Bind::Var);
                     }
                     for s in &h.body.body {
                         self.exec(frame, s);
@@ -1715,12 +1541,8 @@ impl<'a> Run<'_, 'a> {
     fn declare(&mut self, frame: &mut Frame, v: &'a VariableDeclaration<'a>) {
         for d in &v.declarations {
             // `const [s, setS] = useState(init)` is a store (Rule 7.3).
-            if let (BindingPattern::ArrayPattern(arr), Some(Expression::CallExpression(c))) =
-                (&d.id, &d.init)
-                && matches!(
-                    self.hook_name(frame, &c.callee).as_deref(),
-                    Some("useState" | "useReducer")
-                )
+            if let (BindingPattern::ArrayPattern(arr), Some(Expression::CallExpression(c))) = (&d.id, &d.init)
+                && matches!(self.hook_name(frame, &c.callee).as_deref(), Some("useState" | "useReducer"))
             {
                 self.eval_args(frame, &c.arguments);
                 let names: Vec<Option<&str>> = arr
@@ -1732,18 +1554,9 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect();
                 if let Some(Some(state)) = names.first() {
-                    let chain = (
-                        format!(
-                            "store:{}#{}.{state}",
-                            self.ws.files[frame.file].rel,
-                            frame.fn_name()
-                        ),
-                        state.to_string(),
-                        Vec::new(),
-                    );
-                    frame
-                        .locals
-                        .insert(state.to_string(), Val::StoreRef(chain.clone()));
+                    let chain =
+                        (format!("store:{}#{}.{state}", self.ws.files[frame.file].rel, frame.fn_name()), state.to_string(), Vec::new());
+                    frame.locals.insert(state.to_string(), Val::StoreRef(chain.clone()));
                     if let Some(Some(setter)) = names.get(1) {
                         frame.locals.insert(setter.to_string(), Val::Setter(chain));
                     }
@@ -1770,13 +1583,8 @@ impl<'a> Run<'_, 'a> {
         let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
         let d = self.fresh(frame, span.start, BTreeSet::new());
         self.data[d].literal.get_or_insert_with(|| text.to_string());
-        let unquoted = text
-            .strip_prefix(['"', '\'', '`'])
-            .and_then(|t| t.strip_suffix(['"', '\'', '`']))
-            .unwrap_or(text);
-        self.data[d]
-            .constant
-            .get_or_insert_with(|| unquoted.to_string());
+        let unquoted = text.strip_prefix(['"', '\'', '`']).and_then(|t| t.strip_suffix(['"', '\'', '`'])).unwrap_or(text);
+        self.data[d].constant.get_or_insert_with(|| unquoted.to_string());
         Val::one(d)
     }
 
@@ -1789,35 +1597,20 @@ impl<'a> Run<'_, 'a> {
             Expression::NullLiteral(_) => Some("null".into()),
             Expression::ParenthesizedExpression(p) => self.constant(frame, &p.expression),
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
-                Some(Val::Data(ds)) if ds.len() == 1 => ds
-                    .iter()
-                    .next()
-                    .and_then(|d| self.data[*d].constant.clone()),
+                Some(Val::Data(ds)) if ds.len() == 1 => ds.iter().next().and_then(|d| self.data[*d].constant.clone()),
                 _ => None,
             },
             // A property of a local object literal, else (`EXPORT_IMAGE_TYPES.png`) the
             // literal type Tier 2 knows for a member of something outside the function.
             Expression::StaticMemberExpression(m) => match &m.object {
-                Expression::Identifier(id) if frame.locals.contains_key(id.name.as_str()) => {
-                    match frame.locals.get(id.name.as_str()) {
-                        Some(Val::Group(items, ..)) => {
-                            let v = items
-                                .iter()
-                                .find(|(k, _)| k == m.property.name.as_str())?
-                                .1
-                                .clone();
-                            let ds = v.data();
-                            (ds.len() == 1)
-                                .then(|| {
-                                    ds.iter()
-                                        .next()
-                                        .and_then(|d| self.data[*d].constant.clone())
-                                })
-                                .flatten()
-                        }
-                        _ => None,
+                Expression::Identifier(id) if frame.locals.contains_key(id.name.as_str()) => match frame.locals.get(id.name.as_str()) {
+                    Some(Val::Group(items, ..)) => {
+                        let v = items.iter().find(|(k, _)| k == m.property.name.as_str())?.1.clone();
+                        let ds = v.data();
+                        (ds.len() == 1).then(|| ds.iter().next().and_then(|d| self.data[*d].constant.clone())).flatten()
                     }
-                }
+                    _ => None,
+                },
                 _ => self.literal_type(frame, m.property.span.start),
             },
             _ => None,
@@ -1833,13 +1626,7 @@ impl<'a> Run<'_, 'a> {
         let file = &self.ws.files[frame.file];
         let pos = utf16_offset(file.text, start as usize);
         let path = self.root.join(&file.rel);
-        let ty = self
-            .tsgo
-            .0
-            .as_mut()?
-            .type_string_at(&path, pos)
-            .ok()
-            .flatten();
+        let ty = self.tsgo.0.as_mut()?.type_string_at(&path, pos).ok().flatten();
         let v = ty.and_then(|t| {
             if let Some(q) = t.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
                 Some(q.to_string())
@@ -1858,9 +1645,7 @@ impl<'a> Run<'_, 'a> {
         match test {
             Expression::BooleanLiteral(b) => Some(b.value),
             Expression::ParenthesizedExpression(p) => self.decide(frame, &p.expression),
-            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
-                self.decide(frame, &u.argument).map(|b| !b)
-            }
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => self.decide(frame, &u.argument).map(|b| !b),
             Expression::BinaryExpression(b) => {
                 let eq = match b.operator {
                     BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
@@ -1898,36 +1683,20 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
-        self.closures.push(Closure {
-            def,
-            file: frame.file,
-            box_id: frame.box_id.clone(),
-            env: frame.locals.clone(),
-        });
+        self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
         let c = self.closures.len() - 1;
         // An entry whose site is a function made on that line, with no event: the function
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
         // (Rule 6.10).
         // A site names it by line, or by the key of the call it is handed to, which does not
         // move when lines above it change: `enrichment-queue.ts:SUBMIT_ROUTE`.
-        let by_key = self
-            .call_keys
-            .last()
-            .cloned()
-            .flatten()
-            .map(|k| format!("{}:{k}", self.ws.files[frame.file].rel));
+        let by_key = self.call_keys.last().cloned().flatten().map(|k| format!("{}:{k}", self.ws.files[frame.file].rel));
         if self.site_handler
-            && let Some(s) = self
-                .site_match(&self.line_of(frame.file, def.span_start()))
-                .or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
+            && let Some(s) =
+                self.site_match(&self.line_of(frame.file, def.span_start())).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
             && self.handler_sites.insert(s.clone())
         {
-            self.handlers.push(Handler {
-                closure: c,
-                prop: String::new(),
-                site: s,
-                named: None,
-            });
+            self.handlers.push(Handler { closure: c, prop: String::new(), site: s, named: None });
         }
         Val::Closure(c)
     }
@@ -1944,11 +1713,7 @@ impl<'a> Run<'_, 'a> {
                 if t.expressions.is_empty() {
                     return self.literal(frame, t.span);
                 }
-                let deps = t
-                    .expressions
-                    .iter()
-                    .flat_map(|x| self.eval(frame, x).data())
-                    .collect();
+                let deps = t.expressions.iter().flat_map(|x| self.eval(frame, x).data()).collect();
                 Val::one(self.fresh(frame, t.span.start, deps))
             }
             Expression::Identifier(id) => {
@@ -1970,9 +1735,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             // A getter of a known class runs: `c.res`, `this.req` (Rule 1.11).
-            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_)
-                if self.getter_of(frame, e).is_some() =>
-            {
+            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_) if self.getter_of(frame, e).is_some() => {
                 let (f, name) = self.getter_of(frame, e).unwrap_or_default();
                 self.call_at = Some((frame.file, e.span().start));
                 match self.target(Val::Func(f, name)) {
@@ -1981,9 +1744,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             // A field that holds a function holds no data (Rule 1.2): `this.#notFoundHandler`.
-            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_)
-                if self.function_field(frame, e) =>
-            {
+            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_) if self.function_field(frame, e) => {
                 self.field_functions(frame, e)
             }
             Expression::PrivateFieldExpression(_) => match self.store_chain(frame, e) {
@@ -2003,24 +1764,19 @@ impl<'a> Run<'_, 'a> {
             Expression::StaticMemberExpression(m) => match self.eval(frame, &m.object) {
                 // A member of something unknown that Tier 2 types as a literal is that
                 // constant, named by its source text (Rule 2.4).
-                Val::Unknown if self.tsgo.0.is_some() => {
-                    match self.literal_type(frame, m.property.span.start) {
-                        Some(c) => {
-                            let v = self.literal(frame, m.span);
-                            for d in v.data() {
-                                self.data[d].constant = Some(c.clone());
-                            }
-                            v
+                Val::Unknown if self.tsgo.0.is_some() => match self.literal_type(frame, m.property.span.start) {
+                    Some(c) => {
+                        let v = self.literal(frame, m.span);
+                        for d in v.data() {
+                            self.data[d].constant = Some(c.clone());
                         }
-                        None => Val::Unknown,
+                        v
                     }
-                }
+                    None => Val::Unknown,
+                },
                 // `(await import("./image")).decodePngMetadata` (Rule 1.9).
                 Val::Module(f) => self.export(f, &m.property.name),
-                Val::Group(items, ..) => items
-                    .into_iter()
-                    .find(|(k, _)| k == m.property.name.as_str())
-                    .map_or(Val::Unknown, |(_, v)| v),
+                Val::Group(items, ..) => items.into_iter().find(|(k, _)| k == m.property.name.as_str()).map_or(Val::Unknown, |(_, v)| v),
                 Val::Data(ds) => match self.fn_field(&ds, &m.property.name) {
                     Some(f) => f,
                     // An inline projection is its parent (Rule 4.4).
@@ -2097,12 +1853,10 @@ impl<'a> Run<'_, 'a> {
                             }
                             items.push((k, v));
                         }
-                        ObjectPropertyKind::SpreadProperty(s) => {
-                            match self.eval(frame, &s.argument) {
-                                Val::Group(inner, ..) => items.extend(inner),
-                                v => items.push(("...".into(), v)),
-                            }
-                        }
+                        ObjectPropertyKind::SpreadProperty(s) => match self.eval(frame, &s.argument) {
+                            Val::Group(inner, ..) => items.extend(inner),
+                            v => items.push(("...".into(), v)),
+                        },
                     }
                 }
                 Val::Group(items, frame.file, o.span.start)
@@ -2111,9 +1865,7 @@ impl<'a> Run<'_, 'a> {
                 let mut deps = BTreeSet::new();
                 for el in &a.elements {
                     match el {
-                        ArrayExpressionElement::SpreadElement(s) => {
-                            deps.extend(self.eval(frame, &s.argument).data())
-                        }
+                        ArrayExpressionElement::SpreadElement(s) => deps.extend(self.eval(frame, &s.argument).data()),
                         ArrayExpressionElement::Elision(_) => {}
                         other => {
                             if let Some(x) = other.as_expression() {
@@ -2181,15 +1933,10 @@ impl<'a> Run<'_, 'a> {
             Expression::AwaitExpression(a) => self.eval(frame, &a.argument),
             // A literal specifier is a workspace module Tier 1 can follow (Rule 1.9).
             Expression::ImportExpression(i) => match &i.source {
-                Expression::StringLiteral(spec) => {
-                    match self
-                        .ws
-                        .resolve_module(frame.file, spec.value.as_str().unwrap_or(""))
-                    {
-                        Some(f) => Val::Module(f),
-                        None => Val::Unknown,
-                    }
-                }
+                Expression::StringLiteral(spec) => match self.ws.resolve_module(frame.file, spec.value.as_str().unwrap_or("")) {
+                    Some(f) => Val::Module(f),
+                    None => Val::Unknown,
+                },
                 _ => Val::Unknown,
             },
             Expression::ParenthesizedExpression(p) => self.eval(frame, &p.expression),
@@ -2207,12 +1954,7 @@ impl<'a> Run<'_, 'a> {
             Expression::AssignmentExpression(a) => self.assign(frame, a),
             // ``client.$executeRaw`UPDATE … ${patch}` ``: a call given the template's values.
             Expression::TaggedTemplateExpression(t) => {
-                let args: Vec<Val> = t
-                    .quasi
-                    .expressions
-                    .iter()
-                    .map(|x| self.eval(frame, x))
-                    .collect();
+                let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
                 if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
                     return self.ask_actor(frame, &actor, &function, args, t.span.start);
                 }
@@ -2239,11 +1981,7 @@ impl<'a> Run<'_, 'a> {
                         d @ Val::Data(_) => d,
                         Val::Group(items, ..) => m
                             .static_property_name()
-                            .and_then(|k| {
-                                items
-                                    .into_iter()
-                                    .find(|(n, _)| Some(n.as_str()) == k.as_str())
-                            })
+                            .and_then(|k| items.into_iter().find(|(n, _)| Some(n.as_str()) == k.as_str()))
                             .map_or(Val::Unknown, |(_, v)| v),
                         _ => Val::Unknown,
                     },
@@ -2269,11 +2007,7 @@ impl<'a> Run<'_, 'a> {
             && !frame.locals.contains_key(id.name.as_str())
             && file.stores.contains(id.name.as_str())
         {
-            let chain = (
-                format!("store:{}#{}", file.rel, id.name),
-                id.name.to_string(),
-                Vec::new(),
-            );
+            let chain = (format!("store:{}#{}", file.rel, id.name), id.name.to_string(), Vec::new());
             let d = self.store_datum(&chain);
             self.store_write(frame, &chain.0, d, right.data());
         } else if let Some((f, setter)) = self.setter_of(frame, &a.left) {
@@ -2285,13 +2019,9 @@ impl<'a> Run<'_, 'a> {
         } else if let AssignmentTarget::PrivateFieldExpression(m) = &a.left {
             let key = format!("#{}", m.field.name);
             let chain = match &m.object {
-                Expression::ThisExpression(_) => frame.class.as_ref().map(|class| {
-                    (
-                        format!("store:{}#{class}.{key}", file.rel),
-                        key.clone(),
-                        Vec::new(),
-                    )
-                }),
+                Expression::ThisExpression(_) => {
+                    frame.class.as_ref().map(|class| (format!("store:{}#{class}.{key}", file.rel), key.clone(), Vec::new()))
+                }
                 obj => self.store_chain(frame, obj).map(|(b, r, mut props)| {
                     props.push(key.clone());
                     (b, r, props)
@@ -2310,9 +2040,7 @@ impl<'a> Run<'_, 'a> {
         } else if let AssignmentTarget::StaticMemberExpression(m) = &a.left
             && matches!(m.object, Expression::ThisExpression(_))
             && let Some(class) = frame.class.clone()
-            && file
-                .box_name(&format!("{class}.{}", m.property.name))
-                .is_none()
+            && file.box_name(&format!("{class}.{}", m.property.name)).is_none()
         {
             // `this.statusCode = code`: a write to the field's store (Rule 3.2).
             let p = m.property.name.to_string();
@@ -2390,10 +2118,7 @@ impl<'a> Run<'_, 'a> {
                 let target = match frame.locals.get(name) {
                     Some(Val::Func(f, n)) => Some(Val::Func(*f, n.clone())),
                     Some(Val::Closure(c)) => Some(Val::Closure(*c)),
-                    _ => self
-                        .ws
-                        .resolve(frame.file, name)
-                        .map(|(f, n)| Val::Func(f, n)),
+                    _ => self.ws.resolve(frame.file, name).map(|(f, n)| Val::Func(f, n)),
                 };
                 (name.to_string(), target)
             }
@@ -2409,16 +2134,12 @@ impl<'a> Run<'_, 'a> {
                     let name = n.name.to_string();
                     let v = match &a.value {
                         Some(JSXAttributeValue::StringLiteral(s)) => self.literal(frame, s.span),
-                        Some(JSXAttributeValue::ExpressionContainer(x)) => {
-                            match x.expression.as_expression() {
-                                Some(e) => self.eval(frame, e),
-                                None => Val::Unknown,
-                            }
-                        }
+                        Some(JSXAttributeValue::ExpressionContainer(x)) => match x.expression.as_expression() {
+                            Some(e) => self.eval(frame, e),
+                            None => Val::Unknown,
+                        },
                         Some(JSXAttributeValue::Element(inner)) => self.eval_jsx(frame, inner),
-                        Some(JSXAttributeValue::Fragment(fr)) => {
-                            Val::Data(self.eval_children(frame, &fr.children))
-                        }
+                        Some(JSXAttributeValue::Fragment(fr)) => Val::Data(self.eval_children(frame, &fr.children)),
                         None => Val::Unknown,
                     };
                     // A DOM event prop on an element is a User entry (Rule 6.1, 6.2).
@@ -2428,8 +2149,7 @@ impl<'a> Run<'_, 'a> {
                         let site = self.line_of(frame.file, a.span.start);
                         // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
                         // not move when lines above it change (Rule 6.2).
-                        let by_name = handler_name(a)
-                            .map(|h| format!("{}:{h}", self.ws.files[frame.file].rel));
+                        let by_name = handler_name(a).map(|h| format!("{}:{h}", self.ws.files[frame.file].rel));
                         // An entry with a site runs only that handler, on any element;
                         // otherwise DOM events on elements are User entries.
                         let (wanted, named) = if self.site.is_some() || !self.wanted.is_empty() {
@@ -2444,12 +2164,7 @@ impl<'a> Run<'_, 'a> {
                             (component.is_none(), None)
                         };
                         if wanted && self.handler_sites.insert(site.clone()) {
-                            self.handlers.push(Handler {
-                                closure: c,
-                                prop: name.clone(),
-                                site,
-                                named,
-                            });
+                            self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
                         }
                     }
                     items.push((name, v));
@@ -2486,18 +2201,11 @@ impl<'a> Run<'_, 'a> {
     fn hook_name(&self, frame: &Frame, callee: &Expression) -> Option<String> {
         let file = &self.ws.files[frame.file];
         match callee {
-            Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => file
-                .imports
-                .get(id.name.as_str())
-                .filter(|i| i.module == "react")
-                .map(|i| i.name.clone()),
+            Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
+                file.imports.get(id.name.as_str()).filter(|i| i.module == "react").map(|i| i.name.clone())
+            }
             Expression::StaticMemberExpression(m) => match &m.object {
-                Expression::Identifier(o)
-                    if file
-                        .imports
-                        .get(o.name.as_str())
-                        .is_some_and(|i| i.module == "react") =>
-                {
+                Expression::Identifier(o) if file.imports.get(o.name.as_str()).is_some_and(|i| i.module == "react") => {
                     Some(m.property.name.to_string())
                 }
                 _ => None,
@@ -2530,26 +2238,19 @@ impl<'a> Run<'_, 'a> {
         // `this.prismaClient.selectedSlots.findFirst(…)`, `this.#client.responses.create(…)`:
         // the field's written type.
         let private = match e {
-            Expression::PrivateFieldExpression(p)
-                if matches!(p.object, Expression::ThisExpression(_)) =>
-            {
+            Expression::PrivateFieldExpression(p) if matches!(p.object, Expression::ThisExpression(_)) => {
                 Some(format!("#{}", p.field.name))
             }
             _ => None,
         };
         let this_field: Option<(String, &[&str])> = match (&private, e) {
             (Some(f), _) => Some((f.clone(), path.as_slice())),
-            (None, Expression::ThisExpression(_)) => {
-                path.split_last().map(|(f, rest)| ((*f).to_string(), rest))
-            }
+            (None, Expression::ThisExpression(_)) => path.split_last().map(|(f, rest)| ((*f).to_string(), rest)),
             _ => None,
         };
         if let Some((field, rest)) = this_field
             && let Some(class) = &frame.class
-            && let Some(t) = file
-                .classes
-                .get(class)
-                .and_then(|c| c.field_types.get(&field))
+            && let Some(t) = file.classes.get(class).and_then(|c| c.field_types.get(&field))
         {
             let module = self.type_module(frame.file, t);
             let mut names: Vec<&str> = rest.to_vec();
@@ -2569,10 +2270,7 @@ impl<'a> Run<'_, 'a> {
             names.reverse();
             return Some((module, format!("{t}.{}", names.join("."))));
         }
-        if frame.locals.contains_key(root)
-            || file.fns.contains_key(root)
-            || file.stores.contains(root)
-        {
+        if frame.locals.contains_key(root) || file.fns.contains_key(root) || file.stores.contains(root) {
             return None;
         }
         path.push(root);
@@ -2581,20 +2279,14 @@ impl<'a> Run<'_, 'a> {
             // An imported function, called directly; a workspace module by its specifier.
             Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
             // `mime.contentType(v)`, mime from `require('mime-types')`.
-            Some(imp) if imp.name == "*" && imp.file.is_none() => {
-                Some((imp.module.clone(), path[1..].join(".")))
-            }
+            Some(imp) if imp.name == "*" && imp.file.is_none() => Some((imp.module.clone(), path[1..].join("."))),
             Some(_) => None,
             None => Some(("globalThis".to_string(), path.join("."))),
         }
     }
 
     /// The boundary-catalog sink `callee` names, with its payload argument (Rule 6.3).
-    fn sink(
-        &self,
-        frame: &Frame,
-        callee: &Expression,
-    ) -> Option<(usize, Option<String>, String, Option<usize>)> {
+    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<(usize, Option<String>, String, Option<usize>)> {
         if let Some((module, function)) = self.boundary_name(frame, callee)
             && let Some(s) = self.ws.catalog.sink(&module, &function)
         {
@@ -2612,10 +2304,7 @@ impl<'a> Run<'_, 'a> {
         let Expression::Identifier(id) = e.without_parentheses() else {
             return None;
         };
-        if !matches!(
-            frame.locals.get(id.name.as_str()),
-            Some(Val::Data(_) | Val::Unknown)
-        ) {
+        if !matches!(frame.locals.get(id.name.as_str()), Some(Val::Data(_) | Val::Unknown)) {
             return None;
         }
         let function = m.property.name.to_string();
@@ -2631,10 +2320,7 @@ impl<'a> Run<'_, 'a> {
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
                 Some(f @ (Val::Func(..) | Val::Closure(_))) => Some(f.clone()),
                 Some(_) => None,
-                None => self
-                    .ws
-                    .resolve(frame.file, id.name.as_str())
-                    .map(|(f, n)| Val::Func(f, n)),
+                None => self.ws.resolve(frame.file, id.name.as_str()).map(|(f, n)| Val::Func(f, n)),
             },
             Expression::StaticMemberExpression(m) => {
                 let Expression::Identifier(id) = &m.object else {
@@ -2656,19 +2342,14 @@ impl<'a> Run<'_, 'a> {
 
     /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.
     fn site_match(&self, candidate: &str) -> Option<String> {
-        (self.site.as_deref() == Some(candidate) || self.wanted.contains(candidate))
-            .then(|| candidate.to_string())
+        (self.site.as_deref() == Some(candidate) || self.wanted.contains(candidate)).then(|| candidate.to_string())
     }
 
     fn fn_field(&self, ds: &BTreeSet<D>, name: &str) -> Option<Val> {
         let [d] = ds.iter().collect::<Vec<_>>()[..] else {
             return None;
         };
-        self.fn_fields
-            .get(d)?
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
+        self.fn_fields.get(d)?.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
     }
 
     /// What an argument names, for a sink's target: a string as written, or the name it was
@@ -2693,9 +2374,7 @@ impl<'a> Run<'_, 'a> {
     fn module_of(&self, frame: &Frame, e: &Expression) -> Option<usize> {
         match e {
             Expression::ImportExpression(i) => match &i.source {
-                Expression::StringLiteral(spec) => self
-                    .ws
-                    .resolve_module(frame.file, spec.value.as_str().unwrap_or("")),
+                Expression::StringLiteral(spec) => self.ws.resolve_module(frame.file, spec.value.as_str().unwrap_or("")),
                 _ => None,
             },
             Expression::AwaitExpression(a) => self.module_of(frame, &a.argument),
@@ -2730,10 +2409,7 @@ impl<'a> Run<'_, 'a> {
     /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
     fn type_module(&self, file: usize, name: &str) -> String {
         match self.ws.files[file].imports.get(name) {
-            Some(i) => i
-                .file
-                .and_then(|t| self.ws.package_of(t))
-                .unwrap_or_else(|| i.module.clone()),
+            Some(i) => i.file.and_then(|t| self.ws.package_of(t)).unwrap_or_else(|| i.module.clone()),
             None => String::new(),
         }
     }
@@ -2799,9 +2475,7 @@ impl<'a> Run<'_, 'a> {
                 let mut classes = Vec::new();
                 for m in &u.types {
                     match m {
-                        TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_) => {
-                            out.optional = true
-                        }
+                        TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_) => out.optional = true,
                         other => {
                             let inner = self.ty_in(file, other, depth);
                             out.members.extend(inner.members);
@@ -2830,16 +2504,12 @@ impl<'a> Run<'_, 'a> {
         match e.without_parentheses() {
             Expression::ThisExpression(_) => {
                 let class = frame.class.clone()?;
-                self.ws.files[frame.file]
-                    .classes
-                    .contains_key(&class)
-                    .then_some((frame.file, class))
+                self.ws.files[frame.file].classes.contains_key(&class).then_some((frame.file, class))
             }
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
-                Some(Val::Data(ds)) => ds
-                    .iter()
-                    .find_map(|d| self.data[*d].class.clone())
-                    .or_else(|| ds.iter().find_map(|d| self.data[*d].ty.class.clone())),
+                Some(Val::Data(ds)) => {
+                    ds.iter().find_map(|d| self.data[*d].class.clone()).or_else(|| ds.iter().find_map(|d| self.data[*d].ty.class.clone()))
+                }
                 _ => None,
             },
             // `this.#llmClient`, `providers.openai`: the class the field holds.
@@ -2869,11 +2539,7 @@ impl<'a> Run<'_, 'a> {
             let one = news.iter().all(|k| *k == news[0]) && news.len() == values.len();
             return one.then(|| news[0].clone());
         }
-        let t = self.ws.files[cf]
-            .classes
-            .get(class)?
-            .field_types
-            .get(field)?;
+        let t = self.ws.files[cf].classes.get(class)?.field_types.get(field)?;
         self.ws.resolve_class(cf, t)
     }
 
@@ -2895,11 +2561,7 @@ impl<'a> Run<'_, 'a> {
         let Some((cf, class)) = self.class_of(frame, obj) else {
             return;
         };
-        let Some(t) = self.ws.files[cf]
-            .classes
-            .get(&class)
-            .and_then(|c| c.field_types.get(&field))
-        else {
+        let Some(t) = self.ws.files[cf].classes.get(&class).and_then(|c| c.field_types.get(&field)) else {
             return;
         };
         let ty = self.ty_named(cf, &t.clone());
@@ -2937,9 +2599,11 @@ impl<'a> Run<'_, 'a> {
             return false;
         };
         self.ws.method(cf, &class, &name).is_none()
-            && self.ws.field_values(cf, &class, &name).iter().any(
-                |(vf, v)| matches!(v, FieldValue::Name(n) if self.ws.resolve(*vf, n).is_some()),
-            )
+            && self
+                .ws
+                .field_values(cf, &class, &name)
+                .iter()
+                .any(|(vf, v)| matches!(v, FieldValue::Name(n) if self.ws.resolve(*vf, n).is_some()))
     }
 
     /// The functions `this.field` may hold, as a value to pass on.
@@ -2967,35 +2631,18 @@ impl<'a> Run<'_, 'a> {
 
     /// An exchange with the actor that answers a call (Rule 6.7). The actor makes its
     /// answer from what it was given: the slice keeps the request.
-    fn ask_actor(
-        &mut self,
-        frame: &mut Frame,
-        actor: &str,
-        function: &str,
-        args: Vec<Val>,
-        at: u32,
-    ) -> Val {
+    fn ask_actor(&mut self, frame: &mut Frame, actor: &str, function: &str, args: Vec<Val>, at: u32) -> Val {
         let given = self.shown_args(frame, &args);
         let d = self.datum(self.site(frame.file, at));
         let request: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-        self.data[d]
-            .deps
-            .extend(request.into_iter().filter(|x| *x != d));
-        self.data[d].hint.get_or_insert_with(|| {
-            format!("{}()", function.rsplit('.').next().unwrap_or(function))
-        });
+        self.data[d].deps.extend(request.into_iter().filter(|x| *x != d));
+        self.data[d].hint.get_or_insert_with(|| format!("{}()", function.rsplit('.').next().unwrap_or(function)));
         let line = format!("actor {actor} : answers {function}");
         if !self.actors.contains(&line) {
             self.actors.push(line);
         }
         let conds = frame.conds.clone();
-        self.exchange_when(
-            &frame.box_id,
-            &format!("actor:{actor}"),
-            given,
-            BTreeSet::from([d]),
-            &conds,
-        );
+        self.exchange_when(&frame.box_id, &format!("actor:{actor}"), given, BTreeSet::from([d]), &conds);
         if let Some(x) = self.exchanges.last_mut() {
             x.function = Some(function.to_string());
         }
@@ -3046,9 +2693,7 @@ impl<'a> Run<'_, 'a> {
     fn setter_of(&self, frame: &Frame, t: &AssignmentTarget) -> Option<(usize, String)> {
         let (obj, name) = match t {
             AssignmentTarget::StaticMemberExpression(m) => (&m.object, m.property.name.to_string()),
-            AssignmentTarget::PrivateFieldExpression(m) => {
-                (&m.object, format!("#{}", m.field.name))
-            }
+            AssignmentTarget::PrivateFieldExpression(m) => (&m.object, format!("#{}", m.field.name)),
             _ => return None,
         };
         let (cf, class) = self.class_of(frame, obj)?;
@@ -3060,10 +2705,7 @@ impl<'a> Run<'_, 'a> {
         let text = &self.ws.files[frame.file].text[c.span.start as usize..c.span.end as usize];
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let site = self.line_of(frame.file, c.span.start);
-        self.gaps.insert((
-            frame.box_id.clone(),
-            format!("dynamic-dispatch {site} {text}"),
-        ));
+        self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
     }
 
     /// A method call on an object whose class the walk knows (Rule 1.11): a method, a getter
@@ -3094,9 +2736,7 @@ impl<'a> Run<'_, 'a> {
                 return Some(self.invoke(frame, t, args));
             }
             // `this.#notFound(path)`: every function the code puts in the field.
-            if matches!(obj.without_parentheses(), Expression::ThisExpression(_))
-                && !self.ws.field_values(cf, &class, &name).is_empty()
-            {
+            if matches!(obj.without_parentheses(), Expression::ThisExpression(_)) && !self.ws.field_values(cf, &class, &name).is_empty() {
                 let Val::OneOf(fns, unknown) = self.field_functions(frame, &c.callee) else {
                     return None;
                 };
@@ -3117,9 +2757,7 @@ impl<'a> Run<'_, 'a> {
         // call outside the workspace (Rule 1.6).
         // A `new Map()` is not a workspace object either: only classes the workspace defines.
         let values = self.ws.field_values(cf, &class, &field);
-        if !values.iter().any(
-            |(vf, v)| matches!(v, FieldValue::New(n) if self.ws.resolve_class(*vf, n).is_some()),
-        ) {
+        if !values.iter().any(|(vf, v)| matches!(v, FieldValue::New(n) if self.ws.resolve_class(*vf, n).is_some())) {
             return None;
         }
         let args = self.eval_args(frame, &c.arguments);
@@ -3129,10 +2767,7 @@ impl<'a> Run<'_, 'a> {
         let mut seen = HashSet::new();
         for (vf, v) in values {
             let method = match &v {
-                FieldValue::New(n) => self
-                    .ws
-                    .resolve_class(vf, n)
-                    .and_then(|(kf, k)| self.ws.method(kf, &k, &name)),
+                FieldValue::New(n) => self.ws.resolve_class(vf, n).and_then(|(kf, k)| self.ws.method(kf, &k, &name)),
                 _ => None,
             };
             match method {
@@ -3162,23 +2797,11 @@ impl<'a> Run<'_, 'a> {
         match v {
             Val::Func(file, name) => {
                 let def = *self.ws.files[file].fns.get(&name)?;
-                Some(Target {
-                    def,
-                    file,
-                    box_id: self.ws.box_id(file, &name),
-                    env: HashMap::new(),
-                    closure: false,
-                })
+                Some(Target { def, file, box_id: self.ws.box_id(file, &name), env: HashMap::new(), closure: false })
             }
             Val::Closure(c) => {
                 let cl = &self.closures[c];
-                Some(Target {
-                    def: cl.def,
-                    file: cl.file,
-                    box_id: cl.box_id.clone(),
-                    env: cl.env.clone(),
-                    closure: true,
-                })
+                Some(Target { def: cl.def, file: cl.file, box_id: cl.box_id.clone(), env: cl.env.clone(), closure: true })
             }
             _ => None,
         }
@@ -3212,22 +2835,13 @@ impl<'a> Run<'_, 'a> {
                 self.actors.push(line);
             }
             let conds = frame.conds.clone();
-            self.exchange_when(
-                &frame.box_id,
-                &format!("actor:{actor}"),
-                given,
-                BTreeSet::new(),
-                &conds,
-            );
+            self.exchange_when(&frame.box_id, &format!("actor:{actor}"), given, BTreeSet::new(), &conds);
             if let Some(x) = self.exchanges.last_mut() {
                 x.function = Some(function.to_string());
                 x.target = target;
             }
             if !delivered.is_empty() {
-                self.delivers
-                    .entry(frame.box_id.clone())
-                    .or_default()
-                    .extend(delivered);
+                self.delivers.entry(frame.box_id.clone()).or_default().extend(delivered);
             }
             return Val::Unknown;
         }
@@ -3238,10 +2852,7 @@ impl<'a> Run<'_, 'a> {
         }
         frame.delivered.extend(&delivered);
         if !delivered.is_empty() {
-            self.delivers
-                .entry(frame.box_id.clone())
-                .or_default()
-                .extend(delivered);
+            self.delivers.entry(frame.box_id.clone()).or_default().extend(delivered);
         }
         // What the sink call itself returns (a file handle, the reply again) is not
         // what it delivers: the actor does not get it back (Rule 6.12).
@@ -3261,41 +2872,29 @@ impl<'a> Run<'_, 'a> {
                 }
                 _ => m.property.name.to_string(),
             }),
-            Expression::Identifier(id) => self
-                .param_paths
-                .get(&(frame.box_id.clone(), id.name.to_string()))
-                .cloned(),
+            Expression::Identifier(id) => self.param_paths.get(&(frame.box_id.clone(), id.name.to_string())).cloned(),
             // `target: "social-ingestion-engagement-score"`: the name as written.
-            Expression::StringLiteral(sl) => sl
-                .value
-                .as_str()
-                .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace))
-                .map(str::to_string),
+            Expression::StringLiteral(sl) => {
+                sl.value.as_str().filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)).map(str::to_string)
+            }
             _ => None,
         }
     }
 
     fn note_arg_paths(&mut self, frame: &Frame, at: u32, args: &[Argument]) {
-        let paths: Vec<Option<String>> = args
-            .iter()
-            .map(|a| a.as_expression().and_then(|e| self.path_of(frame, e)))
-            .collect();
+        let paths: Vec<Option<String>> = args.iter().map(|a| a.as_expression().and_then(|e| self.path_of(frame, e))).collect();
         if paths.iter().any(Option::is_some) {
             self.arg_paths.insert((frame.file, at), paths);
         }
         // `dispatchIfComplete({ ctx, target: QueueName.X })`: each property's name, for a
         // parameter that takes the object apart.
         for (i, a) in args.iter().enumerate() {
-            if let Some(Expression::ObjectExpression(o)) =
-                a.as_expression().map(|e| e.without_parentheses())
-            {
+            if let Some(Expression::ObjectExpression(o)) = a.as_expression().map(|e| e.without_parentheses()) {
                 let fields: Vec<(String, String)> = o
                     .properties
                     .iter()
                     .filter_map(|p| match p {
-                        ObjectPropertyKind::ObjectProperty(p) => {
-                            Some((key_name(&p.key)?, self.path_of(frame, &p.value)?))
-                        }
+                        ObjectPropertyKind::ObjectProperty(p) => Some((key_name(&p.key)?, self.path_of(frame, &p.value)?)),
                         _ => None,
                     })
                     .collect();
@@ -3325,17 +2924,11 @@ impl<'a> Run<'_, 'a> {
             return BTreeSet::new();
         };
         match obj.without_parentheses() {
-            Expression::Identifier(id) => frame
-                .locals
-                .get(id.name.as_str())
-                .map(Val::data)
-                .unwrap_or_default(),
+            Expression::Identifier(id) => frame.locals.get(id.name.as_str()).map(Val::data).unwrap_or_default(),
             o => match self.store_chain(frame, o) {
-                Some((store, _, props)) if props.is_empty() => self
-                    .intern
-                    .get(&Origin::Store(store))
-                    .map(|d| BTreeSet::from([*d]))
-                    .unwrap_or_default(),
+                Some((store, _, props)) if props.is_empty() => {
+                    self.intern.get(&Origin::Store(store)).map(|d| BTreeSet::from([*d])).unwrap_or_default()
+                }
                 _ => BTreeSet::new(),
             },
         }
@@ -3348,12 +2941,7 @@ impl<'a> Run<'_, 'a> {
     fn queue_key(&self, receiver: &BTreeSet<D>) -> Option<String> {
         // A field written from a value read by name: `this.#deliveryQueue = deliveryQueue`,
         // given `fastify.queues.enrichmentHubspotDelivery`.
-        if let Some(p) = receiver.iter().find_map(|d| {
-            self.data[*d]
-                .store
-                .as_ref()
-                .and_then(|s| self.field_paths.get(s))
-        }) {
+        if let Some(p) = receiver.iter().find_map(|d| self.data[*d].store.as_ref().and_then(|s| self.field_paths.get(s))) {
             return Some(self.queue_name(p));
         }
         let mut todo: Vec<(D, u8)> = receiver.iter().map(|d| (*d, 0)).collect();
@@ -3377,11 +2965,7 @@ impl<'a> Run<'_, 'a> {
         // when nothing in the use case says what it was given.
         receiver.iter().find_map(|d| {
             let x = &self.data[*d];
-            x.locals
-                .first()
-                .map(|(_, l)| l.as_str())
-                .or(x.store.as_ref().and(x.name.as_deref()))
-                .map(kebab_name)
+            x.locals.first().map(|(_, l)| l.as_str()).or(x.store.as_ref().and(x.name.as_deref())).map(kebab_name)
         })
     }
 
@@ -3392,9 +2976,9 @@ impl<'a> Run<'_, 'a> {
         let mut out = BTreeSet::new();
         for v in vals {
             match v {
-                Val::Data(ds) => out.extend(ds.iter().copied().filter(|d| {
-                    !matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"))
-                })),
+                Val::Data(ds) => {
+                    out.extend(ds.iter().copied().filter(|d| !matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"))))
+                }
                 Val::Unknown => {}
                 _ => return None,
             }
@@ -3417,10 +3001,7 @@ impl<'a> Run<'_, 'a> {
                 Expression::Identifier(id) => Some(id.name.to_string()),
                 Expression::StaticMemberExpression(m) => {
                     let sp = m.span;
-                    self.ws.files[frame.file]
-                        .text
-                        .get(sp.start as usize..sp.end as usize)
-                        .map(str::to_string)
+                    self.ws.files[frame.file].text.get(sp.start as usize..sp.end as usize).map(str::to_string)
                 }
                 _ => None,
             }
@@ -3428,11 +3009,7 @@ impl<'a> Run<'_, 'a> {
         let first = c.arguments.first()?.as_expression()?;
         if let Expression::ObjectExpression(o) = first.without_parentheses() {
             return o.properties.iter().find_map(|p| match p {
-                ObjectPropertyKind::ObjectProperty(p)
-                    if matches!(key_name(&p.key).as_deref(), Some("url" | "path")) =>
-                {
-                    text(&p.value)
-                }
+                ObjectPropertyKind::ObjectProperty(p) if matches!(key_name(&p.key).as_deref(), Some("url" | "path")) => text(&p.value),
                 _ => None,
             });
         }
@@ -3449,11 +3026,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn call_here(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
-        let key = if self.site_handler {
-            self.call_key(frame, c)
-        } else {
-            None
-        };
+        let key = if self.site_handler { self.call_key(frame, c) } else { None };
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         if let Some(k) = &key
@@ -3462,27 +3035,13 @@ impl<'a> Run<'_, 'a> {
         {
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
-            let handed = c
-                .arguments
-                .iter()
-                .filter_map(|a| a.as_expression())
-                .find_map(|e| self.peek_fn(frame, e));
+            let handed = c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e));
             if let Some(f) = handed
                 && let Some(t) = self.target(f)
             {
-                self.closures.push(Closure {
-                    def: t.def,
-                    file: t.file,
-                    box_id: t.box_id,
-                    env: t.env,
-                });
+                self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
                 self.handler_sites.insert(site.clone());
-                self.handlers.push(Handler {
-                    closure: self.closures.len() - 1,
-                    prop: String::new(),
-                    site,
-                    named: None,
-                });
+                self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
             }
         }
         self.call_keys.push(key);
@@ -3513,15 +3072,7 @@ impl<'a> Run<'_, 'a> {
             let named = target_arg.map(|_| self.arg_name(frame, &c.arguments, target_arg));
             let args = self.eval_args(frame, &c.arguments);
             self.sink_target = named;
-            return self.sink_call(
-                frame,
-                payload,
-                actor,
-                &function,
-                args,
-                c.span.start,
-                &receiver,
-            );
+            return self.sink_call(frame, payload, actor, &function, args, c.span.start, &receiver);
         }
         // `prisma.$transaction(async (tx) => …)`: the function runs, given a value of the
         // receiver's type, and the call gives back what it returns (Rule 6.11).
@@ -3571,44 +3122,25 @@ impl<'a> Run<'_, 'a> {
         // declaration behind its type (Rule 7.5); otherwise a gap (Rule 9).
         if let Expression::Identifier(id) = &c.callee
             && let Some(v) = frame.locals.get(id.name.as_str()).cloned()
-            && !matches!(
-                v,
-                Val::Setter(_)
-                    | Val::Func(..)
-                    | Val::Closure(_)
-                    | Val::Resolver(_)
-                    | Val::OneOf(..)
-            )
+            && !matches!(v, Val::Setter(_) | Val::Func(..) | Val::Closure(_) | Val::Resolver(_) | Val::OneOf(..))
         {
             // A function an actor or a store gave is not data (Rule 1.2). A value a box
             // made and then calls an element of (`middleware[i][0][0]`) stays data: it is
             // more than the function in it.
-            let given: Vec<D> = v
-                .data()
-                .into_iter()
-                .filter(|d| self.data[*d].created_in.is_none())
-                .collect();
+            let given: Vec<D> = v.data().into_iter().filter(|d| self.data[*d].created_in.is_none()).collect();
             self.called.extend(given);
             let args = self.eval_args(frame, &c.arguments);
-            if let Some(t) = self
-                .resolve_tier2(frame, id.span.start)
-                .and_then(|f| self.target(f))
-            {
+            if let Some(t) = self.resolve_tier2(frame, id.span.start).and_then(|f| self.target(f)) {
                 self.call_at = at;
                 return self.invoke(frame, t, args);
             }
             let site = self.line_of(frame.file, id.span.start);
-            self.gaps.insert((
-                frame.box_id.clone(),
-                format!("unresolved-call {} {site}", id.name),
-            ));
+            self.gaps.insert((frame.box_id.clone(), format!("unresolved-call {} {site}", id.name)));
             // Its result is unknown, not made by anyone (Rule 9.3).
             return Val::one(self.opaque(frame, c.span.start));
         }
         // `(async () => { … })()`: the function runs here, in this box.
-        if let callee @ (Expression::ArrowFunctionExpression(_)
-        | Expression::FunctionExpression(_)) = c.callee.without_parentheses()
-        {
+        if let callee @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) = c.callee.without_parentheses() {
             let f = self.eval(frame, callee);
             let args = self.eval_args(frame, &c.arguments);
             if let Some(t) = self.target(f) {
@@ -3624,11 +3156,7 @@ impl<'a> Run<'_, 'a> {
                 if matches!(m.expression, Expression::NumericLiteral(_))
         );
         if let Expression::ComputedMemberExpression(m) = &c.callee
-            && (element_of_data
-                || !matches!(
-                    m.expression,
-                    Expression::StringLiteral(_) | Expression::NumericLiteral(_)
-                ))
+            && (element_of_data || !matches!(m.expression, Expression::StringLiteral(_) | Expression::NumericLiteral(_)))
         {
             self.eval(frame, &m.object);
             self.eval(frame, &m.expression);
@@ -3636,10 +3164,7 @@ impl<'a> Run<'_, 'a> {
             let text = &self.ws.files[frame.file].text[c.span.start as usize..c.span.end as usize];
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let site = self.line_of(frame.file, c.span.start);
-            self.gaps.insert((
-                frame.box_id.clone(),
-                format!("dynamic-dispatch {site} {text}"),
-            ));
+            self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
             return Val::one(self.opaque(frame, c.span.start));
         }
         // `super(…)`: the superclass's constructor.
@@ -3659,8 +3184,7 @@ impl<'a> Run<'_, 'a> {
         if let Expression::StaticMemberExpression(m) = &c.callee
             && matches!(&m.object, Expression::Identifier(o) if o.name == "Promise")
             && matches!(m.property.name.as_str(), "all" | "allSettled")
-            && let Some(Expression::ArrayExpression(arr)) =
-                c.arguments.first().and_then(|a| a.as_expression())
+            && let Some(Expression::ArrayExpression(arr)) = c.arguments.first().and_then(|a| a.as_expression())
         {
             let mut items = Vec::new();
             for (i, el) in arr.elements.iter().enumerate() {
@@ -3677,19 +3201,12 @@ impl<'a> Run<'_, 'a> {
         let callee: Option<Val> = match &c.callee {
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
                 Some(v) => Some(v.clone()),
-                None => self
-                    .ws
-                    .resolve(frame.file, id.name.as_str())
-                    .map(|(f, n)| Val::Func(f, n)),
+                None => self.ws.resolve(frame.file, id.name.as_str()).map(|(f, n)| Val::Func(f, n)),
             },
-            Expression::StaticMemberExpression(m)
-                if matches!(m.object, Expression::ThisExpression(_)) =>
-            {
+            Expression::StaticMemberExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => {
                 frame.class.as_ref().and_then(|class| {
                     let n = format!("{class}.{}", m.property.name);
-                    self.ws.files[frame.file]
-                        .box_name(&n)
-                        .map(|n| Val::Func(frame.file, n))
+                    self.ws.files[frame.file].box_name(&n).map(|n| Val::Func(frame.file, n))
                 })
             }
             // `(await import("./image")).decodePngMetadata(blob)` (Rule 1.9), and a function
@@ -3700,9 +3217,7 @@ impl<'a> Run<'_, 'a> {
                 .map(|f| self.export(f, &m.property.name))
                 .or_else(|| match &m.object {
                     Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
-                        self.ws
-                            .resolve(frame.file, &format!("{}.{}", id.name, m.property.name))
-                            .map(|(f, n)| Val::Func(f, n))
+                        self.ws.resolve(frame.file, &format!("{}.{}", id.name, m.property.name)).map(|(f, n)| Val::Func(f, n))
                     }
                     _ => None,
                 })
@@ -3739,11 +3254,7 @@ impl<'a> Run<'_, 'a> {
         {
             let file = &self.ws.files[frame.file];
             if !file.fns.contains_key(&format!("{class}.setState")) {
-                let chain = (
-                    format!("store:{}#{class}.state", file.rel),
-                    "state".to_string(),
-                    Vec::new(),
-                );
+                let chain = (format!("store:{}#{class}.state", file.rel), "state".to_string(), Vec::new());
                 let args = self.eval_args(frame, &c.arguments);
                 let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
                 let d = self.store_datum(&chain);
@@ -3815,20 +3326,10 @@ impl<'a> Run<'_, 'a> {
                 return Val::Data(receiver);
             }
             if let Some(sk) = self.ws.catalog.sink(&module, &function).cloned() {
-                let named = sk
-                    .target_arg
-                    .map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
+                let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
                 let args = self.eval_args(frame, &c.arguments);
                 self.sink_target = named;
-                return self.sink_call(
-                    frame,
-                    sk.payload,
-                    sk.actor,
-                    &function,
-                    args,
-                    c.span.start,
-                    &receiver,
-                );
+                return self.sink_call(frame, sk.payload, sk.actor, &function, args, c.span.start, &receiver);
             }
             if let Some(h) = self.ws.catalog.handler(&module, &function).cloned() {
                 // The handler is called later, by the framework: here it only learns its
@@ -3851,8 +3352,7 @@ impl<'a> Run<'_, 'a> {
                     }
                 }
                 for cl in fns {
-                    self.param_types
-                        .insert(cl, (h.module.clone(), h.params.clone()));
+                    self.param_types.insert(cl, (h.module.clone(), h.params.clone()));
                 }
                 return Val::Unknown;
             }
@@ -3890,25 +3390,17 @@ impl<'a> Run<'_, 'a> {
             _ => None,
         };
         if let Some(n) = callee_name {
-            self.data[result]
-                .hint
-                .get_or_insert_with(|| format!("{n}()"));
+            self.data[result].hint.get_or_insert_with(|| format!("{n}()"));
         }
         // A callback passed to it runs here: an array method hands it the elements, anything
         // else the call's own result (`canvas.toBlob((blob) => …)`).
-        let elementwise =
-            method.is_some_and(|m| ELEMENT_CALLBACKS.contains(&m.property.name.as_str()));
+        let elementwise = method.is_some_and(|m| ELEMENT_CALLBACKS.contains(&m.property.name.as_str()));
         for a in &args {
             let Some(t) = self.target(a.clone()) else {
                 continue;
             };
             let arg = if elementwise {
-                Val::Data(
-                    receiver
-                        .iter()
-                        .map(|r| self.part(*r, "[]", true, &Ty::default()))
-                        .collect(),
-                )
+                Val::Data(receiver.iter().map(|r| self.part(*r, "[]", true, &Ty::default())).collect())
             } else {
                 Val::one(result)
             };
@@ -3925,34 +3417,21 @@ impl<'a> Run<'_, 'a> {
         let tsgo = self.tsgo.0.as_mut()?;
         let file = &self.ws.files[frame.file];
         let pos = utf16_offset(file.text, start as usize);
-        let decls = tsgo
-            .callee_declarations(&self.root.join(&file.rel), pos)
-            .ok()?;
+        let decls = tsgo.callee_declarations(&self.root.join(&file.rel), pos).ok()?;
         let mut found = None;
         for d in decls {
-            let rel = d
-                .path
-                .strip_prefix(self.root)
-                .ok()?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = d.path.strip_prefix(self.root).ok()?.to_string_lossy().replace('\\', "/");
             let idx = self.ws.files.iter().position(|f| f.rel == rel)?;
             let f = &self.ws.files[idx];
             // Match the declaration's end first (it names anonymous functions too), then its name.
             let by_end = d.end.and_then(|end| {
-                let mut hits = f
-                    .fns
-                    .iter()
-                    .filter(|(_, def)| utf16_offset(f.text, def.span_end()) == end);
+                let mut hits = f.fns.iter().filter(|(_, def)| utf16_offset(f.text, def.span_end()) == end);
                 let hit = hits.next().map(|(k, _)| k.clone());
                 if hits.next().is_some() { None } else { hit }
             });
             let suffix = format!(".{}", d.name);
             let by_name = || {
-                let mut names = f
-                    .fns
-                    .keys()
-                    .filter(|k| **k == d.name || k.ends_with(&suffix));
+                let mut names = f.fns.keys().filter(|k| **k == d.name || k.ends_with(&suffix));
                 let name = names.next()?.clone();
                 names.next().is_none().then_some(name)
             };
@@ -4001,18 +3480,10 @@ impl<'a> Run<'_, 'a> {
         // Data made during this call are new to the caller (Rule 5.6).
         let born = self.data.len();
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-        let shown = if inline {
-            BTreeSet::new()
-        } else {
-            self.shown_args(frame, &args)
-        };
+        let shown = if inline { BTreeSet::new() } else { self.shown_args(frame, &args) };
         let mut callee = Frame::new(t.file, t.box_id.clone());
         callee.locals = t.env;
-        let paths = self
-            .sites
-            .last()
-            .and_then(|s| self.arg_paths.get(s))
-            .cloned();
+        let paths = self.sites.last().and_then(|s| self.arg_paths.get(s)).cloned();
         let site = self.sites.last().copied();
         for (i, p) in t.def.params().items.iter().enumerate() {
             // Each call says what its own arguments were read by: one from an earlier call
@@ -4027,8 +3498,7 @@ impl<'a> Run<'_, 'a> {
             if let BindingPattern::ObjectPattern(op) = &p.pattern {
                 for prop in &op.properties {
                     if let BindingPattern::BindingIdentifier(id) = &prop.value {
-                        self.param_paths
-                            .remove(&(t.box_id.clone(), id.name.to_string()));
+                        self.param_paths.remove(&(t.box_id.clone(), id.name.to_string()));
                     }
                 }
             }
@@ -4037,42 +3507,26 @@ impl<'a> Run<'_, 'a> {
                 && let Some(fields) = self.arg_field_paths.get(&(f, at, i)).cloned()
             {
                 for prop in &op.properties {
-                    if let (Some(k), BindingPattern::BindingIdentifier(id)) =
-                        (key_name(&prop.key), &prop.value)
+                    if let (Some(k), BindingPattern::BindingIdentifier(id)) = (key_name(&prop.key), &prop.value)
                         && let Some((_, path)) = fields.iter().find(|(fk, _)| *fk == k)
                     {
-                        self.param_paths
-                            .insert((t.box_id.clone(), id.name.to_string()), path.clone());
+                        self.param_paths.insert((t.box_id.clone(), id.name.to_string()), path.clone());
                     }
                 }
             }
             let v = args.get(i).cloned().unwrap_or(Val::Unknown);
-            self.bind_pattern(
-                &mut callee,
-                &p.pattern,
-                v,
-                &self.ann_ty_in(t.file, &p.type_annotation),
-                Bind::Param,
-            );
+            self.bind_pattern(&mut callee, &p.pattern, v, &self.ann_ty_in(t.file, &p.type_annotation), Bind::Param);
         }
         // `constructor(private prismaClient: PrismaClient)`: the argument is written to the
         // field (Rule 1.15).
-        if let Some(class) = t
-            .box_id
-            .split_once('#')
-            .and_then(|(_, n)| n.strip_suffix(".constructor"))
-        {
+        if let Some(class) = t.box_id.split_once('#').and_then(|(_, n)| n.strip_suffix(".constructor")) {
             for (i, p) in t.def.params().items.iter().enumerate() {
                 if (p.accessibility.is_some() || p.readonly)
                     && let BindingPattern::BindingIdentifier(id) = &p.pattern
                 {
                     let written = args.get(i).map(Val::data).unwrap_or_default();
                     let rel = self.ws.files[t.file].rel.clone();
-                    let chain = (
-                        format!("store:{rel}#{class}.{}", id.name),
-                        id.name.to_string(),
-                        Vec::new(),
-                    );
+                    let chain = (format!("store:{rel}#{class}.{}", id.name), id.name.to_string(), Vec::new());
                     let d = self.store_datum(&chain);
                     self.store_write(&callee, &chain.0, d, written);
                 }
@@ -4082,18 +3536,8 @@ impl<'a> Run<'_, 'a> {
         if let Some(rest) = &t.def.params().rest {
             let n = t.def.params().items.len();
             let ds: BTreeSet<D> = args.iter().skip(n).flat_map(Val::data).collect();
-            let v = if ds.is_empty() {
-                Val::Unknown
-            } else {
-                Val::Data(ds)
-            };
-            self.bind_pattern(
-                &mut callee,
-                &rest.rest.argument,
-                v,
-                &Ty::default(),
-                Bind::Param,
-            );
+            let v = if ds.is_empty() { Val::Unknown } else { Val::Data(ds) };
+            self.bind_pattern(&mut callee, &rest.rest.argument, v, &Ty::default(), Bind::Param);
         }
         callee.inset.extend(&given);
         callee.inset.extend(&shown);
@@ -4116,13 +3560,8 @@ impl<'a> Run<'_, 'a> {
                 // A function that sometimes returns `null` or `undefined` gives what else it
                 // returns: those carry no data (Rule 2.14).
                 let all: BTreeSet<D> = rets.iter().flat_map(Val::data).collect();
-                let empty =
-                    |d: &D| matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"));
-                if all.iter().any(|d| !empty(d)) {
-                    Val::Data(all.into_iter().filter(|d| !empty(d)).collect())
-                } else {
-                    Val::Data(all)
-                }
+                let empty = |d: &D| matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"));
+                if all.iter().any(|d| !empty(d)) { Val::Data(all.into_iter().filter(|d| !empty(d)).collect()) } else { Val::Data(all) }
             }
         };
         if inline {
@@ -4133,24 +3572,16 @@ impl<'a> Run<'_, 'a> {
             frame.delivered.extend(callee.delivered);
             return result;
         }
-        let fn_name = t
-            .box_id
-            .rsplit_once(['#', '.'])
-            .map_or(t.box_id.as_str(), |(_, n)| n);
+        let fn_name = t.box_id.rsplit_once(['#', '.']).map_or(t.box_id.as_str(), |(_, n)| n);
         for d in result.data() {
             if self.data[d].name.is_none() {
-                self.data[d]
-                    .hint
-                    .get_or_insert_with(|| format!("{fn_name}()"));
+                self.data[d].hint.get_or_insert_with(|| format!("{fn_name}()"));
             }
         }
         let mut got = result.data();
         // An update is part of the result for every caller that passed the datum in (Rule 5.4).
         for (d, from) in std::mem::take(&mut callee.updated) {
-            self.updates
-                .entry((t.box_id.clone(), d))
-                .or_default()
-                .extend(from.iter().copied());
+            self.updates.entry((t.box_id.clone(), d)).or_default().extend(from.iter().copied());
             if given.contains(&d) {
                 got.insert(d);
             }
@@ -4186,27 +3617,17 @@ impl<'a> Run<'_, 'a> {
         }
         let event = &h.prop[2..];
         let ev = self.event_datum(&h.site, event);
-        self.actors
-            .push(format!("actor User : dom-event {} {}", h.prop, h.site));
+        self.actors.push(format!("actor User : dom-event {} {}", h.prop, h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
         frame.locals = t.env;
         if let Some(p) = t.def.params().items.first() {
-            self.bind_pattern(
-                &mut frame,
-                &p.pattern,
-                Val::one(ev),
-                &Ty::default(),
-                Bind::Param,
-            );
+            self.bind_pattern(&mut frame, &p.pattern, Val::one(ev), &Ty::default(), Bind::Param);
         }
         frame.inset.insert(ev);
         self.stack = vec![t.box_id.clone()];
         self.exec_body(&mut frame, t.def);
         for (d, from) in std::mem::take(&mut frame.updated) {
-            self.updates
-                .entry((t.box_id.clone(), d))
-                .or_default()
-                .extend(from);
+            self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }
         let got = frame.delivered.clone();
         self.exchange("actor:User", &t.box_id, BTreeSet::from([ev]), got);
@@ -4262,8 +3683,7 @@ impl<'a> Run<'_, 'a> {
     /// gives its parameters and gets what it returns or delivers (Rule 6.10).
     fn run_site_handler(&mut self, h: &Handler, t: Target<'a>) {
         let actor = self.entry_actor.clone();
-        self.actors
-            .push(format!("actor {actor} : handler {}", h.site));
+        self.actors.push(format!("actor {actor} : handler {}", h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
         frame.locals = t.env;
         let mut given = BTreeSet::new();
@@ -4279,10 +3699,7 @@ impl<'a> Run<'_, 'a> {
             let d = self.datum(Origin::Event(format!("{}/{i}", h.site)));
             self.data[d].optional = p.optional || ty.optional;
             // A reply is the way back to the actor, not something the actor gives.
-            let channel = ty
-                .named
-                .as_ref()
-                .is_some_and(|(m, t)| self.ws.catalog.sink_type(m, t));
+            let channel = ty.named.as_ref().is_some_and(|(m, t)| self.ws.catalog.sink_type(m, t));
             if !channel {
                 given.insert(d);
             }
@@ -4292,10 +3709,7 @@ impl<'a> Run<'_, 'a> {
         self.stack = vec![t.box_id.clone()];
         self.exec_body(&mut frame, t.def);
         for (d, from) in std::mem::take(&mut frame.updated) {
-            self.updates
-                .entry((t.box_id.clone(), d))
-                .or_default()
-                .extend(from);
+            self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }
         let mut got = self.returned(&frame, &t.box_id);
         got.extend(&frame.delivered);
@@ -4416,10 +3830,7 @@ impl Model {
         let file = id.strip_prefix("store:").unwrap_or(id);
         (!file.ends_with('/') && !id.starts_with("actor:") && !file.is_empty() && file != ".")
             .then(|| {
-                self.code
-                    .keys()
-                    .any(|b| b.strip_prefix("store:").unwrap_or(b).split('#').next() == Some(file))
-                    .then(|| format!("{file}:1"))
+                self.code.keys().any(|b| b.strip_prefix("store:").unwrap_or(b).split('#').next() == Some(file)).then(|| format!("{file}:1"))
             })
             .flatten()
     }
@@ -4448,18 +3859,11 @@ impl Model {
     /// Every kept exchange with an actor (design: System view).
     pub fn touches(&self) -> Vec<Touch> {
         let (_, kept) = self.lineage();
-        let labels = |ds: &BTreeSet<D>| -> BTreeSet<String> {
-            ds.iter()
-                .filter(|d| !self.called.contains(d))
-                .map(|d| self.label(*d))
-                .collect()
-        };
+        let labels =
+            |ds: &BTreeSet<D>| -> BTreeSet<String> { ds.iter().filter(|d| !self.called.contains(d)).map(|d| self.label(*d)).collect() };
         let mut out = Vec::new();
         for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
-            let (actor, from_actor) = match (
-                x.asker.strip_prefix("actor:"),
-                x.answerer.strip_prefix("actor:"),
-            ) {
+            let (actor, from_actor) = match (x.asker.strip_prefix("actor:"), x.answerer.strip_prefix("actor:")) {
                 (_, Some(a)) => (a, false),
                 (Some(a), None) => (a, true),
                 (None, None) => continue,
@@ -4519,13 +3923,7 @@ impl Model {
     pub fn label_of(&self, key: &str) -> Option<String> {
         let (b, l) = key.split_once('=')?;
         (0..self.data.len())
-            .find(|d| {
-                self.data[*d].part_of.is_none()
-                    && self.data[*d]
-                        .locals
-                        .iter()
-                        .any(|(db, dl)| db == b && dl == l)
-            })
+            .find(|d| self.data[*d].part_of.is_none() && self.data[*d].locals.iter().any(|(db, dl)| db == b && dl == l))
             .map(|d| self.base_label(d))
     }
 
@@ -4534,33 +3932,18 @@ impl Model {
     /// changes, and every `box=local` it goes by, so older keys for it can be dropped.
     /// `None` when no box names it on its own.
     pub fn name_key(&self, label: &str) -> Option<(String, Vec<String>)> {
-        let d = (0..self.data.len()).find(|d| {
-            !self.called.contains(d)
-                && self.data[*d].part_of.is_none()
-                && self.base_label(*d) == label
-        })?;
+        let d =
+            (0..self.data.len()).find(|d| !self.called.contains(d) && self.data[*d].part_of.is_none() && self.base_label(*d) == label)?;
         let shared = |b: &str, l: &str| {
             self.data
                 .iter()
                 .enumerate()
                 // Twins share a label and every local name (Rule 2.12): they are one datum here.
-                .filter(|(i, x)| {
-                    *i != d
-                        && self.base_label(*i) != label
-                        && x.locals.iter().any(|(xb, xl)| xb == b && xl == l)
-                })
+                .filter(|(i, x)| *i != d && self.base_label(*i) != label && x.locals.iter().any(|(xb, xl)| xb == b && xl == l))
                 .count()
         };
-        let all = self.data[d]
-            .locals
-            .iter()
-            .map(|(b, l)| format!("{b}={l}"))
-            .collect();
-        self.data[d]
-            .locals
-            .iter()
-            .find(|(b, l)| shared(b, l) == 0)
-            .map(|(b, l)| (format!("{b}={l}"), all))
+        let all = self.data[d].locals.iter().map(|(b, l)| format!("{b}={l}")).collect();
+        self.data[d].locals.iter().find(|(b, l)| shared(b, l) == 0).map(|(b, l)| (format!("{b}={l}"), all))
     }
 
     /// The trace at one of the fixed levels.
@@ -4595,9 +3978,7 @@ impl Model {
         let mut held: BTreeMap<&str, BTreeSet<D>> = BTreeMap::new();
         for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
             for b in [&x.asker, &x.answerer] {
-                held.entry(b)
-                    .or_default()
-                    .extend(x.given.iter().chain(&x.got));
+                held.entry(b).or_default().extend(x.given.iter().chain(&x.got));
             }
         }
         for (b, ds) in self.reads.iter().chain(&self.delivers) {
@@ -4610,9 +3991,7 @@ impl Model {
         let crossing: BTreeSet<D> = held.values().flatten().copied().collect();
         for d in crossing {
             if let Some(b) = &self.data[d].created_in {
-                held.entry(b)
-                    .or_default()
-                    .extend(self.data[d].deps.iter().chain([&d]));
+                held.entry(b).or_default().extend(self.data[d].deps.iter().chain([&d]));
             }
         }
         // Data that meet under one name in some box are joined; each joined set is numbered
@@ -4631,16 +4010,8 @@ impl Model {
         // One site reached by several call paths: one label, so a box's work shows once
         // however many callers reach it (Rule 2.12). Twins that some box holds together stay
         // apart: summary and topics, both made by one provider call, both reach the stage.
-        let site_key: Vec<Option<(String, Option<String>)>> = self
-            .data
-            .iter()
-            .map(|x| {
-                x.name
-                    .as_ref()
-                    .and(x.site.clone())
-                    .map(|s| (s, x.name.clone()))
-            })
-            .collect();
+        let site_key: Vec<Option<(String, Option<String>)>> =
+            self.data.iter().map(|x| x.name.as_ref().and(x.site.clone()).map(|s| (s, x.name.clone()))).collect();
         let mut by_site: BTreeMap<(String, Option<String>), Vec<D>> = BTreeMap::new();
         for d in held.values().flatten().filter(|d| !self.called.contains(d)) {
             if let Some(k) = &site_key[*d] {
@@ -4664,22 +4035,9 @@ impl Model {
         // Two data some box returns only from different statements are outcomes of different
         // paths: they never hold together, so above that box they can share a label too.
         let alternatives = |a: D, b: D, _bx: &str| {
-            let boxes = |d: D| -> BTreeSet<&str> {
-                self.data[d]
-                    .returns
-                    .iter()
-                    .map(|(rb, _)| rb.as_str())
-                    .collect()
-            };
+            let boxes = |d: D| -> BTreeSet<&str> { self.data[d].returns.iter().map(|(rb, _)| rb.as_str()).collect() };
             boxes(a).intersection(&boxes(b)).any(|bx| {
-                let at = |d: D| -> Vec<u32> {
-                    self.data[d]
-                        .returns
-                        .iter()
-                        .filter(|(rb, _)| rb == bx)
-                        .map(|(_, s)| *s)
-                        .collect()
-                };
+                let at = |d: D| -> Vec<u32> { self.data[d].returns.iter().filter(|(rb, _)| rb == bx).map(|(_, s)| *s).collect() };
                 let (sa, sb) = (at(a), at(b));
                 sa.iter().all(|x| !sb.contains(x))
             })
@@ -4708,13 +4066,10 @@ impl Model {
             same.dedup();
             let mut classes: Vec<Vec<D>> = Vec::new();
             for d in same.iter() {
-                let i = classes
-                    .iter()
-                    .position(|c| c.iter().all(|o| !together.contains(&(*d, *o))))
-                    .unwrap_or_else(|| {
-                        classes.push(Vec::new());
-                        classes.len() - 1
-                    });
+                let i = classes.iter().position(|c| c.iter().all(|o| !together.contains(&(*d, *o)))).unwrap_or_else(|| {
+                    classes.push(Vec::new());
+                    classes.len() - 1
+                });
                 classes[i].push(*d);
                 class_of.insert(*d, (k.0.clone(), k.1.clone(), i));
             }
@@ -4780,48 +4135,24 @@ impl Model {
 
     fn label(&self, d: D) -> String {
         let base = self.base_label(d);
-        if self.data[d].optional {
-            format!("{base}?")
-        } else {
-            base
-        }
+        if self.data[d].optional { format!("{base}?") } else { base }
     }
 
     /// A label where the trace needs one word: whitespace becomes `_`.
     fn word(&self, d: D) -> String {
-        self.base_label(d)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("_")
+        self.base_label(d).split_whitespace().collect::<Vec<_>>().join("_")
     }
 
     fn set(&self, ds: &BTreeSet<D>) -> String {
-        let labels: BTreeSet<String> = ds
-            .iter()
-            .filter(|d| !self.called.contains(d))
-            .map(|d| self.label(*d))
-            .collect();
-        if labels.is_empty() {
-            EMPTY_SET.to_string()
-        } else {
-            format!("{{{}}}", labels.into_iter().collect::<Vec<_>>().join(", "))
-        }
+        let labels: BTreeSet<String> = ds.iter().filter(|d| !self.called.contains(d)).map(|d| self.label(*d)).collect();
+        if labels.is_empty() { EMPTY_SET.to_string() } else { format!("{{{}}}", labels.into_iter().collect::<Vec<_>>().join(", ")) }
     }
 
     /// Dependencies of a creation, traced through data local to `cont` to box-level data
     /// (Rule 4.1). A loop element is traced to its collection unless it crosses an exchange
     /// in the use case where the creation happened (Rule 4.4).
     #[allow(clippy::too_many_arguments)]
-    fn resolve(
-        &self,
-        dep: D,
-        owner: D,
-        cont: &str,
-        fold: Fold,
-        ctx: &Shown,
-        seen: &mut BTreeSet<D>,
-        out: &mut BTreeSet<D>,
-    ) {
+    fn resolve(&self, dep: D, owner: D, cont: &str, fold: Fold, ctx: &Shown, seen: &mut BTreeSet<D>, out: &mut BTreeSet<D>) {
         if dep == owner || !seen.insert(dep) || self.called.contains(&dep) {
             return;
         }
@@ -4835,9 +4166,7 @@ impl Model {
         if datum.literal.is_some() && datum.name.is_none() {
             return;
         }
-        let local = datum.part_of.is_none()
-            && datum.created_in.as_deref().is_some_and(|b| fold(b) == cont)
-            && !ctx.any.contains(&dep);
+        let local = datum.part_of.is_none() && datum.created_in.as_deref().is_some_and(|b| fold(b) == cont) && !ctx.any.contains(&dep);
         if local {
             for d in datum.deps.clone() {
                 self.resolve(d, owner, cont, fold, ctx, seen, out);
@@ -4898,12 +4227,7 @@ impl Model {
         }
         let keep_all = std::env::var_os("FLOWMAP_NO_SLICE").is_some();
         // An exchange is on the slice when what it gets back is.
-        let carries = |x: &Exchange| {
-            keep_all
-                || x.got
-                    .iter()
-                    .any(|d| lin.contains(d) && !self.called.contains(d))
-        };
+        let carries = |x: &Exchange| keep_all || x.got.iter().any(|d| lin.contains(d) && !self.called.contains(d));
         // A handler's setup (case 0 of a site entry) is kept only for what it computes for
         // the handler, never for its own effects (Rule 6.10).
         let setup = |x: &Exchange| self.setup_given.is_some() && x.case == 0;
@@ -4918,9 +4242,7 @@ impl Model {
                     || (x.answerer.starts_with("actor:") && !x.given.is_empty())
                     || (x.answerer.starts_with("store:")
                         && !x.given.is_empty()
-                        && x.written.is_none_or(|d| {
-                            !self.init_only.contains(&(x.answerer.clone(), d)) || lin.contains(&d)
-                        }))
+                        && x.written.is_none_or(|d| !self.init_only.contains(&(x.answerer.clone(), d)) || lin.contains(&d)))
                     || carries(x)
             })
             .collect();
@@ -4954,11 +4276,7 @@ impl Model {
             let mut changed = false;
             for (i, x) in self.exchanges.iter().enumerate() {
                 // Only a call that gets nothing back is kept for its effects alone.
-                if !kept[i]
-                    && !setup(x)
-                    && (x.got.is_empty() || effects.contains(&x.answerer))
-                    && busy.contains(&x.answerer)
-                {
+                if !kept[i] && !setup(x) && (x.got.is_empty() || effects.contains(&x.answerer)) && busy.contains(&x.answerer) {
                     kept[i] = true;
                     changed = true;
                 }
@@ -5015,11 +4333,7 @@ impl Model {
                 }
                 false
             };
-            let missing: BTreeSet<D> = out
-                .iter()
-                .copied()
-                .filter(|d| !self.called.contains(d) && !covered(*d))
-                .collect();
+            let missing: BTreeSet<D> = out.iter().copied().filter(|d| !self.called.contains(d) && !covered(*d)).collect();
             if !missing.is_empty() {
                 gaps.insert((b.to_string(), format!("unbalanced {}", self.set(&missing))));
             }
@@ -5033,28 +4347,21 @@ impl Model {
         let c = |b: &str| fold(b);
         let (lin, kept) = self.lineage();
         // An actor met inside the walk is listed only when one of its exchanges is kept.
-        let met: BTreeSet<&str> = self
-            .exchanges
-            .iter()
-            .zip(&kept)
-            .filter(|(_, k)| **k)
-            .flat_map(|(x, _)| [x.asker.as_str(), x.answerer.as_str()])
-            .collect();
+        let met: BTreeSet<&str> =
+            self.exchanges.iter().zip(&kept).filter(|(_, k)| **k).flat_map(|(x, _)| [x.asker.as_str(), x.answerer.as_str()]).collect();
         let mut lines: Vec<String> = self
             .actors
             .iter()
             .filter(|l| {
                 let (name, reason) = l["actor ".len()..].split_once(" : ").unwrap_or(("", ""));
-                !(reason.starts_with("answers ") || reason.starts_with("render "))
-                    || met.contains(format!("actor:{name}").as_str())
+                !(reason.starts_with("answers ") || reason.starts_with("render ")) || met.contains(format!("actor:{name}").as_str())
             })
             .cloned()
             .collect();
         let mut ctx = Shown::default();
         // One call in the code reached by several callers is one line, holding what each
         // call gave and got (Rule 1.19).
-        type Merged =
-            BTreeMap<(String, String, Option<String>, (usize, u32)), (BTreeSet<D>, BTreeSet<D>)>;
+        type Merged = BTreeMap<(String, String, Option<String>, (usize, u32)), (BTreeSet<D>, BTreeSet<D>)>;
         let mut merged: Merged = BTreeMap::new();
         for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
             let (asker, answerer) = (c(&x.asker), c(&x.answerer));
@@ -5064,49 +4371,22 @@ impl Model {
             if ctx.by_case.len() <= x.case {
                 ctx.by_case.resize(x.case + 1, BTreeSet::new());
             }
-            for d in x
-                .given
-                .iter()
-                .chain(&x.got)
-                .filter(|d| !self.called.contains(d))
-            {
+            for d in x.given.iter().chain(&x.got).filter(|d| !self.called.contains(d)) {
                 ctx.by_case[x.case].insert(*d);
                 ctx.any.insert(*d);
             }
-            let when = x
-                .when
-                .as_ref()
-                .map(|w| format!(" when {w}"))
-                .unwrap_or_default();
+            let when = x.when.as_ref().map(|w| format!(" when {w}")).unwrap_or_default();
             if let Some(site) = x.site {
-                let e = merged
-                    .entry((
-                        asker.to_string(),
-                        answerer.to_string(),
-                        x.when.clone(),
-                        site,
-                    ))
-                    .or_default();
+                let e = merged.entry((asker.to_string(), answerer.to_string(), x.when.clone(), site)).or_default();
                 e.0.extend(&x.given);
                 e.1.extend(&x.got);
                 continue;
             }
-            lines.push(format!(
-                "exchange {asker} -> {answerer} : {} -> {}{when}",
-                self.set(&x.given),
-                self.set(&x.got)
-            ));
+            lines.push(format!("exchange {asker} -> {answerer} : {} -> {}{when}", self.set(&x.given), self.set(&x.got)));
         }
         for ((asker, answerer, when, _), (given, got)) in &merged {
-            let when = when
-                .as_ref()
-                .map(|w| format!(" when {w}"))
-                .unwrap_or_default();
-            lines.push(format!(
-                "exchange {asker} -> {answerer} : {} -> {}{when}",
-                self.set(given),
-                self.set(got)
-            ));
+            let when = when.as_ref().map(|w| format!(" when {w}")).unwrap_or_default();
+            lines.push(format!("exchange {asker} -> {answerer} : {} -> {}{when}", self.set(given), self.set(got)));
         }
         for ds in self.delivers.values() {
             ctx.any.extend(ds);
@@ -5201,11 +4481,7 @@ impl Model {
         for ((b, d), from) in &updates {
             shown.insert(*d);
             shown.extend(from);
-            lines.push(format!(
-                "annotate {b} : updates {} from {}",
-                self.set(&BTreeSet::from([*d])),
-                self.set(from)
-            ));
+            lines.push(format!("annotate {b} : updates {} from {}", self.set(&BTreeSet::from([*d])), self.set(from)));
         }
         for d in &shown {
             let datum = &self.data[*d];
@@ -5234,17 +4510,11 @@ impl Model {
                 lines.push(format!("name {} : {}", self.word(*d), pairs.join(" ")));
             }
         }
-        let gaps: BTreeSet<String> = self
-            .gaps
-            .iter()
-            .chain(&self.balance(&kept))
-            .map(|(b, rest)| format!("gap {} : {rest}", c(b)))
-            .collect();
+        let gaps: BTreeSet<String> =
+            self.gaps.iter().chain(&self.balance(&kept)).map(|(b, rest)| format!("gap {} : {rest}", c(b))).collect();
         lines.extend(gaps);
         let text = lines.join("\n");
-        Trace::parse(&text)
-            .expect("analyzer wrote an invalid trace line")
-            .canonical()
+        Trace::parse(&text).expect("analyzer wrote an invalid trace line").canonical()
     }
 }
 

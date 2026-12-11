@@ -56,11 +56,7 @@ pub(crate) fn chain(b: &str) -> Vec<String> {
     };
     let folder_only = file.ends_with('/');
     let dirs: Vec<&str> = file.trim_end_matches('/').split('/').collect();
-    let n = if folder_only {
-        dirs.len()
-    } else {
-        dirs.len() - 1
-    };
+    let n = if folder_only { dirs.len() } else { dirs.len() - 1 };
     for i in 0..n {
         out.push(format!("{}/", dirs[..=i].join("/")));
     }
@@ -95,14 +91,7 @@ fn label_of(id: &str, system: &str) -> String {
         BoxKind::System => system.to_string(),
         BoxKind::UseCase => id.strip_prefix("case:").unwrap_or(id).to_string(),
         BoxKind::Function | BoxKind::Store => id.split_once('#').map_or(id, |(_, m)| m).to_string(),
-        BoxKind::Folder => {
-            id.trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or(id)
-                .to_string()
-                + "/"
-        }
+        BoxKind::Folder => id.trim_end_matches('/').rsplit('/').next().unwrap_or(id).to_string() + "/",
         BoxKind::File => id.rsplit('/').next().unwrap_or(id).to_string(),
     }
 }
@@ -121,21 +110,14 @@ fn boxes_of(fact: &str, kind: Kind) -> Vec<&str> {
 impl Tree {
     /// `system` labels the system box, usually the analyzed folder's name.
     pub fn from_trace(trace: &Trace, system: &str) -> Tree {
-        let mut t = Tree {
-            nodes: BTreeMap::new(),
-        };
+        let mut t = Tree { nodes: BTreeMap::new() };
         t.add(SYSTEM, system);
         for l in &trace.lines {
             for b in boxes_of(&l.fact, l.kind) {
                 t.add(b, system);
             }
         }
-        let functions: Vec<String> = t
-            .nodes
-            .values()
-            .filter(|n| n.kind == BoxKind::Function)
-            .map(|n| n.id.clone())
-            .collect();
+        let functions: Vec<String> = t.nodes.values().filter(|n| n.kind == BoxKind::Function).map(|n| n.id.clone()).collect();
         for f in functions {
             let mut p = t.nodes[&f].parent.clone();
             while let Some(id) = p {
@@ -161,14 +143,7 @@ impl Tree {
             }
             self.nodes.insert(
                 id.clone(),
-                TreeNode {
-                    id: id.clone(),
-                    kind: kind_of(id),
-                    label: label_of(id, system),
-                    parent,
-                    children: Vec::new(),
-                    functions: 0,
-                },
+                TreeNode { id: id.clone(), kind: kind_of(id), label: label_of(id, system), parent, children: Vec::new(), functions: 0 },
             );
         }
     }
@@ -343,25 +318,13 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 let Some((data, r)) = split_set(r) else {
                     continue;
                 };
-                let from = r
-                    .strip_prefix(" from ")
-                    .and_then(split_set)
-                    .map(|(s, _)| s)
-                    .unwrap_or_default();
+                let from = r.strip_prefix(" from ").and_then(split_set).map(|(s, _)| s).unwrap_or_default();
                 visible.insert(head.to_string());
-                v.notes.push(Note {
-                    box_id: head.to_string(),
-                    verb,
-                    data,
-                    from,
-                });
+                v.notes.push(Note { box_id: head.to_string(), verb, data, from });
             }
             Kind::Gap => {
                 visible.insert(head.to_string());
-                v.gaps.push(Gap {
-                    box_id: head.to_string(),
-                    text: tail.to_string(),
-                });
+                v.gaps.push(Gap { box_id: head.to_string(), text: tail.to_string() });
             }
             Kind::Part => {
                 if let Some((p, w)) = rest.split_once(" of ") {
@@ -378,11 +341,7 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                         locals.push((b.to_string(), n.to_string()));
                     }
                 }
-                v.names.push(Name {
-                    datum: head.to_string(),
-                    at,
-                    locals,
-                });
+                v.names.push(Name { datum: head.to_string(), at, locals });
             }
         }
     }
@@ -471,11 +430,7 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
         }
         let path = n.id.strip_prefix("store:").unwrap_or(&n.id);
         // `Class.method` matches by its method too: `control` finds `X.control` first.
-        let method = n
-            .label
-            .rsplit_once('.')
-            .map(|(_, m)| m)
-            .filter(|_| n.kind == BoxKind::Function);
+        let method = n.label.rsplit_once('.').map(|(_, m)| m).filter(|_| n.kind == BoxKind::Function);
         let score = [Some(n.label.as_str()), method]
             .into_iter()
             .flatten()
@@ -490,16 +445,7 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
                 .filter(|p| p.kind != BoxKind::System)
                 .map(|p| p.id.clone())
                 .unwrap_or_default();
-            hits.push((
-                score,
-                Hit {
-                    kind: HitKind::Box,
-                    box_id: n.id.clone(),
-                    label: n.label.clone(),
-                    detail,
-                    datum: None,
-                },
-            ));
+            hits.push((score, Hit { kind: HitKind::Box, box_id: n.id.clone(), label: n.label.clone(), detail, datum: None }));
         }
     }
     // Data, from the trace with every box open: where each is made, else first passed.
@@ -518,60 +464,31 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
     for x in &v.exchanges {
         let code = |b: &'_ str| !b.starts_with("actor:");
         for d in &x.given {
-            let b = if code(&x.asker) {
-                &x.asker
-            } else {
-                &x.answerer
-            };
+            let b = if code(&x.asker) { &x.asker } else { &x.answerer };
             home.entry(d).or_insert(b);
         }
         for d in &x.got {
-            let b = if code(&x.answerer) {
-                &x.answerer
-            } else {
-                &x.asker
-            };
+            let b = if code(&x.answerer) { &x.answerer } else { &x.asker };
             home.entry(d).or_insert(b);
         }
     }
-    let locals: BTreeMap<&str, &Vec<(String, String)>> = v
-        .names
-        .iter()
-        .map(|n| (n.datum.as_str(), &n.locals))
-        .collect();
+    let locals: BTreeMap<&str, &Vec<(String, String)>> = v.names.iter().map(|n| (n.datum.as_str(), &n.locals)).collect();
     for (d, b) in home {
         let bare = d.split('#').next().unwrap_or(d);
         let label_of = |b: &str| tree.nodes.get(b).map_or(b.to_string(), |n| n.label.clone());
         let (score, detail) = match rank(bare).or_else(|| rank(d)) {
             Some(s) => (s, format!("in {}", label_of(b))),
             None => {
-                let Some((lb, ln)) = locals
-                    .get(d)
-                    .into_iter()
-                    .flat_map(|ls| ls.iter())
-                    .find(|(_, n)| n.to_lowercase().contains(&q))
-                else {
+                let Some((lb, ln)) = locals.get(d).into_iter().flat_map(|ls| ls.iter()).find(|(_, n)| n.to_lowercase().contains(&q)) else {
                     continue;
                 };
                 (3, format!("{ln} in {}", label_of(lb)))
             }
         };
-        hits.push((
-            score,
-            Hit {
-                kind: HitKind::Datum,
-                box_id: b.to_string(),
-                label: d.to_string(),
-                detail,
-                datum: Some(d.to_string()),
-            },
-        ));
+        hits.push((score, Hit { kind: HitKind::Datum, box_id: b.to_string(), label: d.to_string(), detail, datum: Some(d.to_string()) }));
     }
     hits.sort_by(|(a, x), (b, y)| {
-        a.cmp(b)
-            .then(x.label.len().cmp(&y.label.len()))
-            .then(x.label.cmp(&y.label))
-            .then(x.box_id.cmp(&y.box_id))
+        a.cmp(b).then(x.label.len().cmp(&y.label.len())).then(x.label.cmp(&y.label)).then(x.box_id.cmp(&y.box_id))
     });
     hits.into_iter().take(limit).map(|(_, h)| h).collect()
 }
@@ -615,10 +532,7 @@ pub fn path(v: &View, datum: &str) -> Path {
         }
         seen
     };
-    Path {
-        upstream: walk(&up),
-        downstream: walk(&down),
-    }
+    Path { upstream: walk(&up), downstream: walk(&down) }
 }
 
 #[cfg(test)]
@@ -627,10 +541,7 @@ mod tests {
 
     #[test]
     fn chains_run_from_the_system_down() {
-        assert_eq!(
-            chain("a/b/c.ts#f"),
-            [".", "a/", "a/b/", "a/b/c.ts", "a/b/c.ts#f"]
-        );
+        assert_eq!(chain("a/b/c.ts#f"), [".", "a/", "a/b/", "a/b/c.ts", "a/b/c.ts#f"]);
         assert_eq!(chain("store:c.ts#S.x"), [".", "c.ts", "store:c.ts#S.x"]);
         assert_eq!(chain("a/"), [".", "a/"]);
         assert_eq!(chain("actor:User"), ["actor:User"]);

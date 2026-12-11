@@ -128,70 +128,51 @@ impl Catalog {
     }
 
     pub fn sink(&self, module: &str, function: &str) -> Option<&Sink> {
-        self.sink
-            .iter()
-            .find(|s| module_is(&s.module, module) && matches(&s.function, function))
+        self.sink.iter().find(|s| module_is(&s.module, module) && matches(&s.function, function))
     }
 
     /// The actor that answers `module`'s `function`, if the catalog names one.
     pub fn actor(&self, module: &str, function: &str) -> Option<&str> {
-        self.exchange
-            .iter()
-            .find(|x| module_is(&x.module, module) && matches(&x.function, function))
-            .map(|x| x.actor.as_str())
+        self.exchange.iter().find(|x| module_is(&x.module, module) && matches(&x.function, function)).map(|x| x.actor.as_str())
     }
 
     /// Whether `module`'s `function` runs the function it is given (Rule 6.11).
     pub fn callback(&self, module: &str, function: &str) -> bool {
-        self.callback
-            .iter()
-            .any(|c| module_is(&c.module, module) && matches(&c.function, function))
+        self.callback.iter().any(|c| module_is(&c.module, module) && matches(&c.function, function))
     }
 
     /// Whether a type is a way back to an actor: some method of it is a sink, as
     /// `FastifyReply.send` is (Rule 6.12).
     pub fn sink_type(&self, module: &str, ty: &str) -> bool {
         let prefix = format!("{ty}.");
-        self.sink
-            .iter()
-            .any(|s| module_is(&s.module, module) && s.function.starts_with(&prefix))
+        self.sink.iter().any(|s| module_is(&s.module, module) && s.function.starts_with(&prefix))
     }
 
     /// Whether `module`'s `function` returns its receiver.
     pub fn fluent(&self, module: &str, function: &str) -> bool {
-        self.fluent
-            .iter()
-            .any(|f| module_is(&f.module, module) && matches(&f.function, function))
+        self.fluent.iter().any(|f| module_is(&f.module, module) && matches(&f.function, function))
     }
 
     /// The handler entry for `module`'s `function`, if any.
     pub fn handler(&self, module: &str, function: &str) -> Option<&Handler> {
-        self.handler
-            .iter()
-            .find(|h| module_is(&h.module, module) && matches(&h.function, function))
+        self.handler.iter().find(|h| module_is(&h.module, module) && matches(&h.function, function))
     }
 
     pub fn mutates(&self, method: &str) -> bool {
-        self.mutator
-            .iter()
-            .any(|m| m.methods.iter().any(|x| x == method))
+        self.mutator.iter().any(|m| m.methods.iter().any(|x| x == method))
     }
 }
 
 /// Whether an import specifier is a catalog module: the package itself or a path inside
 /// it (`fastify/types/instance.js` is `fastify`).
 fn module_is(entry: &str, module: &str) -> bool {
-    module == entry
-        || module
-            .strip_prefix(entry)
-            .is_some_and(|rest| rest.starts_with('/'))
+    module == entry || module.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether a catalog function matches a called one: the same dotted names, where `*`
 /// matches any one name (`PrismaClient.*.*` matches `PrismaClient.booking.findFirst`).
 fn matches(pattern: &str, function: &str) -> bool {
-    let (p, f): (Vec<&str>, Vec<&str>) =
-        (pattern.split('.').collect(), function.split('.').collect());
+    let (p, f): (Vec<&str>, Vec<&str>) = (pattern.split('.').collect(), function.split('.').collect());
     p.len() == f.len() && p.iter().zip(&f).all(|(a, b)| *a == "*" || a == b)
 }
 
@@ -210,19 +191,12 @@ mod tests {
     #[test]
     fn a_newer_version_is_refused() {
         assert!(Catalog::parse("version = 1\n").is_ok());
-        assert!(
-            Catalog::parse("version = 2\n")
-                .unwrap_err()
-                .contains("newer")
-        );
+        assert!(Catalog::parse("version = 2\n").unwrap_err().contains("newer"));
     }
 
     #[test]
     fn a_star_matches_one_name() {
-        assert!(matches(
-            "PrismaClient.*.*",
-            "PrismaClient.booking.findFirst"
-        ));
+        assert!(matches("PrismaClient.*.*", "PrismaClient.booking.findFirst"));
         assert!(!matches("PrismaClient.*.*", "PrismaClient.$transaction"));
         assert!(matches("fetch", "fetch"));
     }
@@ -230,28 +204,16 @@ mod tests {
     #[test]
     fn builtin_and_project_entries() {
         let c = Catalog::builtin();
-        assert_eq!(
-            c.sink("browser-fs-access", "fileSave").map(|s| s.payload),
-            Some(0)
-        );
+        assert_eq!(c.sink("browser-fs-access", "fileSave").map(|s| s.payload), Some(0));
         assert!(c.mutates("push") && !c.mutates("map"));
         assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
-        assert!(
-            Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n")
-                .is_err()
-        );
-        let more = Catalog::parse(
-            "[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n",
-        )
-        .unwrap();
+        assert!(Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n").is_err());
+        let more =
+            Catalog::parse("[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n")
+                .unwrap();
         let c = c.with(more);
         assert_eq!(c.sink("./save", "download").map(|s| s.payload), Some(1));
         assert!(c.mutates("draw"));
-        assert!(
-            Catalog::parse(
-                "[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n"
-            )
-            .is_err()
-        );
+        assert!(Catalog::parse("[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n").is_err());
     }
 }

@@ -38,16 +38,8 @@ fn what_was_added_changed_and_is_gone() {
     // The same at a glance, with the files closed: the new file, and the changed lines.
     let closed = BTreeSet::from([".".to_string()]);
     let c = compare(&then, &tt, &now, &tn, &closed);
-    assert!(
-        c.boxes
-            .iter()
-            .any(|b| b.id == "rules.ts" && b.change == Change::Added)
-    );
-    assert!(
-        c.exchanges
-            .iter()
-            .any(|x| x.answerer == "rules.ts" && x.change == Change::Added)
-    );
+    assert!(c.boxes.iter().any(|b| b.id == "rules.ts" && b.change == Change::Added));
+    assert!(c.exchanges.iter().any(|x| x.answerer == "rules.ts" && x.change == Change::Added));
     // Nothing differs from itself.
     assert!(compare(&now, &tn, &now, &tn, &all).is_empty());
 }
@@ -61,14 +53,7 @@ fn an_earlier_commit_reads_as_that_code() {
     std::fs::create_dir_all(&src).unwrap();
     let git = |args: &[&str]| {
         std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(&tmp)
             .output()
@@ -99,18 +84,9 @@ fn an_earlier_commit_reads_as_that_code() {
     let sources = flowmap_core::history::sources_at(&src, &commits[1].id).unwrap();
     let entry = Entry::load(&dir().join("use-case.json")).unwrap();
     let root = std::fs::canonicalize(&src).unwrap();
-    let at = flowmap_core::analyze_sources(
-        &sources,
-        &root,
-        &entry,
-        &Options::new(Tier::One, Level::Function),
-    )
-    .unwrap();
+    let at = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let (then, _) = model(&dir().join("then"));
-    assert_eq!(
-        at.trace_at(Level::Function).to_string(),
-        then.trace_at(Level::Function).to_string()
-    );
+    assert_eq!(at.trace_at(Level::Function).to_string(), then.trace_at(Level::Function).to_string());
     assert!(flowmap_core::history::sources_at(&src, "0123456789abcdef").is_err());
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -49,13 +49,7 @@ impl Kind {
 
 pub const EMPTY_SET: &str = "\u{2205}";
 const VERBS: [&str; 4] = ["reads", "creates", "updates", "delivers"];
-pub const GAP_KINDS: [&str; 5] = [
-    "unresolved-call",
-    "dynamic-dispatch",
-    "unknown-type",
-    "unbalanced",
-    "depth-limit",
-];
+pub const GAP_KINDS: [&str; 5] = ["unresolved-call", "dynamic-dispatch", "unknown-type", "unbalanced", "depth-limit"];
 
 /// One line of a trace. `fact` is the canonical text without the tier prefix.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -107,10 +101,7 @@ impl Trace {
             if raw.trim().is_empty() {
                 continue;
             }
-            let line = parse_line(raw).map_err(|message| ParseError {
-                line: i + 1,
-                message,
-            })?;
+            let line = parse_line(raw).map_err(|message| ParseError { line: i + 1, message })?;
             lines.push(line);
         }
         Ok(Trace { lines })
@@ -124,22 +115,12 @@ impl Trace {
     }
 
     pub fn is_canonical(&self) -> bool {
-        self.lines
-            .windows(2)
-            .all(|w| w[0].sort_key() < w[1].sort_key())
+        self.lines.windows(2).all(|w| w[0].sort_key() < w[1].sort_key())
     }
 
     /// The lines expected in a run at `tier`, prefixes stripped, in canonical order.
     pub fn for_tier(&self, tier: Tier) -> Trace {
-        let lines = self
-            .lines
-            .iter()
-            .filter(|l| l.only.is_none_or(|t| t == tier))
-            .map(|l| Line {
-                only: None,
-                ..l.clone()
-            })
-            .collect();
+        let lines = self.lines.iter().filter(|l| l.only.is_none_or(|t| t == tier)).map(|l| Line { only: None, ..l.clone() }).collect();
         Trace { lines }.canonical()
     }
 
@@ -150,19 +131,12 @@ impl Trace {
         let t2 = tier2.for_tier(Tier::Two);
         let mut lines = Vec::new();
         for l in &t1.lines {
-            let only = if t2.lines.contains(l) {
-                None
-            } else {
-                Some(Tier::One)
-            };
+            let only = if t2.lines.contains(l) { None } else { Some(Tier::One) };
             lines.push(Line { only, ..l.clone() });
         }
         for l in &t2.lines {
             if !t1.lines.contains(l) {
-                lines.push(Line {
-                    only: Some(Tier::Two),
-                    ..l.clone()
-                });
+                lines.push(Line { only: Some(Tier::Two), ..l.clone() });
             }
         }
         Trace { lines }.canonical()
@@ -189,9 +163,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
     let keyword = rest.split(' ').next().unwrap_or("");
     let kind = Kind::from_keyword(keyword).ok_or_else(|| format!("unknown fact `{keyword}`"))?;
     let body = &rest[keyword.len()..];
-    let body = body
-        .strip_prefix(' ')
-        .ok_or_else(|| format!("`{keyword}` needs a body"))?;
+    let body = body.strip_prefix(' ').ok_or_else(|| format!("`{keyword}` needs a body"))?;
     let fact = match kind {
         Kind::Actor => {
             let (name, reason) = split_colon(body)?;
@@ -201,9 +173,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
         }
         Kind::Exchange => {
             let (boxes, sets) = split_colon(body)?;
-            let (asker, answerer) = boxes
-                .split_once(" -> ")
-                .ok_or("exchange needs `asker -> answerer`")?;
+            let (asker, answerer) = boxes.split_once(" -> ").ok_or("exchange needs `asker -> answerer`")?;
             word(asker, "asker")?;
             word(answerer, "answerer")?;
             let (given, rest) = split_sets(sets)?;
@@ -218,11 +188,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
                 None if when.is_empty() => String::new(),
                 None => return Err(format!("unexpected `{when}` after the sets")),
             };
-            format!(
-                "exchange {asker} -> {answerer} : {} -> {}{when}",
-                canonical_set(given)?,
-                canonical_set(got)?
-            )
+            format!("exchange {asker} -> {answerer} : {} -> {}{when}", canonical_set(given)?, canonical_set(got)?)
         }
         Kind::Annotate => {
             let (bx, verb_part) = split_colon(body)?;
@@ -231,9 +197,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
             if !VERBS.contains(&verb) {
                 return Err(format!("unknown verb `{verb}`"));
             }
-            let args = verb_part[verb.len()..]
-                .strip_prefix(' ')
-                .ok_or("verb needs a set")?;
+            let args = verb_part[verb.len()..].strip_prefix(' ').ok_or("verb needs a set")?;
             let (set, from) = match args.split_once(" from ") {
                 Some((s, f)) => (s, Some(f)),
                 None => (args, None),
@@ -257,9 +221,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
             word(datum, "datum")?;
             let mut pairs: Vec<&str> = locals.split(' ').collect();
             for p in &pairs {
-                let (b, l) = p
-                    .split_once('=')
-                    .ok_or_else(|| format!("`{p}` is not box=local"))?;
+                let (b, l) = p.split_once('=').ok_or_else(|| format!("`{p}` is not box=local"))?;
                 word(b, "box")?;
                 nonempty(l, "local name")?;
             }
@@ -279,14 +241,8 @@ fn parse_line(raw: &str) -> Result<Line, String> {
             if !GAP_KINDS.contains(&gap_kind) {
                 return Err(format!("unknown gap kind `{gap_kind}`"));
             }
-            let detail = rest[gap_kind.len()..]
-                .strip_prefix(' ')
-                .ok_or("gap needs a detail")?;
-            let detail = if gap_kind == "unbalanced" {
-                canonical_set(detail)?
-            } else {
-                detail.to_string()
-            };
+            let detail = rest[gap_kind.len()..].strip_prefix(' ').ok_or("gap needs a detail")?;
+            let detail = if gap_kind == "unbalanced" { canonical_set(detail)? } else { detail.to_string() };
             format!("gap {bx} : {gap_kind} {detail}")
         }
     };
@@ -294,16 +250,13 @@ fn parse_line(raw: &str) -> Result<Line, String> {
 }
 
 fn split_colon(s: &str) -> Result<(&str, &str), String> {
-    s.split_once(" : ")
-        .ok_or_else(|| format!("missing ` : ` in `{s}`"))
+    s.split_once(" : ").ok_or_else(|| format!("missing ` : ` in `{s}`"))
 }
 
 fn split_sets(s: &str) -> Result<(&str, &str), String> {
     // The given set never contains " -> " outside braces, so split at the first one after it closes.
     let end = set_end(s)?;
-    let rest = s[end..]
-        .strip_prefix(" -> ")
-        .ok_or_else(|| format!("missing ` -> ` between sets in `{s}`"))?;
+    let rest = s[end..].strip_prefix(" -> ").ok_or_else(|| format!("missing ` -> ` between sets in `{s}`"))?;
     Ok((&s[..end], rest))
 }
 
@@ -329,14 +282,7 @@ fn set_end(s: &str) -> Result<usize, String> {
 pub fn split_set(s: &str) -> Option<(Vec<String>, &str)> {
     let end = set_end(s).ok()?;
     let set = &s[..end];
-    let it = if set == EMPTY_SET {
-        Vec::new()
-    } else {
-        items(&set[1..set.len() - 1])
-            .into_iter()
-            .map(String::from)
-            .collect()
-    };
+    let it = if set == EMPTY_SET { Vec::new() } else { items(&set[1..set.len() - 1]).into_iter().map(String::from).collect() };
     Some((it, &s[end..]))
 }
 
@@ -388,27 +334,15 @@ pub fn canonical_set(s: &str) -> Result<String, String> {
 
 /// `from` sets also accept `*` (matches any set; used by acceptance checks).
 fn canonical_from(s: &str) -> Result<String, String> {
-    if s == "*" {
-        Ok(s.to_string())
-    } else {
-        canonical_set(s)
-    }
+    if s == "*" { Ok(s.to_string()) } else { canonical_set(s) }
 }
 
 fn word(s: &str, what: &str) -> Result<(), String> {
-    if s.is_empty() || s.contains(' ') {
-        Err(format!("{what} `{s}` must be one word"))
-    } else {
-        Ok(())
-    }
+    if s.is_empty() || s.contains(' ') { Err(format!("{what} `{s}` must be one word")) } else { Ok(()) }
 }
 
 fn nonempty(s: &str, what: &str) -> Result<(), String> {
-    if s.is_empty() {
-        Err(format!("empty {what}"))
-    } else {
-        Ok(())
-    }
+    if s.is_empty() { Err(format!("empty {what}")) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -417,10 +351,7 @@ mod tests {
 
     #[test]
     fn sets_sort_by_code_point() {
-        assert_eq!(
-            canonical_set("{name, email, phone?}").unwrap(),
-            "{email, name, phone?}"
-        );
+        assert_eq!(canonical_set("{name, email, phone?}").unwrap(), "{email, name, phone?}");
         assert_eq!(canonical_set("{doc, \"png\"}").unwrap(), "{\"png\", doc}");
         assert_eq!(canonical_set("\u{2205}").unwrap(), "\u{2205}");
         assert!(canonical_set("{}").is_err());
@@ -442,10 +373,7 @@ mod tests {
         .unwrap()
         .canonical();
         let kinds: Vec<_> = t.lines.iter().map(|l| l.kind).collect();
-        assert_eq!(
-            kinds,
-            [Kind::Actor, Kind::Exchange, Kind::Exchange, Kind::Gap]
-        );
+        assert_eq!(kinds, [Kind::Actor, Kind::Exchange, Kind::Exchange, Kind::Gap]);
         assert_eq!(t.lines[1].only, Some(Tier::Two));
     }
 

@@ -22,8 +22,7 @@ export const backend = {
   startup: () => invoke<Opened | null>("startup"),
   openProject: () => invoke<Opened | null>("open_project"),
   analyze: (useCase: string) => invoke<Analyzed>("analyze", { case: useCase }),
-  toggle: (open: string[], id: string, opening: boolean) =>
-    invoke<Shown>("toggle", { open, id, opening }),
+  toggle: (open: string[], id: string, opening: boolean) => invoke<Shown>("toggle", { open, id, opening }),
   /** Where a box or a line is in the code: `file:line` within the source folder. */
   codePlaces: (target: CodeTarget, open: string[]) => invoke<string[]>("code_places", { target, open }),
   /** Opens the `nth` of those places in the chosen editor. */
@@ -41,8 +40,7 @@ export const backend = {
   reveal: (open: string[], id: string) => invoke<Shown>("reveal", { open, id }),
   datumPath: (open: string[], datum: string) => invoke<DatumPath>("datum_path", { open, datum }),
   /** Names a datum on every line; an empty name gives back the code's name (Rule 2.11). */
-  rename: (open: string[], datum: string, name: string) =>
-    invoke<Renamed>("rename", { open, datum, name }),
+  rename: (open: string[], datum: string, name: string) => invoke<Renamed>("rename", { open, datum, name }),
   /** Use cases the open folder's code seems to have; reads the code, runs nothing. */
   suggestUseCases: () => invoke<SuggestedUseCase[]>("suggest_use_cases"),
   /** Appends a suggested use case to .flowmap/use-cases.toml and reopens the project. */
@@ -55,6 +53,5 @@ export const backend = {
   exportView: (format: "mermaid" | "svg" | "json", open: string[], boxes: Placed[], labels: LabelAt[]) =>
     invoke<string | null>("export_view", { format, open, boxes, labels }),
   /** Called after the backend re-analyzed a source change. */
-  onUpdated: (f: (u: Updated) => void): Promise<UnlistenFn> =>
-    listen<Updated>("flowmap://updated", (e) => f(e.payload)),
+  onUpdated: (f: (u: Updated) => void): Promise<UnlistenFn> => listen<Updated>("flowmap://updated", (e) => f(e.payload)),
 };

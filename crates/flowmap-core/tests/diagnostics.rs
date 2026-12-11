@@ -17,24 +17,10 @@ fn diagnostics_count_files_imports_and_broken_files() {
          export function onSubmit(name: string) {\n  return make(name);\n}\n",
     )
     .unwrap();
-    fs::write(
-        src.join("cards.ts"),
-        "export function make(name: string) {\n  const card = { name };\n  return card;\n}\n",
-    )
-    .unwrap();
-    fs::write(
-        src.join("draft.ts"),
-        "export const x = {\n  a: 1,\n  b: (\n}\n",
-    )
-    .unwrap();
-    let entry: Entry =
-        serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap();
-    let model = analyze_model(
-        Path::new(&src),
-        &entry,
-        &Options::new(Tier::One, Level::Function),
-    )
-    .unwrap();
+    fs::write(src.join("cards.ts"), "export function make(name: string) {\n  const card = { name };\n  return card;\n}\n").unwrap();
+    fs::write(src.join("draft.ts"), "export const x = {\n  a: 1,\n  b: (\n}\n").unwrap();
+    let entry: Entry = serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap();
+    let model = analyze_model(Path::new(&src), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let d = &model.diagnostics;
     let _ = fs::remove_dir_all(&tmp);
     assert_eq!(d.files, 3);

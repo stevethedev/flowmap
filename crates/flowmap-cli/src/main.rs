@@ -51,8 +51,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match cmd.as_str() {
         "suggest" => {
             let src = rest.first().ok_or(USAGE)?;
-            let found = flowmap_core::suggest::suggest(std::path::Path::new(src))
-                .map_err(|e| e.to_string())?;
+            let found = flowmap_core::suggest::suggest(std::path::Path::new(src)).map_err(|e| e.to_string())?;
             for s in found {
                 println!("# {}\n{}", s.at, s.to_toml("."));
             }
@@ -60,9 +59,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         "commits" => {
             let src = rest.first().ok_or(USAGE)?;
-            for c in flowmap_core::history::commits(std::path::Path::new(src), 30)
-                .map_err(|e| e.to_string())?
-            {
+            for c in flowmap_core::history::commits(std::path::Path::new(src), 30).map_err(|e| e.to_string())? {
                 println!("{} {} ({})", c.short, c.title, c.author);
             }
             Ok(ExitCode::SUCCESS)
@@ -78,14 +75,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
-                    "--entry" => {
-                        entry = Some(PathBuf::from(it.next().ok_or("--entry needs a path")?))
-                    }
+                    "--entry" => entry = Some(PathBuf::from(it.next().ok_or("--entry needs a path")?)),
                     "--rev" => rev = Some(it.next().ok_or("--rev needs a commit")?.clone()),
                     "--catalog" => {
                         let path = it.next().ok_or("--catalog needs a path")?;
-                        let text =
-                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
                         let more = Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?;
                         catalog = catalog.with(more);
                     }
@@ -99,33 +93,21 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
             }
             let src = src.ok_or(USAGE)?;
-            let entry =
-                Entry::load(&entry.ok_or("--entry is required")?).map_err(|e| e.to_string())?;
+            let entry = Entry::load(&entry.ok_or("--entry is required")?).map_err(|e| e.to_string())?;
             let rev = rev.ok_or("--rev is required")?;
-            let opts = Options {
-                catalog,
-                ..Options::new(Tier::One, Level::Function)
-            };
-            let now =
-                flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
-            let sources =
-                flowmap_core::history::sources_at(&src, &rev).map_err(|e| e.to_string())?;
+            let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+            let now = flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
+            let sources = flowmap_core::history::sources_at(&src, &rev).map_err(|e| e.to_string())?;
             let root = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
-            let then = flowmap_core::analyze_sources(&sources, &root, &entry, &opts)
-                .map_err(|e| format!("at {rev}: {e}"))?;
-            let tree = |m: &flowmap_core::flow::Model| {
-                flowmap_core::view::Tree::from_trace(&m.trace_at(Level::Function), "src")
-            };
+            let then = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).map_err(|e| format!("at {rev}: {e}"))?;
+            let tree = |m: &flowmap_core::flow::Model| flowmap_core::view::Tree::from_trace(&m.trace_at(Level::Function), "src");
             let (tn, tt) = (tree(&now), tree(&then));
             for id in &reveal {
                 tn.reveal(&mut open, id);
             }
             let c = flowmap_core::compare::compare(&then, &tt, &now, &tn, &open);
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?
-                );
+                println!("{}", serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?);
             } else {
                 print!("{}", flowmap_core::compare::summary(&c));
             }
@@ -139,15 +121,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
-                    "--entry" => {
-                        entries.push(PathBuf::from(it.next().ok_or("--entry needs a path")?))
-                    }
+                    "--entry" => entries.push(PathBuf::from(it.next().ok_or("--entry needs a path")?)),
                     "--catalog" => {
                         let path = it.next().ok_or("--catalog needs a path")?;
-                        let text =
-                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-                        catalog = catalog
-                            .with(Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?);
+                        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        catalog = catalog.with(Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?);
                     }
                     "--tier" => {
                         tier = match it.next().map(String::as_str) {
@@ -161,31 +139,17 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
             }
             let src = src.ok_or(USAGE)?;
-            let opts = Options {
-                catalog,
-                ..Options::new(tier, Level::Function)
-            };
+            let opts = Options { catalog, ..Options::new(tier, Level::Function) };
             let loaded: Vec<(Entry, flowmap_core::flow::Names)> = entries
                 .iter()
-                .map(|p| {
-                    Entry::load(p)
-                        .map(|e| (e, Default::default()))
-                        .map_err(|e| e.to_string())
-                })
+                .map(|p| Entry::load(p).map(|e| (e, Default::default())).map_err(|e| e.to_string()))
                 .collect::<Result<_, _>>()?;
-            let models = flowmap_core::analyze_many(&src, &loaded, &opts.catalog)
-                .map_err(|e| e.to_string())?;
+            let models = flowmap_core::analyze_many(&src, &loaded, &opts.catalog).map_err(|e| e.to_string())?;
             let mut cases = Vec::new();
             for (path, model) in entries.iter().zip(models) {
                 let model = model.map_err(|e| format!("{}: {e}", path.display()))?;
-                let id = path
-                    .file_stem()
-                    .map_or("case".into(), |s| s.to_string_lossy().into_owned());
-                cases.push(flowmap_core::system::Case {
-                    title: id.clone(),
-                    id,
-                    touches: model.touches(),
-                });
+                let id = path.file_stem().map_or("case".into(), |s| s.to_string_lossy().into_owned());
+                cases.push(flowmap_core::system::Case { title: id.clone(), id, touches: model.touches() });
             }
             let v = flowmap_core::system::system(&cases);
             let set = |xs: &[String]| match xs.is_empty() {
@@ -193,13 +157,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 false => format!("{{{}}}", xs.join(", ")),
             };
             for x in &v.exchanges {
-                println!(
-                    "{} -> {} : {} -> {}",
-                    x.asker,
-                    x.answerer,
-                    set(&x.given),
-                    set(&x.got)
-                );
+                println!("{} -> {} : {} -> {}", x.asker, x.answerer, set(&x.given), set(&x.got));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -219,9 +177,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
-                    "--entry" => {
-                        entry = Some(PathBuf::from(it.next().ok_or("--entry needs a path")?))
-                    }
+                    "--entry" => entry = Some(PathBuf::from(it.next().ok_or("--entry needs a path")?)),
                     "--tier" => {
                         tier = match it.next().map(String::as_str) {
                             Some("1") => Tier::One,
@@ -229,13 +185,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                             _ => return Err("--tier takes 1 or 2".into()),
                         }
                     }
-                    "--tsconfig" => {
-                        tsconfig = Some(PathBuf::from(it.next().ok_or("--tsconfig needs a path")?))
-                    }
+                    "--tsconfig" => tsconfig = Some(PathBuf::from(it.next().ok_or("--tsconfig needs a path")?)),
                     "--format" => {
-                        let f = it
-                            .next()
-                            .ok_or("--format needs mermaid, markdown or json")?;
+                        let f = it.next().ok_or("--format needs mermaid, markdown or json")?;
                         if !matches!(f.as_str(), "mermaid" | "markdown" | "json") {
                             return Err(format!("unknown format `{f}`: mermaid, markdown or json"));
                         }
@@ -256,59 +208,33 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     "--tsc" => tsc = Some(PathBuf::from(it.next().ok_or("--tsc needs a path")?)),
                     "--catalog" => {
                         let path = it.next().ok_or("--catalog needs a path")?;
-                        let text =
-                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
                         let more = Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?;
                         catalog = catalog.with(more);
                     }
                     // `"box=local" = "name"` pairs, as one use case's table in names.toml.
                     "--names" => {
                         let path = it.next().ok_or("--names needs a path")?;
-                        let text =
-                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-                        names = flowmap_core::flow::Names::parse(&text)
-                            .map_err(|e| format!("{path}: {e}"))?;
+                        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        names = flowmap_core::flow::Names::parse(&text).map_err(|e| format!("{path}: {e}"))?;
                     }
-                    "--level" => {
-                        level = it
-                            .next()
-                            .and_then(|l| Level::parse(l))
-                            .ok_or("--level takes fn, file or folder")?
-                    }
+                    "--level" => level = it.next().and_then(|l| Level::parse(l)).ok_or("--level takes fn, file or folder")?,
                     _ if src.is_none() && !a.starts_with('-') => src = Some(PathBuf::from(a)),
                     _ => return Err(format!("unexpected argument `{a}`\n{USAGE}")),
                 }
             }
             let src = src.ok_or(USAGE)?;
-            let entry =
-                Entry::load(&entry.ok_or("--entry is required")?).map_err(|e| e.to_string())?;
-            let tsc = tsc.or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|d| flowmap_core::tsgo::dev_binary(&d))
-            });
-            let opts = Options {
-                tsconfig,
-                tsc,
-                catalog,
-                names,
-                ..Options::new(tier, level)
-            };
+            let entry = Entry::load(&entry.ok_or("--entry is required")?).map_err(|e| e.to_string())?;
+            let tsc = tsc.or_else(|| std::env::current_dir().ok().and_then(|d| flowmap_core::tsgo::dev_binary(&d)));
+            let opts = Options { tsconfig, tsc, catalog, names, ..Options::new(tier, level) };
             if open.is_some() || format.is_some() {
                 let open = open.unwrap_or_default();
-                let model =
-                    flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
-                let name = src
-                    .file_name()
-                    .map_or("system".into(), |n| n.to_string_lossy());
-                let tree =
-                    flowmap_core::view::Tree::from_trace(&model.trace_at(Level::Function), &name);
+                let model = flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
+                let name = src.file_name().map_or("system".into(), |n| n.to_string_lossy());
+                let tree = flowmap_core::view::Tree::from_trace(&model.trace_at(Level::Function), &name);
                 if let Some(q) = search {
                     let hits = flowmap_core::view::search(&model, &tree, &q, 30);
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
-                    );
+                    println!("{}", serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?);
                     return Ok(ExitCode::SUCCESS);
                 }
                 let mut open = open;

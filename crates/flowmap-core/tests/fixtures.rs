@@ -47,10 +47,7 @@ fn fixture_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 fn rel(root: &Path, dir: &Path) -> String {
-    dir.strip_prefix(root)
-        .unwrap()
-        .to_string_lossy()
-        .replace('\\', "/")
+    dir.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")
 }
 
 fn pending(root: &Path) -> BTreeSet<String> {
@@ -87,11 +84,7 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
     let text = fs::read_to_string(&golden_path).map_err(|e| e.to_string())?;
     let golden = Trace::parse(&text).map_err(|e| format!("{}: {e}", golden_path.display()))?;
     if !golden.is_canonical() && !bless {
-        return Err(format!(
-            "{} is not in canonical order; expected:\n{}",
-            golden_path.display(),
-            golden.clone().canonical()
-        ));
+        return Err(format!("{} is not in canonical order; expected:\n{}", golden_path.display(), golden.clone().canonical()));
     }
     let entry = Entry::load(&dir.join("entry.json")).map_err(|e| e.to_string())?;
     let src = dir.join("src");
@@ -114,9 +107,7 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
             names: names.clone(),
             ..Options::new(tier, level)
         };
-        let got = analyze(&src, &entry, &opts)
-            .map_err(|e| format!("tier {tier:?}: {e}"))?
-            .canonical();
+        let got = analyze(&src, &entry, &opts).map_err(|e| format!("tier {tier:?}: {e}"))?.canonical();
         runs.push(got);
     }
     if bless {
@@ -131,11 +122,7 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
             report.push_str(&format!("tier {tier:?}:\n{}", diff(&want, got)));
         }
     }
-    if report.is_empty() {
-        Ok(())
-    } else {
-        Err(report)
-    }
+    if report.is_empty() { Ok(()) } else { Err(report) }
 }
 
 #[test]
@@ -173,9 +160,7 @@ fn fixtures() {
             let label = format!("{name} ({})", level.golden_name());
             match (run(dir, level, bless), pending.contains(&key)) {
                 (Ok(()), false) => passed += 1,
-                (Ok(()), true) => problems.push(format!(
-                    "{label} now passes: delete `{key}` from fixtures/PENDING"
-                )),
+                (Ok(()), true) => problems.push(format!("{label} now passes: delete `{key}` from fixtures/PENDING")),
                 (Err(_), true) => still_pending += 1,
                 (Err(e), false) => problems.push(format!("{label} failed:\n{e}")),
             }

@@ -119,7 +119,7 @@ export function placeLabels(view: View, placed: Map<string, Placed>): Map<number
   const out = new Map<number, { x: number; y: number }>();
   for (const l of want) {
     let y = l.y;
-    for (let moved = true; moved; ) {
+    for (let moved = true; moved;) {
       moved = false;
       for (const d of done) {
         if (Math.abs(d.x - l.x) < (d.w + l.w) / 2 + 4 && Math.abs(d.y - y) < (d.h + l.h) / 2 + 4) {
@@ -266,14 +266,9 @@ function exchangeKey(x: Exchange): string {
  */
 export function changes(before: View, after: View): Changes {
   const sig = (v: View, id: string) =>
-    JSON.stringify([
-      v.notes.filter((n) => n.box === id),
-      v.gaps.filter((g) => g.box === id).map((g) => g.text),
-    ]);
+    JSON.stringify([v.notes.filter((n) => n.box === id), v.gaps.filter((g) => g.box === id).map((g) => g.text)]);
   const had = new Set(before.boxes.map((b) => b.id));
-  const boxes = new Set(
-    after.boxes.filter((b) => !had.has(b.id) || sig(before, b.id) !== sig(after, b.id)).map((b) => b.id),
-  );
+  const boxes = new Set(after.boxes.filter((b) => !had.has(b.id) || sig(before, b.id) !== sig(after, b.id)).map((b) => b.id));
   const old = new Set(before.exchanges.map(exchangeKey));
   const exchanges = new Set(after.exchanges.filter((x) => !old.has(exchangeKey(x))).map((x) => x.id));
   return { boxes, exchanges };

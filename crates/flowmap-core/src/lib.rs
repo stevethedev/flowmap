@@ -90,14 +90,7 @@ pub struct Options {
 
 impl Options {
     pub fn new(tier: Tier, level: Level) -> Options {
-        Options {
-            tier,
-            level,
-            tsconfig: None,
-            tsc: None,
-            catalog: catalog::Catalog::builtin(),
-            names: flow::Names::default(),
-        }
+        Options { tier, level, tsconfig: None, tsc: None, catalog: catalog::Catalog::builtin(), names: flow::Names::default() }
     }
 }
 
@@ -142,25 +135,15 @@ pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, Analy
 }
 
 /// Runs the analysis once; the model writes the trace for any set of open boxes.
-pub fn analyze_model(
-    src: &Path,
-    entry: &Entry,
-    opts: &Options,
-) -> Result<flow::Model, AnalyzeError> {
+pub fn analyze_model(src: &Path, entry: &Entry, opts: &Options) -> Result<flow::Model, AnalyzeError> {
     analyze_with(src, entry, opts, None)
 }
 
 /// One use case of sources already read, such as the code at an earlier commit (design:
 /// Comparing commits), at Tier 1 whatever `opts.tier` says: no compiler reads them.
 /// `root` names the folder they are read as being in.
-pub fn analyze_sources(
-    sources: &workspace::Sources,
-    root: &Path,
-    entry: &Entry,
-    opts: &Options,
-) -> Result<flow::Model, AnalyzeError> {
-    let allocs: Vec<oxc_allocator::Allocator> =
-        sources.texts.iter().map(|_| Default::default()).collect();
+pub fn analyze_sources(sources: &workspace::Sources, root: &Path, entry: &Entry, opts: &Options) -> Result<flow::Model, AnalyzeError> {
+    let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| Default::default()).collect();
     let mut broken = Vec::new();
     let programs = workspace::parse(sources, &allocs, &mut broken);
     let ws = workspace::Workspace::index(sources, &programs, &opts.catalog);
@@ -172,30 +155,15 @@ pub fn analyze_sources(
 
 /// Opens the Tier 2 compiler for `opts`, to keep between analyses (`analyze_with`).
 pub fn open_tsgo(opts: &Options) -> Result<tsgo::Tsgo, AnalyzeError> {
-    let tsc = opts
-        .tsc
-        .as_deref()
-        .ok_or(AnalyzeError::Tier2("no tsc binary".into()))?;
-    let cfg = opts
-        .tsconfig
-        .as_deref()
-        .ok_or(AnalyzeError::Tier2("no tsconfig".into()))?;
+    let tsc = opts.tsc.as_deref().ok_or(AnalyzeError::Tier2("no tsc binary".into()))?;
+    let cfg = opts.tsconfig.as_deref().ok_or(AnalyzeError::Tier2("no tsconfig".into()))?;
     let cfg = std::fs::canonicalize(cfg).map_err(|e| AnalyzeError::Io(cfg.into(), e))?;
     tsgo::Tsgo::open(tsc, &cfg).map_err(|e| AnalyzeError::Tier2(e.to_string()))
 }
 
 /// Files, syntax errors, import resolution and stage times, for the diagnostics panel.
-fn diagnose(
-    ws: &workspace::Workspace,
-    broken: Vec<diagnostics::Broken>,
-    stages: Vec<diagnostics::Stage>,
-) -> diagnostics::Diagnostics {
-    let mut d = diagnostics::Diagnostics {
-        files: u32::try_from(ws.files.len()).unwrap_or(u32::MAX),
-        broken,
-        stages,
-        ..Default::default()
-    };
+fn diagnose(ws: &workspace::Workspace, broken: Vec<diagnostics::Broken>, stages: Vec<diagnostics::Stage>) -> diagnostics::Diagnostics {
+    let mut d = diagnostics::Diagnostics { files: u32::try_from(ws.files.len()).unwrap_or(u32::MAX), broken, stages, ..Default::default() };
     let mut packages = std::collections::BTreeSet::new();
     for f in &ws.files {
         let mut seen = std::collections::BTreeSet::new();
@@ -205,12 +173,9 @@ fn diagnose(
             }
             // `./en.json`, `./font.woff2`: assets, not sources.
             let last = imp.module.rsplit('/').next().unwrap_or("");
-            let asset = last.rsplit_once('.').is_some_and(|(_, ext)| {
-                !matches!(
-                    ext,
-                    "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts"
-                )
-            }) && !last.starts_with('.');
+            let asset =
+                last.rsplit_once('.').is_some_and(|(_, ext)| !matches!(ext, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts"))
+                    && !last.starts_with('.');
             if asset && imp.file.is_none() {
                 continue;
             }
@@ -222,10 +187,7 @@ fn diagnose(
             if imp.file.is_some() {
                 d.resolved += 1;
             } else if d.unresolved.len() < 50 {
-                d.unresolved.push(diagnostics::Unresolved {
-                    file: f.rel.clone(),
-                    specifier: imp.module.clone(),
-                });
+                d.unresolved.push(diagnostics::Unresolved { file: f.rel.clone(), specifier: imp.module.clone() });
             }
         }
     }
@@ -236,23 +198,13 @@ fn diagnose(
 /// Like `analyze_model`, with a compiler kept from an earlier analysis at Tier 2: the app
 /// updates it with the files that changed instead of starting it again. Its result must
 /// equal a fresh analysis (design: Incremental).
-pub fn analyze_with(
-    src: &Path,
-    entry: &Entry,
-    opts: &Options,
-    kept: Option<&mut tsgo::Tsgo>,
-) -> Result<flow::Model, AnalyzeError> {
+pub fn analyze_with(src: &Path, entry: &Entry, opts: &Options, kept: Option<&mut tsgo::Tsgo>) -> Result<flow::Model, AnalyzeError> {
     stages(src, entry, opts, kept).0
 }
 
 /// Like `analyze_with`, with the compiler in `slot`; at Tier 2 with an empty slot, the
 /// compiler this run starts is left in it for the next run.
-pub fn analyze_keeping(
-    src: &Path,
-    entry: &Entry,
-    opts: &Options,
-    slot: &mut Option<tsgo::Tsgo>,
-) -> Result<flow::Model, AnalyzeError> {
+pub fn analyze_keeping(src: &Path, entry: &Entry, opts: &Options, slot: &mut Option<tsgo::Tsgo>) -> Result<flow::Model, AnalyzeError> {
     let (model, opened) = stages(src, entry, opts, slot.as_mut());
     if opened.is_some() {
         *slot = opened;
@@ -272,31 +224,24 @@ pub fn analyze_many(
     // The parsed code cannot be shared across threads, so each thread parses its own copy
     // of the shared text and walks its share of the cases: a parse costs less than a walk
     // when there are many. At most four copies, to bound memory.
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(4)
-        .min(cases.len().div_ceil(8))
-        .max(1);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(cases.len().div_ceil(8)).max(1);
     // Use cases that are sites of one entry and actor (a worker's stage events) share one
     // setup: a job is one such group, or one use case on its own.
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut by_entry: std::collections::HashMap<(&str, &str), usize> = Default::default();
     for (i, (e, _)) in cases.iter().enumerate() {
         if e.site.is_some() && e.event.is_none() {
-            let g = *by_entry
-                .entry((e.entry.as_str(), e.actor.as_str()))
-                .or_insert_with(|| {
-                    groups.push(Vec::new());
-                    groups.len() - 1
-                });
+            let g = *by_entry.entry((e.entry.as_str(), e.actor.as_str())).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
             groups[g].push(i);
         } else {
             groups.push(vec![i]);
         }
     }
     let walk_share = |share: &[&Vec<usize>]| {
-        let allocs: Vec<oxc_allocator::Allocator> =
-            sources.texts.iter().map(|_| Default::default()).collect();
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| Default::default()).collect();
         let mut broken = Vec::new();
         let programs = workspace::parse(&sources, &allocs, &mut broken);
         let ws = workspace::Workspace::index(&sources, &programs, catalog);
@@ -331,18 +276,14 @@ pub fn analyze_many(
         load[t] += if g.len() == 1 { 1 } else { 4 + g.len() / 4 };
         shares[t].push(g);
     }
-    let mut results: Vec<Option<Result<flow::Model, AnalyzeError>>> =
-        cases.iter().map(|_| None).collect();
+    let mut results: Vec<Option<Result<flow::Model, AnalyzeError>>> = cases.iter().map(|_| None).collect();
     if threads == 1 {
         for (i, m) in walk_share(&shares[0]) {
             results[i] = Some(m);
         }
     } else {
         std::thread::scope(|scope| {
-            let handles: Vec<_> = shares
-                .iter()
-                .map(|sh| scope.spawn(|| walk_share(sh)))
-                .collect();
+            let handles: Vec<_> = shares.iter().map(|sh| scope.spawn(|| walk_share(sh))).collect();
             for h in handles {
                 for (i, m) in h.join().expect("a walk thread panicked") {
                     results[i] = Some(m);
@@ -350,10 +291,7 @@ pub fn analyze_many(
             }
         });
     }
-    Ok(results
-        .into_iter()
-        .map(|r| r.expect("every case is walked"))
-        .collect())
+    Ok(results.into_iter().map(|r| r.expect("every case is walked")).collect())
 }
 
 /// The analysis, and the compiler it started when none was kept.
@@ -372,24 +310,19 @@ fn stages(
         if timing {
             eprintln!("{stage:>10}: {ms:>5} ms");
         }
-        laps.borrow_mut().push(diagnostics::Stage {
-            name: stage.to_string(),
-            millis: u32::try_from(ms).unwrap_or(u32::MAX),
-        });
+        laps.borrow_mut().push(diagnostics::Stage { name: stage.to_string(), millis: u32::try_from(ms).unwrap_or(u32::MAX) });
         t = std::time::Instant::now();
     };
     // A new compiler takes most of a cold run (about 1 s on excalidraw): it starts while
     // the sources load and parse.
     std::thread::scope(|scope| {
-        let opening =
-            (opts.tier == Tier::Two && kept.is_none()).then(|| scope.spawn(|| open_tsgo(opts)));
+        let opening = (opts.tier == Tier::Two && kept.is_none()).then(|| scope.spawn(|| open_tsgo(opts)));
         let sources = match workspace::Sources::load(src) {
             Ok(s) => s,
             Err(e) => return (Err(e), opening.and_then(|h| h.join().ok()?.ok())),
         };
         lap("load");
-        let allocs: Vec<oxc_allocator::Allocator> =
-            sources.texts.iter().map(|_| Default::default()).collect();
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| Default::default()).collect();
         let mut broken = Vec::new();
         let programs = workspace::parse(&sources, &allocs, &mut broken);
         lap("parse");
@@ -407,9 +340,8 @@ fn stages(
             (Tier::Two, None) => opened.as_mut(),
         };
         lap("tsc open");
-        let model = std::fs::canonicalize(src)
-            .map_err(|e| AnalyzeError::Io(src.into(), e))
-            .and_then(|root| flow::run(&ws, entry, &root, tsgo));
+        let model =
+            std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e)).and_then(|root| flow::run(&ws, entry, &root, tsgo));
         lap("walk");
         if timing {
             eprintln!("{:>10}: {} files", "sources", sources.texts.len());

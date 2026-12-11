@@ -19,11 +19,7 @@ fn fmt_set(items: &[String], max: usize) -> String {
     }
     let shown: Vec<&str> = items.iter().take(max).map(String::as_str).collect();
     let more = items.len() - shown.len();
-    if more > 0 {
-        format!("{{{}, +{more}}}", shown.join(", "))
-    } else {
-        format!("{{{}}}", shown.join(", "))
-    }
+    if more > 0 { format!("{{{}, +{more}}}", shown.join(", ")) } else { format!("{{{}}}", shown.join(", ")) }
 }
 
 fn note_text(n: &Note) -> String {
@@ -34,11 +30,7 @@ fn note_text(n: &Note) -> String {
         crate::view::Verb::Delivers => "delivers",
     };
     let base = format!("{verb} {}", fmt_set(&n.data, 3));
-    if n.from.is_empty() {
-        base
-    } else {
-        format!("{base} from {}", fmt_set(&n.from, 3))
-    }
+    if n.from.is_empty() { base } else { format!("{base} from {}", fmt_set(&n.from, 3)) }
 }
 
 /// The annotations a box shows: deliveries first, then updates, creations, reads.
@@ -58,11 +50,7 @@ fn shown_notes<'v>(v: &'v View, id: &str) -> (Vec<&'v Note>, usize) {
 }
 
 fn exchange_label(x: &Exchange) -> String {
-    let mut s = format!(
-        "Exchange {} For {}",
-        fmt_set(&x.given, 3),
-        fmt_set(&x.got, 3)
-    );
+    let mut s = format!("Exchange {} For {}", fmt_set(&x.given, 3), fmt_set(&x.got, 3));
     if let Some(w) = &x.when {
         let w: String = w.chars().take(40).collect();
         let _ = write!(s, " when {w}");
@@ -98,12 +86,7 @@ fn mermaid_text(s: &str) -> String {
 /// The view as a Mermaid flowchart. Open boxes are subgraphs; actors are rectangles,
 /// functions rounded, stores cylinders; conditional exchanges are dotted.
 pub fn mermaid(v: &View) -> String {
-    let ids: BTreeMap<&str, String> = v
-        .boxes
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id.as_str(), format!("n{i}")))
-        .collect();
+    let ids: BTreeMap<&str, String> = v.boxes.iter().enumerate().map(|(i, b)| (b.id.as_str(), format!("n{i}"))).collect();
     let mut kids: BTreeMap<Option<&str>, Vec<&VisibleBox>> = BTreeMap::new();
     for b in &v.boxes {
         kids.entry(b.parent.as_deref()).or_default().push(b);
@@ -151,11 +134,7 @@ pub fn mermaid(v: &View) -> String {
             continue;
         };
         let arrow = if x.when.is_some() { "-.->" } else { "-->" };
-        let _ = writeln!(
-            out,
-            "  {a} {arrow}|\"{}\"| {b}",
-            mermaid_text(&exchange_label(x))
-        );
+        let _ = writeln!(out, "  {a} {arrow}|\"{}\"| {b}", mermaid_text(&exchange_label(x)));
     }
     out
 }
@@ -223,11 +202,7 @@ fn fit(text: &str, width: f64, per: f64) -> String {
 }
 
 fn num(f: f64) -> String {
-    if f.is_finite() {
-        format!("{:.1}", f)
-    } else {
-        "0".into()
-    }
+    if f.is_finite() { format!("{:.1}", f) } else { "0".into() }
 }
 
 /// The view as the webview laid it out: boxes where it drew them, exchanges as curves
@@ -273,11 +248,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
         let mut p = b.parent.as_deref();
         while let Some(id) = p {
             d += 1;
-            p = v
-                .boxes
-                .iter()
-                .find(|x| x.id == id)
-                .and_then(|x| x.parent.as_deref());
+            p = v.boxes.iter().find(|x| x.id == id).and_then(|x| x.parent.as_deref());
         }
         d
     };
@@ -289,10 +260,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
             continue;
         };
         let (x, y, w, h) = (num(p.x), num(p.y), num(p.w), num(p.h));
-        let _ = writeln!(
-            out,
-            r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="#d9d9d9" stroke-width="1.5"/>"##
-        );
+        let _ = writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="#d9d9d9" stroke-width="1.5"/>"##);
         let _ = writeln!(
             out,
             r##"<text x="{}" y="{}" fill="#666666" font-weight="700">{}</text>"##,
@@ -308,11 +276,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
         };
         let (sx, sy, tx, ty) = (s.x + s.w, s.y + s.h / 2.0, t.x, t.y + t.h / 2.0);
         let bend = ((tx - sx).abs() / 2.0).max(40.0);
-        let dash = if x.when.is_some() {
-            r#" stroke-dasharray="6 4""#
-        } else {
-            ""
-        };
+        let dash = if x.when.is_some() { r#" stroke-dasharray="6 4""# } else { "" };
         let _ = writeln!(
             out,
             r##"<path d="M{} {} C{} {} {} {} {} {}" fill="none" stroke="#7a7a7a" stroke-width="1.4"{dash} marker-end="url(#arrow)"/>"##,
@@ -329,10 +293,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
             Some(l) if l.x.is_finite() && l.y.is_finite() => (l.x, l.y),
             _ => ((sx + tx) / 2.0, (sy + ty) / 2.0),
         };
-        let mut lines = vec![
-            format!("Exchange {}", fmt_set(&x.given, 3)),
-            format!("For {}", fmt_set(&x.got, 3)),
-        ];
+        let mut lines = vec![format!("Exchange {}", fmt_set(&x.given, 3)), format!("For {}", fmt_set(&x.got, 3))];
         if let Some(w) = &x.when {
             lines.push(fit(&format!("when {w}"), 300.0, 6.6));
         }
@@ -347,10 +308,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
         let stroke = if gap { "#e4002b" } else { "#111111" };
         match b.kind {
             BoxKind::Actor => {
-                let _ = writeln!(
-                    out,
-                    r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#111111"/>"##
-                );
+                let _ = writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#111111"/>"##);
             }
             BoxKind::Function => {
                 let _ = writeln!(
@@ -359,10 +317,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
                 );
             }
             BoxKind::Store => {
-                let _ = writeln!(
-                    out,
-                    r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#f1f1f1"/>"##
-                );
+                let _ = writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#f1f1f1"/>"##);
                 let _ = writeln!(
                     out,
                     r##"<path d="M{} {y} H{x} V{} H{}" fill="none" stroke="{stroke}" stroke-width="1.5"/>"##,
@@ -378,11 +333,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
                 );
             }
         }
-        let ink = if b.kind == BoxKind::Actor {
-            "#ffffff"
-        } else {
-            "#111111"
-        };
+        let ink = if b.kind == BoxKind::Actor { "#ffffff" } else { "#111111" };
         let room = p.w - 28.0;
         let mut ty = p.y + 30.0;
         let _ = writeln!(
@@ -394,11 +345,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
         );
         if matches!(b.kind, BoxKind::System | BoxKind::Folder | BoxKind::File) {
             ty += 18.0;
-            let unit = if b.functions == 1 {
-                "function"
-            } else {
-                "functions"
-            };
+            let unit = if b.functions == 1 { "function" } else { "functions" };
             let _ = writeln!(
                 out,
                 r##"<text x="{}" y="{}" fill="#666666" font-size="12">{} {unit}</text>"##,
@@ -420,12 +367,7 @@ pub fn svg(v: &View, boxes: &[Placed], labels: &[LabelAt]) -> String {
         }
         if more > 0 {
             ty += 18.0;
-            let _ = writeln!(
-                out,
-                r##"<text x="{}" y="{}" fill="#666666" font-size="12">+{more} more</text>"##,
-                num(p.x + 14.0),
-                num(ty)
-            );
+            let _ = writeln!(out, r##"<text x="{}" y="{}" fill="#666666" font-size="12">+{more} more</text>"##, num(p.x + 14.0), num(ty));
         }
     }
     for (lx, ly, lines) in placed_labels {
@@ -476,11 +418,7 @@ mod tests {
             .enumerate()
             .map(|(i, h)| VisibleBox {
                 id: format!("f{i}.ts#{h}"),
-                kind: if i % 2 == 0 {
-                    BoxKind::Function
-                } else {
-                    BoxKind::Store
-                },
+                kind: if i % 2 == 0 { BoxKind::Function } else { BoxKind::Store },
                 label: h.to_string(),
                 parent: None,
                 open: false,
@@ -506,10 +444,7 @@ mod tests {
                 data: HOSTILE.iter().map(|s| s.to_string()).collect(),
                 from: vec![HOSTILE[1].to_string()],
             }],
-            gaps: vec![Gap {
-                box_id: boxes[1].id.clone(),
-                text: HOSTILE[2].to_string(),
-            }],
+            gaps: vec![Gap { box_id: boxes[1].id.clone(), text: HOSTILE[2].to_string() }],
             boxes,
             exchanges,
             parts: vec![],
@@ -523,10 +458,7 @@ mod tests {
         // Every line is a node, an edge, a subgraph or the header: no directive slipped in.
         for line in m.lines().skip(1) {
             let t = line.trim_start();
-            assert!(
-                t.starts_with('n') || t == "end" || t.starts_with("subgraph"),
-                "{line}"
-            );
+            assert!(t.starts_with('n') || t == "end" || t.starts_with("subgraph"), "{line}");
             assert!(!t.starts_with("click"), "{line}");
         }
         for line in m.lines().skip(1).filter(|l| l.trim() != "end") {
@@ -543,36 +475,10 @@ mod tests {
     #[test]
     fn svg_escapes_hostile_names() {
         let v = hostile_view();
-        let boxes: Vec<Placed> = v
-            .boxes
-            .iter()
-            .enumerate()
-            .map(|(i, b)| Placed {
-                id: b.id.clone(),
-                x: i as f64 * 200.0,
-                y: 0.0,
-                w: 180.0,
-                h: 90.0,
-            })
-            .collect();
-        let s = svg(
-            &v,
-            &boxes,
-            &[LabelAt {
-                id: 1,
-                x: 100.0,
-                y: f64::NAN,
-            }],
-        );
-        for bad in [
-            "<script",
-            "<foreignObject",
-            "<iframe",
-            "<img",
-            "href=",
-            "NaN",
-            "<a ",
-        ] {
+        let boxes: Vec<Placed> =
+            v.boxes.iter().enumerate().map(|(i, b)| Placed { id: b.id.clone(), x: i as f64 * 200.0, y: 0.0, w: 180.0, h: 90.0 }).collect();
+        let s = svg(&v, &boxes, &[LabelAt { id: 1, x: 100.0, y: f64::NAN }]);
+        for bad in ["<script", "<foreignObject", "<iframe", "<img", "href=", "NaN", "<a "] {
             assert!(!s.contains(bad), "{bad} in svg");
         }
         assert!(s.starts_with("<svg ") && s.ends_with("</svg>\n"));

@@ -43,22 +43,13 @@ fn open(folder: &Path) -> Result<(gix::Repository, String), HistoryError> {
     let repo = gix::ThreadSafeRepository::discover_opts(
         &folder,
         Default::default(),
-        gix::sec::trust::Mapping {
-            full: opts.clone(),
-            reduced: opts,
-        },
+        gix::sec::trust::Mapping { full: opts.clone(), reduced: opts },
     )
     .map_err(|_| HistoryError(format!("{} is not in a git repository", folder.display())))?
     .to_thread_local();
-    let top = repo
-        .workdir()
-        .ok_or_else(|| HistoryError("the repository has no working folder".into()))?;
+    let top = repo.workdir().ok_or_else(|| HistoryError("the repository has no working folder".into()))?;
     let top = std::fs::canonicalize(top).map_err(err)?;
-    let prefix = folder
-        .strip_prefix(&top)
-        .map_err(err)?
-        .to_string_lossy()
-        .replace('\\', "/");
+    let prefix = folder.strip_prefix(&top).map_err(err)?.to_string_lossy().replace('\\', "/");
     Ok((repo, prefix))
 }
 
@@ -67,13 +58,7 @@ pub fn commits(folder: &Path, limit: usize) -> Result<Vec<Commit>, HistoryError>
     let (repo, _) = open(folder)?;
     let head = repo.head_commit().map_err(err)?;
     let mut out = Vec::new();
-    for info in head
-        .ancestors()
-        .first_parent_only()
-        .all()
-        .map_err(err)?
-        .take(limit)
-    {
+    for info in head.ancestors().first_parent_only().all().map_err(err)?.take(limit) {
         let info = info.map_err(err)?;
         let c = info.object().map_err(err)?;
         let msg = c.message().map_err(err)?;
@@ -103,10 +88,8 @@ pub fn sources_at(folder: &Path, rev: &str) -> Result<Sources, HistoryError> {
         .map_err(err)?;
     let mut tree = commit.tree().map_err(err)?;
     if !prefix.is_empty() {
-        let entry = tree
-            .lookup_entry_by_path(&prefix)
-            .map_err(err)?
-            .ok_or_else(|| HistoryError(format!("{prefix} is not in commit {rev}")))?;
+        let entry =
+            tree.lookup_entry_by_path(&prefix).map_err(err)?.ok_or_else(|| HistoryError(format!("{prefix} is not in commit {rev}")))?;
         tree = entry.object().map_err(err)?.peel_to_tree().map_err(err)?;
     }
     let mut rec = gix::traverse::tree::Recorder::default();

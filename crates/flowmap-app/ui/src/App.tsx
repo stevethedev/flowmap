@@ -236,7 +236,12 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
       )}
       {!b.open && shown.map((n, i) => <NoteLine key={i} n={n} />)}
       {!b.open && more > 0 && <div className="box-sub">+{more} more</div>}
-      {!b.open && gaps.slice(0, 2).map((g, i) => <div key={i} className="gap-line">gap: {g}</div>)}
+      {!b.open &&
+        gaps.slice(0, 2).map((g, i) => (
+          <div key={i} className="gap-line">
+            gap: {g}
+          </div>
+        ))}
     </div>
   );
 }
@@ -253,13 +258,7 @@ function ExchangeEdge(props: EdgeProps<XEdge>) {
   const ly = at?.y ?? my;
   const tied = Math.abs(ly - my) > 18;
   const carried = [...x.given, ...x.got].map((d) => ui.mark(d));
-  const mark: Mark = carried.includes("datum")
-    ? "datum"
-    : carried.includes("path")
-      ? "path"
-      : ui.trace
-        ? "faded"
-        : "plain";
+  const mark: Mark = carried.includes("datum") ? "datum" : carried.includes("path") ? "path" : ui.trace ? "faded" : "plain";
   const [a, b] = edgeLabel(x.given, x.got);
   const when = whenLabel(x.when);
   const cond = x.when ? "is-cond" : "";
@@ -363,8 +362,7 @@ function Outline({
     refs.current.get(r.key)?.focus();
   };
   const label = (id: string) => boxOf.get(id)?.label ?? id;
-  const select = (r: Row) =>
-    onSelect(r.kind === "box" ? { kind: "box", id: r.box.id } : { kind: "exchange", id: r.x.id });
+  const select = (r: Row) => onSelect(r.kind === "box" ? { kind: "box", id: r.box.id } : { kind: "exchange", id: r.x.id });
   const onKey = (e: React.KeyboardEvent) => {
     const r = rows[at];
     if (!r) return;
@@ -534,7 +532,10 @@ function SearchBox({
         onFocus={() => {
           if (!q.trim()) return;
           const n = ++asked.current;
-          find(q).then((h) => n === asked.current && setHits(h), () => {});
+          find(q).then(
+            (h) => n === asked.current && setHits(h),
+            () => {},
+          );
         }}
         onBlur={() => window.setTimeout(() => setHits(null), 150)}
         onKeyDown={(e) => {
@@ -597,9 +598,7 @@ function SuggestionsPanel({
   const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
-  const shown = (found ?? []).filter((s) =>
-    `${s.title} ${s.entry} ${s.actor}`.toLowerCase().includes(filter.trim().toLowerCase()),
-  );
+  const shown = (found ?? []).filter((s) => `${s.title} ${s.entry} ${s.actor}`.toLowerCase().includes(filter.trim().toLowerCase()));
   const groups: [string, SuggestedUseCase[]][] = [
     ["Routes", shown.filter((s) => s.actor === "Client")],
     ["Queue stages", shown.filter((s) => s.actor === "Queue")],
@@ -626,13 +625,7 @@ function SuggestionsPanel({
           <label className="filter" htmlFor="suggest-filter">
             Filter
           </label>
-          <input
-            id="suggest-filter"
-            className="filter"
-            value={filter}
-            spellCheck={false}
-            onChange={(e) => setFilter(e.target.value)}
-          />
+          <input id="suggest-filter" className="filter" value={filter} spellCheck={false} onChange={(e) => setFilter(e.target.value)} />
           {error && (
             <p className="error" role="alert">
               {error}
@@ -895,15 +888,7 @@ function CodePlaces({ target }: { target: CodeTarget }) {
   );
 }
 
-function SinceSummary({
-  since,
-  label,
-  onSelect,
-}: {
-  since: Since;
-  label: (id: string) => string;
-  onSelect: (s: Selection) => void;
-}) {
+function SinceSummary({ since, label, onSelect }: { since: Since; label: (id: string) => string; onSelect: (s: Selection) => void }) {
   const { cmp, commit } = since;
   const count = (c: string) => cmp.exchanges.filter((x) => x.change === c).length;
   const removedBoxes = cmp.boxes.filter((b) => b.change === "removed");
@@ -922,11 +907,9 @@ function SinceSummary({
         <>
           <p className="kind">
             {added.length} new and {cmp.changed.length} changed {added.length + cmp.changed.length === 1 ? "box" : "boxes"},{" "}
-            {count("added")} new and {count("changed")}{" "}
-            changed {count("added") + count("changed") === 1 ? "line" : "lines"}, {removedBoxes.length + removed.length}{" "}
-            gone
-            {cmp.inside.length > 0 && `, ${cmp.inside.length} closed ${cmp.inside.length === 1 ? "box" : "boxes"} changed inside`}
-            .
+            {count("added")} new and {count("changed")} changed {count("added") + count("changed") === 1 ? "line" : "lines"},{" "}
+            {removedBoxes.length + removed.length} gone
+            {cmp.inside.length > 0 && `, ${cmp.inside.length} closed ${cmp.inside.length === 1 ? "box" : "boxes"} changed inside`}.
           </p>
           {added.map((b) => (
             <p key={b.id} className="ev">
@@ -1012,8 +995,7 @@ function Inspector({
           </p>
         ))}
         <p className="kind">
-          Select a box or a line. Open a box with its Open button or by double-clicking it. Click a datum to trace
-          its path.
+          Select a box or a line. Open a box with its Open button or by double-clicking it. Click a datum to trace its path.
         </p>
       </aside>
     );
@@ -1072,9 +1054,7 @@ function Inspector({
       <h2>{b.label}</h2>
       <p className="kind">
         {b.kind}
-        {b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && b.kind !== "usecase"
-          ? ` · ${b.functions} functions`
-          : ""}
+        {b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && b.kind !== "usecase" ? ` · ${b.functions} functions` : ""}
       </p>
       <p className="ev">{b.id}</p>
       <CodePlaces target={{ kind: "box", id: b.id }} />
@@ -1206,7 +1186,10 @@ function Diagram() {
       const p = placed.get(focus)!;
       rect = { ...abs(focus), width: p.w, height: p.h };
     } else {
-      const tops = view.boxes.filter((b) => !b.parent).map((b) => placed.get(b.id)!).filter(Boolean);
+      const tops = view.boxes
+        .filter((b) => !b.parent)
+        .map((b) => placed.get(b.id)!)
+        .filter(Boolean);
       const x0 = Math.min(...tops.map((p) => p.x));
       const y0 = Math.min(...tops.map((p) => p.y));
       const x1 = Math.max(...tops.map((p) => p.x + p.w));
@@ -1659,13 +1642,18 @@ function Diagram() {
         )}
       </nav>
       <main>
-        <div className="stage" ref={stageRef} tabIndex={-1} onKeyDown={(e) => {
-          if (e.key === "Enter" && sel?.kind === "box") {
-            const b = boxOf.get(sel.id);
-            if (b && b.children > 0) void toggle(b.id, !b.open);
-          }
-          if (e.key === "Escape") setTrace(null);
-        }}>
+        <div
+          className="stage"
+          ref={stageRef}
+          tabIndex={-1}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && sel?.kind === "box") {
+              const b = boxOf.get(sel.id);
+              if (b && b.children > 0) void toggle(b.id, !b.open);
+            }
+            if (e.key === "Escape") setTrace(null);
+          }}
+        >
           {view && mode === "outline" ? (
             <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggle(id, o)} />
           ) : view ? (
@@ -1700,9 +1688,8 @@ function Diagram() {
                     </button>
                   </p>
                   <p>
-                    Or add <code>.flowmap/use-cases.toml</code> with one table per use case: <code>source</code>,{" "}
-                    <code>tsconfig</code>, <code>entry</code>, <code>actor</code>, and optionally <code>event</code>{" "}
-                    and <code>site</code>.
+                    Or add <code>.flowmap/use-cases.toml</code> with one table per use case: <code>source</code>, <code>tsconfig</code>,{" "}
+                    <code>entry</code>, <code>actor</code>, and optionally <code>event</code> and <code>site</code>.
                   </p>
                 </>
               ) : (

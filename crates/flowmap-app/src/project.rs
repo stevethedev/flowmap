@@ -95,50 +95,33 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(ProjectError::Config(format!(
-            "{}: must be a plain file",
-            path.display()
-        )));
+        return Err(ProjectError::Config(format!("{}: must be a plain file", path.display())));
     }
     if meta.len() > MAX_CONFIG {
-        return Err(ProjectError::Config(format!(
-            "{}: larger than 256 KB",
-            path.display()
-        )));
+        return Err(ProjectError::Config(format!("{}: larger than 256 KB", path.display())));
     }
-    std::fs::read_to_string(path)
-        .map(Some)
-        .map_err(|e| ProjectError::Io(e.to_string()))
+    std::fs::read_to_string(path).map(Some).map_err(|e| ProjectError::Io(e.to_string()))
 }
 
 /// Adds a use case table to `use-cases.toml`, creating `.flowmap/` and the file if needed.
 /// The new table goes after what is there, so the person's comments and order stay; the
 /// file is written through a temporary file and a rename. `.flowmap` may not be a link.
 pub fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), ProjectError> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
+    let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
     let dir = root.join(".flowmap");
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => {
-            return Err(ProjectError::Config(
-                ".flowmap: must be a plain folder".into(),
-            ));
+            return Err(ProjectError::Config(".flowmap: must be a plain folder".into()));
         }
-        Err(_) => {
-            std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?
-        }
+        Err(_) => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
     }
     let path = root.join(CONFIG);
     let mut text = read_config(&path)?.unwrap_or_default();
     if !text.is_empty() {
-        let existing: toml::Table =
-            toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+        let existing: toml::Table = toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
         if existing.contains_key(id) {
-            return Err(ProjectError::Config(format!(
-                "{CONFIG}: `{id}` is already a use case"
-            )));
+            return Err(ProjectError::Config(format!("{CONFIG}: `{id}` is already a use case")));
         }
         if !text.ends_with('\n') {
             text.push('\n');
@@ -149,8 +132,7 @@ pub fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), Project
     }
     text.push_str(table);
     // What is written must still read back.
-    toml::from_str::<toml::Table>(&text)
-        .map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+    toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
     crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CONFIG}: {e}")))
 }
 
@@ -162,9 +144,7 @@ fn read_names(text: &str) -> Result<BTreeMap<String, Names>, ProjectError> {
         None => {}
         Some(toml::Value::Integer(v)) if v == FORMAT => {}
         Some(v) => {
-            return Err(bad(format!(
-                "version {v} is not one this Flowmap reads ({FORMAT})"
-            )));
+            return Err(bad(format!("version {v} is not one this Flowmap reads ({FORMAT})")));
         }
     }
     let mut out = BTreeMap::new();
@@ -180,9 +160,7 @@ fn read_names(text: &str) -> Result<BTreeMap<String, Names>, ProjectError> {
 /// `names.toml` as Flowmap writes it: keys quoted, use cases and names in order.
 fn write_names(names: &BTreeMap<String, Names>) -> String {
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
-    let mut out = format!(
-        "# Names given to data in Flowmap. Each key is box=local: the datum that box calls that.\nversion = {FORMAT}\n"
-    );
+    let mut out = format!("# Names given to data in Flowmap. Each key is box=local: the datum that box calls that.\nversion = {FORMAT}\n");
     for (case, n) in names.iter().filter(|(_, n)| !n.0.is_empty()) {
         out.push_str(&format!("\n[{}]\n", q(case)));
         for (k, v) in &n.0 {
@@ -194,13 +172,10 @@ fn write_names(names: &BTreeMap<String, Names>) -> String {
 
 impl Project {
     pub fn open(root: &Path) -> Result<Project, ProjectError> {
-        let root = root
-            .canonicalize()
-            .map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
+        let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
         let config = root.join(CONFIG);
         let text = read_config(&config)?.ok_or(ProjectError::NoConfig)?;
-        let mut table: toml::Table =
-            toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+        let mut table: toml::Table = toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
         match table.remove("version") {
             None => {}
             Some(toml::Value::Integer(v)) if v == FORMAT => {}
@@ -210,34 +185,21 @@ impl Project {
                 )));
             }
             Some(v) => {
-                return Err(ProjectError::Config(format!(
-                    "{CONFIG}: version must be {FORMAT}, not {v}"
-                )));
+                return Err(ProjectError::Config(format!("{CONFIG}: version must be {FORMAT}, not {v}")));
             }
         }
-        let cases: BTreeMap<String, UseCase> = toml::Value::Table(table)
-            .try_into()
-            .map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+        let cases: BTreeMap<String, UseCase> =
+            toml::Value::Table(table).try_into().map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
         let catalog = match read_config(&root.join(CATALOG))? {
-            Some(t) => Catalog::builtin().with(
-                Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?,
-            ),
+            Some(t) => Catalog::builtin().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
             None => Catalog::builtin(),
         };
         let names = match read_config(&root.join(NAMES))? {
             Some(t) => read_names(&t)?,
             None => BTreeMap::new(),
         };
-        let name = root
-            .file_name()
-            .map_or("project".into(), |n| n.to_string_lossy().into_owned());
-        let p = Project {
-            root,
-            name,
-            cases,
-            catalog,
-            names,
-        };
+        let name = root.file_name().map_or("project".into(), |n| n.to_string_lossy().into_owned());
+        let p = Project { root, name, cases, catalog, names };
         for c in p.cases.values() {
             p.inside(&c.source)?;
             if let Some(t) = &c.tsconfig {
@@ -252,30 +214,17 @@ impl Project {
     pub fn inside(&self, rel: &str) -> Result<PathBuf, ProjectError> {
         let outside = || ProjectError::Outside(rel.to_string());
         let path = Path::new(rel);
-        if path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-        {
+        if path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
             return Err(outside());
         }
         let full = self.root.join(path).canonicalize().map_err(|_| outside())?;
-        if full.starts_with(&self.root) {
-            Ok(full)
-        } else {
-            Err(outside())
-        }
+        if full.starts_with(&self.root) { Ok(full) } else { Err(outside()) }
     }
 
     /// Names the datum known by `key` in `case` (`None` gives it back its code's name),
     /// drops older keys for the same datum (`others`), and saves `names.toml` through a
     /// temporary file and a rename.
-    pub fn set_name(
-        &mut self,
-        case: &str,
-        key: &str,
-        others: &[String],
-        name: Option<&str>,
-    ) -> Result<(), ProjectError> {
+    pub fn set_name(&mut self, case: &str, key: &str, others: &[String], name: Option<&str>) -> Result<(), ProjectError> {
         let entry = self.names.entry(case.to_string()).or_default();
         for k in others {
             entry.0.remove(k);
@@ -285,8 +234,7 @@ impl Project {
         }
         // The folder must be the project's own: `.flowmap` itself may not lead elsewhere.
         let dir = self.inside(".flowmap")?;
-        crate::write_atomic(&dir.join("names.toml"), &write_names(&self.names))
-            .map_err(|e| ProjectError::Io(format!("{NAMES}: {e}")))
+        crate::write_atomic(&dir.join("names.toml"), &write_names(&self.names)).map_err(|e| ProjectError::Io(format!("{NAMES}: {e}")))
     }
 
     pub fn summaries(&self) -> Vec<UseCaseSummary> {
@@ -321,9 +269,7 @@ mod tests {
 
     #[test]
     fn reads_use_cases_and_refuses_paths_outside() {
-        let (dir, p) = project(
-            "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\nevent = \"Click\"\n",
-        );
+        let (dir, p) = project("[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\nevent = \"Click\"\n");
         let p = p.unwrap();
         assert_eq!(p.summaries()[0].title, "save");
         assert!(p.inside("src").is_ok());
@@ -340,8 +286,7 @@ mod tests {
     fn a_suggested_use_case_is_appended_and_read() {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("flowmap-app-append-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("flowmap-app-append-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let table = "[stage]\nsource = \"src\"\nentry = \"a.ts#S.handle\"\nactor = \"Queue\"\n";
@@ -361,18 +306,10 @@ mod tests {
         let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
         let (dir, p) = project(case);
         let mut p = p.unwrap();
-        p.set_name("save", "app.ts#onSave=r", &[], Some("receipt"))
-            .unwrap();
-        p.set_name("save", "app.ts#onSave=d", &[], Some("draft"))
-            .unwrap();
+        p.set_name("save", "app.ts#onSave=r", &[], Some("receipt")).unwrap();
+        p.set_name("save", "app.ts#onSave=d", &[], Some("draft")).unwrap();
         // Renaming a datum again replaces its older key.
-        p.set_name(
-            "save",
-            "app.ts#onSave=d2",
-            &["app.ts#onSave=d".into()],
-            Some("doc"),
-        )
-        .unwrap();
+        p.set_name("save", "app.ts#onSave=d2", &["app.ts#onSave=d".into()], Some("doc")).unwrap();
         let again = Project::open(&dir).unwrap();
         let n = &again.names["save"].0;
         assert_eq!(n.len(), 2);

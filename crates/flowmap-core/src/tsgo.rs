@@ -40,22 +40,15 @@ pub struct FileChanges {
 /// Files a change to which can change the trace, as the app's watcher passes them on.
 /// Build output and dependencies are skipped (design: Live updates, Filter).
 pub fn is_source(path: &Path) -> bool {
-    let skipped = path
-        .components()
-        .any(|c| c.as_os_str().to_str().is_some_and(skipped_dir));
+    let skipped = path.components().any(|c| c.as_os_str().to_str().is_some_and(skipped_dir));
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    !skipped
-        && matches!(
-            ext,
-            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json"
-        )
+    !skipped && matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json")
 }
 
 /// Folders whose files never change a trace: dependencies, build output, and hidden
 /// folders such as `.git`.
 pub fn skipped_dir(name: &str) -> bool {
-    matches!(name, "node_modules" | "dist" | "build" | "target")
-        || name.starts_with('.') && name != "." && name != ".."
+    matches!(name, "node_modules" | "dist" | "build" | "target") || name.starts_with('.') && name != "." && name != ".."
 }
 
 impl FileChanges {
@@ -126,11 +119,7 @@ pub fn dev_binary(repo_root: &Path) -> Option<PathBuf> {
         other => other,
     };
     let exe = if cfg!(windows) { "tsc.exe" } else { "tsc" };
-    let p = repo_root
-        .join("sidecar/node_modules/@typescript")
-        .join(format!("typescript-{os}-{arch}"))
-        .join("lib")
-        .join(exe);
+    let p = repo_root.join("sidecar/node_modules/@typescript").join(format!("typescript-{os}-{arch}")).join("lib").join(exe);
     p.is_file().then_some(p)
 }
 
@@ -147,30 +136,16 @@ impl Tsgo {
         cmd.arg("--api")
             .arg("--cwd")
             .arg(cwd)
-            .arg(format!(
-                "--useCaseSensitiveFileNames={}",
-                !cfg!(any(windows, target_os = "macos"))
-            ))
+            .arg(format!("--useCaseSensitiveFileNames={}", !cfg!(any(windows, target_os = "macos"))))
             .stderr(Stdio::null());
         let (child, reader, writer) = if cfg!(windows) {
             // On Windows the server talks over a named pipe it creates (`--pipe`).
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let pipe = format!(r"\\.\pipe\flowmap-tsc-{}-{nanos}", std::process::id());
-            let child = cmd
-                .arg("--pipe")
-                .arg(&pipe)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .spawn()?;
+            let child = cmd.arg("--pipe").arg(&pipe).stdin(Stdio::null()).stdout(Stdio::null()).spawn()?;
             let mut file = None;
             for _ in 0..500 {
-                match std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&pipe)
-                {
+                match std::fs::OpenOptions::new().read(true).write(true).open(&pipe) {
                     Ok(f) => {
                         file = Some(f);
                         break;
@@ -178,59 +153,30 @@ impl Tsgo {
                     Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
                 }
             }
-            let file =
-                file.ok_or_else(|| TsgoError::Protocol("timed out opening the tsc pipe".into()))?;
+            let file = file.ok_or_else(|| TsgoError::Protocol("timed out opening the tsc pipe".into()))?;
             let reader: Box<dyn Read + Send> = Box::new(file.try_clone()?);
             let writer: Box<dyn Write + Send> = Box::new(file);
             (child, reader, writer)
         } else {
             let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-            let writer: Box<dyn Write + Send> = Box::new(
-                child
-                    .stdin
-                    .take()
-                    .ok_or(TsgoError::Protocol("no stdin".into()))?,
-            );
-            let reader: Box<dyn Read + Send> = Box::new(
-                child
-                    .stdout
-                    .take()
-                    .ok_or(TsgoError::Protocol("no stdout".into()))?,
-            );
+            let writer: Box<dyn Write + Send> = Box::new(child.stdin.take().ok_or(TsgoError::Protocol("no stdin".into()))?);
+            let reader: Box<dyn Read + Send> = Box::new(child.stdout.take().ok_or(TsgoError::Protocol("no stdout".into()))?);
             (child, reader, writer)
         };
         let stdin = BufWriter::new(writer);
         let stdout = BufReader::new(reader);
-        let mut t = Tsgo {
-            child,
-            stdin,
-            stdout,
-            snapshot: 0,
-            project: 0,
-            files: std::collections::HashMap::new(),
-        };
+        let mut t = Tsgo { child, stdin, stdout, snapshot: 0, project: 0, files: std::collections::HashMap::new() };
         t.request("initialize", Value::Null)?;
-        let snap = t.request(
-            "createSnapshot",
-            json!({ "openProjects": [tsconfig.to_string_lossy()] }),
-        )?;
-        t.snapshot = snap["snapshot"]
-            .as_u64()
-            .ok_or_else(|| TsgoError::Protocol("createSnapshot: no snapshot".into()))?;
-        t.project = snap["projects"][0]["handle"]
-            .as_u64()
-            .ok_or_else(|| TsgoError::Protocol("createSnapshot: no project".into()))?;
+        let snap = t.request("createSnapshot", json!({ "openProjects": [tsconfig.to_string_lossy()] }))?;
+        t.snapshot = snap["snapshot"].as_u64().ok_or_else(|| TsgoError::Protocol("createSnapshot: no snapshot".into()))?;
+        t.project = snap["projects"][0]["handle"].as_u64().ok_or_else(|| TsgoError::Protocol("createSnapshot: no project".into()))?;
         Ok(t)
     }
 
     /// Moves to a new snapshot that sees the files that changed on disk since the last
     /// one; the compiler re-checks only what they affect. The old snapshot is released.
     pub fn update(&mut self, changes: &FileChanges) -> Result<(), TsgoError> {
-        let list = |v: &[PathBuf]| {
-            v.iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        };
+        let list = |v: &[PathBuf]| v.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
         let snap = self.request(
             "updateSnapshot",
             json!({
@@ -243,9 +189,7 @@ impl Tsgo {
                 } }
             }),
         )?;
-        let next = snap["snapshot"]
-            .as_u64()
-            .ok_or_else(|| TsgoError::Protocol("updateSnapshot: no snapshot".into()))?;
+        let next = snap["snapshot"].as_u64().ok_or_else(|| TsgoError::Protocol("updateSnapshot: no snapshot".into()))?;
         // Only replaced projects come back; an empty list keeps the handle.
         if let Some(h) = snap["projects"][0]["handle"].as_u64() {
             self.project = h;
@@ -254,23 +198,14 @@ impl Tsgo {
             let old = std::mem::replace(&mut self.snapshot, next);
             self.request("release", json!({ "snapshot": old }))?;
         }
-        for p in changes
-            .changed
-            .iter()
-            .chain(&changes.created)
-            .chain(&changes.deleted)
-        {
+        for p in changes.changed.iter().chain(&changes.created).chain(&changes.deleted) {
             self.files.remove(p.to_string_lossy().as_ref());
         }
         Ok(())
     }
 
     /// The declarations of the call signatures of the value at `position` (UTF-16 units).
-    pub fn callee_declarations(
-        &mut self,
-        file: &Path,
-        position: usize,
-    ) -> Result<Vec<Declaration>, TsgoError> {
+    pub fn callee_declarations(&mut self, file: &Path, position: usize) -> Result<Vec<Declaration>, TsgoError> {
         let ty = self.request(
             "getTypeAtPosition",
             json!({ "snapshot": self.snapshot, "project": self.project,
@@ -279,10 +214,8 @@ impl Tsgo {
         let Some(ty) = ty["id"].as_u64() else {
             return Ok(Vec::new());
         };
-        let sigs = self.request(
-            "getSignaturesOfType",
-            json!({ "snapshot": self.snapshot, "project": self.project, "type": ty, "kind": 0 }),
-        )?;
+        let sigs =
+            self.request("getSignaturesOfType", json!({ "snapshot": self.snapshot, "project": self.project, "type": ty, "kind": 0 }))?;
         let mut out = Vec::new();
         for sig in sigs.as_array().into_iter().flatten() {
             // A declaration handle is `<index>.<kind>.<fileKey>.<path>`; requests take `<index>.<fileKey>`.
@@ -290,9 +223,7 @@ impl Tsgo {
                 continue;
             };
             let mut parts = handle.splitn(4, '.');
-            let (Some(index), Some(_kind), Some(key), Some(path)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
+            let (Some(index), Some(_kind), Some(key), Some(path)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
                 continue;
             };
             let sym = self.request(
@@ -300,27 +231,16 @@ impl Tsgo {
                 json!({ "snapshot": self.snapshot, "project": self.project,
                         "location": format!("{index}.{key}") }),
             )?;
-            let end = index
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| self.node_end(path, i).ok().flatten());
+            let end = index.parse::<usize>().ok().and_then(|i| self.node_end(path, i).ok().flatten());
             if let Some(name) = sym["name"].as_str() {
-                out.push(Declaration {
-                    path: PathBuf::from(path),
-                    name: name.to_string(),
-                    end,
-                });
+                out.push(Declaration { path: PathBuf::from(path), name: name.to_string(), end });
             }
         }
         Ok(out)
     }
 
     /// The type at `position` (UTF-16 units), as the checker prints it.
-    pub fn type_string_at(
-        &mut self,
-        file: &Path,
-        position: usize,
-    ) -> Result<Option<String>, TsgoError> {
+    pub fn type_string_at(&mut self, file: &Path, position: usize) -> Result<Option<String>, TsgoError> {
         let ty = self.request(
             "getTypeAtPosition",
             json!({ "snapshot": self.snapshot, "project": self.project,
@@ -329,27 +249,18 @@ impl Tsgo {
         let Some(ty) = ty["id"].as_u64() else {
             return Ok(None);
         };
-        let s = self.request(
-            "typeToString",
-            json!({ "snapshot": self.snapshot, "project": self.project, "type": ty }),
-        )?;
+        let s = self.request("typeToString", json!({ "snapshot": self.snapshot, "project": self.project, "type": ty }))?;
         Ok(s.as_str().map(str::to_string))
     }
 
     /// The end offset of node `index` in `path`'s binary source file.
     fn node_end(&mut self, path: &str, index: usize) -> Result<Option<usize>, TsgoError> {
         if !self.files.contains_key(path) {
-            let bytes = self.request_raw(
-                "getSourceFile",
-                json!({ "snapshot": self.snapshot, "project": self.project, "file": path }),
-            )?;
+            let bytes = self.request_raw("getSourceFile", json!({ "snapshot": self.snapshot, "project": self.project, "file": path }))?;
             self.files.insert(path.to_string(), bytes);
         }
         let b = &self.files[path];
-        let u32_at = |o: usize| {
-            b.get(o..o + 4)
-                .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize)
-        };
+        let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize);
         let Some(nodes) = u32_at(HEADER_OFFSET_NODES) else {
             return Ok(None);
         };
@@ -365,8 +276,7 @@ impl Tsgo {
     }
 
     fn request_raw(&mut self, method: &str, params: Value) -> Result<Vec<u8>, TsgoError> {
-        let payload =
-            serde_json::to_vec(&params).map_err(|e| TsgoError::Protocol(e.to_string()))?;
+        let payload = serde_json::to_vec(&params).map_err(|e| TsgoError::Protocol(e.to_string()))?;
         self.stdin.write_all(&[0x93, MSG_REQUEST])?;
         write_bin(&mut self.stdin, method.as_bytes())?;
         write_bin(&mut self.stdin, &payload)?;
@@ -374,31 +284,18 @@ impl Tsgo {
         let mut head = [0u8; 2];
         self.stdout.read_exact(&mut head)?;
         if head[0] != 0x93 {
-            return Err(TsgoError::Protocol(format!(
-                "expected 0x93, got {:#x}",
-                head[0]
-            )));
+            return Err(TsgoError::Protocol(format!("expected 0x93, got {:#x}", head[0])));
         }
-        let kind = if head[1] == 0xcc {
-            self.byte()?
-        } else {
-            head[1]
-        };
+        let kind = if head[1] == 0xcc { self.byte()? } else { head[1] };
         let name = self.read_bin()?;
         let body = self.read_bin()?;
         if name != method.as_bytes() {
-            return Err(TsgoError::Protocol(format!(
-                "response for another method ({method})"
-            )));
+            return Err(TsgoError::Protocol(format!("response for another method ({method})")));
         }
         match kind {
             MSG_RESPONSE => Ok(body),
-            MSG_ERROR => Err(TsgoError::Server(
-                String::from_utf8_lossy(&body).into_owned(),
-            )),
-            other => Err(TsgoError::Protocol(format!(
-                "unexpected message type {other}"
-            ))),
+            MSG_ERROR => Err(TsgoError::Server(String::from_utf8_lossy(&body).into_owned())),
+            other => Err(TsgoError::Protocol(format!("unexpected message type {other}"))),
         }
     }
 
@@ -469,10 +366,7 @@ mod tests {
         assert!(!is_source(Path::new("/p/node_modules/x/index.ts")));
         assert!(!is_source(Path::new("/p/dist/a.js")));
         assert!(!is_source(Path::new("/p/README.md")));
-        let only = |p: &str| FileChanges {
-            changed: vec![PathBuf::from(p)],
-            ..FileChanges::default()
-        };
+        let only = |p: &str| FileChanges { changed: vec![PathBuf::from(p)], ..FileChanges::default() };
         assert!(only("/p/tsconfig.base.json").touches_config());
         assert!(only("/p/packages/a/package.json").touches_config());
         assert!(!only("/p/src/config.json").touches_config());

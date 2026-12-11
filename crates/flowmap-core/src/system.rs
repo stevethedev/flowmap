@@ -44,26 +44,15 @@ fn resource(t: &Touch, queues: &BTreeMap<String, String>) -> String {
 /// A producer's queue name matched to the queue a stage runs from: the same name, or one
 /// that ends the other, `dm-reply-stop` and `enrichment-dm-reply-stop` (design: System view).
 fn join_queues(cases: &[Case]) -> BTreeMap<String, String> {
-    let consumed: BTreeSet<&String> = cases
-        .iter()
-        .flat_map(|c| &c.touches)
-        .filter(|t| t.from_actor && t.actor == "Queue")
-        .filter_map(|t| t.target.as_ref())
-        .collect();
+    let consumed: BTreeSet<&String> =
+        cases.iter().flat_map(|c| &c.touches).filter(|t| t.from_actor && t.actor == "Queue").filter_map(|t| t.target.as_ref()).collect();
     let mut out = BTreeMap::new();
     for t in cases.iter().flat_map(|c| &c.touches) {
-        let Some(p) = t
-            .target
-            .as_ref()
-            .filter(|_| !t.from_actor && t.actor == "Queue")
-        else {
+        let Some(p) = t.target.as_ref().filter(|_| !t.from_actor && t.actor == "Queue") else {
             continue;
         };
         let ends = |a: &str, b: &str| a == b || a.ends_with(&format!("-{b}"));
-        let matched: Vec<&&String> = consumed
-            .iter()
-            .filter(|c| ends(c, p) || ends(p, c))
-            .collect();
+        let matched: Vec<&&String> = consumed.iter().filter(|c| ends(c, p) || ends(p, c)).collect();
         if let [one] = matched.as_slice() {
             out.insert(p.clone(), (**one).clone());
         }
@@ -75,8 +64,7 @@ pub fn system(cases: &[Case]) -> View {
     let queues = join_queues(cases);
     let mut actors: BTreeSet<String> = BTreeSet::new();
     // (asker, answerer) -> (given, got)
-    let mut lines: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<String>)> =
-        BTreeMap::new();
+    let mut lines: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
     let mut boxes = Vec::new();
     for c in cases {
         let me = case_box(&c.id);
@@ -92,11 +80,7 @@ pub fn system(cases: &[Case]) -> View {
         for t in &c.touches {
             let r = resource(t, &queues);
             actors.insert(r.clone());
-            let key = if t.from_actor {
-                (format!("actor:{r}"), me.clone())
-            } else {
-                (me.clone(), format!("actor:{r}"))
-            };
+            let key = if t.from_actor { (format!("actor:{r}"), me.clone()) } else { (me.clone(), format!("actor:{r}")) };
             let e = lines.entry(key).or_default();
             e.0.extend(t.given.iter().cloned());
             e.1.extend(t.got.iter().cloned());
@@ -140,13 +124,7 @@ pub fn system(cases: &[Case]) -> View {
 mod tests {
     use super::*;
 
-    fn touch(
-        actor: &str,
-        function: Option<&str>,
-        from_actor: bool,
-        given: &[&str],
-        got: &[&str],
-    ) -> Touch {
+    fn touch(actor: &str, function: Option<&str>, from_actor: bool, given: &[&str], got: &[&str]) -> Touch {
         Touch {
             actor: actor.into(),
             function: function.map(str::to_string),
@@ -169,13 +147,7 @@ mod tests {
                 title: "Submit a decision".into(),
                 touches: vec![
                     touch("Client", None, true, &["request"], &["result"]),
-                    touch(
-                        "Database",
-                        Some("PrismaClient.enrichmentReview.create"),
-                        false,
-                        &["data"],
-                        &["created"],
-                    ),
+                    touch("Database", Some("PrismaClient.enrichmentReview.create"), false, &["data"], &["created"]),
                     touch("Queue", Some("QueueClient.add"), false, &["reviewId"], &[]),
                 ],
             },
@@ -184,40 +156,14 @@ mod tests {
                 title: "HubSpot delivery".into(),
                 touches: vec![
                     touch("Queue", None, true, &["job"], &["status"]),
-                    touch(
-                        "Database",
-                        Some("PrismaClient.enrichmentReview.findUnique"),
-                        false,
-                        &["where"],
-                        &["review"],
-                    ),
-                    touch(
-                        "Database",
-                        Some("PrismaClient.enrichmentReview.update"),
-                        false,
-                        &["data"],
-                        &[],
-                    ),
-                    touch(
-                        "HubSpot",
-                        Some("Providers.hubspot.createDeal"),
-                        false,
-                        &["properties"],
-                        &["deal"],
-                    ),
+                    touch("Database", Some("PrismaClient.enrichmentReview.findUnique"), false, &["where"], &["review"]),
+                    touch("Database", Some("PrismaClient.enrichmentReview.update"), false, &["data"], &[]),
+                    touch("HubSpot", Some("Providers.hubspot.createDeal"), false, &["properties"], &["deal"]),
                 ],
             },
         ]);
-        let lines: Vec<String> = v
-            .exchanges
-            .iter()
-            .map(|x| {
-                format!(
-                    "{} -> {} : {:?} -> {:?}",
-                    x.asker, x.answerer, x.given, x.got
-                )
-            })
-            .collect();
+        let lines: Vec<String> =
+            v.exchanges.iter().map(|x| format!("{} -> {} : {:?} -> {:?}", x.asker, x.answerer, x.given, x.got)).collect();
         assert_eq!(
             lines,
             [

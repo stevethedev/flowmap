@@ -48,15 +48,12 @@ impl Suggestion {
     }
 }
 
-const ROUTE_METHODS: &[&str] = &[
-    "get", "post", "put", "patch", "delete", "head", "options", "all",
-];
+const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options", "all"];
 
 /// The use cases found under `src`, in file and line order.
 pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
     let sources = workspace::Sources::load(src)?;
-    let allocs: Vec<oxc_allocator::Allocator> =
-        sources.texts.iter().map(|_| Default::default()).collect();
+    let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| Default::default()).collect();
     let mut broken = Vec::new();
     let programs = workspace::parse(&sources, &allocs, &mut broken);
     let catalog = crate::catalog::Catalog::builtin();
@@ -73,10 +70,7 @@ fn find(ws: &Workspace) -> Vec<Suggestion> {
             if let Some(s) = stage(f, name, def) {
                 found.insert((f.rel.clone(), span.0), (span.1 - span.0, s));
             }
-            let mut routes = Routes {
-                file: f,
-                out: Vec::new(),
-            };
+            let mut routes = Routes { file: f, out: Vec::new() };
             match def {
                 FnDef::Func(func) => {
                     if let Some(b) = &func.body {
@@ -94,9 +88,7 @@ fn find(ws: &Workspace) -> Vec<Suggestion> {
             }
             for (start, title, key, actor) in routes.out {
                 let size = span.1 - span.0;
-                let keep = found
-                    .get(&(f.rel.clone(), start))
-                    .is_none_or(|(s, _)| size < *s);
+                let keep = found.get(&(f.rel.clone(), start)).is_none_or(|(s, _)| size < *s);
                 if keep {
                     let s = Suggestion {
                         id: slug(&key),
@@ -133,9 +125,7 @@ fn is_test(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     name.contains(".test.")
         || name.contains(".spec.")
-        || rel
-            .split('/')
-            .any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "testing"))
+        || rel.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "testing"))
 }
 
 fn def_span(def: &FnDef) -> (u32, u32) {
@@ -146,8 +136,7 @@ fn def_span(def: &FnDef) -> (u32, u32) {
 }
 
 fn line(text: &str, start: u32) -> usize {
-    text.get(..start as usize)
-        .map_or(1, |t| t.matches('\n').count() + 1)
+    text.get(..start as usize).map_or(1, |t| t.matches('\n').count() + 1)
 }
 
 /// `Stage.handle(job)`: a method named handle or process whose first parameter is called
@@ -161,9 +150,7 @@ fn stage(f: &workspace::File, name: &str, def: &FnDef) -> Option<Suggestion> {
     let named_job = matches!(&p.pattern, BindingPattern::BindingIdentifier(id) if id.name == "job");
     let typed_job = p.type_annotation.as_ref().is_some_and(|t| {
         let s = t.span;
-        f.text
-            .get(s.start as usize..s.end as usize)
-            .is_some_and(|t| t.split('<').next().unwrap_or(t).trim_end().ends_with("Job"))
+        f.text.get(s.start as usize..s.end as usize).is_some_and(|t| t.split('<').next().unwrap_or(t).trim_end().ends_with("Job"))
     });
     if !named_job && !typed_job {
         return None;
@@ -172,12 +159,7 @@ fn stage(f: &workspace::File, name: &str, def: &FnDef) -> Option<Suggestion> {
     Some(Suggestion {
         id: slug(class),
         title: class.to_string(),
-        entry: Entry {
-            entry: format!("{}#{name}", f.rel),
-            actor: "Queue".into(),
-            event: None,
-            site: None,
-        },
+        entry: Entry { entry: format!("{}#{name}", f.rel), actor: "Queue".into(), event: None, site: None },
         at: format!("{}:{}", f.rel, line(f.text, start)),
     })
 }
@@ -201,11 +183,7 @@ fn slug(s: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "use-case".into()
-    } else {
-        out
-    }
+    if out.is_empty() { "use-case".into() } else { out }
 }
 
 struct Routes<'f, 'a> {
@@ -219,11 +197,7 @@ impl Routes<'_, '_> {
         match e.without_parentheses() {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
             Expression::Identifier(id) => Some(id.name.to_string()),
-            Expression::StaticMemberExpression(m) => self
-                .file
-                .text
-                .get(m.span.start as usize..m.span.end as usize)
-                .map(str::to_string),
+            Expression::StaticMemberExpression(m) => self.file.text.get(m.span.start as usize..m.span.end as usize).map(str::to_string),
             _ => None,
         }
     }
@@ -241,36 +215,21 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let method = m.property.name.as_str();
-            let args: Vec<&Expression> = c
-                .arguments
-                .iter()
-                .filter_map(|a| a.as_expression())
-                .collect();
+            let args: Vec<&Expression> = c.arguments.iter().filter_map(|a| a.as_expression()).collect();
             if method == "route"
-                && let Some(Expression::ObjectExpression(o)) =
-                    args.first().map(|a| a.without_parentheses())
+                && let Some(Expression::ObjectExpression(o)) = args.first().map(|a| a.without_parentheses())
             {
                 let prop = |k: &str| {
                     o.properties.iter().find_map(|p| match p {
-                        ObjectPropertyKind::ObjectProperty(p)
-                            if crate::flow::key_text(&p.key).as_deref() == Some(k) =>
-                        {
-                            Some(&p.value)
-                        }
+                        ObjectPropertyKind::ObjectProperty(p) if crate::flow::key_text(&p.key).as_deref() == Some(k) => Some(&p.value),
                         _ => None,
                     })
                 };
-                let key = prop("url")
-                    .or_else(|| prop("path"))
-                    .and_then(|v| self.text(v));
+                let key = prop("url").or_else(|| prop("path")).and_then(|v| self.text(v));
                 let handler = prop("handler").and_then(function_start);
                 if let (Some(key), Some(start)) = (key, handler) {
-                    let verb = prop("method")
-                        .and_then(|v| self.text(v))
-                        .filter(|v| !v.contains('.'))
-                        .unwrap_or_else(|| "route".into());
-                    self.out
-                        .push((start, format!("{verb} {key}"), key, "Client"));
+                    let verb = prop("method").and_then(|v| self.text(v)).filter(|v| !v.contains('.')).unwrap_or_else(|| "route".into());
+                    self.out.push((start, format!("{verb} {key}"), key, "Client"));
                 }
             } else if ROUTE_METHODS.contains(&method)
                 && args.len() >= 2
@@ -279,12 +238,7 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
                 && (!matches!(args[0].without_parentheses(), Expression::StringLiteral(_)) || key.starts_with('/'))
                 && let Some(start) = args.last().and_then(|a| function_start(a))
             {
-                self.out.push((
-                    start,
-                    format!("{} {key}", method.to_uppercase()),
-                    key,
-                    "Client",
-                ));
+                self.out.push((start, format!("{} {key}", method.to_uppercase()), key, "Client"));
             } else if method == "on"
                 && args.len() == 2
                 && let Expression::StringLiteral(ev) = args[0].without_parentheses()
@@ -295,8 +249,7 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
             {
                 // The handler may be made here or elsewhere: `handlers.filterCompleted`.
                 let start = function_start(args[1]).unwrap_or(args[1].span().start);
-                self.out
-                    .push((start, format!("{stage} {what}"), key.to_string(), "Queue"));
+                self.out.push((start, format!("{stage} {what}"), key.to_string(), "Queue"));
             }
         }
         walk::walk_call_expression(self, c);
@@ -317,14 +270,8 @@ mod tests {
 
     #[test]
     fn slugs_are_kebab_case() {
-        assert_eq!(
-            slug("EnrichmentHubspotDeliveryStage"),
-            "enrichment-hubspot-delivery-stage"
-        );
-        assert_eq!(
-            slug("SUBMIT_ENRICHMENT_DECISION_ROUTE"),
-            "submit-enrichment-decision-route"
-        );
+        assert_eq!(slug("EnrichmentHubspotDeliveryStage"), "enrichment-hubspot-delivery-stage");
+        assert_eq!(slug("SUBMIT_ENRICHMENT_DECISION_ROUTE"), "submit-enrichment-decision-route");
         assert_eq!(slug("/users/:id"), "users-id");
         assert_eq!(slug("$$"), "use-case");
     }

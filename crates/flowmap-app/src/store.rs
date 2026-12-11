@@ -45,9 +45,7 @@ CREATE TABLE IF NOT EXISTS settings (
 const MAX_JSON: usize = 256 * 1024;
 
 fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 impl Store {
@@ -79,25 +77,11 @@ impl Store {
 
     /// The most recently opened project.
     pub fn last_project(&self) -> rusqlite::Result<Option<String>> {
-        self.db
-            .query_row(
-                "SELECT root FROM projects ORDER BY opened_at DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
+        self.db.query_row("SELECT root FROM projects ORDER BY opened_at DESC LIMIT 1", [], |r| r.get(0)).optional()
     }
 
     pub fn last_case(&self, root: &str) -> rusqlite::Result<Option<String>> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT last_case FROM projects WHERE root = ?1",
-                [root],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten())
+        Ok(self.db.query_row("SELECT last_case FROM projects WHERE root = ?1", [root], |r| r.get(0)).optional()?.flatten())
     }
 
     pub fn set_last_case(&self, root: &str, case: &str) -> rusqlite::Result<()> {
@@ -111,11 +95,7 @@ impl Store {
 
     /// A personal setting, such as the editor code opens in.
     pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
-        self.db
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
-                r.get(0)
-            })
-            .optional()
+        self.db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
@@ -129,26 +109,16 @@ impl Store {
 
     pub fn view(&self, root: &str, case: &str) -> rusqlite::Result<Option<SavedView>> {
         self.db
-            .query_row(
-                "SELECT open, camera, selection FROM views WHERE root = ?1 AND use_case = ?2",
-                [root, case],
-                |r| {
-                    let open: String = r.get(0)?;
-                    Ok(SavedView {
-                        open: serde_json::from_str(&open).unwrap_or_default(),
-                        camera: r.get(1)?,
-                        selection: r.get(2)?,
-                    })
-                },
-            )
+            .query_row("SELECT open, camera, selection FROM views WHERE root = ?1 AND use_case = ?2", [root, case], |r| {
+                let open: String = r.get(0)?;
+                Ok(SavedView { open: serde_json::from_str(&open).unwrap_or_default(), camera: r.get(1)?, selection: r.get(2)? })
+            })
             .optional()
     }
 
     pub fn save_view(&self, root: &str, case: &str, v: &SavedView) -> rusqlite::Result<()> {
         let open = serde_json::to_string(&v.open).unwrap_or_else(|_| "[]".into());
-        let size = open.len()
-            + v.camera.as_ref().map_or(0, String::len)
-            + v.selection.as_ref().map_or(0, String::len);
+        let size = open.len() + v.camera.as_ref().map_or(0, String::len) + v.selection.as_ref().map_or(0, String::len);
         if size > MAX_JSON {
             return Ok(());
         }
@@ -174,11 +144,7 @@ mod tests {
         s.set_last_case("/a", "export").unwrap();
         assert_eq!(s.last_project().unwrap().as_deref(), Some("/a"));
         assert_eq!(s.last_case("/a").unwrap().as_deref(), Some("export"));
-        let v = SavedView {
-            open: vec![".".into(), "data/".into()],
-            camera: Some(r#"{"x":1,"y":2,"zoom":0.5}"#.into()),
-            selection: None,
-        };
+        let v = SavedView { open: vec![".".into(), "data/".into()], camera: Some(r#"{"x":1,"y":2,"zoom":0.5}"#.into()), selection: None };
         s.save_view("/a", "export", &v).unwrap();
         assert_eq!(s.view("/a", "export").unwrap(), Some(v));
         assert_eq!(s.view("/a", "other").unwrap(), None);

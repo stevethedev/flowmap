@@ -81,12 +81,7 @@ impl Sources {
         let mut paths = Vec::new();
         let mut manifests = Vec::new();
         collect(root, &mut paths, &mut manifests)?;
-        let rel = |p: &Path| {
-            p.strip_prefix(root)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .replace('\\', "/")
-        };
+        let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
         let mut files = Vec::new();
         for m in manifests {
             let Ok(meta) = std::fs::symlink_metadata(&m) else {
@@ -140,13 +135,7 @@ impl Sources {
             rels.push(rel);
             texts.push(text);
         }
-        Sources {
-            rels,
-            paths,
-            texts,
-            entries,
-            packages,
-        }
+        Sources { rels, paths, texts, entries, packages }
     }
 }
 
@@ -157,28 +146,19 @@ pub fn is_kept(rel: &str) -> bool {
     let Some(name) = parts.pop() else {
         return false;
     };
-    if parts
-        .iter()
-        .any(|d| d.is_empty() || *d == "node_modules" || d.starts_with('.'))
-    {
+    if parts.iter().any(|d| d.is_empty() || *d == "node_modules" || d.starts_with('.')) {
         return false;
     }
     is_source_name(name) || name == "package.json"
 }
 
 fn is_source_name(name: &str) -> bool {
-    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
-        .iter()
-        .any(|x| name.ends_with(x))
+    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].iter().any(|x| name.ends_with(x))
         && !name.ends_with(".d.ts")
         && !name.ends_with(".min.js")
 }
 
-fn collect(
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    manifests: &mut Vec<PathBuf>,
-) -> Result<(), AnalyzeError> {
+fn collect(dir: &Path, out: &mut Vec<PathBuf>, manifests: &mut Vec<PathBuf>) -> Result<(), AnalyzeError> {
     let entries = std::fs::read_dir(dir).map_err(|e| AnalyzeError::Io(dir.into(), e))?;
     for e in entries.flatten() {
         let p = e.path();
@@ -279,10 +259,7 @@ impl File<'_> {
         if self.fns.contains_key(name) {
             return Some(name.to_string());
         }
-        self.aliases
-            .get(name)
-            .filter(|n| self.fns.contains_key(*n))
-            .cloned()
+        self.aliases.get(name).filter(|n| self.fns.contains_key(*n)).cloned()
     }
 }
 
@@ -332,11 +309,7 @@ impl Lookup {
 /// Parses every source. The allocators and the returned programs must outlive the workspace.
 /// One thread: oxc's trees live in single-threaded arenas, and parsing excalidraw's 536
 /// files takes about 65 ms, well inside the compiler's start, which runs alongside.
-pub fn parse<'a>(
-    sources: &'a Sources,
-    allocs: &'a [Allocator],
-    broken: &mut Vec<crate::diagnostics::Broken>,
-) -> Vec<Program<'a>> {
+pub fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator], broken: &mut Vec<crate::diagnostics::Broken>) -> Vec<Program<'a>> {
     sources
         .texts
         .iter()
@@ -350,11 +323,7 @@ pub fn parse<'a>(
             if let Some(e) = ret.diagnostics.first() {
                 let at = e.labels.first().map_or(0, |l| l.offset() as usize);
                 let line = text.get(..at).map_or(1, |t| t.matches('\n').count() + 1);
-                broken.push(crate::diagnostics::Broken {
-                    file: rel.clone(),
-                    line: line as u32,
-                    message: e.message.to_string(),
-                });
+                broken.push(crate::diagnostics::Broken { file: rel.clone(), line: line as u32, message: e.message.to_string() });
             }
             ret.program
         })
@@ -362,18 +331,9 @@ pub fn parse<'a>(
 }
 
 impl<'a> Workspace<'a> {
-    pub fn index(
-        sources: &'a Sources,
-        programs: &'a [Program<'a>],
-        catalog: &'a Catalog,
-    ) -> Workspace<'a> {
+    pub fn index(sources: &'a Sources, programs: &'a [Program<'a>], catalog: &'a Catalog) -> Workspace<'a> {
         let by_rel = Lookup {
-            files: sources
-                .rels
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (r.clone(), i))
-                .collect(),
+            files: sources.rels.iter().enumerate().map(|(i, r)| (r.clone(), i)).collect(),
             packages: sources.packages.clone(),
             entries: sources.entries.clone(),
         };
@@ -401,11 +361,7 @@ impl<'a> Workspace<'a> {
             file.stores = module_stores(program, catalog);
             files.push(file);
         }
-        Workspace {
-            files,
-            catalog,
-            lookup: by_rel,
-        }
+        Workspace { files, catalog, lookup: by_rel }
     }
 
     /// Whether a specifier names a workspace file rather than an outside package: a
@@ -423,12 +379,7 @@ impl<'a> Workspace<'a> {
     }
 
     pub fn is_workspace_specifier(&self, spec: &str) -> bool {
-        spec.starts_with('.')
-            || self
-                .lookup
-                .packages
-                .iter()
-                .any(|(n, _)| spec == n || spec.starts_with(&format!("{n}/")))
+        spec.starts_with('.') || self.lookup.packages.iter().any(|(n, _)| spec == n || spec.starts_with(&format!("{n}/")))
     }
 
     pub fn box_id(&self, file: usize, name: &str) -> String {
@@ -492,10 +443,7 @@ impl<'a> Workspace<'a> {
         }
         let imp = f.imports.get(name)?;
         let (target, local) = self.follow(imp.file?, &imp.name, 0)?;
-        self.files[target]
-            .classes
-            .contains_key(&local)
-            .then_some((target, local))
+        self.files[target].classes.contains_key(&local).then_some((target, local))
     }
 
     /// Where a name exported by `file` is defined: through `export { a as b }`,
@@ -503,11 +451,8 @@ impl<'a> Workspace<'a> {
     fn follow(&self, file: usize, name: &str, depth: usize) -> Option<(usize, String)> {
         let f = &self.files[file];
         let root = name.split('.').next().unwrap_or(name);
-        let defines = |f: &File, n: &str| {
-            f.fns.contains_key(n)
-                || f.classes.contains_key(n)
-                || f.fns.keys().any(|k| k.starts_with(&format!("{n}.")))
-        };
+        let defines =
+            |f: &File, n: &str| f.fns.contains_key(n) || f.classes.contains_key(n) || f.fns.keys().any(|k| k.starts_with(&format!("{n}.")));
         if let Some(local) = f.exports.get(name) {
             return Some((file, local.clone()));
         }
@@ -549,11 +494,7 @@ impl<'a> Workspace<'a> {
     pub fn has_field(&self, file: usize, class: &str, name: &str) -> bool {
         let (mut f, mut c) = (file, class.to_string());
         for _ in 0..16 {
-            if self.files[f]
-                .classes
-                .get(&c)
-                .is_some_and(|i| i.fields.contains_key(name))
-            {
+            if self.files[f].classes.get(&c).is_some_and(|i| i.fields.contains_key(name)) {
                 return true;
             }
             match self.superclass(f, &c) {
@@ -623,56 +564,32 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
                         let name = match &s.imported {
                             ModuleExportName::IdentifierName(n) => n.name.to_string(),
                             ModuleExportName::IdentifierReference(n) => n.name.to_string(),
-                            ModuleExportName::StringLiteral(n) => {
-                                n.value.as_str().unwrap_or("").to_string()
-                            }
+                            ModuleExportName::StringLiteral(n) => n.value.as_str().unwrap_or("").to_string(),
                         };
-                        file.imports.insert(
-                            s.local.name.to_string(),
-                            Import {
-                                file: target,
-                                module: module.clone(),
-                                name,
-                            },
-                        );
+                        file.imports.insert(s.local.name.to_string(), Import { file: target, module: module.clone(), name });
                     }
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                        file.imports.insert(
-                            s.local.name.to_string(),
-                            Import {
-                                file: target,
-                                module: module.clone(),
-                                name: "default".into(),
-                            },
-                        );
+                        file.imports
+                            .insert(s.local.name.to_string(), Import { file: target, module: module.clone(), name: "default".into() });
                     }
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
                 }
             }
         }
         Statement::ExportFromDeclaration(e) => {
-            let target =
-                resolve_specifier(&file.rel, e.source.value.as_str().unwrap_or(""), by_rel);
+            let target = resolve_specifier(&file.rel, e.source.value.as_str().unwrap_or(""), by_rel);
             for spec in &e.specifiers {
-                file.reexports.insert(
-                    spec.exported.name().to_string(),
-                    (target, spec.local.name().to_string()),
-                );
+                file.reexports.insert(spec.exported.name().to_string(), (target, spec.local.name().to_string()));
             }
         }
         Statement::ExportAllDeclaration(e) if e.exported.is_none() => {
-            if let Some(t) =
-                resolve_specifier(&file.rel, e.source.value.as_str().unwrap_or(""), by_rel)
-            {
+            if let Some(t) = resolve_specifier(&file.rel, e.source.value.as_str().unwrap_or(""), by_rel) {
                 file.star_exports.push(t);
             }
         }
         Statement::ExportNamedDeclaration(e) => {
             for spec in &e.specifiers {
-                file.exports.insert(
-                    spec.exported.name().to_string(),
-                    spec.local.name().to_string(),
-                );
+                file.exports.insert(spec.exported.name().to_string(), spec.local.name().to_string());
             }
         }
         Statement::ExportDeclaration(e) => index_declaration(file, &e.declaration),
@@ -680,9 +597,7 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
         // module's default export is that name.
         Statement::ExportDefaultDeclaration(e) => match &e.declaration {
             ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                let name =
-                    f.id.as_ref()
-                        .map_or("default".to_string(), |id| id.name.to_string());
+                let name = f.id.as_ref().map_or("default".to_string(), |id| id.name.to_string());
                 if name != "default" {
                     file.exports.insert("default".into(), name.clone());
                 }
@@ -706,12 +621,10 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
         }
         Statement::ClassDeclaration(c) => index_class(file, c),
         Statement::TSTypeAliasDeclaration(t) => {
-            file.types
-                .insert(t.id.name.to_string(), TypeDef::Alias(&t.type_annotation));
+            file.types.insert(t.id.name.to_string(), TypeDef::Alias(&t.type_annotation));
         }
         Statement::TSInterfaceDeclaration(i) => {
-            file.types
-                .insert(i.id.name.to_string(), TypeDef::Interface(&i.body));
+            file.types.insert(i.id.name.to_string(), TypeDef::Interface(&i.body));
         }
         Statement::ExpressionStatement(e) => {
             if let Expression::AssignmentExpression(a) = &e.expression {
@@ -758,30 +671,14 @@ fn index_requires(file: &mut File, v: &VariableDeclaration, by_rel: &Lookup) {
         let target = resolve_specifier(&file.rel, spec, by_rel);
         match &d.id {
             BindingPattern::BindingIdentifier(id) => {
-                file.imports.insert(
-                    id.name.to_string(),
-                    Import {
-                        file: target,
-                        module,
-                        name,
-                    },
-                );
+                file.imports.insert(id.name.to_string(), Import { file: target, module, name });
             }
             BindingPattern::ObjectPattern(o) if name == "*" => {
                 for p in &o.properties {
-                    let (Some(k), BindingPattern::BindingIdentifier(local)) =
-                        (key_name(&p.key), &p.value)
-                    else {
+                    let (Some(k), BindingPattern::BindingIdentifier(local)) = (key_name(&p.key), &p.value) else {
                         continue;
                     };
-                    file.imports.insert(
-                        local.name.to_string(),
-                        Import {
-                            file: target,
-                            module: module.clone(),
-                            name: k,
-                        },
-                    );
+                    file.imports.insert(local.name.to_string(), Import { file: target, module: module.clone(), name: k });
                 }
             }
             _ => {}
@@ -803,17 +700,13 @@ fn target_name(t: &AssignmentTarget) -> Option<String> {
     fn dotted(e: &Expression) -> Option<String> {
         match e {
             Expression::Identifier(id) => Some(id.name.to_string()),
-            Expression::StaticMemberExpression(m) => {
-                Some(format!("{}.{}", dotted(&m.object)?, m.property.name))
-            }
+            Expression::StaticMemberExpression(m) => Some(format!("{}.{}", dotted(&m.object)?, m.property.name)),
             _ => None,
         }
     }
     match t {
         AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
-        AssignmentTarget::StaticMemberExpression(m) => {
-            Some(format!("{}.{}", dotted(&m.object)?, m.property.name))
-        }
+        AssignmentTarget::StaticMemberExpression(m) => Some(format!("{}.{}", dotted(&m.object)?, m.property.name)),
         _ => None,
     }
 }
@@ -845,9 +738,7 @@ fn index_assignment<'a>(file: &mut File<'a>, a: &'a AssignmentExpression<'a>) {
     // `exports.f`, `module.exports.f`: the export `f`; `module.exports`, `exports`: the
     // whole module.
     let export_of = |n: &str| -> Option<String> {
-        let rest = n
-            .strip_prefix("module.exports")
-            .or_else(|| n.strip_prefix("exports"))?;
+        let rest = n.strip_prefix("module.exports").or_else(|| n.strip_prefix("exports"))?;
         match rest.strip_prefix('.') {
             Some(r) => Some(r.to_string()),
             None if rest.is_empty() => Some("*".to_string()),
@@ -882,12 +773,10 @@ fn index_assignment<'a>(file: &mut File<'a>, a: &'a AssignmentExpression<'a>) {
 fn index_declaration<'a>(file: &mut File<'a>, decl: &'a Declaration<'a>) {
     match decl {
         Declaration::TSTypeAliasDeclaration(t) => {
-            file.types
-                .insert(t.id.name.to_string(), TypeDef::Alias(&t.type_annotation));
+            file.types.insert(t.id.name.to_string(), TypeDef::Alias(&t.type_annotation));
         }
         Declaration::TSInterfaceDeclaration(i) => {
-            file.types
-                .insert(i.id.name.to_string(), TypeDef::Interface(&i.body));
+            file.types.insert(i.id.name.to_string(), TypeDef::Interface(&i.body));
         }
         Declaration::FunctionDeclaration(f) => index_function(file, f),
         Declaration::VariableDeclaration(v) => index_variables(file, v),
@@ -1026,9 +915,7 @@ fn prototype_of(file: &File, e: &Expression) -> Option<(String, String)> {
     let Expression::StaticMemberExpression(callee) = &c.callee else {
         return None;
     };
-    if callee.property.name != "create"
-        || !matches!(&callee.object, Expression::Identifier(o) if o.name == "Object")
-    {
+    if callee.property.name != "create" || !matches!(&callee.object, Expression::Identifier(o) if o.name == "Object") {
         return None;
     }
     let Expression::StaticMemberExpression(proto) = c.arguments.first()?.as_expression()? else {
@@ -1117,14 +1004,10 @@ struct FieldWrites<'i> {
 impl<'a> Visit<'a> for FieldWrites<'_> {
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         let key = match &it.left {
-            AssignmentTarget::StaticMemberExpression(m)
-                if matches!(m.object, Expression::ThisExpression(_)) =>
-            {
+            AssignmentTarget::StaticMemberExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => {
                 Some(m.property.name.to_string())
             }
-            AssignmentTarget::PrivateFieldExpression(m)
-                if matches!(m.object, Expression::ThisExpression(_)) =>
-            {
+            AssignmentTarget::PrivateFieldExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => {
                 Some(format!("#{}", m.field.name))
             }
             _ => None,
@@ -1144,10 +1027,7 @@ impl<'a> Visit<'a> for FieldWrites<'_> {
         if let Expression::StaticMemberExpression(m) = &it.callee
             && m.property.name == "assign"
             && matches!(&m.object, Expression::Identifier(o) if o.name == "Object")
-            && matches!(
-                it.arguments.first().and_then(|a| a.as_expression()),
-                Some(Expression::ThisExpression(_))
-            )
+            && matches!(it.arguments.first().and_then(|a| a.as_expression()), Some(Expression::ThisExpression(_)))
         {
             self.info.assigns_any = true;
         }
@@ -1177,11 +1057,8 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &Lookup) -> Option<usize> {
         parts.join("/")
     } else {
         // The longest package name that is the specifier or a folder above it.
-        let (name, dir) = by_rel
-            .packages
-            .iter()
-            .filter(|(n, _)| spec == n || spec.starts_with(&format!("{n}/")))
-            .max_by_key(|(n, _)| n.len())?;
+        let (name, dir) =
+            by_rel.packages.iter().filter(|(n, _)| spec == n || spec.starts_with(&format!("{n}/"))).max_by_key(|(n, _)| n.len())?;
         let rest = spec[name.len()..].trim_start_matches('/');
         let join = |p: &str| match dir.is_empty() {
             true => p.to_string(),
@@ -1190,11 +1067,7 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &Lookup) -> Option<usize> {
         // The package itself: the entries its manifest names. A path inside it: that path,
         // or the same path under `src/` when it names build output.
         let bases: Vec<String> = if rest.is_empty() {
-            by_rel
-                .entries
-                .get(name.as_str())
-                .map(|es| es.iter().map(|e| join(e)).collect())
-                .unwrap_or_else(|| vec![join("index")])
+            by_rel.entries.get(name.as_str()).map(|es| es.iter().map(|e| join(e)).collect()).unwrap_or_else(|| vec![join("index")])
         } else {
             let mut v = vec![join(rest)];
             for build in ["dist/", "build/", "lib/", "out/"] {
@@ -1262,21 +1135,13 @@ fn module_stores(program: &Program, catalog: &Catalog) -> HashSet<String> {
                 lets.insert(name);
             } else if matches!(
                 d.init,
-                Some(
-                    Expression::ObjectExpression(_)
-                        | Expression::ArrayExpression(_)
-                        | Expression::NewExpression(_)
-                )
+                Some(Expression::ObjectExpression(_) | Expression::ArrayExpression(_) | Expression::NewExpression(_))
             ) {
                 objects.insert(name);
             }
         }
     }
-    let mut finder = Mutated {
-        candidates: &objects,
-        found: HashSet::new(),
-        catalog,
-    };
+    let mut finder = Mutated { candidates: &objects, found: HashSet::new(), catalog };
     finder.visit_program(program);
     lets.extend(finder.found);
     lets
@@ -1338,9 +1203,7 @@ fn unwrap_wrapper<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
         return e;
     }
     match c.arguments.first().and_then(|a| a.as_expression()) {
-        Some(
-            inner @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)),
-        ) => inner,
+        Some(inner @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))) => inner,
         Some(inner @ Expression::CallExpression(_)) => unwrap_wrapper(inner),
         _ => e,
     }

@@ -18,10 +18,7 @@ fn peak_mb() -> Option<u64> {
 }
 
 fn limit(var: &str, default: u64) -> u64 {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+    std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 #[test]
@@ -33,13 +30,9 @@ fn vscode_cold_index() {
     if cfg!(debug_assertions) {
         eprintln!("note: a debug build is several times slower; the limits assume --release");
     }
-    let entry: Entry = serde_json::from_str(
-        r#"{ "entry": "src/vs/base/common/strings.ts#escape", "actor": "Host" }"#,
-    )
-    .unwrap();
+    let entry: Entry = serde_json::from_str(r#"{ "entry": "src/vs/base/common/strings.ts#escape", "actor": "Host" }"#).unwrap();
     let started = std::time::Instant::now();
-    let trace = analyze(&corpus, &entry, &Options::new(Tier::One, Level::Function))
-        .expect("vscode analysis");
+    let trace = analyze(&corpus, &entry, &Options::new(Tier::One, Level::Function)).expect("vscode analysis");
     let seconds = started.elapsed().as_secs_f64();
     let peak = peak_mb();
     eprintln!(
@@ -50,10 +43,7 @@ fn vscode_cold_index() {
     assert!(!trace.lines.is_empty());
     if !cfg!(debug_assertions) {
         let max_s = limit("FLOWMAP_SCALE_SECONDS", 10);
-        assert!(
-            seconds < max_s as f64,
-            "cold index took {seconds:.1} s (limit {max_s} s)"
-        );
+        assert!(seconds < max_s as f64, "cold index took {seconds:.1} s (limit {max_s} s)");
     }
     if let Some(p) = peak {
         let max_mb = limit("FLOWMAP_SCALE_MB", 3500);
