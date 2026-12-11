@@ -41,6 +41,48 @@ export type Path = { upstream: Array<string>, downstream: Array<string>, };
 
 export type HitKind = "box" | "datum";
 
+export type Change = "added" | "changed" | "removed";
+
+export type BoxChange = { id: string, label: string, kind: BoxKind, change: Change, 
+/**
+ * For a removed box: the open box it was drawn in.
+ */
+parent: string | null, };
+
+export type ExchangeChange = { change: Change, 
+/**
+ * The exchange in the view now, for one added or changed.
+ */
+id: number | null, asker: string, answerer: string, given: Array<string>, got: Array<string>, 
+/**
+ * What a changed exchange gave and got then.
+ */
+was_given: Array<string>, was_got: Array<string>, };
+
+export type Comparison = { boxes: Array<BoxChange>, exchanges: Array<ExchangeChange>, 
+/**
+ * Boxes shown in both whose annotations or gaps differ.
+ */
+changed: Array<string>, 
+/**
+ * Closed boxes with something changed inside them.
+ */
+inside: Array<string>, };
+
+export type Commit = { 
+/**
+ * The full id, to ask for its files by.
+ */
+id: string, short: string, 
+/**
+ * The first line of its message.
+ */
+title: string, author: string, 
+/**
+ * Seconds since 1970, UTC.
+ */
+time: bigint, };
+
 export type Hit = { kind: HitKind, 
 /**
  * The box to show: the box itself, or where the datum is made or first passed.

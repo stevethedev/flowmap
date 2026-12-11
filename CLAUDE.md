@@ -180,6 +180,21 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    view the webview filters its own boxes. CLI `analyze … --search <q>` prints hits, `--reveal <id>` opens a
    box's containers. Checked in Chromium against a mocked IPC with change-outreach's decision route; not yet in
    the Tauri window.
+   Comparing commits (design: Comparing commits): feature `git` (gix 0.80, no default features, `revision`)
+   adds `history::{commits, sources_at}`: objects only, repository opened `isolated` (no system, user or env
+   config), links skipped, the folder walk's own filter (`workspace::is_kept`) and 1 MB cap. `Sources::from_files`
+   builds sources from read files; `analyze_sources` analyzes them at Tier 1. `compare::compare(old, old_tree,
+   new, new_tree, open)` matches exchanges between the same two boxes by data names without numbers: same both
+   ways = unchanged, a leftover pair = changed, the rest added or removed; boxes whose annotations or gaps differ
+   are `changed`; closed boxes with a difference deeper inside (diffed with every box open) are `inside`. App
+   commands `commits` and `compare(rev, open)` (rev must be a hex id); both sides Tier 1 (the app's Tier 1 "now"
+   is made again per generation when the shown analysis is Tier 2), cached in `App.earlier`. The webview's
+   "Compare with" picker marks boxes and lines (green new, amber changed), shows "was …" on changed lines and
+   lists what is gone in the side panel; it matches exchanges by `xkey` (asker, answerer, data), not by id.
+   CLI `commits <src>`, `compare <src> --entry --rev [--open|--reveal] [--json]`. Fixture fixtures/compare
+   (`use-case.json`, so the fixture walks skip it), tests/compare.rs (builds a two-commit repository with git).
+   Fixed on the way: `placeLabels` could move a label up and down between two others for ever (hono's fetch
+   with hono-base.ts open hung the webview); a label now only moves down.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

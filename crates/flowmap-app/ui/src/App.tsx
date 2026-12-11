@@ -32,6 +32,8 @@ import {
 } from "./layout";
 import type {
   Analyzed,
+  Commit,
+  Comparison,
   DatumPath,
   Diagnostics,
   Exchange,
@@ -72,7 +74,41 @@ interface Ui {
   rename: (datum: string, name: string) => Promise<string | null>;
   /** The selected box, which a search can choose as well as a click. */
   selectedBox: string | null;
+  /** Against an earlier commit: how a box or an exchange differs, if it does. */
+  since: Since | null;
 }
+
+/** What differs from an earlier commit, by box and by exchange (design: Comparing commits). */
+type Since = {
+  commit: Commit;
+  boxes: Map<string, "added" | "changed" | "inside">;
+  /** By `xkey`: the change, and for a changed one what it gave and got then. */
+  exchanges: Map<string, { change: "added" | "changed"; was: [string, string] | null }>;
+  cmp: Comparison;
+};
+
+/** An exchange by what it is, not its place in a list: the same in both analyses. */
+function xkey(asker: string, answerer: string, given: string[], got: string[]): string {
+  return `${asker}>${answerer}:${given.join(",")}=>${got.join(",")}`;
+}
+
+function sinceOf(commit: Commit, cmp: Comparison): Since {
+  const boxes = new Map<string, "added" | "changed" | "inside">();
+  for (const b of cmp.boxes) if (b.change === "added") boxes.set(b.id, "added");
+  for (const id of cmp.changed) boxes.set(id, "changed");
+  for (const id of cmp.inside) if (!boxes.has(id)) boxes.set(id, "inside");
+  const exchanges: Since["exchanges"] = new Map();
+  for (const x of cmp.exchanges) {
+    if (x.change === "removed") continue;
+    exchanges.set(xkey(x.asker, x.answerer, x.given, x.got), {
+      change: x.change,
+      was: x.change === "changed" ? edgeLabel(x.was_given, x.was_got) : null,
+    });
+  }
+  return { commit, boxes, exchanges, cmp };
+}
+
+const SINCE_BADGE = { added: "new", changed: "changed", inside: "changed inside" } as const;
 
 /** The use-case picker's entry for the system view (design: System view). */
 const SYSTEM_CASE = "__system__";
@@ -160,7 +196,9 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
     gaps.length > 0 ? "has-gap" : "",
     faded && !b.open ? "is-faded" : "",
     ui.changed?.boxes.has(b.id) ? "is-changed" : "",
+    ui.since?.boxes.has(b.id) ? `since-${ui.since.boxes.get(b.id)}` : "",
   ].join(" ");
+  const since = ui.since?.boxes.get(b.id);
   return (
     <div
       className={cls}
@@ -173,6 +211,7 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
       <Handle type="source" position={Position.Right} />
       <div className="box-head">
         <span className="box-label">{b.label}</span>
+        {since && <span className="since-badge">{SINCE_BADGE[since]}</span>}
         {b.children > 0 && (
           <button
             className="box-toggle nodrag"
@@ -222,23 +261,33 @@ function ExchangeEdge(props: EdgeProps<XEdge>) {
   const when = whenLabel(x.when);
   const cond = x.when ? "is-cond" : "";
   const fresh = ui.changed?.exchanges.has(x.id) ? "is-changed" : "";
+  const was = ui.since?.exchanges.get(xkey(x.asker, x.answerer, x.given, x.got));
+  const since = was ? `since-${was.change}` : "";
   return (
     <>
       <BaseEdge
         path={path}
         markerEnd={props.markerEnd}
-        className={`xedge m-${mark} ${cond} ${fresh} ${props.selected ? "is-selected" : ""}`}
+        className={`xedge m-${mark} ${cond} ${fresh} ${since} ${props.selected ? "is-selected" : ""}`}
       />
       {tied && <path d={`M${mx},${my} L${lx},${ly}`} className={`xtie m-${mark}`} />}
       <EdgeLabelRenderer>
         <button
-          className={`xlabel nodrag nopan m-${mark} ${fresh} ${props.selected ? "is-selected" : ""}`}
+          className={`xlabel nodrag nopan m-${mark} ${fresh} ${since} ${props.selected ? "is-selected" : ""}`}
           style={{ transform: `translate(-50%, -50%) translate(${lx}px, ${ly}px)` }}
           onClick={() => onPick(x.id)}
-          title={`${a} ${b}${x.when ? ` when ${x.when}` : ""}`}
+          title={`${a} ${b}${x.when ? ` when ${x.when}` : ""}${
+            was?.was ? `\nat ${ui.since!.commit.short}: ${was.was[0]} ${was.was[1]}` : ""
+          }`}
         >
+          {was && <span className="since-badge">{was.change === "added" ? "new" : "changed"}</span>}
           <span>{a}</span>
           <span>{b}</span>
+          {was?.was && (
+            <span className="since-was">
+              was {was.was[0].replace(/^Exchange /, "")} {was.was[1].replace(/^For /, "")}
+            </span>
+          )}
           {when && <span className="when">{when}</span>}
         </button>
       </EdgeLabelRenderer>
@@ -767,6 +816,80 @@ function RenameDatum({ datum }: { datum: string }) {
   );
 }
 
+/** Since an earlier commit: how many lines changed, and what is gone, which the diagram cannot show. */
+function SinceSummary({
+  since,
+  label,
+  onSelect,
+}: {
+  since: Since;
+  label: (id: string) => string;
+  onSelect: (s: Selection) => void;
+}) {
+  const { cmp, commit } = since;
+  const count = (c: string) => cmp.exchanges.filter((x) => x.change === c).length;
+  const removedBoxes = cmp.boxes.filter((b) => b.change === "removed");
+  const removed = cmp.exchanges.filter((x) => x.change === "removed");
+  const added = cmp.boxes.filter((b) => b.change === "added");
+  const empty = cmp.boxes.length + cmp.exchanges.length + cmp.changed.length + cmp.inside.length === 0;
+  return (
+    <section className="since">
+      <h3>
+        Since <code>{commit.short}</code>
+      </h3>
+      <p className="ev">{commit.title}</p>
+      {empty ? (
+        <p className="kind">Nothing shown here differs. Open boxes to look inside them.</p>
+      ) : (
+        <>
+          <p className="kind">
+            {added.length} new and {cmp.changed.length} changed {added.length + cmp.changed.length === 1 ? "box" : "boxes"},{" "}
+            {count("added")} new and {count("changed")}{" "}
+            changed {count("added") + count("changed") === 1 ? "line" : "lines"}, {removedBoxes.length + removed.length}{" "}
+            gone
+            {cmp.inside.length > 0 && `, ${cmp.inside.length} closed ${cmp.inside.length === 1 ? "box" : "boxes"} changed inside`}
+            .
+          </p>
+          {added.map((b) => (
+            <p key={b.id} className="ev">
+              <span className="since-badge">new</span>{" "}
+              <button className="link" onClick={() => onSelect({ kind: "box", id: b.id })}>
+                {b.label}
+              </button>
+            </p>
+          ))}
+          {cmp.inside.map((id) => (
+            <p key={id} className="ev">
+              <span className="since-badge inside">changed inside</span>{" "}
+              <button className="link" onClick={() => onSelect({ kind: "box", id })}>
+                {label(id)}
+              </button>
+            </p>
+          ))}
+          {(removedBoxes.length > 0 || removed.length > 0) && <p className="kind">Gone since then</p>}
+          {removedBoxes.map((b) => (
+            <p key={b.id} className="ev gone">
+              {b.label} <small>{b.kind}</small>
+            </p>
+          ))}
+          {removed.map((x, i) => {
+            const [a, b] = edgeLabel(x.was_given, x.was_got);
+            return (
+              <p key={i} className="ev gone">
+                {label(x.asker)} → {label(x.answerer)}
+                <br />
+                <code>
+                  {a} {b}
+                </code>
+              </p>
+            );
+          })}
+        </>
+      )}
+    </section>
+  );
+}
+
 function Inspector({
   view,
   sel,
@@ -798,10 +921,12 @@ function Inspector({
       </p>
     </section>
   );
+  const sinceBlock = ui.since && <SinceSummary since={ui.since} label={label} onSelect={onSelect} />;
   if (!sel) {
     return (
       <aside>
         {traceBlock}
+        {sinceBlock}
         <h2>{view.actors.length > 0 ? "Use case" : "Nothing selected"}</h2>
         {view.actors.map((a) => (
           <p key={a} className="ev">
@@ -927,6 +1052,17 @@ function crumbs(id: string, boxOf: Map<string, VisibleBox>): VisibleBox[] {
 function Diagram() {
   const flow = useReactFlow();
   const [project, setProject] = useState<Opened | null>(null);
+  // Comparing with an earlier commit: the folder's commits (empty outside a repository),
+  // the one chosen, and what differs from it.
+  const [commits, setCommits] = useState<Commit[]>([]);
+  const [sinceId, setSinceId] = useState("");
+  const [since, setSince] = useState<Since | null>(null);
+  useEffect(() => {
+    setSinceId("");
+    setCommits([]);
+    if (!project) return;
+    backend.commits().then(setCommits, () => setCommits([]));
+  }, [project]);
   const [useCase, setUseCase] = useState<string>("");
   const [status, setStatus] = useState<string>("");
   const [busy, setBusy] = useState(false);
@@ -1199,6 +1335,27 @@ function Diagram() {
     },
     [useCase, view],
   );
+  // The comparison follows the view: each open, close or re-analysis asks again.
+  useEffect(() => {
+    const commit = commits.find((c) => c.id === sinceId);
+    if (!commit || !view || !useCase || useCase === SYSTEM_CASE) {
+      setSince(null);
+      return;
+    }
+    let live = true;
+    backend.compare(commit.id, open).then(
+      (cmp) => live && setSince(sinceOf(commit, cmp)),
+      (e) => {
+        if (!live) return;
+        setSince(null);
+        setSinceId("");
+        fail(e);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [sinceId, commits, view, open, useCase]);
   const kinds = useRef(new Map<string, string>());
   for (const b of view?.boxes ?? []) kinds.current.set(b.id, b.kind);
   const kindOf = useCallback((id: string) => {
@@ -1247,8 +1404,9 @@ function Diagram() {
       changed,
       rename,
       selectedBox,
+      since,
     };
-  }, [view, trace, pickDatum, toggle, changed, rename, sel]);
+  }, [view, trace, pickDatum, toggle, changed, rename, sel, since]);
 
   // React Flow owns the node and edge state (it measures them); layout replaces them.
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
@@ -1383,6 +1541,20 @@ function Diagram() {
           ))}
         </div>
         {view && <SearchBox find={find} kindOf={kindOf} onJump={(h) => void jump(h)} />}
+        {view && commits.length > 0 && useCase !== SYSTEM_CASE && (
+          <label className="since-pick">
+            <span>Compare with</span>
+            <select value={sinceId} onChange={(e) => setSinceId(e.target.value)}>
+              <option value="">nothing</option>
+              {commits.map((c, i) => (
+                <option key={c.id} value={c.id}>
+                  {c.short} {i === 0 ? "(checked out) " : ""}
+                  {c.title.length > 48 ? `${c.title.slice(0, 47)}…` : c.title}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <span className="status">{status}</span>
         {stale && (
           <button className="badge" title={stale} onClick={() => setShowDiag(true)}>

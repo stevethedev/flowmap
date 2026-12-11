@@ -12,7 +12,7 @@ name = "flowmap"
 path = "src/main.rs"
 
 [dependencies]
-flowmap-core.workspace = true
+flowmap-core = { workspace = true, features = ["git"] }
 serde_json.workspace = true
 
 [lints]

@@ -219,3 +219,24 @@ aside p { margin: 6px 0; }
 .suggestions .what strong { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
 .suggestions .what small { color: var(--mute); font: 11px var(--mono); overflow-wrap: anywhere; }
 .suggestions .act.small { margin-left: 0; }
+
+/* Comparing with an earlier commit */
+.since-pick { display: flex; align-items: center; gap: 6px; color: var(--mute); font-size: 12.5px; }
+.since-pick select { max-width: 260px; }
+.since-badge {
+  display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10.5px; font-weight: 700;
+  font-family: var(--sans, inherit); letter-spacing: 0.02em; color: #fff; background: var(--add, #1a7f37); vertical-align: 1px;
+}
+.since-changed .since-badge, .xlabel.since-changed .since-badge { background: var(--amber, #9a6700); }
+.since-inside > .box-head .since-badge, .since-badge.inside { background: var(--amber, #9a6700); }
+.box.since-added { box-shadow: 0 0 0 3px var(--add, #1a7f37); }
+.box.since-changed, .box.since-inside { box-shadow: 0 0 0 3px var(--amber, #9a6700); }
+.xlabel.since-added { border-color: var(--add, #1a7f37); border-width: 2px; }
+.xlabel.since-changed { border-color: var(--amber, #9a6700); border-width: 2px; }
+.xedge.since-added { stroke: var(--add, #1a7f37); }
+.xedge.since-changed { stroke: var(--amber, #9a6700); }
+.xlabel .since-was { display: block; color: var(--mute); font-size: 10.5px; text-decoration: line-through; }
+.xlabel .since-badge { margin: 0 0 2px; align-self: flex-start; }
+.since { border-bottom: 1px solid var(--line); padding-bottom: 10px; margin-bottom: 12px; }
+.since .gone { color: var(--mute); text-decoration: line-through; }
+.since .gone code { text-decoration: line-through; }

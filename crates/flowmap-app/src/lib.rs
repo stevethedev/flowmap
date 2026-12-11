@@ -44,6 +44,17 @@ struct App {
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The system view, until a file in the project or its use cases change.
     system: Mutex<Option<View>>,
+    /// The use case at an earlier commit, and now at the same tier, for comparing them
+    /// (design: Comparing commits).
+    earlier: Mutex<Option<Earlier>>,
+}
+
+struct Earlier {
+    rev: String,
+    case: String,
+    then: Analysis,
+    /// Now at Tier 1, as `then` is, made again when the use case is analyzed again.
+    now: Option<(u64, Analysis)>,
 }
 
 struct Compiler {
@@ -77,6 +88,7 @@ struct Job {
 struct Analysis {
     model: Model,
     tree: Tree,
+    tier: u8,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -122,6 +134,7 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *state.root.lock().unwrap() = root.canonicalize().ok();
     state.suggestions.lock().unwrap().clear();
     *state.system.lock().unwrap() = None;
+    *state.earlier.lock().unwrap() = None;
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
@@ -245,13 +258,8 @@ fn run_job(
         Err(e) => return (Err(e.to_string()), compiler),
     };
     let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
-    (
-        Ok((
-            Analysis { model, tree },
-            if tier == Tier::Two { 2 } else { 1 },
-        )),
-        compiler,
-    )
+    let tier = if tier == Tier::Two { 2 } else { 1 };
+    (Ok((Analysis { model, tree, tier }, tier)), compiler)
 }
 
 fn millis(started: std::time::Instant) -> u32 {
@@ -701,6 +709,7 @@ fn rename(state: State<'_, App>, open: Vec<String>, datum: String, name: String)
     };
     a.model.rename(&names);
     *state.system.lock().unwrap() = None;
+    *state.earlier.lock().unwrap() = None;
     let set: BTreeSet<String> = open
         .into_iter()
         .filter(|o| a.tree.nodes.contains_key(o))
@@ -860,6 +869,119 @@ async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
     })
 }
 
+/// The commits of the open folder's repository, newest first, from the one checked out.
+#[tauri::command]
+fn commits(state: State<'_, App>) -> Res<Vec<flowmap_core::history::Commit>> {
+    let root = state.root().ok_or("no project is open")?;
+    flowmap_core::history::commits(std::path::Path::new(&root), 40).map_err(|e| e.to_string())
+}
+
+/// What differs in the use case on screen since commit `rev`, for the boxes in `open`
+/// (design: Comparing commits). Both sides are read at Tier 1, since no compiler reads an
+/// earlier commit.
+#[tauri::command]
+async fn compare(
+    state: State<'_, App>,
+    rev: String,
+    open: Vec<String>,
+) -> Res<flowmap_core::compare::Comparison> {
+    // A commit id, never a name the repository could define.
+    if !(4..=64).contains(&rev.len()) || !rev.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("not a commit id: {rev}"));
+    }
+    let case = state
+        .case
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("no use case is shown")?;
+    let generation = state.generation.load(Ordering::SeqCst);
+    let have = {
+        let e = state.earlier.lock().unwrap();
+        e.as_ref().map(|e| {
+            (
+                e.rev == rev && e.case == case,
+                e.now.as_ref().is_some_and(|(g, _)| *g == generation),
+            )
+        })
+    };
+    let (have_then, have_now) = have.unwrap_or((false, false));
+    let shown_tier = state.analysis.lock().unwrap().as_ref().map(|a| a.tier);
+    let need_now = shown_tier != Some(1) && !(have_then && have_now);
+    if !have_then || need_now {
+        let j = job(&state, &case)?;
+        let rev2 = rev.clone();
+        let (then, now) = tauri::async_runtime::spawn_blocking(move || -> Res<_> {
+            let opts = Options {
+                catalog: j.catalog.clone(),
+                names: j.names.clone(),
+                ..Options::new(Tier::One, Level::Function)
+            };
+            let made = |m: Model| Analysis {
+                tree: Tree::from_trace(&m.trace_at(Level::Function), &j.name),
+                model: m,
+                tier: 1,
+            };
+            let then = if have_then {
+                None
+            } else {
+                let sources =
+                    flowmap_core::history::sources_at(&j.src, &rev2).map_err(|e| e.to_string())?;
+                let root = j.src.canonicalize().map_err(|e| e.to_string())?;
+                let m = flowmap_core::analyze_sources(&sources, &root, &j.entry, &opts)
+                    .map_err(|e| format!("This use case cannot be read at that commit: {e}"))?;
+                Some(made(m))
+            };
+            let now = if need_now {
+                Some(made(
+                    flowmap_core::analyze_model(&j.src, &j.entry, &opts)
+                        .map_err(|e| e.to_string())?,
+                ))
+            } else {
+                None
+            };
+            Ok((then, now))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let mut e = state.earlier.lock().unwrap();
+        match then {
+            Some(then) => {
+                *e = Some(Earlier {
+                    rev: rev.clone(),
+                    case: case.clone(),
+                    then,
+                    now: now.map(|n| (generation, n)),
+                })
+            }
+            None => {
+                if let (Some(e), Some(n)) = (e.as_mut(), now) {
+                    e.now = Some((generation, n));
+                }
+            }
+        }
+    }
+    let e = state.earlier.lock().unwrap();
+    let e = e.as_ref().ok_or("the comparison was dropped")?;
+    let shown = state.analysis.lock().unwrap();
+    let now = match (&e.now, shown.as_ref()) {
+        (_, Some(a)) if a.tier == 1 => a,
+        (Some((_, n)), _) => n,
+        _ => return Err("nothing is analyzed".into()),
+    };
+    let set: BTreeSet<String> = open
+        .into_iter()
+        .filter(|o| now.tree.nodes.contains_key(o))
+        .collect();
+    Ok(flowmap_core::compare::compare(
+        &e.then.model,
+        &e.then.tree,
+        &now.model,
+        &now.tree,
+        &set,
+    ))
+}
+
 /// Boxes and data of the current use case whose names hold `query` (design: Search).
 #[tauri::command]
 fn search(state: State<'_, App>, query: String) -> Res<Vec<view::Hit>> {
@@ -922,7 +1044,9 @@ pub fn run() {
             add_use_case,
             system_view,
             search,
-            reveal
+            reveal,
+            commits,
+            compare
         ])
         .run(tauri::generate_context!())
         .expect("error while running Flowmap");
@@ -949,6 +1073,11 @@ mod bindings {
             v::View::decl(&cfg),
             v::Path::decl(&cfg),
             v::HitKind::decl(&cfg),
+            flowmap_core::compare::Change::decl(&cfg),
+            flowmap_core::compare::BoxChange::decl(&cfg),
+            flowmap_core::compare::ExchangeChange::decl(&cfg),
+            flowmap_core::compare::Comparison::decl(&cfg),
+            flowmap_core::history::Commit::decl(&cfg),
             v::Hit::decl(&cfg),
             UseCaseSummary::decl(&cfg),
             Opened::decl(&cfg),

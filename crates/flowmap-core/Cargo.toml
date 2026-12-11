@@ -17,10 +17,14 @@ serde.workspace = true
 serde_json.workspace = true
 toml = "1"
 ts-rs = { version = "12", optional = true }
+# Reads commits and their files as data: no hooks, filters or other programs run.
+gix = { version = "0.80", default-features = false, features = ["revision"], optional = true }
 
 [features]
 # TypeScript declarations of the view types, for the app's webview (crates/flowmap-app/ui/src/bindings.ts).
 ts = ["dep:ts-rs"]
+# Earlier commits, for comparing a use case then and now (src/history.rs).
+git = ["dep:gix"]
 
 [lints]
 workspace = true

@@ -123,8 +123,13 @@ export function placeLabels(view: View, placed: Map<string, Placed>): Map<number
       moved = false;
       for (const d of done) {
         if (Math.abs(d.x - l.x) < (d.w + l.w) / 2 + 4 && Math.abs(d.y - y) < (d.h + l.h) / 2 + 4) {
-          y = d.y + (d.h + l.h) / 2 + 4;
-          moved = true;
+          // Only ever down: set back up to clear a lower label, it could meet the one it
+          // left and the two would trade it back and forth for ever.
+          const below = d.y + (d.h + l.h) / 2 + 4;
+          if (below > y) {
+            y = below;
+            moved = true;
+          }
         }
       }
     }

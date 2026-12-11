@@ -44,7 +44,7 @@ pub struct Tree {
 }
 
 /// The chain of containers from the system down to `b`, `b` included.
-fn chain(b: &str) -> Vec<String> {
+pub(crate) fn chain(b: &str) -> Vec<String> {
     if b.starts_with("actor:") {
         return vec![b.to_string()];
     }

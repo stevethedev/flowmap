@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Analyzed,
+  Commit,
+  Comparison,
   DatumPath,
   Hit,
   LabelAt,
@@ -21,6 +23,10 @@ export const backend = {
   analyze: (useCase: string) => invoke<Analyzed>("analyze", { case: useCase }),
   toggle: (open: string[], id: string, opening: boolean) =>
     invoke<Shown>("toggle", { open, id, opening }),
+  /** The folder's commits, newest first, from the one checked out; fails outside a repository. */
+  commits: () => invoke<Commit[]>("commits"),
+  /** What differs in the use case on screen since commit `rev`, for these open boxes. */
+  compare: (rev: string, open: string[]) => invoke<Comparison>("compare", { rev, open }),
   /** Boxes and data of the use case whose names hold `query`, best first. */
   search: (query: string) => invoke<Hit[]>("search", { query }),
   /** The view with every container of box `id` opened too, so it shows. */

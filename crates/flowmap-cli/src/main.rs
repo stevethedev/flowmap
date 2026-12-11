@@ -8,6 +8,10 @@
 //!   flowmap suggest <src-dir>      print use cases found in the code, as use-cases.toml tables
 //!   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>]
 //!                                  print the system view: each use case's exchanges with actors
+//!   flowmap commits <src-dir>      list the commits before the one checked out
+//!   flowmap compare <src-dir> --entry <entry.json> --rev <commit> [--catalog <catalog.toml>]
+//!                  [--open <box-id>]... [--reveal <box-id>]... [--json]
+//!                                  print what differs in the use case since that commit
 //!   flowmap check-trace <file>     validate a trace and report whether it is canonical
 //!   flowmap fmt-trace <file>       print a trace in canonical form
 
@@ -23,6 +27,9 @@ const USAGE: &str = "usage:
                   [--search <query>]
   flowmap suggest <src-dir>
   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>] [--tier 1|2]
+  flowmap commits <src-dir>
+  flowmap compare <src-dir> --entry <entry.json> --rev <commit> [--catalog <catalog.toml>]
+                  [--open <box-id>]... [--reveal <box-id>]... [--json]
   flowmap check-trace <file>
   flowmap fmt-trace <file>
 
@@ -48,6 +55,79 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
             for s in found {
                 println!("# {}\n{}", s.at, s.to_toml("."));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "commits" => {
+            let src = rest.first().ok_or(USAGE)?;
+            for c in flowmap_core::history::commits(std::path::Path::new(src), 30)
+                .map_err(|e| e.to_string())?
+            {
+                println!("{} {} ({})", c.short, c.title, c.author);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "compare" => {
+            let mut src = None;
+            let mut entry = None;
+            let mut rev = None;
+            let mut catalog = Catalog::builtin();
+            let mut open = std::collections::BTreeSet::new();
+            let mut reveal = Vec::new();
+            let mut json = false;
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--entry" => {
+                        entry = Some(PathBuf::from(it.next().ok_or("--entry needs a path")?))
+                    }
+                    "--rev" => rev = Some(it.next().ok_or("--rev needs a commit")?.clone()),
+                    "--catalog" => {
+                        let path = it.next().ok_or("--catalog needs a path")?;
+                        let text =
+                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        let more = Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+                        catalog = catalog.with(more);
+                    }
+                    "--open" => {
+                        open.insert(it.next().ok_or("--open needs a box id")?.clone());
+                    }
+                    "--reveal" => reveal.push(it.next().ok_or("--reveal needs a box id")?.clone()),
+                    "--json" => json = true,
+                    _ if src.is_none() && !a.starts_with('-') => src = Some(PathBuf::from(a)),
+                    _ => return Err(format!("unexpected argument `{a}`\n{USAGE}")),
+                }
+            }
+            let src = src.ok_or(USAGE)?;
+            let entry =
+                Entry::load(&entry.ok_or("--entry is required")?).map_err(|e| e.to_string())?;
+            let rev = rev.ok_or("--rev is required")?;
+            let opts = Options {
+                catalog,
+                ..Options::new(Tier::One, Level::Function)
+            };
+            let now =
+                flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
+            let sources =
+                flowmap_core::history::sources_at(&src, &rev).map_err(|e| e.to_string())?;
+            let root = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
+            let then = flowmap_core::analyze_sources(&sources, &root, &entry, &opts)
+                .map_err(|e| format!("at {rev}: {e}"))?;
+            let tree = |m: &flowmap_core::flow::Model| {
+                flowmap_core::view::Tree::from_trace(&m.trace_at(Level::Function), "src")
+            };
+            let (tn, tt) = (tree(&now), tree(&then));
+            for id in &reveal {
+                tn.reveal(&mut open, id);
+            }
+            let c = flowmap_core::compare::compare(&then, &tt, &now, &tn, &open);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", flowmap_core::compare::summary(&c));
             }
             Ok(ExitCode::SUCCESS)
         }

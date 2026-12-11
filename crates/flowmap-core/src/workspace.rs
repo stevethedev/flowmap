@@ -81,10 +81,13 @@ impl Sources {
         let mut paths = Vec::new();
         let mut manifests = Vec::new();
         collect(root, &mut paths, &mut manifests)?;
-        paths.sort();
-        manifests.sort();
-        let mut packages = Vec::new();
-        let mut entries = HashMap::new();
+        let rel = |p: &Path| {
+            p.strip_prefix(root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let mut files = Vec::new();
         for m in manifests {
             let Ok(meta) = std::fs::symlink_metadata(&m) else {
                 continue;
@@ -92,49 +95,83 @@ impl Sources {
             if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&m) else {
-                continue;
-            };
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            let Some(name) = json.get("name").and_then(|n| n.as_str()) else {
-                continue;
-            };
-            let dir = m
-                .parent()
-                .and_then(|d| d.strip_prefix(root).ok())
-                .map(|d| d.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            entries.insert(name.to_string(), package_entries(&json));
-            packages.push((name.to_string(), dir));
+            if let Ok(text) = std::fs::read_to_string(&m) {
+                files.push((rel(&m), text));
+            }
         }
-        let mut rels = Vec::new();
-        let mut texts = Vec::new();
-        let mut kept = Vec::new();
         for p in paths {
             let meta = std::fs::symlink_metadata(&p).map_err(|e| AnalyzeError::Io(p.clone(), e))?;
             if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
                 continue;
             }
             let text = std::fs::read_to_string(&p).map_err(|e| AnalyzeError::Io(p.clone(), e))?;
-            let rel = p
-                .strip_prefix(root)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
+            files.push((rel(&p), text));
+        }
+        Ok(Sources::from_files(root, files))
+    }
+
+    /// Sources from files already read, by path relative to `root` with `/` between names:
+    /// the code at an earlier commit (design: Comparing commits). Only the files the folder
+    /// walk would keep are kept: sources, and `package.json` for workspace packages.
+    pub fn from_files(root: &Path, mut files: Vec<(String, String)>) -> Sources {
+        files.sort();
+        let mut packages = Vec::new();
+        let mut entries = HashMap::new();
+        let mut rels = Vec::new();
+        let mut paths = Vec::new();
+        let mut texts = Vec::new();
+        for (rel, text) in files {
+            if !is_kept(&rel) || text.len() as u64 > MAX_FILE_BYTES {
+                continue;
+            }
+            if rel == "package.json" || rel.ends_with("/package.json") {
+                let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let Some(name) = json.get("name").and_then(|n| n.as_str()) else {
+                    continue;
+                };
+                let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+                entries.insert(name.to_string(), package_entries(&json));
+                packages.push((name.to_string(), dir));
+                continue;
+            }
+            paths.push(root.join(&rel));
             rels.push(rel);
             texts.push(text);
-            kept.push(p);
         }
-        Ok(Sources {
+        Sources {
             rels,
-            paths: kept,
+            paths,
             texts,
             entries,
             packages,
-        })
+        }
     }
+}
+
+/// Whether the folder walk keeps a file at this relative path: no `node_modules` or dot
+/// folders, and a source file (not `.d.ts`, not `.min.js`) or a `package.json`.
+pub fn is_kept(rel: &str) -> bool {
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let Some(name) = parts.pop() else {
+        return false;
+    };
+    if parts
+        .iter()
+        .any(|d| d.is_empty() || *d == "node_modules" || d.starts_with('.'))
+    {
+        return false;
+    }
+    is_source_name(name) || name == "package.json"
+}
+
+fn is_source_name(name: &str) -> bool {
+    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+        .iter()
+        .any(|x| name.ends_with(x))
+        && !name.ends_with(".d.ts")
+        && !name.ends_with(".min.js")
 }
 
 fn collect(
@@ -157,12 +194,7 @@ fn collect(
             }
         } else if name == "package.json" {
             manifests.push(p);
-        } else if [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
-            .iter()
-            .any(|x| name.ends_with(x))
-            && !name.ends_with(".d.ts")
-            && !name.ends_with(".min.js")
-        {
+        } else if is_source_name(&name) {
             out.push(p);
         }
     }

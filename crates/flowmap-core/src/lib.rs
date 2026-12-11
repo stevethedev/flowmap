@@ -2,15 +2,19 @@
 //! produces the data flow trace defined in `docs/analyzer-spec.md`.
 
 pub mod catalog;
+pub mod compare;
 pub mod diagnostics;
 pub mod export;
 pub mod flow;
+#[cfg(feature = "git")]
+pub mod history;
 pub mod suggest;
 pub mod system;
 pub mod trace;
 pub mod tsgo;
 pub mod view;
 mod workspace;
+pub use workspace::Sources;
 
 use serde::Deserialize;
 use std::fmt;
@@ -144,6 +148,26 @@ pub fn analyze_model(
     opts: &Options,
 ) -> Result<flow::Model, AnalyzeError> {
     analyze_with(src, entry, opts, None)
+}
+
+/// One use case of sources already read, such as the code at an earlier commit (design:
+/// Comparing commits), at Tier 1 whatever `opts.tier` says: no compiler reads them.
+/// `root` names the folder they are read as being in.
+pub fn analyze_sources(
+    sources: &workspace::Sources,
+    root: &Path,
+    entry: &Entry,
+    opts: &Options,
+) -> Result<flow::Model, AnalyzeError> {
+    let allocs: Vec<oxc_allocator::Allocator> =
+        sources.texts.iter().map(|_| Default::default()).collect();
+    let mut broken = Vec::new();
+    let programs = workspace::parse(sources, &allocs, &mut broken);
+    let ws = workspace::Workspace::index(sources, &programs, &opts.catalog);
+    let mut m = flow::run(&ws, entry, root, None)?;
+    m.rename(&opts.names);
+    m.diagnostics = diagnose(&ws, broken, Vec::new());
+    Ok(m)
 }
 
 /// Opens the Tier 2 compiler for `opts`, to keep between analyses (`analyze_with`).
