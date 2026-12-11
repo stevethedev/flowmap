@@ -9,7 +9,7 @@ use std::path::Path;
 fn diagnostics_count_files_imports_and_broken_files() {
     let tmp = std::env::temp_dir().join(format!("flowmap-diag-{}", std::process::id()));
     let src = tmp.join("src");
-    let _ = fs::remove_dir_all(&tmp);
+    drop(fs::remove_dir_all(&tmp));
     fs::create_dir_all(&src).unwrap();
     fs::write(
         src.join("app.ts"),
@@ -22,7 +22,7 @@ fn diagnostics_count_files_imports_and_broken_files() {
     let entry: Entry = serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap();
     let model = analyze_model(Path::new(&src), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let d = &model.diagnostics;
-    let _ = fs::remove_dir_all(&tmp);
+    drop(fs::remove_dir_all(&tmp));
     assert_eq!(d.files, 3);
     assert_eq!((d.imports, d.resolved), (2, 1), "{d:?}");
     assert_eq!(d.unresolved[0].specifier, "./missing");

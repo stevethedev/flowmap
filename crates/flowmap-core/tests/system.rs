@@ -30,7 +30,7 @@ fn many_use_cases_from_one_parse_match_each_on_its_own() {
             .map(|(e, a)| Entry { entry: e.into(), actor: a.into(), event: None, site: None })
             .collect();
     // Enough cases for several threads, each with its own parse.
-    let cases: Vec<_> = (0..20).map(|i| (entries[i % entries.len()].clone(), Default::default())).collect();
+    let cases: Vec<_> = (0..20).map(|i| (entries[i % entries.len()].clone(), flowmap_core::flow::Names::default())).collect();
     let opts = Options::new(Tier::One, Level::Function);
     let many = flowmap_core::analyze_many(&src, &cases, &opts.catalog).unwrap();
     assert_eq!(many.len(), cases.len());
@@ -79,7 +79,7 @@ fn stage_events_with_one_setup_read_as_each_alone() {
         .map(|ev| {
             (
                 Entry { entry: "main.ts#main".into(), actor: "Queue".into(), event: None, site: Some(format!("main.ts:{ev}")) },
-                Default::default(),
+                flowmap_core::flow::Names::default(),
             )
         })
         .collect();

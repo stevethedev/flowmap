@@ -1,11 +1,18 @@
-//! Stages 3 to 6 for one entry: walks the call tree in execution order, tracking which datum
+//! Stages 3 to 6 for one entry.
+//!
+//! Walks the call tree in execution order, tracking which datum
 //! each value is (Rule 2), and records exchanges (Rule 1), store reads and writes (Rule 3),
 //! creations with their dependencies (Rule 4), in-place updates carried back to every caller
 //! that passed the datum in (Rule 5), deliveries to actors (Rule 6) and React's
 //! components, hooks and callback props (Rule 7). Event handlers met on the way become their
 //! own use cases. Then writes the trace.
 
-use oxc_ast::ast::*;
+use oxc_ast::ast::{
+    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryOperator,
+    BindingPattern, CallExpression, ChainElement, Expression, ForStatementLeft, JSXAttribute, JSXAttributeItem, JSXAttributeName,
+    JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span, Statement,
+    TSSignature, TSType, TSTypeAnnotation, TSTypeName, UnaryOperator, VariableDeclaration,
+};
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -28,7 +35,7 @@ const ELEMENT_CALLBACKS: [&str; 11] =
 #[derive(Clone, Default, Debug)]
 struct Ty {
     optional: bool,
-    members: BTreeMap<String, Ty>,
+    members: BTreeMap<String, Self>,
     /// A type the file names but does not declare: its module (`""` for a global) and
     /// name, for the catalog (Rule 1.15).
     named: Option<(String, String)>,
@@ -36,7 +43,7 @@ struct Ty {
     class: Option<(usize, String)>,
 }
 
-fn ty_of(t: &TSType) -> Ty {
+fn ty_of(t: &TSType<'_>) -> Ty {
     match t {
         TSType::TSUnionType(u) => {
             let mut out = Ty::default();
@@ -70,14 +77,14 @@ fn ty_of(t: &TSType) -> Ty {
 }
 
 #[allow(dead_code)]
-fn ann_ty(a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Ty {
+fn ann_ty(a: Option<&TSTypeAnnotation<'_>>) -> Ty {
     a.as_ref().map(|a| ty_of(&a.type_annotation)).unwrap_or_default()
 }
 
 /// The queue a stage runs from, read from its file: a class's `name = X`, where X is a
 /// string, a constant the file declares, or an enum member such as `QueueName.PetitionEnrichment`
 /// (design: System view). Read as text; nothing runs.
-fn stage_queue(ws: &Workspace, file: usize) -> Option<String> {
+fn stage_queue(ws: &Workspace<'_>, file: usize) -> Option<String> {
     let text = ws.files[file].text;
     let value = text.lines().find_map(|l| {
         let t = l.trim();
@@ -93,7 +100,7 @@ fn stage_queue(ws: &Workspace, file: usize) -> Option<String> {
     resolve_const(ws, file, &value, 0).map(|v| kebab_name(&v))
 }
 
-fn resolve_const(ws: &Workspace, file: usize, expr: &str, depth: u8) -> Option<String> {
+fn resolve_const(ws: &Workspace<'_>, file: usize, expr: &str, depth: u8) -> Option<String> {
     let e = expr.split(" satisfies ").next().unwrap_or(expr).trim_end_matches(" as const").trim();
     if depth > 3 {
         return None;
@@ -141,13 +148,14 @@ fn resolve_const(ws: &Workspace, file: usize, expr: &str, depth: u8) -> Option<S
 /// The queue a site keyed by a completion event names: `index.ts:petition-enrichment:completed`
 /// is `petition-enrichment` (design: System view).
 fn event_of_site(site: &str) -> Option<String> {
-    let (_, key) = site.split_once(":")?;
+    let (_, key) = site.split_once(':')?;
     let (queue, event) = key.rsplit_once(':')?;
     matches!(event, "completed" | "failed").then(|| kebab_name(queue))
 }
 
 /// `enrichmentHubspotDelivery` or `EnrichmentHubspotDelivery` as `enrichment-hubspot-delivery`,
 /// without a trailing `queue` (`dmReplyStopQueue` is `dm-reply-stop`).
+#[must_use]
 pub fn kebab_name(s: &str) -> String {
     let s = s.trim_start_matches('#');
     let mut out = String::new();
@@ -190,11 +198,11 @@ fn safe_literal(text: &str) -> String {
 }
 
 /// A property key's name, for other stages.
-pub(crate) fn key_text(k: &PropertyKey) -> Option<String> {
+pub(crate) fn key_text(k: &PropertyKey<'_>) -> Option<String> {
     key_name(k)
 }
 
-fn key_name(k: &PropertyKey) -> Option<String> {
+fn key_name(k: &PropertyKey<'_>) -> Option<String> {
     match k {
         PropertyKey::StaticIdentifier(i) => Some(i.name.to_string()),
         PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
@@ -217,7 +225,8 @@ enum Origin {
     Event(String),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about one datum, not states of one machine")]
 struct Datum {
     /// Name from the first binding along the flow (Rule 2.2, 2.3).
     name: Option<String>,
@@ -262,6 +271,7 @@ struct Datum {
     /// For an object literal made into one datum: its keys and what each held (Rule 2.13).
     fields: Vec<(String, BTreeSet<D>)>,
     /// The name the code gives it, while a name from the app replaces it (Rule 2.11).
+    #[expect(clippy::option_option, reason = "None: no name from the app; Some(None): one replaced a datum the code gave no name")]
     code_name: Option<Option<String>>,
     /// `n` when it shares its name with another datum in some box: written `name#n` (Rule 2.7).
     number: usize,
@@ -283,7 +293,7 @@ type Chain = (String, String, Vec<String>);
 enum Val {
     Data(BTreeSet<D>),
     /// An object literal not yet stored anywhere: expands when passed as an argument (Rule 2.5).
-    Group(Vec<(String, Val)>, usize, u32),
+    Group(Vec<(String, Self)>, usize, u32),
     /// A workspace function.
     Func(usize, String),
     /// A function expression, by index into `Run::closures`.
@@ -302,13 +312,13 @@ enum Val {
 }
 
 impl Val {
-    fn one(d: D) -> Val {
-        Val::Data(BTreeSet::from([d]))
+    fn one(d: D) -> Self {
+        Self::Data(BTreeSet::from([d]))
     }
     fn data(&self) -> BTreeSet<D> {
         match self {
-            Val::Data(ds) => ds.clone(),
-            Val::Group(items, ..) => items.iter().flat_map(|(_, v)| v.data()).collect(),
+            Self::Data(ds) => ds.clone(),
+            Self::Group(items, ..) => items.iter().flat_map(|(_, v)| v.data()).collect(),
             _ => BTreeSet::new(),
         }
     }
@@ -367,10 +377,10 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(file: usize, box_id: String) -> Frame {
+    fn new(file: usize, box_id: String) -> Self {
         let fname = box_id.split_once('#').map_or("", |(_, n)| n);
         let class = fname.split_once('.').map(|(c, _)| c.to_string());
-        Frame {
+        Self {
             file,
             box_id,
             class,
@@ -391,7 +401,7 @@ impl Frame {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Exchange {
     asker: String,
     answerer: String,
@@ -477,6 +487,7 @@ struct Run<'w, 'a> {
     /// The name the value an assignment writes was read by, while it is written.
     write_path: Option<String>,
     /// The target a sink call's argument names, while the call is made (Rule 6.14).
+    #[expect(clippy::option_option, reason = "None: no sink call is being made; Some(None): one is, naming no target")]
     sink_target: Option<Option<String>>,
     /// The functions an object literal held when it became a datum (Rule 1.21).
     fn_fields: HashMap<D, Vec<(String, Val)>>,
@@ -555,7 +566,11 @@ const MAX_DEPTH: usize = 64;
 const MAX_INLINE: usize = 32;
 const MAX_HANDLERS: usize = 256;
 
-pub fn run<'w>(ws: &'w Workspace, entry: &Entry, root: &'w Path, tsgo: Option<&'w mut Tsgo>) -> Result<Model, AnalyzeError> {
+/// # Errors
+///
+/// `AnalyzeError::EntryNotFound` when the workspace defines no entry function, and
+/// `AnalyzeError::SiteNotFound` when the entry's `site` names no handler.
+pub fn run<'w>(ws: &'w Workspace<'_>, entry: &Entry, root: &'w Path, tsgo: Option<&'w mut Tsgo>) -> Result<Model, AnalyzeError> {
     // An entry with a site and no event runs the same setup however many use cases share it,
     // so a use case reads the same alone and in the system view.
     if entry.site.is_some() && entry.event.is_none() {
@@ -568,10 +583,12 @@ pub fn run<'w>(ws: &'w Workspace, entry: &Entry, root: &'w Path, tsgo: Option<&'
     finish(r, entry, file)
 }
 
-/// Several use cases with one entry and actor, each a site of a function it hands out
-/// (stage events, routes): the setup runs once, collecting every site's handler, and each
-/// use case runs its own handler on a copy of it (Rule 6.10). Tier 1 only.
-pub fn run_sites<'w>(ws: &'w Workspace, entries: &[Entry], root: &'w Path) -> Vec<Result<Model, AnalyzeError>> {
+/// Several use cases with one entry and actor, each a site of a function it hands out (stage events, routes).
+///
+/// The setup runs once, collecting every site's handler, and each use case runs its own handler on a copy
+/// of it (Rule 6.10). Tier 1 only.
+#[must_use]
+pub fn run_sites<'w>(ws: &'w Workspace<'_>, entries: &[Entry], root: &'w Path) -> Vec<Result<Model, AnalyzeError>> {
     let Some(first) = entries.first() else {
         return Vec::new();
     };
@@ -586,6 +603,7 @@ pub fn run_sites<'w>(ws: &'w Workspace, entries: &[Entry], root: &'w Path) -> Ve
 
 /// Runs the entry's own body: the use case itself, or for an entry with a site, the setup
 /// that hands its handler out.
+#[expect(clippy::too_many_lines, reason = "a use case's setup steps, in the order they run")]
 fn setup<'w, 'a>(
     ws: &'w Workspace<'a>,
     entry: &Entry,
@@ -593,7 +611,7 @@ fn setup<'w, 'a>(
     tsgo: Option<&'w mut Tsgo>,
     wanted: HashSet<String>,
 ) -> Result<(Run<'w, 'a>, usize), AnalyzeError> {
-    let (file, def) = ws.find(&entry.entry).ok_or(AnalyzeError::EntryNotFound(entry.entry.clone()))?;
+    let (file, def) = ws.find(&entry.entry).ok_or_else(|| AnalyzeError::EntryNotFound(entry.entry.clone()))?;
     let shared = !wanted.is_empty();
     let mut r = Run {
         ws,
@@ -644,7 +662,7 @@ fn setup<'w, 'a>(
     };
     let mut frame = Frame::new(file, entry.entry.clone());
     let mut given = BTreeSet::new();
-    r.site = entry.site.clone();
+    r.site.clone_from(&entry.site);
     if let Some(event) = entry.event.as_ref().filter(|_| entry.site.is_none()) {
         // An event actor gives the event (Rule 6.1).
         let d = r.event_datum(&entry.entry, event);
@@ -656,7 +674,7 @@ fn setup<'w, 'a>(
         // The actor gives the entry's parameters (Rule 1.8); a destructured props object
         // gives its properties.
         for (i, p) in def.params().items.iter().enumerate() {
-            let ty = r.ann_ty_in(file, &p.type_annotation);
+            let ty = r.ann_ty_in(file, p.type_annotation.as_deref());
             if let BindingPattern::ObjectPattern(obj) = &p.pattern {
                 for prop in &obj.properties {
                     let Some(k) = key_name(&prop.key) else {
@@ -749,7 +767,7 @@ fn setup<'w, 'a>(
 
 /// Runs the handlers the setup collected, for `entry`'s site when it has one, and closes
 /// the run into its model.
-fn finish(mut r: Run, entry: &Entry, file: usize) -> Result<Model, AnalyzeError> {
+fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, AnalyzeError> {
     let ws = r.ws;
     if !r.wanted.is_empty() {
         let site = entry.site.clone().unwrap_or_default();
@@ -758,7 +776,7 @@ fn finish(mut r: Run, entry: &Entry, file: usize) -> Result<Model, AnalyzeError>
             return Err(AnalyzeError::SiteNotFound(site));
         }
         r.wanted.clear();
-        r.site = entry.site.clone();
+        r.site.clone_from(&entry.site);
     }
     let mut i = 0;
     while i < r.handlers.len() && i < MAX_HANDLERS {
@@ -796,18 +814,18 @@ fn finish(mut r: Run, entry: &Entry, file: usize) -> Result<Model, AnalyzeError>
         if code.contains_key(b) || b.starts_with("actor:") {
             continue;
         }
-        let at = match ws.find(b) {
-            Some((f, def)) => line_at(f, def.span_start()),
-            None => {
-                // A store, `store:file#field`: where the name is first written in its file.
-                let path = b.strip_prefix("store:").unwrap_or(b);
-                let (rel, name) = path.split_once('#').unwrap_or((path, ""));
-                ws.files.iter().position(|f| f.rel == rel).and_then(|i| {
-                    let last = name.rsplit('.').next().unwrap_or(name);
-                    let pos = (!last.is_empty()).then(|| ws.files[i].text.find(last)).flatten().unwrap_or(0);
-                    line_at(i, pos as u32)
-                })
-            }
+        let at = if let Some((f, def)) = ws.find(b) {
+            line_at(f, def.span_start())
+        } else {
+            // A store, `store:file#field`: where the name is first written in its file.
+            let path = b.strip_prefix("store:").unwrap_or(b);
+            let (rel, name) = path.split_once('#').unwrap_or((path, ""));
+            ws.files.iter().position(|f| f.rel == rel).and_then(|i| {
+                let last = name.rsplit('.').next().unwrap_or(name);
+                let pos = (!last.is_empty()).then(|| ws.files[i].text.find(last)).flatten().unwrap_or(0);
+                #[expect(clippy::cast_possible_truncation, reason = "files are at most 1 MB, so offsets fit in u32")]
+                line_at(i, pos as u32)
+            })
         };
         if let Some(at) = at {
             code.insert(b.clone(), at);
@@ -827,13 +845,10 @@ fn finish(mut r: Run, entry: &Entry, file: usize) -> Result<Model, AnalyzeError>
         store_updates: r.store_updates,
         delivers: r.delivers,
         init_only: r.inits.difference(&r.later).cloned().collect(),
-        diagnostics: Default::default(),
+        diagnostics: crate::diagnostics::Diagnostics::default(),
         consumes: (entry.actor == "Queue")
-            .then(|| match entry.site.as_deref().and_then(event_of_site) {
-                // `index.ts:social-ingestion-filter:completed`: the event it runs on.
-                Some(event) => Some(event),
-                None => stage_queue(ws, file),
-            })
+            // `index.ts:social-ingestion-filter:completed`: the event it runs on, else its stage's queue.
+            .then(|| entry.site.as_deref().and_then(event_of_site).or_else(|| stage_queue(ws, file)))
             .flatten(),
     };
     model.number();
@@ -942,7 +957,8 @@ impl<'a> Run<'_, 'a> {
 
     /// The access path of `e` when it reads a store: `this.field.a.b` in a method, or a
     /// module store binding `name.a.b`.
-    fn store_chain(&self, frame: &Frame, e: &Expression) -> Option<Chain> {
+    #[expect(clippy::many_single_char_names, reason = "one-letter names for AST nodes, as in the rest of the walk")]
+    fn store_chain(&self, frame: &Frame, e: &Expression<'_>) -> Option<Chain> {
         let file = &self.ws.files[frame.file];
         match e {
             Expression::Identifier(id) => {
@@ -996,7 +1012,7 @@ impl<'a> Run<'_, 'a> {
 
     /// `this.props…` in a class component: data its renderer gave it, not a store (Rule 7.6).
     /// The Host gives them to the method that reads them, at render.
-    fn props_read(&mut self, frame: &mut Frame, chain: &Chain, class: String, local: Option<&str>) -> Val {
+    fn props_read(&mut self, frame: &mut Frame, chain: &Chain, class: &str, local: Option<&str>) -> Val {
         let d = self.store_datum(chain);
         let mut cur = Some(d);
         while let Some(x) = cur {
@@ -1018,7 +1034,7 @@ impl<'a> Run<'_, 'a> {
 
     fn store_read(&mut self, frame: &mut Frame, chain: &Chain, local: Option<&str>) -> Val {
         if let Some(class) = props_of(chain) {
-            return self.props_read(frame, chain, class, local);
+            return self.props_read(frame, chain, &class, local);
         }
         let d = self.store_datum(chain);
         if let Some(l) = local {
@@ -1058,9 +1074,9 @@ impl<'a> Run<'_, 'a> {
             .is_some_and(|class| store.contains(&format!("#{class}.")));
         let key = (store.to_string(), d);
         if own {
-            self.inits.insert(key.clone());
+            self.inits.insert(key);
         } else {
-            self.later.insert(key.clone());
+            self.later.insert(key);
         }
         self.store_updates.entry((store.to_string(), d)).or_default().extend(written);
     }
@@ -1088,7 +1104,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The source text of a condition, on one line and at most 80 characters (Rule 8.6).
-    fn cond_text(&self, frame: &Frame, e: &Expression) -> String {
+    fn cond_text(&self, frame: &Frame, e: &Expression<'_>) -> String {
         let span = e.span();
         let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
         let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1111,7 +1127,7 @@ impl<'a> Run<'_, 'a> {
     // ----- mutation (Rule 5) -----
 
     /// `ds` are changed in place with `from` written in.
-    fn mutate(&mut self, frame: &mut Frame, ds: BTreeSet<D>, from: BTreeSet<D>) {
+    fn mutate(&mut self, frame: &mut Frame, ds: BTreeSet<D>, from: &BTreeSet<D>) {
         // Changing a part changes its whole: `ctx.fillRect()` updates the canvas.
         let ds: BTreeSet<D> = ds
             .into_iter()
@@ -1133,7 +1149,7 @@ impl<'a> Run<'_, 'a> {
                 let add: Vec<D> = from.iter().copied().filter(|x| *x != d).collect();
                 self.data[d].deps.extend(add);
             } else {
-                let r = self.resolve_in(frame, &from);
+                let r = self.resolve_in(frame, from);
                 frame.updated.entry(d).or_default().extend(r);
             }
         }
@@ -1219,6 +1235,7 @@ impl<'a> Run<'_, 'a> {
                 let d = if file == frame.file {
                     self.fresh(frame, start, deps)
                 } else {
+                    #[expect(clippy::cast_possible_truncation, reason = "a run makes far fewer than 2^32 data")]
                     let origin = self.site(frame.file, u32::MAX - self.data.len() as u32);
                     let d = self.datum(origin);
                     self.data[d].created_in = Some(frame.box_id.clone());
@@ -1239,7 +1256,7 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn bind_pattern(&mut self, frame: &mut Frame, pat: &BindingPattern, v: Val, ty: &Ty, kind: Bind) {
+    fn bind_pattern(&mut self, frame: &mut Frame, pat: &BindingPattern<'_>, v: Val, ty: &Ty, kind: Bind) {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 let name = id.name.as_str();
@@ -1275,21 +1292,21 @@ impl<'a> Run<'_, 'a> {
                     };
                     let mty = declared(self, &v.data()).unwrap_or_default();
                     let sub = match &v {
-                        Val::Group(items, ..) => items.iter().find(|(ik, _)| *ik == k).map(|(_, iv)| iv.clone()).unwrap_or(Val::Unknown),
+                        Val::Group(items, ..) => items.iter().find(|(ik, _)| *ik == k).map_or(Val::Unknown, |(_, iv)| iv.clone()),
                         Val::Data(ds) => {
-                            let mut parts = BTreeSet::new();
+                            let mut fields = BTreeSet::new();
                             for p in ds {
-                                let part = self.part(*p, &k, false, &mty);
+                                let field = self.part(*p, &k, false, &mty);
                                 // `send({ openai }: Providers)` given a ProvidersContainer:
                                 // openai is that class's field, and holds its class.
-                                if self.data[part].class.is_none()
+                                if self.data[field].class.is_none()
                                     && let Some((cf, c)) = self.data[*p].class.clone()
                                 {
-                                    self.data[part].class = self.field_class(cf, &c, &k);
+                                    self.data[field].class = self.field_class(cf, &c, &k);
                                 }
-                                parts.insert(part);
+                                fields.insert(field);
                             }
-                            Val::Data(parts)
+                            Val::Data(fields)
                         }
                         Val::Module(f) => self.export(*f, &k),
                         _ => Val::Unknown,
@@ -1311,7 +1328,7 @@ impl<'a> Run<'_, 'a> {
                     },
                     _ => v,
                 };
-                self.bind_pattern(frame, &a.left, v, ty, kind)
+                self.bind_pattern(frame, &a.left, v, ty, kind);
             }
             // `const [a, b] = pair`: each element is a part of its parent (Rule 4.4); from
             // `Promise.all([…])`, each is that element's own value.
@@ -1327,7 +1344,7 @@ impl<'a> Run<'_, 'a> {
                     self.bind_pattern(frame, el, sub, &Ty::default(), kind);
                 }
                 if let Some(rest) = &arr.rest {
-                    self.bind_pattern(frame, &rest.argument, v.clone(), &Ty::default(), kind);
+                    self.bind_pattern(frame, &rest.argument, v, &Ty::default(), kind);
                 }
             }
         }
@@ -1380,6 +1397,7 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per kind of statement; the rules for each sit side by side")]
     fn exec(&mut self, frame: &mut Frame, stmt: &'a Statement<'a>) {
         if frame.done {
             return;
@@ -1564,23 +1582,20 @@ impl<'a> Run<'_, 'a> {
                 }
                 continue;
             }
-            let val = match &d.init {
-                Some(init) => self.eval(frame, init),
-                None => Val::Unknown,
-            };
+            let val = d.init.as_ref().map_or(Val::Unknown, |init| self.eval(frame, init));
             // `const [a, b] = await Promise.all([…])` takes the elements apart unmade.
             let val = match (&d.id, &val) {
                 (BindingPattern::ArrayPattern(_), Val::Group(..)) => val,
                 _ => self.materialize(frame, val),
             };
-            let ty = self.ann_ty_in(frame.file, &d.type_annotation);
+            let ty = self.ann_ty_in(frame.file, d.type_annotation.as_deref());
             self.bind_pattern(frame, &d.id, val, &ty, Bind::Var);
         }
     }
 
     // ----- expressions -----
 
-    fn literal(&mut self, frame: &Frame, span: oxc_span::Span) -> Val {
+    fn literal(&mut self, frame: &Frame, span: Span) -> Val {
         let text = &self.ws.files[frame.file].text[span.start as usize..span.end as usize];
         let d = self.fresh(frame, span.start, BTreeSet::new());
         self.data[d].literal.get_or_insert_with(|| text.to_string());
@@ -1590,7 +1605,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The constant value of `e`, when the forward pass knows it (Rule 8.2).
-    fn constant(&mut self, frame: &Frame, e: &Expression) -> Option<String> {
+    fn constant(&mut self, frame: &Frame, e: &Expression<'_>) -> Option<String> {
         match e {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
             Expression::NumericLiteral(n) => Some(n.value.to_string()),
@@ -1630,19 +1645,16 @@ impl<'a> Run<'_, 'a> {
         let ty = self.tsgo.0.as_mut()?.type_string_at(&path, pos).ok().flatten();
         let v = ty.and_then(|t| {
             if let Some(q) = t.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-                Some(q.to_string())
-            } else if t == "true" || t == "false" || t.parse::<f64>().is_ok() {
-                Some(t)
-            } else {
-                None
+                return Some(q.to_string());
             }
+            (t == "true" || t == "false" || t.parse::<f64>().is_ok()).then_some(t)
         });
         self.literal_types.insert(key, v.clone());
         v
     }
 
     /// Whether constants decide `test`: `===`, `!==`, `==`, `!=`, `!`, literal booleans.
-    fn decide(&mut self, frame: &Frame, test: &Expression) -> Option<bool> {
+    fn decide(&mut self, frame: &Frame, test: &Expression<'_>) -> Option<bool> {
         match test {
             Expression::BooleanLiteral(b) => Some(b.value),
             Expression::ParenthesizedExpression(p) => self.decide(frame, &p.expression),
@@ -1702,6 +1714,8 @@ impl<'a> Run<'_, 'a> {
         Val::Closure(c)
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per kind of expression; the rules for each sit side by side")]
+    #[expect(clippy::many_single_char_names, reason = "one-letter names for AST nodes, as in the rest of the walk")]
     fn eval(&mut self, frame: &mut Frame, e: &'a Expression<'a>) -> Val {
         match e {
             Expression::StringLiteral(_)
@@ -1739,23 +1753,17 @@ impl<'a> Run<'_, 'a> {
             Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_) if self.getter_of(frame, e).is_some() => {
                 let (f, name) = self.getter_of(frame, e).unwrap_or_default();
                 self.call_at = Some((frame.file, e.span().start));
-                match self.target(Val::Func(f, name)) {
-                    Some(t) => self.invoke(frame, t, Vec::new()),
-                    None => Val::Unknown,
-                }
+                self.target(Val::Func(f, name)).map_or(Val::Unknown, |t| self.invoke(frame, t, &[]))
             }
             // A field that holds a function holds no data (Rule 1.2): `this.#notFoundHandler`.
             Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_) if self.function_field(frame, e) => {
                 self.field_functions(frame, e)
             }
-            Expression::PrivateFieldExpression(_) => match self.store_chain(frame, e) {
-                Some(chain) => {
-                    let v = self.store_read(frame, &chain, None);
-                    self.tag_field_class(frame, e, &v);
-                    v
-                }
-                None => Val::Unknown,
-            },
+            Expression::PrivateFieldExpression(_) => self.store_chain(frame, e).map_or(Val::Unknown, |chain| {
+                let v = self.store_read(frame, &chain, None);
+                self.tag_field_class(frame, e, &v);
+                v
+            }),
             Expression::StaticMemberExpression(_) if self.store_chain(frame, e).is_some() => {
                 let chain = self.store_chain(frame, e).unwrap_or_default();
                 let v = self.store_read(frame, &chain, None);
@@ -1778,11 +1786,8 @@ impl<'a> Run<'_, 'a> {
                 // `(await import("./image")).decodePngMetadata` (Rule 1.9).
                 Val::Module(f) => self.export(f, &m.property.name),
                 Val::Group(items, ..) => items.into_iter().find(|(k, _)| k == m.property.name.as_str()).map_or(Val::Unknown, |(_, v)| v),
-                Val::Data(ds) => match self.fn_field(&ds, &m.property.name) {
-                    Some(f) => f,
-                    // An inline projection is its parent (Rule 4.4).
-                    None => Val::Data(ds),
-                },
+                // An inline projection is its parent (Rule 4.4).
+                Val::Data(ds) => self.fn_field(&ds, &m.property.name).unwrap_or(Val::Data(ds)),
                 _ => Val::Unknown,
             },
             Expression::ComputedMemberExpression(m) => {
@@ -1805,7 +1810,7 @@ impl<'a> Run<'_, 'a> {
                     let r = self.resolved.len();
                     self.resolved.push(BTreeSet::new());
                     self.resolved.push(BTreeSet::new());
-                    self.invoke(frame, t, vec![Val::Resolver(r), Val::Resolver(r + 1)]);
+                    self.invoke(frame, t, &[Val::Resolver(r), Val::Resolver(r + 1)]);
                     let value = self.resolved[r].clone();
                     if !value.is_empty() {
                         return Val::Data(value);
@@ -1825,7 +1830,7 @@ impl<'a> Run<'_, 'a> {
                     && let Some(t) = self.target(Val::Func(f, ctor))
                 {
                     self.call_at = Some((frame.file, n.span.start));
-                    self.invoke(frame, t, args);
+                    self.invoke(frame, t, &args);
                 }
                 let d = self.fresh(frame, n.span.start, deps);
                 if class.is_some() {
@@ -1934,10 +1939,9 @@ impl<'a> Run<'_, 'a> {
             Expression::AwaitExpression(a) => self.eval(frame, &a.argument),
             // A literal specifier is a workspace module Tier 1 can follow (Rule 1.9).
             Expression::ImportExpression(i) => match &i.source {
-                Expression::StringLiteral(spec) => match self.ws.resolve_module(frame.file, spec.value.as_str().unwrap_or("")) {
-                    Some(f) => Val::Module(f),
-                    None => Val::Unknown,
-                },
+                Expression::StringLiteral(spec) => {
+                    self.ws.resolve_module(frame.file, spec.value.as_str().unwrap_or("")).map_or(Val::Unknown, Val::Module)
+                }
                 _ => Val::Unknown,
             },
             Expression::ParenthesizedExpression(p) => self.eval(frame, &p.expression),
@@ -1957,7 +1961,7 @@ impl<'a> Run<'_, 'a> {
             Expression::TaggedTemplateExpression(t) => {
                 let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
                 if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
-                    return self.ask_actor(frame, &actor, &function, args, t.span.start);
+                    return self.ask_actor(frame, &actor, &function, &args, t.span.start);
                 }
                 // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
                 let deps = args.iter().flat_map(Val::data).collect();
@@ -1976,18 +1980,15 @@ impl<'a> Run<'_, 'a> {
             Expression::ChainExpression(ch) => match &ch.expression {
                 ChainElement::CallExpression(c) => self.call(frame, c),
                 ChainElement::TSNonNullExpression(t) => self.eval(frame, &t.expression),
-                el => match el.as_member_expression() {
-                    Some(m) => match self.eval(frame, m.object()) {
-                        // An inline projection is its parent (Rule 4.4).
-                        d @ Val::Data(_) => d,
-                        Val::Group(items, ..) => m
-                            .static_property_name()
-                            .and_then(|k| items.into_iter().find(|(n, _)| Some(n.as_str()) == k.as_str()))
-                            .map_or(Val::Unknown, |(_, v)| v),
-                        _ => Val::Unknown,
-                    },
-                    None => Val::Unknown,
-                },
+                el => el.as_member_expression().map_or(Val::Unknown, |m| match self.eval(frame, m.object()) {
+                    // An inline projection is its parent (Rule 4.4).
+                    d @ Val::Data(_) => d,
+                    Val::Group(items, ..) => m
+                        .static_property_name()
+                        .and_then(|k| items.into_iter().find(|(n, _)| Some(n.as_str()) == k.as_str()))
+                        .map_or(Val::Unknown, |(_, v)| v),
+                    _ => Val::Unknown,
+                }),
             },
             _ => Val::Unknown,
         }
@@ -2015,7 +2016,7 @@ impl<'a> Run<'_, 'a> {
             // `c.res = r` runs the setter (Rule 1.11).
             self.call_at = Some((frame.file, a.span.start));
             if let Some(t) = self.target(Val::Func(f, setter)) {
-                self.invoke(frame, t, vec![right.clone()]);
+                self.invoke(frame, t, std::slice::from_ref(&right));
             }
         } else if let AssignmentTarget::PrivateFieldExpression(m) = &a.left {
             let key = format!("#{}", m.field.name);
@@ -2028,15 +2029,12 @@ impl<'a> Run<'_, 'a> {
                     (b, r, props)
                 }),
             };
-            match chain {
-                Some(chain) => {
-                    let d = self.store_datum(&chain);
-                    self.store_write(frame, &chain.0, d, right.data());
-                }
-                None => {
-                    let target = self.eval(frame, &m.object).data();
-                    self.mutate(frame, target, right.data());
-                }
+            if let Some(chain) = chain {
+                let d = self.store_datum(&chain);
+                self.store_write(frame, &chain.0, d, right.data());
+            } else {
+                let target = self.eval(frame, &m.object).data();
+                self.mutate(frame, target, &right.data());
             }
         } else if let AssignmentTarget::StaticMemberExpression(m) = &a.left
             && matches!(m.object, Expression::ThisExpression(_))
@@ -2056,7 +2054,7 @@ impl<'a> Run<'_, 'a> {
                 self.store_write(frame, &chain.0, d, right.data());
             } else {
                 let target = self.eval(frame, &m.object).data();
-                self.mutate(frame, target, right.data());
+                self.mutate(frame, target, &right.data());
             }
         } else if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
             let name = id.name.as_str();
@@ -2082,10 +2080,7 @@ impl<'a> Run<'_, 'a> {
         args.iter()
             .map(|a| match a {
                 Argument::SpreadElement(s) => self.eval(frame, &s.argument),
-                other => match other.as_expression() {
-                    Some(x) => self.eval(frame, x),
-                    None => Val::Unknown,
-                },
+                other => other.as_expression().map_or(Val::Unknown, |x| self.eval(frame, x)),
             })
             .collect()
     }
@@ -2098,10 +2093,7 @@ impl<'a> Run<'_, 'a> {
             let v = match c {
                 JSXChild::Element(el) => self.eval_jsx(frame, el),
                 JSXChild::Fragment(fr) => Val::Data(self.eval_children(frame, &fr.children)),
-                JSXChild::ExpressionContainer(x) => match x.expression.as_expression() {
-                    Some(e) => self.eval(frame, e),
-                    None => Val::Unknown,
-                },
+                JSXChild::ExpressionContainer(x) => x.expression.as_expression().map_or(Val::Unknown, |e| self.eval(frame, e)),
                 JSXChild::Spread(s) => self.eval(frame, &s.expression),
                 JSXChild::Text(_) => Val::Unknown,
             };
@@ -2135,10 +2127,9 @@ impl<'a> Run<'_, 'a> {
                     let name = n.name.to_string();
                     let v = match &a.value {
                         Some(JSXAttributeValue::StringLiteral(s)) => self.literal(frame, s.span),
-                        Some(JSXAttributeValue::ExpressionContainer(x)) => match x.expression.as_expression() {
-                            Some(e) => self.eval(frame, e),
-                            None => Val::Unknown,
-                        },
+                        Some(JSXAttributeValue::ExpressionContainer(x)) => {
+                            x.expression.as_expression().map_or(Val::Unknown, |e| self.eval(frame, e))
+                        }
                         Some(JSXAttributeValue::Element(inner)) => self.eval_jsx(frame, inner),
                         Some(JSXAttributeValue::Fragment(fr)) => Val::Data(self.eval_children(frame, &fr.children)),
                         None => Val::Unknown,
@@ -2154,12 +2145,11 @@ impl<'a> Run<'_, 'a> {
                         // An entry with a site runs only that handler, on any element;
                         // otherwise DOM events on elements are User entries.
                         let (wanted, named) = if self.site.is_some() || !self.wanted.is_empty() {
-                            match self.site_match(&site) {
-                                Some(_) => (true, None),
-                                None => {
-                                    let n = by_name.as_deref().and_then(|n| self.site_match(n));
-                                    (n.is_some(), n)
-                                }
+                            if self.site_match(&site).is_some() {
+                                (true, None)
+                            } else {
+                                let n = by_name.as_deref().and_then(|n| self.site_match(n));
+                                (n.is_some(), n)
                             }
                         } else {
                             (component.is_none(), None)
@@ -2177,29 +2167,26 @@ impl<'a> Run<'_, 'a> {
             }
         }
         let kids = self.eval_children(frame, &el.children);
-        match component.and_then(|c| self.target(c)) {
-            Some(t) => {
-                if !kids.is_empty() {
-                    items.push(("children".into(), Val::Data(kids)));
-                }
-                let props = Val::Group(items, frame.file, el.span.start);
-                self.call_at = Some((frame.file, el.span.start));
-                self.invoke(frame, t, vec![props])
+        if let Some(t) = component.and_then(|c| self.target(c)) {
+            if !kids.is_empty() {
+                items.push(("children".into(), Val::Data(kids)));
             }
-            None => {
-                let mut deps: BTreeSet<D> = items.iter().flat_map(|(_, v)| v.data()).collect();
-                deps.extend(kids);
-                let d = self.fresh(frame, el.span.start, deps);
-                self.data[d].name.get_or_insert_with(|| format!("<{tag}>"));
-                Val::one(d)
-            }
+            let props = Val::Group(items, frame.file, el.span.start);
+            self.call_at = Some((frame.file, el.span.start));
+            self.invoke(frame, t, &[props])
+        } else {
+            let mut deps: BTreeSet<D> = items.iter().flat_map(|(_, v)| v.data()).collect();
+            deps.extend(kids);
+            let d = self.fresh(frame, el.span.start, deps);
+            self.data[d].name.get_or_insert_with(|| format!("<{tag}>"));
+            Val::one(d)
         }
     }
 
     // ----- calls -----
 
     /// The name of a React hook or wrapper when `callee` is one imported from `react`.
-    fn hook_name(&self, frame: &Frame, callee: &Expression) -> Option<String> {
+    fn hook_name(&self, frame: &Frame, callee: &Expression<'_>) -> Option<String> {
         let file = &self.ws.files[frame.file];
         match callee {
             Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
@@ -2218,7 +2205,7 @@ impl<'a> Run<'_, 'a> {
     /// How the catalog would name `callee`: `(module, function)` for an imported function,
     /// or `("globalThis", "navigator.clipboard.write")` for a global the code does not
     /// define (Rule 6.6).
-    fn boundary_name(&self, frame: &Frame, callee: &Expression) -> Option<(String, String)> {
+    fn boundary_name(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
         let file = &self.ws.files[frame.file];
         let mut path: Vec<&str> = Vec::new();
         let mut e = callee;
@@ -2287,7 +2274,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The boundary-catalog sink `callee` names, and the function name it is called by (Rule 6.3).
-    fn sink(&self, frame: &Frame, callee: &Expression) -> Option<(Sink, String)> {
+    fn sink(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(Sink, String)> {
         if let Some((module, function)) = self.boundary_name(frame, callee)
             && let Some(s) = self.ws.catalog.sink(&module, &function)
         {
@@ -2316,7 +2303,7 @@ impl<'a> Run<'_, 'a> {
     /// The function a datum's `name` field held, when it was an object literal of one.
     /// The function an argument names, read without running anything: a local or imported
     /// function, or one held by an object (`handlers.filterCompleted`, Rule 1.21).
-    fn peek_fn(&self, frame: &Frame, e: &Expression) -> Option<Val> {
+    fn peek_fn(&self, frame: &Frame, e: &Expression<'_>) -> Option<Val> {
         match e.without_parentheses() {
             Expression::Identifier(id) => match frame.locals.get(id.name.as_str()) {
                 Some(f @ (Val::Func(..) | Val::Closure(_))) => Some(f.clone()),
@@ -2355,7 +2342,7 @@ impl<'a> Run<'_, 'a> {
 
     /// What an argument names, for a sink's target: a string as written, or the name it was
     /// read by (`QueueName.SocialIngestionFilter`, or a parameter given it) (Rule 6.14).
-    fn arg_name(&self, frame: &Frame, args: &[Argument], i: Option<usize>) -> Option<String> {
+    fn arg_name(&self, frame: &Frame, args: &[Argument<'_>], i: Option<usize>) -> Option<String> {
         let e = args.get(i?)?.as_expression()?;
         match e.without_parentheses() {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
@@ -2364,7 +2351,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
-    fn answering_actor(&self, frame: &Frame, callee: &Expression) -> Option<(String, String)> {
+    fn answering_actor(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
         let (module, function) = self.boundary_name(frame, callee)?;
         let actor = self.ws.catalog.actor(&module, &function)?.to_string();
         Some((actor, function))
@@ -2372,7 +2359,7 @@ impl<'a> Run<'_, 'a> {
 
     /// The module an expression names without running anything: `import("./x")`,
     /// awaited or in parentheses, or a local holding one.
-    fn module_of(&self, frame: &Frame, e: &Expression) -> Option<usize> {
+    fn module_of(&self, frame: &Frame, e: &Expression<'_>) -> Option<usize> {
         match e {
             Expression::ImportExpression(i) => match &i.source {
                 Expression::StringLiteral(spec) => self.ws.resolve_module(frame.file, spec.value.as_str().unwrap_or("")),
@@ -2398,34 +2385,28 @@ impl<'a> Run<'_, 'a> {
 
     /// A written type, with the interfaces and aliases its file declares expanded, and
     /// the module of a name it imports (Rule 1.15).
-    fn ann_ty_in(&self, file: usize, a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Ty {
-        match a {
-            Some(a) => self.ty_in(file, &a.type_annotation, 0),
-            None => Ty::default(),
-        }
+    fn ann_ty_in(&self, file: usize, a: Option<&TSTypeAnnotation<'_>>) -> Ty {
+        a.as_ref().map_or_else(Ty::default, |a| self.ty_in(file, &a.type_annotation, 0))
     }
 
     /// The module a type name in `file` comes from, for the catalog: a workspace file's
     /// package by its `package.json` name, so `../providers.js` in packages/crm is
     /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
     fn type_module(&self, file: usize, name: &str) -> String {
-        match self.ws.files[file].imports.get(name) {
-            Some(i) => i.file.and_then(|t| self.ws.package_of(t)).unwrap_or_else(|| i.module.clone()),
-            None => String::new(),
-        }
+        self.ws.files[file]
+            .imports
+            .get(name)
+            .map_or_else(String::new, |i| i.file.and_then(|t| self.ws.package_of(t)).unwrap_or_else(|| i.module.clone()))
     }
 
     /// The members an interface or type literal declares, each with its type.
-    fn members_ty(&self, file: usize, sigs: &[TSSignature], depth: u8) -> Ty {
+    fn members_ty(&self, file: usize, sigs: &[TSSignature<'_>], depth: u8) -> Ty {
         let mut out = Ty::default();
         for m in sigs {
             if let TSSignature::TSPropertySignature(p) = m
                 && let Some(k) = key_name(&p.key)
             {
-                let mut mt = match &p.type_annotation {
-                    Some(a) => self.ty_in(file, &a.type_annotation, depth + 1),
-                    None => Ty::default(),
-                };
+                let mut mt = p.type_annotation.as_ref().map_or_else(Ty::default, |a| self.ty_in(file, &a.type_annotation, depth + 1));
                 mt.optional |= p.optional;
                 out.members.insert(k, mt);
             }
@@ -2449,10 +2430,10 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn ty_in(&self, file: usize, t: &TSType, depth: u8) -> Ty {
+    fn ty_in(&self, file: usize, t: &TSType<'_>, depth: u8) -> Ty {
         use crate::workspace::TypeDef;
         let f = &self.ws.files[file];
-        let members_of = |sigs: &[TSSignature], depth: u8| self.members_ty(file, sigs, depth);
+        let members_of = |sigs: &[TSSignature<'_>], depth: u8| self.members_ty(file, sigs, depth);
         match t {
             TSType::TSTypeReference(r) => {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else {
@@ -2501,7 +2482,7 @@ impl<'a> Run<'_, 'a> {
 
     /// The class of the object `e` names: `this` in a method, or a local that holds an
     /// object made by `new C()` (Rule 1.11).
-    fn class_of(&self, frame: &Frame, e: &Expression) -> Option<(usize, String)> {
+    fn class_of(&self, frame: &Frame, e: &Expression<'_>) -> Option<(usize, String)> {
         match e.without_parentheses() {
             Expression::ThisExpression(_) => {
                 let class = frame.class.clone()?;
@@ -2546,7 +2527,7 @@ impl<'a> Run<'_, 'a> {
 
     /// A field read holds an object of the field's class, when it has one: the tag goes
     /// with the data into the calls it is given.
-    fn tag_field_class(&mut self, frame: &Frame, e: &Expression, v: &Val) {
+    fn tag_field_class(&mut self, frame: &Frame, e: &Expression<'_>, v: &Val) {
         if let Some(k) = self.class_of(frame, e) {
             for d in v.data() {
                 if self.data[d].class.is_none() {
@@ -2581,7 +2562,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The getter box a member read runs, when its object's class has one.
-    fn getter_of(&self, frame: &Frame, e: &Expression) -> Option<(usize, String)> {
+    fn getter_of(&self, frame: &Frame, e: &Expression<'_>) -> Option<(usize, String)> {
         let (obj, name) = member_of(e)?;
         let (cf, class) = self.class_of(frame, obj)?;
         let (f, m) = self.ws.method(cf, &class, &name)?;
@@ -2589,7 +2570,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Whether `this.field` is a field the code gives a workspace function.
-    fn function_field(&self, frame: &Frame, e: &Expression) -> bool {
+    fn function_field(&self, frame: &Frame, e: &Expression<'_>) -> bool {
         let Some((obj, name)) = member_of(e) else {
             return false;
         };
@@ -2608,7 +2589,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The functions `this.field` may hold, as a value to pass on.
-    fn field_functions(&self, frame: &Frame, e: &Expression) -> Val {
+    fn field_functions(&self, frame: &Frame, e: &Expression<'_>) -> Val {
         let Some((obj, name)) = member_of(e) else {
             return Val::Unknown;
         };
@@ -2632,8 +2613,8 @@ impl<'a> Run<'_, 'a> {
 
     /// An exchange with the actor that answers a call (Rule 6.7). The actor makes its
     /// answer from what it was given: the slice keeps the request.
-    fn ask_actor(&mut self, frame: &mut Frame, actor: &str, function: &str, args: Vec<Val>, at: u32) -> Val {
-        let given = self.shown_args(frame, &args);
+    fn ask_actor(&mut self, frame: &mut Frame, actor: &str, function: &str, args: &[Val], at: u32) -> Val {
+        let given = self.shown_args(frame, args);
         let d = self.datum(self.site(frame.file, at));
         let request: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
         self.data[d].deps.extend(request.into_iter().filter(|x| *x != d));
@@ -2652,20 +2633,13 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Calls each function a field may hold; a gap when it may hold others.
-    fn call_one_of(
-        &mut self,
-        frame: &mut Frame,
-        c: &'a CallExpression<'a>,
-        fns: Vec<(usize, String)>,
-        unknown: bool,
-        args: Vec<Val>,
-    ) -> Val {
+    fn call_one_of(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>, fns: Vec<(usize, String)>, unknown: bool, args: &[Val]) -> Val {
         let mut out = BTreeSet::new();
         let mut called = false;
         for (f, n) in fns {
             if let Some(t) = self.target(Val::Func(f, n)) {
                 self.call_at = Some((frame.file, c.span.start));
-                out.extend(self.invoke(frame, t, args.clone()).data());
+                out.extend(self.invoke(frame, t, args).data());
                 called = true;
             }
         }
@@ -2676,10 +2650,10 @@ impl<'a> Run<'_, 'a> {
             // `this.#limit(() => this.#createResponse(…))`: a function handed to a callee the
             // walk cannot see still runs, and its result is the call's (Rule 1.12).
             let mut ran = BTreeSet::new();
-            for a in &args {
+            for a in args {
                 if let Some(t) = self.target(a.clone()) {
                     self.call_at = Some((frame.file, c.span.start));
-                    ran.extend(self.invoke(frame, t, Vec::new()).data());
+                    ran.extend(self.invoke(frame, t, &[]).data());
                 }
             }
             if !ran.is_empty() {
@@ -2691,7 +2665,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The setter box an assignment runs: `c.res = r`.
-    fn setter_of(&self, frame: &Frame, t: &AssignmentTarget) -> Option<(usize, String)> {
+    fn setter_of(&self, frame: &Frame, t: &AssignmentTarget<'_>) -> Option<(usize, String)> {
         let (obj, name) = match t {
             AssignmentTarget::StaticMemberExpression(m) => (&m.object, m.property.name.to_string()),
             AssignmentTarget::PrivateFieldExpression(m) => (&m.object, format!("#{}", m.field.name)),
@@ -2702,7 +2676,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Writes a dynamic-dispatch gap for call `c` in the asker's box (Rule 9.4).
-    fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression) {
+    fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression<'_>) {
         let text = &self.ws.files[frame.file].text[c.span.start as usize..c.span.end as usize];
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let site = self.line_of(frame.file, c.span.start);
@@ -2723,18 +2697,18 @@ impl<'a> Run<'_, 'a> {
                     self.quiet = true;
                     self.call_at = at;
                     let t = self.target(Val::Func(f, m))?;
-                    let made = self.invoke(frame, t, Vec::new());
+                    let made = self.invoke(frame, t, &[]);
                     self.quiet = false;
                     let Some(t) = self.target(made) else {
                         self.dispatch_gap(frame, c);
                         return Some(Val::one(self.opaque(frame, c.span.start)));
                     };
                     self.call_at = at;
-                    return Some(self.invoke(frame, t, args));
+                    return Some(self.invoke(frame, t, &args));
                 }
                 let t = self.target(Val::Func(f, m))?;
                 self.call_at = at;
-                return Some(self.invoke(frame, t, args));
+                return Some(self.invoke(frame, t, &args));
             }
             // `this.#notFound(path)`: every function the code puts in the field.
             if matches!(obj.without_parentheses(), Expression::ThisExpression(_)) && !self.ws.field_values(cf, &class, &name).is_empty() {
@@ -2742,7 +2716,7 @@ impl<'a> Run<'_, 'a> {
                     return None;
                 };
                 let args = self.eval_args(frame, &c.arguments);
-                return Some(self.call_one_of(frame, c, fns, unknown, args));
+                return Some(self.call_one_of(frame, c, fns, unknown, &args));
             }
         }
         // `this.router.match(path)`: the method on every class the field is given.
@@ -2779,7 +2753,7 @@ impl<'a> Run<'_, 'a> {
                         continue;
                     };
                     self.call_at = at;
-                    out.extend(self.invoke(frame, t, args.clone()).data());
+                    out.extend(self.invoke(frame, t, &args.clone()).data());
                     called = true;
                 }
                 None => unknown = true,
@@ -2810,7 +2784,7 @@ impl<'a> Run<'_, 'a> {
 
     /// A call the catalog names a sink: it delivers its payload argument (Rule 6.3), to its
     /// own actor when it names one (Rule 6.8).
-    fn sink_call(&mut self, frame: &mut Frame, sink: &Sink, function: &str, args: Vec<Val>, start: u32, receiver: &BTreeSet<D>) -> Val {
+    fn sink_call(&mut self, frame: &mut Frame, sink: &Sink, function: &str, args: &[Val], start: u32, receiver: &BTreeSet<D>) -> Val {
         let payload = sink.payload;
         let delivered = args.get(payload).map(Val::data).unwrap_or_default();
         // A sink whose argument names its target goes there, or nowhere known (Rule 6.14).
@@ -2822,7 +2796,7 @@ impl<'a> Run<'_, 'a> {
         // A sink with its own actor: an exchange with that actor, which receives the
         // payload; the use case's actor gets nothing back from it (Rule 6.8).
         if let Some(actor) = &sink.actor {
-            let given = self.shown_args(frame, &args);
+            let given = self.shown_args(frame, args);
             let line = format!("actor {actor} : receives {function}");
             if !self.actors.contains(&line) {
                 self.actors.push(line);
@@ -2856,7 +2830,7 @@ impl<'a> Run<'_, 'a> {
 
     /// The name a value is read by, for naming queues: the last key of a member path, or what
     /// a parameter's value was read by.
-    fn path_of(&self, frame: &Frame, e: &Expression) -> Option<String> {
+    fn path_of(&self, frame: &Frame, e: &Expression<'_>) -> Option<String> {
         match e.without_parentheses() {
             // `QueueName.SocialIngestionFilter` whole, so the enum's value can name it.
             Expression::StaticMemberExpression(m) => Some(match &m.object {
@@ -2874,7 +2848,7 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn note_arg_paths(&mut self, frame: &Frame, at: u32, args: &[Argument]) {
+    fn note_arg_paths(&mut self, frame: &Frame, at: u32, args: &[Argument<'_>]) {
         let paths: Vec<Option<String>> = args.iter().map(|a| a.as_expression().and_then(|e| self.path_of(frame, e))).collect();
         if paths.iter().any(Option::is_some) {
             self.arg_paths.insert((frame.file, at), paths);
@@ -2882,13 +2856,13 @@ impl<'a> Run<'_, 'a> {
         // `dispatchIfComplete({ ctx, target: QueueName.X })`: each property's name, for a
         // parameter that takes the object apart.
         for (i, a) in args.iter().enumerate() {
-            if let Some(Expression::ObjectExpression(o)) = a.as_expression().map(|e| e.without_parentheses()) {
+            if let Some(Expression::ObjectExpression(o)) = a.as_expression().map(Expression::without_parentheses) {
                 let fields: Vec<(String, String)> = o
                     .properties
                     .iter()
                     .filter_map(|p| match p {
                         ObjectPropertyKind::ObjectProperty(p) => Some((key_name(&p.key)?, self.path_of(frame, &p.value)?)),
-                        _ => None,
+                        ObjectPropertyKind::SpreadProperty(_) => None,
                     })
                     .collect();
                 if !fields.is_empty() {
@@ -2912,7 +2886,7 @@ impl<'a> Run<'_, 'a> {
 
     /// The data a method call is made on, read without running anything: a local, or a
     /// field of `this`.
-    fn receiver_data(&self, frame: &Frame, callee: &Expression) -> BTreeSet<D> {
+    fn receiver_data(&self, frame: &Frame, callee: &Expression<'_>) -> BTreeSet<D> {
         let Some((obj, _)) = member_of(callee) else {
             return BTreeSet::new();
         };
@@ -2958,7 +2932,7 @@ impl<'a> Run<'_, 'a> {
         // when nothing in the use case says what it was given.
         receiver.iter().find_map(|d| {
             let x = &self.data[*d];
-            x.locals.first().map(|(_, l)| l.as_str()).or(x.store.as_ref().and(x.name.as_deref())).map(kebab_name)
+            x.locals.first().map(|(_, l)| l.as_str()).or_else(|| x.store.as_ref().and(x.name.as_deref())).map(kebab_name)
         })
     }
 
@@ -2970,7 +2944,7 @@ impl<'a> Run<'_, 'a> {
         for v in vals {
             match v {
                 Val::Data(ds) => {
-                    out.extend(ds.iter().copied().filter(|d| !matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"))))
+                    out.extend(ds.iter().copied().filter(|d| !matches!(self.data[*d].literal.as_deref(), Some("null" | "undefined"))));
                 }
                 Val::Unknown => {}
                 _ => return None,
@@ -2987,8 +2961,8 @@ impl<'a> Run<'_, 'a> {
     /// A call's key for naming the handlers it is handed, read from the code: its first
     /// argument when that is a name or a string (`app.get("/x", h)`), or the `url` or `path`
     /// of an object argument (`f.route({ url: SUBMIT_ROUTE, handler })`) (Rule 6.10).
-    fn call_key(&self, frame: &Frame, c: &CallExpression) -> Option<String> {
-        let text = |e: &Expression| -> Option<String> {
+    fn call_key(&self, frame: &Frame, c: &CallExpression<'_>) -> Option<String> {
+        let text = |e: &Expression<'_>| -> Option<String> {
             match e.without_parentheses() {
                 Expression::StringLiteral(sl) => sl.value.as_str().map(str::to_string),
                 Expression::Identifier(id) => Some(id.name.to_string()),
@@ -3044,6 +3018,7 @@ impl<'a> Run<'_, 'a> {
         v
     }
 
+    #[expect(clippy::too_many_lines, reason = "one branch per kind of call (Rules 1, 6 and 7), tried in order")]
     fn call_inner(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         let at = Some((frame.file, c.span.start));
         if let Some(hook) = self.hook_name(frame, &c.callee) {
@@ -3051,10 +3026,7 @@ impl<'a> Run<'_, 'a> {
             let first = args.into_iter().next().unwrap_or(Val::Unknown);
             return match hook.as_str() {
                 // `useMemo(f)` is the value `f` returns, made in the component (Rule 7.2).
-                "useMemo" => match self.target(first) {
-                    Some(t) => self.invoke(frame, t, Vec::new()),
-                    None => Val::Unknown,
-                },
+                "useMemo" => self.target(first).map_or(Val::Unknown, |t| self.invoke(frame, t, &[])),
                 "useCallback" => first,
                 h if WRAPPERS.contains(&h) => first,
                 _ => Val::Unknown,
@@ -3065,7 +3037,7 @@ impl<'a> Run<'_, 'a> {
             let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
             let args = self.eval_args(frame, &c.arguments);
             self.sink_target = named;
-            return self.sink_call(frame, &sk, &function, args, c.span.start, &receiver);
+            return self.sink_call(frame, &sk, &function, &args, c.span.start, &receiver);
         }
         // `prisma.$transaction(async (tx) => …)`: the function runs, given a value of the
         // receiver's type, and the call gives back what it returns (Rule 6.11).
@@ -3080,7 +3052,7 @@ impl<'a> Run<'_, 'a> {
                     let given = self.fresh(frame, c.span.start, BTreeSet::new());
                     self.data[given].ty.named = Some((module.clone(), ty.clone()));
                     self.call_at = Some((frame.file, c.span.start));
-                    out.extend(self.invoke(frame, t, vec![Val::one(given)]).data());
+                    out.extend(self.invoke(frame, t, &[Val::one(given)]).data());
                 }
             }
             if !out.is_empty() {
@@ -3097,19 +3069,19 @@ impl<'a> Run<'_, 'a> {
         {
             let args = self.eval_args(frame, &c.arguments);
             self.call_at = at;
-            return self.invoke(frame, t, args);
+            return self.invoke(frame, t, &args);
         }
         // A call an actor answers is an exchange with that actor (Rule 6.7).
         if let Some((actor, function)) = self.answering_actor(frame, &c.callee) {
             let args = self.eval_args(frame, &c.arguments);
-            return self.ask_actor(frame, &actor, &function, args, c.span.start);
+            return self.ask_actor(frame, &actor, &function, &args, c.span.start);
         }
         // A parameter given a field's functions: `onError(error, context)` (Rule 1.11).
         if let Expression::Identifier(id) = &c.callee
             && let Some(Val::OneOf(fns, unknown)) = frame.locals.get(id.name.as_str()).cloned()
         {
             let args = self.eval_args(frame, &c.arguments);
-            return self.call_one_of(frame, c, fns, unknown, args);
+            return self.call_one_of(frame, c, fns, unknown, &args);
         }
         // A local that holds no function the walk knows: Tier 2 asks the checker for the
         // declaration behind its type (Rule 7.5); otherwise a gap (Rule 9).
@@ -3125,7 +3097,7 @@ impl<'a> Run<'_, 'a> {
             let args = self.eval_args(frame, &c.arguments);
             if let Some(t) = self.resolve_tier2(frame, id.span.start).and_then(|f| self.target(f)) {
                 self.call_at = at;
-                return self.invoke(frame, t, args);
+                return self.invoke(frame, t, &args);
             }
             let site = self.line_of(frame.file, id.span.start);
             self.gaps.insert((frame.box_id.clone(), format!("unresolved-call {} {site}", id.name)));
@@ -3138,7 +3110,7 @@ impl<'a> Run<'_, 'a> {
             let args = self.eval_args(frame, &c.arguments);
             if let Some(t) = self.target(f) {
                 self.call_at = at;
-                return self.invoke(frame, t, args);
+                return self.invoke(frame, t, &args);
             }
         }
         // A callee chosen at run time (Rule 9.4): a computed key, or an element of data
@@ -3169,7 +3141,7 @@ impl<'a> Run<'_, 'a> {
                 && let Some(t) = self.target(Val::Func(f, ctor))
             {
                 self.call_at = at;
-                self.invoke(frame, t, args);
+                self.invoke(frame, t, &args);
             }
             return Val::Unknown;
         }
@@ -3233,7 +3205,7 @@ impl<'a> Run<'_, 'a> {
         if let Some(t) = callee.and_then(|v| self.target(v)) {
             let args = self.eval_args(frame, &c.arguments);
             self.call_at = at;
-            return self.invoke(frame, t, args);
+            return self.invoke(frame, t, &args);
         }
         let method = match &c.callee {
             Expression::StaticMemberExpression(m) => Some(m),
@@ -3266,7 +3238,7 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
             let target = self.eval(frame, &m.object).data();
-            self.mutate(frame, target.clone(), written);
+            self.mutate(frame, target.clone(), &written);
             return Val::Data(target);
         }
         // `p.then(f)`, `p.catch(f)`, `p.finally(f)` pass the promise's value on; only
@@ -3279,7 +3251,7 @@ impl<'a> Run<'_, 'a> {
             if m.property.name == "then"
                 && let Some(t) = args.first().and_then(|a| self.target(a.clone()))
             {
-                let out = self.invoke(frame, t, vec![receiver.clone()]);
+                let out = self.invoke(frame, t, std::slice::from_ref(&receiver));
                 if !out.data().is_empty() {
                     return out;
                 }
@@ -3291,7 +3263,7 @@ impl<'a> Run<'_, 'a> {
             {
                 frame.conds.push("rejected".into());
                 let err = self.fresh(frame, c.span.start, BTreeSet::new());
-                let out = self.invoke(frame, t, vec![Val::one(err)]);
+                let out = self.invoke(frame, t, &[Val::one(err)]);
                 frame.conds.pop();
                 let mut ds = receiver.data();
                 ds.extend(out.data());
@@ -3300,14 +3272,11 @@ impl<'a> Run<'_, 'a> {
             if m.property.name == "finally"
                 && let Some(t) = args.first().and_then(|a| self.target(a.clone()))
             {
-                self.invoke(frame, t, Vec::new());
+                self.invoke(frame, t, &[]);
             }
             return receiver;
         }
-        let receiver = match method {
-            Some(m) => self.eval(frame, &m.object).data(),
-            None => BTreeSet::new(),
-        };
+        let receiver = method.map_or_else(BTreeSet::new, |m| self.eval(frame, &m.object).data());
         // A method of a value whose type the catalog knows, whatever expression gave the
         // value: `reply.code(201).send(result)` (Rule 6.12).
         if let Some(m) = method
@@ -3322,7 +3291,7 @@ impl<'a> Run<'_, 'a> {
                 let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
                 let args = self.eval_args(frame, &c.arguments);
                 self.sink_target = named;
-                return self.sink_call(frame, &sk, &function, args, c.span.start, &receiver);
+                return self.sink_call(frame, &sk, &function, &args, c.span.start, &receiver);
             }
             if let Some(h) = self.ws.catalog.handler(&module, &function).cloned() {
                 // The handler is called later, by the framework: here it only learns its
@@ -3368,7 +3337,7 @@ impl<'a> Run<'_, 'a> {
             if receiver.iter().any(|r| self.data[*r].context) {
                 let args = self.eval_args(frame, &c.arguments);
                 let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-                self.mutate(frame, receiver.clone(), written);
+                self.mutate(frame, receiver.clone(), &written);
                 return Val::Unknown;
             }
         }
@@ -3397,7 +3366,7 @@ impl<'a> Run<'_, 'a> {
             } else {
                 Val::one(result)
             };
-            let out = self.invoke(frame, t, vec![arg]).data();
+            let out = self.invoke(frame, t, &[arg]).data();
             let out: Vec<D> = out.into_iter().filter(|d| *d != result).collect();
             self.data[result].deps.extend(out);
         }
@@ -3438,7 +3407,7 @@ impl<'a> Run<'_, 'a> {
 
     /// Enters a function. A function of another box is an exchange (Rule 1); a closure of
     /// this box runs inline and its effects stay in this box.
-    fn invoke(&mut self, frame: &mut Frame, t: Target<'a>, args: Vec<Val>) -> Val {
+    fn invoke(&mut self, frame: &mut Frame, t: Target<'a>, args: &[Val]) -> Val {
         let at = self.call_at.take().unwrap_or((frame.file, u32::MAX));
         self.sites.push(at);
         let out = self.enter(frame, t, args);
@@ -3446,12 +3415,13 @@ impl<'a> Run<'_, 'a> {
         out
     }
 
-    fn enter(&mut self, frame: &mut Frame, t: Target<'a>, args: Vec<Val>) -> Val {
+    #[expect(clippy::too_many_lines, reason = "entering a function binds, runs and returns in one place, in order")]
+    fn enter(&mut self, frame: &mut Frame, t: Target<'a>, args: &[Val]) -> Val {
         let quiet = std::mem::take(&mut self.quiet);
         // A function calling itself is a recursive exchange, not entered again: the line
         // shows what it passes, its result is not known (Rule 5.1).
         if !t.closure && t.box_id == frame.box_id {
-            let shown = self.shown_args(frame, &args);
+            let shown = self.shown_args(frame, args);
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &t.box_id, shown, BTreeSet::new(), &conds);
             return Val::Unknown;
@@ -3462,7 +3432,7 @@ impl<'a> Run<'_, 'a> {
         }
         // A box reached again while it runs is not entered again (Rule 1.12).
         if !inline && self.stack.contains(&t.box_id) {
-            let shown = self.shown_args(frame, &args);
+            let shown = self.shown_args(frame, args);
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &t.box_id, shown, BTreeSet::new(), &conds);
             return Val::Unknown;
@@ -3473,7 +3443,7 @@ impl<'a> Run<'_, 'a> {
         // Data made during this call are new to the caller (Rule 5.6).
         let born = self.data.len();
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-        let shown = if inline { BTreeSet::new() } else { self.shown_args(frame, &args) };
+        let shown = if inline { BTreeSet::new() } else { self.shown_args(frame, args) };
         let mut callee = Frame::new(t.file, t.box_id.clone());
         callee.locals = t.env;
         let paths = self.sites.last().and_then(|s| self.arg_paths.get(s)).cloned();
@@ -3508,7 +3478,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             let v = args.get(i).cloned().unwrap_or(Val::Unknown);
-            self.bind_pattern(&mut callee, &p.pattern, v, &self.ann_ty_in(t.file, &p.type_annotation), Bind::Param);
+            self.bind_pattern(&mut callee, &p.pattern, v, &self.ann_ty_in(t.file, p.type_annotation.as_deref()), Bind::Param);
         }
         // `constructor(private prismaClient: PrismaClient)`: the argument is written to the
         // field (Rule 1.15).
@@ -3682,7 +3652,7 @@ impl<'a> Run<'_, 'a> {
         let mut given = BTreeSet::new();
         let given_types = self.param_types.get(&h.closure).cloned();
         for (i, p) in t.def.params().items.iter().enumerate() {
-            let mut ty = self.ann_ty_in(t.file, &p.type_annotation);
+            let mut ty = self.ann_ty_in(t.file, p.type_annotation.as_deref());
             if ty.named.is_none()
                 && let Some((module, types)) = &given_types
                 && let Some(name) = types.get(i)
@@ -3712,6 +3682,7 @@ impl<'a> Run<'_, 'a> {
 
 /// What a run found: the exchanges, data and annotations of the use case, before any box
 /// is closed. `trace` writes it for one view, so a view never re-runs the analysis (Rule 10).
+#[derive(Debug)]
 pub struct Model {
     called: BTreeSet<D>,
     gaps: BTreeSet<(String, String)>,
@@ -3739,6 +3710,7 @@ pub type Fold<'f> = &'f dyn Fn(&str) -> String;
 
 /// The box containing `b` at `level` (Rule 10.1): a file holds its functions and stores,
 /// a folder its files. Actors stay themselves.
+#[must_use]
 pub fn container(b: &str, level: Level) -> String {
     if level == Level::Function || b.starts_with("actor:") {
         return b.to_string();
@@ -3761,14 +3733,22 @@ pub struct Names(pub BTreeMap<String, String>);
 
 impl Names {
     /// Reads one use case's names: a flat TOML table of `"box=local" = "name"`.
-    pub fn parse(text: &str) -> Result<Names, String> {
+    ///
+    /// # Errors
+    ///
+    /// When `text` is not TOML, or `from_table` refuses an entry.
+    pub fn parse(text: &str) -> Result<Self, String> {
         let t: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
-        Names::from_table(&t)
+        Self::from_table(&t)
     }
 
     /// Reads `"box=local" = "name"` pairs from a TOML table. A key without `=` or a name
     /// the trace cannot hold is refused.
-    pub fn from_table(t: &toml::Table) -> Result<Names, String> {
+    ///
+    /// # Errors
+    ///
+    /// When a name is not a string, a key has no `=`, or a name is one the trace cannot hold.
+    pub fn from_table(t: &toml::Table) -> Result<Self, String> {
         let mut out = BTreeMap::new();
         for (k, v) in t {
             let Some(name) = v.as_str() else {
@@ -3782,12 +3762,13 @@ impl Names {
             }
             out.insert(k.clone(), name.to_string());
         }
-        Ok(Names(out))
+        Ok(Self(out))
     }
 }
 
 /// Whether a name can be written in the trace: letters, digits, `_`, `$` and `.`, not
 /// starting with a digit or `.`, at most 64 characters.
+#[must_use]
 pub fn valid_name(n: &str) -> bool {
     let mut cs = n.chars();
     let Some(first) = cs.next() else { return false };
@@ -3815,6 +3796,7 @@ impl Model {
     /// Where box `id` is written, `rel:line` relative to the source folder: a function
     /// where it starts, a store where its name is first written, a file at its top. A
     /// closed folder or an actor has none.
+    #[must_use]
     pub fn code_of(&self, id: &str) -> Option<String> {
         if let Some(at) = self.code.get(id) {
             return Some(at.clone());
@@ -3830,7 +3812,7 @@ impl Model {
 
     /// The calls in the code that the line from `asker` to `answerer` stands for, with the
     /// boxes folded by `fold`, each `rel:line` once, by file and line.
-    pub fn calls_between(&self, fold: Fold, asker: &str, answerer: &str) -> Vec<String> {
+    pub fn calls_between(&self, fold: Fold<'_>, asker: &str, answerer: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for x in &self.exchanges {
             if fold(&x.asker) == asker
@@ -3850,6 +3832,7 @@ impl Model {
     }
 
     /// Every kept exchange with an actor (design: System view).
+    #[must_use]
     pub fn touches(&self) -> Vec<Touch> {
         let (_, kept) = self.lineage();
         let labels =
@@ -3861,10 +3844,7 @@ impl Model {
                 (Some(a), None) => (a, true),
                 (None, None) => continue,
             };
-            let target = match from_actor {
-                true if actor == "Queue" => self.consumes.clone(),
-                _ => x.target.clone(),
-            };
+            let target = if from_actor && actor == "Queue" { self.consumes.clone() } else { x.target.clone() };
             out.push(Touch {
                 actor: actor.to_string(),
                 function: x.function.clone(),
@@ -3913,6 +3893,7 @@ impl Model {
     }
 
     /// The label of the datum a `box=local` key picks out, after names are given.
+    #[must_use]
     pub fn label_of(&self, key: &str) -> Option<String> {
         let (b, l) = key.split_once('=')?;
         (0..self.data.len())
@@ -3924,6 +3905,7 @@ impl Model {
     /// name for it that no other datum shares, so the rename finds it again after the code
     /// changes, and every `box=local` it goes by, so older keys for it can be dropped.
     /// `None` when no box names it on its own.
+    #[must_use]
     pub fn name_key(&self, label: &str) -> Option<(String, Vec<String>)> {
         let d =
             (0..self.data.len()).find(|d| !self.called.contains(d) && self.data[*d].part_of.is_none() && self.base_label(*d) == label)?;
@@ -3940,6 +3922,7 @@ impl Model {
     }
 
     /// The trace at one of the fixed levels.
+    #[must_use]
     pub fn trace_at(&self, level: Level) -> Trace {
         self.trace(&|b: &str| container(b, level))
     }
@@ -3966,7 +3949,17 @@ impl Model {
     /// Numbers data that share a name with another datum in some function box, in the
     /// order they were made: `fileHandle`, `fileHandle#2` (Rule 2.7). Numbers hold in
     /// every view, so a datum keeps its label when boxes close.
+    #[expect(clippy::too_many_lines, reason = "the numbering steps share the joined sets they build")]
     fn number(&mut self) {
+        fn root(parent: &mut HashMap<D, D>, d: D) -> D {
+            let p = *parent.get(&d).unwrap_or(&d);
+            if p == d {
+                return d;
+            }
+            let r = root(parent, p);
+            parent.insert(d, r);
+            r
+        }
         let (_, kept) = self.lineage();
         let mut held: BTreeMap<&str, BTreeSet<D>> = BTreeMap::new();
         for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
@@ -3991,20 +3984,11 @@ impl Model {
         // on its own, so numbers stay small. Only named data: literals and unbound call
         // results read as what they are.
         let mut parent: HashMap<D, D> = HashMap::new();
-        fn root(parent: &mut HashMap<D, D>, d: D) -> D {
-            let p = *parent.get(&d).unwrap_or(&d);
-            if p == d {
-                return d;
-            }
-            let r = root(parent, p);
-            parent.insert(d, r);
-            r
-        }
         // One site reached by several call paths: one label, so a box's work shows once
         // however many callers reach it (Rule 2.12). Twins that some box holds together stay
         // apart: summary and topics, both made by one provider call, both reach the stage.
         let site_key: Vec<Option<(String, Option<String>)>> =
-            self.data.iter().map(|x| x.name.as_ref().and(x.site.clone()).map(|s| (s, x.name.clone()))).collect();
+            self.data.iter().map(|x| x.name.as_ref().and_then(|_| x.site.clone()).map(|s| (s, x.name.clone()))).collect();
         let mut by_site: BTreeMap<(String, Option<String>), Vec<D>> = BTreeMap::new();
         for d in held.values().flatten().filter(|d| !self.called.contains(d)) {
             if let Some(k) = &site_key[*d] {
@@ -4054,7 +4038,7 @@ impl Model {
         }
         // Each twin joins the first class of its site that holds nothing it meets.
         let mut class_of: HashMap<D, (String, Option<String>, usize)> = HashMap::new();
-        for (k, same) in by_site.iter_mut() {
+        for (k, same) in &mut by_site {
             same.sort_unstable();
             same.dedup();
             let mut classes: Vec<Vec<D>> = Vec::new();
@@ -4089,6 +4073,7 @@ impl Model {
             }
         }
         let mut sets: BTreeMap<D, Vec<D>> = BTreeMap::new();
+        #[expect(clippy::needless_collect, reason = "root() changes parent inside the loop")]
         for d in parent.keys().copied().collect::<Vec<_>>() {
             let r = root(&mut parent, d);
             sets.entry(r).or_default().push(d);
@@ -4108,15 +4093,14 @@ impl Model {
             let mut numbers: HashMap<(String, Option<String>, usize), usize> = HashMap::new();
             let mut next = 0;
             for d in same {
-                let n = match twin(d) {
-                    Some(k) => *numbers.entry(k).or_insert_with(|| {
+                let n = if let Some(k) = twin(d) {
+                    *numbers.entry(k).or_insert_with(|| {
                         next += 1;
                         next
-                    }),
-                    None => {
-                        next += 1;
-                        next
-                    }
+                    })
+                } else {
+                    next += 1;
+                    next
                 };
                 numbered.push((d, n));
             }
@@ -4145,7 +4129,7 @@ impl Model {
     /// (Rule 4.1). A loop element is traced to its collection unless it crosses an exchange
     /// in the use case where the creation happened (Rule 4.4).
     #[allow(clippy::too_many_arguments)]
-    fn resolve(&self, dep: D, owner: D, cont: &str, fold: Fold, ctx: &Shown, seen: &mut BTreeSet<D>, out: &mut BTreeSet<D>) {
+    fn resolve(&self, dep: D, owner: D, cont: &str, fold: Fold<'_>, ctx: &Shown, seen: &mut BTreeSet<D>, out: &mut BTreeSet<D>) {
         if dep == owner || !seen.insert(dep) || self.called.contains(&dep) {
             return;
         }
@@ -4336,7 +4320,14 @@ impl Model {
 
     /// The trace with every box shown as `fold` maps it. A box that maps to itself is open
     /// (function level); others are closed into their container (Rule 10).
-    pub fn trace(&self, fold: Fold) -> Trace {
+    ///
+    /// # Panics
+    ///
+    /// If the model's data and exchanges do not refer to each other consistently, which `run`
+    /// ensures.
+    #[expect(clippy::too_many_lines, reason = "the trace's sections share one lineage and one fold")]
+    pub fn trace(&self, fold: Fold<'_>) -> Trace {
+        type Merged = BTreeMap<(String, String, Option<String>, (usize, u32)), (BTreeSet<D>, BTreeSet<D>)>;
         let c = |b: &str| fold(b);
         let (lin, kept) = self.lineage();
         // An actor met inside the walk is listed only when one of its exchanges is kept.
@@ -4354,7 +4345,6 @@ impl Model {
         let mut ctx = Shown::default();
         // One call in the code reached by several callers is one line, holding what each
         // call gave and got (Rule 1.19).
-        type Merged = BTreeMap<(String, String, Option<String>, (usize, u32)), (BTreeSet<D>, BTreeSet<D>)>;
         let mut merged: Merged = BTreeMap::new();
         for (x, _) in self.exchanges.iter().zip(&kept).filter(|(_, k)| **k) {
             let (asker, answerer) = (c(&x.asker), c(&x.answerer));
@@ -4370,7 +4360,7 @@ impl Model {
             }
             let when = x.when.as_ref().map(|w| format!(" when {w}")).unwrap_or_default();
             if let Some(site) = x.site {
-                let e = merged.entry((asker.to_string(), answerer.to_string(), x.when.clone(), site)).or_default();
+                let e = merged.entry((asker.clone(), answerer.clone(), x.when.clone(), site)).or_default();
                 e.0.extend(&x.given);
                 e.1.extend(&x.got);
                 continue;

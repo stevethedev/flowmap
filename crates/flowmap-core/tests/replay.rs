@@ -48,7 +48,7 @@ fn excalidraw_history_replay() {
         ..Options::new(Tier::Two, Level::Function)
     };
     let mut kept = flowmap_core::open_tsgo(&opts).unwrap();
-    let _ = analyze_with(&src, &entries[0], &opts, Some(&mut kept));
+    drop(analyze_with(&src, &entries[0], &opts, Some(&mut kept)));
 
     let mut steps: Vec<PathBuf> = fs::read_dir(dir.join("steps")).unwrap().flatten().map(|e| e.path()).collect();
     steps.sort();
@@ -59,22 +59,19 @@ fn excalidraw_history_replay() {
         for line in fs::read_to_string(step.join("changes.txt")).unwrap().lines() {
             let (kind, path) = line.split_once('\t').unwrap();
             let at = base.join(path);
-            match kind {
-                "D" => {
-                    let r = real(&at);
-                    let _ = fs::remove_file(&at);
-                    if is_source(&r) {
-                        changes.deleted.push(r);
-                    }
+            if kind == "D" {
+                let r = real(&at);
+                drop(fs::remove_file(&at));
+                if is_source(&r) {
+                    changes.deleted.push(r);
                 }
-                _ => {
-                    let existed = at.exists();
-                    fs::create_dir_all(at.parent().unwrap()).unwrap();
-                    fs::copy(step.join("files").join(path), &at).unwrap();
-                    let r = real(&at);
-                    if is_source(&r) {
-                        if existed { changes.changed.push(r) } else { changes.created.push(r) }
-                    }
+            } else {
+                let existed = at.exists();
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::copy(step.join("files").join(path), &at).unwrap();
+                let r = real(&at);
+                if is_source(&r) {
+                    if existed { changes.changed.push(r) } else { changes.created.push(r) }
                 }
             }
         }

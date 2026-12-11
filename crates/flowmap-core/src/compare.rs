@@ -10,6 +10,7 @@
 use crate::view::{self, BoxKind, Exchange, Tree, View, chain};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 /// The exchanges between one asker and one answerer: then, and now.
 type ThenNow<'a> = (Vec<&'a Exchange>, Vec<&'a Exchange>);
@@ -61,7 +62,8 @@ pub struct Comparison {
 }
 
 impl Comparison {
-    pub fn is_empty(&self) -> bool {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.boxes.is_empty() && self.exchanges.is_empty() && self.changed.is_empty() && self.inside.is_empty()
     }
 }
@@ -135,12 +137,11 @@ fn differ(then: &View, now: &View) -> (Vec<BoxChange>, Vec<ExchangeChange>, Vec<
     let mut exchanges = Vec::new();
     for (_, (mut olds, mut news)) in pairs {
         // The same data both ways: unchanged.
-        news.retain(|n| match olds.iter().position(|o| shape(o) == shape(n)) {
-            Some(i) => {
+        news.retain(|n| {
+            olds.iter().position(|o| shape(o) == shape(n)).is_none_or(|i| {
                 olds.remove(i);
                 false
-            }
-            None => true,
+            })
         });
         let mut olds = olds.into_iter();
         for n in news {
@@ -224,18 +225,19 @@ pub fn compare(
 
 /// The comparison as text, a line a change: `+` added, `-` removed, `~` changed, `*` changed
 /// inside.
+#[must_use]
 pub fn summary(c: &Comparison) -> String {
     let set = |ds: &[String]| format!("{{{}}}", ds.join(", "));
     let mut out = String::new();
     for b in &c.boxes {
         let mark = if b.change == Change::Added { '+' } else { '-' };
-        out.push_str(&format!("{mark} box {}\n", b.id));
+        let _ = writeln!(out, "{mark} box {}", b.id);
     }
     for id in &c.changed {
-        out.push_str(&format!("~ box {id}\n"));
+        let _ = writeln!(out, "~ box {id}");
     }
     for id in &c.inside {
-        out.push_str(&format!("* box {id}\n"));
+        let _ = writeln!(out, "* box {id}");
     }
     for x in &c.exchanges {
         let line = match x.change {

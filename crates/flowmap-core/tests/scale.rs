@@ -1,10 +1,10 @@
 //! Scale benchmark on vscode (design: "Benchmarks, tracked on every change"): a cold
-//! Tier 1 analysis of the whole checkout, its time and peak memory. Set FLOWMAP_VSCODE to
+//! Tier 1 analysis of the whole checkout, its time and peak memory. Set `FLOWMAP_VSCODE` to
 //! a checkout (a shallow clone is enough); run in release: `cargo test --release --test scale`.
 //!
 //! Baseline, 2026-12-09, vscode at 2f1e4418 (16,572 files), on a 2-core Linux machine:
 //! about 4.2 s and 2.0 GB peak. The test fails well above that, as a regression guard;
-//! FLOWMAP_SCALE_SECONDS and FLOWMAP_SCALE_MB override the limits.
+//! `FLOWMAP_SCALE_SECONDS` and `FLOWMAP_SCALE_MB` override the limits.
 
 use flowmap_core::{Entry, Level, Options, Tier, analyze};
 use std::path::PathBuf;
@@ -37,13 +37,13 @@ fn vscode_cold_index() {
     let peak = peak_mb();
     eprintln!(
         "vscode cold index: {seconds:.1} s, peak {} MB, {} trace lines",
-        peak.map_or("?".into(), |p| p.to_string()),
+        peak.map_or_else(|| "?".into(), |p| p.to_string()),
         trace.lines.len()
     );
     assert!(!trace.lines.is_empty());
     if !cfg!(debug_assertions) {
         let max_s = limit("FLOWMAP_SCALE_SECONDS", 10);
-        assert!(seconds < max_s as f64, "cold index took {seconds:.1} s (limit {max_s} s)");
+        assert!(started.elapsed() < std::time::Duration::from_secs(max_s), "cold index took {seconds:.1} s (limit {max_s} s)");
     }
     if let Some(p) = peak {
         let max_mb = limit("FLOWMAP_SCALE_MB", 3500);

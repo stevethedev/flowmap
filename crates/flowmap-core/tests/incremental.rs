@@ -1,8 +1,9 @@
 //! A compiler kept between analyses and told what changed gives the same trace as a fresh
-//! one (design: Incremental). Needs sidecar/node_modules, like the Tier 2 fixtures.
+//! one (design: Incremental). Needs `sidecar/node_modules`, like the Tier 2 fixtures.
 
 use flowmap_core::tsgo::{FileChanges, dev_binary};
 use flowmap_core::{Entry, Level, Options, Tier, analyze_model, analyze_with, open_tsgo};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,7 +27,7 @@ fn kept_compiler_matches_a_fresh_one_after_an_edit() {
     // Capitals in the path: on macOS and Windows tsc returns it lowercased, and the kept
     // compiler must still match its paths to the workspace's and to the watcher's.
     let tmp = std::env::temp_dir().join(format!("Flowmap-Incremental-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    drop(fs::remove_dir_all(&tmp));
     copy_dir(&repo.join("fixtures/_stubs"), &tmp.join("fixtures/_stubs"));
     let dir: PathBuf = tmp.join("fixtures/tier2/typed-callback-prop");
     copy_dir(&repo.join("fixtures/tier2/typed-callback-prop"), &dir);
@@ -48,7 +49,7 @@ fn kept_compiler_matches_a_fresh_one_after_an_edit() {
     kept.update(&changes).unwrap();
     let incremental = analyze_with(&src, &entry, &opts, Some(&mut kept)).unwrap().trace_at(Level::Function);
     let fresh = analyze_model(&src, &entry, &opts).unwrap().trace_at(Level::Function);
-    let _ = fs::remove_dir_all(&tmp);
+    drop(fs::remove_dir_all(&tmp));
     assert!(fresh.to_string().contains("App.exportDoc"), "{fresh}");
     assert_eq!(incremental.to_string(), fresh.to_string());
 }
@@ -58,7 +59,7 @@ struct Lcg(u64);
 
 impl Lcg {
     fn below(&mut self, n: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         ((self.0 >> 33) as usize) % n.max(1)
     }
 }
@@ -112,13 +113,14 @@ fn outcome(r: Result<flowmap_core::flow::Model, flowmap_core::AnalyzeError>) -> 
 /// each step the kept compiler's trace must equal a fresh analysis. `FLOWMAP_SEED` replays
 /// one seed; `FLOWMAP_STEPS` sets the number of steps per fixture (default 4).
 #[test]
+#[expect(clippy::too_many_lines, reason = "one seeded sequence of steps, read top to bottom")]
 fn random_edit_sequences_match_a_fresh_analysis() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let tsc = dev_binary(&repo).expect("Tier 2 needs sidecar/node_modules (npm ci --ignore-scripts)");
-    let seed: u64 = std::env::var("FLOWMAP_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(20261209);
+    let seed: u64 = std::env::var("FLOWMAP_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(20_261_209);
     let steps: usize = std::env::var("FLOWMAP_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
     let tmp = std::env::temp_dir().join(format!("flowmap-random-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    drop(fs::remove_dir_all(&tmp));
     copy_dir(&repo.join("fixtures/_stubs"), &tmp.join("fixtures/_stubs"));
     let root = repo.join("fixtures");
     let mut failures = Vec::new();
@@ -128,20 +130,20 @@ fn random_edit_sequences_match_a_fresh_analysis() {
         copy_dir(&from, &dir);
         let src = dir.join("src");
         let entry = Entry::load(&dir.join("entry.json")).unwrap();
-        let catalog = match fs::read_to_string(dir.join("catalog.toml")) {
-            Ok(text) => flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(&text).unwrap()),
-            Err(_) => flowmap_core::catalog::Catalog::builtin(),
-        };
+        let catalog = fs::read_to_string(dir.join("catalog.toml")).map_or_else(
+            |_| flowmap_core::catalog::Catalog::builtin(),
+            |text| flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(&text).unwrap()),
+        );
         let opts = Options {
             tsconfig: Some(dir.join("tsconfig.json")),
             tsc: Some(tsc.clone()),
             catalog,
             ..Options::new(Tier::Two, Level::Function)
         };
-        let mut rng = Lcg(seed ^ (n as u64).wrapping_mul(0x9E3779B97F4A7C15));
+        let mut rng = Lcg(seed ^ (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut kept = open_tsgo(&opts).unwrap();
         // Prime the kept compiler, as the app does on open.
-        let _ = analyze_with(&src, &entry, &opts, Some(&mut kept));
+        drop(analyze_with(&src, &entry, &opts, Some(&mut kept)));
         let entry_file = entry.entry.split('#').next().unwrap_or("").to_string();
         let mut extras: Vec<PathBuf> = Vec::new();
         let mut removed: Option<(PathBuf, String)> = None;
@@ -155,7 +157,7 @@ fn random_edit_sequences_match_a_fresh_analysis() {
                 0 | 1 => {
                     let f = &files[rng.below(files.len())];
                     let mut text = fs::read_to_string(f).unwrap();
-                    text.push_str(&format!("\n// edit {step}\n"));
+                    let _ = write!(text, "\n// edit {step}\n");
                     fs::write(f, text).unwrap();
                     log.push(format!("edit {}", f.file_name().unwrap().to_string_lossy()));
                     changes.changed.push(canon(f));
@@ -219,6 +221,6 @@ fn random_edit_sequences_match_a_fresh_analysis() {
             }
         }
     }
-    let _ = fs::remove_dir_all(&tmp);
+    drop(fs::remove_dir_all(&tmp));
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

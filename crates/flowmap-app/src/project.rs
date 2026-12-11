@@ -7,6 +7,7 @@ use flowmap_core::catalog::Catalog;
 use flowmap_core::flow::Names;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 pub const CONFIG: &str = ".flowmap/use-cases.toml";
@@ -80,10 +81,9 @@ pub enum ProjectError {
 impl std::fmt::Display for ProjectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProjectError::NoConfig => write!(f, "no {CONFIG} in this folder"),
-            ProjectError::Io(e) => write!(f, "{e}"),
-            ProjectError::Config(e) => write!(f, "{e}"),
-            ProjectError::Outside(p) => write!(f, "{CONFIG}: `{p}` is not inside the project"),
+            Self::NoConfig => write!(f, "no {CONFIG} in this folder"),
+            Self::Io(e) | Self::Config(e) => write!(f, "{e}"),
+            Self::Outside(p) => write!(f, "{CONFIG}: `{p}` is not inside the project"),
         }
     }
 }
@@ -118,7 +118,9 @@ pub fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), Project
     }
     let path = root.join(CONFIG);
     let mut text = read_config(&path)?.unwrap_or_default();
-    if !text.is_empty() {
+    if text.is_empty() {
+        let _ = write!(text, "version = {FORMAT}\n\n");
+    } else {
         let existing: toml::Table = toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
         if existing.contains_key(id) {
             return Err(ProjectError::Config(format!("{CONFIG}: `{id}` is already a use case")));
@@ -127,8 +129,6 @@ pub fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), Project
             text.push('\n');
         }
         text.push('\n');
-    } else {
-        text.push_str(&format!("version = {FORMAT}\n\n"));
     }
     text.push_str(table);
     // What is written must still read back.
@@ -162,16 +162,16 @@ fn write_names(names: &BTreeMap<String, Names>) -> String {
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
     let mut out = format!("# Names given to data in Flowmap. Each key is box=local: the datum that box calls that.\nversion = {FORMAT}\n");
     for (case, n) in names.iter().filter(|(_, n)| !n.0.is_empty()) {
-        out.push_str(&format!("\n[{}]\n", q(case)));
+        let _ = write!(out, "\n[{}]\n", q(case));
         for (k, v) in &n.0 {
-            out.push_str(&format!("{} = {}\n", q(k), q(v)));
+            let _ = writeln!(out, "{} = {}", q(k), q(v));
         }
     }
     out
 }
 
 impl Project {
-    pub fn open(root: &Path) -> Result<Project, ProjectError> {
+    pub fn open(root: &Path) -> Result<Self, ProjectError> {
         let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
         let config = root.join(CONFIG);
         let text = read_config(&config)?.ok_or(ProjectError::NoConfig)?;
@@ -198,8 +198,8 @@ impl Project {
             Some(t) => read_names(&t)?,
             None => BTreeMap::new(),
         };
-        let name = root.file_name().map_or("project".into(), |n| n.to_string_lossy().into_owned());
-        let p = Project { root, name, cases, catalog, names };
+        let name = root.file_name().map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
+        let p = Self { root, name, cases, catalog, names };
         for c in p.cases.values() {
             p.inside(&c.source)?;
             if let Some(t) = &c.tsconfig {
@@ -259,7 +259,7 @@ mod tests {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("flowmap-app-test-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join(CONFIG), config).unwrap();
@@ -275,11 +275,11 @@ mod tests {
         assert!(p.inside("src").is_ok());
         assert!(p.inside("../etc").is_err());
         assert!(p.inside("/etc").is_err());
-        let _ = std::fs::remove_dir_all(dir);
+        drop(std::fs::remove_dir_all(dir));
 
         let (dir, p) = project("[x]\nsource = \"..\"\nentry = \"a.ts#f\"\nactor = \"Host\"\n");
         assert!(matches!(p, Err(ProjectError::Outside(_))));
-        let _ = std::fs::remove_dir_all(dir);
+        drop(std::fs::remove_dir_all(dir));
     }
 
     #[test]
@@ -287,7 +287,7 @@ mod tests {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("flowmap-app-append-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let table = "[stage]\nsource = \"src\"\nentry = \"a.ts#S.handle\"\nactor = \"Queue\"\n";
         append_use_case(&dir, "stage", table).unwrap();
@@ -298,7 +298,7 @@ mod tests {
         append_use_case(&dir, "route", more).unwrap();
         assert_eq!(Project::open(&dir).unwrap().cases.len(), 2);
         assert!(append_use_case(&dir, "route", more).is_err());
-        let _ = std::fs::remove_dir_all(dir);
+        drop(std::fs::remove_dir_all(dir));
     }
 
     #[test]
@@ -318,7 +318,7 @@ mod tests {
         // A name the trace cannot hold is refused when read.
         std::fs::write(dir.join(NAMES), "[save]\n\"a#f=x\" = \"two words\"\n").unwrap();
         assert!(matches!(Project::open(&dir), Err(ProjectError::Config(_))));
-        let _ = std::fs::remove_dir_all(dir);
+        drop(std::fs::remove_dir_all(dir));
     }
 
     #[test]
@@ -326,9 +326,9 @@ mod tests {
         let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
         let (dir, p) = project(&format!("version = 1\n{case}"));
         assert_eq!(p.unwrap().cases.len(), 1);
-        let _ = std::fs::remove_dir_all(dir);
+        drop(std::fs::remove_dir_all(dir));
         let (dir, p) = project(&format!("version = 2\n{case}"));
         assert!(matches!(p, Err(ProjectError::Config(e)) if e.contains("newer")));
-        let _ = std::fs::remove_dir_all(dir);
+        drop(std::fs::remove_dir_all(dir));
     }
 }

@@ -39,7 +39,11 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn load(path: &Path) -> Result<Entry, AnalyzeError> {
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `path` cannot be read, and `AnalyzeError::BadEntry` when it is not
+    /// an entry.
+    pub fn load(path: &Path) -> Result<Self, AnalyzeError> {
         let text = std::fs::read_to_string(path).map_err(|e| AnalyzeError::Io(path.into(), e))?;
         serde_json::from_str(&text).map_err(|e| AnalyzeError::BadEntry(path.into(), e.to_string()))
     }
@@ -54,21 +58,23 @@ pub enum Level {
 }
 
 impl Level {
-    pub fn parse(s: &str) -> Option<Level> {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "fn" | "function" => Level::Function,
-            "file" => Level::File,
-            "folder" => Level::Folder,
+            "fn" | "function" => Self::Function,
+            "file" => Self::File,
+            "folder" => Self::Folder,
             _ => return None,
         })
     }
 
     /// The suffix of this level's golden file: `expected.trace`, `expected.level-file.trace`.
-    pub fn golden_name(self) -> &'static str {
+    #[must_use]
+    pub const fn golden_name(self) -> &'static str {
         match self {
-            Level::Function => "expected.trace",
-            Level::File => "expected.level-file.trace",
-            Level::Folder => "expected.level-folder.trace",
+            Self::Function => "expected.trace",
+            Self::File => "expected.level-file.trace",
+            Self::Folder => "expected.level-folder.trace",
         }
     }
 }
@@ -89,8 +95,9 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn new(tier: Tier, level: Level) -> Options {
-        Options { tier, level, tsconfig: None, tsc: None, catalog: catalog::Catalog::builtin(), names: flow::Names::default() }
+    #[must_use]
+    pub fn new(tier: Tier, level: Level) -> Self {
+        Self { tier, level, tsconfig: None, tsc: None, catalog: catalog::Catalog::builtin(), names: flow::Names::default() }
     }
 }
 
@@ -111,14 +118,14 @@ pub enum AnalyzeError {
 impl fmt::Display for AnalyzeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AnalyzeError::Io(p, e) => write!(f, "{}: {e}", p.display()),
-            AnalyzeError::BadEntry(p, e) => write!(f, "{}: bad entry.json: {e}", p.display()),
-            AnalyzeError::EntryNotFound(e) => write!(f, "entry `{e}` not found"),
-            AnalyzeError::SiteNotFound(s) => {
+            Self::Io(p, e) => write!(f, "{}: {e}", p.display()),
+            Self::BadEntry(p, e) => write!(f, "{}: bad entry.json: {e}", p.display()),
+            Self::EntryNotFound(e) => write!(f, "entry `{e}` not found"),
+            Self::SiteNotFound(s) => {
                 write!(f, "no handler at site `{s}`: has the code moved?")
             }
-            AnalyzeError::NotImplemented(stage) => write!(f, "not implemented yet: {stage}"),
-            AnalyzeError::Tier2(e) => write!(f, "Tier 2 unavailable: {e}"),
+            Self::NotImplemented(stage) => write!(f, "not implemented yet: {stage}"),
+            Self::Tier2(e) => write!(f, "Tier 2 unavailable: {e}"),
         }
     }
 }
@@ -130,20 +137,34 @@ impl std::error::Error for AnalyzeError {}
 /// Pipeline (design doc, "Analysis pipeline"): per-file oxc facts, sidecar resolution
 /// (Tier 2 only), framework rules, function summaries, use-case slicing, then exchanges,
 /// identity, annotations and balance. Each stage lands with the fixtures that test it.
+///
+/// # Errors
+///
+/// As `analyze_model`.
 pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, AnalyzeError> {
     Ok(analyze_model(src, entry, opts)?.trace_at(opts.level))
 }
 
 /// Runs the analysis once; the model writes the trace for any set of open boxes.
+///
+/// # Errors
+///
+/// As `analyze_with`.
 pub fn analyze_model(src: &Path, entry: &Entry, opts: &Options) -> Result<flow::Model, AnalyzeError> {
     analyze_with(src, entry, opts, None)
 }
 
-/// One use case of sources already read, such as the code at an earlier commit (design:
-/// Comparing commits), at Tier 1 whatever `opts.tier` says: no compiler reads them.
-/// `root` names the folder they are read as being in.
-pub fn analyze_sources(sources: &workspace::Sources, root: &Path, entry: &Entry, opts: &Options) -> Result<flow::Model, AnalyzeError> {
-    let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| Default::default()).collect();
+/// One use case of sources already read, such as the code at an earlier commit (design: Comparing commits).
+///
+/// Always Tier 1, whatever `opts.tier` says: no compiler reads them. `root` names the folder they are
+/// read as being in.
+///
+/// # Errors
+///
+/// `AnalyzeError::EntryNotFound` or `AnalyzeError::SiteNotFound` when the entry is not in
+/// the sources.
+pub fn analyze_sources(sources: &Sources, root: &Path, entry: &Entry, opts: &Options) -> Result<flow::Model, AnalyzeError> {
+    let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
     let mut broken = Vec::new();
     let programs = workspace::parse(sources, &allocs, &mut broken);
     let ws = workspace::Workspace::index(sources, &programs, &opts.catalog);
@@ -154,15 +175,20 @@ pub fn analyze_sources(sources: &workspace::Sources, root: &Path, entry: &Entry,
 }
 
 /// Opens the Tier 2 compiler for `opts`, to keep between analyses (`analyze_with`).
+///
+/// # Errors
+///
+/// `AnalyzeError::Tier2` when `opts` names no compiler or tsconfig, or the compiler does not
+/// open the project, and `AnalyzeError::Io` when the tsconfig cannot be found.
 pub fn open_tsgo(opts: &Options) -> Result<tsgo::Tsgo, AnalyzeError> {
-    let tsc = opts.tsc.as_deref().ok_or(AnalyzeError::Tier2("no tsc binary".into()))?;
-    let cfg = opts.tsconfig.as_deref().ok_or(AnalyzeError::Tier2("no tsconfig".into()))?;
+    let tsc = opts.tsc.as_deref().ok_or_else(|| AnalyzeError::Tier2("no tsc binary".into()))?;
+    let cfg = opts.tsconfig.as_deref().ok_or_else(|| AnalyzeError::Tier2("no tsconfig".into()))?;
     let cfg = std::fs::canonicalize(cfg).map_err(|e| AnalyzeError::Io(cfg.into(), e))?;
     tsgo::Tsgo::open(tsc, &cfg).map_err(|e| AnalyzeError::Tier2(e.to_string()))
 }
 
 /// Files, syntax errors, import resolution and stage times, for the diagnostics panel.
-fn diagnose(ws: &workspace::Workspace, broken: Vec<diagnostics::Broken>, stages: Vec<diagnostics::Stage>) -> diagnostics::Diagnostics {
+fn diagnose(ws: &workspace::Workspace<'_>, broken: Vec<diagnostics::Broken>, stages: Vec<diagnostics::Stage>) -> diagnostics::Diagnostics {
     let mut d = diagnostics::Diagnostics { files: u32::try_from(ws.files.len()).unwrap_or(u32::MAX), broken, stages, ..Default::default() };
     let mut packages = std::collections::BTreeSet::new();
     for f in &ws.files {
@@ -195,15 +221,25 @@ fn diagnose(ws: &workspace::Workspace, broken: Vec<diagnostics::Broken>, stages:
     d
 }
 
-/// Like `analyze_model`, with a compiler kept from an earlier analysis at Tier 2: the app
-/// updates it with the files that changed instead of starting it again. Its result must
-/// equal a fresh analysis (design: Incremental).
+/// Like `analyze_model`, with a compiler kept from an earlier analysis at Tier 2.
+///
+/// The app updates it with the files that changed instead of starting it again. Its result must equal a
+/// fresh analysis (design: Incremental).
+///
+/// # Errors
+///
+/// `AnalyzeError::Io` when `src` cannot be read, `AnalyzeError::Tier2` when the compiler
+/// cannot be opened or fails, and the entry errors of `flow::run`.
 pub fn analyze_with(src: &Path, entry: &Entry, opts: &Options, kept: Option<&mut tsgo::Tsgo>) -> Result<flow::Model, AnalyzeError> {
     stages(src, entry, opts, kept).0
 }
 
 /// Like `analyze_with`, with the compiler in `slot`; at Tier 2 with an empty slot, the
 /// compiler this run starts is left in it for the next run.
+///
+/// # Errors
+///
+/// As `analyze_with`.
 pub fn analyze_keeping(src: &Path, entry: &Entry, opts: &Options, slot: &mut Option<tsgo::Tsgo>) -> Result<flow::Model, AnalyzeError> {
     let (model, opened) = stages(src, entry, opts, slot.as_mut());
     if opened.is_some() {
@@ -212,23 +248,33 @@ pub fn analyze_keeping(src: &Path, entry: &Entry, opts: &Options, slot: &mut Opt
     model
 }
 
-/// Several use cases of one folder at Tier 1, for the system view (design: System view):
-/// the folder is loaded, parsed and indexed once, and each entry walked on its own. Each result is what `analyze_model` gives for that entry with those names.
+/// Several use cases of one folder at Tier 1, for the system view (design: System view).
+///
+/// The folder is loaded, parsed and indexed once, and each entry walked on its own. Each result is what
+/// `analyze_model` gives for that entry with those names.
+///
+/// # Errors
+///
+/// `AnalyzeError::Io` when `src` cannot be read; each entry's own result carries its errors.
+///
+/// # Panics
+///
+/// If a walk thread panics.
 pub fn analyze_many(
     src: &Path,
     cases: &[(Entry, flow::Names)],
     catalog: &catalog::Catalog,
 ) -> Result<Vec<Result<flow::Model, AnalyzeError>>, AnalyzeError> {
-    let sources = workspace::Sources::load(src)?;
+    let sources = Sources::load(src)?;
     let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
     // The parsed code cannot be shared across threads, so each thread parses its own copy
     // of the shared text and walks its share of the cases: a parse costs less than a walk
     // when there are many. At most four copies, to bound memory.
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(cases.len().div_ceil(8)).max(1);
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(4).min(cases.len().div_ceil(8)).max(1);
     // Use cases that are sites of one entry and actor (a worker's stage events) share one
     // setup: a job is one such group, or one use case on its own.
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut by_entry: std::collections::HashMap<(&str, &str), usize> = Default::default();
+    let mut by_entry: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
     for (i, (e, _)) in cases.iter().enumerate() {
         if e.site.is_some() && e.event.is_none() {
             let g = *by_entry.entry((e.entry.as_str(), e.actor.as_str())).or_insert_with(|| {
@@ -241,7 +287,7 @@ pub fn analyze_many(
         }
     }
     let walk_share = |share: &[&Vec<usize>]| {
-        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| Default::default()).collect();
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
         let mut broken = Vec::new();
         let programs = workspace::parse(&sources, &allocs, &mut broken);
         let ws = workspace::Workspace::index(&sources, &programs, catalog);
@@ -304,7 +350,7 @@ fn stages(
     // FLOWMAP_TIMING=1 prints how long each stage took, to stderr; the diagnostics keep it.
     let timing = std::env::var_os("FLOWMAP_TIMING").is_some();
     let mut t = std::time::Instant::now();
-    let laps: std::cell::RefCell<Vec<diagnostics::Stage>> = Default::default();
+    let laps: std::cell::RefCell<Vec<diagnostics::Stage>> = std::cell::RefCell::default();
     let mut lap = |stage: &str| {
         let ms = t.elapsed().as_millis();
         if timing {
@@ -317,12 +363,12 @@ fn stages(
     // the sources load and parse.
     std::thread::scope(|scope| {
         let opening = (opts.tier == Tier::Two && kept.is_none()).then(|| scope.spawn(|| open_tsgo(opts)));
-        let sources = match workspace::Sources::load(src) {
+        let sources = match Sources::load(src) {
             Ok(s) => s,
             Err(e) => return (Err(e), opening.and_then(|h| h.join().ok()?.ok())),
         };
         lap("load");
-        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| Default::default()).collect();
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
         let mut broken = Vec::new();
         let programs = workspace::parse(&sources, &allocs, &mut broken);
         lap("parse");

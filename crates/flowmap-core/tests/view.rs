@@ -14,8 +14,7 @@ fn views_of_a_fixture() {
     let tree = Tree::from_trace(&model.trace_at(Level::Function), "demo");
 
     let closed = view(&model, &tree, &BTreeSet::new());
-    let tops: Vec<_> = closed.boxes.iter().map(|b| (b.id.as_str(), b.kind)).collect();
-    assert!(tops.contains(&(".", BoxKind::System)));
+    assert!(closed.boxes.iter().any(|b| b.id == "." && b.kind == BoxKind::System));
     assert!(closed.boxes.iter().all(|b| b.parent.is_none()));
     assert!(closed.exchanges.iter().all(|x| x.asker.starts_with("actor:") && x.answerer == "."));
 

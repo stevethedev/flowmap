@@ -1,6 +1,7 @@
-//! The system view (design: System view): every use case of a project as one box, and the
-//! actors they share. A table that one use case writes and another reads, or a service two
-//! use cases call, is where the use cases meet.
+//! The system view (design: System view): every use case of a project as one box, and the actors they share.
+//!
+//! A table that one use case writes and another reads, or a service two use cases call, is where the use
+//! cases meet.
 //!
 //! Each use case is analyzed on its own; the view joins what each exchanged with actors.
 //! A Prisma model is its own actor, `Database: enrichmentReview`, so the tables show which
@@ -11,6 +12,7 @@ use crate::view::{BoxKind, Exchange, View, VisibleBox};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One use case's part of the system view.
+#[derive(Debug)]
 pub struct Case {
     pub id: String,
     pub title: String,
@@ -18,6 +20,7 @@ pub struct Case {
 }
 
 /// The box id of a use case in the system view.
+#[must_use]
 pub fn case_box(id: &str) -> String {
     format!("case:{id}")
 }
@@ -60,6 +63,7 @@ fn join_queues(cases: &[Case]) -> BTreeMap<String, String> {
     out
 }
 
+#[must_use]
 pub fn system(cases: &[Case]) -> View {
     let queues = join_queues(cases);
     let mut actors: BTreeSet<String> = BTreeSet::new();
@@ -134,8 +138,8 @@ mod tests {
                 ("Queue", false) => Some("hubspot-delivery".into()),
                 _ => None,
             },
-            given: given.iter().map(|s| s.to_string()).collect(),
-            got: got.iter().map(|s| s.to_string()).collect(),
+            given: given.iter().map(ToString::to_string).collect(),
+            got: got.iter().map(ToString::to_string).collect(),
         }
     }
 

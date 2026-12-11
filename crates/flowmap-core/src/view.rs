@@ -109,8 +109,13 @@ fn boxes_of(fact: &str, kind: Kind) -> Vec<&str> {
 
 impl Tree {
     /// `system` labels the system box, usually the analyzed folder's name.
-    pub fn from_trace(trace: &Trace, system: &str) -> Tree {
-        let mut t = Tree { nodes: BTreeMap::new() };
+    ///
+    /// # Panics
+    ///
+    /// If a box's parent is not in the tree, which building it from `trace` rules out.
+    #[must_use]
+    pub fn from_trace(trace: &Trace, system: &str) -> Self {
+        let mut t = Self { nodes: BTreeMap::new() };
         t.add(SYSTEM, system);
         for l in &trace.lines {
             for b in boxes_of(&l.fact, l.kind) {
@@ -120,10 +125,10 @@ impl Tree {
         let functions: Vec<String> = t.nodes.values().filter(|n| n.kind == BoxKind::Function).map(|n| n.id.clone()).collect();
         for f in functions {
             let mut p = t.nodes[&f].parent.clone();
-            while let Some(id) = p {
+            while let Some(id) = p.take() {
                 let n = t.nodes.get_mut(&id).expect("parent exists");
                 n.functions += 1;
-                p = n.parent.clone();
+                p.clone_from(&n.parent);
             }
         }
         t
@@ -174,6 +179,7 @@ impl Tree {
 
     /// The box that shows `b` when `open` are the open boxes: `b` itself if every container
     /// above it is open, else the outermost closed one.
+    #[must_use]
     pub fn fold(b: &str, open: &BTreeSet<String>) -> String {
         let c = chain(b);
         let mut cur = &c[0];
@@ -347,10 +353,10 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
     }
     // Every box of the tree whose container is open shows, with or without lines.
     for n in tree.nodes.values() {
-        let shown = match &n.parent {
-            None => n.kind != BoxKind::Actor || visible.contains(&n.id),
-            Some(p) => open.contains(p) && Tree::fold(p, open) == *p,
-        };
+        let shown = n
+            .parent
+            .as_ref()
+            .map_or_else(|| n.kind != BoxKind::Actor || visible.contains(&n.id), |p| open.contains(p) && Tree::fold(p, open) == *p);
         if !shown {
             continue;
         }
@@ -403,9 +409,11 @@ impl Tree {
     }
 }
 
-/// Boxes and data whose name holds `query`, ignoring case, best first: a whole-name match,
-/// then a name that starts with it, then one that holds it, then a match in the box's path
-/// or in a name the code gives a datum. At most `limit`.
+/// Boxes and data whose name holds `query`, ignoring case, best first; at most `limit`.
+///
+/// First a whole-name match, then a name that starts with it, then one that holds it, then a match in
+/// the box's path or in a name the code gives a datum.
+#[must_use]
 pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -475,15 +483,14 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
     let locals: BTreeMap<&str, &Vec<(String, String)>> = v.names.iter().map(|n| (n.datum.as_str(), &n.locals)).collect();
     for (d, b) in home {
         let bare = d.split('#').next().unwrap_or(d);
-        let label_of = |b: &str| tree.nodes.get(b).map_or(b.to_string(), |n| n.label.clone());
-        let (score, detail) = match rank(bare).or_else(|| rank(d)) {
-            Some(s) => (s, format!("in {}", label_of(b))),
-            None => {
-                let Some((lb, ln)) = locals.get(d).into_iter().flat_map(|ls| ls.iter()).find(|(_, n)| n.to_lowercase().contains(&q)) else {
-                    continue;
-                };
-                (3, format!("{ln} in {}", label_of(lb)))
-            }
+        let label_of = |b: &str| tree.nodes.get(b).map_or_else(|| b.to_string(), |n| n.label.clone());
+        let (score, detail) = if let Some(s) = rank(bare).or_else(|| rank(d)) {
+            (s, format!("in {}", label_of(b)))
+        } else {
+            let Some((lb, ln)) = locals.get(d).into_iter().flat_map(|ls| ls.iter()).find(|(_, n)| n.to_lowercase().contains(&q)) else {
+                continue;
+            };
+            (3, format!("{ln} in {}", label_of(lb)))
         };
         hits.push((score, Hit { kind: HitKind::Datum, box_id: b.to_string(), label: d.to_string(), detail, datum: Some(d.to_string()) }));
     }
@@ -501,6 +508,7 @@ pub struct Path {
     pub downstream: BTreeSet<String>,
 }
 
+#[must_use]
 pub fn path(v: &View, datum: &str) -> Path {
     let mut down: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut up: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();

@@ -1,5 +1,5 @@
 //! Personal view state (design: Persistence): which project was open last, and per use
-//! case the open boxes, camera and selection. One SQLite file in the app's data folder;
+//! case the open boxes, camera and selection. One `SQLite` file in the app's data folder;
 //! nothing here is shared or committed, and deleting it loses only where you were.
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// What the webview restores for a use case. Camera and selection are the webview's own
 /// presentation state, kept as it sent them.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, ts_rs::TS)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 pub struct SavedView {
     pub open: Vec<String>,
     /// `{ x, y, zoom }` as JSON, if a camera was saved.
@@ -49,20 +49,20 @@ fn now() -> i64 {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> rusqlite::Result<Store> {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            drop(std::fs::create_dir_all(dir));
         }
         let db = Connection::open(path)?;
         db.execute_batch(SCHEMA)?;
-        Ok(Store { db })
+        Ok(Self { db })
     }
 
     #[cfg(test)]
-    fn memory() -> Store {
+    fn memory() -> Self {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        Store { db }
+        Self { db }
     }
 
     /// Records that `root` was opened now, keeping its last use case.

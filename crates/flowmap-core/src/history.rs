@@ -1,7 +1,7 @@
-//! Earlier commits of the repository a folder is in, read as data (design: Comparing
-//! commits). Only objects are read: no hook, filter, credential helper or other program the
-//! repository's configuration names ever runs, and configuration outside the repository is
-//! not read.
+//! Earlier commits of the repository a folder is in, read as data (design: Comparing commits).
+//!
+//! Only objects are read: no hook, filter, credential helper or other program the repository's
+//! configuration names ever runs, and configuration outside the repository is not read.
 
 use crate::workspace::{MAX_FILE_BYTES, Sources, is_kept};
 use serde::Serialize;
@@ -42,7 +42,7 @@ fn open(folder: &Path) -> Result<(gix::Repository, String), HistoryError> {
     let opts = gix::open::Options::isolated();
     let repo = gix::ThreadSafeRepository::discover_opts(
         &folder,
-        Default::default(),
+        gix::discover::upwards::Options::default(),
         gix::sec::trust::Mapping { full: opts.clone(), reduced: opts },
     )
     .map_err(|_| HistoryError(format!("{} is not in a git repository", folder.display())))?
@@ -54,6 +54,10 @@ fn open(folder: &Path) -> Result<(gix::Repository, String), HistoryError> {
 }
 
 /// Up to `limit` commits before the one checked out, newest first, following first parents.
+///
+/// # Errors
+///
+/// When `folder` is not in a git repository, or its history cannot be read.
 pub fn commits(folder: &Path, limit: usize) -> Result<Vec<Commit>, HistoryError> {
     let (repo, _) = open(folder)?;
     let head = repo.head_commit().map_err(err)?;
@@ -69,7 +73,7 @@ pub fn commits(folder: &Path, limit: usize) -> Result<Vec<Commit>, HistoryError>
             id,
             title: msg.title.to_string().trim().to_string(),
             author: sig.name.to_string(),
-            time: sig.time().map(|t| t.seconds).unwrap_or(0),
+            time: sig.time().map_or(0, |t| t.seconds),
         });
     }
     Ok(out)
@@ -77,6 +81,10 @@ pub fn commits(folder: &Path, limit: usize) -> Result<Vec<Commit>, HistoryError>
 
 /// The sources of `folder` as they were at commit `rev` (an id, or a name such as
 /// `HEAD~3`), with the same files the folder walk keeps; links are skipped.
+///
+/// # Errors
+///
+/// When `folder` is not in a git repository, `rev` names no commit, or a file cannot be read.
 pub fn sources_at(folder: &Path, rev: &str) -> Result<Sources, HistoryError> {
     let (repo, prefix) = open(folder)?;
     let commit = repo

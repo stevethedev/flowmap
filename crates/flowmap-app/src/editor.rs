@@ -3,6 +3,7 @@
 //! folder, checked again here; the webview names boxes, never paths. The editor is reached
 //! by its URL scheme, handed to the system's opener as one argument, never through a shell.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,15 +28,15 @@ pub fn inside(src: &Path, rel: &str) -> Result<PathBuf, String> {
     }
     let base = src.canonicalize().map_err(|e| e.to_string())?;
     let joined = base.join(rel);
-    let real = joined.canonicalize().map_err(|e| format!("{rel}: {e}"))?;
+    let canonical = joined.canonicalize().map_err(|e| format!("{rel}: {e}"))?;
     // Canonical and as joined are the same only when no part of it is a link.
-    if real != joined || !real.starts_with(&base) {
+    if canonical != joined || !canonical.starts_with(&base) {
         return Err(format!("{rel} is reached through a link"));
     }
-    if !std::fs::symlink_metadata(&real).map_err(|e| e.to_string())?.is_file() {
+    if !std::fs::symlink_metadata(&canonical).map_err(|e| e.to_string())?.is_file() {
         return Err(format!("{rel} is not a file"));
     }
-    Ok(real)
+    Ok(canonical)
 }
 
 /// Bytes outside the unreserved set, and `/` in a query value, as `%XX`.
@@ -46,7 +47,7 @@ fn encode(s: &str, keep_slash: bool) -> String {
         if keep {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -106,7 +107,7 @@ mod tests {
     #[test]
     fn only_files_inside_and_never_through_a_link() {
         let tmp = std::env::temp_dir().join(format!("flowmap-editor-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(std::fs::remove_dir_all(&tmp));
         std::fs::create_dir_all(tmp.join("src/a")).unwrap();
         std::fs::write(tmp.join("src/a/x.ts"), "x").unwrap();
         std::fs::write(tmp.join("secret.ts"), "s").unwrap();
@@ -120,6 +121,6 @@ mod tests {
             std::os::unix::fs::symlink(tmp.join("secret.ts"), src.join("link.ts")).unwrap();
             assert!(inside(&src, "link.ts").is_err());
         }
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(std::fs::remove_dir_all(&tmp));
     }
 }

@@ -48,7 +48,7 @@ fn what_was_added_changed_and_is_gone() {
 fn an_earlier_commit_reads_as_that_code() {
     // A repository made here: the fixture's two versions as two commits.
     let tmp = std::env::temp_dir().join(format!("flowmap-history-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
     let src = tmp.join("src");
     std::fs::create_dir_all(&src).unwrap();
     let git = |args: &[&str]| {
@@ -57,8 +57,7 @@ fn an_earlier_commit_reads_as_that_code() {
             .args(args)
             .current_dir(&tmp)
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|o| o.status.success())
     };
     if !git(&["init", "-q"]) {
         eprintln!("no git: skipped");
@@ -88,7 +87,7 @@ fn an_earlier_commit_reads_as_that_code() {
     let (then, _) = model(&dir().join("then"));
     assert_eq!(at.trace_at(Level::Function).to_string(), then.trace_at(Level::Function).to_string());
     assert!(flowmap_core::history::sources_at(&src, "0123456789abcdef").is_err());
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
 }
 
 #[test]

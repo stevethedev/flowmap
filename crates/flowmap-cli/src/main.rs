@@ -46,6 +46,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one match arm per subcommand, each reading its own flags")]
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     match cmd.as_str() {
@@ -142,20 +143,17 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let opts = Options { catalog, ..Options::new(tier, Level::Function) };
             let loaded: Vec<(Entry, flowmap_core::flow::Names)> = entries
                 .iter()
-                .map(|p| Entry::load(p).map(|e| (e, Default::default())).map_err(|e| e.to_string()))
+                .map(|p| Entry::load(p).map(|e| (e, flowmap_core::flow::Names::default())).map_err(|e| e.to_string()))
                 .collect::<Result<_, _>>()?;
             let models = flowmap_core::analyze_many(&src, &loaded, &opts.catalog).map_err(|e| e.to_string())?;
             let mut cases = Vec::new();
             for (path, model) in entries.iter().zip(models) {
                 let model = model.map_err(|e| format!("{}: {e}", path.display()))?;
-                let id = path.file_stem().map_or("case".into(), |s| s.to_string_lossy().into_owned());
+                let id = path.file_stem().map_or_else(|| "case".into(), |s| s.to_string_lossy().into_owned());
                 cases.push(flowmap_core::system::Case { title: id.clone(), id, touches: model.touches() });
             }
             let v = flowmap_core::system::system(&cases);
-            let set = |xs: &[String]| match xs.is_empty() {
-                true => "∅".to_string(),
-                false => format!("{{{}}}", xs.join(", ")),
-            };
+            let set = |xs: &[String]| if xs.is_empty() { "∅".to_string() } else { format!("{{{}}}", xs.join(", ")) };
             for x in &v.exchanges {
                 println!("{} -> {} : {} -> {}", x.asker, x.answerer, set(&x.given), set(&x.got));
             }
@@ -230,7 +228,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             if open.is_some() || format.is_some() {
                 let open = open.unwrap_or_default();
                 let model = flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
-                let name = src.file_name().map_or("system".into(), |n| n.to_string_lossy());
+                let name = src.file_name().map_or_else(|| "system".into(), |n| n.to_string_lossy());
                 let tree = flowmap_core::view::Tree::from_trace(&model.trace_at(Level::Function), &name);
                 if let Some(q) = search {
                     let hits = flowmap_core::view::search(&model, &tree, &q, 30);
@@ -245,7 +243,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 match format.as_deref() {
                     Some("mermaid") => print!("{}", flowmap_core::export::mermaid(&v)),
                     Some("markdown") => {
-                        print!("{}", flowmap_core::export::markdown(&v, &entry.entry))
+                        print!("{}", flowmap_core::export::markdown(&v, &entry.entry));
                     }
                     _ => println!("{}", flowmap_core::export::json(&v)),
                 }

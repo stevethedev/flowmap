@@ -39,8 +39,8 @@ fn check(trace: &Trace, checks: &[&str]) -> Vec<String> {
             "starts" => facts.iter().any(|f| f.starts_with(arg)),
             "no-line" => !facts.iter().any(|f| f == arg),
             "edge" => {
-                let (from, to) = arg.split_once(" -> ").expect("edge <from> -> <to>");
-                facts.iter().any(|f| f.starts_with("exchange ") && boxes(f) == [from, to])
+                let edge: [&str; 2] = arg.split_once(" -> ").expect("edge <from> -> <to>").into();
+                facts.iter().any(|f| f.starts_with("exchange ") && boxes(f) == edge)
             }
             "forbid" => {
                 let hits: Vec<&String> = facts.iter().filter(|f| boxes(f).iter().any(|b| b.contains(arg))).collect();
@@ -136,14 +136,14 @@ fn excalidraw_with_a_kept_compiler() {
     flowmap_core::analyze_with(&src, &entry, &opts, Some(&mut kept)).unwrap();
     let started = std::time::Instant::now();
     let changes =
-        flowmap_core::tsgo::FileChanges { changed: vec![std::fs::canonicalize(src.join("data/index.ts")).unwrap()], ..Default::default() };
+        flowmap_core::tsgo::FileChanges { changed: vec![fs::canonicalize(src.join("data/index.ts")).unwrap()], ..Default::default() };
     kept.update(&changes).unwrap();
     let again = flowmap_core::analyze_with(&src, &entry, &opts, Some(&mut kept)).unwrap().trace_at(Level::Function);
     eprintln!("re-analysis with a kept compiler: {} ms", started.elapsed().as_millis());
     assert_eq!(again.to_string(), fresh.to_string());
 }
 
-/// hono's `app.fetch` (spec: Acceptance: hono app.fetch). Set FLOWMAP_HONO to a checkout of
+/// hono's `app.fetch` (spec: Acceptance: hono app.fetch). Set `FLOWMAP_HONO` to a checkout of
 /// hono at f2d1868 with its dependencies installed.
 #[test]
 fn hono_fetch() {
@@ -170,7 +170,7 @@ fn hono_fetch() {
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
 
-/// express's `res.json` (spec: Acceptance: express res.json). Set FLOWMAP_EXPRESS to a
+/// express's `res.json` (spec: Acceptance: express res.json). Set `FLOWMAP_EXPRESS` to a
 /// checkout of express at 43fca52. Plain JavaScript: Tier 1 only.
 #[test]
 fn express_res_json() {
@@ -192,7 +192,7 @@ fn express_res_json() {
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
 
-/// cal.com's `reserveSlot` (spec: Acceptance: cal.com reserveSlot). Set FLOWMAP_CALCOM to a
+/// cal.com's `reserveSlot` (spec: Acceptance: cal.com reserveSlot). Set `FLOWMAP_CALCOM` to a
 /// checkout of cal.com at ae027bb. Tier 1, from the repository root, with the fixture's
 /// catalog.toml as the project's own.
 #[test]

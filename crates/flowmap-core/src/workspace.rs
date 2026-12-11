@@ -3,7 +3,12 @@
 
 use crate::catalog::Catalog;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::*;
+use oxc_ast::ast::{
+    ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern, CallExpression, Class,
+    ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameters, Function, ImportDeclarationSpecifier,
+    MethodDefinitionKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement, TSInterfaceBody, TSType, TSTypeAnnotation,
+    TSTypeName, VariableDeclaration, VariableDeclarationKind,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -16,6 +21,7 @@ use crate::AnalyzeError;
 pub const MAX_FILE_BYTES: u64 = 1 << 20;
 
 /// Source text of every file, loaded before parsing so the ASTs can borrow it.
+#[derive(Debug)]
 pub struct Sources {
     pub rels: Vec<String>,
     pub paths: Vec<PathBuf>,
@@ -77,7 +83,10 @@ fn package_entries(json: &serde_json::Value) -> Vec<String> {
 }
 
 impl Sources {
-    pub fn load(root: &Path) -> Result<Sources, AnalyzeError> {
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `root` or a file under it cannot be read.
+    pub fn load(root: &Path) -> Result<Self, AnalyzeError> {
         let mut paths = Vec::new();
         let mut manifests = Vec::new();
         collect(root, &mut paths, &mut manifests)?;
@@ -102,13 +111,14 @@ impl Sources {
             let text = std::fs::read_to_string(&p).map_err(|e| AnalyzeError::Io(p.clone(), e))?;
             files.push((rel(&p), text));
         }
-        Ok(Sources::from_files(root, files))
+        Ok(Self::from_files(root, files))
     }
 
     /// Sources from files already read, by path relative to `root` with `/` between names:
     /// the code at an earlier commit (design: Comparing commits). Only the files the folder
     /// walk would keep are kept: sources, and `package.json` for workspace packages.
-    pub fn from_files(root: &Path, mut files: Vec<(String, String)>) -> Sources {
+    #[must_use]
+    pub fn from_files(root: &Path, mut files: Vec<(String, String)>) -> Self {
         files.sort();
         let mut packages = Vec::new();
         let mut entries = HashMap::new();
@@ -135,7 +145,7 @@ impl Sources {
             rels.push(rel);
             texts.push(text);
         }
-        Sources { rels, paths, texts, entries, packages }
+        Self { rels, paths, texts, packages, entries }
     }
 }
 
@@ -182,7 +192,7 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>, manifests: &mut Vec<PathBuf>) -> 
 }
 
 /// A function the analyzer can enter.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum FnDef<'a> {
     Func(&'a Function<'a>),
     Arrow(&'a ArrowFunctionExpression<'a>),
@@ -190,7 +200,7 @@ pub enum FnDef<'a> {
 
 impl<'a> FnDef<'a> {
     /// Byte offset where the function starts.
-    pub fn span_start(&self) -> u32 {
+    pub const fn span_start(&self) -> u32 {
         match self {
             FnDef::Func(f) => f.span.start,
             FnDef::Arrow(a) => a.span.start,
@@ -198,7 +208,7 @@ impl<'a> FnDef<'a> {
     }
 
     /// Byte offset where the function ends.
-    pub fn span_end(&self) -> usize {
+    pub const fn span_end(&self) -> usize {
         match self {
             FnDef::Func(f) => f.span.end as usize,
             FnDef::Arrow(a) => a.span.end as usize,
@@ -213,6 +223,7 @@ impl<'a> FnDef<'a> {
     }
 }
 
+#[derive(Debug)]
 pub struct Import {
     /// Index of the workspace file the import resolves to; `None` for packages.
     pub file: Option<usize>,
@@ -221,6 +232,7 @@ pub struct Import {
     pub name: String,
 }
 
+#[derive(Debug)]
 pub struct File<'a> {
     pub rel: String,
     pub text: &'a str,
@@ -247,7 +259,7 @@ pub struct File<'a> {
 }
 
 /// A type the file declares.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum TypeDef<'a> {
     Alias(&'a TSType<'a>),
     Interface(&'a TSInterfaceBody<'a>),
@@ -287,6 +299,7 @@ pub struct ClassInfo {
     pub field_types: HashMap<String, String>,
 }
 
+#[derive(Debug)]
 pub struct Workspace<'a> {
     pub files: Vec<File<'a>>,
     pub catalog: &'a Catalog,
@@ -294,6 +307,7 @@ pub struct Workspace<'a> {
 }
 
 /// What a specifier can name: the workspace's files, and its packages by name.
+#[derive(Debug)]
 pub struct Lookup {
     files: HashMap<String, usize>,
     packages: Vec<(String, String)>,
@@ -323,6 +337,7 @@ pub fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator], broken: &mut Vec
             if let Some(e) = ret.diagnostics.first() {
                 let at = e.labels.first().map_or(0, |l| l.offset() as usize);
                 let line = text.get(..at).map_or(1, |t| t.matches('\n').count() + 1);
+                #[expect(clippy::cast_possible_truncation, reason = "files are at most 1 MB, so line numbers fit in u32")]
                 broken.push(crate::diagnostics::Broken { file: rel.clone(), line: line as u32, message: e.message.to_string() });
             }
             ret.program
@@ -331,7 +346,7 @@ pub fn parse<'a>(sources: &'a Sources, allocs: &'a [Allocator], broken: &mut Vec
 }
 
 impl<'a> Workspace<'a> {
-    pub fn index(sources: &'a Sources, programs: &'a [Program<'a>], catalog: &'a Catalog) -> Workspace<'a> {
+    pub fn index(sources: &'a Sources, programs: &'a [Program<'a>], catalog: &'a Catalog) -> Self {
         let by_rel = Lookup {
             files: sources.rels.iter().enumerate().map(|(i, r)| (r.clone(), i)).collect(),
             packages: sources.packages.clone(),
@@ -427,7 +442,7 @@ impl<'a> Workspace<'a> {
             let (target, local) = self.follow(imp.file?, &imp.name, 0)?;
             let full = match rest {
                 Some(m) => format!("{local}.{m}"),
-                None => local.clone(),
+                None => local,
             };
             (target, full)
         };
@@ -451,8 +466,9 @@ impl<'a> Workspace<'a> {
     fn follow(&self, file: usize, name: &str, depth: usize) -> Option<(usize, String)> {
         let f = &self.files[file];
         let root = name.split('.').next().unwrap_or(name);
-        let defines =
-            |f: &File, n: &str| f.fns.contains_key(n) || f.classes.contains_key(n) || f.fns.keys().any(|k| k.starts_with(&format!("{n}.")));
+        let defines = |f: &File<'_>, n: &str| {
+            f.fns.contains_key(n) || f.classes.contains_key(n) || f.fns.keys().any(|k| k.starts_with(&format!("{n}.")))
+        };
         if let Some(local) = f.exports.get(name) {
             return Some((file, local.clone()));
         }
@@ -597,7 +613,7 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
         // module's default export is that name.
         Statement::ExportDefaultDeclaration(e) => match &e.declaration {
             ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                let name = f.id.as_ref().map_or("default".to_string(), |id| id.name.to_string());
+                let name = f.id.as_ref().map_or_else(|| "default".to_string(), |id| id.name.to_string());
                 if name != "default" {
                     file.exports.insert("default".into(), name.clone());
                 }
@@ -636,7 +652,7 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
 }
 
 /// `require('./m')` or `require('m')`: the specifier.
-fn require_of<'x>(e: &'x Expression) -> Option<&'x str> {
+fn require_of<'x>(e: &'x Expression<'_>) -> Option<&'x str> {
     let Expression::CallExpression(c) = e.without_parentheses() else {
         return None;
     };
@@ -652,9 +668,9 @@ fn require_of<'x>(e: &'x Expression) -> Option<&'x str> {
     }
 }
 
-/// CommonJS imports (Rule 1.13): `var m = require('./m')`, `var f = require('./m').f`,
+/// `CommonJS` imports (Rule 1.13): `var m = require('./m')`, `var f = require('./m').f`,
 /// `const { a, b: c } = require('./m')`.
-fn index_requires(file: &mut File, v: &VariableDeclaration, by_rel: &Lookup) {
+fn index_requires(file: &mut File<'_>, v: &VariableDeclaration<'_>, by_rel: &Lookup) {
     for d in &v.declarations {
         let Some(init) = &d.init else { continue };
         let (spec, name) = match init.without_parentheses() {
@@ -686,7 +702,7 @@ fn index_requires(file: &mut File, v: &VariableDeclaration, by_rel: &Lookup) {
     }
 }
 
-fn key_name(k: &PropertyKey) -> Option<String> {
+fn key_name(k: &PropertyKey<'_>) -> Option<String> {
     match k {
         PropertyKey::StaticIdentifier(k) => Some(k.name.to_string()),
         PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
@@ -696,8 +712,8 @@ fn key_name(k: &PropertyKey) -> Option<String> {
 
 /// The dotted name an assignment target spells: `res.send`, `exports.f`,
 /// `module.exports`.
-fn target_name(t: &AssignmentTarget) -> Option<String> {
-    fn dotted(e: &Expression) -> Option<String> {
+fn target_name(t: &AssignmentTarget<'_>) -> Option<String> {
+    fn dotted(e: &Expression<'_>) -> Option<String> {
         match e {
             Expression::Identifier(id) => Some(id.name.to_string()),
             Expression::StaticMemberExpression(m) => Some(format!("{}.{}", dotted(&m.object)?, m.property.name)),
@@ -791,6 +807,7 @@ fn index_function<'a>(file: &mut File<'a>, f: &'a Function<'a>) {
     }
 }
 
+#[expect(clippy::many_single_char_names, reason = "one-letter names for AST nodes, as in the rest of the walk")]
 fn index_variables<'a>(file: &mut File<'a>, v: &'a VariableDeclaration<'a>) {
     for d in &v.declarations {
         let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else {
@@ -868,7 +885,7 @@ fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
                     {
                         let k = id.name.to_string();
                         info.fields.entry(k.clone()).or_default();
-                        if let Some(t) = type_name(&p.type_annotation) {
+                        if let Some(t) = type_name(p.type_annotation.as_deref()) {
                             info.field_types.insert(k, t);
                         }
                     }
@@ -886,18 +903,15 @@ fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
                 Some(Expression::FunctionExpression(f)) if f.body.is_some() => Some(FnDef::Func(f)),
                 _ => None,
             };
-            if let Some(t) = type_name(&p.type_annotation) {
+            if let Some(t) = type_name(p.type_annotation.as_deref()) {
                 info.field_types.insert(k.clone(), t);
             }
-            match def {
-                Some(def) => {
-                    file.fns.insert(format!("{class}.{k}"), def);
-                }
-                None => {
-                    let values = info.fields.entry(k).or_default();
-                    if let Some(v) = &p.value {
-                        field_values(v, values);
-                    }
+            if let Some(def) = def {
+                file.fns.insert(format!("{class}.{k}"), def);
+            } else {
+                let values = info.fields.entry(k).or_default();
+                if let Some(v) = &p.value {
+                    field_values(v, values);
                 }
             }
         }
@@ -908,7 +922,7 @@ fn index_class<'a>(file: &mut File<'a>, c: &'a Class<'a>) {
 }
 
 /// The module and class of `X` in `Object.create(X.prototype)`, when X is imported.
-fn prototype_of(file: &File, e: &Expression) -> Option<(String, String)> {
+fn prototype_of(file: &File<'_>, e: &Expression<'_>) -> Option<(String, String)> {
     let Expression::CallExpression(c) = e.without_parentheses() else {
         return None;
     };
@@ -944,8 +958,8 @@ fn prototype_of(file: &File, e: &Expression) -> Option<(String, String)> {
 
 /// The name of a written type reference: `PrismaClient` in `p: PrismaClient`, or in
 /// `PrismaClient | undefined`.
-pub fn type_name(a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Option<String> {
-    fn of(t: &TSType) -> Option<String> {
+pub fn type_name(a: Option<&TSTypeAnnotation<'_>>) -> Option<String> {
+    fn of(t: &TSType<'_>) -> Option<String> {
         match t {
             TSType::TSTypeReference(r) => match &r.type_name {
                 TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
@@ -963,7 +977,7 @@ pub fn type_name(a: &Option<oxc_allocator::Box<TSTypeAnnotation>>) -> Option<Str
 }
 
 /// A class member's name: `name`, or `#name` for a private one.
-fn member_key(k: &PropertyKey) -> Option<String> {
+fn member_key(k: &PropertyKey<'_>) -> Option<String> {
     match k {
         PropertyKey::StaticIdentifier(k) => Some(k.name.to_string()),
         PropertyKey::PrivateIdentifier(k) => Some(format!("#{}", k.name)),
@@ -972,7 +986,7 @@ fn member_key(k: &PropertyKey) -> Option<String> {
 }
 
 /// The values an expression assigned to a field may be: both sides of `??`, `||` and `? :`.
-fn field_values(e: &Expression, out: &mut Vec<FieldValue>) {
+fn field_values(e: &Expression<'_>, out: &mut Vec<FieldValue>) {
     let v = match e.without_parentheses() {
         Expression::Identifier(id) => FieldValue::Name(id.name.to_string()),
         Expression::NewExpression(n) => match &n.callee {
@@ -1060,14 +1074,11 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &Lookup) -> Option<usize> {
         let (name, dir) =
             by_rel.packages.iter().filter(|(n, _)| spec == n || spec.starts_with(&format!("{n}/"))).max_by_key(|(n, _)| n.len())?;
         let rest = spec[name.len()..].trim_start_matches('/');
-        let join = |p: &str| match dir.is_empty() {
-            true => p.to_string(),
-            false => format!("{dir}/{p}"),
-        };
+        let join = |p: &str| if dir.is_empty() { p.to_string() } else { format!("{dir}/{p}") };
         // The package itself: the entries its manifest names. A path inside it: that path,
         // or the same path under `src/` when it names build output.
         let bases: Vec<String> = if rest.is_empty() {
-            by_rel.entries.get(name.as_str()).map(|es| es.iter().map(|e| join(e)).collect()).unwrap_or_else(|| vec![join("index")])
+            by_rel.entries.get(name.as_str()).map_or_else(|| vec![join("index")], |es| es.iter().map(|e| join(e)).collect())
         } else {
             let mut v = vec![join(rest)];
             for build in ["dist/", "build/", "lib/", "out/"] {
@@ -1106,7 +1117,7 @@ fn candidates(base: &str, by_rel: &Lookup) -> Option<usize> {
     None
 }
 
-fn module_stores(program: &Program, catalog: &Catalog) -> HashSet<String> {
+fn module_stores(program: &Program<'_>, catalog: &Catalog) -> HashSet<String> {
     let mut lets = HashSet::new();
     let mut objects = HashSet::new();
     for stmt in &program.body {
@@ -1154,7 +1165,7 @@ struct Mutated<'c> {
     found: HashSet<String>,
 }
 
-fn member_root(e: &Expression) -> Option<String> {
+fn member_root(e: &Expression<'_>) -> Option<String> {
     match e {
         Expression::Identifier(id) => Some(id.name.to_string()),
         Expression::StaticMemberExpression(m) => member_root(&m.object),

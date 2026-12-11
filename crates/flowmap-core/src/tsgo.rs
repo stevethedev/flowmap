@@ -1,7 +1,7 @@
 //! Tier 2: type queries answered by TypeScript 7's native compiler, `tsc --api`.
 //!
 //! The compiler speaks a synchronous protocol over stdin/stdout: each message is a
-//! MessagePack array `[type, method, payload]` with `method` and `payload` as `bin`, and the
+//! `MessagePack` array `[type, method, payload]` with `method` and `payload` as `bin`, and the
 //! payload is JSON. The protocol is unversioned, so the binary is pinned to the exact
 //! TypeScript version in `sidecar/package.json`.
 //!
@@ -40,6 +40,7 @@ pub struct FileChanges {
 
 /// Files a change to which can change the trace, as the app's watcher passes them on.
 /// Build output and dependencies are skipped (design: Live updates, Filter).
+#[must_use]
 pub fn is_source(path: &Path) -> bool {
     let skipped = path.components().any(|c| c.as_os_str().to_str().is_some_and(skipped_dir));
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -48,22 +49,23 @@ pub fn is_source(path: &Path) -> bool {
 
 /// Folders whose files never change a trace: dependencies, build output, and hidden
 /// folders such as `.git`.
+#[must_use]
 pub fn skipped_dir(name: &str) -> bool {
     matches!(name, "node_modules" | "dist" | "build" | "target") || name.starts_with('.') && name != "." && name != ".."
 }
 
 impl FileChanges {
     /// Whether a project or package configuration file is among the changes.
+    #[must_use]
     pub fn touches_config(&self) -> bool {
-        self.changed
-            .iter()
-            .chain(&self.created)
-            .chain(&self.deleted)
-            .filter_map(|p| p.file_name()?.to_str())
-            .any(|n| n == "package.json" || (n.starts_with("tsconfig") && n.ends_with(".json")))
+        self.changed.iter().chain(&self.created).chain(&self.deleted).filter_map(|p| p.file_name()?.to_str()).any(|n| {
+            n == "package.json"
+                || (n.starts_with("tsconfig") && Path::new(n).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+        })
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.created.is_empty() && self.deleted.is_empty()
     }
 }
@@ -78,7 +80,7 @@ pub struct Declaration {
     pub end: Option<usize>,
 }
 
-/// Binary source-file layout (`protocol.js`, PROTOCOL_VERSION 9).
+/// Binary source-file layout (`protocol.js`, `PROTOCOL_VERSION` 9).
 const HEADER_OFFSET_NODES: usize = 40;
 const NODE_LEN: usize = 28;
 const NODE_OFFSET_END: usize = 8;
@@ -93,21 +95,22 @@ pub enum TsgoError {
 impl std::fmt::Display for TsgoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TsgoError::Io(e) => write!(f, "tsc: {e}"),
-            TsgoError::Protocol(e) => write!(f, "tsc protocol: {e}"),
-            TsgoError::Server(e) => write!(f, "tsc: {e}"),
+            Self::Io(e) => write!(f, "tsc: {e}"),
+            Self::Protocol(e) => write!(f, "tsc protocol: {e}"),
+            Self::Server(e) => write!(f, "tsc: {e}"),
         }
     }
 }
 
 impl From<std::io::Error> for TsgoError {
     fn from(e: std::io::Error) -> Self {
-        TsgoError::Io(e)
+        Self::Io(e)
     }
 }
 
 /// The pinned compiler shipped for this platform in the dev tree, if installed.
 /// The app bundles the same binary as a Tauri sidecar and passes its path instead.
+#[must_use]
 pub fn dev_binary(repo_root: &Path) -> Option<PathBuf> {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
@@ -143,10 +146,9 @@ fn path_key(path: &str, case_insensitive: bool) -> String {
 fn for_tsc(path: &Path) -> String {
     let text = path.to_string_lossy();
     if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{share}")
-    } else {
-        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+        return format!(r"\\{share}");
     }
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
 
 /// Which of `files` (relative to `root`, `/`-separated) `path` names, `path` being a path tsc
@@ -159,14 +161,20 @@ pub fn workspace_file<'a>(root: &Path, path: &Path, files: impl IntoIterator<Ite
 }
 
 /// UTF-16 offset of the UTF-8 byte offset `byte` in `text`.
+#[must_use]
 pub fn utf16_offset(text: &str, byte: usize) -> usize {
     text[..byte.min(text.len())].encode_utf16().count()
 }
 
 impl Tsgo {
     /// Starts the compiler and opens the project described by `tsconfig`.
-    pub fn open(tsc: &Path, tsconfig: &Path) -> Result<Tsgo, TsgoError> {
-        let cwd = tsconfig.parent().unwrap_or(Path::new("."));
+    ///
+    /// # Errors
+    ///
+    /// When the compiler does not start or answer (`TsgoError::Io`, `TsgoError::Protocol`), or it
+    /// opens no project for `tsconfig` (`TsgoError::Protocol`, `TsgoError::Server`).
+    pub fn open(tsc: &Path, tsconfig: &Path) -> Result<Self, TsgoError> {
+        let cwd = tsconfig.parent().unwrap_or_else(|| Path::new("."));
         let mut cmd = Command::new(tsc);
         cmd.arg("--api")
             .arg("--cwd")
@@ -194,15 +202,15 @@ impl Tsgo {
             (child, reader, writer)
         } else {
             let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-            let writer: Box<dyn Write + Send> = Box::new(child.stdin.take().ok_or(TsgoError::Protocol("no stdin".into()))?);
-            let reader: Box<dyn Read + Send> = Box::new(child.stdout.take().ok_or(TsgoError::Protocol("no stdout".into()))?);
+            let writer: Box<dyn Write + Send> = Box::new(child.stdin.take().ok_or_else(|| TsgoError::Protocol("no stdin".into()))?);
+            let reader: Box<dyn Read + Send> = Box::new(child.stdout.take().ok_or_else(|| TsgoError::Protocol("no stdout".into()))?);
             (child, reader, writer)
         };
         let stdin = BufWriter::new(writer);
         let stdout = BufReader::new(reader);
-        let mut t = Tsgo { child, stdin, stdout, snapshot: 0, project: 0, files: std::collections::HashMap::new() };
-        t.request("initialize", Value::Null)?;
-        let snap = t.request("createSnapshot", json!({ "openProjects": [for_tsc(tsconfig)] }))?;
+        let mut t = Self { child, stdin, stdout, snapshot: 0, project: 0, files: std::collections::HashMap::new() };
+        t.request("initialize", &Value::Null)?;
+        let snap = t.request("createSnapshot", &json!({ "openProjects": [for_tsc(tsconfig)] }))?;
         t.snapshot = snap["snapshot"].as_u64().ok_or_else(|| TsgoError::Protocol("createSnapshot: no snapshot".into()))?;
         t.project = snap["projects"][0]["handle"].as_u64().ok_or_else(|| TsgoError::Protocol("createSnapshot: no project".into()))?;
         Ok(t)
@@ -210,11 +218,15 @@ impl Tsgo {
 
     /// Moves to a new snapshot that sees the files that changed on disk since the last
     /// one; the compiler re-checks only what they affect. The old snapshot is released.
+    ///
+    /// # Errors
+    ///
+    /// When the compiler stops answering or refuses the update.
     pub fn update(&mut self, changes: &FileChanges) -> Result<(), TsgoError> {
         let list = |v: &[PathBuf]| v.iter().map(|p| for_tsc(p)).collect::<Vec<_>>();
         let snap = self.request(
             "updateSnapshot",
-            json!({
+            &json!({
                 "snapshot": self.snapshot,
                 // The changed project is rebuilt now, not left dirty with its old program.
                 "changes": { "ensurePrograms": true, "fileNotifications": {
@@ -231,7 +243,7 @@ impl Tsgo {
         }
         if next != self.snapshot {
             let old = std::mem::replace(&mut self.snapshot, next);
-            self.request("release", json!({ "snapshot": old }))?;
+            self.request("release", &json!({ "snapshot": old }))?;
         }
         for p in changes.changed.iter().chain(&changes.created).chain(&changes.deleted) {
             self.files.remove(&path_key(&p.to_string_lossy(), CASE_INSENSITIVE));
@@ -240,17 +252,21 @@ impl Tsgo {
     }
 
     /// The declarations of the call signatures of the value at `position` (UTF-16 units).
+    ///
+    /// # Errors
+    ///
+    /// When the compiler stops answering or refuses the request.
     pub fn callee_declarations(&mut self, file: &Path, position: usize) -> Result<Vec<Declaration>, TsgoError> {
         let ty = self.request(
             "getTypeAtPosition",
-            json!({ "snapshot": self.snapshot, "project": self.project,
+            &json!({ "snapshot": self.snapshot, "project": self.project,
                     "file": file.to_string_lossy(), "position": position }),
         )?;
         let Some(ty) = ty["id"].as_u64() else {
             return Ok(Vec::new());
         };
         let sigs =
-            self.request("getSignaturesOfType", json!({ "snapshot": self.snapshot, "project": self.project, "type": ty, "kind": 0 }))?;
+            self.request("getSignaturesOfType", &json!({ "snapshot": self.snapshot, "project": self.project, "type": ty, "kind": 0 }))?;
         let mut out = Vec::new();
         for sig in sigs.as_array().into_iter().flatten() {
             // A declaration handle is `<index>.<kind>.<fileKey>.<path>`; requests take `<index>.<fileKey>`.
@@ -263,7 +279,7 @@ impl Tsgo {
             };
             let sym = self.request(
                 "getSymbolOfNode",
-                json!({ "snapshot": self.snapshot, "project": self.project,
+                &json!({ "snapshot": self.snapshot, "project": self.project,
                         "location": format!("{index}.{key}") }),
             )?;
             let end = index.parse::<usize>().ok().and_then(|i| self.node_end(path, i).ok().flatten());
@@ -275,16 +291,20 @@ impl Tsgo {
     }
 
     /// The type at `position` (UTF-16 units), as the checker prints it.
+    ///
+    /// # Errors
+    ///
+    /// When the compiler stops answering or refuses the request.
     pub fn type_string_at(&mut self, file: &Path, position: usize) -> Result<Option<String>, TsgoError> {
         let ty = self.request(
             "getTypeAtPosition",
-            json!({ "snapshot": self.snapshot, "project": self.project,
+            &json!({ "snapshot": self.snapshot, "project": self.project,
                     "file": file.to_string_lossy(), "position": position }),
         )?;
         let Some(ty) = ty["id"].as_u64() else {
             return Ok(None);
         };
-        let s = self.request("typeToString", json!({ "snapshot": self.snapshot, "project": self.project, "type": ty }))?;
+        let s = self.request("typeToString", &json!({ "snapshot": self.snapshot, "project": self.project, "type": ty }))?;
         Ok(s.as_str().map(str::to_string))
     }
 
@@ -292,7 +312,7 @@ impl Tsgo {
     fn node_end(&mut self, path: &str, index: usize) -> Result<Option<usize>, TsgoError> {
         let key = path_key(path, CASE_INSENSITIVE);
         if !self.files.contains_key(&key) {
-            let bytes = self.request_raw("getSourceFile", json!({ "snapshot": self.snapshot, "project": self.project, "file": path }))?;
+            let bytes = self.request_raw("getSourceFile", &json!({ "snapshot": self.snapshot, "project": self.project, "file": path }))?;
             self.files.insert(key.clone(), bytes);
         }
         let b = &self.files[&key];
@@ -303,7 +323,7 @@ impl Tsgo {
         Ok(u32_at(nodes + index * NODE_LEN + NODE_OFFSET_END))
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, TsgoError> {
+    fn request(&mut self, method: &str, params: &Value) -> Result<Value, TsgoError> {
         let body = self.request_raw(method, params)?;
         if body.is_empty() {
             return Ok(Value::Null);
@@ -311,7 +331,7 @@ impl Tsgo {
         serde_json::from_slice(&body).map_err(|e| TsgoError::Protocol(e.to_string()))
     }
 
-    fn request_raw(&mut self, method: &str, params: Value) -> Result<Vec<u8>, TsgoError> {
+    fn request_raw(&mut self, method: &str, params: &Value) -> Result<Vec<u8>, TsgoError> {
         let payload = serde_json::to_vec(&params).map_err(|e| TsgoError::Protocol(e.to_string()))?;
         self.stdin.write_all(&[0x93, MSG_REQUEST])?;
         write_bin(&mut self.stdin, method.as_bytes())?;
@@ -364,22 +384,35 @@ impl Tsgo {
 
 fn write_bin(w: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
     let n = data.len();
-    if n < 0x100 {
-        w.write_all(&[0xc4, n as u8])?;
-    } else if n < 0x1_0000 {
+    if let Ok(n) = u8::try_from(n) {
+        w.write_all(&[0xc4, n])?;
+    } else if let Ok(n) = u16::try_from(n) {
         w.write_all(&[0xc5])?;
-        w.write_all(&(n as u16).to_be_bytes())?;
+        w.write_all(&n.to_be_bytes())?;
     } else {
+        let n =
+            u32::try_from(n).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a MessagePack bin holds at most 4 GiB"))?;
         w.write_all(&[0xc6])?;
-        w.write_all(&(n as u32).to_be_bytes())?;
+        w.write_all(&n.to_be_bytes())?;
     }
     w.write_all(data)
 }
 
+impl std::fmt::Debug for Tsgo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The pipes and the cached file bytes say nothing useful.
+        f.debug_struct("Tsgo")
+            .field("pid", &self.child.id())
+            .field("snapshot", &self.snapshot)
+            .field("project", &self.project)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for Tsgo {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        drop(self.child.kill());
+        drop(self.child.wait());
     }
 }
 

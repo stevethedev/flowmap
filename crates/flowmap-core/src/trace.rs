@@ -14,10 +14,11 @@ pub enum Tier {
 }
 
 impl Tier {
-    pub fn prefix(self) -> &'static str {
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
         match self {
-            Tier::One => "tier1: ",
-            Tier::Two => "tier2: ",
+            Self::One => "tier1: ",
+            Self::Two => "tier2: ",
         }
     }
 }
@@ -34,14 +35,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn from_keyword(word: &str) -> Option<Kind> {
+    fn from_keyword(word: &str) -> Option<Self> {
         Some(match word {
-            "actor" => Kind::Actor,
-            "exchange" => Kind::Exchange,
-            "annotate" => Kind::Annotate,
-            "name" => Kind::Name,
-            "part" => Kind::Part,
-            "gap" => Kind::Gap,
+            "actor" => Self::Actor,
+            "exchange" => Self::Exchange,
+            "annotate" => Self::Annotate,
+            "name" => Self::Name,
+            "part" => Self::Part,
+            "gap" => Self::Gap,
             _ => return None,
         })
     }
@@ -95,7 +96,11 @@ impl std::error::Error for ParseError {}
 
 impl Trace {
     /// Parses trace text. Blank lines are ignored. Sets are canonicalized; line order is kept.
-    pub fn parse(text: &str) -> Result<Trace, ParseError> {
+    ///
+    /// # Errors
+    ///
+    /// When a line is not one the trace format defines; the error names the line.
+    pub fn parse(text: &str) -> Result<Self, ParseError> {
         let mut lines = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             if raw.trim().is_empty() {
@@ -104,29 +109,33 @@ impl Trace {
             let line = parse_line(raw).map_err(|message| ParseError { line: i + 1, message })?;
             lines.push(line);
         }
-        Ok(Trace { lines })
+        Ok(Self { lines })
     }
 
     /// Sorts lines canonically and removes exact duplicates.
-    pub fn canonical(mut self) -> Trace {
+    #[must_use]
+    pub fn canonical(mut self) -> Self {
         self.lines.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         self.lines.dedup();
         self
     }
 
+    #[must_use]
     pub fn is_canonical(&self) -> bool {
         self.lines.windows(2).all(|w| w[0].sort_key() < w[1].sort_key())
     }
 
     /// The lines expected in a run at `tier`, prefixes stripped, in canonical order.
-    pub fn for_tier(&self, tier: Tier) -> Trace {
+    #[must_use]
+    pub fn for_tier(&self, tier: Tier) -> Self {
         let lines = self.lines.iter().filter(|l| l.only.is_none_or(|t| t == tier)).map(|l| Line { only: None, ..l.clone() }).collect();
-        Trace { lines }.canonical()
+        Self { lines }.canonical()
     }
 
     /// Merges the traces of a Tier 1 and a Tier 2 run into one golden:
     /// lines in both are unprefixed, the rest carry their tier's prefix.
-    pub fn merge_tiers(tier1: &Trace, tier2: &Trace) -> Trace {
+    #[must_use]
+    pub fn merge_tiers(tier1: &Self, tier2: &Self) -> Self {
         let t1 = tier1.for_tier(Tier::One);
         let t2 = tier2.for_tier(Tier::Two);
         let mut lines = Vec::new();
@@ -139,7 +148,7 @@ impl Trace {
                 lines.push(Line { only: Some(Tier::Two), ..l.clone() });
             }
         }
-        Trace { lines }.canonical()
+        Self { lines }.canonical()
     }
 }
 
@@ -153,13 +162,8 @@ impl fmt::Display for Trace {
 }
 
 fn parse_line(raw: &str) -> Result<Line, String> {
-    let (only, rest) = if let Some(r) = raw.strip_prefix(Tier::One.prefix()) {
-        (Some(Tier::One), r)
-    } else if let Some(r) = raw.strip_prefix(Tier::Two.prefix()) {
-        (Some(Tier::Two), r)
-    } else {
-        (None, raw)
-    };
+    let (only, rest) =
+        [Tier::One, Tier::Two].into_iter().find_map(|t| raw.strip_prefix(t.prefix()).map(|r| (Some(t), r))).unwrap_or((None, raw));
     let keyword = rest.split(' ').next().unwrap_or("");
     let kind = Kind::from_keyword(keyword).ok_or_else(|| format!("unknown fact `{keyword}`"))?;
     let body = &rest[keyword.len()..];
@@ -310,6 +314,10 @@ fn items(inner: &str) -> Vec<&str> {
 }
 
 /// A set in canonical form: `∅`, or items sorted by code point.
+///
+/// # Errors
+///
+/// When `s` is not `∅` or a braced set.
 pub fn canonical_set(s: &str) -> Result<String, String> {
     if s == EMPTY_SET {
         return Ok(s.to_string());

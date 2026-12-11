@@ -18,9 +18,23 @@ serde_json = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+unused_import_braces = "warn"
+let_underscore_drop = "warn"
+missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+# cargo group: the dependency tree (Tauri, gix, oxc) has duplicate versions we can't fix, and the crates aren't published.
+multiple_crate_versions = "allow"
+cargo_common_metadata = "allow"
+# nursery: contradicts rustc's `unreachable_pub`, which a later step turns on (visibility says what it means).
+redundant_pub_crate = "allow"
 
 # The analyzer is slow unoptimized (about 5x on a 3,000-file repo), and `tauri dev`
 # builds debug: optimize it and its dependencies even there. The app shell stays quick to

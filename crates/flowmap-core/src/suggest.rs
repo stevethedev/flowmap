@@ -1,5 +1,6 @@
-//! Use cases a project probably has, found by reading the code (spec: Rule 6.13). Nothing
-//! is run, and nothing is analyzed yet: a suggestion is an entry the person can add to
+//! Use cases a project probably has, found by reading the code (spec: Rule 6.13).
+//!
+//! Nothing is run, and nothing is analyzed yet: a suggestion is an entry the person can add to
 //! `.flowmap/use-cases.toml` and then open.
 //!
 //! - A route registration, `x.route({ url, handler })` or `x.get("/path", …, handler)`, is a
@@ -12,10 +13,11 @@
 
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
-use oxc_ast::ast::*;
+use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +33,7 @@ pub struct Suggestion {
 impl Suggestion {
     /// The suggestion as a `use-cases.toml` table, its source folder `source` relative to
     /// the project.
+    #[must_use]
     pub fn to_toml(&self, source: &str) -> String {
         let q = |s: &str| toml::Value::String(s.to_string()).to_string();
         let mut out = format!(
@@ -42,7 +45,7 @@ impl Suggestion {
             q(&self.entry.actor)
         );
         if let Some(site) = &self.entry.site {
-            out.push_str(&format!("site = {}\n", q(site)));
+            let _ = writeln!(out, "site = {}", q(site));
         }
         out
     }
@@ -51,9 +54,13 @@ impl Suggestion {
 const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options", "all"];
 
 /// The use cases found under `src`, in file and line order.
+///
+/// # Errors
+///
+/// `AnalyzeError::Io` when `src` cannot be read.
 pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
     let sources = workspace::Sources::load(src)?;
-    let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| Default::default()).collect();
+    let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
     let mut broken = Vec::new();
     let programs = workspace::parse(&sources, &allocs, &mut broken);
     let catalog = crate::catalog::Catalog::builtin();
@@ -61,7 +68,7 @@ pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
     Ok(find(&ws))
 }
 
-fn find(ws: &Workspace) -> Vec<Suggestion> {
+fn find(ws: &Workspace<'_>) -> Vec<Suggestion> {
     // By site: the innermost function that registers a route is its entry.
     let mut found: BTreeMap<(String, u32), (u32, Suggestion)> = BTreeMap::new();
     for f in ws.files.iter().filter(|f| !is_test(&f.rel)) {
@@ -128,7 +135,7 @@ fn is_test(rel: &str) -> bool {
         || rel.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "testing"))
 }
 
-fn def_span(def: &FnDef) -> (u32, u32) {
+const fn def_span(def: &FnDef<'_>) -> (u32, u32) {
     match def {
         FnDef::Func(f) => (f.span.start, f.span.end),
         FnDef::Arrow(a) => (a.span.start, a.span.end),
@@ -141,7 +148,7 @@ fn line(text: &str, start: u32) -> usize {
 
 /// `Stage.handle(job)`: a method named handle or process whose first parameter is called
 /// job or has a type whose name ends in Job.
-fn stage(f: &workspace::File, name: &str, def: &FnDef) -> Option<Suggestion> {
+fn stage(f: &workspace::File<'_>, name: &str, def: &FnDef<'_>) -> Option<Suggestion> {
     let (class, method) = name.rsplit_once('.')?;
     if !matches!(method, "handle" | "process") || class.contains('.') {
         return None;
@@ -193,7 +200,7 @@ struct Routes<'f, 'a> {
 }
 
 impl Routes<'_, '_> {
-    fn text(&self, e: &Expression) -> Option<String> {
+    fn text(&self, e: &Expression<'_>) -> Option<String> {
         match e.without_parentheses() {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
             Expression::Identifier(id) => Some(id.name.to_string()),
@@ -203,7 +210,7 @@ impl Routes<'_, '_> {
     }
 }
 
-fn function_start(e: &Expression) -> Option<u32> {
+fn function_start(e: &Expression<'_>) -> Option<u32> {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(a) => Some(a.span.start),
         Expression::FunctionExpression(f) => Some(f.span.start),
@@ -215,7 +222,7 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let method = m.property.name.as_str();
-            let args: Vec<&Expression> = c.arguments.iter().filter_map(|a| a.as_expression()).collect();
+            let args: Vec<&Expression<'_>> = c.arguments.iter().filter_map(|a| a.as_expression()).collect();
             if method == "route"
                 && let Some(Expression::ObjectExpression(o)) = args.first().map(|a| a.without_parentheses())
             {
@@ -248,7 +255,7 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
                 && !stage.is_empty()
             {
                 // The handler may be made here or elsewhere: `handlers.filterCompleted`.
-                let start = function_start(args[1]).unwrap_or(args[1].span().start);
+                let start = function_start(args[1]).unwrap_or_else(|| args[1].span().start);
                 self.out.push((start, format!("{stage} {what}"), key.to_string(), "Queue"));
             }
         }

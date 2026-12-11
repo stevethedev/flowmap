@@ -1,6 +1,7 @@
-//! The boundary and built-in catalogs (spec: Rule 5, Rule 6): what calls that leave the
-//! workspace mean. The built-in table ships in `catalog.toml`; a project adds its own in
-//! `.flowmap/catalog.toml`. Both are data: nothing in them is run.
+//! The boundary and built-in catalogs (spec: Rule 5, Rule 6): what calls that leave the workspace mean.
+//!
+//! The built-in table ships in `catalog.toml`; a project adds its own in `.flowmap/catalog.toml`. Both are
+//! data: nothing in them is run.
 
 use serde::Deserialize;
 
@@ -95,12 +96,20 @@ pub struct Catalog {
 
 impl Catalog {
     /// The catalog that ships with the analyzer.
-    pub fn builtin() -> Catalog {
-        Catalog::parse(BUILTIN).expect("the built-in catalog parses")
+    ///
+    /// # Panics
+    ///
+    /// If the catalog built into the analyzer does not parse, which its tests rule out.
+    #[must_use]
+    pub fn builtin() -> Self {
+        Self::parse(BUILTIN).expect("the built-in catalog parses")
     }
 
-    pub fn parse(text: &str) -> Result<Catalog, String> {
-        let c: Catalog = toml::from_str(text).map_err(|e| e.to_string())?;
+    /// # Errors
+    ///
+    /// When `text` is not catalog TOML, or its `version` is not 1; the message says which.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         match c.version {
             None | Some(1) => {}
             Some(v) if v > 1 => {
@@ -117,7 +126,8 @@ impl Catalog {
     }
 
     /// The built-in catalog with a project's entries added.
-    pub fn with(mut self, more: Catalog) -> Catalog {
+    #[must_use]
+    pub fn with(mut self, more: Self) -> Self {
         self.sink.extend(more.sink);
         self.exchange.extend(more.exchange);
         self.mutator.extend(more.mutator);
@@ -127,37 +137,44 @@ impl Catalog {
         self
     }
 
+    #[must_use]
     pub fn sink(&self, module: &str, function: &str) -> Option<&Sink> {
         self.sink.iter().find(|s| module_is(&s.module, module) && matches(&s.function, function))
     }
 
     /// The actor that answers `module`'s `function`, if the catalog names one.
+    #[must_use]
     pub fn actor(&self, module: &str, function: &str) -> Option<&str> {
         self.exchange.iter().find(|x| module_is(&x.module, module) && matches(&x.function, function)).map(|x| x.actor.as_str())
     }
 
     /// Whether `module`'s `function` runs the function it is given (Rule 6.11).
+    #[must_use]
     pub fn callback(&self, module: &str, function: &str) -> bool {
         self.callback.iter().any(|c| module_is(&c.module, module) && matches(&c.function, function))
     }
 
     /// Whether a type is a way back to an actor: some method of it is a sink, as
     /// `FastifyReply.send` is (Rule 6.12).
+    #[must_use]
     pub fn sink_type(&self, module: &str, ty: &str) -> bool {
         let prefix = format!("{ty}.");
         self.sink.iter().any(|s| module_is(&s.module, module) && s.function.starts_with(&prefix))
     }
 
     /// Whether `module`'s `function` returns its receiver.
+    #[must_use]
     pub fn fluent(&self, module: &str, function: &str) -> bool {
         self.fluent.iter().any(|f| module_is(&f.module, module) && matches(&f.function, function))
     }
 
     /// The handler entry for `module`'s `function`, if any.
+    #[must_use]
     pub fn handler(&self, module: &str, function: &str) -> Option<&Handler> {
         self.handler.iter().find(|h| module_is(&h.module, module) && matches(&h.function, function))
     }
 
+    #[must_use]
     pub fn mutates(&self, method: &str) -> bool {
         self.mutator.iter().any(|m| m.methods.iter().any(|x| x == method))
     }
