@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::catalog::Sink;
 use crate::trace::{EMPTY_SET, Trace};
-use crate::tsgo::{Tsgo, utf16_offset};
+use crate::tsgo::{self, Tsgo, utf16_offset};
 use crate::workspace::{FieldValue, FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, Level};
 
@@ -3413,8 +3413,8 @@ impl<'a> Run<'_, 'a> {
         let decls = tsgo.callee_declarations(&self.root.join(&file.rel), pos).ok()?;
         let mut found = None;
         for d in decls {
-            let rel = d.path.strip_prefix(self.root).ok()?.to_string_lossy().replace('\\', "/");
-            let idx = self.ws.files.iter().position(|f| f.rel == rel)?;
+            let rels = self.ws.files.iter().map(|f| f.rel.as_str());
+            let idx = tsgo::workspace_file(self.root, &d.path, rels, tsgo::CASE_INSENSITIVE)?;
             let f = &self.ws.files[idx];
             // Match the declaration's end first (it names anonymous functions too), then its name.
             let by_end = d.end.and_then(|end| {

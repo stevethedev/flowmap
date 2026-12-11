@@ -123,6 +123,20 @@ pub fn dev_binary(repo_root: &Path) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// Whether tsc is told file names are case-insensitive (`--useCaseSensitiveFileNames`): on macOS and Windows.
+pub const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Which of `files` (relative to `root`, `/`-separated) `path` names, `path` being a path tsc
+/// returned. Told file names are case-insensitive, tsc returns them lowercased
+/// (`/users/me/…` for `/Users/me/…`), so they are compared without case then.
+pub fn workspace_file<'a>(root: &Path, path: &Path, files: impl IntoIterator<Item = &'a str>, case_insensitive: bool) -> Option<usize> {
+    let fold = |s: &str| if case_insensitive { s.to_lowercase() } else { s.to_string() };
+    let slashed = |p: &Path| fold(&p.to_string_lossy().replace('\\', "/"));
+    let (root, path) = (slashed(root), slashed(path));
+    let rel = path.strip_prefix(&root)?.strip_prefix('/')?;
+    files.into_iter().position(|f| fold(f) == rel)
+}
+
 /// UTF-16 offset of the UTF-8 byte offset `byte` in `text`.
 pub fn utf16_offset(text: &str, byte: usize) -> usize {
     text[..byte.min(text.len())].encode_utf16().count()
@@ -133,11 +147,7 @@ impl Tsgo {
     pub fn open(tsc: &Path, tsconfig: &Path) -> Result<Tsgo, TsgoError> {
         let cwd = tsconfig.parent().unwrap_or(Path::new("."));
         let mut cmd = Command::new(tsc);
-        cmd.arg("--api")
-            .arg("--cwd")
-            .arg(cwd)
-            .arg(format!("--useCaseSensitiveFileNames={}", !cfg!(any(windows, target_os = "macos"))))
-            .stderr(Stdio::null());
+        cmd.arg("--api").arg("--cwd").arg(cwd).arg(format!("--useCaseSensitiveFileNames={}", !CASE_INSENSITIVE)).stderr(Stdio::null());
         let (child, reader, writer) = if cfg!(windows) {
             // On Windows the server talks over a named pipe it creates (`--pipe`).
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -371,5 +381,22 @@ mod tests {
         assert!(only("/p/packages/a/package.json").touches_config());
         assert!(!only("/p/src/config.json").touches_config());
         assert!(!only("/p/src/a.ts").touches_config());
+    }
+
+    #[test]
+    fn declarations_map_back_to_workspace_files_as_tsc_compares_paths() {
+        let root = Path::new("/Users/me/IdeaProjects/app/src");
+        let files = ["App.ts", "ui/Modal.tsx"];
+        let file = |path: &str, insensitive: bool| workspace_file(root, Path::new(path), files, insensitive);
+        // Told file names are case-insensitive (macOS, Windows), tsc returns them lowercased.
+        assert_eq!(file("/users/me/ideaprojects/app/src/app.ts", true), Some(0));
+        assert_eq!(file("/users/me/ideaprojects/app/src/ui/modal.tsx", true), Some(1));
+        assert_eq!(file("/Users/me/IdeaProjects/app/src/App.ts", true), Some(0));
+        // Case-sensitive (Linux): paths come back as written, and case still tells files apart.
+        assert_eq!(file("/Users/me/IdeaProjects/app/src/ui/Modal.tsx", false), Some(1));
+        assert_eq!(file("/users/me/ideaprojects/app/src/app.ts", false), None);
+        // Outside the project, or not one of its files.
+        assert_eq!(file("/users/me/ideaprojects/app/other.ts", true), None);
+        assert_eq!(file("/users/me/ideaprojects/app/src/gone.ts", true), None);
     }
 }
