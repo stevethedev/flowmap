@@ -26,6 +26,7 @@ pub struct Tsgo {
     stdout: BufReader<Box<dyn Read + Send>>,
     snapshot: u64,
     project: u64,
+    /// Binary source files tsc sent, by `path_key`: filled from tsc's paths, emptied from the watcher's.
     files: std::collections::HashMap<String, Vec<u8>>,
 }
 
@@ -126,15 +127,23 @@ pub fn dev_binary(repo_root: &Path) -> Option<PathBuf> {
 /// Whether tsc is told file names are case-insensitive (`--useCaseSensitiveFileNames`): on macOS and Windows.
 pub const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
 
+/// A path as tsc names it, for telling whether two paths are one file: `/`-separated, without
+/// the verbatim prefix `canonicalize` gives Windows paths (`\\?\C:\…`), without a trailing `/`,
+/// and lowercased when tsc is told file names are case-insensitive, since it returns them
+/// lowercased then (`/users/me/…` for `/Users/me/…`).
+pub fn path_key(path: &str, case_insensitive: bool) -> String {
+    let slashed = path.replace('\\', "/");
+    let plain = slashed.strip_prefix("//?/").unwrap_or(&slashed).trim_end_matches('/');
+    if case_insensitive { plain.to_lowercase() } else { plain.to_string() }
+}
+
 /// Which of `files` (relative to `root`, `/`-separated) `path` names, `path` being a path tsc
-/// returned. Told file names are case-insensitive, tsc returns them lowercased
-/// (`/users/me/…` for `/Users/me/…`), so they are compared without case then.
+/// returned. Paths are compared by `path_key`.
 pub fn workspace_file<'a>(root: &Path, path: &Path, files: impl IntoIterator<Item = &'a str>, case_insensitive: bool) -> Option<usize> {
-    let fold = |s: &str| if case_insensitive { s.to_lowercase() } else { s.to_string() };
-    let slashed = |p: &Path| fold(&p.to_string_lossy().replace('\\', "/"));
-    let (root, path) = (slashed(root), slashed(path));
+    let root = path_key(&root.to_string_lossy(), case_insensitive);
+    let path = path_key(&path.to_string_lossy(), case_insensitive);
     let rel = path.strip_prefix(&root)?.strip_prefix('/')?;
-    files.into_iter().position(|f| fold(f) == rel)
+    files.into_iter().position(|f| if case_insensitive { f.to_lowercase() == rel } else { f == rel })
 }
 
 /// UTF-16 offset of the UTF-8 byte offset `byte` in `text`.
@@ -209,7 +218,7 @@ impl Tsgo {
             self.request("release", json!({ "snapshot": old }))?;
         }
         for p in changes.changed.iter().chain(&changes.created).chain(&changes.deleted) {
-            self.files.remove(p.to_string_lossy().as_ref());
+            self.files.remove(&path_key(&p.to_string_lossy(), CASE_INSENSITIVE));
         }
         Ok(())
     }
@@ -265,11 +274,12 @@ impl Tsgo {
 
     /// The end offset of node `index` in `path`'s binary source file.
     fn node_end(&mut self, path: &str, index: usize) -> Result<Option<usize>, TsgoError> {
-        if !self.files.contains_key(path) {
+        let key = path_key(path, CASE_INSENSITIVE);
+        if !self.files.contains_key(&key) {
             let bytes = self.request_raw("getSourceFile", json!({ "snapshot": self.snapshot, "project": self.project, "file": path }))?;
-            self.files.insert(path.to_string(), bytes);
+            self.files.insert(key.clone(), bytes);
         }
-        let b = &self.files[path];
+        let b = &self.files[&key];
         let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize);
         let Some(nodes) = u32_at(HEADER_OFFSET_NODES) else {
             return Ok(None);
@@ -398,5 +408,25 @@ mod tests {
         // Outside the project, or not one of its files.
         assert_eq!(file("/users/me/ideaprojects/app/other.ts", true), None);
         assert_eq!(file("/users/me/ideaprojects/app/src/gone.ts", true), None);
+    }
+
+    #[test]
+    fn a_filesystem_root_or_a_verbatim_windows_root_still_contains_its_files() {
+        let files = ["App.ts"];
+        let file = |root: &str, path: &str| workspace_file(Path::new(root), Path::new(path), files, true);
+        assert_eq!(file("/", "/app.ts"), Some(0));
+        assert_eq!(file(r"C:\", "c:/app.ts"), Some(0));
+        // `canonicalize` gives Windows roots a verbatim prefix; tsc's paths have none.
+        assert_eq!(file(r"\\?\C:\Users\me\app", "c:/users/me/app/app.ts"), Some(0));
+        assert_eq!(file("/", "app.ts"), None);
+    }
+
+    #[test]
+    fn the_watcher_and_tsc_name_one_file_by_one_key() {
+        // The source-file cache is filled with tsc's paths and emptied with the watcher's.
+        assert_eq!(path_key("/Users/me/App/src/App.ts", true), path_key("/users/me/app/src/app.ts", true));
+        assert_eq!(path_key(r"\\?\C:\Users\me\App.ts", true), path_key("c:/users/me/app.ts", true));
+        assert_ne!(path_key("/Users/me/App.ts", false), path_key("/users/me/app.ts", false));
+        assert_eq!(path_key("/Users/me/App.ts", false), "/Users/me/App.ts");
     }
 }

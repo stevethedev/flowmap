@@ -23,7 +23,9 @@ fn copy_dir(from: &Path, to: &Path) {
 fn kept_compiler_matches_a_fresh_one_after_an_edit() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let tsc = dev_binary(&repo).expect("Tier 2 needs sidecar/node_modules (npm ci --ignore-scripts)");
-    let tmp = std::env::temp_dir().join(format!("flowmap-incremental-{}", std::process::id()));
+    // Capitals in the path: on macOS and Windows tsc returns it lowercased, and the kept
+    // compiler must still match its paths to the workspace's and to the watcher's.
+    let tmp = std::env::temp_dir().join(format!("Flowmap-Incremental-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     copy_dir(&repo.join("fixtures/_stubs"), &tmp.join("fixtures/_stubs"));
     let dir: PathBuf = tmp.join("fixtures/tier2/typed-callback-prop");
