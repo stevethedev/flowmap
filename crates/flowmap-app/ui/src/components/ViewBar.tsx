@@ -5,6 +5,12 @@ import { SearchBox } from "./SearchBox";
 /** How the view on screen is shown. */
 export type Mode = "diagram" | "outline";
 
+/** What the window last said: news, or that something failed. */
+export interface Status {
+  readonly text: string;
+  readonly tone: "info" | "error";
+}
+
 /** The longest commit title the Compare picker shows whole. */
 const TITLE_MAX = 48;
 
@@ -29,7 +35,7 @@ export function ViewBar({
   search: { find: (q: string) => Promise<Hit[]>; kindOf: (box: string) => BoxKind; onJump: (h: Hit) => void } | null;
   /** Comparing with a commit, when the view can be compared. */
   comparing: Comparing | null;
-  status: string;
+  status: Status;
   /** Why the diagram may be out of date, if it may. */
   stale: string | null;
   onStale: () => void;
@@ -76,7 +82,15 @@ export function ViewBar({
           </select>
         </label>
       )}
-      <span className="status">{status}</span>
+      {status.tone === "error" ? (
+        <span className="status is-error" role="alert">
+          {status.text}
+        </span>
+      ) : (
+        <span className="status" role="status">
+          {status.text}
+        </span>
+      )}
       {stale && (
         <button className="badge" title={stale} onClick={onStale}>
           Stale

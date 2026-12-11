@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { BoxKind, Hit } from "../types";
 
 /** The short kind a search hit shows. */
@@ -27,6 +27,7 @@ export function SearchBox({
   const [active, setActive] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const asked = useRef(0);
+  const listId = useId();
   // The latest `find`, so a new view does not ask again for what is typed.
   const findRef = useRef(find);
   findRef.current = find;
@@ -84,8 +85,9 @@ export function SearchBox({
         placeholder="Find a function or datum  /"
         aria-label="Find a function or datum"
         aria-expanded={hits !== null}
-        aria-controls="search-hits"
-        aria-activedescendant={hits?.length ? `hit-${active}` : undefined}
+        aria-controls={listId}
+        aria-activedescendant={hits?.length ? `${listId}-${active}` : undefined}
+        aria-autocomplete="list"
         role="combobox"
         spellCheck={false}
         onChange={(e) => {
@@ -124,14 +126,14 @@ export function SearchBox({
         }}
       />
       {hits !== null && (
-        <ul className="hits" id="search-hits" role="listbox">
+        <ul className="hits" id={listId} role="listbox" aria-label="Search results">
           {hits.length === 0 ? (
             <li className="none">Nothing in this use case is called that</li>
           ) : (
             hits.map((h, i) => (
               <li
                 key={`${h.kind}:${h.box}:${h.label}`}
-                id={`hit-${i}`}
+                id={`${listId}-${i}`}
                 role="option"
                 aria-selected={i === active}
                 onMouseEnter={() => {

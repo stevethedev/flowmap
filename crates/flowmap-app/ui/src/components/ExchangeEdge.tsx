@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps } from "@xyflow/react";
 import { edgeLabel, fmtSet, whenLabel } from "../layout";
 import { strongest } from "../model/selection";
@@ -8,7 +9,8 @@ import { useUi } from "../ui";
 export type XData = { x: Exchange; onPick: (id: number) => void; at?: { x: number; y: number } };
 export type XEdge = Edge<XData, "exchange">;
 
-export function ExchangeEdge(props: EdgeProps<XEdge>): React.JSX.Element | null {
+/** Memoized, as React Flow asks of custom edges: it re-renders them on every change to its store. */
+export const ExchangeEdge = memo(function ExchangeEdge(props: EdgeProps<XEdge>): React.JSX.Element | null {
   const ui = useUi();
   if (!props.data) return null;
   const { x, onPick, at } = props.data;
@@ -60,4 +62,4 @@ export function ExchangeEdge(props: EdgeProps<XEdge>): React.JSX.Element | null 
       </EdgeLabelRenderer>
     </>
   );
-}
+});

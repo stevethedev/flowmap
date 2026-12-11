@@ -17,6 +17,12 @@ import type {
   Updated,
 } from "./types";
 
+/** The editor code opens in, and the ones Flowmap knows, as `[id, name]`. */
+export interface Editors {
+  readonly chosen: string;
+  readonly known: readonly (readonly [string, string])[];
+}
+
 // Every command takes ids, never paths (design: Security).
 export const backend = {
   startup: (): Promise<Opened | null> => invoke<Opened | null>("startup"),
@@ -28,7 +34,7 @@ export const backend = {
   /** Opens the `nth` of those places in the chosen editor. */
   openCode: (target: CodeTarget, open: readonly string[], nth: number): Promise<null> => invoke<null>("open_code", { target, open, nth }),
   /** The editor code opens in, and the ones Flowmap knows. */
-  editors: (): Promise<{ chosen: string; known: [string, string][] }> => invoke<{ chosen: string; known: [string, string][] }>("editors"),
+  editors: (): Promise<Editors> => invoke<Editors>("editors"),
   setEditor: (editor: string): Promise<null> => invoke<null>("set_editor", { editor }),
   /** The folder's commits, newest first, from the one checked out; fails outside a repository. */
   commits: (): Promise<Commit[]> => invoke<Commit[]>("commits"),

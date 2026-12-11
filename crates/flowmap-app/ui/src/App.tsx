@@ -7,8 +7,9 @@ import { Outline } from "./components/Outline";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
-import { SYSTEM_CASE, TopBar, type ExportFormat } from "./components/TopBar";
-import { ViewBar, type Mode } from "./components/ViewBar";
+import type { ExportFormat } from "./components/ExportMenu";
+import { SYSTEM_CASE, TopBar } from "./components/TopBar";
+import { ViewBar, type Mode, type Status } from "./components/ViewBar";
 import { useCamera } from "./hooks/useCamera";
 import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
@@ -21,6 +22,9 @@ import { markOf, type Selection, type Trace } from "./model/selection";
 import type { BoxKind, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
+/** What the side panel shows. */
+type Panel = "inspector" | "suggest" | "diagnostics";
+
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
 
@@ -28,7 +32,10 @@ const CASE_PREFIX = "case:";
 function Workspace(): React.JSX.Element {
   const [project, setProject] = useState<Opened | null>(null);
   const [useCase, setUseCase] = useState("");
-  const [status, setStatus] = useState("");
+  const [status, setStatus] = useState<Status>({ text: "", tone: "info" });
+  const say = useCallback((text: string): void => {
+    setStatus({ text, tone: "info" });
+  }, []);
   const [busy, setBusy] = useState(false);
   const [view, setView] = useState<View | null>(null);
   const [open, setOpen] = useState<readonly string[]>([]);
@@ -37,9 +44,8 @@ function Workspace(): React.JSX.Element {
   const [trace, setTrace] = useState<Trace | null>(null);
   const [diag, setDiag] = useState<Diagnostics | null>(null);
   const [stale, setStale] = useState<string | null>(null);
-  const [showDiag, setShowDiag] = useState(false);
+  const [panel, setPanel] = useState<Panel>("inspector");
   const [suggested, setSuggested] = useState<SuggestedUseCase[] | null>(null);
-  const [showSuggest, setShowSuggest] = useState(false);
   const [mode, setMode] = useState<Mode>("diagram");
   const { changed, pulse } = useChangePulse();
   const camera = useCamera(view, placed);
@@ -47,7 +53,7 @@ function Workspace(): React.JSX.Element {
   const inSystem = useCase === SYSTEM_CASE;
 
   const fail = useCallback((e: unknown): void => {
-    setStatus(`Error: ${String(e)}`);
+    setStatus({ text: `Error: ${String(e)}`, tone: "error" });
   }, []);
   const comparing = useComparison(project, view, open, useCase !== "" && !inSystem, fail);
   const saveSoon = useSaveView(view, open, sel);
@@ -71,7 +77,7 @@ function Workspace(): React.JSX.Element {
     async (id: string) => {
       setUseCase(id);
       setBusy(true);
-      setStatus("Analyzing…");
+      say("Analyzing…");
       try {
         if (id === SYSTEM_CASE) {
           const s = await backend.systemView();
@@ -80,7 +86,7 @@ function Workspace(): React.JSX.Element {
           setDiag(null);
           setStale(null);
           const n = s.view.boxes.filter((b) => b.kind === "usecase").length;
-          setStatus(`System · ${n} use cases · open one to see its own diagram`);
+          say(`System · ${n} use cases · open one to see its own diagram`);
           return;
         }
         const a = await backend.analyze(id);
@@ -88,7 +94,7 @@ function Workspace(): React.JSX.Element {
         restoreNext(asCamera(parseJson(a.saved?.camera)));
         await show(a.view, a.open);
         setSel(asSelection(parseJson(a.saved?.selection)));
-        setStatus(`Tier ${a.tier} · ${a.millis} ms`);
+        say(`Tier ${a.tier} · ${a.millis} ms`);
         setDiag(a.diagnostics);
         const b = a.diagnostics.broken.at(0);
         setStale(b ? `${b.file}:${b.line} does not parse (${b.message}); the diagram may be incomplete` : null);
@@ -98,7 +104,7 @@ function Workspace(): React.JSX.Element {
         setBusy(false);
       }
     },
-    [show, restoreNext, fail],
+    [show, restoreNext, say, fail],
   );
 
   const opened = useCallback(
@@ -106,11 +112,11 @@ function Workspace(): React.JSX.Element {
       if (!p) return;
       setProject(p);
       setView(null);
-      setStatus(p.problem ?? "");
+      say(p.problem ?? "");
       const first = p.cases.at(0);
       if (first) void runCase(p.last_case ?? first.id);
     },
-    [runCase],
+    [runCase, say],
   );
 
   const started = useRef(false);
@@ -129,11 +135,11 @@ function Workspace(): React.JSX.Element {
       // A file mid-edit: the last good diagram stays, marked stale (design: Edge cases).
       if (u.stale && u.problem) {
         setStale(u.problem);
-        setStatus("Showing the last good diagram");
+        say("Showing the last good diagram");
         return;
       }
       if (u.problem) {
-        setStatus(`Not updated: ${u.problem}`);
+        setStatus({ text: `Not updated: ${u.problem}`, tone: "error" });
         return;
       }
       setStale(null);
@@ -145,7 +151,7 @@ function Workspace(): React.JSX.Element {
         if (before) pulse(changes(before, s.view));
         const t = latest.current.trace;
         setTrace(t ? { datum: t.datum, path: await backend.datumPath(s.open, t.datum) } : null);
-        setStatus(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
+        say(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
       } catch (e) {
         fail(e);
       }
@@ -158,7 +164,7 @@ function Workspace(): React.JSX.Element {
         f();
       });
     };
-  }, [show, pulse, fail]);
+  }, [show, pulse, say, fail]);
 
   const toggle = useCallback(
     async (id: string, opening: boolean) => {
@@ -265,7 +271,7 @@ function Workspace(): React.JSX.Element {
     const labels = [...placeLabels(view, placed)].map(([id, at]) => ({ id, x: at.x, y: at.y }));
     try {
       const name = await backend.exportView(format, open, boxes, labels);
-      if (name) setStatus(`Exported ${name}`);
+      if (name) say(`Exported ${name}`);
     } catch (e) {
       fail(e);
     }
@@ -277,13 +283,12 @@ function Workspace(): React.JSX.Element {
   };
 
   const findUseCases = useCallback(async () => {
-    setShowSuggest(true);
-    setShowDiag(false);
+    setPanel("suggest");
     setSuggested(null);
     try {
       setSuggested(await backend.suggestUseCases());
     } catch (e) {
-      setShowSuggest(false);
+      setPanel("inspector");
       fail(e);
     }
   }, [fail]);
@@ -291,17 +296,20 @@ function Workspace(): React.JSX.Element {
     async (id: string) => {
       try {
         const p = await backend.addUseCase(id);
-        setShowSuggest(false);
+        setPanel("inspector");
         setProject(p);
-        setStatus(p.problem ?? "");
+        say(p.problem ?? "");
         if (p.cases.some((c) => c.id === id)) void runCase(id);
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [runCase],
+    [runCase, say],
   );
+  const backToInspector = (): void => {
+    setPanel("inspector");
+  };
   const selectBox = (id: string): void => {
     setSel({ kind: "box", id });
   };
@@ -326,13 +334,13 @@ function Workspace(): React.JSX.Element {
         status={status}
         stale={stale}
         onStale={() => {
-          setShowDiag(true);
+          setPanel("diagnostics");
         }}
         mode={view ? mode : null}
         onMode={setMode}
-        diagnostics={diag ? showDiag : null}
+        diagnostics={diag ? panel === "diagnostics" : null}
         onDiagnostics={() => {
-          setShowDiag((s) => !s);
+          setPanel((p) => (p === "diagnostics" ? "inspector" : "diagnostics"));
         }}
       />
       <main>
@@ -356,23 +364,10 @@ function Workspace(): React.JSX.Element {
             <EmptyState problem={project?.problem ?? null} onFindUseCases={() => void findUseCases()} />
           )}
         </div>
-        {showSuggest ? (
-          <SuggestionsPanel
-            found={suggested}
-            onAdd={addUseCase}
-            onClose={() => {
-              setShowSuggest(false);
-            }}
-          />
-        ) : showDiag && diag ? (
-          <DiagnosticsPanel
-            diag={diag}
-            view={view}
-            stale={stale}
-            onClose={() => {
-              setShowDiag(false);
-            }}
-          />
+        {panel === "suggest" ? (
+          <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={backToInspector} />
+        ) : panel === "diagnostics" && diag ? (
+          <DiagnosticsPanel diag={diag} view={view} stale={stale} onClose={backToInspector} />
         ) : view ? (
           <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
         ) : (

@@ -34,6 +34,15 @@ describe("SearchBox", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
+  it("tells assistive tech that it suggests from a list, and which hit is active", async () => {
+    const { input } = setup(() => Promise.resolve([hit("a"), hit("b")]));
+    expect(input.getAttribute("aria-autocomplete")).toBe("list");
+    await userEvent.type(input, "x");
+    await screen.findAllByRole("option");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(input.getAttribute("aria-activedescendant")).toBe(screen.getByRole("option", { selected: true }).id);
+  });
+
   it("says so when nothing matches", async () => {
     const { input } = setup(() => Promise.resolve([]));
     await userEvent.type(input, "zzz");

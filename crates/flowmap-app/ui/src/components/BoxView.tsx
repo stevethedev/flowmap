@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 import { shownNotes } from "../layout";
 import { countsFunctions } from "../model/boxes";
@@ -9,7 +10,8 @@ import { NoteLine } from "./DataSet";
 export type BoxData = { box: VisibleBox };
 export type BoxNode = Node<BoxData, "box">;
 
-export function BoxView({ data, selected }: NodeProps<BoxNode>): React.JSX.Element {
+/** Memoized, as React Flow asks of custom nodes: it re-renders them on every change to its store. */
+export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNode>): React.JSX.Element {
   const ui = useUi();
   const b = data.box;
   const notes = ui.notesOf.get(b.id) ?? [];
@@ -69,4 +71,4 @@ export function BoxView({ data, selected }: NodeProps<BoxNode>): React.JSX.Eleme
         ))}
     </div>
   );
-}
+});

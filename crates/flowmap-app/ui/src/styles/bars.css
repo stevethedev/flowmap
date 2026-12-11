@@ -64,6 +64,10 @@ h1 {
   margin-left: auto;
   color: var(--mute);
 }
+.status.is-error {
+  color: var(--red);
+  font-weight: 600;
+}
 
 /* The Stale badge, for a file mid-edit. */
 .badge {
@@ -183,4 +187,35 @@ h1 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Export, a menu button. */
+.menu-button {
+  position: relative;
+}
+.menu {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  right: 0;
+  display: grid;
+  min-width: 190px;
+  padding: 4px;
+  background: var(--bg);
+  border: 1.5px solid var(--ink);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop);
+}
+.menu [role="menuitem"] {
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  padding: 6px 10px;
+  text-align: left;
+  cursor: pointer;
+}
+.menu [role="menuitem"]:hover,
+.menu [role="menuitem"]:focus-visible {
+  background: var(--soft);
+  outline: none;
 }

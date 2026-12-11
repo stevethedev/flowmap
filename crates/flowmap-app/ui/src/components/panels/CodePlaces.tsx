@@ -1,14 +1,24 @@
 import { useEffect, useState } from "react";
-import { backend } from "../../backend";
+import { backend, type Editors } from "../../backend";
 import type { CodeTarget } from "../../types";
 import { useUi } from "../../ui";
 
 /** Where a box or a line is in the code, each place a button that opens it in the editor. */
+/** The editors, asked for once: every selection shows them. */
+let editorsAsked: Promise<Editors> | null = null;
+function editorsOnce(): Promise<Editors> {
+  editorsAsked ??= backend.editors().catch((e: unknown) => {
+    editorsAsked = null;
+    throw e;
+  });
+  return editorsAsked;
+}
+
 export function CodePlaces({ target }: { target: CodeTarget }): React.JSX.Element | null {
   const ui = useUi();
   const [places, setPlaces] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [editors, setEditors] = useState<{ chosen: string; known: [string, string][] } | null>(null);
+  const [editors, setEditors] = useState<Editors | null>(null);
   const key = JSON.stringify(target);
   useEffect(() => {
     let live = true;
@@ -29,7 +39,7 @@ export function CodePlaces({ target }: { target: CodeTarget }): React.JSX.Elemen
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, ui.open]);
   useEffect(() => {
-    backend.editors().then(setEditors, () => {});
+    editorsOnce().then(setEditors, () => {});
   }, []);
   if (!places || places.length === 0) return null;
   const shown = places.slice(0, 12);
@@ -63,7 +73,9 @@ export function CodePlaces({ target }: { target: CodeTarget }): React.JSX.Elemen
               const chosen = e.target.value;
               backend.setEditor(chosen).then(
                 () => {
-                  setEditors({ ...editors, chosen });
+                  const next = { ...editors, chosen };
+                  editorsAsked = Promise.resolve(next);
+                  setEditors(next);
                 },
                 (err: unknown) => {
                   setError(String(err));
