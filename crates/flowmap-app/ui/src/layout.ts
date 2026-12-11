@@ -164,7 +164,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
   // between boxes in different open boxes is laid out as an edge between the two boxes
   // that hold them side by side; React Flow still draws it end to end.
   const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
-  const ancestry = (id: string) => {
+  const ancestry = (id: string): string[] => {
     const out: string[] = [];
     for (let cur: string | null | undefined = id; cur; cur = parentOf.get(cur)) out.unshift(cur);
     return out;
@@ -201,7 +201,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
     "elk.aspectRatio": "1.6",
   };
 
-  const between = (container: string) => ({
+  const between = (container: string): Record<string, string> => ({
     "elk.layered.spacing.nodeNodeBetweenLayers": String(Math.min(LABEL_MAX, (labelRoom.get(container) ?? 40) + 40)),
   });
 
@@ -239,7 +239,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
   };
   const out = await elk.layout(graph);
   const placed = new Map<string, Placed>();
-  const walk = (n: ElkNode) => {
+  const walk = (n: ElkNode): void => {
     for (const c of n.children ?? []) {
       placed.set(c.id, { id: c.id, x: c.x ?? 0, y: c.y ?? 0, w: c.width ?? 0, h: c.height ?? 0 });
       walk(c);
@@ -265,7 +265,7 @@ function exchangeKey(x: Exchange): string {
  * carry other data (design: Live updates, the changed nodes and edges pulse).
  */
 export function changes(before: View, after: View): Changes {
-  const sig = (v: View, id: string) =>
+  const sig = (v: View, id: string): string =>
     JSON.stringify([v.notes.filter((n) => n.box === id), v.gaps.filter((g) => g.box === id).map((g) => g.text)]);
   const had = new Set(before.boxes.map((b) => b.id));
   const boxes = new Set(after.boxes.filter((b) => !had.has(b.id) || sig(before, b.id) !== sig(after, b.id)).map((b) => b.id));
