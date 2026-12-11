@@ -4,7 +4,7 @@
   "categories": {
     "correctness": "off"
   },
-  "ignorePatterns": ["dist/**", "src/bindings.ts"],
+  "ignorePatterns": ["dist/**", "node_modules/**", "src/bindings.ts"],
   "overrides": [
     {
       "files": ["**/*.{ts,tsx,mts,cts}"],
