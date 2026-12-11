@@ -38,13 +38,10 @@ fn err(e: impl std::fmt::Display) -> HistoryError {
 /// The repository `folder` is in, and the folder's path inside it (`""` at its top).
 fn open(folder: &Path) -> Result<(gix::Repository, String), HistoryError> {
     let folder = std::fs::canonicalize(folder).map_err(err)?;
-    // No configuration from the system, the user or the environment.
-    let opts = gix::open::Options::isolated();
-    let repo = gix::ThreadSafeRepository::discover_opts(
-        &folder,
-        gix::discover::upwards::Options::default(),
-        gix::sec::trust::Mapping { full: opts.clone(), reduced: opts },
-    )
+    // No configuration from the system, the user or the environment, whatever the repository's trust.
+    let repo = gix::ThreadSafeRepository::discover_opts(&folder, gix::discover::upwards::Options::default(), |_, _| {
+        gix::open::Options::isolated()
+    })
     .map_err(|e| HistoryError(format!("{} is not in a git repository ({e})", folder.display())))?
     .to_thread_local();
     let top = repo.workdir().ok_or_else(|| HistoryError("the repository has no working folder".into()))?;
