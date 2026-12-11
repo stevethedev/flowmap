@@ -4,7 +4,9 @@ import ELK, { type ElkExtendedEdge, type ElkNode } from "elkjs/lib/elk-api.js";
 import workerUrl from "elkjs/lib/elk-worker.min.js?url";
 import type { Exchange, Note, View, VisibleBox } from "./types";
 
-const elk = new ELK({ workerUrl });
+// Made on the first layout: ELK starts its worker when constructed, and the pure helpers
+// below are also used where there is no worker (the tests).
+let elk: InstanceType<typeof ELK> | undefined;
 const ROOT = "__root";
 
 export const EMPTY = "∅";
@@ -123,8 +125,8 @@ export function placeLabels(view: View, placed: Map<string, Placed>): Map<number
       moved = false;
       for (const d of done) {
         if (Math.abs(d.x - l.x) < (d.w + l.w) / 2 + 4 && Math.abs(d.y - y) < (d.h + l.h) / 2 + 4) {
-          // Only ever down: set back up to clear a lower label, it could meet the one it
-          // left and the two would trade it back and forth for ever.
+          // Only when that lowers it: after a move, rounding can leave the label still
+          // touching the one it cleared, and moving it to the same place again never ends.
           const below = d.y + (d.h + l.h) / 2 + 4;
           if (below > y) {
             y = below;
@@ -237,6 +239,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
     children: tops.map(build),
     edges: edgesIn.get(ROOT) ?? [],
   };
+  elk ??= new ELK({ workerUrl });
   const out = await elk.layout(graph);
   const placed = new Map<string, Placed>();
   const walk = (n: ElkNode): void => {

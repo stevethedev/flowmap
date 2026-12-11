@@ -49,6 +49,8 @@ node scripts/check-fixtures.mjs                  # fixtures typecheck with TS 7.
 FLOWMAP_EXCALIDRAW=/path/to/excalidraw cargo test -p flowmap-core --release --test acceptance  # skips if unset
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # needs ui/dist built
 (cd crates/flowmap-app/ui && npm ci --ignore-scripts)  # the app's JS deps
+(cd crates/flowmap-app/ui && npm run check)  # the webview: types, oxlint, Prettier, knip (`npm run fix` fixes what it can)
+(cd crates/flowmap-app/ui && npm test)       # the webview's unit tests (vitest; `layout.ts` so far)
 (cd crates/flowmap-app/ui && npm run tauri dev)  # the app; the script runs the CLI from crates/flowmap-app, beside
                                                  # tauri.conf.json; `npm run tauri -- dev -- -- <folder>` opens one
 ```
@@ -193,8 +195,9 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
    lists what is gone in the side panel; it matches exchanges by `xkey` (asker, answerer, data), not by id.
    CLI `commits <src>`, `compare <src> --entry --rev [--open|--reveal] [--json]`. Fixture fixtures/compare
    (`use-case.json`, so the fixture walks skip it), tests/compare.rs (builds a two-commit repository with git).
-   Fixed on the way: `placeLabels` could move a label up and down between two others for ever (hono's fetch
-   with hono-base.ts open hung the webview); a label now only moves down.
+   Fixed on the way: `placeLabels` could move a label to the same place for ever, when rounding left it still
+   touching the label it had cleared (hono's fetch with hono-base.ts open hung the webview); a label now moves
+   only when that lowers it (`layout.test.ts` pins it).
    Jumping to the code (design: Jumping to the code): each flow `Exchange` keeps the call it was made in (`Run::cur`,
    set around every `call`; `site` wins) as `line` = `rel:line` at the end of the run; `Model::code_of(box)` (a
    function where it starts, a store where its name is first written, a file at line 1) and
@@ -289,5 +292,6 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
 ## Working style
 
 - Test-first: a rule lands with its fixture passing and its line removed from `fixtures/PENDING`.
+- UI logic (anything outside a component's JSX, such as `layout.ts`) lands with a vitest test beside it (`*.test.ts`).
 - Goldens are canonical; `flowmap fmt-trace <file>` prints the canonical form.
 - Keep dependencies few; every new crate must pass `cargo deny check`.
