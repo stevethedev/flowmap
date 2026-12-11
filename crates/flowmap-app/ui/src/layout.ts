@@ -4,7 +4,9 @@ import ELK, { type ElkExtendedEdge, type ElkNode } from "elkjs/lib/elk-api.js";
 import workerUrl from "elkjs/lib/elk-worker.min.js?url";
 import type { Exchange, Note, View, VisibleBox } from "./types";
 
-const elk = new ELK({ workerUrl });
+// Made on the first layout: ELK starts its worker when constructed, and the pure helpers
+// below are also used where there is no worker (the tests).
+let elk: InstanceType<typeof ELK> | undefined;
 const ROOT = "__root";
 
 export const EMPTY = "∅";
@@ -119,12 +121,12 @@ export function placeLabels(view: View, placed: Map<string, Placed>): Map<number
   const out = new Map<number, { x: number; y: number }>();
   for (const l of want) {
     let y = l.y;
-    for (let moved = true; moved; ) {
+    for (let moved = true; moved;) {
       moved = false;
       for (const d of done) {
         if (Math.abs(d.x - l.x) < (d.w + l.w) / 2 + 4 && Math.abs(d.y - y) < (d.h + l.h) / 2 + 4) {
-          // Only ever down: set back up to clear a lower label, it could meet the one it
-          // left and the two would trade it back and forth for ever.
+          // Only when that lowers it: after a move, rounding can leave the label still
+          // touching the one it cleared, and moving it to the same place again never ends.
           const below = d.y + (d.h + l.h) / 2 + 4;
           if (below > y) {
             y = below;
@@ -164,7 +166,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
   // between boxes in different open boxes is laid out as an edge between the two boxes
   // that hold them side by side; React Flow still draws it end to end.
   const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
-  const ancestry = (id: string) => {
+  const ancestry = (id: string): string[] => {
     const out: string[] = [];
     for (let cur: string | null | undefined = id; cur; cur = parentOf.get(cur)) out.unshift(cur);
     return out;
@@ -201,7 +203,7 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
     "elk.aspectRatio": "1.6",
   };
 
-  const between = (container: string) => ({
+  const between = (container: string): Record<string, string> => ({
     "elk.layered.spacing.nodeNodeBetweenLayers": String(Math.min(LABEL_MAX, (labelRoom.get(container) ?? 40) + 40)),
   });
 
@@ -237,9 +239,10 @@ export async function layout(view: View): Promise<Map<string, Placed>> {
     children: tops.map(build),
     edges: edgesIn.get(ROOT) ?? [],
   };
+  elk ??= new ELK({ workerUrl });
   const out = await elk.layout(graph);
   const placed = new Map<string, Placed>();
-  const walk = (n: ElkNode) => {
+  const walk = (n: ElkNode): void => {
     for (const c of n.children ?? []) {
       placed.set(c.id, { id: c.id, x: c.x ?? 0, y: c.y ?? 0, w: c.width ?? 0, h: c.height ?? 0 });
       walk(c);
@@ -265,15 +268,10 @@ function exchangeKey(x: Exchange): string {
  * carry other data (design: Live updates, the changed nodes and edges pulse).
  */
 export function changes(before: View, after: View): Changes {
-  const sig = (v: View, id: string) =>
-    JSON.stringify([
-      v.notes.filter((n) => n.box === id),
-      v.gaps.filter((g) => g.box === id).map((g) => g.text),
-    ]);
+  const sig = (v: View, id: string): string =>
+    JSON.stringify([v.notes.filter((n) => n.box === id), v.gaps.filter((g) => g.box === id).map((g) => g.text)]);
   const had = new Set(before.boxes.map((b) => b.id));
-  const boxes = new Set(
-    after.boxes.filter((b) => !had.has(b.id) || sig(before, b.id) !== sig(after, b.id)).map((b) => b.id),
-  );
+  const boxes = new Set(after.boxes.filter((b) => !had.has(b.id) || sig(before, b.id) !== sig(after, b.id)).map((b) => b.id));
   const old = new Set(before.exchanges.map(exchangeKey));
   const exchanges = new Set(after.exchanges.filter((x) => !old.has(exchangeKey(x))).map((x) => x.id));
   return { boxes, exchanges };

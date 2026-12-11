@@ -1,5 +1,7 @@
 //! Comparing a use case at two commits (design: Comparing commits).
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::compare::{Change, compare, summary};
 use flowmap_core::view::Tree;
 use flowmap_core::{Entry, Level, Options, Tier, analyze_model};
@@ -24,7 +26,7 @@ fn what_was_added_changed_and_is_gone() {
     let all: BTreeSet<String> = tn.nodes.keys().cloned().collect();
     let c = compare(&then, &tt, &now, &tn, &all);
     assert_eq!(
-        summary(&c),
+        summary(&c).unwrap(),
         "\
 + box rules.ts
 + box rules.ts#validate
@@ -36,18 +38,10 @@ fn what_was_added_changed_and_is_gone() {
 "
     );
     // The same at a glance, with the files closed: the new file, and the changed lines.
-    let closed = BTreeSet::from([".".to_string()]);
+    let closed = BTreeSet::from([".".to_owned()]);
     let c = compare(&then, &tt, &now, &tn, &closed);
-    assert!(
-        c.boxes
-            .iter()
-            .any(|b| b.id == "rules.ts" && b.change == Change::Added)
-    );
-    assert!(
-        c.exchanges
-            .iter()
-            .any(|x| x.answerer == "rules.ts" && x.change == Change::Added)
-    );
+    assert!(c.boxes.iter().any(|b| b.id == "rules.ts" && b.change == Change::Added));
+    assert!(c.exchanges.iter().any(|x| x.answerer == "rules.ts" && x.change == Change::Added));
     // Nothing differs from itself.
     assert!(compare(&now, &tn, &now, &tn, &all).is_empty());
 }
@@ -56,24 +50,16 @@ fn what_was_added_changed_and_is_gone() {
 fn an_earlier_commit_reads_as_that_code() {
     // A repository made here: the fixture's two versions as two commits.
     let tmp = std::env::temp_dir().join(format!("flowmap-history-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
     let src = tmp.join("src");
     std::fs::create_dir_all(&src).unwrap();
     let git = |args: &[&str]| {
         std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(&tmp)
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|o| o.status.success())
     };
     if !git(&["init", "-q"]) {
         eprintln!("no git: skipped");
@@ -99,20 +85,11 @@ fn an_earlier_commit_reads_as_that_code() {
     let sources = flowmap_core::history::sources_at(&src, &commits[1].id).unwrap();
     let entry = Entry::load(&dir().join("use-case.json")).unwrap();
     let root = std::fs::canonicalize(&src).unwrap();
-    let at = flowmap_core::analyze_sources(
-        &sources,
-        &root,
-        &entry,
-        &Options::new(Tier::One, Level::Function),
-    )
-    .unwrap();
+    let at = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let (then, _) = model(&dir().join("then"));
-    assert_eq!(
-        at.trace_at(Level::Function).to_string(),
-        then.trace_at(Level::Function).to_string()
-    );
-    assert!(flowmap_core::history::sources_at(&src, "0123456789abcdef").is_err());
-    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(at.trace_at(Level::Function).to_string(), then.trace_at(Level::Function).to_string());
+    flowmap_core::history::sources_at(&src, "0123456789abcdef").unwrap_err();
+    drop(std::fs::remove_dir_all(&tmp));
 }
 
 #[test]
@@ -120,7 +97,7 @@ fn a_closed_box_changed_inside() {
     // Only store.ts's insides differ: closed, its own lines are the same.
     let (then, tt) = model(&dir().join("then"));
     let (now, tn) = model(&dir().join("refactored"));
-    let open = BTreeSet::from([".".to_string(), "app.ts".to_string()]);
+    let open = BTreeSet::from([".".to_owned(), "app.ts".to_owned()]);
     let c = compare(&then, &tt, &now, &tn, &open);
-    assert_eq!(summary(&c), "* box store.ts\n");
+    assert_eq!(summary(&c).unwrap(), "* box store.ts\n");
 }

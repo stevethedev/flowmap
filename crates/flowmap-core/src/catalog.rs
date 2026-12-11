@@ -1,6 +1,7 @@
-//! The boundary and built-in catalogs (spec: Rule 5, Rule 6): what calls that leave the
-//! workspace mean. The built-in table ships in `catalog.toml`; a project adds its own in
-//! `.flowmap/catalog.toml`. Both are data: nothing in them is run.
+//! The boundary and built-in catalogs (spec: Rule 5, Rule 6): what calls that leave the workspace mean.
+//!
+//! The built-in table ships in `catalog.toml`; a project adds its own in `.flowmap/catalog.toml`. Both are
+//! data: nothing in them is run.
 
 use serde::Deserialize;
 
@@ -95,12 +96,21 @@ pub struct Catalog {
 
 impl Catalog {
     /// The catalog that ships with the analyzer.
-    pub fn builtin() -> Catalog {
-        Catalog::parse(BUILTIN).expect("the built-in catalog parses")
+    ///
+    /// # Panics
+    ///
+    /// If the catalog built into the analyzer does not parse, which its tests rule out.
+    #[expect(clippy::expect_used, reason = "the built-in catalog is a constant, and its tests parse it")]
+    #[must_use]
+    pub fn builtin() -> Self {
+        Self::parse(BUILTIN).expect("the built-in catalog parses")
     }
 
-    pub fn parse(text: &str) -> Result<Catalog, String> {
-        let c: Catalog = toml::from_str(text).map_err(|e| e.to_string())?;
+    /// # Errors
+    ///
+    /// When `text` is not catalog TOML, or its `version` is not 1; the message says which.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         match c.version {
             None | Some(1) => {}
             Some(v) if v > 1 => {
@@ -117,7 +127,8 @@ impl Catalog {
     }
 
     /// The built-in catalog with a project's entries added.
-    pub fn with(mut self, more: Catalog) -> Catalog {
+    #[must_use]
+    pub fn with(mut self, more: Self) -> Self {
         self.sink.extend(more.sink);
         self.exchange.extend(more.exchange);
         self.mutator.extend(more.mutator);
@@ -127,71 +138,59 @@ impl Catalog {
         self
     }
 
+    #[must_use]
     pub fn sink(&self, module: &str, function: &str) -> Option<&Sink> {
-        self.sink
-            .iter()
-            .find(|s| module_is(&s.module, module) && matches(&s.function, function))
+        self.sink.iter().find(|s| module_is(&s.module, module) && matches(&s.function, function))
     }
 
     /// The actor that answers `module`'s `function`, if the catalog names one.
+    #[must_use]
     pub fn actor(&self, module: &str, function: &str) -> Option<&str> {
-        self.exchange
-            .iter()
-            .find(|x| module_is(&x.module, module) && matches(&x.function, function))
-            .map(|x| x.actor.as_str())
+        self.exchange.iter().find(|x| module_is(&x.module, module) && matches(&x.function, function)).map(|x| x.actor.as_str())
     }
 
     /// Whether `module`'s `function` runs the function it is given (Rule 6.11).
+    #[must_use]
     pub fn callback(&self, module: &str, function: &str) -> bool {
-        self.callback
-            .iter()
-            .any(|c| module_is(&c.module, module) && matches(&c.function, function))
+        self.callback.iter().any(|c| module_is(&c.module, module) && matches(&c.function, function))
     }
 
     /// Whether a type is a way back to an actor: some method of it is a sink, as
     /// `FastifyReply.send` is (Rule 6.12).
+    #[must_use]
     pub fn sink_type(&self, module: &str, ty: &str) -> bool {
         let prefix = format!("{ty}.");
-        self.sink
-            .iter()
-            .any(|s| module_is(&s.module, module) && s.function.starts_with(&prefix))
+        self.sink.iter().any(|s| module_is(&s.module, module) && s.function.starts_with(&prefix))
     }
 
     /// Whether `module`'s `function` returns its receiver.
+    #[must_use]
     pub fn fluent(&self, module: &str, function: &str) -> bool {
-        self.fluent
-            .iter()
-            .any(|f| module_is(&f.module, module) && matches(&f.function, function))
+        self.fluent.iter().any(|f| module_is(&f.module, module) && matches(&f.function, function))
     }
 
     /// The handler entry for `module`'s `function`, if any.
+    #[must_use]
     pub fn handler(&self, module: &str, function: &str) -> Option<&Handler> {
-        self.handler
-            .iter()
-            .find(|h| module_is(&h.module, module) && matches(&h.function, function))
+        self.handler.iter().find(|h| module_is(&h.module, module) && matches(&h.function, function))
     }
 
+    #[must_use]
     pub fn mutates(&self, method: &str) -> bool {
-        self.mutator
-            .iter()
-            .any(|m| m.methods.iter().any(|x| x == method))
+        self.mutator.iter().any(|m| m.methods.iter().any(|x| x == method))
     }
 }
 
 /// Whether an import specifier is a catalog module: the package itself or a path inside
 /// it (`fastify/types/instance.js` is `fastify`).
 fn module_is(entry: &str, module: &str) -> bool {
-    module == entry
-        || module
-            .strip_prefix(entry)
-            .is_some_and(|rest| rest.starts_with('/'))
+    module == entry || module.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether a catalog function matches a called one: the same dotted names, where `*`
 /// matches any one name (`PrismaClient.*.*` matches `PrismaClient.booking.findFirst`).
 fn matches(pattern: &str, function: &str) -> bool {
-    let (p, f): (Vec<&str>, Vec<&str>) =
-        (pattern.split('.').collect(), function.split('.').collect());
+    let (p, f): (Vec<&str>, Vec<&str>) = (pattern.split('.').collect(), function.split('.').collect());
     p.len() == f.len() && p.iter().zip(&f).all(|(a, b)| *a == "*" || a == b)
 }
 
@@ -209,20 +208,13 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_refused() {
-        assert!(Catalog::parse("version = 1\n").is_ok());
-        assert!(
-            Catalog::parse("version = 2\n")
-                .unwrap_err()
-                .contains("newer")
-        );
+        Catalog::parse("version = 1\n").unwrap();
+        assert!(Catalog::parse("version = 2\n").unwrap_err().contains("newer"));
     }
 
     #[test]
     fn a_star_matches_one_name() {
-        assert!(matches(
-            "PrismaClient.*.*",
-            "PrismaClient.booking.findFirst"
-        ));
+        assert!(matches("PrismaClient.*.*", "PrismaClient.booking.findFirst"));
         assert!(!matches("PrismaClient.*.*", "PrismaClient.$transaction"));
         assert!(matches("fetch", "fetch"));
     }
@@ -230,28 +222,16 @@ mod tests {
     #[test]
     fn builtin_and_project_entries() {
         let c = Catalog::builtin();
-        assert_eq!(
-            c.sink("browser-fs-access", "fileSave").map(|s| s.payload),
-            Some(0)
-        );
+        assert_eq!(c.sink("browser-fs-access", "fileSave").map(|s| s.payload), Some(0));
         assert!(c.mutates("push") && !c.mutates("map"));
         assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
-        assert!(
-            Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n")
-                .is_err()
-        );
-        let more = Catalog::parse(
-            "[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n",
-        )
-        .unwrap();
+        Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n").unwrap_err();
+        let more =
+            Catalog::parse("[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n")
+                .unwrap();
         let c = c.with(more);
         assert_eq!(c.sink("./save", "download").map(|s| s.payload), Some(1));
         assert!(c.mutates("draw"));
-        assert!(
-            Catalog::parse(
-                "[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n"
-            )
-            .is_err()
-        );
+        Catalog::parse("[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n").unwrap_err();
     }
 }

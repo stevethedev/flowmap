@@ -1,0 +1,5 @@
+# Build output
+dist/
+package-lock.json
+# Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`: change the generator instead
+src/bindings.ts

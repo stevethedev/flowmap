@@ -46,9 +46,9 @@ pub struct Tree {
 /// The chain of containers from the system down to `b`, `b` included.
 pub(crate) fn chain(b: &str) -> Vec<String> {
     if b.starts_with("actor:") {
-        return vec![b.to_string()];
+        return vec![b.to_owned()];
     }
-    let mut out = vec![SYSTEM.to_string()];
+    let mut out = vec![SYSTEM.to_owned()];
     let path = b.strip_prefix("store:").unwrap_or(b);
     let (file, member) = match path.split_once('#') {
         Some((f, _)) => (f, true),
@@ -56,19 +56,18 @@ pub(crate) fn chain(b: &str) -> Vec<String> {
     };
     let folder_only = file.ends_with('/');
     let dirs: Vec<&str> = file.trim_end_matches('/').split('/').collect();
-    let n = if folder_only {
-        dirs.len()
-    } else {
-        dirs.len() - 1
-    };
-    for i in 0..n {
-        out.push(format!("{}/", dirs[..=i].join("/")));
+    let n = if folder_only { dirs.len() } else { dirs.len() - 1 };
+    let mut folder = String::new();
+    for d in dirs.iter().take(n) {
+        folder.push_str(d);
+        folder.push('/');
+        out.push(folder.clone());
     }
     if !folder_only && !file.is_empty() {
-        out.push(file.to_string());
+        out.push(file.to_owned());
     }
     if member {
-        out.push(b.to_string());
+        out.push(b.to_owned());
     }
     out
 }
@@ -91,19 +90,12 @@ fn kind_of(id: &str) -> BoxKind {
 
 fn label_of(id: &str, system: &str) -> String {
     match kind_of(id) {
-        BoxKind::Actor => id["actor:".len()..].to_string(),
-        BoxKind::System => system.to_string(),
-        BoxKind::UseCase => id.strip_prefix("case:").unwrap_or(id).to_string(),
-        BoxKind::Function | BoxKind::Store => id.split_once('#').map_or(id, |(_, m)| m).to_string(),
-        BoxKind::Folder => {
-            id.trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or(id)
-                .to_string()
-                + "/"
-        }
-        BoxKind::File => id.rsplit('/').next().unwrap_or(id).to_string(),
+        BoxKind::Actor => id.strip_prefix("actor:").unwrap_or(id).to_owned(),
+        BoxKind::System => system.to_owned(),
+        BoxKind::UseCase => id.strip_prefix("case:").unwrap_or(id).to_owned(),
+        BoxKind::Function | BoxKind::Store => id.split_once('#').map_or(id, |(_, m)| m).to_owned(),
+        BoxKind::Folder => id.trim_end_matches('/').rsplit('/').next().unwrap_or(id).to_owned() + "/",
+        BoxKind::File => id.rsplit('/').next().unwrap_or(id).to_owned(),
     }
 }
 
@@ -120,41 +112,40 @@ fn boxes_of(fact: &str, kind: Kind) -> Vec<&str> {
 
 impl Tree {
     /// `system` labels the system box, usually the analyzed folder's name.
-    pub fn from_trace(trace: &Trace, system: &str) -> Tree {
-        let mut t = Tree {
-            nodes: BTreeMap::new(),
-        };
+    ///
+    /// # Panics
+    ///
+    /// If a box's parent is not in the tree, which building it from `trace` rules out.
+    #[must_use]
+    pub fn from_trace(trace: &Trace, system: &str) -> Self {
+        let mut t = Self { nodes: BTreeMap::new() };
         t.add(SYSTEM, system);
         for l in &trace.lines {
             for b in boxes_of(&l.fact, l.kind) {
                 t.add(b, system);
             }
         }
-        let functions: Vec<String> = t
-            .nodes
-            .values()
-            .filter(|n| n.kind == BoxKind::Function)
-            .map(|n| n.id.clone())
-            .collect();
-        for f in functions {
-            let mut p = t.nodes[&f].parent.clone();
-            while let Some(id) = p {
+        let parents: Vec<Option<String>> = t.nodes.values().filter(|n| n.kind == BoxKind::Function).map(|n| n.parent.clone()).collect();
+        for mut p in parents {
+            while let Some(id) = p.take() {
+                #[expect(clippy::expect_used, reason = "`add` puts every box's parents in the tree")]
                 let n = t.nodes.get_mut(&id).expect("parent exists");
                 n.functions += 1;
-                p = n.parent.clone();
+                p.clone_from(&n.parent);
             }
         }
         t
     }
 
     fn add(&mut self, b: &str, system: &str) {
-        let c = chain(b);
-        for (i, id) in c.iter().enumerate() {
-            if self.nodes.contains_key(id) {
+        let mut parent: Option<String> = None;
+        for id in chain(b) {
+            if self.nodes.contains_key(&id) {
+                parent = Some(id);
                 continue;
             }
-            let parent = i.checked_sub(1).map(|j| c[j].clone());
             if let Some(p) = &parent {
+                #[expect(clippy::expect_used, reason = "the chain is walked from the root, so the parent was added on the step before")]
                 let kids = &mut self.nodes.get_mut(p).expect("parent added first").children;
                 kids.push(id.clone());
                 kids.sort();
@@ -163,9 +154,9 @@ impl Tree {
                 id.clone(),
                 TreeNode {
                     id: id.clone(),
-                    kind: kind_of(id),
-                    label: label_of(id, system),
-                    parent,
+                    kind: kind_of(&id),
+                    label: label_of(&id, system),
+                    parent: parent.replace(id),
                     children: Vec::new(),
                     functions: 0,
                 },
@@ -176,7 +167,7 @@ impl Tree {
     /// Opens `id`, and with it every chain of boxes below that each hold one box
     /// (design: Expansion). Functions and stores have nothing to open.
     pub fn open(&self, open: &mut BTreeSet<String>, id: &str) {
-        let mut cur = id.to_string();
+        let mut cur = id.to_owned();
         loop {
             let Some(n) = self.nodes.get(&cur) else {
                 return;
@@ -186,7 +177,7 @@ impl Tree {
             }
             open.insert(cur.clone());
             match n.children.as_slice() {
-                [only] if !self.nodes[only].children.is_empty() => cur = only.clone(),
+                [only] if self.nodes.get(only).is_some_and(|o| !o.children.is_empty()) => cur = only.clone(),
                 _ => return,
             }
         }
@@ -199,10 +190,14 @@ impl Tree {
 
     /// The box that shows `b` when `open` are the open boxes: `b` itself if every container
     /// above it is open, else the outermost closed one.
+    #[must_use]
     pub fn fold(b: &str, open: &BTreeSet<String>) -> String {
         let c = chain(b);
-        let mut cur = &c[0];
-        for next in &c[1..] {
+        // A chain starts at the system, or is an actor on its own: never empty.
+        let Some((mut cur, below)) = c.split_first() else {
+            return b.to_owned();
+        };
+        for next in below {
             if !open.contains(cur) {
                 break;
             }
@@ -308,7 +303,7 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
         let rest = f.split_once(' ').map_or("", |(_, r)| r);
         let (head, tail) = rest.split_once(" : ").unwrap_or((rest, ""));
         match l.kind {
-            Kind::Actor => v.actors.push(head.to_string()),
+            Kind::Actor => v.actors.push(head.to_owned()),
             Kind::Exchange => {
                 let (asker, answerer) = head.split_once(" -> ").unwrap_or((head, ""));
                 let Some((given, r)) = split_set(tail) else {
@@ -317,13 +312,13 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 let Some((got, rest)) = r.strip_prefix(" -> ").and_then(split_set) else {
                     continue;
                 };
-                let when = rest.strip_prefix(" when ").map(str::to_string);
-                visible.insert(asker.to_string());
-                visible.insert(answerer.to_string());
+                let when = rest.strip_prefix(" when ").map(str::to_owned);
+                visible.insert(asker.to_owned());
+                visible.insert(answerer.to_owned());
                 v.exchanges.push(Exchange {
                     id: v.exchanges.len(),
-                    asker: asker.to_string(),
-                    answerer: answerer.to_string(),
+                    asker: asker.to_owned(),
+                    answerer: answerer.to_owned(),
                     given,
                     got,
                     when,
@@ -343,29 +338,17 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 let Some((data, r)) = split_set(r) else {
                     continue;
                 };
-                let from = r
-                    .strip_prefix(" from ")
-                    .and_then(split_set)
-                    .map(|(s, _)| s)
-                    .unwrap_or_default();
-                visible.insert(head.to_string());
-                v.notes.push(Note {
-                    box_id: head.to_string(),
-                    verb,
-                    data,
-                    from,
-                });
+                let from = r.strip_prefix(" from ").and_then(split_set).map(|(s, _)| s).unwrap_or_default();
+                visible.insert(head.to_owned());
+                v.notes.push(Note { box_id: head.to_owned(), verb, data, from });
             }
             Kind::Gap => {
-                visible.insert(head.to_string());
-                v.gaps.push(Gap {
-                    box_id: head.to_string(),
-                    text: tail.to_string(),
-                });
+                visible.insert(head.to_owned());
+                v.gaps.push(Gap { box_id: head.to_owned(), text: tail.to_owned() });
             }
             Kind::Part => {
                 if let Some((p, w)) = rest.split_once(" of ") {
-                    v.parts.push((p.to_string(), w.to_string()));
+                    v.parts.push((p.to_owned(), w.to_owned()));
                 }
             }
             Kind::Name => {
@@ -373,25 +356,21 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
                 let mut locals = Vec::new();
                 for (b, n) in tail.split(' ').filter_map(|kv| kv.split_once('=')) {
                     if b == "at" {
-                        at = Some(n.to_string());
+                        at = Some(n.to_owned());
                     } else {
-                        locals.push((b.to_string(), n.to_string()));
+                        locals.push((b.to_owned(), n.to_owned()));
                     }
                 }
-                v.names.push(Name {
-                    datum: head.to_string(),
-                    at,
-                    locals,
-                });
+                v.names.push(Name { datum: head.to_owned(), at, locals });
             }
         }
     }
     // Every box of the tree whose container is open shows, with or without lines.
     for n in tree.nodes.values() {
-        let shown = match &n.parent {
-            None => n.kind != BoxKind::Actor || visible.contains(&n.id),
-            Some(p) => open.contains(p) && Tree::fold(p, open) == *p,
-        };
+        let shown = n
+            .parent
+            .as_ref()
+            .map_or_else(|| n.kind != BoxKind::Actor || visible.contains(&n.id), |p| open.contains(p) && Tree::fold(p, open) == *p);
         if !shown {
             continue;
         }
@@ -436,7 +415,8 @@ impl Tree {
     /// Opens every container of `id`, so the box itself shows (design: Search).
     pub fn reveal(&self, open: &mut BTreeSet<String>, id: &str) {
         let c = chain(id);
-        for a in &c[..c.len().saturating_sub(1)] {
+        let containers = c.split_last().map(|(_, up)| up).unwrap_or_default();
+        for a in containers {
             if self.nodes.get(a).is_some_and(|n| !n.children.is_empty()) {
                 open.insert(a.clone());
             }
@@ -444,9 +424,11 @@ impl Tree {
     }
 }
 
-/// Boxes and data whose name holds `query`, ignoring case, best first: a whole-name match,
-/// then a name that starts with it, then one that holds it, then a match in the box's path
-/// or in a name the code gives a datum. At most `limit`.
+/// Boxes and data whose name holds `query`, ignoring case, best first; at most `limit`.
+///
+/// First a whole-name match, then a name that starts with it, then one that holds it, then a match in
+/// the box's path or in a name the code gives a datum.
+#[must_use]
 pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -471,15 +453,11 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
         }
         let path = n.id.strip_prefix("store:").unwrap_or(&n.id);
         // `Class.method` matches by its method too: `control` finds `X.control` first.
-        let method = n
-            .label
-            .rsplit_once('.')
-            .map(|(_, m)| m)
-            .filter(|_| n.kind == BoxKind::Function);
+        let method = n.label.rsplit_once('.').map(|(_, m)| m).filter(|_| n.kind == BoxKind::Function);
         let score = [Some(n.label.as_str()), method]
             .into_iter()
             .flatten()
-            .filter_map(|l| rank(l))
+            .filter_map(rank)
             .min()
             .or_else(|| path.to_lowercase().contains(&q).then_some(3));
         if let Some(score) = score {
@@ -490,16 +468,7 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
                 .filter(|p| p.kind != BoxKind::System)
                 .map(|p| p.id.clone())
                 .unwrap_or_default();
-            hits.push((
-                score,
-                Hit {
-                    kind: HitKind::Box,
-                    box_id: n.id.clone(),
-                    label: n.label.clone(),
-                    detail,
-                    datum: None,
-                },
-            ));
+            hits.push((score, Hit { kind: HitKind::Box, box_id: n.id.clone(), label: n.label.clone(), detail, datum: None }));
         }
     }
     // Data, from the trace with every box open: where each is made, else first passed.
@@ -518,60 +487,30 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
     for x in &v.exchanges {
         let code = |b: &'_ str| !b.starts_with("actor:");
         for d in &x.given {
-            let b = if code(&x.asker) {
-                &x.asker
-            } else {
-                &x.answerer
-            };
+            let b = if code(&x.asker) { &x.asker } else { &x.answerer };
             home.entry(d).or_insert(b);
         }
         for d in &x.got {
-            let b = if code(&x.answerer) {
-                &x.answerer
-            } else {
-                &x.asker
-            };
+            let b = if code(&x.answerer) { &x.answerer } else { &x.asker };
             home.entry(d).or_insert(b);
         }
     }
-    let locals: BTreeMap<&str, &Vec<(String, String)>> = v
-        .names
-        .iter()
-        .map(|n| (n.datum.as_str(), &n.locals))
-        .collect();
+    let locals: BTreeMap<&str, &Vec<(String, String)>> = v.names.iter().map(|n| (n.datum.as_str(), &n.locals)).collect();
     for (d, b) in home {
         let bare = d.split('#').next().unwrap_or(d);
-        let label_of = |b: &str| tree.nodes.get(b).map_or(b.to_string(), |n| n.label.clone());
-        let (score, detail) = match rank(bare).or_else(|| rank(d)) {
-            Some(s) => (s, format!("in {}", label_of(b))),
-            None => {
-                let Some((lb, ln)) = locals
-                    .get(d)
-                    .into_iter()
-                    .flat_map(|ls| ls.iter())
-                    .find(|(_, n)| n.to_lowercase().contains(&q))
-                else {
-                    continue;
-                };
-                (3, format!("{ln} in {}", label_of(lb)))
-            }
+        let label_of = |b: &str| tree.nodes.get(b).map_or_else(|| b.to_owned(), |n| n.label.clone());
+        let (score, detail) = if let Some(s) = rank(bare).or_else(|| rank(d)) {
+            (s, format!("in {}", label_of(b)))
+        } else {
+            let Some((lb, ln)) = locals.get(d).into_iter().flat_map(|ls| ls.iter()).find(|(_, n)| n.to_lowercase().contains(&q)) else {
+                continue;
+            };
+            (3, format!("{ln} in {}", label_of(lb)))
         };
-        hits.push((
-            score,
-            Hit {
-                kind: HitKind::Datum,
-                box_id: b.to_string(),
-                label: d.to_string(),
-                detail,
-                datum: Some(d.to_string()),
-            },
-        ));
+        hits.push((score, Hit { kind: HitKind::Datum, box_id: b.to_owned(), label: d.to_owned(), detail, datum: Some(d.to_owned()) }));
     }
     hits.sort_by(|(a, x), (b, y)| {
-        a.cmp(b)
-            .then(x.label.len().cmp(&y.label.len()))
-            .then(x.label.cmp(&y.label))
-            .then(x.box_id.cmp(&y.box_id))
+        a.cmp(b).then(x.label.len().cmp(&y.label.len())).then(x.label.cmp(&y.label)).then(x.box_id.cmp(&y.box_id))
     });
     hits.into_iter().take(limit).map(|(_, h)| h).collect()
 }
@@ -584,6 +523,7 @@ pub struct Path {
     pub downstream: BTreeSet<String>,
 }
 
+#[must_use]
 pub fn path(v: &View, datum: &str) -> Path {
     let mut down: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut up: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -615,10 +555,7 @@ pub fn path(v: &View, datum: &str) -> Path {
         }
         seen
     };
-    Path {
-        upstream: walk(&up),
-        downstream: walk(&down),
-    }
+    Path { upstream: walk(&up), downstream: walk(&down) }
 }
 
 #[cfg(test)]
@@ -627,10 +564,7 @@ mod tests {
 
     #[test]
     fn chains_run_from_the_system_down() {
-        assert_eq!(
-            chain("a/b/c.ts#f"),
-            [".", "a/", "a/b/", "a/b/c.ts", "a/b/c.ts#f"]
-        );
+        assert_eq!(chain("a/b/c.ts#f"), [".", "a/", "a/b/", "a/b/c.ts", "a/b/c.ts#f"]);
         assert_eq!(chain("store:c.ts#S.x"), [".", "c.ts", "store:c.ts#S.x"]);
         assert_eq!(chain("a/"), [".", "a/"]);
         assert_eq!(chain("actor:User"), ["actor:User"]);
@@ -662,11 +596,11 @@ mod tests {
         let mut open = BTreeSet::new();
         t.open(&mut open, ".");
         // The system holds only a/, which holds b/ and c.ts: stop there.
-        assert_eq!(open, [".".to_string(), "a/".to_string()].into());
+        assert_eq!(open, [".".to_owned(), "a/".to_owned()].into());
         t.open(&mut open, "a/b/");
         assert!(open.contains("a/b/x.ts"));
         t.close(&mut open, "a/");
-        assert_eq!(open, [".".to_string()].into());
+        assert_eq!(open, [".".to_owned()].into());
         assert_eq!(t.nodes["."].functions, 2);
         assert_eq!(t.nodes["a/b/"].label, "b/");
     }

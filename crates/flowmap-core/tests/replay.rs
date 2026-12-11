@@ -6,6 +6,8 @@
 //! `FLOWMAP_REPLAY=<dir>`. `FLOWMAP_REPLAY_EVERY=1` also compares after every commit.
 //! The run changes `<dir>/base`; prepare again to replay again.
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::tsgo::{FileChanges, dev_binary, is_source};
 use flowmap_core::{AnalyzeError, Entry, Level, Options, Tier, analyze_model, analyze_with};
 use std::fs;
@@ -38,12 +40,8 @@ fn excalidraw_history_replay() {
     // The acceptance use case, which has a line in the Tier 2 trace only once its site
     // exists (the last commit adds it), and the same one without its site: every DOM event
     // of the dialog is then an entry, whatever the line numbers.
-    let exact =
-        Entry::load(&repo.join("fixtures/acceptance/excalidraw-export-png/entry.json")).unwrap();
-    let every_event = Entry {
-        site: None,
-        ..exact.clone()
-    };
+    let exact = Entry::load(&repo.join("fixtures/acceptance/excalidraw-export-png/entry.json")).unwrap();
+    let every_event = Entry { site: None, ..exact.clone() };
     let entries = [exact, every_event];
     let src = base.join("packages/excalidraw");
     let opts = Options {
@@ -52,44 +50,30 @@ fn excalidraw_history_replay() {
         ..Options::new(Tier::Two, Level::Function)
     };
     let mut kept = flowmap_core::open_tsgo(&opts).unwrap();
-    let _ = analyze_with(&src, &entries[0], &opts, Some(&mut kept));
+    drop(analyze_with(&src, &entries[0], &opts, Some(&mut kept)));
 
-    let mut steps: Vec<PathBuf> = fs::read_dir(dir.join("steps"))
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
+    let mut steps: Vec<PathBuf> = fs::read_dir(dir.join("steps")).unwrap().flatten().map(|e| e.path()).collect();
     steps.sort();
-    let (mut reopened, mut slowest) = (0, 0u128);
+    let (mut reopened, mut slowest) = (0, 0_u128);
     for step in &steps {
         let commit = fs::read_to_string(step.join("commit")).unwrap();
         let mut changes = FileChanges::default();
-        for line in fs::read_to_string(step.join("changes.txt"))
-            .unwrap()
-            .lines()
-        {
+        for line in fs::read_to_string(step.join("changes.txt")).unwrap().lines() {
             let (kind, path) = line.split_once('\t').unwrap();
             let at = base.join(path);
-            match kind {
-                "D" => {
-                    let r = real(&at);
-                    let _ = fs::remove_file(&at);
-                    if is_source(&r) {
-                        changes.deleted.push(r);
-                    }
+            if kind == "D" {
+                let r = real(&at);
+                drop(fs::remove_file(&at));
+                if is_source(&r) {
+                    changes.deleted.push(r);
                 }
-                _ => {
-                    let existed = at.exists();
-                    fs::create_dir_all(at.parent().unwrap()).unwrap();
-                    fs::copy(step.join("files").join(path), &at).unwrap();
-                    let r = real(&at);
-                    if is_source(&r) {
-                        if existed {
-                            changes.changed.push(r)
-                        } else {
-                            changes.created.push(r)
-                        }
-                    }
+            } else {
+                let existed = at.exists();
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::copy(step.join("files").join(path), &at).unwrap();
+                let r = real(&at);
+                if is_source(&r) {
+                    if existed { changes.changed.push(r) } else { changes.created.push(r) }
                 }
             }
         }
@@ -104,19 +88,12 @@ fn excalidraw_history_replay() {
         } else {
             kept.update(&changes).unwrap();
         }
-        let incremental: String = entries
-            .iter()
-            .map(|e| outcome(analyze_with(&src, e, &opts, Some(&mut kept))))
-            .collect::<Vec<_>>()
-            .join("\n---\n");
+        let incremental: String =
+            entries.iter().map(|e| outcome(analyze_with(&src, e, &opts, Some(&mut kept)))).collect::<Vec<_>>().join("\n---\n");
         slowest = slowest.max(started.elapsed().as_millis());
         let last = step == steps.last().unwrap();
         if every || last {
-            let fresh: String = entries
-                .iter()
-                .map(|e| outcome(analyze_model(&src, e, &opts)))
-                .collect::<Vec<_>>()
-                .join("\n---\n");
+            let fresh: String = entries.iter().map(|e| outcome(analyze_model(&src, e, &opts))).collect::<Vec<_>>().join("\n---\n");
             assert!(
                 incremental == fresh,
                 "after {} ({}):\n--- kept\n{incremental}\n--- fresh\n{fresh}",
@@ -125,8 +102,5 @@ fn excalidraw_history_replay() {
             );
         }
     }
-    eprintln!(
-        "replayed {} commits; compiler reopened {reopened} times; slowest re-analysis {slowest} ms",
-        steps.len()
-    );
+    eprintln!("replayed {} commits; compiler reopened {reopened} times; slowest re-analysis {slowest} ms", steps.len());
 }

@@ -4,6 +4,8 @@
 //! is not vendored: set `FLOWMAP_EXCALIDRAW` to a checkout of excalidraw (commit 4372494d,
 //! dependencies installed with `pnpm install --ignore-scripts`). Unset, the test skips.
 
+#![expect(clippy::expect_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,16 +41,11 @@ fn check(trace: &Trace, checks: &[&str]) -> Vec<String> {
             "starts" => facts.iter().any(|f| f.starts_with(arg)),
             "no-line" => !facts.iter().any(|f| f == arg),
             "edge" => {
-                let (from, to) = arg.split_once(" -> ").expect("edge <from> -> <to>");
-                facts
-                    .iter()
-                    .any(|f| f.starts_with("exchange ") && boxes(f) == [from, to])
+                let edge: [&str; 2] = arg.split_once(" -> ").expect("edge <from> -> <to>").into();
+                facts.iter().any(|f| f.starts_with("exchange ") && boxes(f) == edge)
             }
             "forbid" => {
-                let hits: Vec<&String> = facts
-                    .iter()
-                    .filter(|f| boxes(f).iter().any(|b| b.contains(arg)))
-                    .collect();
+                let hits: Vec<&String> = facts.iter().filter(|f| boxes(f).iter().any(|b| b.contains(arg))).collect();
                 for h in &hits {
                     fails.push(format!("forbidden box {arg}: {h}"));
                 }
@@ -56,26 +53,25 @@ fn check(trace: &Trace, checks: &[&str]) -> Vec<String> {
             }
             "gaps-only" => {
                 // `gaps-only none`: no gap at all.
-                let allowed: Vec<(&str, &str)> = arg
-                    .split(", ")
-                    .filter(|a| *a != "none")
-                    .map(|a| a.split_once(' ').expect("gaps-only <kind> <file:line>"))
-                    .collect();
+                let allowed: Vec<(&str, &str)> =
+                    arg.split(", ").filter(|a| *a != "none").map(|a| a.split_once(' ').expect("gaps-only <kind> <file:line>")).collect();
                 for f in facts.iter().filter(|f| f.starts_with("gap ")) {
                     let (head, rest) = f.split_once(" : ").unwrap_or((f, ""));
                     let gap_box = head.strip_prefix("gap ").unwrap_or(head);
                     // `<kind> <file:line>`, or `unbalanced <box>` for that box's balance gap.
-                    let ok = allowed.iter().any(|(kind, at)| {
-                        rest.starts_with(&format!("{kind} "))
-                            && (rest.split(' ').any(|w| w == *at) || gap_box == *at)
-                    });
+                    let ok = allowed
+                        .iter()
+                        .any(|(kind, at)| rest.starts_with(&format!("{kind} ")) && (rest.split(' ').any(|w| w == *at) || gap_box == *at));
                     if !ok {
                         fails.push(format!("unexpected gap: {f}"));
                     }
                 }
                 continue;
             }
-            _ => panic!("unknown check: {c}"),
+            _ => {
+                fails.push(format!("unknown check: {c}"));
+                continue;
+            }
         };
         if !ok {
             fails.push(format!("missing: {c}"));
@@ -93,11 +89,7 @@ fn sections(text: &str) -> Vec<(Tier, Vec<&str>)> {
         match l {
             "[tier1]" => out.push((Tier::One, Vec::new())),
             "[tier2]" => out.push((Tier::Two, Vec::new())),
-            _ => out
-                .last_mut()
-                .expect("check before a [tier] header")
-                .1
-                .push(l),
+            _ => out.last_mut().expect("check before a [tier] header").1.push(l),
         }
     }
     out
@@ -118,8 +110,7 @@ fn excalidraw_export_png() {
         let mut opts = Options::new(tier, Level::Function);
         if tier == Tier::Two {
             opts.tsconfig = Some(corpus.join("tsconfig.json"));
-            opts.tsc =
-                Some(tsc().expect("Tier 2 needs sidecar/node_modules (npm ci --ignore-scripts)"));
+            opts.tsc = Some(tsc().expect("Tier 2 needs sidecar/node_modules (npm ci --ignore-scripts)"));
         }
         let trace = analyze(&src, &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
         for f in check(&trace, &checks) {
@@ -149,22 +140,15 @@ fn excalidraw_with_a_kept_compiler() {
     let mut kept = flowmap_core::open_tsgo(&opts).unwrap();
     flowmap_core::analyze_with(&src, &entry, &opts, Some(&mut kept)).unwrap();
     let started = std::time::Instant::now();
-    let changes = flowmap_core::tsgo::FileChanges {
-        changed: vec![std::fs::canonicalize(src.join("data/index.ts")).unwrap()],
-        ..Default::default()
-    };
+    let changes =
+        flowmap_core::tsgo::FileChanges { changed: vec![fs::canonicalize(src.join("data/index.ts")).unwrap()], ..Default::default() };
     kept.update(&changes).unwrap();
-    let again = flowmap_core::analyze_with(&src, &entry, &opts, Some(&mut kept))
-        .unwrap()
-        .trace_at(Level::Function);
-    eprintln!(
-        "re-analysis with a kept compiler: {} ms",
-        started.elapsed().as_millis()
-    );
+    let again = flowmap_core::analyze_with(&src, &entry, &opts, Some(&mut kept)).unwrap().trace_at(Level::Function);
+    eprintln!("re-analysis with a kept compiler: {} ms", started.elapsed().as_millis());
     assert_eq!(again.to_string(), fresh.to_string());
 }
 
-/// hono's `app.fetch` (spec: Acceptance: hono app.fetch). Set FLOWMAP_HONO to a checkout of
+/// hono's `app.fetch` (spec: Acceptance: hono app.fetch). Set `FLOWMAP_HONO` to a checkout of
 /// hono at f2d1868 with its dependencies installed.
 #[test]
 fn hono_fetch() {
@@ -181,8 +165,7 @@ fn hono_fetch() {
         let mut opts = Options::new(tier, Level::Function);
         if tier == Tier::Two {
             opts.tsconfig = Some(corpus.join("tsconfig.build.json"));
-            opts.tsc =
-                Some(tsc().expect("Tier 2 needs sidecar/node_modules (npm ci --ignore-scripts)"));
+            opts.tsc = Some(tsc().expect("Tier 2 needs sidecar/node_modules (npm ci --ignore-scripts)"));
         }
         let trace = analyze(&src, &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
         for f in check(&trace, &checks) {
@@ -192,7 +175,7 @@ fn hono_fetch() {
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
 
-/// express's `res.json` (spec: Acceptance: express res.json). Set FLOWMAP_EXPRESS to a
+/// express's `res.json` (spec: Acceptance: express res.json). Set `FLOWMAP_EXPRESS` to a
 /// checkout of express at 43fca52. Plain JavaScript: Tier 1 only.
 #[test]
 fn express_res_json() {
@@ -206,8 +189,7 @@ fn express_res_json() {
     let mut fails = Vec::new();
     for (tier, checks) in sections(&text) {
         let opts = Options::new(tier, Level::Function);
-        let trace =
-            analyze(&corpus.join("lib"), &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        let trace = analyze(&corpus.join("lib"), &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
         for f in check(&trace, &checks) {
             fails.push(format!("{tier:?} {f}"));
         }
@@ -215,7 +197,7 @@ fn express_res_json() {
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
 
-/// cal.com's `reserveSlot` (spec: Acceptance: cal.com reserveSlot). Set FLOWMAP_CALCOM to a
+/// cal.com's `reserveSlot` (spec: Acceptance: cal.com reserveSlot). Set `FLOWMAP_CALCOM` to a
 /// checkout of cal.com at ae027bb. Tier 1, from the repository root, with the fixture's
 /// catalog.toml as the project's own.
 #[test]
@@ -228,20 +210,13 @@ fn calcom_reserve_slot() {
     let entry = Entry::load(&dir.join("entry.json")).unwrap();
     let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
     let own = fs::read_to_string(dir.join("catalog.toml")).unwrap();
-    let catalog = flowmap_core::catalog::Catalog::builtin()
-        .with(flowmap_core::catalog::Catalog::parse(&own).unwrap());
+    let catalog = flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(&own).unwrap());
     let mut fails = Vec::new();
     for (tier, checks) in sections(&text) {
-        let opts = Options {
-            catalog: catalog.clone(),
-            ..Options::new(tier, Level::Function)
-        };
+        let opts = Options { catalog: catalog.clone(), ..Options::new(tier, Level::Function) };
         let started = std::time::Instant::now();
         let trace = analyze(&corpus, &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
-        eprintln!(
-            "cal.com reserveSlot, {tier:?}: {} ms",
-            started.elapsed().as_millis()
-        );
+        eprintln!("cal.com reserveSlot, {tier:?}: {} ms", started.elapsed().as_millis());
         for f in check(&trace, &checks) {
             fails.push(format!("{tier:?} {f}"));
         }

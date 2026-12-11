@@ -14,10 +14,11 @@ pub enum Tier {
 }
 
 impl Tier {
-    pub fn prefix(self) -> &'static str {
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
         match self {
-            Tier::One => "tier1: ",
-            Tier::Two => "tier2: ",
+            Self::One => "tier1: ",
+            Self::Two => "tier2: ",
         }
     }
 }
@@ -34,14 +35,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn from_keyword(word: &str) -> Option<Kind> {
+    fn from_keyword(word: &str) -> Option<Self> {
         Some(match word {
-            "actor" => Kind::Actor,
-            "exchange" => Kind::Exchange,
-            "annotate" => Kind::Annotate,
-            "name" => Kind::Name,
-            "part" => Kind::Part,
-            "gap" => Kind::Gap,
+            "actor" => Self::Actor,
+            "exchange" => Self::Exchange,
+            "annotate" => Self::Annotate,
+            "name" => Self::Name,
+            "part" => Self::Part,
+            "gap" => Self::Gap,
             _ => return None,
         })
     }
@@ -49,13 +50,7 @@ impl Kind {
 
 pub const EMPTY_SET: &str = "\u{2205}";
 const VERBS: [&str; 4] = ["reads", "creates", "updates", "delivers"];
-pub const GAP_KINDS: [&str; 5] = [
-    "unresolved-call",
-    "dynamic-dispatch",
-    "unknown-type",
-    "unbalanced",
-    "depth-limit",
-];
+pub const GAP_KINDS: [&str; 5] = ["unresolved-call", "dynamic-dispatch", "unknown-type", "unbalanced", "depth-limit"];
 
 /// One line of a trace. `fact` is the canonical text without the tier prefix.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -101,71 +96,59 @@ impl std::error::Error for ParseError {}
 
 impl Trace {
     /// Parses trace text. Blank lines are ignored. Sets are canonicalized; line order is kept.
-    pub fn parse(text: &str) -> Result<Trace, ParseError> {
+    ///
+    /// # Errors
+    ///
+    /// When a line is not one the trace format defines; the error names the line.
+    pub fn parse(text: &str) -> Result<Self, ParseError> {
         let mut lines = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             if raw.trim().is_empty() {
                 continue;
             }
-            let line = parse_line(raw).map_err(|message| ParseError {
-                line: i + 1,
-                message,
-            })?;
+            let line = parse_line(raw).map_err(|message| ParseError { line: i + 1, message })?;
             lines.push(line);
         }
-        Ok(Trace { lines })
+        Ok(Self { lines })
     }
 
     /// Sorts lines canonically and removes exact duplicates.
-    pub fn canonical(mut self) -> Trace {
+    #[must_use]
+    pub fn canonical(mut self) -> Self {
         self.lines.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         self.lines.dedup();
         self
     }
 
+    #[must_use]
     pub fn is_canonical(&self) -> bool {
-        self.lines
-            .windows(2)
-            .all(|w| w[0].sort_key() < w[1].sort_key())
+        self.lines.is_sorted_by(|a, b| a.sort_key() < b.sort_key())
     }
 
     /// The lines expected in a run at `tier`, prefixes stripped, in canonical order.
-    pub fn for_tier(&self, tier: Tier) -> Trace {
-        let lines = self
-            .lines
-            .iter()
-            .filter(|l| l.only.is_none_or(|t| t == tier))
-            .map(|l| Line {
-                only: None,
-                ..l.clone()
-            })
-            .collect();
-        Trace { lines }.canonical()
+    #[must_use]
+    pub fn for_tier(&self, tier: Tier) -> Self {
+        let lines = self.lines.iter().filter(|l| l.only.is_none_or(|t| t == tier)).map(|l| Line { only: None, ..l.clone() }).collect();
+        Self { lines }.canonical()
     }
 
     /// Merges the traces of a Tier 1 and a Tier 2 run into one golden:
     /// lines in both are unprefixed, the rest carry their tier's prefix.
-    pub fn merge_tiers(tier1: &Trace, tier2: &Trace) -> Trace {
+    #[must_use]
+    pub fn merge_tiers(tier1: &Self, tier2: &Self) -> Self {
         let t1 = tier1.for_tier(Tier::One);
         let t2 = tier2.for_tier(Tier::Two);
         let mut lines = Vec::new();
         for l in &t1.lines {
-            let only = if t2.lines.contains(l) {
-                None
-            } else {
-                Some(Tier::One)
-            };
+            let only = if t2.lines.contains(l) { None } else { Some(Tier::One) };
             lines.push(Line { only, ..l.clone() });
         }
         for l in &t2.lines {
             if !t1.lines.contains(l) {
-                lines.push(Line {
-                    only: Some(Tier::Two),
-                    ..l.clone()
-                });
+                lines.push(Line { only: Some(Tier::Two), ..l.clone() });
             }
         }
-        Trace { lines }.canonical()
+        Self { lines }.canonical()
     }
 }
 
@@ -179,19 +162,11 @@ impl fmt::Display for Trace {
 }
 
 fn parse_line(raw: &str) -> Result<Line, String> {
-    let (only, rest) = if let Some(r) = raw.strip_prefix(Tier::One.prefix()) {
-        (Some(Tier::One), r)
-    } else if let Some(r) = raw.strip_prefix(Tier::Two.prefix()) {
-        (Some(Tier::Two), r)
-    } else {
-        (None, raw)
-    };
-    let keyword = rest.split(' ').next().unwrap_or("");
+    let (only, rest) =
+        [Tier::One, Tier::Two].into_iter().find_map(|t| raw.strip_prefix(t.prefix()).map(|r| (Some(t), r))).unwrap_or((None, raw));
+    let (keyword, body) = rest.split_once(' ').map_or((rest, None), |(k, b)| (k, Some(b)));
     let kind = Kind::from_keyword(keyword).ok_or_else(|| format!("unknown fact `{keyword}`"))?;
-    let body = &rest[keyword.len()..];
-    let body = body
-        .strip_prefix(' ')
-        .ok_or_else(|| format!("`{keyword}` needs a body"))?;
+    let body = body.ok_or_else(|| format!("`{keyword}` needs a body"))?;
     let fact = match kind {
         Kind::Actor => {
             let (name, reason) = split_colon(body)?;
@@ -201,9 +176,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
         }
         Kind::Exchange => {
             let (boxes, sets) = split_colon(body)?;
-            let (asker, answerer) = boxes
-                .split_once(" -> ")
-                .ok_or("exchange needs `asker -> answerer`")?;
+            let (asker, answerer) = boxes.split_once(" -> ").ok_or("exchange needs `asker -> answerer`")?;
             word(asker, "asker")?;
             word(answerer, "answerer")?;
             let (given, rest) = split_sets(sets)?;
@@ -218,22 +191,16 @@ fn parse_line(raw: &str) -> Result<Line, String> {
                 None if when.is_empty() => String::new(),
                 None => return Err(format!("unexpected `{when}` after the sets")),
             };
-            format!(
-                "exchange {asker} -> {answerer} : {} -> {}{when}",
-                canonical_set(given)?,
-                canonical_set(got)?
-            )
+            format!("exchange {asker} -> {answerer} : {} -> {}{when}", canonical_set(given)?, canonical_set(got)?)
         }
         Kind::Annotate => {
             let (bx, verb_part) = split_colon(body)?;
             word(bx, "box")?;
-            let verb = verb_part.split(' ').next().unwrap_or("");
+            let (verb, args) = verb_part.split_once(' ').map_or((verb_part, None), |(v, a)| (v, Some(a)));
             if !VERBS.contains(&verb) {
                 return Err(format!("unknown verb `{verb}`"));
             }
-            let args = verb_part[verb.len()..]
-                .strip_prefix(' ')
-                .ok_or("verb needs a set")?;
+            let args = args.ok_or("verb needs a set")?;
             let (set, from) = match args.split_once(" from ") {
                 Some((s, f)) => (s, Some(f)),
                 None => (args, None),
@@ -257,9 +224,7 @@ fn parse_line(raw: &str) -> Result<Line, String> {
             word(datum, "datum")?;
             let mut pairs: Vec<&str> = locals.split(' ').collect();
             for p in &pairs {
-                let (b, l) = p
-                    .split_once('=')
-                    .ok_or_else(|| format!("`{p}` is not box=local"))?;
+                let (b, l) = p.split_once('=').ok_or_else(|| format!("`{p}` is not box=local"))?;
                 word(b, "box")?;
                 nonempty(l, "local name")?;
             }
@@ -275,18 +240,12 @@ fn parse_line(raw: &str) -> Result<Line, String> {
         Kind::Gap => {
             let (bx, rest) = split_colon(body)?;
             word(bx, "box")?;
-            let gap_kind = rest.split(' ').next().unwrap_or("");
+            let (gap_kind, detail) = rest.split_once(' ').map_or((rest, None), |(k, d)| (k, Some(d)));
             if !GAP_KINDS.contains(&gap_kind) {
                 return Err(format!("unknown gap kind `{gap_kind}`"));
             }
-            let detail = rest[gap_kind.len()..]
-                .strip_prefix(' ')
-                .ok_or("gap needs a detail")?;
-            let detail = if gap_kind == "unbalanced" {
-                canonical_set(detail)?
-            } else {
-                detail.to_string()
-            };
+            let detail = detail.ok_or("gap needs a detail")?;
+            let detail = if gap_kind == "unbalanced" { canonical_set(detail)? } else { detail.to_owned() };
             format!("gap {bx} : {gap_kind} {detail}")
         }
     };
@@ -294,17 +253,15 @@ fn parse_line(raw: &str) -> Result<Line, String> {
 }
 
 fn split_colon(s: &str) -> Result<(&str, &str), String> {
-    s.split_once(" : ")
-        .ok_or_else(|| format!("missing ` : ` in `{s}`"))
+    s.split_once(" : ").ok_or_else(|| format!("missing ` : ` in `{s}`"))
 }
 
 fn split_sets(s: &str) -> Result<(&str, &str), String> {
     // The given set never contains " -> " outside braces, so split at the first one after it closes.
-    let end = set_end(s)?;
-    let rest = s[end..]
-        .strip_prefix(" -> ")
-        .ok_or_else(|| format!("missing ` -> ` between sets in `{s}`"))?;
-    Ok((&s[..end], rest))
+    let missing = || format!("missing ` -> ` between sets in `{s}`");
+    let (given, after) = s.split_at_checked(set_end(s)?).ok_or_else(missing)?;
+    let rest = after.strip_prefix(" -> ").ok_or_else(missing)?;
+    Ok((given, rest))
 }
 
 fn set_end(s: &str) -> Result<usize, String> {
@@ -327,51 +284,51 @@ fn set_end(s: &str) -> Result<usize, String> {
 
 /// Reads the set at the start of `s`: its items (none for `∅`) and the text after it.
 pub fn split_set(s: &str) -> Option<(Vec<String>, &str)> {
-    let end = set_end(s).ok()?;
-    let set = &s[..end];
-    let it = if set == EMPTY_SET {
-        Vec::new()
-    } else {
-        items(&set[1..set.len() - 1])
-            .into_iter()
-            .map(String::from)
-            .collect()
-    };
-    Some((it, &s[end..]))
+    let (set, after) = s.split_at_checked(set_end(s).ok()?)?;
+    let it = braced(set).map_or_else(Vec::new, |inner| items(inner).into_iter().map(String::from).collect());
+    Some((it, after))
 }
 
-/// Splits set items on ", " outside double quotes.
+/// The text inside a set's braces.
+fn braced(set: &str) -> Option<&str> {
+    set.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+}
+
+/// Splits set items on ", " outside double quotes. Items close their quotes, so each one
+/// starts outside them.
 fn items(inner: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut in_quote = false;
-    let mut start = 0;
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => in_quote = !in_quote,
-            b',' if !in_quote && bytes.get(i + 1) == Some(&b' ') => {
-                out.push(&inner[start..i]);
-                start = i + 2;
-                i += 1;
+    let mut rest = inner;
+    loop {
+        let mut in_quote = false;
+        let comma = rest.char_indices().find(|&(i, c)| {
+            if c == '"' {
+                in_quote = !in_quote;
             }
-            _ => {}
-        }
-        i += 1;
+            !in_quote && c == ',' && rest.get(i + 1..).is_some_and(|r| r.starts_with(' '))
+        });
+        let Some((item, after)) = comma.and_then(|(i, _)| rest.split_at_checked(i)) else {
+            out.push(rest);
+            return out;
+        };
+        out.push(item);
+        rest = after.strip_prefix(", ").unwrap_or(after);
     }
-    out.push(&inner[start..]);
-    out
 }
 
 /// A set in canonical form: `∅`, or items sorted by code point.
+///
+/// # Errors
+///
+/// When `s` is not `∅` or a braced set.
 pub fn canonical_set(s: &str) -> Result<String, String> {
     if s == EMPTY_SET {
-        return Ok(s.to_string());
+        return Ok(s.to_owned());
     }
     if set_end(s)? != s.len() {
         return Err(format!("trailing text after set `{s}`"));
     }
-    let inner = &s[1..s.len() - 1];
+    let inner = braced(s).ok_or_else(|| format!("expected a set in `{s}`"))?;
     if inner.is_empty() {
         return Err(format!("write an empty set as {EMPTY_SET}, not {{}}"));
     }
@@ -388,27 +345,15 @@ pub fn canonical_set(s: &str) -> Result<String, String> {
 
 /// `from` sets also accept `*` (matches any set; used by acceptance checks).
 fn canonical_from(s: &str) -> Result<String, String> {
-    if s == "*" {
-        Ok(s.to_string())
-    } else {
-        canonical_set(s)
-    }
+    if s == "*" { Ok(s.to_owned()) } else { canonical_set(s) }
 }
 
 fn word(s: &str, what: &str) -> Result<(), String> {
-    if s.is_empty() || s.contains(' ') {
-        Err(format!("{what} `{s}` must be one word"))
-    } else {
-        Ok(())
-    }
+    if s.is_empty() || s.contains(' ') { Err(format!("{what} `{s}` must be one word")) } else { Ok(()) }
 }
 
 fn nonempty(s: &str, what: &str) -> Result<(), String> {
-    if s.is_empty() {
-        Err(format!("empty {what}"))
-    } else {
-        Ok(())
-    }
+    if s.is_empty() { Err(format!("empty {what}")) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -417,13 +362,10 @@ mod tests {
 
     #[test]
     fn sets_sort_by_code_point() {
-        assert_eq!(
-            canonical_set("{name, email, phone?}").unwrap(),
-            "{email, name, phone?}"
-        );
+        assert_eq!(canonical_set("{name, email, phone?}").unwrap(), "{email, name, phone?}");
         assert_eq!(canonical_set("{doc, \"png\"}").unwrap(), "{\"png\", doc}");
         assert_eq!(canonical_set("\u{2205}").unwrap(), "\u{2205}");
-        assert!(canonical_set("{}").is_err());
+        canonical_set("{}").unwrap_err();
     }
 
     #[test]
@@ -442,10 +384,7 @@ mod tests {
         .unwrap()
         .canonical();
         let kinds: Vec<_> = t.lines.iter().map(|l| l.kind).collect();
-        assert_eq!(
-            kinds,
-            [Kind::Actor, Kind::Exchange, Kind::Exchange, Kind::Gap]
-        );
+        assert_eq!(kinds, [Kind::Actor, Kind::Exchange, Kind::Exchange, Kind::Gap]);
         assert_eq!(t.lines[1].only, Some(Tier::Two));
     }
 

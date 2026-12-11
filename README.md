@@ -214,7 +214,8 @@ flowmap analyze packages/excalidraw --entry export-png.json --tsconfig tsconfig.
 ```sh
 cargo test                                        # core and CLI
 cargo test -p flowmap-app                         # the app's Rust side
-(cd crates/flowmap-app/ui && npm run typecheck)   # the webview
+(cd crates/flowmap-app/ui && npm run check)       # the webview: types, lint, format, unused code
+(cd crates/flowmap-app/ui && npm test)            # the webview's unit tests
 ```
 
 Each analyzer rule has fixtures under `fixtures/<rule>/<name>/`: `src/`, `entry.json` and the `expected.trace` it

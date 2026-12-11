@@ -5,9 +5,18 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p . && vite build",
-    "typecheck": "tsc --noEmit -p .",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "tauri": "cd .. && tauri",
-    "bundle": "node ../../../scripts/stage-tsc.mjs && cd .. && tauri build --config tauri.bundle.json"
+    "bundle": "node ../../../scripts/stage-tsc.mjs && cd .. && tauri build --config tauri.bundle.json",
+    "check:format": "prettier --check .",
+    "fix:format": "prettier --write .",
+    "check": "npm-run-all check:*",
+    "check:types": "tsc --noEmit -p .",
+    "check:lint": "oxlint --type-aware --max-warnings=0",
+    "check:deps": "knip",
+    "fix": "npm-run-all fix:*",
+    "fix:lint": "oxlint --type-aware --fix"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",
@@ -21,7 +30,13 @@
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
+    "knip": "6.55.0",
+    "npm-run-all2": "9.1.0",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "prettier": "3.10.2",
     "typescript": "7.1.1-rc",
-    "vite": "8.4.2"
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
   }
 }

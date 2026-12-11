@@ -1,7 +1,7 @@
-//! What a run can say about itself (design: Edge cases, "Trust" and "Broken file mid-edit"):
-//! files read, files that do not parse, how many imports resolved, and how long each stage
-//! took. The app shows it in its diagnostics panel; a broken file keeps the last good
-//! diagram on screen.
+//! What a run can say about itself (design: Edge cases, "Trust" and "Broken file mid-edit").
+//!
+//! Files read, files that do not parse, how many imports resolved, and how long each stage took. The app
+//! shows it in its diagnostics panel; a broken file keeps the last good diagram on screen.
 
 use serde::Serialize;
 

@@ -11,9 +11,12 @@
 //! - `FLOWMAP_BLESS=1 cargo test --test fixtures` rewrites goldens from the analyzer's output.
 //! - `FLOWMAP_FIXTURE=identity/rename` runs one fixture.
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::catalog::Catalog;
 use flowmap_core::{Entry, Level, Options, Tier, Trace, analyze};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -47,10 +50,7 @@ fn fixture_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 fn rel(root: &Path, dir: &Path) -> String {
-    dir.strip_prefix(root)
-        .unwrap()
-        .to_string_lossy()
-        .replace('\\', "/")
+    dir.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")
 }
 
 fn pending(root: &Path) -> BTreeSet<String> {
@@ -70,12 +70,12 @@ fn diff(expected: &Trace, got: &Trace) -> String {
     let mut out = String::new();
     for l in &e {
         if !g.contains(l) {
-            out.push_str(&format!("  - {l}\n"));
+            writeln!(out, "  - {l}").unwrap();
         }
     }
     for l in &g {
         if !e.contains(l) {
-            out.push_str(&format!("  + {l}\n"));
+            writeln!(out, "  + {l}").unwrap();
         }
     }
     out
@@ -87,23 +87,19 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
     let text = fs::read_to_string(&golden_path).map_err(|e| e.to_string())?;
     let golden = Trace::parse(&text).map_err(|e| format!("{}: {e}", golden_path.display()))?;
     if !golden.is_canonical() && !bless {
-        return Err(format!(
-            "{} is not in canonical order; expected:\n{}",
-            golden_path.display(),
-            golden.clone().canonical()
-        ));
+        return Err(format!("{} is not in canonical order; expected:\n{}", golden_path.display(), golden.canonical()));
     }
     let entry = Entry::load(&dir.join("entry.json")).map_err(|e| e.to_string())?;
     let src = dir.join("src");
     // A fixture may extend the built-in catalog, as a project does in .flowmap/catalog.toml.
-    let catalog = match std::fs::read_to_string(dir.join("catalog.toml")) {
+    let catalog = match fs::read_to_string(dir.join("catalog.toml")) {
         Ok(text) => Catalog::builtin().with(Catalog::parse(&text)?),
         Err(_) => Catalog::builtin(),
     };
     // And name data, as the app's .flowmap/names.toml does for one use case (Rule 2.11).
-    let names = match std::fs::read_to_string(dir.join("names.toml")) {
+    let names = match fs::read_to_string(dir.join("names.toml")) {
         Ok(text) => flowmap_core::flow::Names::parse(&text)?,
-        Err(_) => Default::default(),
+        Err(_) => flowmap_core::flow::Names::default(),
     };
     let mut runs = Vec::new();
     for tier in [Tier::One, Tier::Two] {
@@ -114,13 +110,14 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
             names: names.clone(),
             ..Options::new(tier, level)
         };
-        let got = analyze(&src, &entry, &opts)
-            .map_err(|e| format!("tier {tier:?}: {e}"))?
-            .canonical();
+        let got = analyze(&src, &entry, &opts).map_err(|e| format!("tier {tier:?}: {e}"))?.canonical();
         runs.push(got);
     }
     if bless {
-        let merged = Trace::merge_tiers(&runs[0], &runs[1]);
+        let [one, two] = runs.as_slice() else {
+            return Err(format!("expected a trace from each tier, got {}", runs.len()));
+        };
+        let merged = Trace::merge_tiers(one, two);
         fs::write(&golden_path, merged.to_string()).map_err(|e| e.to_string())?;
         return Ok(());
     }
@@ -128,14 +125,10 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
     for (tier, got) in [Tier::One, Tier::Two].into_iter().zip(&runs) {
         let want = golden.for_tier(tier);
         if &want != got {
-            report.push_str(&format!("tier {tier:?}:\n{}", diff(&want, got)));
+            write!(report, "tier {tier:?}:\n{}", diff(&want, got)).unwrap();
         }
     }
-    if report.is_empty() {
-        Ok(())
-    } else {
-        Err(report)
-    }
+    if report.is_empty() { Ok(()) } else { Err(report) }
 }
 
 #[test]
@@ -173,9 +166,7 @@ fn fixtures() {
             let label = format!("{name} ({})", level.golden_name());
             match (run(dir, level, bless), pending.contains(&key)) {
                 (Ok(()), false) => passed += 1,
-                (Ok(()), true) => problems.push(format!(
-                    "{label} now passes: delete `{key}` from fixtures/PENDING"
-                )),
+                (Ok(()), true) => problems.push(format!("{label} now passes: delete `{key}` from fixtures/PENDING")),
                 (Err(_), true) => still_pending += 1,
                 (Err(e), false) => problems.push(format!("{label} failed:\n{e}")),
             }

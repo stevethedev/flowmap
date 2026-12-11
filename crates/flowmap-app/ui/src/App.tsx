@@ -42,6 +42,7 @@ import type {
   Note,
   Opened,
   SuggestedUseCase,
+  Updated,
   View,
   VisibleBox,
 } from "./types";
@@ -117,7 +118,11 @@ const SINCE_BADGE = { added: "new", changed: "changed", inside: "changed inside"
 const SYSTEM_CASE = "__system__";
 
 const UiContext = createContext<Ui | null>(null);
-const useUi = () => useContext(UiContext)!;
+const useUi = (): Ui => {
+  const ui = useContext(UiContext);
+  if (!ui) throw new Error("useUi outside UiContext.Provider");
+  return ui;
+};
 
 function markOf(trace: Trace | null, d: string): Mark {
   if (!trace) return "plain";
@@ -127,7 +132,7 @@ function markOf(trace: Trace | null, d: string): Mark {
 }
 
 /** A set, each datum clickable; long sets show their first items and a count. */
-function DataSet({ items, max = 3 }: { items: string[]; max?: number }) {
+function DataSet({ items, max = 3 }: { items: string[]; max?: number }): React.JSX.Element {
   const ui = useUi();
   const [all, setAll] = useState(false);
   if (items.length === 0) return <span className="set">{EMPTY}</span>;
@@ -167,7 +172,7 @@ function DataSet({ items, max = 3 }: { items: string[]; max?: number }) {
   );
 }
 
-function NoteLine({ n, max = 3 }: { n: Note; max?: number }) {
+function NoteLine({ n, max = 3 }: { n: Note; max?: number }): React.JSX.Element {
   return (
     <div className={`note v-${n.verb}`}>
       <b>{n.verb}</b> <DataSet items={n.data} max={max} />
@@ -184,13 +189,14 @@ function NoteLine({ n, max = 3 }: { n: Note; max?: number }) {
 type BoxData = { box: VisibleBox };
 type BoxNode = Node<BoxData, "box">;
 
-function BoxView({ data, selected }: NodeProps<BoxNode>) {
+function BoxView({ data, selected }: NodeProps<BoxNode>): React.JSX.Element {
   const ui = useUi();
   const b = data.box;
   const notes = ui.notesOf.get(b.id) ?? [];
   const gaps = ui.gapsOf.get(b.id) ?? [];
   const { shown, more } = shownNotes(notes);
   const faded = ui.trace && notes.every((n) => [...n.data, ...n.from].every((d) => ui.mark(d) === "faded"));
+  const since = ui.since?.boxes.get(b.id);
   const cls = [
     "box",
     `k-${b.kind}`,
@@ -199,9 +205,8 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
     gaps.length > 0 ? "has-gap" : "",
     faded && !b.open ? "is-faded" : "",
     ui.changed?.boxes.has(b.id) ? "is-changed" : "",
-    ui.since?.boxes.has(b.id) ? `since-${ui.since.boxes.get(b.id)}` : "",
+    since ? `since-${since}` : "",
   ].join(" ");
-  const since = ui.since?.boxes.get(b.id);
   return (
     <div
       className={cls}
@@ -236,7 +241,12 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
       )}
       {!b.open && shown.map((n, i) => <NoteLine key={i} n={n} />)}
       {!b.open && more > 0 && <div className="box-sub">+{more} more</div>}
-      {!b.open && gaps.slice(0, 2).map((g, i) => <div key={i} className="gap-line">gap: {g}</div>)}
+      {!b.open &&
+        gaps.slice(0, 2).map((g, i) => (
+          <div key={i} className="gap-line">
+            gap: {g}
+          </div>
+        ))}
     </div>
   );
 }
@@ -244,27 +254,23 @@ function BoxView({ data, selected }: NodeProps<BoxNode>) {
 type XData = { x: Exchange; onPick: (id: number) => void; at?: { x: number; y: number } };
 type XEdge = Edge<XData, "exchange">;
 
-function ExchangeEdge(props: EdgeProps<XEdge>) {
+function ExchangeEdge(props: EdgeProps<XEdge>): React.JSX.Element | null {
   const ui = useUi();
-  const { x, onPick, at } = props.data!;
+  if (!props.data) return null;
+  const { x, onPick, at } = props.data;
   const [path, mx, my] = getBezierPath(props);
   // Placed apart from the other labels; a short dashed tie when it moved off its line.
   const lx = at?.x ?? mx;
   const ly = at?.y ?? my;
   const tied = Math.abs(ly - my) > 18;
   const carried = [...x.given, ...x.got].map((d) => ui.mark(d));
-  const mark: Mark = carried.includes("datum")
-    ? "datum"
-    : carried.includes("path")
-      ? "path"
-      : ui.trace
-        ? "faded"
-        : "plain";
+  const mark: Mark = carried.includes("datum") ? "datum" : carried.includes("path") ? "path" : ui.trace ? "faded" : "plain";
   const [a, b] = edgeLabel(x.given, x.got);
   const when = whenLabel(x.when);
   const cond = x.when ? "is-cond" : "";
   const fresh = ui.changed?.exchanges.has(x.id) ? "is-changed" : "";
-  const was = ui.since?.exchanges.get(xkey(x.asker, x.answerer, x.given, x.got));
+  const compared = ui.since;
+  const was = compared?.exchanges.get(xkey(x.asker, x.answerer, x.given, x.got));
   const since = was ? `since-${was.change}` : "";
   return (
     <>
@@ -278,9 +284,11 @@ function ExchangeEdge(props: EdgeProps<XEdge>) {
         <button
           className={`xlabel nodrag nopan m-${mark} ${fresh} ${since} ${props.selected ? "is-selected" : ""}`}
           style={{ transform: `translate(-50%, -50%) translate(${lx}px, ${ly}px)` }}
-          onClick={() => onPick(x.id)}
+          onClick={() => {
+            onPick(x.id);
+          }}
           title={`${a} ${b}${x.when ? ` when ${x.when}` : ""}${
-            was?.was ? `\nat ${ui.since!.commit.short}: ${was.was[0]} ${was.was[1]}` : ""
+            compared && was?.was ? `\nat ${compared.commit.short}: ${was.was[0]} ${was.was[1]}` : ""
           }`}
         >
           {was && <span className="since-badge">{was.change === "added" ? "new" : "changed"}</span>}
@@ -313,7 +321,7 @@ function outlineRows(view: View): Row[] {
   const asks = new Map<string, Exchange[]>();
   for (const x of view.exchanges) asks.set(x.asker, [...(asks.get(x.asker) ?? []), x]);
   const rows: Row[] = [];
-  const walk = (parent: string | null, level: number) => {
+  const walk = (parent: string | null, level: number): void => {
     // Actors first, then the rest, each in label order.
     const list = [...(kids.get(parent) ?? [])].sort(
       (a, b) => Number(b.kind === "actor") - Number(a.kind === "actor") || a.label.localeCompare(b.label),
@@ -347,7 +355,7 @@ function Outline({
   boxOf: Map<string, VisibleBox>;
   onSelect: (s: Selection) => void;
   onToggle: (id: string, opening: boolean) => void;
-}) {
+}): React.JSX.Element {
   const rows = useMemo(() => outlineRows(view), [view]);
   const [focus, setFocus] = useState<string>(rows[0]?.key ?? "");
   const refs = useRef(new Map<string, HTMLLIElement>());
@@ -356,19 +364,21 @@ function Outline({
   useEffect(() => {
     if (current < 0 && rows.length > 0) setFocus(rows[0].key);
   }, [current, rows]);
-  const move = (i: number) => {
-    const r = rows[Math.max(0, Math.min(rows.length - 1, i))];
+  const move = (i: number): void => {
+    // No row when the outline is empty.
+    const r = rows.at(Math.max(0, Math.min(rows.length - 1, i)));
     if (!r) return;
     setFocus(r.key);
     refs.current.get(r.key)?.focus();
   };
-  const label = (id: string) => boxOf.get(id)?.label ?? id;
-  const select = (r: Row) =>
+  const label = (id: string): string => boxOf.get(id)?.label ?? id;
+  const select = (r: Row): void => {
     onSelect(r.kind === "box" ? { kind: "box", id: r.box.id } : { kind: "exchange", id: r.x.id });
-  const onKey = (e: React.KeyboardEvent) => {
-    const r = rows[at];
+  };
+  const onKey = (e: React.KeyboardEvent): void => {
+    const r = rows.at(at);
     if (!r) return;
-    const parentRow = () => rows.findIndex((p) => p.kind === "box" && p.box.id === r.parent);
+    const parentRow = (): number => rows.findIndex((p) => p.kind === "box" && p.box.id === r.parent);
     switch (e.key) {
       case "ArrowDown":
         move(at + 1);
@@ -416,12 +426,14 @@ function Outline({
               }}
               role="treeitem"
               aria-level={r.level}
-              aria-expanded={expandable ? r.kind === "box" && r.box.open : undefined}
+              aria-expanded={expandable ? r.box.open : undefined}
               aria-selected={selected}
               tabIndex={i === at ? 0 : -1}
               className={`o-${r.kind}${selected ? " sel" : ""}`}
               style={{ paddingLeft: 12 + (r.level - 1) * 18 }}
-              onFocus={() => setFocus(r.key)}
+              onFocus={() => {
+                setFocus(r.key);
+              }}
               onClick={() => {
                 setFocus(r.key);
                 select(r);
@@ -469,7 +481,7 @@ function SearchBox({
   find: (q: string) => Promise<Hit[]>;
   kindOf: (box: string) => string;
   onJump: (h: Hit) => void;
-}) {
+}): React.JSX.Element {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Hit[] | null>(null);
   const [active, setActive] = useState(0);
@@ -479,7 +491,7 @@ function SearchBox({
   const findRef = useRef(find);
   findRef.current = find;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
+    const onKey = (e: KeyboardEvent): void => {
       const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
       if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") || (e.key === "/" && !typing)) {
         e.preventDefault();
@@ -488,7 +500,9 @@ function SearchBox({
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return (): void => {
+      window.removeEventListener("keydown", onKey);
+    };
   }, []);
   useEffect(() => {
     if (!q.trim()) {
@@ -504,12 +518,16 @@ function SearchBox({
           setHits(h);
           setActive(0);
         },
-        () => n === asked.current && setHits([]),
+        () => {
+          if (n === asked.current) setHits([]);
+        },
       );
     }, 120);
-    return () => window.clearTimeout(t);
+    return (): void => {
+      window.clearTimeout(t);
+    };
   }, [q]);
-  const jump = (h: Hit | undefined) => {
+  const jump = (h: Hit | undefined): void => {
     if (!h) return;
     // An answer still on its way is for the question just answered.
     asked.current++;
@@ -530,13 +548,24 @@ function SearchBox({
         aria-activedescendant={hits?.length ? `hit-${active}` : undefined}
         role="combobox"
         spellCheck={false}
-        onChange={(e) => setQ(e.target.value)}
+        onChange={(e) => {
+          setQ(e.target.value);
+        }}
         onFocus={() => {
           if (!q.trim()) return;
           const n = ++asked.current;
-          find(q).then((h) => n === asked.current && setHits(h), () => {});
+          find(q).then(
+            (h) => {
+              if (n === asked.current) setHits(h);
+            },
+            () => {},
+          );
         }}
-        onBlur={() => window.setTimeout(() => setHits(null), 150)}
+        onBlur={() =>
+          window.setTimeout(() => {
+            setHits(null);
+          }, 150)
+        }
         onKeyDown={(e) => {
           if (e.key === "ArrowDown") {
             e.preventDefault();
@@ -565,7 +594,9 @@ function SearchBox({
                 id={`hit-${i}`}
                 role="option"
                 aria-selected={i === active}
-                onMouseEnter={() => setActive(i)}
+                onMouseEnter={() => {
+                  setActive(i);
+                }}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   jump(h);
@@ -593,13 +624,11 @@ function SuggestionsPanel({
   found: SuggestedUseCase[] | null;
   onAdd: (id: string) => Promise<string | null>;
   onClose: () => void;
-}) {
+}): React.JSX.Element {
   const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
-  const shown = (found ?? []).filter((s) =>
-    `${s.title} ${s.entry} ${s.actor}`.toLowerCase().includes(filter.trim().toLowerCase()),
-  );
+  const shown = (found ?? []).filter((s) => `${s.title} ${s.entry} ${s.actor}`.toLowerCase().includes(filter.trim().toLowerCase()));
   const groups: [string, SuggestedUseCase[]][] = [
     ["Routes", shown.filter((s) => s.actor === "Client")],
     ["Queue stages", shown.filter((s) => s.actor === "Queue")],
@@ -631,7 +660,9 @@ function SuggestionsPanel({
             className="filter"
             value={filter}
             spellCheck={false}
-            onChange={(e) => setFilter(e.target.value)}
+            onChange={(e) => {
+              setFilter(e.target.value);
+            }}
           />
           {error && (
             <p className="error" role="alert">
@@ -656,10 +687,15 @@ function SuggestionsPanel({
                         className="act small"
                         disabled={adding !== null}
                         aria-label={`Add ${s.title}`}
-                        onClick={async () => {
+                        onClick={() => {
                           setAdding(s.id);
-                          setError(await onAdd(s.id));
-                          setAdding(null);
+                          void onAdd(s.id)
+                            .then(setError, (e: unknown) => {
+                              setError(String(e));
+                            })
+                            .finally(() => {
+                              setAdding(null);
+                            });
                         }}
                       >
                         {adding === s.id ? "Adding…" : "Add"}
@@ -685,7 +721,7 @@ function DiagnosticsPanel({
   view: View | null;
   stale: string | null;
   onClose: () => void;
-}) {
+}): React.JSX.Element {
   const total = diag.stages.reduce((n, s) => n + s.millis, 0);
   const rate = diag.imports > 0 ? Math.round((diag.resolved / diag.imports) * 100) : 100;
   return (
@@ -756,12 +792,12 @@ function DiagnosticsPanel({
 }
 
 /** Gives the traced datum a name that holds on every line, saved in .flowmap/names.toml. */
-function RenameDatum({ datum }: { datum: string }) {
+function RenameDatum({ datum }: { datum: string }): React.JSX.Element {
   const ui = useUi();
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(datum.replace(/#\d+$/, ""));
   const [error, setError] = useState<string | null>(null);
-  const save = async (n: string) => {
+  const save = async (n: string): Promise<void> => {
     const e = await ui.rename(datum, n);
     setError(e);
     if (!e) setEditing(false);
@@ -769,7 +805,12 @@ function RenameDatum({ datum }: { datum: string }) {
   if (!editing) {
     return (
       <p>
-        <button className="act ghost" onClick={() => setEditing(true)}>
+        <button
+          className="act ghost"
+          onClick={() => {
+            setEditing(true);
+          }}
+        >
           Rename
         </button>
       </p>
@@ -791,7 +832,9 @@ function RenameDatum({ datum }: { datum: string }) {
         spellCheck={false}
         aria-invalid={error ? true : undefined}
         aria-describedby={error ? "rename-error" : undefined}
-        onChange={(e) => setName(e.target.value)}
+        onChange={(e) => {
+          setName(e.target.value);
+        }}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
             e.stopPropagation();
@@ -806,7 +849,13 @@ function RenameDatum({ datum }: { datum: string }) {
         <button className="act ghost" type="button" onClick={() => void save("")}>
           Use the code's name
         </button>
-        <button className="act ghost" type="button" onClick={() => setEditing(false)}>
+        <button
+          className="act ghost"
+          type="button"
+          onClick={() => {
+            setEditing(false);
+          }}
+        >
           Cancel
         </button>
       </div>
@@ -821,7 +870,7 @@ function RenameDatum({ datum }: { datum: string }) {
 
 /** Since an earlier commit: how many lines changed, and what is gone, which the diagram cannot show. */
 /** Where a box or a line is in the code, each place a button that opens it in the editor. */
-function CodePlaces({ target }: { target: CodeTarget }) {
+function CodePlaces({ target }: { target: CodeTarget }): React.JSX.Element | null {
   const ui = useUi();
   const [places, setPlaces] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -832,10 +881,14 @@ function CodePlaces({ target }: { target: CodeTarget }) {
     setPlaces(null);
     setError(null);
     backend.codePlaces(target, ui.open).then(
-      (p) => live && setPlaces(p),
-      () => live && setPlaces([]),
+      (p) => {
+        if (live) setPlaces(p);
+      },
+      () => {
+        if (live) setPlaces([]);
+      },
     );
-    return () => {
+    return (): void => {
       live = false;
     };
     // `key` stands for `target`, which is a new object on every render.
@@ -857,7 +910,9 @@ function CodePlaces({ target }: { target: CodeTarget }) {
             title={`Open ${p}`}
             onClick={() => {
               setError(null);
-              backend.openCode(target, ui.open, i).catch((e) => setError(String(e)));
+              backend.openCode(target, ui.open, i).catch((e: unknown) => {
+                setError(String(e));
+              });
             }}
           >
             {p}
@@ -873,8 +928,12 @@ function CodePlaces({ target }: { target: CodeTarget }) {
             onChange={(e) => {
               const chosen = e.target.value;
               backend.setEditor(chosen).then(
-                () => setEditors({ ...editors, chosen }),
-                (err) => setError(String(err)),
+                () => {
+                  setEditors({ ...editors, chosen });
+                },
+                (err: unknown) => {
+                  setError(String(err));
+                },
               );
             }}
           >
@@ -903,9 +962,9 @@ function SinceSummary({
   since: Since;
   label: (id: string) => string;
   onSelect: (s: Selection) => void;
-}) {
+}): React.JSX.Element {
   const { cmp, commit } = since;
-  const count = (c: string) => cmp.exchanges.filter((x) => x.change === c).length;
+  const count = (c: string): number => cmp.exchanges.filter((x) => x.change === c).length;
   const removedBoxes = cmp.boxes.filter((b) => b.change === "removed");
   const removed = cmp.exchanges.filter((x) => x.change === "removed");
   const added = cmp.boxes.filter((b) => b.change === "added");
@@ -922,16 +981,19 @@ function SinceSummary({
         <>
           <p className="kind">
             {added.length} new and {cmp.changed.length} changed {added.length + cmp.changed.length === 1 ? "box" : "boxes"},{" "}
-            {count("added")} new and {count("changed")}{" "}
-            changed {count("added") + count("changed") === 1 ? "line" : "lines"}, {removedBoxes.length + removed.length}{" "}
-            gone
-            {cmp.inside.length > 0 && `, ${cmp.inside.length} closed ${cmp.inside.length === 1 ? "box" : "boxes"} changed inside`}
-            .
+            {count("added")} new and {count("changed")} changed {count("added") + count("changed") === 1 ? "line" : "lines"},{" "}
+            {removedBoxes.length + removed.length} gone
+            {cmp.inside.length > 0 && `, ${cmp.inside.length} closed ${cmp.inside.length === 1 ? "box" : "boxes"} changed inside`}.
           </p>
           {added.map((b) => (
             <p key={b.id} className="ev">
               <span className="since-badge">new</span>{" "}
-              <button className="link" onClick={() => onSelect({ kind: "box", id: b.id })}>
+              <button
+                className="link"
+                onClick={() => {
+                  onSelect({ kind: "box", id: b.id });
+                }}
+              >
                 {b.label}
               </button>
             </p>
@@ -939,7 +1001,12 @@ function SinceSummary({
           {cmp.inside.map((id) => (
             <p key={id} className="ev">
               <span className="since-badge inside">changed inside</span>{" "}
-              <button className="link" onClick={() => onSelect({ kind: "box", id })}>
+              <button
+                className="link"
+                onClick={() => {
+                  onSelect({ kind: "box", id });
+                }}
+              >
                 {label(id)}
               </button>
             </p>
@@ -978,22 +1045,28 @@ function Inspector({
   sel: Selection;
   boxOf: Map<string, VisibleBox>;
   onSelect: (s: Selection) => void;
-}) {
+}): React.JSX.Element {
   const ui = useUi();
-  const label = (id: string) => boxOf.get(id)?.label ?? id;
-  const traceBlock = ui.trace && (
+  const label = (id: string): string => boxOf.get(id)?.label ?? id;
+  const traced = ui.trace;
+  const traceBlock = traced && (
     <section className="tracing">
       <h3>
-        Tracing <code className="m-datum">{ui.trace.datum}</code>
+        Tracing <code className="m-datum">{traced.datum}</code>
       </h3>
-      {ui.madeAt(ui.trace.datum) && <p className="ev">made at {ui.madeAt(ui.trace.datum)}</p>}
-      <RenameDatum key={ui.trace.datum} datum={ui.trace.datum} />
+      {ui.madeAt(traced.datum) && <p className="ev">made at {ui.madeAt(traced.datum)}</p>}
+      <RenameDatum key={traced.datum} datum={traced.datum} />
       <p className="kind">Made from</p>
-      <DataSet items={ui.trace.path.upstream} max={50} />
+      <DataSet items={traced.path.upstream} max={50} />
       <p className="kind">Becomes</p>
-      <DataSet items={ui.trace.path.downstream} max={50} />
+      <DataSet items={traced.path.downstream} max={50} />
       <p>
-        <button className="act ghost" onClick={() => ui.pickDatum(ui.trace!.datum)}>
+        <button
+          className="act ghost"
+          onClick={() => {
+            ui.pickDatum(traced.datum);
+          }}
+        >
           Stop tracing
         </button>
       </p>
@@ -1012,8 +1085,7 @@ function Inspector({
           </p>
         ))}
         <p className="kind">
-          Select a box or a line. Open a box with its Open button or by double-clicking it. Click a datum to trace
-          its path.
+          Select a box or a line. Open a box with its Open button or by double-clicking it. Click a datum to trace its path.
         </p>
       </aside>
     );
@@ -1026,11 +1098,21 @@ function Inspector({
         {traceBlock}
         <h2>Exchange</h2>
         <p className="kind">
-          <button className="link" onClick={() => onSelect({ kind: "box", id: x.asker })}>
+          <button
+            className="link"
+            onClick={() => {
+              onSelect({ kind: "box", id: x.asker });
+            }}
+          >
             {label(x.asker)}
           </button>{" "}
           asks{" "}
-          <button className="link" onClick={() => onSelect({ kind: "box", id: x.answerer })}>
+          <button
+            className="link"
+            onClick={() => {
+              onSelect({ kind: "box", id: x.answerer });
+            }}
+          >
             {label(x.answerer)}
           </button>
         </p>
@@ -1054,10 +1136,15 @@ function Inspector({
   const asks = view.exchanges.filter((x) => x.asker === b.id);
   const answers = view.exchanges.filter((x) => x.answerer === b.id);
   const names = view.names.filter((n) => n.locals.some(([box]) => box === b.id));
-  const exchangeList = (xs: Exchange[], other: (x: Exchange) => string) => (
+  const exchangeList = (xs: Exchange[], other: (x: Exchange) => string): React.JSX.Element => (
     <div className="list">
       {xs.map((x) => (
-        <button key={x.id} onClick={() => onSelect({ kind: "exchange", id: x.id })}>
+        <button
+          key={x.id}
+          onClick={() => {
+            onSelect({ kind: "exchange", id: x.id });
+          }}
+        >
           {label(other(x))}
           <small>
             Exchange {fmtSet(x.given)} For {fmtSet(x.got)}
@@ -1072,14 +1159,17 @@ function Inspector({
       <h2>{b.label}</h2>
       <p className="kind">
         {b.kind}
-        {b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && b.kind !== "usecase"
-          ? ` · ${b.functions} functions`
-          : ""}
+        {b.kind !== "function" && b.kind !== "store" && b.kind !== "actor" && b.kind !== "usecase" ? ` · ${b.functions} functions` : ""}
       </p>
       <p className="ev">{b.id}</p>
       <CodePlaces target={{ kind: "box", id: b.id }} />
       {b.children > 0 && (
-        <button className="act" onClick={() => ui.toggle(b.id, !b.open)}>
+        <button
+          className="act"
+          onClick={() => {
+            ui.toggle(b.id, !b.open);
+          }}
+        >
           {b.open ? "Close" : "Open"}
         </button>
       )}
@@ -1110,13 +1200,33 @@ function Inspector({
 }
 
 /** A saved JSON value, or null when absent or unreadable. */
-function parseJson<T = { x: number; y: number; zoom: number }>(text: string | null | undefined): T | null {
+function parseJson(text: string | null | undefined): unknown {
   if (!text) return null;
   try {
-    return JSON.parse(text) as T;
+    return JSON.parse(text);
   } catch {
     return null;
   }
+}
+
+type Camera = { x: number; y: number; zoom: number };
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+
+/** A saved camera, or null when the saved value is not one. */
+function asCamera(v: unknown): Camera | null {
+  if (!isRecord(v)) return null;
+  const { x, y, zoom } = v;
+  return typeof x === "number" && typeof y === "number" && typeof zoom === "number" ? { x, y, zoom } : null;
+}
+
+/** A saved selection, or null when the saved value is not one. */
+function asSelection(v: unknown): Selection {
+  if (!isRecord(v)) return null;
+  const { kind, id } = v;
+  if (kind === "box" && typeof id === "string") return { kind, id };
+  if (kind === "exchange" && typeof id === "number") return { kind, id };
+  return null;
 }
 
 function crumbs(id: string, boxOf: Map<string, VisibleBox>): VisibleBox[] {
@@ -1129,7 +1239,7 @@ function crumbs(id: string, boxOf: Map<string, VisibleBox>): VisibleBox[] {
   return out;
 }
 
-function Diagram() {
+function Diagram(): React.JSX.Element {
   const flow = useReactFlow();
   const [project, setProject] = useState<Opened | null>(null);
   // Comparing with an earlier commit: the folder's commits (empty outside a repository),
@@ -1141,7 +1251,9 @@ function Diagram() {
     setSinceId("");
     setCommits([]);
     if (!project) return;
-    backend.commits().then(setCommits, () => setCommits([]));
+    backend.commits().then(setCommits, () => {
+      setCommits([]);
+    });
   }, [project]);
   const [useCase, setUseCase] = useState<string>("");
   const [status, setStatus] = useState<string>("");
@@ -1160,14 +1272,16 @@ function Diagram() {
   const [changed, setChanged] = useState<Changes | null>(null);
   const changedTimer = useRef<number | undefined>(undefined);
 
-  const fail = (e: unknown) => setStatus(`Error: ${String(e)}`);
+  const fail = (e: unknown): void => {
+    setStatus(`Error: ${String(e)}`);
+  };
 
   // What to show after a layout: everything, or the box just opened. The layout gives
   // every size, so this needs no measuring.
   const fitTo = useRef<string | null | undefined>(undefined);
   const stageRef = useRef<HTMLDivElement>(null);
   // A camera to restore instead of fitting, once the nodes are in.
-  const restoreCamera = useRef<{ x: number; y: number; zoom: number } | null>(null);
+  const restoreCamera = useRef<Camera | null>(null);
   const show = useCallback(async (v: View, o: string[], focus?: string, keep = false) => {
     const p = await layout(v);
     setView(v);
@@ -1191,7 +1305,7 @@ function Diagram() {
     const focus = fitTo.current;
     fitTo.current = undefined;
     const parentOf = new Map(view.boxes.map((b) => [b.id, b.parent]));
-    const abs = (id: string) => {
+    const abs = (id: string): { x: number; y: number } => {
       let x = 0;
       let y = 0;
       for (let cur: string | null | undefined = id; cur; cur = parentOf.get(cur)) {
@@ -1202,11 +1316,11 @@ function Diagram() {
       return { x, y };
     };
     let rect;
-    if (focus && placed.has(focus)) {
-      const p = placed.get(focus)!;
+    const p = focus ? placed.get(focus) : undefined;
+    if (focus && p) {
       rect = { ...abs(focus), width: p.w, height: p.h };
     } else {
-      const tops = view.boxes.filter((b) => !b.parent).map((b) => placed.get(b.id)!).filter(Boolean);
+      const tops = view.boxes.filter((b) => !b.parent).flatMap((b) => placed.get(b.id) ?? []);
       const x0 = Math.min(...tops.map((p) => p.x));
       const y0 = Math.min(...tops.map((p) => p.y));
       const x1 = Math.max(...tops.map((p) => p.x + p.w));
@@ -1258,12 +1372,12 @@ function Diagram() {
       try {
         const a: Analyzed = await backend.analyze(id);
         // Back where this use case was left: camera and selection (design: Persistence).
-        restoreCamera.current = parseJson(a.saved?.camera);
+        restoreCamera.current = asCamera(parseJson(a.saved?.camera));
         await show(a.view, a.open);
-        setSel(parseJson<Selection>(a.saved?.selection));
+        setSel(asSelection(parseJson(a.saved?.selection)));
         setStatus(`Tier ${a.tier} · ${a.millis} ms`);
         setDiag(a.diagnostics);
-        const b = a.diagnostics.broken[0];
+        const b = a.diagnostics.broken.at(0);
         setStale(b ? `${b.file}:${b.line} does not parse (${b.message}); the diagram may be incomplete` : null);
       } catch (e) {
         fail(e);
@@ -1296,7 +1410,7 @@ function Diagram() {
   const latest = useRef({ open, trace, sel, view });
   latest.current = { open, trace, sel, view };
   useEffect(() => {
-    const off = backend.onUpdated(async (u) => {
+    const onUpdate = async (u: Updated): Promise<void> => {
       if (u.diagnostics) setDiag(u.diagnostics);
       // A file mid-edit: the last good diagram stays, marked stale (design: Edge cases).
       if (u.stale && u.problem) {
@@ -1318,7 +1432,9 @@ function Diagram() {
           const c = changes(before, s.view);
           window.clearTimeout(changedTimer.current);
           setChanged(c.boxes.size + c.exchanges.size > 0 ? c : null);
-          changedTimer.current = window.setTimeout(() => setChanged(null), 4000);
+          changedTimer.current = window.setTimeout(() => {
+            setChanged(null);
+          }, 4000);
         }
         const t = latest.current.trace;
         setTrace(t ? { datum: t.datum, path: await backend.datumPath(s.open, t.datum) } : null);
@@ -1326,8 +1442,15 @@ function Diagram() {
       } catch (e) {
         fail(e);
       }
+    };
+    const off = backend.onUpdated((u) => {
+      void onUpdate(u);
     });
-    return () => void off.then((f) => f());
+    return (): void => {
+      void off.then((f) => {
+        f();
+      });
+    };
   }, [show]);
 
   // Remember the view on screen, a moment after it stops changing.
@@ -1424,15 +1547,17 @@ function Diagram() {
     }
     let live = true;
     backend.compare(commit.id, open).then(
-      (cmp) => live && setSince(sinceOf(commit, cmp)),
-      (e) => {
+      (cmp) => {
+        if (live) setSince(sinceOf(commit, cmp));
+      },
+      (e: unknown) => {
         if (!live) return;
         setSince(null);
         setSinceId("");
         fail(e);
       },
     );
-    return () => {
+    return (): void => {
       live = false;
     };
   }, [sinceId, commits, view, open, useCase]);
@@ -1471,7 +1596,7 @@ function Diagram() {
     for (const n of view?.notes ?? []) notesOf.set(n.box, [...(notesOf.get(n.box) ?? []), n]);
     for (const g of view?.gaps ?? []) gapsOf.set(g.box, [...(gapsOf.get(g.box) ?? []), g.text]);
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
-    const madeAt = (d: string) => at.get(d) ?? null;
+    const madeAt = (d: string): string | null => at.get(d) ?? null;
     const selectedBox = sel?.kind === "box" ? sel.id : null;
     return {
       trace,
@@ -1493,12 +1618,15 @@ function Diagram() {
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<XEdge>([]);
   useEffect(() => {
-    if (!view) return setNodes([]);
+    if (!view) {
+      setNodes([]);
+      return;
+    }
     // Parents before children, as React Flow needs.
     const out: BoxNode[] = [];
     const kids = new Map<string | null, VisibleBox[]>();
     for (const b of view.boxes) kids.set(b.parent, [...(kids.get(b.parent) ?? []), b]);
-    const add = (b: VisibleBox) => {
+    const add = (b: VisibleBox): void => {
       const p = placed.get(b.id);
       if (!p) return;
       out.push({
@@ -1522,14 +1650,20 @@ function Diagram() {
         source: x.asker,
         target: x.answerer,
         type: "exchange",
-        data: { x, at: labels.get(x.id), onPick: (id: number) => setSel({ kind: "exchange", id }) },
+        data: {
+          x,
+          at: labels.get(x.id),
+          onPick: (id: number): void => {
+            setSel({ kind: "exchange", id });
+          },
+        },
         markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
       })),
     );
   }, [view, placed, setNodes, setEdges]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
-  const exportAs = async (format: "mermaid" | "svg" | "json") => {
+  const exportAs = async (format: "mermaid" | "svg" | "json"): Promise<void> => {
     if (!view) return;
     const boxes = [...absolute(view, placed).values()];
     const labels = [...placeLabels(view, placed)].map(([id, at]) => ({ id, x: at.x, y: at.y }));
@@ -1542,7 +1676,7 @@ function Diagram() {
   };
 
   // Named, so a use case can find it by name: `site = "App.tsx:openFolder"`.
-  const openFolder = () => backend.openProject().then(opened, fail);
+  const openFolder = (): Promise<void> => backend.openProject().then(opened, fail);
 
   const findUseCases = useCallback(async () => {
     setShowSuggest(true);
@@ -1608,7 +1742,13 @@ function Diagram() {
             Find use cases
           </button>
         )}
-        <button className="act" disabled={busy} onClick={openFolder}>
+        <button
+          className="act"
+          disabled={busy}
+          onClick={() => {
+            void openFolder();
+          }}
+        >
           Open folder…
         </button>
       </header>
@@ -1617,7 +1757,13 @@ function Diagram() {
           {path.map((b, i) => (
             <span key={b.id}>
               {i > 0 && <b> › </b>}
-              <button onClick={() => setSel({ kind: "box", id: b.id })}>{b.label}</button>
+              <button
+                onClick={() => {
+                  setSel({ kind: "box", id: b.id });
+                }}
+              >
+                {b.label}
+              </button>
             </span>
           ))}
         </div>
@@ -1625,7 +1771,12 @@ function Diagram() {
         {view && commits.length > 0 && useCase !== SYSTEM_CASE && (
           <label className="since-pick">
             <span>Compare with</span>
-            <select value={sinceId} onChange={(e) => setSinceId(e.target.value)}>
+            <select
+              value={sinceId}
+              onChange={(e) => {
+                setSinceId(e.target.value);
+              }}
+            >
               <option value="">nothing</option>
               {commits.map((c, i) => (
                 <option key={c.id} value={c.id}>
@@ -1638,34 +1789,63 @@ function Diagram() {
         )}
         <span className="status">{status}</span>
         {stale && (
-          <button className="badge" title={stale} onClick={() => setShowDiag(true)}>
+          <button
+            className="badge"
+            title={stale}
+            onClick={() => {
+              setShowDiag(true);
+            }}
+          >
             Stale
           </button>
         )}
         {view && (
           <span className="modes" role="group" aria-label="Show as">
-            <button className="act ghost small" aria-pressed={mode === "diagram"} onClick={() => setMode("diagram")}>
+            <button
+              className="act ghost small"
+              aria-pressed={mode === "diagram"}
+              onClick={() => {
+                setMode("diagram");
+              }}
+            >
               Diagram
             </button>
-            <button className="act ghost small" aria-pressed={mode === "outline"} onClick={() => setMode("outline")}>
+            <button
+              className="act ghost small"
+              aria-pressed={mode === "outline"}
+              onClick={() => {
+                setMode("outline");
+              }}
+            >
               Outline
             </button>
           </span>
         )}
         {diag && (
-          <button className="act ghost small" aria-pressed={showDiag} onClick={() => setShowDiag((s) => !s)}>
+          <button
+            className="act ghost small"
+            aria-pressed={showDiag}
+            onClick={() => {
+              setShowDiag((s) => !s);
+            }}
+          >
             Diagnostics
           </button>
         )}
       </nav>
       <main>
-        <div className="stage" ref={stageRef} tabIndex={-1} onKeyDown={(e) => {
-          if (e.key === "Enter" && sel?.kind === "box") {
-            const b = boxOf.get(sel.id);
-            if (b && b.children > 0) void toggle(b.id, !b.open);
-          }
-          if (e.key === "Escape") setTrace(null);
-        }}>
+        <div
+          className="stage"
+          ref={stageRef}
+          tabIndex={-1}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && sel?.kind === "box") {
+              const b = boxOf.get(sel.id);
+              if (b && b.children > 0) void toggle(b.id, !b.open);
+            }
+            if (e.key === "Escape") setTrace(null);
+          }}
+        >
           {view && mode === "outline" ? (
             <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggle(id, o)} />
           ) : view ? (
@@ -1679,9 +1859,15 @@ function Diagram() {
               nodesDraggable={false}
               nodesConnectable={false}
               elementsSelectable
-              onNodeClick={(_, n) => setSel({ kind: "box", id: n.id })}
-              onEdgeClick={(_, e) => setSel({ kind: "exchange", id: (e.data as XData).x.id })}
-              onPaneClick={() => setSel(null)}
+              onNodeClick={(_, n) => {
+                setSel({ kind: "box", id: n.id });
+              }}
+              onEdgeClick={(_, e) => {
+                setSel({ kind: "exchange", id: (e.data as XData).x.id });
+              }}
+              onPaneClick={() => {
+                setSel(null);
+              }}
               onMoveEnd={saveSoon}
               zoomOnDoubleClick={false}
               minZoom={0.05}
@@ -1700,9 +1886,8 @@ function Diagram() {
                     </button>
                   </p>
                   <p>
-                    Or add <code>.flowmap/use-cases.toml</code> with one table per use case: <code>source</code>,{" "}
-                    <code>tsconfig</code>, <code>entry</code>, <code>actor</code>, and optionally <code>event</code>{" "}
-                    and <code>site</code>.
+                    Or add <code>.flowmap/use-cases.toml</code> with one table per use case: <code>source</code>, <code>tsconfig</code>,{" "}
+                    <code>entry</code>, <code>actor</code>, and optionally <code>event</code> and <code>site</code>.
                   </p>
                 </>
               ) : (
@@ -1715,9 +1900,22 @@ function Diagram() {
           )}
         </div>
         {showSuggest ? (
-          <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={() => setShowSuggest(false)} />
+          <SuggestionsPanel
+            found={suggested}
+            onAdd={addUseCase}
+            onClose={() => {
+              setShowSuggest(false);
+            }}
+          />
         ) : showDiag && diag ? (
-          <DiagnosticsPanel diag={diag} view={view} stale={stale} onClose={() => setShowDiag(false)} />
+          <DiagnosticsPanel
+            diag={diag}
+            view={view}
+            stale={stale}
+            onClose={() => {
+              setShowDiag(false);
+            }}
+          />
         ) : view ? (
           <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
         ) : (
@@ -1728,7 +1926,7 @@ function Diagram() {
   );
 }
 
-export function App() {
+export function App(): React.JSX.Element {
   return (
     <ReactFlowProvider>
       <Diagram />
