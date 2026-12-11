@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # The workflows' actions, pinned to commits in .github/workflows. Cargo and npm
+  # dependencies are updated by hand: their lockfiles are reviewed with each change.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
