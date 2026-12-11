@@ -151,6 +151,28 @@ Tier 1 reads the code alone. Tier 2 also asks the pinned TypeScript compiler for
 (through interfaces, generics and declaration files). A use case with a `tsconfig` runs at Tier 2 when the compiler
 is installed. Neither runs your code; Tier 2 runs only the compiler shipped with Flowmap.
 
+#### Setting up Tier 2 for a project
+
+The compiler needs what your editor needs to type-check the project. Flowmap never does any of this itself,
+because each step runs the project's own tooling: you run it, in the project's folder.
+
+1. **Install the compiler Flowmap uses**, once: `(cd sidecar && npm ci --ignore-scripts)` in this repository.
+   (A bundled app already has it.)
+2. **Install the project's packages**, with your package manager: `pnpm install --ignore-scripts`,
+   `npm ci --ignore-scripts` or `yarn install --ignore-scripts`. Types are all Flowmap needs, so the packages' own
+   install scripts can be skipped; if a later step fails without them, install again without the flag. Close
+   Flowmap while it runs, or it will redraw for every file that arrives.
+3. **Generate the code the repository does not commit**: a Prisma client (`prisma generate`, often a `db:generate`
+   script), GraphQL or OpenAPI types, and the like. Until it exists, calls into it read as unresolved.
+4. **Give each use case a `tsconfig`** in `.flowmap/use-cases.toml`, the one for the package its entry is in:
+   `tsconfig = "apps/api/tsconfig.json"`. Not a root config that only lists project references
+   (`"files": []`): the compiler would see no files.
+5. **Check it.** Reopen the folder: the status bar says **Tier 2**, and **Diagnostics** lists the imports that
+   still did not resolve. If those are mostly your own workspace packages and their `package.json` points at a
+   build folder (`dist/`), build them (`pnpm build`) and reopen.
+
+Repeat step 3 when its source changes, such as a new Prisma model.
+
 ## Command line
 
 ```sh
