@@ -47,7 +47,8 @@ cargo run -p flowmap-cli -- analyze fixtures/exchanges/basic/src --entry fixture
 (cd sidecar && npm ci --ignore-scripts)          # installs the pinned native tsc that Tier 2 tests need
 node scripts/check-fixtures.mjs                  # fixtures typecheck with TS 7.1
 FLOWMAP_EXCALIDRAW=/path/to/excalidraw cargo test -p flowmap-core --release --test acceptance  # skips if unset
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # needs ui/dist built
+cargo fmt --all && cargo clippy --workspace --all-targets --locked -- -D warnings   # needs ui/dist built
+git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` skips formatting-only commits
 (cd crates/flowmap-app/ui && npm ci --ignore-scripts)  # the app's JS deps
 (cd crates/flowmap-app/ui && npm run check)  # the webview: types, oxlint, Prettier, knip (`npm run fix` fixes what it can)
 (cd crates/flowmap-app/ui && npm test)       # the webview's unit tests (vitest; `layout.ts` so far)
@@ -61,9 +62,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-core/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
-  `[type, method, payload]` over stdin/stdout (named pipe via `--pipe` on Windows, untested until CI runs it),
+  `[type, method, payload]` over stdin/stdout (named pipe via `--pipe` on Windows, which Windows CI runs),
   JSON payloads. Unversioned, so the binary is pinned to `sidecar/package.json`'s exact TypeScript version.
-  Positions are UTF-16 code units; convert oxc byte offsets with `tsgo::utf16_offset`.
+  Positions are UTF-16 code units; convert oxc byte offsets with `tsgo::utf16_offset`. Paths are sent without
+  Windows' verbatim prefix (`for_tsc`): tsc finds no project at `\\?\C:\…`.
   Never pass `--runExternalCode`.
 - Pipeline: 1 per-file facts → 2 sidecar resolution → 3 framework rules (React) → 4 function summaries →
   5 use-case slicing → 6 exchanges, identity, annotations, balance.
@@ -288,6 +290,35 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # nee
      the compiler's start. Revisit if a corpus makes parsing, not tsc, the long pole.
    - After a failed re-analysis the kept compiler stays, unless the compiler itself failed (`AnalyzeError::Tier2`).
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
+
+## Code rules
+
+- Formatting: 140 columns on both sides (`rustfmt.toml`, Prettier). A formatting-only commit goes in
+  `.git-blame-ignore-revs`.
+- Rust lints are domino's, in the root `Cargo.toml` (`[workspace.lints]`): clippy's pedantic, nursery and cargo
+  groups plus a restriction list; only `tests_outside_test_module` is left off (each `tests/` file is a crate).
+  `clippy.toml` lets tests use `unwrap`, `expect`, `panic`, indexing and printing, but only inside `#[test]`
+  functions: a helper elsewhere in a test file allows it with a file-level `#![expect]`.
+- A lint suppression has a reason. Prefer `#[expect(lint, reason = "…")]` (it fails once the lint stops firing);
+  `#[allow]` only where firing depends on the platform or on a dependency's macro (Tauri's `#[tauri::command]`
+  and event loop, in `flowmap-app/src/lib.rs`).
+- No panics in app code. Analyzed input (source text, call arguments, tsc's JSON, trace files) is read with
+  `get`, `strip_prefix`, `split_once`, `split_at_checked` or slice patterns, and a miss is an error or a gap, never
+  silently skipped. An index the code guarantees is iteration, or an `#[expect]` saying why.
+- Lists the analysis only adds to are `arena::Arena` (the walk's data, closures and resolved names, the
+  workspace's files): `at` and `at_mut` cannot miss an index taken from the arena's length. Source text by an oxc
+  span is `File::source(span)`.
+- The app's state locks go through `lock()`, which recovers a poisoned lock. Thread joins re-raise the thread's
+  own panic (`resume_unwind`).
+- Text written to a `String` uses `write!(…)?`: functions that build text return `fmt::Result` or
+  `Result<String, fmt::Error>`, and callers handle it with their other errors. Not `let _ =`, `.ok()` or
+  `push_str(&format!(…))`.
+- The CLI prints its output (its crate allows `print_stdout`); elsewhere output goes through return values, and
+  `FLOWMAP_TIMING`'s stage times are the one `eprintln!`.
+- UI: `npm run check` (types, type-aware oxlint, Prettier, knip) must pass; `ui/src/bindings.ts` is generated and
+  ignored by all three.
+- CI actions are pinned to a commit with the release in a comment; Dependabot proposes newer ones monthly
+  (`.github/dependabot.yml`, github-actions only). Cargo and npm dependencies are updated by hand.
 
 ## Working style
 
