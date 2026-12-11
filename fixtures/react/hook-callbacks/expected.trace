@@ -1,0 +1,13 @@
+actor Host : entry Page.tsx#Page
+actor User : dom-event onClick Page.tsx:6
+exchange Page.tsx#Page -> useMarker.ts#useMarker : {name} -> ∅
+exchange Page.tsx#Page -> useMarker.ts#useMarker : ∅ -> {useMarker()}
+exchange actor:Host -> Page.tsx#Page : {name} -> {<button>}
+exchange actor:User -> Page.tsx#Page : {Click} -> ∅
+exchange useMarker.ts#useMarker -> store:useMarker.ts#useMarker.last : {name} -> ∅
+exchange useMarker.ts#useMarker -> store:useMarker.ts#useMarker.last : ∅ -> {last}
+annotate Page.tsx#Page : creates {<button>} from {last}
+annotate store:useMarker.ts#useMarker.last : updates {last} from {name}
+annotate useMarker.ts#useMarker : creates {useMarker()} from {last}
+annotate useMarker.ts#useMarker : reads {last}
+part last of useMarker()

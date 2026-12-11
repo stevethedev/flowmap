@@ -1257,6 +1257,9 @@ impl<'a> Run<'_, 'a> {
                     let mty = declared(self, &v.data()).unwrap_or_default();
                     let sub = match &v {
                         Val::Group(items, ..) => items.iter().find(|(ik, _)| *ik == k).map_or(Val::Unknown, |(_, iv)| iv.clone()),
+                        // `const { mark } = useMarker()`: a function the datum holds stays callable
+                        // when destructured, as it is through `marker.mark()` (Rule 1.21).
+                        Val::Data(ds) if let Some(f) = self.fn_field(ds, &k) => f,
                         Val::Data(ds) => {
                             let mut fields = BTreeSet::new();
                             for p in ds {
