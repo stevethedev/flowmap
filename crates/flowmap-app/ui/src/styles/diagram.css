@@ -599,9 +599,14 @@ main {
   border-radius: var(--radius);
   overflow: hidden;
 }
+/* The mask alone barely parts the view from the rest (about 1.1:1): the view is framed in the
+   selection colour (tokens.test.ts: select on bg and on soft), at the same width however the map scales. */
 .react-flow__minimap-mask {
   fill: var(--soft);
   fill-opacity: 0.7;
+  stroke: var(--select);
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
 }
 .react-flow__minimap-node {
   fill: var(--line);
