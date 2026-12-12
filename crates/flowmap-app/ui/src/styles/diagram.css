@@ -16,6 +16,7 @@ main {
 }
 .empty h2 {
   font-size: var(--t-xl);
+  line-height: var(--lh-xl);
   letter-spacing: -0.02em;
   margin: 0 0 8px;
 }

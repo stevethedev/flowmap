@@ -38,6 +38,7 @@ const TEXT: readonly (readonly [string, string])[] = [
   ["store", "store-tint"],
   ["on-actor", "actor"],
   ["select", "bg"],
+  ["select", "select-tint"], // a traced datum on a selected row or search hit
   ["red", "bg"],
   ["red", "soft"],
   ["on-signal", "red"],
