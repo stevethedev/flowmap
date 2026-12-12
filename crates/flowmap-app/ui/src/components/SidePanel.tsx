@@ -35,6 +35,10 @@ export function SidePanel({
   const drag = useRef<{ width: number; x: number } | null>(null);
   const room = useWindowWidth();
   const shown = shownWidth(width, room);
+  // What is saved is what shows: a narrow window never raises the width kept for a wider one.
+  const save = (w: number): void => {
+    onWidth(shownWidth(w, room));
+  };
   return (
     <div className="side" style={{ width: shown }}>
       <div
@@ -51,14 +55,14 @@ export function SidePanel({
           const to = widthForKey(shown, e.key);
           if (to === null) return;
           e.preventDefault();
-          onWidth(to);
+          save(to);
         }}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
           drag.current = { width: shown, x: e.clientX };
         }}
         onPointerMove={(e) => {
-          if (drag.current) onWidth(widthForDrag(drag.current.width, drag.current.x, e.clientX));
+          if (drag.current) save(widthForDrag(drag.current.width, drag.current.x, e.clientX));
         }}
         onPointerUp={() => {
           drag.current = null;
