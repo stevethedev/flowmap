@@ -7,6 +7,8 @@ import type { Since } from "./model/since";
 
 export interface Ui extends BoxFacts {
   readonly trace: Trace | null;
+  /** Whether a datum can be traced: not in the system view, where each use case names its own. */
+  readonly canTrace: boolean;
   readonly mark: (datum: string) => Mark;
   readonly pickDatum: (d: string) => void;
   readonly toggle: (id: string, opening: boolean) => void;

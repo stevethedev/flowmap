@@ -275,6 +275,7 @@ main {
 }
 .box.is-open .box-head {
   align-self: flex-start;
+  max-width: 100%;
   min-height: 0;
   padding: 5px 10px;
   background: var(--soft);
@@ -404,6 +405,11 @@ main {
 .xrow .more {
   position: relative;
   z-index: 1;
+}
+/* Inside the chip: the row's span clips anything drawn outside it. */
+.xrow .datum:focus-visible,
+.xrow .more:focus-visible {
+  outline-offset: -2px;
 }
 .xrow .datum {
   padding: 0 2px;
