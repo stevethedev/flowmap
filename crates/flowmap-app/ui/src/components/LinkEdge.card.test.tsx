@@ -99,6 +99,26 @@ describe("a line's card at Overview", () => {
     expect(document.activeElement).toBe(container.querySelector(".xrow-pick"));
   });
 
+  it("gives the focus back to the pill when Escape lets the line go and hides the rows", async () => {
+    const onPick = vi.fn<(id: number) => void>();
+    const card = (selectedExchange: number | null): React.JSX.Element => (
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange })}>
+          <div>
+            <LinkEdge {...edge} data={{ link, route: undefined, onPick }} />
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>
+    );
+    const { container, rerender } = render(card(null));
+    await userEvent.click(screen.getByRole("button", { name: "1 exchange, select" }));
+    rerender(card(1));
+    // Canvas lets go of the line on Escape in its card; the card is back at Overview.
+    await userEvent.keyboard("{Escape}");
+    rerender(card(null));
+    expect(document.activeElement).toBe(container.querySelector(".xcount"));
+  });
+
   it("keeps Enter and Space on its buttons from the line, which would select its first exchange first", async () => {
     const onLineKey = vi.fn<() => void>();
     render(
