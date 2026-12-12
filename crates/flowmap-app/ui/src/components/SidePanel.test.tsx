@@ -79,4 +79,14 @@ describe("SidePanel's separator", () => {
     windowOf(1400);
     expect(screen.getByRole("separator").getAttribute("aria-valuenow")).toBe("640");
   });
+
+  it("saves what it shows: widening past the window's room keeps the width shown", () => {
+    windowOf(720);
+    render(<Harness saved={640} />);
+    const handle = screen.getByRole("separator");
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    fireEvent.keyDown(handle, { key: "End" });
+    windowOf(1400);
+    expect(handle.getAttribute("aria-valuenow")).toBe("320");
+  });
 });
