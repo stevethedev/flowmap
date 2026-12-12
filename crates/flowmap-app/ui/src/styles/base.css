@@ -31,6 +31,15 @@ code,
   font-family: var(--mono);
   font-size: var(--t-sm);
 }
+/* Words for screen readers only: a box's kind before its label. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 :where(button, select, input, a, [tabindex]):focus-visible {
   outline: var(--focus-ring);
   outline-offset: 2px;

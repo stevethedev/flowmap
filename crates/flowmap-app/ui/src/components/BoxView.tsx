@@ -2,10 +2,12 @@ import { memo } from "react";
 import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 import { shownNotes } from "../layout";
 import { countsFunctions } from "../model/boxes";
+import { glyphOf, KIND_NAME } from "../model/glyphs";
 import { SINCE_BADGE } from "../model/since";
 import type { VisibleBox } from "../types";
 import { useUi } from "../ui";
 import { NoteLine } from "./DataSet";
+import { Glyph } from "./Glyph";
 
 export type BoxData = { box: VisibleBox };
 export type BoxNode = Node<BoxData, "box">;
@@ -19,6 +21,7 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
   const { shown, more } = shownNotes(notes);
   const faded = ui.trace && notes.every((n) => [...n.data, ...n.from].every((d) => ui.mark(d) === "faded"));
   const since = ui.since?.boxes.get(b.id);
+  const glyph = glyphOf(b);
   const cls = [
     "box",
     `k-${b.kind}`,
@@ -39,36 +42,52 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
     >
       <Handle type="target" position={Position.Left} />
       <Handle type="source" position={Position.Right} />
-      <div className="box-head">
-        <span className="box-label">{b.label}</span>
-        {since && <span className="since-badge">{SINCE_BADGE[since]}</span>}
-        {b.children > 0 && (
-          <button
-            className="box-toggle nodrag"
-            onClick={(e) => {
-              e.stopPropagation();
-              ui.toggle(b.id, !b.open);
-            }}
-            aria-label={b.open ? `Close ${b.label}` : `Open ${b.label}`}
-          >
-            {b.open ? "Close" : "Open"}
-          </button>
-        )}
-      </div>
-      {b.kind === "usecase" && <div className="box-sub">use case · open to see its diagram</div>}
-      {!b.open && countsFunctions(b.kind) && (
-        <div className="box-sub">
-          {b.functions} {b.functions === 1 ? "function" : "functions"}
+      {b.kind === "store" && glyph && (
+        <div className="box-comp">
+          <Glyph name={glyph} />
         </div>
       )}
-      {!b.open && shown.map((n, i) => <NoteLine key={i} n={n} />)}
-      {!b.open && more > 0 && <div className="box-sub">+{more} more</div>}
-      {!b.open &&
-        gaps.slice(0, 2).map((g, i) => (
-          <div key={i} className="gap-line">
-            gap: {g}
+      <div className="box-main">
+        <div className="box-head">
+          {b.kind !== "store" && glyph && <Glyph name={glyph} />}
+          <span className="box-label">
+            <span className="sr-only">{KIND_NAME[b.kind]} </span>
+            {b.label}
+          </span>
+          {since && <span className="since-badge">{SINCE_BADGE[since]}</span>}
+          {b.children > 0 && (
+            <button
+              className="box-toggle nodrag"
+              onClick={(e) => {
+                e.stopPropagation();
+                ui.toggle(b.id, !b.open);
+              }}
+              aria-label={b.open ? `Close ${b.label}` : `Open ${b.label}`}
+            >
+              {b.open ? "Close" : "Open"}
+            </button>
+          )}
+        </div>
+        {!b.open && (
+          <div className="box-rows">
+            {b.kind === "usecase" && <div className="box-sub">use case · open to see its diagram</div>}
+            {countsFunctions(b.kind) && (
+              <div className="box-sub">
+                {b.functions} {b.functions === 1 ? "function" : "functions"}
+              </div>
+            )}
+            {shown.map((n, i) => (
+              <NoteLine key={i} n={n} />
+            ))}
+            {more > 0 && <div className="box-sub">+{more} more</div>}
+            {gaps.slice(0, 2).map((g, i) => (
+              <div key={i} className="gap-line">
+                gap: {g}
+              </div>
+            ))}
           </div>
-        ))}
+        )}
+      </div>
     </div>
   );
 });
