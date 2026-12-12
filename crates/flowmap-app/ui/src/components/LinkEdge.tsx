@@ -3,7 +3,7 @@ import { BaseEdge, EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps }
 import type { Route } from "../layout";
 import { roundedPath, type Link } from "../model/links";
 import { strongest, type Mark } from "../model/selection";
-import { SINCE_BADGE, xkey, type ExchangeSince } from "../model/since";
+import { plural, SINCE_BADGE, xkey, type ExchangeSince } from "../model/since";
 import { edgeLabel, fmtSet, whenLabel } from "../model/text";
 import { shownLevel } from "../model/zoom";
 import { useZoomLevel } from "../hooks/useZoomLevel";
@@ -145,8 +145,10 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
           <button
             type="button"
             className="xcount"
-            aria-label={`${String(rows.length)} ${rows.length === 1 ? "exchange" : "exchanges"}, select`}
-            onClick={() => {
+            aria-label={`${plural(rows.length, "exchange", "exchanges")}, select`}
+            onClick={(e) => {
+              // As for a row: the card is a portal inside the line.
+              e.stopPropagation();
               const first = rows.at(0);
               if (first) onPick(first.x.id);
             }}

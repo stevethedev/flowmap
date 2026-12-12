@@ -4,7 +4,7 @@ import { shownNotes } from "../layout";
 import { countsFunctions } from "../model/boxes";
 import { glyphOf, KIND_NAME } from "../model/glyphs";
 import { strongest } from "../model/selection";
-import { SINCE_BADGE } from "../model/since";
+import { plural, SINCE_BADGE } from "../model/since";
 import { shownLevel } from "../model/zoom";
 import { useZoomLevel } from "../hooks/useZoomLevel";
 import type { VisibleBox } from "../types";
@@ -56,7 +56,7 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
       <Handle type="source" position={Position.Right} />
       {gaps.length > 0 && !b.open && (
         <span className="gap-mark">
-          <span className="sr-only">{gaps.length === 1 ? "1 gap" : `${String(gaps.length)} gaps`}</span>
+          <span className="sr-only">{plural(gaps.length, "gap", "gaps")}</span>
         </span>
       )}
       {b.kind === "store" && glyph && (
