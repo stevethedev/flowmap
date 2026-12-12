@@ -23,8 +23,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # ci.yml checks out the run's own ref, and the builds check out the tag: a dispatch from another ref
+  # (main, say, with a tag as its input) would test one commit and ship another. Refuse it.
+  same-ref:
+    runs-on: ubuntu-latest
+    steps:
+      - name: The run's ref is the tag it releases
+        env:
+          REF: ${{ github.ref }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [ "$REF" != "refs/tags/$TAG" ]; then
+            echo "::error title=Wrong ref::Run this on the tag it releases (ref $REF, tag $TAG): dispatch it with --ref $TAG."
+            exit 1
+          fi
+
   # ci.yml runs on main and pull requests, not on tags: run it again on the tagged commit as a gate.
   verify:
+    needs: same-ref
     uses: ./.github/workflows/ci.yml
     with:
       release: true
