@@ -62,21 +62,52 @@ main {
   min-height: 0;
   border: 0;
 }
+/*
+ * A box is a head (glyph, title, Open) over its rows. The sizes match leafSize in layout.ts,
+ * which gives 50px plus 18px a row, borders included: a 36px head, rows of exactly 18px
+ * (mono data beside sans verbs would make a line 19px), 14px at the sides; SHAPE there counts
+ * what each shape adds.
+ */
 .box {
+  position: relative;
+  display: flex;
   width: 100%;
   height: 100%;
-  padding: 12px 14px;
   background: var(--bg);
   color: var(--ink);
-  border: 1.5px solid var(--ink);
+  border: 1.5px solid var(--edge);
+  border-radius: var(--radius-sm);
   font-size: var(--t-md);
   line-height: var(--lh-md);
   overflow: hidden;
+}
+.box-main {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
 }
 .box-head {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 36px;
+  padding: 7px 14px;
+}
+.box-rows {
+  padding: 0 14px 8px;
+}
+.box-rows > * {
+  height: 18px;
+}
+.glyph {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .box-label {
   font-weight: var(--w-title);
@@ -91,7 +122,7 @@ main {
   font-variant-numeric: tabular-nums;
 }
 .box-toggle {
-  border: 1px solid var(--ink);
+  border: 1px solid var(--edge);
   background: var(--bg);
   border-radius: var(--radius-sm);
   padding: 0 6px;
@@ -110,45 +141,152 @@ main {
   font-family: var(--sans);
   font-weight: var(--w-title);
 }
+
+/* Shapes (design: Visual design, Colour and shape). Each draws inside the box ELK placed. */
+
+/* A function: a rounded rectangle with a teal title band. */
+.k-function.is-closed {
+  border-color: var(--process);
+  border-radius: 10px;
+}
+.k-function.is-closed .box-head {
+  background: var(--process-tint);
+  border-bottom: 1px solid var(--process);
+}
+.k-function.is-closed .box-rows {
+  padding-block: 3px 6px;
+}
+
+/* A use case: a stadium; its round ends take 10px more on each side. */
+.k-usecase {
+  border: 2px solid var(--process);
+  border-radius: 999px;
+}
+.k-usecase .box-head,
+.k-usecase .box-rows {
+  padding-inline: 24px;
+}
+
+/* A store: open on the right, its glyph in a compartment on the left. */
+.k-store {
+  border-color: var(--store);
+  border-right: 0;
+  border-radius: 0;
+  background: var(--store-tint);
+}
+.box-comp {
+  display: grid;
+  place-items: start center;
+  flex: none;
+  width: 26px;
+  padding-top: 10px;
+  border-right: 1.5px solid var(--store);
+  color: var(--store);
+}
+
+/* An actor: a solid square with a second edge set off behind it, 4px down and right. */
 .k-actor {
-  background: var(--actor);
-  border-color: var(--actor);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--on-actor);
 }
+.k-actor::before,
+.k-actor::after {
+  content: "";
+  position: absolute;
+  border-radius: 2px;
+}
+.k-actor::after {
+  inset: 4px 0 0 4px;
+  border: 1.5px solid var(--actor);
+}
+.k-actor::before {
+  inset: 0 4px 4px 0;
+  z-index: 1;
+  background: var(--actor);
+}
+.k-actor .box-main {
+  z-index: 2;
+  margin: 0 4px 4px 0;
+}
 .k-actor .box-label {
-  color: var(--on-actor);
   font-weight: var(--w-heading);
 }
 .k-actor .box-toggle {
   border-color: var(--on-actor);
   background: transparent;
 }
-.k-function {
-  border-color: var(--process);
-  border-radius: 12px;
+
+/* A closed folder: a tab over its body. */
+.k-folder.is-closed {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
-.k-usecase {
-  border-color: var(--process);
-  border-width: 2px;
-  border-radius: 14px;
+.k-folder.is-closed::before,
+.k-folder.is-closed::after {
+  content: "";
+  position: absolute;
+  border: 1.5px solid var(--edge);
+  background: var(--bg);
 }
-.k-store {
-  border-color: var(--store);
-  border-right: 0;
-  background: var(--store-tint);
+.k-folder.is-closed::before {
+  top: 0;
+  left: 0;
+  width: 56px;
+  height: 12px;
+  border-radius: 4px 4px 0 0;
 }
+.k-folder.is-closed::after {
+  inset: 6px 0 0 0;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) var(--radius-sm);
+}
+.k-folder.is-closed .box-main {
+  margin-top: 6px;
+}
+.k-folder .glyph,
+.k-file .glyph {
+  color: var(--mute);
+}
+
+/* A closed file: its top right corner folded down. */
+.k-file.is-closed::after {
+  content: "";
+  position: absolute;
+  top: -1.5px;
+  right: -1.5px;
+  width: 14px;
+  height: 14px;
+  background: linear-gradient(to bottom left, var(--bg) 50%, var(--edge) 50%, var(--edge) calc(50% + 1.5px), var(--soft) calc(50% + 1.5px));
+}
+
+/* The system: a heavier border. */
+.k-system.is-closed {
+  border: 2.5px solid var(--ink);
+}
+
+/* An open box: a quiet frame, its title in a tab at the top left. */
 .box.is-open {
   background: transparent;
-  border: 1.5px solid var(--line);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-lg);
 }
-.box.is-open .box-label {
-  color: var(--mute);
+.box.is-open .box-head {
+  align-self: flex-start;
+  min-height: 0;
+  padding: 5px 10px;
+  background: var(--soft);
+  border-bottom-right-radius: var(--radius);
 }
 .box.is-selected {
   outline: 3px solid var(--select);
   outline-offset: 2px;
 }
-.box.has-gap {
+.box.has-gap,
+.box.has-gap .box-comp,
+.box.has-gap::before,
+.box.has-gap::after {
   border-color: var(--red);
 }
 .box.is-faded {
