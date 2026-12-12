@@ -57,6 +57,7 @@ function UseCasePicker({
       value={pending ?? useCase}
       disabled={busy}
       aria-label="Use case"
+      title={project.name}
       onKeyDown={(e) => {
         if (MOVES.has(e.key) || e.key.length === 1) byKeys.current = true;
         if (e.key === "Enter") commit(pending);

@@ -107,8 +107,15 @@ h1 {
   font-size: var(--t-sm);
   font-variant-numeric: tabular-nums;
 }
+/* An empty live region stays mounted, so the next message is read, but takes no room. */
 .status:empty {
-  display: none;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  padding: 0;
+  border: 0;
 }
 .status.is-error {
   color: var(--red);
@@ -175,14 +182,42 @@ h1 {
   max-width: 150px;
   font-size: var(--t-sm);
 }
-/* A narrow window: closer groups, and a narrower compare picker, before the actions would overflow. */
+/* A button that shows its word; its icon is for a narrow window. */
+.top .act .icon:has(+ .act-words) {
+  display: none;
+}
+/*
+ * A narrow window: closer groups, a narrower compare picker, and words that give way to the use case
+ * and search before the actions would overflow. The brand and the project name stay for screen readers
+ * (the picker's tooltip names the project); Export shows its icon.
+ */
 @media (max-width: 900px) {
   .top {
-    grid-template-columns: minmax(88px, 1fr) minmax(120px, 420px) auto;
+    grid-template-columns: minmax(150px, 1fr) minmax(100px, 420px) auto;
     gap: 8px;
   }
   .top select.since-pick {
     max-width: 96px;
+  }
+  .top h1,
+  .top .meta,
+  .top .sep,
+  .top .act-words {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .top .act .icon:has(+ .act-words) {
+    display: inline;
+  }
+  .top .act:has(.act-words) {
+    width: var(--control-h);
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
   }
 }
 
