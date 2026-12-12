@@ -22,7 +22,7 @@ afterEach(cleanup);
 
 describe("a line's card at Overview", () => {
   const link: Link = { key: linkKey("a", "b"), asker: "a", answerer: "b", exchanges: [exchange(1, "a", "b", { given: ["x"] })] };
-  const edge = (selected: boolean): EdgeProps<LinkEdgeType> => ({
+  const edge: EdgeProps<LinkEdgeType> = {
     id: link.key,
     source: "a",
     target: "b",
@@ -32,16 +32,16 @@ describe("a line's card at Overview", () => {
     targetY: 0,
     sourcePosition: Position.Right,
     targetPosition: Position.Left,
-    selected,
     data: { link, route: undefined, onPick: vi.fn<(id: number) => void>() },
-  });
+  };
 
-  function drawn(selected: boolean): HTMLElement {
+  /** The line drawn with this exchange selected in the app, or none. */
+  function drawn(selectedExchange: number | null): HTMLElement {
     const { container } = render(
       <ReactFlowProvider>
-        <UiContext.Provider value={fakeUi()}>
+        <UiContext.Provider value={fakeUi({ selectedExchange })}>
           <svg>
-            <LinkEdge {...edge(selected)} />
+            <LinkEdge {...edge} />
           </svg>
         </UiContext.Provider>
       </ReactFlowProvider>,
@@ -49,21 +49,21 @@ describe("a line's card at Overview", () => {
     return container;
   }
 
-  function cardOf(selected: boolean): Element {
-    const card = drawn(selected).querySelector(".xcard");
+  function cardOf(selectedExchange: number | null): Element {
+    const card = drawn(selectedExchange).querySelector(".xcard");
     if (!card) throw new Error("no card drawn");
     return card;
   }
 
   it("stays at Overview when nothing on it is selected", () => {
-    expect(cardOf(false).classList.contains("lvl-overview")).toBe(true);
+    expect(cardOf(null).classList.contains("lvl-overview")).toBe(true);
   });
 
-  it("shows Detail when the line is selected from the keyboard, which React Flow does without a click", () => {
-    expect(cardOf(true).classList.contains("lvl-detail")).toBe(true);
+  it("shows Detail when an exchange on it is selected, however it was chosen", () => {
+    expect(cardOf(1).classList.contains("lvl-detail")).toBe(true);
   });
 
-  it("draws the line selected too when React Flow selects it", () => {
-    expect(drawn(true).querySelector("path.xedge")?.classList.contains("is-selected")).toBe(true);
+  it("draws the line selected with its card", () => {
+    expect(drawn(1).querySelector("path.xedge")?.classList.contains("is-selected")).toBe(true);
   });
 });
