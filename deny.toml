@@ -12,6 +12,9 @@ version = 2
 # CC0-1.0 is a public-domain dedication (notify, the file watcher).
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "ISC", "MPL-2.0", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.9
+# Mozilla's root certificates, which the updater's HTTPS client checks the release server against: a
+# permissive licence for data, allowed for that crate only.
+exceptions = [{ crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] }]
 
 [bans]
 multiple-versions = "warn"

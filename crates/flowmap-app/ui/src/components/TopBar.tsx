@@ -88,12 +88,34 @@ function UseCasePicker({
   );
 }
 
-type More = "open" | "find";
+type More = "open" | "find" | "update" | "auto-update";
 
-/** Open folder and Find use cases, which are seldom needed once a project is open. */
-function MoreMenu({ busy, canFind, onPick }: { busy: boolean; canFind: boolean; onPick: (item: More) => void }): React.JSX.Element {
+/** Looking for a newer Flowmap from the More menu: the running version, and the automatic checks. */
+export interface UpdateItems {
+  readonly version: string;
+  readonly autoCheck: boolean;
+  readonly onCheck: () => void;
+  readonly onAutoCheck: (on: boolean) => void;
+}
+
+/** Open folder, Find use cases, and updates: seldom needed once a project is open. */
+function MoreMenu({
+  busy,
+  canFind,
+  updates,
+  onPick,
+}: {
+  busy: boolean;
+  canFind: boolean;
+  updates: UpdateItems | null;
+  onPick: (item: More) => void;
+}): React.JSX.Element {
   const items: (readonly [More, string])[] = [["open", "Open folder…"]];
   if (canFind) items.push(["find", "Find use cases"]);
+  if (updates) {
+    items.push(["update", `Check for updates (you have ${updates.version})`]);
+    items.push(["auto-update", updates.autoCheck ? "Stop checking for updates by itself" : "Check for updates by itself"]);
+  }
   return <Menu label={<Icon name="more" />} name="More" menuLabel="More" items={items} disabled={busy} onPick={onPick} />;
 }
 
@@ -138,6 +160,7 @@ export function TopBar({
   onExport,
   onFindUseCases,
   onOpenFolder,
+  updates = null,
 }: {
   project: Opened | null;
   useCase: string;
@@ -160,6 +183,8 @@ export function TopBar({
   onExport: (format: ExportFormat) => void;
   onFindUseCases: () => void;
   onOpenFolder: () => void;
+  /** The update items, once the running version is known. */
+  updates?: UpdateItems | null;
 }): React.JSX.Element {
   const gaps = diagnostics?.gaps ?? 0;
   return (
@@ -221,9 +246,12 @@ export function TopBar({
         <MoreMenu
           busy={busy}
           canFind={project !== null}
+          updates={updates}
           onPick={(item) => {
             if (item === "open") onOpenFolder();
-            else onFindUseCases();
+            else if (item === "find") onFindUseCases();
+            else if (item === "update") updates?.onCheck();
+            else updates?.onAutoCheck(!updates.autoCheck);
           }}
         />
         <button className="act ghost icon-button" aria-pressed={sideShown} aria-label="Side panel" title="Side panel" onClick={onSide}>

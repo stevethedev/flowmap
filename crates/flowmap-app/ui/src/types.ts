@@ -19,6 +19,9 @@ export type {
   Shown,
   SuggestedUseCase,
   Updated,
+  UpdateOffer,
+  UpdateProgress,
+  UpdateSettings,
   View,
   VisibleBox,
 } from "./bindings";

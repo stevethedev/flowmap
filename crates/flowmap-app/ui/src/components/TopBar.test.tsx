@@ -146,6 +146,24 @@ describe("TopBar's other controls", () => {
     expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
   });
 
+  it("checks for updates from the More menu, and turns the automatic checks off and on", async () => {
+    const onCheck = vi.fn<() => void>();
+    const onAutoCheck = vi.fn<(on: boolean) => void>();
+    renderBar({ updates: { version: "0.1.0", autoCheck: true, onCheck, onAutoCheck } });
+    const more = screen.getByRole("button", { name: "More" });
+    await userEvent.click(more);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Check for updates (you have 0.1.0)" }));
+    expect(onCheck).toHaveBeenCalledOnce();
+    await userEvent.click(more);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Stop checking for updates by itself" }));
+    expect(onAutoCheck).toHaveBeenCalledWith(false);
+    cleanup();
+    renderBar({ updates: { version: "0.1.0", autoCheck: false, onCheck, onAutoCheck } });
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Check for updates by itself" }));
+    expect(onAutoCheck).toHaveBeenLastCalledWith(true);
+  });
+
   it("names the Diagnostics button with the view's gaps, and says whether the panel is shown", async () => {
     const onDiagnostics = vi.fn<() => void>();
     renderBar({ diagnostics: { shown: true, gaps: 3 }, onDiagnostics });

@@ -10,7 +10,9 @@ import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
 import type { ExportFormat } from "./components/ExportMenu";
 import { SidePanel } from "./components/SidePanel";
 import { StatusStrip, type Status } from "./components/StatusStrip";
-import { SYSTEM_CASE, TopBar, type Mode } from "./components/TopBar";
+import { SYSTEM_CASE, TopBar, type Mode, type UpdateItems } from "./components/TopBar";
+import { UpdateBanner } from "./components/UpdateBanner";
+import { useAppUpdate, type UpdateApi } from "./hooks/useAppUpdate";
 import { useCamera } from "./hooks/useCamera";
 import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
@@ -23,7 +25,7 @@ import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { markOf, type Selection, type Trace } from "./model/selection";
-import type { BoxKind, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, View } from "./types";
+import type { BoxKind, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
@@ -31,6 +33,9 @@ type Panel = "inspector" | "suggest" | "diagnostics";
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
+
+/** Where the update checks and installs go. */
+const UPDATE_API: UpdateApi = { check: backend.checkUpdate, install: backend.installUpdate };
 
 /** The window: a project, one of its use cases on the stage, and the side panel. */
 function Workspace(): React.JSX.Element {
@@ -142,6 +147,38 @@ function Workspace(): React.JSX.Element {
     started.current = true;
     backend.startup().then(opened, fail);
   }, [opened, fail]);
+
+  // In-app updates. Never by itself in `tauri dev`, where the running copy is not a release.
+  const [updateSettings, setUpdateSettings] = useState<UpdateSettings | null>(null);
+  useEffect(() => {
+    backend.updateSettings().then(setUpdateSettings, () => {});
+  }, []);
+  const updates = useAppUpdate(UPDATE_API, (updateSettings?.auto_check ?? false) && !import.meta.env.DEV);
+  // What a check someone asked for found, when there is nothing to install, goes to the status strip.
+  const askedUpdate = useRef(false);
+  const updateState = updates.state;
+  useEffect(() => {
+    if (!askedUpdate.current || !updateSettings) return;
+    if (updateState.status === "current") say(`Flowmap ${updateSettings.version} is the newest version`);
+    else if (updateState.status === "failed" && !updateState.update) setStatus({ text: updateState.message, tone: "error" });
+    else if (updateState.status === "checking") say("Checking for updates…");
+    else return;
+    if (updateState.status !== "checking") askedUpdate.current = false;
+  }, [updateState, updateSettings, say]);
+  const updateItems: UpdateItems | null = updateSettings && {
+    version: updateSettings.version,
+    autoCheck: updateSettings.auto_check,
+    onCheck: (): void => {
+      askedUpdate.current = true;
+      updates.check();
+    },
+    onAutoCheck: (on): void => {
+      backend.setUpdateCheck(on).then(() => {
+        setUpdateSettings({ ...updateSettings, auto_check: on });
+        say(on ? "Flowmap will check for updates by itself" : "Flowmap will check for updates only when asked");
+      }, fail);
+    },
+  };
 
   // A saved file re-analyzes the use case on screen; redraw it with the same boxes open.
   const latest = useRef({ open, trace, view });
@@ -356,6 +393,7 @@ function Workspace(): React.JSX.Element {
         onExport={(f) => void exportAs(f)}
         onFindUseCases={() => void findUseCases()}
         onOpenFolder={openFolder}
+        updates={updateItems}
       />
       <main>
         <div
@@ -383,6 +421,7 @@ function Workspace(): React.JSX.Element {
               onOpenFolder={openFolder}
             />
           )}
+          <UpdateBanner updates={updates} />
           <StatusStrip
             status={status}
             stale={stale}

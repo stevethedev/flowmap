@@ -8,6 +8,7 @@
 #![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
 
 use crate::store::{SavedView, Store};
+use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, job, lock,
     millis, opened, places, project, run_job, tsc, watch, write_atomic,
@@ -19,8 +20,10 @@ use flowmap_core::{Level, Options, Tier};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_updater::UpdaterExt;
 
 /// The folder named on the command line (`flowmap-app <folder>`), else the project
 /// open last time, if any.
@@ -440,4 +443,49 @@ pub(crate) fn datum_path(state: State<'_, App>, open: Vec<String>, datum: String
     let v = view::view(&a.model, &a.tree, &set);
     drop(guard);
     Ok(view::path(&v, &datum))
+}
+
+/// The running version, and whether Flowmap looks for updates by itself.
+#[tauri::command]
+pub(crate) fn update_settings(app: AppHandle, state: State<'_, App>) -> UpdateSettings {
+    let setting = state.with_store(|s| s.setting(updates::CHECK_SETTING)).flatten();
+    UpdateSettings { version: app.package_info().version.to_string(), auto_check: updates::checks_by_itself(setting.as_deref()) }
+}
+
+#[tauri::command]
+pub(crate) fn set_update_check(state: State<'_, App>, on: bool) -> Res<()> {
+    state
+        .with_store(|s| s.set_setting(updates::CHECK_SETTING, if on { "on" } else { "off" }))
+        .ok_or_else(|| "the setting could not be saved".to_owned())
+}
+
+/// Asks the latest published release whether it is newer than this copy; nothing when it is not.
+/// What it finds is kept for `install_update`.
+#[tauri::command]
+pub(crate) async fn check_update(app: AppHandle, state: State<'_, App>) -> Res<Option<UpdateOffer>> {
+    let found = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    let offer =
+        found.as_ref().map(|u| UpdateOffer { version: u.version.clone(), current: u.current_version.clone(), notes: u.body.clone() });
+    *lock(&state.update) = found;
+    Ok(offer)
+}
+
+/// Downloads the release the last check found, verifies its signature, installs it and restarts
+/// Flowmap; `progress` hears how far the download has got. Returns only if it fails.
+#[tauri::command]
+pub(crate) async fn install_update(app: AppHandle, state: State<'_, App>, progress: Channel<UpdateProgress>) -> Res<()> {
+    let update = lock(&state.update).clone().ok_or("no update to install: check for updates first")?;
+    let mut received: u64 = 0;
+    update
+        .download_and_install(
+            |chunk, total| {
+                received = received.saturating_add(u64::try_from(chunk).unwrap_or(u64::MAX));
+                // The webview may have gone; the download goes on.
+                drop(progress.send(UpdateProgress::of(received, total)));
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    app.restart()
 }
