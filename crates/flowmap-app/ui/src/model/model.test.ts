@@ -315,9 +315,22 @@ describe("links", () => {
     const [one] = linksOf(view({ exchanges: [exchange(0, "a", "b", { given: ["abc"] })] }));
     const [two] = linksOf(view({ exchanges: [exchange(0, "a", "b", { given: ["abc"] }), exchange(1, "a", "b", { when: "ready" })] }));
     const row = 2 * CARD.line + CARD.padY;
-    expect(cardSize(one)).toEqual({ w: Math.ceil("Exchange {abc}".length * CARD.char) + 2 * CARD.padX + 2, h: row + 2 });
+    const frame = CARD.mark + 2 * CARD.padX + 2 * CARD.border;
+    expect(cardSize(one)).toEqual({ w: Math.ceil("Exchange {abc}".length * CARD.char + CARD.chip) + frame, h: row + 2 });
     // The second row has a third line, and a 1px rule above it.
     expect(cardSize(two).h).toBe(row + (3 * CARD.line + CARD.padY) + 1 + 2);
+  });
+
+  it("leaves room for a chip per datum shown, and none for nothing", () => {
+    const width = (given: string[]): number => {
+      const [l] = linksOf(view({ exchanges: [exchange(0, "a", "b", { given })] }));
+      return cardSize(l).w;
+    };
+    const frame = CARD.mark + 2 * CARD.padX + 2 * CARD.border;
+    expect(width(["a", "b"])).toBe(Math.ceil("Exchange {a, b}".length * CARD.char + 2 * CARD.chip) + frame);
+    // Three chips, then "+2" as text.
+    expect(width(["a", "b", "c", "d", "e"])).toBe(Math.ceil("Exchange {a, b, c, +2}".length * CARD.char + 3 * CARD.chip) + frame);
+    expect(width([])).toBe(Math.ceil("Exchange ∅".length * CARD.char) + frame);
   });
 
   it("is never wider than a card draws", () => {

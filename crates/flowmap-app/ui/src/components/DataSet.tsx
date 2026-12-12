@@ -7,7 +7,7 @@ import { useUi } from "../ui";
 export function DataSet({ items, max = 3 }: { items: string[]; max?: number }): React.JSX.Element {
   const ui = useUi();
   const [all, setAll] = useState(false);
-  if (items.length === 0) return <span className="set">{EMPTY}</span>;
+  if (items.length === 0) return <span className="set is-empty">{EMPTY}</span>;
   const shown = all ? items : items.slice(0, max);
   const more = items.length - shown.length;
   return (
