@@ -5,7 +5,7 @@ import { groupBy } from "../model/boxes";
 import { linksOf } from "../model/links";
 import { showsMinimap } from "../model/zoom";
 import { useZoomLevel } from "../hooks/useZoomLevel";
-import { exchangePickedBy, type Selection } from "../model/selection";
+import { escapeLetsGoOfLine, exchangePickedBy, type Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";
 import { BoxView, type BoxNode } from "./BoxView";
 import { LinkEdge, type LinkEdgeType } from "./LinkEdge";
@@ -94,6 +94,9 @@ export function Canvas({
   return (
     <ReactFlow<BoxNode, LinkEdgeType>
       ref={root}
+      onKeyDown={(e) => {
+        if (escapeLetsGoOfLine(e.key, e.target)) onSelect(null);
+      }}
       onMove={(_, v) => {
         root.current?.style.setProperty("--zoom", String(v.zoom));
       }}
