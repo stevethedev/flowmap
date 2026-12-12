@@ -1,29 +1,15 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ViewBar, type Status } from "./ViewBar";
+import { StatusStrip, type Status } from "./StatusStrip";
 
 afterEach(cleanup);
 
 function renderStatus(status: Status): void {
-  render(
-    <ViewBar
-      path={[]}
-      onCrumb={() => {}}
-      search={null}
-      comparing={null}
-      status={status}
-      stale={null}
-      onStale={() => {}}
-      mode={null}
-      onMode={() => {}}
-      diagnostics={null}
-      onDiagnostics={() => {}}
-    />,
-  );
+  render(<StatusStrip status={status} stale={null} onStale={() => {}} />);
 }
 
-describe("ViewBar's status", () => {
+describe("The status strip", () => {
   it("is a polite live region for news", () => {
     renderStatus({ text: "Tier 2 · 220 ms", tone: "info" });
     expect(screen.getByRole("status").textContent).toBe("Tier 2 · 220 ms");

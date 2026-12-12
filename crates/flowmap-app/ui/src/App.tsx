@@ -8,15 +8,17 @@ import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
 import type { ExportFormat } from "./components/ExportMenu";
-import { SYSTEM_CASE, TopBar } from "./components/TopBar";
-import { ViewBar, type Mode, type Status } from "./components/ViewBar";
+import { SidePanel } from "./components/SidePanel";
+import { StatusStrip, type Status } from "./components/StatusStrip";
+import { SYSTEM_CASE, TopBar, type Mode } from "./components/TopBar";
 import { useCamera } from "./hooks/useCamera";
 import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
+import { usePanel } from "./hooks/usePanel";
 import { useSaveView } from "./hooks/useSaveView";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
-import { boxFacts, crumbs, kindOfId } from "./model/boxes";
+import { boxFacts, kindOfId } from "./model/boxes";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { markOf, type Selection, type Trace } from "./model/selection";
@@ -49,6 +51,12 @@ function Workspace(): React.JSX.Element {
   const [panel, setPanel] = useState<Panel>("inspector");
   const [suggested, setSuggested] = useState<SuggestedUseCase[] | null>(null);
   const [mode, setMode] = useState<Mode>("diagram");
+  const side = usePanel();
+  const { show: showSide } = side;
+  // Find use cases and Diagnostics bring the side panel back when it is hidden.
+  useEffect(() => {
+    if (panel !== "inspector") showSide();
+  }, [panel, showSide]);
   const { changed, pulse } = useChangePulse();
   const camera = useCamera(view, placed);
   const { frameNext, frameNow, restoreNext } = camera;
@@ -317,9 +325,6 @@ function Workspace(): React.JSX.Element {
   const backToInspector = (): void => {
     setPanel("inspector");
   };
-  const selectBox = (id: string): void => {
-    setSel({ kind: "box", id });
-  };
 
   return (
     <UiContext.Provider value={ui}>
@@ -327,28 +332,21 @@ function Workspace(): React.JSX.Element {
         project={project}
         useCase={useCase}
         busy={busy}
-        canExport={view !== null && !inSystem}
         onPickCase={(id) => void runCase(id)}
+        search={view ? { find, kindOf, onJump: (h) => void jump(h) } : null}
+        mode={view ? mode : null}
+        onMode={setMode}
+        comparing={view && !inSystem ? comparing : null}
+        diagnostics={diag ? { shown: panel === "diagnostics", gaps: view?.gaps.length ?? 0 } : null}
+        onDiagnostics={() => {
+          setPanel((p) => (p === "diagnostics" && side.panel.shown ? "inspector" : "diagnostics"));
+        }}
+        sideShown={side.panel.shown}
+        onSide={side.toggleShown}
+        canExport={view !== null && !inSystem}
         onExport={(f) => void exportAs(f)}
         onFindUseCases={() => void findUseCases()}
         onOpenFolder={openFolder}
-      />
-      <ViewBar
-        path={sel?.kind === "box" ? crumbs(sel.id, boxOf) : []}
-        onCrumb={selectBox}
-        search={view ? { find, kindOf, onJump: (h) => void jump(h) } : null}
-        comparing={view && !inSystem ? comparing : null}
-        status={status}
-        stale={stale}
-        onStale={() => {
-          setPanel("diagnostics");
-        }}
-        mode={view ? mode : null}
-        onMode={setMode}
-        diagnostics={diag ? panel === "diagnostics" : null}
-        onDiagnostics={() => {
-          setPanel((p) => (p === "diagnostics" ? "inspector" : "diagnostics"));
-        }}
       />
       <main>
         <div
@@ -368,17 +366,34 @@ function Workspace(): React.JSX.Element {
           ) : view ? (
             <Canvas view={view} placed={placed} routes={routes} onSelect={setSel} onMoveEnd={saveSoon} />
           ) : (
-            <EmptyState problem={project?.problem ?? null} onFindUseCases={() => void findUseCases()} />
+            <EmptyState
+              opened={project !== null}
+              problem={project?.problem ?? null}
+              busy={busy}
+              onFindUseCases={() => void findUseCases()}
+              onOpenFolder={openFolder}
+            />
           )}
+          <StatusStrip
+            status={status}
+            stale={stale}
+            onStale={() => {
+              setPanel("diagnostics");
+            }}
+          />
         </div>
-        {panel === "suggest" ? (
-          <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={backToInspector} />
-        ) : panel === "diagnostics" && diag ? (
-          <DiagnosticsPanel diag={diag} view={view} stale={stale} onClose={backToInspector} />
-        ) : view ? (
-          <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
-        ) : (
-          <aside />
+        {side.panel.shown && (
+          <SidePanel width={side.panel.width} onWidth={side.setWidth}>
+            {panel === "suggest" ? (
+              <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={backToInspector} />
+            ) : panel === "diagnostics" && diag ? (
+              <DiagnosticsPanel diag={diag} view={view} stale={stale} onClose={backToInspector} />
+            ) : view ? (
+              <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
+            ) : (
+              <aside />
+            )}
+          </SidePanel>
         )}
       </main>
     </UiContext.Provider>

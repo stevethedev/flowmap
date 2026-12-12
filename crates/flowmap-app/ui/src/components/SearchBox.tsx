@@ -12,6 +12,9 @@ const HIT_KIND: Readonly<Record<BoxKind, string>> = {
   usecase: "case",
 };
 
+/** The search shortcut as this platform writes it. */
+const SHORTCUT = /mac|iphone|ipad/i.test(navigator.userAgent) ? "⌘K" : "Ctrl+K";
+
 /** Finds a box or a datum by name and jumps to it (design: Search). `/` or ⌘F focuses it. */
 export function SearchBox({
   find,
@@ -34,7 +37,8 @@ export function SearchBox({
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
-      if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") || (e.key === "/" && !typing)) {
+      const key = e.key.toLowerCase();
+      if (((e.metaKey || e.ctrlKey) && (key === "k" || key === "f")) || (e.key === "/" && !typing)) {
         e.preventDefault();
         input.current?.focus();
         input.current?.select();
@@ -82,7 +86,7 @@ export function SearchBox({
         ref={input}
         type="search"
         value={q}
-        placeholder="Find a function or datum  /"
+        placeholder={`Find a function or datum  ${SHORTCUT}`}
         aria-label="Find a function or datum"
         aria-expanded={hits !== null}
         aria-controls={listId}

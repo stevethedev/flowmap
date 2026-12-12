@@ -1,3 +1,5 @@
+import { isFatal } from "./fatal";
+
 // A failure before React draws would leave a blank window: show it instead.
 const report = (what: string): void => {
   const pre = document.createElement("pre");
@@ -6,7 +8,7 @@ const report = (what: string): void => {
   document.body.prepend(pre);
 };
 window.addEventListener("error", (e) => {
-  report(`${e.message}\n${e.filename}:${e.lineno}`);
+  if (isFatal(e.message)) report(`${e.message}\n${e.filename}:${e.lineno}`);
 });
 window.addEventListener("unhandledrejection", (e) => {
   report(String(e.reason));

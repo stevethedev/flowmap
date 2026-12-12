@@ -1,6 +1,33 @@
-/* The side panel: the inspector, and the Find use cases and Diagnostics panels. */
-aside {
+/* The side panel: resizable by its left edge; it holds the inspector, or the Find use cases or Diagnostics panel. */
+.side {
+  position: relative;
+  display: flex;
+  min-height: 0;
   border-left: 1px solid var(--line);
+}
+.side-handle {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.side-handle:hover,
+.side-handle:focus-visible {
+  background: linear-gradient(to right, transparent 3px, var(--select) 3px, var(--select) 5px, transparent 5px);
+  outline: none;
+}
+.side-body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+aside {
+  flex: 1;
   font-size: var(--t-sm);
   line-height: var(--lh-sm);
   overflow: auto;
@@ -25,6 +52,51 @@ aside p {
 .kind {
   color: var(--mute);
   font-size: var(--t-md);
+}
+
+/* A box's head: a band of its kind's colour, as the box itself is drawn. */
+.panel-head {
+  margin: -16px -18px 12px;
+  padding: 12px 18px 10px;
+  background: var(--soft);
+  border-bottom: 1px solid var(--line);
+}
+.panel-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.panel-head .glyph {
+  width: 16px;
+  height: 16px;
+}
+.panel-kind {
+  margin: 0;
+  color: var(--mute);
+  font-size: var(--t-md);
+}
+.panel-head.pk-function {
+  background: var(--process-tint);
+  border-bottom-color: var(--process);
+}
+.panel-head.pk-function .panel-kind {
+  color: var(--process);
+}
+.panel-head.pk-store {
+  background: var(--store-tint);
+  border-bottom-color: var(--store);
+}
+.panel-head.pk-store .panel-kind,
+.panel-head.pk-store .glyph {
+  color: var(--store);
+}
+.panel-head.pk-actor {
+  background: var(--actor);
+  border-bottom-color: var(--actor);
+  color: var(--on-actor);
+}
+.panel-head.pk-actor .panel-kind {
+  color: var(--on-actor);
 }
 
 /* Annotations and lists of exchanges. */

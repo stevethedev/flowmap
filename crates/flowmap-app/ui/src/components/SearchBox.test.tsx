@@ -77,6 +77,15 @@ describe("SearchBox", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
+  it("takes the focus on Ctrl+K and Cmd+K", async () => {
+    const { input } = setup(() => Promise.resolve([]));
+    await userEvent.keyboard("{Control>}k{/Control}");
+    expect(document.activeElement).toBe(input);
+    input.blur();
+    await userEvent.keyboard("{Meta>}k{/Meta}");
+    expect(document.activeElement).toBe(input);
+  });
+
   it("takes the focus on / outside a text field, and on Ctrl+F", async () => {
     const { input } = setup(() => Promise.resolve([]));
     await userEvent.keyboard("/");

@@ -284,6 +284,10 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
    - Saved views (`src/store.rs`): personal view state in `views.sqlite` in the app data folder, never in the repo.
      Per project root: last opened, last use case; per use case: open boxes, camera, selection. The webview saves
      400 ms after the view stops changing; `analyze` returns what was saved; `startup` reopens the last project.
+   - Chrome: one 48 px toolbar (`TopBar`; menus on `Menu`, a WAI-ARIA menu button), the status strip on the canvas
+     (`StatusStrip`, the live regions), zoom controls and a dot grid on the canvas, and a side panel resizable by a
+     `role="separator"` handle. The panel's width and whether it is shown are per user, not per project: the
+     webview's `localStorage` (`model/panel.ts`, read as untrusted text), not `views.sqlite`.
    - Exports (`flowmap-core/src/export.rs`): the current view as Markdown with Mermaid, SVG or JSON. The app's Export
      menu asks where to save in Rust and writes through a temp file and rename; for SVG the webview sends only the
      box and label positions it drew. The CLI writes Mermaid, Markdown or JSON with `--format`. Names are untrusted:

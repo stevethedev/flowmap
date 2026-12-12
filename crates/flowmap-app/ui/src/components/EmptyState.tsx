@@ -1,10 +1,30 @@
 /** What the stage shows with no diagram: a folder with no use cases, or no folder yet. */
-export function EmptyState({ problem, onFindUseCases }: { problem: string | null; onFindUseCases: () => void }): React.JSX.Element {
+export function EmptyState({
+  opened,
+  problem,
+  busy,
+  onFindUseCases,
+  onOpenFolder,
+}: {
+  /** Whether a folder is open. */
+  opened: boolean;
+  problem: string | null;
+  busy: boolean;
+  onFindUseCases: () => void;
+  onOpenFolder: () => void;
+}): React.JSX.Element {
   if (!problem) {
     return (
       <div className="empty">
         <h2>Open a folder to see how its data flows</h2>
         <p>Flowmap reads the code and never runs it.</p>
+        {!opened && (
+          <p>
+            <button className="act" disabled={busy} onClick={onOpenFolder}>
+              Open folder…
+            </button>
+          </p>
+        )}
       </div>
     );
   }

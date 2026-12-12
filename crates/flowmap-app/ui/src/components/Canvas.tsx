@@ -1,4 +1,4 @@
-import { MarkerType, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
+import { Background, BackgroundVariant, MarkerType, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
 import { useEffect } from "react";
 import type { Placed, Route } from "../layout";
 import { groupBy } from "../model/boxes";
@@ -7,6 +7,7 @@ import type { Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";
 import { BoxView, type BoxNode } from "./BoxView";
 import { LinkEdge, type LinkEdgeType } from "./LinkEdge";
+import { CanvasZoom, ZOOM } from "./ZoomControls";
 
 const nodeTypes = { box: BoxView };
 const edgeTypes = { link: LinkEdge };
@@ -92,9 +93,12 @@ export function Canvas({
       }}
       onMoveEnd={onMoveEnd}
       zoomOnDoubleClick={false}
-      minZoom={0.05}
-      maxZoom={2.5}
+      minZoom={ZOOM.min}
+      maxZoom={ZOOM.max}
       proOptions={{ hideAttribution: true }}
-    />
+    >
+      <Background variant={BackgroundVariant.Dots} gap={20} size={2} color="var(--line)" />
+      <CanvasZoom />
+    </ReactFlow>
   );
 }

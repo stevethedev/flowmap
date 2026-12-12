@@ -1,7 +1,7 @@
 /* The stage: the diagram (boxes and exchanges), the outline, and the empty state. */
 main {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, 1fr) auto;
   min-height: 0;
 }
 .stage {
@@ -576,4 +576,41 @@ main {
 .outline .kind {
   color: var(--mute);
   font-size: var(--t-sm);
+}
+
+/* Zoom: −, the percentage (back to 100%), +, and fit. */
+.zoom {
+  display: flex;
+  border: var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  overflow: hidden;
+}
+.zoom button {
+  display: grid;
+  place-items: center;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 6px;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.zoom button + button {
+  border-left: 1px solid var(--line);
+}
+.zoom button:hover:not(:disabled) {
+  background: var(--soft);
+}
+.zoom button:disabled {
+  color: var(--mute);
+  cursor: default;
+}
+.zoom button:focus-visible {
+  outline-offset: -2px;
+}
+.zoom-level {
+  min-width: 52px;
+  font-size: var(--t-sm);
+  font-variant-numeric: tabular-nums;
 }
