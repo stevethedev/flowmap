@@ -329,10 +329,12 @@ main {
   stroke-dasharray: 6 4;
 }
 /*
- * The card: one row per exchange. Sizes match CARD in model/links.ts, which ELK leaves room
- * for: 11px monospace, 14px lines, rows padded 3px top and bottom and 6px at the sides,
- * a 1px rule between rows and a 1px border. Cards sit above every line (React Flow raises
- * the lines inside an open box above it) and never on a box, so nothing covers them.
+ * The card: one row per exchange, `Exchange {given} For {got back}` (design: Visual design,
+ * Cards). Sizes match CARD in model/links.ts, which ELK leaves room for: 11px monospace on
+ * 14px lines; rows padded 3px top and bottom, 6px at the sides, after a 2px mark on the left
+ * (dashed when the exchange is conditional); each datum a chip 2px wider on each side; a 1px
+ * rule between rows and a 1px border. Cards sit above every line (React Flow raises the lines
+ * inside an open box above it) and never on a box, so nothing covers them.
  */
 .react-flow__edgelabel-renderer {
   z-index: 2000;
@@ -360,33 +362,68 @@ main {
   opacity: 0.3;
 }
 .xrow {
+  position: relative;
   display: grid;
-  margin: 0;
   padding: 3px 6px;
-  border: 0;
-  border-radius: 0;
-  background: none;
-  text-align: left;
+  border-left: 2px solid transparent;
   font-family: var(--mono);
   font-size: var(--t-xs);
   line-height: var(--lh-xs);
   color: var(--ink);
-  cursor: pointer;
 }
 .xrow + .xrow {
   border-top: 1px solid var(--line);
+}
+.xrow.is-cond {
+  border-left: 2px dashed var(--edge);
 }
 .xrow > span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* The whole row selects its exchange; the data on it are their own buttons, above it. */
+.xrow-pick {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.xrow-pick:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+.xrow .set {
+  font-size: inherit;
+}
+.xrow .datum,
+.xrow .more {
+  position: relative;
+  z-index: 1;
+}
+.xrow .datum {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: var(--soft);
+}
+.xrow .datum:hover {
+  text-decoration: none;
+  background: var(--select-tint);
+}
+.xrow .kw {
+  color: var(--mute);
+}
+.set.is-empty {
+  color: var(--mute);
+}
 .xrow:hover {
   background: var(--soft);
 }
-.xrow:focus-visible {
-  outline: var(--focus-ring);
-  outline-offset: -2px;
+.xrow:hover .datum {
+  background: var(--bg);
 }
 .xrow.m-datum {
   color: var(--select);

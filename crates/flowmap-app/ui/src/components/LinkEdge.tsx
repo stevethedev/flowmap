@@ -1,17 +1,21 @@
 import { memo } from "react";
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps } from "@xyflow/react";
 import type { Route } from "../layout";
-import { roundedPath, rowLines, type Link } from "../model/links";
+import { roundedPath, type Link } from "../model/links";
 import { strongest, type Mark } from "../model/selection";
 import { SINCE_BADGE, xkey, type ExchangeSince } from "../model/since";
-import { edgeLabel, fmtSet } from "../model/text";
+import { edgeLabel, fmtSet, whenLabel } from "../model/text";
 import type { Exchange } from "../types";
 import { useUi } from "../ui";
+import { DataSet } from "./DataSet";
 
 export type LinkData = { link: Link; route: Route | undefined; onPick: (id: number) => void };
 export type LinkEdgeType = Edge<LinkData, "link">;
 
-/** One row of a card: one exchange, which a click selects. */
+/**
+ * One row of a card: one exchange. The row is a button under its data, so a click anywhere
+ * but on a datum selects the exchange, and a click on a datum traces it.
+ */
 export function Row({
   x,
   mark,
@@ -29,33 +33,45 @@ export function Row({
   commit: string | undefined;
   onPick: (id: number) => void;
 }): React.JSX.Element {
-  const [a, b, when] = rowLines(x);
-  const cls = ["xrow", `m-${mark}`, changed ? "is-changed" : "", since ? `since-${since.change}` : "", selected ? "is-selected" : ""];
+  const when = whenLabel(x.when);
+  const cls = [
+    "xrow",
+    `m-${mark}`,
+    x.when ? "is-cond" : "",
+    changed ? "is-changed" : "",
+    since ? `since-${since.change}` : "",
+    selected ? "is-selected" : "",
+  ];
   const was = since?.was;
+  const said = `${edgeLabel(x.given, x.got).join(" ")}${x.when ? ` when ${x.when}` : ""}`;
   return (
-    <button
-      className={cls.join(" ")}
-      aria-pressed={selected}
-      onClick={(e) => {
-        // The card is a portal inside the line: a click would reach the line's handler too,
-        // which selects the line's first exchange.
-        e.stopPropagation();
-        onPick(x.id);
-      }}
-      title={`${edgeLabel(x.given, x.got).join(" ")}${x.when ? ` when ${x.when}` : ""}${
-        commit && was ? `\nat ${commit}: ${edgeLabel(was.given, was.got).join(" ")}` : ""
-      }`}
-    >
+    <div className={cls.join(" ")}>
+      <button
+        className="xrow-pick"
+        aria-pressed={selected}
+        aria-label={said}
+        onClick={(e) => {
+          // The card is a portal inside the line: a click would reach the line's handler too,
+          // which selects the line's first exchange.
+          e.stopPropagation();
+          onPick(x.id);
+        }}
+        title={`${said}${commit && was ? `\nat ${commit}: ${edgeLabel(was.given, was.got).join(" ")}` : ""}`}
+      />
       {since && <span className="since-badge">{SINCE_BADGE[since.change]}</span>}
-      <span>{a}</span>
-      <span>{b}</span>
+      <span>
+        <span className="kw">Exchange</span> <DataSet items={x.given} />
+      </span>
+      <span>
+        <span className="kw">For</span> <DataSet items={x.got} />
+      </span>
       {was && (
         <span className="since-was">
           was {fmtSet(was.given)} {fmtSet(was.got)}
         </span>
       )}
       {when && <span className="when">{when}</span>}
-    </button>
+    </div>
   );
 }
 

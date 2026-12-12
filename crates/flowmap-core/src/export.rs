@@ -13,9 +13,12 @@ use std::fmt::{self, Write};
 /// At most this many annotations per box, as the diagram draws them.
 const MAX_NOTES: usize = 4;
 
+/// Nothing, in a set's place.
+const EMPTY: &str = "∅";
+
 fn fmt_set(items: &[String], max: usize) -> String {
     if items.is_empty() {
-        return "∅".into();
+        return EMPTY.into();
     }
     let shown: Vec<&str> = items.iter().take(max).map(String::as_str).collect();
     let more = items.len() - shown.len();
@@ -238,6 +241,173 @@ fn num(f: f64) -> String {
     if f.is_finite() { format!("{f:.1}") } else { "0".into() }
 }
 
+/// The SVG's colours: the webview's light theme (`ui/src/styles/tokens.css`), so an export
+/// reads like the diagram it came from.
+mod ink {
+    pub(super) const BG: &str = "#ffffff";
+    pub(super) const INK: &str = "#14171c";
+    pub(super) const MUTE: &str = "#5c636e";
+    pub(super) const SOFT: &str = "#f3f4f6";
+    pub(super) const LINE: &str = "#dfe2e6";
+    pub(super) const EDGE: &str = "#7c838e";
+    pub(super) const PROCESS: &str = "#0f766e";
+    pub(super) const PROCESS_TINT: &str = "#e7f3f1";
+    pub(super) const STORE: &str = "#86367e";
+    pub(super) const STORE_TINT: &str = "#f7edf5";
+    pub(super) const ACTOR: &str = "#3a4766";
+    pub(super) const ON_ACTOR: &str = "#ffffff";
+    pub(super) const RED: &str = "#c8102e";
+}
+
+const MONO: &str = "ui-monospace, Menlo, Consolas, monospace";
+
+/// A closed box's head, as `.box-head` in diagram.css draws it: 36px, its title centred.
+const HEAD: f64 = 36.0;
+
+/// Where a closed box's text goes once its shape is drawn: its left edge, the top of its
+/// head, and the width left for text. The shapes are those of diagram.css ("Shapes").
+struct Inside {
+    x: f64,
+    top: f64,
+    room: f64,
+}
+
+/// Draws a closed box's kind shape in `p`, its outline red when it has a gap.
+#[expect(clippy::too_many_lines, reason = "one arm per kind, each the SVG of one shape")]
+#[expect(clippy::many_single_char_names, reason = "x, y, w and h are coordinates and sizes, as in the drawing")]
+fn shape(out: &mut String, kind: BoxKind, p: &Placed, gap: bool) -> Result<Inside, fmt::Error> {
+    let (x, y, w, h) = (p.x, p.y, p.w, p.h);
+    let (nx, ny, nw, nh) = (num(x), num(y), num(w), num(h));
+    let line = |normal: &'static str| if gap { ink::RED } else { normal };
+    // Text sits 14px in from the sides (28 for both).
+    let pad = 14.0;
+    let plain = Inside { x: x + pad, top: y, room: w - 28.0 };
+    match kind {
+        // A rounded rectangle with a teal title band.
+        BoxKind::Function => {
+            let s = line(ink::PROCESS);
+            writeln!(
+                out,
+                r#"<rect x="{nx}" y="{ny}" width="{nw}" height="{nh}" rx="10" fill="{}" stroke="{s}" stroke-width="1.5"/>"#,
+                ink::BG
+            )?;
+            writeln!(
+                out,
+                r#"<path d="M{nx} {} V{} Q{nx} {ny} {} {ny} H{} Q{} {ny} {} {} V{} Z" fill="{}"/>"#,
+                num(y + HEAD),
+                num(y + 10.0),
+                num(x + 10.0),
+                num(x + w - 10.0),
+                num(x + w),
+                num(x + w),
+                num(y + 10.0),
+                num(y + HEAD),
+                ink::PROCESS_TINT
+            )?;
+            writeln!(out, r#"<path d="M{nx} {} H{}" stroke="{s}"/>"#, num(y + HEAD), num(x + w))?;
+            Ok(plain)
+        }
+        // A stadium.
+        BoxKind::UseCase => {
+            writeln!(
+                out,
+                r#"<rect x="{nx}" y="{ny}" width="{nw}" height="{nh}" rx="{}" fill="{}" stroke="{}" stroke-width="2"/>"#,
+                num(h / 2.0),
+                ink::BG,
+                line(ink::PROCESS)
+            )?;
+            Ok(Inside { x: x + 24.0, top: y, room: w - 48.0 })
+        }
+        // Open on the right, with a compartment on the left.
+        BoxKind::Store => {
+            let s = line(ink::STORE);
+            writeln!(out, r#"<rect x="{nx}" y="{ny}" width="{nw}" height="{nh}" fill="{}"/>"#, ink::STORE_TINT)?;
+            writeln!(
+                out,
+                r#"<path d="M{} {ny} H{nx} V{} H{}" fill="none" stroke="{s}" stroke-width="1.5"/>"#,
+                num(x + w),
+                num(y + h),
+                num(x + w)
+            )?;
+            writeln!(out, r#"<path d="M{} {ny} V{}" stroke="{s}" stroke-width="1.5"/>"#, num(x + 26.0), num(y + h))?;
+            Ok(Inside { x: x + 26.0 + pad, top: y, room: w - 54.0 })
+        }
+        // A solid square with a second edge set off behind it, 4px down and right.
+        BoxKind::Actor => {
+            writeln!(
+                out,
+                r#"<rect x="{}" y="{}" width="{}" height="{}" rx="2" fill="none" stroke="{}" stroke-width="1.5"/>"#,
+                num(x + 4.0),
+                num(y + 4.0),
+                num(w - 4.0),
+                num(h - 4.0),
+                line(ink::ACTOR)
+            )?;
+            writeln!(out, r#"<rect x="{nx}" y="{ny}" width="{}" height="{}" rx="2" fill="{}"/>"#, num(w - 4.0), num(h - 4.0), ink::ACTOR)?;
+            Ok(Inside { x: x + pad, top: y, room: w - 32.0 })
+        }
+        // A tab over its body.
+        BoxKind::Folder => {
+            let s = line(ink::EDGE);
+            writeln!(out, r#"<rect x="{nx}" y="{ny}" width="56" height="12" rx="4" fill="{}" stroke="{s}" stroke-width="1.5"/>"#, ink::BG)?;
+            writeln!(
+                out,
+                r#"<rect x="{nx}" y="{}" width="{nw}" height="{}" rx="4" fill="{}" stroke="{s}" stroke-width="1.5"/>"#,
+                num(y + 6.0),
+                num(h - 6.0),
+                ink::BG
+            )?;
+            Ok(Inside { top: y + 6.0, ..plain })
+        }
+        // Its top right corner folded down.
+        BoxKind::File => {
+            let s = line(ink::EDGE);
+            writeln!(
+                out,
+                r#"<rect x="{nx}" y="{ny}" width="{nw}" height="{nh}" rx="4" fill="{}" stroke="{s}" stroke-width="1.5"/>"#,
+                ink::BG
+            )?;
+            let (fx, fy) = (x + w - 14.0, y + 14.0);
+            writeln!(out, r#"<path d="M{} {ny} H{} V{} Z" fill="{}"/>"#, num(fx), num(x + w + 1.0), num(fy), ink::BG)?;
+            writeln!(
+                out,
+                r#"<path d="M{} {ny} L{} {} H{} Z" fill="{}" stroke="{s}" stroke-width="1.5"/>"#,
+                num(fx),
+                num(x + w),
+                num(fy),
+                num(fx),
+                ink::SOFT
+            )?;
+            Ok(plain)
+        }
+        // A heavier border.
+        BoxKind::System => {
+            writeln!(
+                out,
+                r#"<rect x="{nx}" y="{ny}" width="{nw}" height="{nh}" rx="4" fill="{}" stroke="{}" stroke-width="2.5"/>"#,
+                ink::BG,
+                line(ink::INK)
+            )?;
+            Ok(plain)
+        }
+    }
+}
+
+/// One line of a card: its keyword (`Exchange`, `For`) muted, its data in ink, ∅ muted.
+fn card_line(out: &mut String, x: f64, y: f64, text: &str) -> fmt::Result {
+    let (kw, rest) = text.split_once(' ').unwrap_or(("", text));
+    let data = if rest == EMPTY { ink::MUTE } else { ink::INK };
+    writeln!(
+        out,
+        r#"<text x="{}" y="{}" font-family="{MONO}" font-size="11"><tspan fill="{}">{}</tspan> <tspan fill="{data}">{}</tspan></text>"#,
+        num(x),
+        num(y),
+        ink::MUTE,
+        xml(kw),
+        xml(rest)
+    )
+}
+
 /// The view as the webview laid it out, as text with no fonts embedded.
 ///
 /// Boxes are where it drew them, and each line runs along its route with its card of
@@ -296,9 +466,12 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
         num(vw),
         num(vh)
     )?;
-    out.push_str(r##"<defs><marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a7a7a"/></marker></defs>
-<rect x="-100000" y="-100000" width="200000" height="200000" fill="#ffffff"/>
-"##);
+    writeln!(
+        out,
+        r#"<defs><marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="{}"/></marker></defs>"#,
+        ink::EDGE
+    )?;
+    writeln!(out, r#"<rect x="-100000" y="-100000" width="200000" height="200000" fill="{}"/>"#, ink::BG)?;
     // Open boxes first, outermost first, so what is inside draws on top.
     let depth = |b: &VisibleBox| {
         let mut d = 0;
@@ -316,14 +489,33 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
         let Some(p) = at.get(b.id.as_str()) else {
             continue;
         };
+        // A quiet frame, its title in a tab at the top left.
         let (x, y, w, h) = (num(p.x), num(p.y), num(p.w), num(p.h));
-        writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="#d9d9d9" stroke-width="1.5"/>"##)?;
+        writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="none" stroke="{}"/>"#, ink::EDGE)?;
+        let label = fit(&b.label, p.w - 20.0, 7.6);
+        #[expect(clippy::cast_precision_loss, reason = "a label's length: a few hundred at most")]
+        let tab = (label.chars().count() as f64).mul_add(7.6, 20.0).min(p.w);
         writeln!(
             out,
-            r##"<text x="{}" y="{}" fill="#666666" font-weight="700">{}</text>"##,
-            num(p.x + 16.0),
-            num(p.y + 26.0),
-            xml(&b.label)
+            r#"<path d="M{x} {} V{} Q{x} {y} {} {y} H{} V{} Q{} {} {} {} Z" fill="{}"/>"#,
+            num(p.y + 30.0),
+            num(p.y + 8.0),
+            num(p.x + 8.0),
+            num(p.x + tab),
+            num(p.y + 24.0),
+            num(p.x + tab),
+            num(p.y + 30.0),
+            num(p.x + tab - 6.0),
+            num(p.y + 30.0),
+            ink::SOFT
+        )?;
+        writeln!(
+            out,
+            r#"<text x="{}" y="{}" fill="{}" font-weight="500">{}</text>"#,
+            num(p.x + 10.0),
+            num(p.y + 20.0),
+            ink::INK,
+            xml(&label)
         )?;
     }
     // Each line along its route, or a curve end to end; its card's rows, to draw after the boxes.
@@ -343,7 +535,8 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
             }
             writeln!(
                 out,
-                r##"<path d="{d}" fill="none" stroke="#7a7a7a" stroke-width="1.4" stroke-linejoin="round"{dash} marker-end="url(#arrow)"/>"##
+                r#"<path d="{d}" fill="none" stroke="{}" stroke-width="1.4" stroke-linejoin="round"{dash} marker-end="url(#arrow)"/>"#,
+                ink::EDGE
             )?;
             (f64::midpoint(start.x, end.x), f64::midpoint(start.y, end.y))
         } else {
@@ -354,7 +547,7 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
             let bend = ((tx - sx).abs() / 2.0).max(40.0);
             writeln!(
                 out,
-                r##"<path d="M{} {} C{} {} {} {} {} {}" fill="none" stroke="#7a7a7a" stroke-width="1.4"{dash} marker-end="url(#arrow)"/>"##,
+                r#"<path d="M{} {} C{} {} {} {} {} {}" fill="none" stroke="{}" stroke-width="1.4"{dash} marker-end="url(#arrow)"/>"#,
                 num(sx),
                 num(sy),
                 num(sx + bend),
@@ -362,7 +555,8 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
                 num(tx - bend),
                 num(ty),
                 num(tx),
-                num(ty)
+                num(ty),
+                ink::EDGE
             )?;
             (f64::midpoint(sx, tx), f64::midpoint(sy, ty))
         };
@@ -386,7 +580,8 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
                 );
                 #[expect(clippy::cast_precision_loss, reason = "a card has a few rows")]
                 let h = count.mul_add(14.0, 6.0 * rows.len() as f64) + 2.0;
-                let w = longest.mul_add(6.7, 14.0).min(300.0);
+                // The row's mark, its padding and the border: 2 + 12 + 2.
+                let w = longest.mul_add(6.7, 16.0).min(300.0);
                 Rect { x: mx - w / 2.0, y: my - h / 2.0, w, h }
             }
         };
@@ -396,51 +591,38 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
         let Some(p) = at.get(b.id.as_str()) else {
             continue;
         };
-        let (x, y, w, h) = (num(p.x), num(p.y), num(p.w), num(p.h));
         let gap = v.gaps.iter().any(|g| g.box_id == b.id);
-        let stroke = if gap { "#e4002b" } else { "#111111" };
-        match b.kind {
-            BoxKind::Actor => {
-                writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#111111"/>"##)?;
-            }
-            BoxKind::Function => {
-                writeln!(
-                    out,
-                    r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" fill="#ffffff" stroke="{stroke}" stroke-width="1.5"/>"##
-                )?;
-            }
-            BoxKind::Store => {
-                writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#f1f1f1"/>"##)?;
-                writeln!(
-                    out,
-                    r#"<path d="M{} {y} H{x} V{} H{}" fill="none" stroke="{stroke}" stroke-width="1.5"/>"#,
-                    num(p.x + p.w),
-                    num(p.y + p.h),
-                    num(p.x + p.w)
-                )?;
-            }
-            _ => {
-                writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#ffffff" stroke="{stroke}" stroke-width="1.5"/>"##)?;
-            }
-        }
-        let ink = if b.kind == BoxKind::Actor { "#ffffff" } else { "#111111" };
-        let room = p.w - 28.0;
-        let mut ty = p.y + 30.0;
+        let inside = shape(&mut out, b.kind, p, gap)?;
+        let (title, weight) = if b.kind == BoxKind::Actor { (ink::ON_ACTOR, 600) } else { (ink::INK, 500) };
         writeln!(
             out,
-            r#"<text x="{}" y="{}" fill="{ink}" font-weight="700">{}</text>"#,
-            num(p.x + 14.0),
-            num(ty),
-            xml(&fit(&b.label, room, 7.6))
+            r#"<text x="{}" y="{}" fill="{title}" font-weight="{weight}">{}</text>"#,
+            num(inside.x),
+            num(inside.top + 23.0),
+            xml(&fit(&b.label, inside.room, 7.6))
         )?;
+        // Rows of 18px under the head, each on its baseline 13px down.
+        let mut ty = inside.top + HEAD + 13.0 - 18.0;
+        if b.kind == BoxKind::UseCase {
+            ty += 18.0;
+            writeln!(
+                out,
+                r#"<text x="{}" y="{}" fill="{}" font-size="12">{}</text>"#,
+                num(inside.x),
+                num(ty),
+                ink::MUTE,
+                fit("use case · open to see its diagram", inside.room, 6.6)
+            )?;
+        }
         if matches!(b.kind, BoxKind::System | BoxKind::Folder | BoxKind::File) {
             ty += 18.0;
             let unit = if b.functions == 1 { "function" } else { "functions" };
             writeln!(
                 out,
-                r##"<text x="{}" y="{}" fill="#666666" font-size="12">{} {unit}</text>"##,
-                num(p.x + 14.0),
+                r#"<text x="{}" y="{}" fill="{}" font-size="12">{} {unit}</text>"#,
+                num(inside.x),
                 num(ty),
+                ink::MUTE,
                 b.functions
             )?;
         }
@@ -449,45 +631,65 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
             ty += 18.0;
             writeln!(
                 out,
-                r#"<text x="{}" y="{}" fill="{ink}" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">{}</text>"#,
-                num(p.x + 14.0),
+                r#"<text x="{}" y="{}" fill="{}" font-family="{MONO}" font-size="12">{}</text>"#,
+                num(inside.x),
                 num(ty),
-                xml(&fit(&note_text(n), room, 7.0))
+                ink::INK,
+                xml(&fit(&note_text(n), inside.room, 7.3))
             )?;
         }
         if more > 0 {
             ty += 18.0;
-            writeln!(out, r##"<text x="{}" y="{}" fill="#666666" font-size="12">+{more} more</text>"##, num(p.x + 14.0), num(ty))?;
+            writeln!(out, r#"<text x="{}" y="{}" fill="{}" font-size="12">+{more} more</text>"#, num(inside.x), num(ty), ink::MUTE)?;
         }
     }
     // Cards last, over the lines, as the app draws them.
     for (c, rows) in cards {
         writeln!(
             out,
-            r##"<rect x="{}" y="{}" width="{}" height="{}" rx="4" fill="#ffffff" stroke="#d9d9d9"/>"##,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="4" fill="{}" stroke="{}"/>"#,
             num(c.x),
             num(c.y),
             num(c.w),
-            num(c.h)
+            num(c.h),
+            ink::BG,
+            ink::LINE
         )?;
         let mut top = c.y + 1.0;
         for (n, row) in rows.iter().enumerate() {
             if n > 0 {
-                writeln!(out, r##"<path d="M{} {} H{}" stroke="#d9d9d9"/>"##, num(c.x), num(top), num(c.x + c.w))?;
+                writeln!(out, r#"<path d="M{} {} H{}" stroke="{}"/>"#, num(c.x), num(top), num(c.x + c.w), ink::LINE)?;
                 top += 1.0;
-            }
-            for (i, t) in (0_u32..).zip(row) {
-                let fill = if i == 2 { "#666666" } else { "#111111" };
-                writeln!(
-                    out,
-                    r#"<text x="{}" y="{}" fill="{fill}" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">{}</text>"#,
-                    num(c.x + 7.0),
-                    num(f64::from(i).mul_add(14.0, top + 14.0)),
-                    xml(&fit(t, (c.w - 14.0).max(28.0), 6.7))
-                )?;
             }
             #[expect(clippy::cast_precision_loss, reason = "a row has at most three lines")]
             let h = (row.len() as f64).mul_add(14.0, 6.0);
+            // A conditional exchange's row has a dashed mark at its left.
+            if row.len() > 2 {
+                writeln!(
+                    out,
+                    r#"<path d="M{} {} V{}" stroke="{}" stroke-width="2" stroke-dasharray="2 2"/>"#,
+                    num(c.x + 2.0),
+                    num(top),
+                    num(top + h),
+                    ink::EDGE
+                )?;
+            }
+            let room = (c.w - 16.0).max(28.0);
+            for (i, t) in (0_u32..).zip(row) {
+                let y = f64::from(i).mul_add(14.0, top + 14.0);
+                if i == 2 {
+                    writeln!(
+                        out,
+                        r#"<text x="{}" y="{}" fill="{}" font-family="{MONO}" font-size="11" font-style="italic">{}</text>"#,
+                        num(c.x + 9.0),
+                        num(y),
+                        ink::MUTE,
+                        xml(&fit(t, room, 6.7))
+                    )?;
+                } else {
+                    card_line(&mut out, c.x + 9.0, y, &fit(t, room, 6.7))?;
+                }
+            }
             top += h;
         }
     }
@@ -606,5 +808,101 @@ mod tests {
         // Exchanges 3 to 5 are on no line: each is still drawn, as its own curve.
         assert_eq!(s.matches("marker-end=").count(), 4);
         assert_eq!(s.matches(r#"stroke-linejoin="round""#).count(), 1);
+    }
+
+    /// One closed box of each kind side by side, the first with a gap, and one open box.
+    fn every_kind() -> (View, Vec<Placed>) {
+        let kinds = [BoxKind::Function, BoxKind::UseCase, BoxKind::Store, BoxKind::Actor, BoxKind::Folder, BoxKind::File, BoxKind::System];
+        let mut boxes: Vec<VisibleBox> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| VisibleBox {
+                id: format!("b{i}"),
+                kind,
+                label: format!("box{i}"),
+                parent: Some("open".into()),
+                open: false,
+                children: 0,
+                functions: 1,
+            })
+            .collect();
+        boxes.push(VisibleBox {
+            id: "open".into(),
+            kind: BoxKind::Folder,
+            label: "src".into(),
+            parent: None,
+            open: true,
+            children: 7,
+            functions: 7,
+        });
+        let placed = (0_u32..)
+            .zip(&boxes)
+            .map(|(i, b)| {
+                if b.open {
+                    Placed { id: b.id.clone(), x: 0.0, y: 0.0, w: 1500.0, h: 200.0 }
+                } else {
+                    Placed { id: b.id.clone(), x: f64::from(i) * 200.0, y: 50.0, w: 180.0, h: 90.0 }
+                }
+            })
+            .collect();
+        let exchanges = vec![Exchange {
+            id: 1,
+            asker: "b0".into(),
+            answerer: "b2".into(),
+            given: vec!["id".into()],
+            got: vec![],
+            when: Some("ready".into()),
+        }];
+        let gaps = vec![Gap { box_id: "b0".into(), text: "g".into() }];
+        (View { actors: vec![], notes: vec![], gaps, boxes, exchanges, parts: vec![], names: vec![] }, placed)
+    }
+
+    #[test]
+    fn svg_draws_in_the_webviews_light_colours() {
+        let (v, placed) = every_kind();
+        let s = svg(&v, &placed, &[]).unwrap();
+        // The palette before the design's tokens.
+        for old in ["#e4002b", "#111111", "#f1f1f1", "#d9d9d9", "#7a7a7a", "#666666"] {
+            assert!(!s.contains(old), "{old} in svg");
+        }
+        for token in [ink::PROCESS, ink::PROCESS_TINT, ink::STORE, ink::STORE_TINT, ink::ACTOR, ink::EDGE, ink::RED] {
+            assert!(s.contains(token), "{token} not in svg");
+        }
+    }
+
+    #[test]
+    fn svg_draws_each_kind_as_its_shape() {
+        let (v, placed) = every_kind();
+        let s = svg(&v, &placed, &[]).unwrap();
+        // The function (with a gap): a rounded box outlined red, its teal band 36px tall.
+        assert!(s.contains(r##"<rect x="0.0" y="50.0" width="180.0" height="90.0" rx="10" fill="#ffffff" stroke="#c8102e""##), "{s}");
+        assert!(s.contains(r#"<path d="M0.0 86.0 V60.0"#), "the band");
+        // The use case: a stadium.
+        assert!(s.contains(r#"<rect x="200.0" y="50.0" width="180.0" height="90.0" rx="45.0""#), "the stadium");
+        // The store: its compartment 26px in.
+        assert!(s.contains(r##"<path d="M426.0 50.0 V140.0" stroke="#86367e""##), "the compartment");
+        // The actor: a square and its edge 4px down and right.
+        assert!(s.contains(r##"<rect x="604.0" y="54.0" width="176.0" height="86.0" rx="2" fill="none" stroke="#3a4766""##), "the edge");
+        // The folder: a tab over its body.
+        assert!(s.contains(r#"<rect x="800.0" y="50.0" width="56" height="12""#), "the tab");
+        // The file: a folded corner.
+        assert!(s.contains(r#"<path d="M1166.0 50.0 L1180.0 64.0 H1166.0 Z""#), "the fold");
+        // The system: a heavier border.
+        assert!(s.contains(r#"stroke-width="2.5""#), "the system");
+        // The open box: a quiet frame, its title in a tab.
+        assert!(s.contains(r#"<rect x="0.0" y="0.0" width="1500.0" height="200.0" rx="8" fill="none""#), "the frame");
+        // An actor's title is on the actor's colour.
+        assert!(s.contains(r##"fill="#ffffff" font-weight="600">box3</text>"##), "{s}");
+    }
+
+    #[test]
+    fn svg_cards_mute_their_keywords_and_mark_a_condition() {
+        let (v, placed) = every_kind();
+        let s = svg(&v, &placed, &[]).unwrap();
+        assert!(s.contains(r##"<tspan fill="#5c636e">Exchange</tspan> <tspan fill="#14171c">{id}</tspan>"##), "{s}");
+        // Nothing is muted too.
+        assert!(s.contains(r##"<tspan fill="#5c636e">For</tspan> <tspan fill="#5c636e">∅</tspan>"##), "{s}");
+        assert!(s.contains(r#"font-style="italic">when ready</text>"#), "the condition");
+        assert!(s.contains(r#"stroke-dasharray="2 2""#), "the condition's mark");
     }
 }

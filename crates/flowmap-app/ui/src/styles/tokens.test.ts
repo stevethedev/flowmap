@@ -1,5 +1,6 @@
 // Contrast of the colour pairs the UI draws, in both themes (design: Visual design).
 import { describe, expect, it } from "vitest";
+import exportRs from "../../../../flowmap-core/src/export.rs?raw";
 import tokens from "./tokens.css?raw";
 
 type Theme = "light" | "dark";
@@ -38,6 +39,7 @@ const TEXT: readonly (readonly [string, string])[] = [
   ["store", "store-tint"],
   ["on-actor", "actor"],
   ["select", "bg"],
+  ["select", "soft"], // a traced datum's chip in a card
   ["red", "bg"],
   ["red", "soft"],
   ["on-signal", "red"],
@@ -83,5 +85,21 @@ describe("contrast", () => {
         });
       }
     }
+  }
+});
+
+describe("the SVG export", () => {
+  // export.rs draws in the light theme with its own copy of these colours (`mod ink`).
+  const copies = [...exportRs.matchAll(/const ([A-Z_]+): &str = "(#[0-9a-f]{6})";/g)];
+
+  it("copies colours from tokens.css", () => {
+    expect(copies.length).toBeGreaterThan(10);
+  });
+
+  for (const [, name, hex] of copies) {
+    const token = name.toLowerCase().replaceAll("_", "-");
+    it(`draws ${name} as --${token} does in the light theme`, () => {
+      expect(hex).toBe(colours.get(token)?.light);
+    });
   }
 });
