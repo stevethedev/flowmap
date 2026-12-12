@@ -1,0 +1,42 @@
+name: Changesets
+
+on:
+  push:
+    branches: [main]
+
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+permissions:
+  contents: write
+  pull-requests: write
+  # tag-release.mjs dispatches release.yml through the Actions API (see release.yml's workflow_dispatch).
+  actions: write
+
+jobs:
+  version-or-release:
+    runs-on: ubuntu-latest
+    steps:
+      # Credentials stay: changesets/action pushes the version branch and tag-release.mjs pushes the tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --ignore-scripts
+      # With changesets waiting: opens or updates the "Version Packages" pull request, made by
+      # `npm run release:version` (package.json, then Cargo.toml, Cargo.lock, tauri.conf.json and
+      # package-lock.json by scripts/sync-version.mjs, and CHANGELOG.md).
+      # With none (that pull request was just merged): tags the release instead of publishing to npm,
+      # and tag-release.mjs dispatches release.yml to build it.
+      - name: Version or release
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          version-script: npm run release:version
+          publish-script: node scripts/tag-release.mjs
+          commit-message: "chore: version packages"
+          pr-title: "chore: version packages"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
