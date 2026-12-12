@@ -3,7 +3,11 @@ import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 import { shownNotes } from "../layout";
 import { countsFunctions } from "../model/boxes";
 import { glyphOf, KIND_NAME } from "../model/glyphs";
-import { SINCE_BADGE } from "../model/since";
+import { strongest } from "../model/selection";
+import { plural, SINCE_BADGE } from "../model/since";
+import { shownLevel } from "../model/zoom";
+import { useZoomLevel } from "../hooks/useZoomLevel";
+import { useFocus } from "../hooks/useHoverFocus";
 import type { VisibleBox } from "../types";
 import { useUi } from "../ui";
 import { NoteLine } from "./DataSet";
@@ -15,18 +19,29 @@ export type BoxNode = Node<BoxData, "box">;
 /** Memoized, as React Flow asks of custom nodes: it re-renders them on every change to its store. */
 export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNode>): React.JSX.Element {
   const ui = useUi();
+  const zoomLevel = useZoomLevel();
+  const focus = useFocus();
   const b = data.box;
   const notes = ui.notesOf.get(b.id) ?? [];
   const gaps = ui.gapsOf.get(b.id) ?? [];
   const { shown, more } = shownNotes(notes);
-  const faded = ui.trace && notes.every((n) => [...n.data, ...n.from].every((d) => ui.mark(d) === "faded"));
+  // What the box touches: its annotations, and the data its lines carry, which it may pass on unannotated.
+  const touched = [...notes.flatMap((n) => [...n.data, ...n.from]), ...(ui.linesOf.get(b.id) ?? [])];
+  const faded = ui.trace && touched.every((d) => ui.mark(d) === "faded");
   const since = ui.since?.boxes.get(b.id);
   const glyph = glyphOf(b);
+  const isSelected = selected || ui.selectedBox === b.id;
+  const mark = strongest(
+    touched.map((d) => ui.mark(d)),
+    ui.trace !== null,
+  );
   const cls = [
     "box",
     `k-${b.kind}`,
+    `lvl-${shownLevel(zoomLevel, { selected: isSelected, mark })}`,
     b.open ? "is-open" : "is-closed",
-    selected || ui.selectedBox === b.id ? "is-selected" : "",
+    isSelected ? "is-selected" : "",
+    focus && !focus.boxes.has(b.id) ? "is-dimmed" : "",
     gaps.length > 0 ? "has-gap" : "",
     faded && !b.open ? "is-faded" : "",
     ui.changed?.boxes.has(b.id) ? "is-changed" : "",
@@ -42,6 +57,11 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
     >
       <Handle type="target" position={Position.Left} />
       <Handle type="source" position={Position.Right} />
+      {gaps.length > 0 && !b.open && (
+        <span className="gap-mark">
+          <span className="sr-only">{plural(gaps.length, "gap", "gaps")}</span>
+        </span>
+      )}
       {b.kind === "store" && glyph && (
         <div className="box-comp">
           <Glyph name={glyph} />

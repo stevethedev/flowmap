@@ -288,6 +288,16 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
      (`StatusStrip`, the live regions), zoom controls and a dot grid on the canvas, and a side panel resizable by a
      `role="separator"` handle. The panel's width and whether it is shown are per user, not per project: the
      webview's `localStorage` (`model/panel.ts`, read as untrusted text), not `views.sqlite`.
+   - Semantic zoom (`model/zoom.ts`): Overview below 0.45 (glyph and title, a red gap corner, a count pill per
+     card, a minimap from 40 boxes), Reading to 0.9 (data only, a condition as a diamond), Detail above. Levels
+     only hide (opacity, visibility), so the layout never changes; selected and traced items always show Detail.
+     The canvas keeps the zoom in `--zoom` (set in `onMove`, no React render) for what Overview draws at screen size.
+   - Motion and hover (`model/motion.ts`): resting 150 ms on a closed box dims what it does not touch to 35%
+     (`focusOf`: the box, its lines, the boxes at their other ends and their containers); the pointer on a card
+     lights its line. A line flows (moving dashes) while traced, selected or hovered, its arrowhead in the state
+     colour (`lineState`; markers in Canvas's `ArrowMarkers`, since a marker takes its colour where it is defined).
+     Opening or closing a box glides the boxes for 220 ms with the camera while the lines wait hidden
+     (`shouldGlide`). Reduced motion snaps everything (`motionMs`) and a flowing line is a still blue one.
    - Exports (`flowmap-core/src/export.rs`): the current view as Markdown with Mermaid, SVG or JSON. The app's Export
      menu asks where to save in Rust and writes through a temp file and rename; for SVG the webview sends only the
      box and label positions it drew. The CLI writes Mermaid, Markdown or JSON with `--format`. Names are untrusted:

@@ -2,9 +2,25 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ZOOM, ZoomControls } from "./ZoomControls";
+import { CanvasZoom, ZOOM, ZoomControls } from "./ZoomControls";
 
-afterEach(cleanup);
+// CanvasZoom drives React Flow's camera; here a fake one records what each control asks for.
+const camera = vi.hoisted(() => ({
+  zoomIn: vi.fn<(o?: { duration?: number }) => Promise<boolean>>(() => Promise.resolve(true)),
+  zoomOut: vi.fn<(o?: { duration?: number }) => Promise<boolean>>(() => Promise.resolve(true)),
+  zoomTo: vi.fn<(z: number, o?: { duration?: number }) => Promise<boolean>>(() => Promise.resolve(true)),
+  fitView: vi.fn<(o?: { duration?: number }) => Promise<boolean>>(() => Promise.resolve(true)),
+}));
+vi.mock("@xyflow/react", () => ({
+  useReactFlow: (): typeof camera => camera,
+  useViewport: (): { x: number; y: number; zoom: number } => ({ x: 0, y: 0, zoom: 1 }),
+  Panel: ({ children }: { children: React.ReactNode }): React.ReactNode => children,
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 function setup(zoom: number): Record<"onOut" | "onIn" | "onFit" | "onReset", ReturnType<typeof vi.fn<() => void>>> {
   const calls = { onOut: vi.fn<() => void>(), onIn: vi.fn<() => void>(), onFit: vi.fn<() => void>(), onReset: vi.fn<() => void>() };
@@ -39,5 +55,18 @@ describe("ZoomControls", () => {
     cleanup();
     setup(ZOOM.min);
     expect(screen.getByRole("button", { name: "Zoom out" })).toHaveProperty("disabled", true);
+  });
+});
+
+describe("the canvas's zoom controls", () => {
+  it("snap when reduced motion is asked for after they were drawn", async () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    render(<CanvasZoom />);
+    await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(camera.zoomIn).toHaveBeenLastCalledWith({ duration: 200 });
+    // The setting changes while the diagram sits still: nothing draws the controls again.
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q === "(prefers-reduced-motion: reduce)" }));
+    await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(camera.zoomIn).toHaveBeenLastCalledWith({ duration: 0 });
   });
 });

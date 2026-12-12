@@ -6,7 +6,7 @@ import { CARD, cardSize, linkKey, linksOf, roundedPath, rowLines } from "./links
 import { outlineKey, outlineRows } from "./outline";
 import { asCamera, asSelection, parseJson } from "./saved";
 import { searchBoxes } from "./search";
-import { markOf, strongest } from "./selection";
+import { exchangePickedBy, markOf, strongest } from "./selection";
 import { SINCE_BADGE, plural, sinceOf, sinceSentence, xkey } from "./since";
 import { box, commit, comparison, exchange, note, view } from "./test-data";
 
@@ -61,8 +61,19 @@ describe("box facts", () => {
     expect(facts.gapsOf.get("g")).toBeUndefined();
   });
 
+  it("lists the data on the lines each box asks or answers", () => {
+    const facts = boxFacts(
+      view({
+        exchanges: [exchange(0, "a", "b", { given: ["x"], got: ["y"] }), exchange(1, "b", "c", { given: ["x", "z"] })],
+      }),
+    );
+    expect(facts.linesOf.get("a")).toEqual(["x", "y"]);
+    expect(facts.linesOf.get("b")).toEqual(["x", "y", "x", "z"]);
+    expect(facts.linesOf.get("c")).toEqual(["x", "z"]);
+  });
+
   it("has nothing for no view", () => {
-    expect(boxFacts(null).notesOf.size + boxFacts(null).gapsOf.size).toBe(0);
+    expect(boxFacts(null).notesOf.size + boxFacts(null).gapsOf.size + boxFacts(null).linesOf.size).toBe(0);
   });
 
   it("lists a box's containers outermost first", () => {
@@ -371,5 +382,20 @@ describe("roundedPath", () => {
         8,
       ),
     ).toBe("M0,0 L97,0 Q100,0 100,3 L100,6");
+  });
+});
+
+describe("a line React Flow selects", () => {
+  // Line a→b carries exchanges 4 and 5.
+  const firstOf = (line: string): number | undefined => (line === "a→b" ? 4 : undefined);
+
+  it("selects the line's first exchange, as a click on the line does", () => {
+    expect(exchangePickedBy([{ type: "select", id: "a→b", selected: true }], firstOf)).toBe(4);
+  });
+
+  it("selects nothing when React Flow only clears its selection, or changes something else", () => {
+    expect(exchangePickedBy([{ type: "select", id: "a→b", selected: false }], firstOf)).toBeNull();
+    expect(exchangePickedBy([{ type: "remove", id: "a→b" }], firstOf)).toBeNull();
+    expect(exchangePickedBy([{ type: "select", id: "gone", selected: true }], firstOf)).toBeNull();
   });
 });

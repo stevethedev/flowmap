@@ -2,11 +2,9 @@ import { useReactFlow } from "@xyflow/react";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { Placed } from "../layout";
 import { focusRect, shotOf } from "../model/camera";
+import { GLIDE_MS, motionMs } from "../model/motion";
 import type { Camera } from "../model/saved";
 import type { View } from "../types";
-
-/** How long the camera takes to move. */
-const MOVE_MS = 250;
 
 export interface CameraControl {
   /** The element the diagram fills, which the camera fits to. */
@@ -39,10 +37,11 @@ export function useCamera(view: View | null, placed: ReadonlyMap<string, Placed>
       return;
     }
     const shot = shotOf(focusRect(view, placed, focus), stageRef.current?.getBoundingClientRect() ?? null, focus !== null);
-    // After React Flow has taken the new nodes.
+    // After React Flow has taken the new nodes; the camera moves in the boxes' glide.
+    const duration = motionMs(GLIDE_MS);
     requestAnimationFrame(() => {
-      if ("camera" in shot) void flow.setViewport(shot.camera, { duration: MOVE_MS });
-      else void flow.fitBounds(shot.fit, { padding: 0.08, duration: MOVE_MS });
+      if ("camera" in shot) void flow.setViewport(shot.camera, { duration });
+      else void flow.fitBounds(shot.fit, { padding: 0.08, duration });
     });
   }, [placed, view, flow, asked]);
 

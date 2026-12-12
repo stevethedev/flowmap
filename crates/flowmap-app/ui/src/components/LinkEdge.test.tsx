@@ -2,8 +2,11 @@
 import { cleanup, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ReactFlowProvider, Position, type EdgeProps } from "@xyflow/react";
+import { FocusContext } from "../hooks/useHoverFocus";
+import { linkKey, type Link } from "../model/links";
 import { exchange } from "../model/test-data";
-import { Row } from "./LinkEdge";
+import { LinkEdge, Row, type LinkEdgeType } from "./LinkEdge";
 import { fakeUi, renderInUi } from "./test-ui";
 
 afterEach(cleanup);
@@ -91,5 +94,49 @@ describe("a card's row", () => {
     );
     const rows = [...container.querySelectorAll(".xrow")];
     expect(rows.map((r) => r.classList.contains("is-cond"))).toEqual([true, false]);
+  });
+});
+
+describe("a line", () => {
+  const link: Link = { key: linkKey("a", "b"), asker: "a", answerer: "b", exchanges: [exchange(1, "a", "b", { given: ["x"] })] };
+  const edge: EdgeProps<LinkEdgeType> = {
+    id: link.key,
+    source: "a",
+    target: "b",
+    sourceX: 0,
+    sourceY: 0,
+    targetX: 100,
+    targetY: 0,
+    sourcePosition: Position.Right,
+    targetPosition: Position.Left,
+    data: { link, route: undefined, onPick: vi.fn<(id: number) => void>() },
+  };
+
+  function lineOf(over: Parameters<typeof fakeUi>[0]): Element {
+    const { container } = renderInUi(
+      <ReactFlowProvider>
+        <FocusContext.Provider value={{ boxes: new Set(["a", "b"]), links: new Set([link.key]) }}>
+          <svg>
+            <LinkEdge {...edge} />
+          </svg>
+        </FocusContext.Provider>
+      </ReactFlowProvider>,
+      fakeUi(over),
+    );
+    const path = container.querySelector("path.xedge");
+    if (!path) throw new Error("no line drawn");
+    return path;
+  }
+
+  it("draws ink, like its arrowhead, when a hovered box lights it", () => {
+    const line = lineOf({});
+    expect(line.classList.contains("is-hot")).toBe(true);
+    expect(line.getAttribute("marker-end")).toBe("url(#fm-arrow-ink)");
+  });
+
+  it("stays blue, like its arrowhead, when it is selected as well", () => {
+    const line = lineOf({ selectedExchange: 1 });
+    expect(line.classList.contains("is-hot")).toBe(false);
+    expect(line.getAttribute("marker-end")).toBe("url(#fm-arrow-select)");
   });
 });

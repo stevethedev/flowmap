@@ -1,4 +1,5 @@
 import { Panel, useReactFlow, useViewport } from "@xyflow/react";
+import { motionMs } from "../model/motion";
 import { Icon } from "./Icon";
 
 /** The diagram's zoom limits, shared by the canvas and its controls. */
@@ -44,15 +45,16 @@ export function ZoomControls({
 export function CanvasZoom(): React.JSX.Element {
   const flow = useReactFlow();
   const { zoom } = useViewport();
-  const move = { duration: ZOOM_MS };
+  // Read at each press: reduced motion may be turned on while nothing draws these controls again.
+  const move = (): { duration: number } => ({ duration: motionMs(ZOOM_MS) });
   return (
     <Panel position="bottom-right">
       <ZoomControls
         zoom={zoom}
-        onOut={() => void flow.zoomOut(move)}
-        onIn={() => void flow.zoomIn(move)}
-        onFit={() => void flow.fitView({ padding: 0.08, ...move })}
-        onReset={() => void flow.zoomTo(1, move)}
+        onOut={() => void flow.zoomOut(move())}
+        onIn={() => void flow.zoomIn(move())}
+        onFit={() => void flow.fitView({ padding: 0.08, ...move() })}
+        onReset={() => void flow.zoomTo(1, move())}
       />
     </Panel>
   );

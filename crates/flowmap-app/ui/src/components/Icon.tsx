@@ -1,5 +1,5 @@
 /** The toolbar's and the canvas's icons. */
-export type IconName = "more" | "diagnostics" | "minus" | "plus" | "fit" | "panel" | "export";
+export type IconName = "more" | "diagnostics" | "minus" | "plus" | "fit" | "panel" | "when" | "export";
 
 /** Each icon on a 16-unit grid, drawn with the current colour's 1.5-unit stroke. Constant markup only. */
 const PATHS: Readonly<Record<IconName, React.JSX.Element>> = {
@@ -14,6 +14,7 @@ const PATHS: Readonly<Record<IconName, React.JSX.Element>> = {
   minus: <path d="M3.5 8h9" />,
   plus: <path d="M3.5 8h9M8 3.5v9" />,
   fit: <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />,
+  when: <path d="M8 2.5 13.5 8 8 13.5 2.5 8Z" />,
   export: <path d="M8 2.5v7.5M5 7l3 3 3-3M2.75 10.5v2.75h10.5V10.5" />,
   panel: (
     <>

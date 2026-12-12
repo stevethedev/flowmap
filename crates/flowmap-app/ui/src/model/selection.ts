@@ -25,3 +25,33 @@ export function strongest(marks: readonly Mark[], tracing: boolean): Mark {
   if (marks.includes("path")) return "path";
   return tracing ? "faded" : "plain";
 }
+
+/** A change React Flow reports for a line; a select change says it chose the line or let it go. */
+interface LineChange {
+  readonly type: string;
+  readonly id?: string;
+  readonly selected?: boolean;
+}
+
+/**
+ * The exchange to select when React Flow selects a line itself (Enter on a focused line, or a
+ * click): the line's first, as a click selects. The app's selection is the only one, so React
+ * Flow's own is passed on here and then dropped.
+ */
+export function exchangePickedBy(changes: Iterable<LineChange>, firstOf: (line: string) => number | undefined): number | null {
+  for (const c of changes) {
+    if (c.type !== "select" || c.selected !== true || c.id === undefined) continue;
+    const first = firstOf(c.id);
+    if (first !== undefined) return first;
+  }
+  return null;
+}
+
+/**
+ * Whether a key lets go of the selected line: Escape on the line or in its card. React Flow lets go of
+ * its own selection there and the app's goes with it. Its other deselects come with a click that
+ * selects something else, so they are not a reason to clear.
+ */
+export function escapeLetsGoOfLine(key: string, target: EventTarget | null): boolean {
+  return key === "Escape" && target instanceof Element && target.closest(".react-flow__edge, .xcard") !== null;
+}

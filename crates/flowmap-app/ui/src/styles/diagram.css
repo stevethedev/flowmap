@@ -311,6 +311,13 @@ main {
   stroke: var(--edge) !important;
   stroke-width: 1.4;
 }
+/* Against an earlier commit, like its arrowhead; the trace, selection and hover below still win. */
+.xedge.since-added {
+  stroke: var(--add) !important;
+}
+.xedge.since-changed {
+  stroke: var(--amber) !important;
+}
 .xedge.m-datum {
   stroke: var(--select) !important;
   stroke-width: 2.4;
@@ -448,6 +455,67 @@ main {
   font-style: italic;
 }
 
+/* Motion and hover (design: Cards, zoom and motion). Hover focus dims what the hovered box does
+   not touch; a line flows while it is traced, selected or hovered; opening or closing a box
+   glides the boxes while the lines wait, hidden, and fade back in. */
+.box,
+.xcard,
+.xedge {
+  transition: opacity 150ms;
+}
+/* What a trace has faded keeps its own fade: hovering never brightens it. */
+.box.is-dimmed:not(.is-faded),
+.xcard.is-dimmed:not(.m-faded),
+.xedge.is-dimmed:not(.m-faded) {
+  opacity: 0.35;
+}
+.xedge.is-hot {
+  stroke: var(--ink) !important;
+  stroke-width: 2.4;
+}
+@keyframes flow {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+.xedge.is-flowing {
+  stroke-dasharray: 6 4;
+  animation: flow 1s linear infinite;
+}
+.arrow-markers {
+  position: absolute;
+}
+.arrow-edge {
+  fill: var(--edge);
+}
+.arrow-ink {
+  fill: var(--ink);
+}
+.arrow-select {
+  fill: var(--select);
+}
+.arrow-add {
+  fill: var(--add);
+}
+.arrow-amber {
+  fill: var(--amber);
+}
+.react-flow.is-gliding .react-flow__node {
+  transition:
+    transform 220ms ease-out,
+    width 220ms ease-out,
+    height 220ms ease-out;
+}
+.react-flow__edges,
+.react-flow__edgelabel-renderer {
+  transition: opacity 160ms;
+}
+.react-flow.is-gliding .react-flow__edges,
+.react-flow.is-gliding .react-flow__edgelabel-renderer {
+  opacity: 0;
+  transition: none;
+}
+
 /* After a save, what changed gets a blue halo that fades (design: Live updates). */
 @keyframes pulse-box {
   from {
@@ -485,7 +553,177 @@ main {
 .xrow.is-changed {
   animation: pulse-label 3.5s ease-out 1;
 }
+/* Semantic zoom (design: Cards, zoom and motion). Overview: glyph and title, a gap marker, a count
+   per card. Reading: data only, a condition as an icon. Detail: everything. Levels only hide
+   (opacity and visibility, so nothing moves), cross-fading over --level-fade. */
+.react-flow {
+  --zoom: 1;
+  --level-fade: 180ms;
+}
+.box-rows,
+.xrow,
+.xrow .kw,
+.xrow .when-text,
+.xrow .when .icon,
+.xcount,
+.gap-mark {
+  /* Shown at once, so what a level shows can take the focus and clicks while it fades in. */
+  transition:
+    opacity var(--level-fade),
+    visibility 0s;
+}
+.lvl-overview .box-rows,
+.lvl-overview .xrow,
+.lvl-reading .xrow .when-text,
+.xcard:not(.lvl-overview) .xcount,
+.box:not(.lvl-overview) .gap-mark,
+.lvl-detail .xrow .when .icon,
+.lvl-overview .xrow .when .icon {
+  opacity: 0;
+  visibility: hidden;
+  /* Hidden once it has faded out. */
+  transition:
+    opacity var(--level-fade),
+    visibility 0s var(--level-fade);
+}
+/* Reading drops the keywords and their spaces: the data close up inside the card's fixed size. */
+.lvl-reading .xrow .kw {
+  display: none;
+}
+/* At Overview a title grows to stay readable, up to twice its size, within its box. */
+.lvl-overview .box-label {
+  font-size: calc(var(--t-md) * min(2, max(1, 0.45 / var(--zoom))));
+  line-height: 1.15;
+}
+/* The condition's icon stands over the start of its text, out of the flow: at Detail the text has the
+   whole width cardSize gave it, and at Reading the icon shows in the text's place. */
+.xrow .when {
+  position: relative;
+  /* Positioned, so above the row's button: a click on the condition is the row's. */
+  pointer-events: none;
+}
+.xrow .when .icon {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  color: var(--edge);
+}
+/* How many exchanges a card holds, drawn at a fixed size on screen: a small card must not clip it. */
+.xcard.lvl-overview {
+  overflow: visible;
+}
+.xcount {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  min-width: 22px;
+  padding: 1px 7px;
+  border: 1.5px solid var(--edge);
+  border-radius: 11px;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: var(--t-sm);
+  line-height: var(--lh-sm);
+  font-weight: var(--w-title);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  font-family: inherit;
+  cursor: pointer;
+  transform: translate(-50%, -50%) scale(calc(1 / var(--zoom)));
+}
+.xcount:hover {
+  border-color: var(--ink);
+}
+/*
+ * A closed box with gaps, at Overview: a red corner, since its gap lines are hidden. A band of the
+ * canvas along its edge keeps the red against the canvas (tokens.test.ts: red on bg), whatever the
+ * box's kind fill.
+ */
+.gap-mark {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  width: calc(14px / var(--zoom));
+  height: calc(14px / var(--zoom));
+  max-width: 40%;
+  max-height: 40%;
+  background: linear-gradient(
+    to bottom left,
+    var(--red) calc(50% - 2px / var(--zoom)),
+    var(--bg) calc(50% - 2px / var(--zoom)) 50%,
+    transparent 50%
+  );
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
+  pointer-events: none;
+}
+/* The minimap: each box in its kind's colour. */
+.react-flow__minimap {
+  background: var(--bg);
+  border: var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+/* The mask alone barely parts the view from the rest (about 1.1:1): the view is framed in the
+   selection colour (tokens.test.ts: select on bg and on soft), at the same width however the map scales. */
+.react-flow__minimap-mask {
+  fill: var(--soft);
+  fill-opacity: 0.7;
+  stroke: var(--select);
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+}
+.react-flow__minimap-node {
+  fill: var(--line);
+  stroke: none;
+}
+.react-flow__minimap-node.mm-function {
+  fill: var(--process);
+}
+.react-flow__minimap-node.mm-store {
+  fill: var(--store);
+}
+.react-flow__minimap-node.mm-actor {
+  fill: var(--actor);
+}
+.react-flow__minimap-node.mm-folder,
+.react-flow__minimap-node.mm-file,
+.react-flow__minimap-node.mm-system,
+.react-flow__minimap-node.mm-usecase {
+  fill: none;
+  stroke: var(--edge);
+  stroke-width: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .react-flow {
+    --level-fade: 0ms;
+  }
+  /* Everything snaps; a flowing line is a still blue one. */
+  .box,
+  .xcard,
+  .xedge,
+  .react-flow__edges,
+  .react-flow__edgelabel-renderer,
+  .react-flow.is-gliding .react-flow__node {
+    transition: none;
+  }
+  .xedge.is-flowing {
+    stroke: var(--select) !important;
+    stroke-dasharray: none;
+    animation: none;
+  }
+  /* Still, but an undecided branch keeps its dashes (Rule 8.6). */
+  .xedge.is-flowing.is-cond {
+    stroke-dasharray: 6 4;
+  }
+  /* An ink arrowhead only ever ends a flowing line, which is still and blue here. */
+  .arrow-ink {
+    fill: var(--select);
+  }
   .box.is-changed,
   .xedge.is-changed,
   .xrow.is-changed {
@@ -526,12 +764,6 @@ main {
 }
 .xrow.since-changed {
   box-shadow: inset 3px 0 0 var(--amber);
-}
-.xedge.since-added {
-  stroke: var(--add);
-}
-.xedge.since-changed {
-  stroke: var(--amber);
 }
 .xrow .since-was {
   display: block;
