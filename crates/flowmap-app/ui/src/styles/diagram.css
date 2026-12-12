@@ -542,7 +542,8 @@ main {
   position: absolute;
   inset: 0;
   overflow: auto;
-  padding: 10px 0 24px;
+  /* Room below the last item for the status strip, which floats over the outline too. */
+  padding: 10px 0 56px;
 }
 .outline ul {
   list-style: none;

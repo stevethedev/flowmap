@@ -19,6 +19,7 @@ import { useSaveView } from "./hooks/useSaveView";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
+import { fromControl } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { markOf, type Selection, type Trace } from "./model/selection";
@@ -330,6 +331,8 @@ function Workspace(): React.JSX.Element {
   const backToInspector = (): void => {
     setPanel("inspector");
   };
+  // Diagnostics is on screen only while the side panel is: the toolbar's pressed state says so.
+  const diagnosticsShown = panel === "diagnostics" && side.panel.shown;
 
   return (
     <UiContext.Provider value={ui}>
@@ -342,9 +345,9 @@ function Workspace(): React.JSX.Element {
         mode={view ? mode : null}
         onMode={setMode}
         comparing={view && !inSystem ? comparing : null}
-        diagnostics={diag ? { shown: panel === "diagnostics", gaps: view?.gaps.length ?? 0 } : null}
+        diagnostics={diag ? { shown: diagnosticsShown, gaps: view?.gaps.length ?? 0 } : null}
         onDiagnostics={() => {
-          openPanel(panel === "diagnostics" && side.panel.shown ? "inspector" : "diagnostics");
+          openPanel(diagnosticsShown ? "inspector" : "diagnostics");
         }}
         sideShown={side.panel.shown}
         onSide={side.toggleShown}
@@ -359,7 +362,7 @@ function Workspace(): React.JSX.Element {
           ref={camera.stageRef}
           tabIndex={-1}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && sel?.kind === "box") {
+            if (e.key === "Enter" && sel?.kind === "box" && !fromControl(e.target)) {
               const b = boxOf.get(sel.id);
               if (b && b.children > 0) void toggle(b.id, !b.open);
             }
