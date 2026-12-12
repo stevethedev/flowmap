@@ -119,6 +119,26 @@ describe("a line's card at Overview", () => {
     expect(document.activeElement).toBe(container.querySelector(".xcount"));
   });
 
+  it("gives the focus back to the pill when Escape ends the trace that showed an unselected card's rows", async () => {
+    const traced = { datum: "x", path: { upstream: [], downstream: [] } };
+    const card = (trace: typeof traced | null): React.JSX.Element => (
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange: null, trace })}>
+          <div>
+            <LinkEdge {...edge} />
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>
+    );
+    const { container, rerender } = render(card(traced));
+    expect(container.querySelector(".xcard")?.classList.contains("lvl-detail")).toBe(true);
+    container.querySelector<HTMLButtonElement>(".xrow-pick")?.focus();
+    // The app ends the trace on Escape; the card is back at Overview.
+    await userEvent.keyboard("{Escape}");
+    rerender(card(null));
+    expect(document.activeElement).toBe(container.querySelector(".xcount"));
+  });
+
   it("keeps Enter and Space on its buttons from the line, which would select its first exchange first", async () => {
     const onLineKey = vi.fn<() => void>();
     render(

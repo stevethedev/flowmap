@@ -101,20 +101,21 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
   const card = useRef<HTMLDivElement>(null);
   // The pill hides once its pick shows the card's Detail: the focus goes on to the first row.
   const pickedByPill = useRef(false);
-  // Escape in the card lets the line go (Canvas); at Overview that hides the rows, so the focus goes back to the pill.
+  const tracing = ui.trace !== null;
+  // At Overview the rows show only while the card is selected or a trace runs. Escape in the card ends both
+  // (Canvas lets the line go, the app ends the trace), which hides the rows: the focus goes back to the pill.
   const leftAtOverview = useRef(false);
   useEffect(() => {
     if (selected && pickedByPill.current) {
       pickedByPill.current = false;
       card.current?.querySelector<HTMLButtonElement>(".xrow-pick")?.focus();
-    } else if (!selected && leftAtOverview.current) {
+    } else if (!selected && !tracing && leftAtOverview.current) {
       leftAtOverview.current = false;
       card.current?.querySelector<HTMLButtonElement>(".xcount")?.focus();
     }
-  }, [selected]);
+  }, [selected, tracing]);
   if (!props.data) return null;
   const { link, route, onPick } = props.data;
-  const tracing = ui.trace !== null;
   const rows = link.exchanges.map((x) => ({
     x,
     mark: strongest(
@@ -156,7 +157,7 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
             // The card is a portal inside the line: Enter or Space on one of its buttons would also
             // reach the line, which selects its first exchange before the button's own click.
             if ((e.key === "Enter" || e.key === " ") && e.target instanceof HTMLButtonElement) e.stopPropagation();
-            if (e.key === "Escape") leftAtOverview.current = selected && zoomLevel === "overview";
+            if (e.key === "Escape") leftAtOverview.current = zoomLevel === "overview" && (selected || tracing);
           }}
         >
           {rows.map((r) => (
