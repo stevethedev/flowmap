@@ -2,6 +2,9 @@
 .side {
   position: relative;
   display: flex;
+  /* However wide it was saved, the panel leaves the canvas 400px: room for the zoom buttons and the
+     status strip. The saved width comes back when the window widens. */
+  max-width: max(260px, calc(100vw - 400px));
   min-height: 0;
   border-left: 1px solid var(--line);
 }

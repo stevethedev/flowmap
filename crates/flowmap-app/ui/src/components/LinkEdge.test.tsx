@@ -53,6 +53,22 @@ describe("a card's row", () => {
     expect(onLine).not.toHaveBeenCalled();
   });
 
+  it("selects its exchange from a datum where nothing can be traced, as in the system view", async () => {
+    const ui = fakeUi({ canTrace: false });
+    const onLine = vi.fn<() => void>();
+    const props = rowFor();
+    renderInUi(
+      <div onClick={onLine}>
+        <Row {...props} />
+      </div>,
+      ui,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "true" }));
+    expect(ui.pickDatum).not.toHaveBeenCalled();
+    expect(props.onPick).toHaveBeenCalledExactlyOnceWith(7);
+    expect(onLine).not.toHaveBeenCalled();
+  });
+
   it("reads as the exchange, its condition, and whether it is selected", () => {
     const { container } = renderInUi(<Row {...rowFor({ selected: true })} />);
     expect(container.textContent).toBe("Exchange {true}For ∅when first");
