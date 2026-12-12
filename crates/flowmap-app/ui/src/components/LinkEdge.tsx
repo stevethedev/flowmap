@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps } from "@xyflow/react";
 import type { Route } from "../layout";
 import { roundedPath, type Link } from "../model/links";
@@ -101,6 +101,16 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
   const focus = useFocus();
   // The pointer on the card: its line lights up.
   const [hot, setHot] = useState(false);
+  // Selected by a click on a row or the line, by the pill, or by Enter on the focused line (Canvas passes that on).
+  const selected = props.data?.link.exchanges.some((x) => x.id === ui.selectedExchange) ?? false;
+  const card = useRef<HTMLDivElement>(null);
+  // The pill hides once its pick shows the card's Detail: the focus goes on to the first row.
+  const pickedByPill = useRef(false);
+  useEffect(() => {
+    if (!selected || !pickedByPill.current) return;
+    pickedByPill.current = false;
+    card.current?.querySelector<HTMLButtonElement>(".xrow-pick")?.focus();
+  }, [selected]);
   if (!props.data) return null;
   const { link, route, onPick } = props.data;
   const tracing = ui.trace !== null;
@@ -118,12 +128,10 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
     rows.map((r) => r.mark),
     tracing,
   );
-  // Selected by a click on a row or the line, or by Enter on the focused line (Canvas passes that on).
-  const selected = rows.some((r) => r.selected);
   // Before ELK has routed it (or when one end holds the other), a curve end to end.
   const [curve, mx, my] = getBezierPath(props);
   const path = route ? roundedPath(route.points) : curve;
-  const card = route?.card ?? null;
+  const place = route?.card ?? null;
   const since = rows.some((r) => r.since) ? (rows.every((r) => r.since?.change === "added") ? "added" : "changed") : undefined;
   const inFocus = focus?.links.has(link.key) ?? false;
   const dimmed = focus !== null && !inFocus;
@@ -141,15 +149,21 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
     since ? `since-${since}` : "",
     selected ? "is-selected" : "",
   ];
-  const at = card ? `translate(${card.x}px, ${card.y}px)` : `translate(-50%, -50%) translate(${mx}px, ${my}px)`;
+  const at = place ? `translate(${place.x}px, ${place.y}px)` : `translate(-50%, -50%) translate(${mx}px, ${my}px)`;
   return (
     <>
       <BaseEdge path={path} markerEnd={`url(#fm-arrow-${state.arrow})`} className={lineCls.join(" ")} />
       <EdgeLabelRenderer>
         <div
           className={`xcard nodrag nopan m-${mark} lvl-${shownLevel(zoomLevel, { selected, mark })}${dimmed ? " is-dimmed" : ""}`}
-          style={{ transform: at, width: card?.w }}
+          ref={card}
+          style={{ transform: at, width: place?.w }}
           role="group"
+          onKeyDown={(e) => {
+            // The card is a portal inside the line: Enter or Space on one of its buttons would also
+            // reach the line, which selects its first exchange before the button's own click.
+            if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+          }}
           onMouseEnter={() => {
             setHot(true);
           }}
@@ -168,6 +182,7 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
             onClick={(e) => {
               // As for a row: the card is a portal inside the line.
               e.stopPropagation();
+              pickedByPill.current = true;
               const first = rows.at(0);
               if (first) onPick(first.x.id);
             }}
