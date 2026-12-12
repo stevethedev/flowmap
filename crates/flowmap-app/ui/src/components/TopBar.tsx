@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import type { Opened } from "../types";
+import type { Comparing } from "../hooks/useComparison";
+import type { BoxKind, Hit, Opened } from "../types";
 import { ExportMenu, type ExportFormat } from "./ExportMenu";
+import { Icon } from "./Icon";
+import { Menu } from "./Menu";
+import { SearchBox } from "./SearchBox";
+
+/** How the view on screen is shown. */
+export type Mode = "diagram" | "outline";
+
+/** The longest commit title the Compare picker shows whole. */
+const TITLE_MAX = 48;
 
 /** The use-case picker's entry for the system view (design: System view). */
 export const SYSTEM_CASE = "__system__";
@@ -47,6 +57,7 @@ function UseCasePicker({
       value={pending ?? useCase}
       disabled={busy}
       aria-label="Use case"
+      title={project.name}
       onKeyDown={(e) => {
         if (MOVES.has(e.key) || e.key.length === 1) byKeys.current = true;
         if (e.key === "Enter") commit(pending);
@@ -77,13 +88,53 @@ function UseCasePicker({
   );
 }
 
-/** The project, its use cases, and what can be done with them. */
+type More = "open" | "find";
+
+/** Open folder and Find use cases, which are seldom needed once a project is open. */
+function MoreMenu({ busy, canFind, onPick }: { busy: boolean; canFind: boolean; onPick: (item: More) => void }): React.JSX.Element {
+  const items: (readonly [More, string])[] = [["open", "Open folder…"]];
+  if (canFind) items.push(["find", "Find use cases"]);
+  return <Menu label={<Icon name="more" />} name="More" menuLabel="More" items={items} disabled={busy} onPick={onPick} />;
+}
+
+/** Comparing with an earlier commit: a compact picker, named for screen readers. */
+function ComparePicker({ comparing }: { comparing: Comparing }): React.JSX.Element {
+  return (
+    <select
+      className="since-pick"
+      aria-label="Compare with"
+      title="Compare with an earlier commit"
+      value={comparing.sinceId}
+      onChange={(e) => {
+        comparing.setSinceId(e.target.value);
+      }}
+    >
+      <option value="">Compare…</option>
+      {comparing.commits.map((c, i) => (
+        <option key={c.id} value={c.id}>
+          {c.short} {i === 0 ? "(checked out) " : ""}
+          {c.title.length > TITLE_MAX ? `${c.title.slice(0, TITLE_MAX - 1)}…` : c.title}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** The one toolbar: the project and its use case, search, how the view is shown, and what can be done with it. */
 export function TopBar({
   project,
   useCase,
   busy,
-  canExport,
   onPickCase,
+  search,
+  mode,
+  onMode,
+  comparing,
+  diagnostics,
+  onDiagnostics,
+  sideShown,
+  onSide,
+  canExport,
   onExport,
   onFindUseCases,
   onOpenFolder,
@@ -91,27 +142,94 @@ export function TopBar({
   project: Opened | null;
   useCase: string;
   busy: boolean;
-  canExport: boolean;
   onPickCase: (id: string) => void;
+  /** Search, when there is a view to search. */
+  search: { find: (q: string) => Promise<Hit[]>; kindOf: (box: string) => BoxKind; onJump: (h: Hit) => void } | null;
+  /** The view's mode, when there is a view. */
+  mode: Mode | null;
+  onMode: (m: Mode) => void;
+  /** Comparing with a commit, when the view can be compared. */
+  comparing: Comparing | null;
+  /** Whether the Diagnostics panel is shown and how many gaps the view has, when there are diagnostics. */
+  diagnostics: { shown: boolean; gaps: number } | null;
+  onDiagnostics: () => void;
+  /** Whether the side panel is shown. */
+  sideShown: boolean;
+  onSide: () => void;
+  canExport: boolean;
   onExport: (format: ExportFormat) => void;
   onFindUseCases: () => void;
   onOpenFolder: () => void;
 }): React.JSX.Element {
+  const gaps = diagnostics?.gaps ?? 0;
   return (
     <header className="top">
-      <h1>Flowmap</h1>
-      <span className="meta">{project ? project.name : "No folder open"}</span>
-      {project && project.cases.length > 0 && <UseCasePicker project={project} useCase={useCase} busy={busy} onPick={onPickCase} />}
-      <span className="grow" />
-      {canExport && <ExportMenu onExport={onExport} />}
-      {project && (
-        <button className="act ghost" disabled={busy} onClick={onFindUseCases}>
-          Find use cases
+      <div className="top-start">
+        <h1>Flowmap</h1>
+        <span className="meta">{project ? project.name : "No folder open"}</span>
+        {project && project.cases.length > 0 && (
+          <>
+            <span className="sep" aria-hidden="true">
+              ›
+            </span>
+            <UseCasePicker project={project} useCase={useCase} busy={busy} onPick={onPickCase} />
+          </>
+        )}
+      </div>
+      <div className="top-mid">{search && <SearchBox find={search.find} kindOf={search.kindOf} onJump={search.onJump} />}</div>
+      <div className="top-end">
+        {mode && (
+          <span className="modes" role="group" aria-label="Show as">
+            <button
+              className="act ghost small"
+              aria-pressed={mode === "diagram"}
+              onClick={() => {
+                onMode("diagram");
+              }}
+            >
+              Diagram
+            </button>
+            <button
+              className="act ghost small"
+              aria-pressed={mode === "outline"}
+              onClick={() => {
+                onMode("outline");
+              }}
+            >
+              Outline
+            </button>
+          </span>
+        )}
+        {comparing && comparing.commits.length > 0 && <ComparePicker comparing={comparing} />}
+        {diagnostics && (
+          <button
+            className="act ghost icon-button"
+            aria-pressed={diagnostics.shown}
+            aria-label={gaps > 0 ? `Diagnostics, ${String(gaps)} ${gaps === 1 ? "gap" : "gaps"}` : "Diagnostics"}
+            title="Diagnostics"
+            onClick={onDiagnostics}
+          >
+            <Icon name="diagnostics" />
+            {gaps > 0 && (
+              <span className="count" aria-hidden="true">
+                {gaps > 99 ? "99+" : gaps}
+              </span>
+            )}
+          </button>
+        )}
+        {canExport && <ExportMenu onExport={onExport} />}
+        <MoreMenu
+          busy={busy}
+          canFind={project !== null}
+          onPick={(item) => {
+            if (item === "open") onOpenFolder();
+            else onFindUseCases();
+          }}
+        />
+        <button className="act ghost icon-button" aria-pressed={sideShown} aria-label="Side panel" title="Side panel" onClick={onSide}>
+          <Icon name="panel" />
         </button>
-      )}
-      <button className="act" disabled={busy} onClick={onOpenFolder}>
-        Open folder…
-      </button>
+      </div>
     </header>
   );
 }
