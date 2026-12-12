@@ -8,6 +8,11 @@ describe("fromControl", () => {
     for (const id of ["zoom", "icon", "name"]) expect(fromControl(document.getElementById(id))).toBe(true);
   });
 
+  it("is true inside the outline, a tree that handles Enter itself", () => {
+    document.body.innerHTML = `<div id="stage" tabindex="-1"><ul role="tree"><li id="item" role="treeitem" tabindex="0"></li></ul></div>`;
+    expect(fromControl(document.getElementById("item"))).toBe(true);
+  });
+
   it("is false for the stage and a box node, where Enter opens or closes the selected box", () => {
     document.body.innerHTML = `<div id="stage" tabindex="-1"><div id="node" tabindex="0"></div></div>`;
     for (const id of ["stage", "node"]) expect(fromControl(document.getElementById(id))).toBe(false);

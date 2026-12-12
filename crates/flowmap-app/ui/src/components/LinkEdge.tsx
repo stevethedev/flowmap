@@ -118,11 +118,12 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
     rows.map((r) => r.mark),
     tracing,
   );
+  // Selected by a click on a row or the line, or by React Flow from the keyboard (Enter on a focused line).
+  const selected = props.selected === true || rows.some((r) => r.selected);
   // Before ELK has routed it (or when one end holds the other), a curve end to end.
   const [curve, mx, my] = getBezierPath(props);
   const path = route ? roundedPath(route.points) : curve;
   const card = route?.card ?? null;
-  const selected = rows.some((r) => r.selected);
   const since = rows.some((r) => r.since) ? (rows.every((r) => r.since?.change === "added") ? "added" : "changed") : undefined;
   const inFocus = focus?.links.has(link.key) ?? false;
   const dimmed = focus !== null && !inFocus;
@@ -146,7 +147,7 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
       <BaseEdge path={path} markerEnd={`url(#fm-arrow-${state.arrow})`} className={lineCls.join(" ")} />
       <EdgeLabelRenderer>
         <div
-          className={`xcard nodrag nopan m-${mark} lvl-${shownLevel(zoomLevel, { selected: props.selected === true || selected, mark })}${dimmed ? " is-dimmed" : ""}`}
+          className={`xcard nodrag nopan m-${mark} lvl-${shownLevel(zoomLevel, { selected, mark })}${dimmed ? " is-dimmed" : ""}`}
           style={{ transform: at, width: card?.w }}
           role="group"
           onMouseEnter={() => {

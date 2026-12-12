@@ -19,26 +19,34 @@ export function DataSet({ items, max = 3, onRow }: { items: string[]; max?: numb
   return (
     <span className="set">
       {"{"}
-      {shown.map((d, i) => (
-        <span key={d}>
-          {i > 0 && ", "}
-          <button
-            className={`datum m-${ui.mark(d)}`}
-            onClick={(e) => {
-              if (ui.canTrace) {
-                e.stopPropagation();
-                ui.pickDatum(d);
-              } else if (onRow) {
-                e.stopPropagation();
-                onRow();
-              }
-            }}
-            title={ui.canTrace ? `Trace ${d}` : undefined}
-          >
-            {d}
-          </button>
-        </span>
-      ))}
+      {shown.map((d, i) => {
+        // A datum traces where it can; else it selects its row, if it has one; else it is text.
+        const pick = ui.canTrace
+          ? (): void => {
+              ui.pickDatum(d);
+            }
+          : onRow;
+        const cls = `datum m-${ui.mark(d)}`;
+        return (
+          <span key={d}>
+            {i > 0 && ", "}
+            {pick ? (
+              <button
+                className={cls}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  pick();
+                }}
+                title={ui.canTrace ? `Trace ${d}` : undefined}
+              >
+                {d}
+              </button>
+            ) : (
+              <span className={cls}>{d}</span>
+            )}
+          </span>
+        );
+      })}
       {more > 0 && (
         <button
           className="more"
