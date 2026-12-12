@@ -3,8 +3,11 @@ import { EMPTY } from "../model/text";
 import type { Note } from "../types";
 import { useUi } from "../ui";
 
-/** A set, each datum clickable; long sets show their first items and a count. */
-export function DataSet({ items, max = 3 }: { items: string[]; max?: number }): React.JSX.Element {
+/**
+ * A set, each datum clickable; long sets show their first items and a count. The count shows the
+ * rest, or calls `onMore` where the set may not grow (a card ELK sized for its first items).
+ */
+export function DataSet({ items, max = 3, onMore }: { items: string[]; max?: number; onMore?: () => void }): React.JSX.Element {
   const ui = useUi();
   const [all, setAll] = useState(false);
   if (items.length === 0) return <span className="set is-empty">{EMPTY}</span>;
@@ -33,7 +36,8 @@ export function DataSet({ items, max = 3 }: { items: string[]; max?: number }): 
           className="more"
           onClick={(e) => {
             e.stopPropagation();
-            setAll(true);
+            if (onMore) onMore();
+            else setAll(true);
           }}
         >
           , +{more}

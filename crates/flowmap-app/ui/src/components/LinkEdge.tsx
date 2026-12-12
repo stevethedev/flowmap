@@ -46,6 +46,10 @@ export function Row({
     selected ? "is-selected" : "",
   ];
   const was = since?.was;
+  // A card keeps the size ELK gave it: +N selects the row, and the inspector lists the whole set.
+  const more = (): void => {
+    onPick(x.id);
+  };
   const said = `${edgeLabel(x.given, x.got).join(" ")}${x.when ? ` when ${x.when}` : ""}`;
   return (
     <div className={cls.join(" ")}>
@@ -64,11 +68,11 @@ export function Row({
       {since && <span className="since-badge">{SINCE_BADGE[since.change]}</span>}
       <span>
         <span className="kw">Exchange </span>
-        <DataSet items={x.given} />
+        <DataSet items={x.given} onMore={more} />
       </span>
       <span>
         <span className="kw">For </span>
-        <DataSet items={x.got} />
+        <DataSet items={x.got} onMore={more} />
       </span>
       {was && (
         <span className="since-was">

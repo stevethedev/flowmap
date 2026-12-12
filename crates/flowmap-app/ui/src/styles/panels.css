@@ -264,15 +264,3 @@ aside p {
   font-variant-numeric: tabular-nums;
   color: var(--mute);
 }
-
-/* A narrow window stacks the side panel under the stage. */
-@media (max-width: 900px) {
-  main {
-    grid-template-columns: 1fr;
-    grid-template-rows: minmax(0, 1fr) 40%;
-  }
-  aside {
-    border-left: 0;
-    border-top: 1px solid var(--line);
-  }
-}
