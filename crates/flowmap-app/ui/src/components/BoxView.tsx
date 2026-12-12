@@ -7,6 +7,7 @@ import { strongest } from "../model/selection";
 import { SINCE_BADGE } from "../model/since";
 import { shownLevel } from "../model/zoom";
 import { useZoomLevel } from "../hooks/useZoomLevel";
+import { useFocus } from "../hooks/useHoverFocus";
 import type { VisibleBox } from "../types";
 import { useUi } from "../ui";
 import { NoteLine } from "./DataSet";
@@ -19,6 +20,7 @@ export type BoxNode = Node<BoxData, "box">;
 export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNode>): React.JSX.Element {
   const ui = useUi();
   const zoomLevel = useZoomLevel();
+  const focus = useFocus();
   const b = data.box;
   const notes = ui.notesOf.get(b.id) ?? [];
   const gaps = ui.gapsOf.get(b.id) ?? [];
@@ -37,6 +39,7 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
     `lvl-${shownLevel(zoomLevel, { selected: isSelected, mark })}`,
     b.open ? "is-open" : "is-closed",
     isSelected ? "is-selected" : "",
+    focus && !focus.boxes.has(b.id) ? "is-dimmed" : "",
     gaps.length > 0 ? "has-gap" : "",
     faded && !b.open ? "is-faded" : "",
     ui.changed?.boxes.has(b.id) ? "is-changed" : "",

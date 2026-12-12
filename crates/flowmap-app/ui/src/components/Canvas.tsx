@@ -1,9 +1,11 @@
-import { Background, BackgroundVariant, MarkerType, MiniMap, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
-import { useEffect, useRef } from "react";
+import { Background, BackgroundVariant, MiniMap, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
+import { useEffect, useRef, useState } from "react";
 import type { Placed, Route } from "../layout";
 import { groupBy } from "../model/boxes";
 import { linksOf } from "../model/links";
+import { GLIDE_MS, motionMs, shouldGlide, type Arrow } from "../model/motion";
 import { showsMinimap } from "../model/zoom";
+import { FocusContext, useHoverFocus } from "../hooks/useHoverFocus";
 import { useZoomLevel } from "../hooks/useZoomLevel";
 import type { Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";
@@ -35,6 +37,33 @@ function nodesOf(view: View, placed: ReadonlyMap<string, Placed>): BoxNode[] {
   };
   for (const b of kids.get(null) ?? []) add(b);
   return out;
+}
+
+const ARROWS: readonly Arrow[] = ["edge", "ink", "select", "add", "amber"];
+
+/** The lines' arrowheads, one per state colour: a marker takes its colour from where it is defined, not from its line. */
+function ArrowMarkers(): React.JSX.Element {
+  return (
+    <svg className="arrow-markers" width="0" height="0" aria-hidden="true" focusable="false">
+      <defs>
+        {ARROWS.map((a) => (
+          <marker
+            key={a}
+            id={`fm-arrow-${a}`}
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="10"
+            markerHeight="10"
+            markerUnits="userSpaceOnUse"
+            orient="auto-start-reverse"
+          >
+            <path className={`arrow-${a}`} d="M0 0.5 10 5 0 9.5Z" />
+          </marker>
+        ))}
+      </defs>
+    </svg>
+  );
 }
 
 /** At Overview on a large view, a map of the whole diagram: drag it to pan, scroll it to zoom. */
@@ -74,6 +103,23 @@ export function Canvas({
   const root = useRef<HTMLDivElement>(null);
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<LinkEdgeType>([]);
+  const hover = useHoverFocus(view);
+  // Opening or closing a box glides the boxes; the lines wait, hidden, and fade back in.
+  const [gliding, setGliding] = useState(false);
+  const shown = useRef<string[]>([]);
+  useEffect(() => {
+    const ids = view.boxes.filter((b) => placed.has(b.id)).map((b) => b.id);
+    const glide = shouldGlide(shown.current, ids) && motionMs(GLIDE_MS) > 0;
+    shown.current = ids;
+    setGliding(glide);
+    if (!glide) return undefined;
+    const t = window.setTimeout(() => {
+      setGliding(false);
+    }, GLIDE_MS);
+    return (): void => {
+      window.clearTimeout(t);
+    };
+  }, [view, placed]);
   useEffect(() => {
     const onPick = (id: number): void => {
       onSelect({ kind: "exchange", id });
@@ -86,45 +132,54 @@ export function Canvas({
         target: link.answerer,
         type: "link",
         data: { link, route: routes.get(link.key), onPick },
-        markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
       })),
     );
   }, [view, placed, routes, setNodes, setEdges, onSelect]);
 
   return (
-    <ReactFlow<BoxNode, LinkEdgeType>
-      ref={root}
-      onMove={(_, v) => {
-        root.current?.style.setProperty("--zoom", String(v.zoom));
-      }}
-      nodes={nodes}
-      edges={edges}
-      onNodesChange={onNodesChange}
-      onEdgesChange={onEdgesChange}
-      nodeTypes={nodeTypes}
-      edgeTypes={edgeTypes}
-      nodesDraggable={false}
-      nodesConnectable={false}
-      elementsSelectable
-      onNodeClick={(_, n) => {
-        onSelect({ kind: "box", id: n.id });
-      }}
-      onEdgeClick={(_, e) => {
-        // The line selects its first exchange; each row of its card selects its own.
-        if (e.data) onSelect({ kind: "exchange", id: e.data.link.exchanges[0].id });
-      }}
-      onPaneClick={() => {
-        onSelect(null);
-      }}
-      onMoveEnd={onMoveEnd}
-      zoomOnDoubleClick={false}
-      minZoom={ZOOM.min}
-      maxZoom={ZOOM.max}
-      proOptions={{ hideAttribution: true }}
-    >
-      <Background variant={BackgroundVariant.Dots} gap={20} size={2} color="var(--line)" />
-      <CanvasZoom />
-      <OverviewMap boxes={view.boxes.length} />
-    </ReactFlow>
+    <FocusContext.Provider value={hover.focus}>
+      <ReactFlow<BoxNode, LinkEdgeType>
+        ref={root}
+        className={gliding ? "is-gliding" : undefined}
+        onNodeMouseEnter={(_, n) => {
+          // An open box is a frame around others, often most of the canvas: resting on it focuses nothing.
+          if (n.data.box.open) hover.leave();
+          else hover.enter(n.id);
+        }}
+        onNodeMouseLeave={hover.leave}
+        onMove={(_, v) => {
+          root.current?.style.setProperty("--zoom", String(v.zoom));
+        }}
+        nodes={nodes}
+        edges={edges}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
+        nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
+        nodesDraggable={false}
+        nodesConnectable={false}
+        elementsSelectable
+        onNodeClick={(_, n) => {
+          onSelect({ kind: "box", id: n.id });
+        }}
+        onEdgeClick={(_, e) => {
+          // The line selects its first exchange; each row of its card selects its own.
+          if (e.data) onSelect({ kind: "exchange", id: e.data.link.exchanges[0].id });
+        }}
+        onPaneClick={() => {
+          onSelect(null);
+        }}
+        onMoveEnd={onMoveEnd}
+        zoomOnDoubleClick={false}
+        minZoom={ZOOM.min}
+        maxZoom={ZOOM.max}
+        proOptions={{ hideAttribution: true }}
+      >
+        <Background variant={BackgroundVariant.Dots} gap={20} size={2} color="var(--line)" />
+        <CanvasZoom />
+        <OverviewMap boxes={view.boxes.length} />
+        <ArrowMarkers />
+      </ReactFlow>
+    </FocusContext.Provider>
   );
 }

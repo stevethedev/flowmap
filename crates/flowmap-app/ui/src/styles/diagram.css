@@ -441,6 +441,66 @@ main {
   font-style: italic;
 }
 
+/* Motion and hover (design: Cards, zoom and motion). Hover focus dims what the hovered box does
+   not touch; a line flows while it is traced, selected or hovered; opening or closing a box
+   glides the boxes while the lines wait, hidden, and fade back in. */
+.box,
+.xcard,
+.xedge {
+  transition: opacity 150ms;
+}
+.box.is-dimmed,
+.xcard.is-dimmed,
+.xedge.is-dimmed {
+  opacity: 0.35;
+}
+.xedge.is-hot {
+  stroke: var(--ink) !important;
+  stroke-width: 2.4;
+}
+@keyframes flow {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+.xedge.is-flowing {
+  stroke-dasharray: 6 4;
+  animation: flow 1s linear infinite;
+}
+.arrow-markers {
+  position: absolute;
+}
+.arrow-edge {
+  fill: var(--edge);
+}
+.arrow-ink {
+  fill: var(--ink);
+}
+.arrow-select {
+  fill: var(--select);
+}
+.arrow-add {
+  fill: var(--add);
+}
+.arrow-amber {
+  fill: var(--amber);
+}
+.react-flow.is-gliding .react-flow__node {
+  transition:
+    transform 220ms ease-out,
+    width 220ms ease-out,
+    height 220ms ease-out;
+}
+.react-flow__edges,
+.react-flow__edgelabel-renderer {
+  transition: opacity 160ms;
+}
+.react-flow.is-gliding .react-flow__edges,
+.react-flow.is-gliding .react-flow__edgelabel-renderer {
+  opacity: 0;
+  transition: none;
+}
+
 /* After a save, what changed gets a blue halo that fades (design: Live updates). */
 @keyframes pulse-box {
   from {
@@ -600,6 +660,19 @@ main {
 @media (prefers-reduced-motion: reduce) {
   .react-flow {
     --level-fade: 0ms;
+  }
+  /* Everything snaps; a flowing line is a still blue one. */
+  .box,
+  .xcard,
+  .xedge,
+  .react-flow__edges,
+  .react-flow__edgelabel-renderer {
+    transition: none;
+  }
+  .xedge.is-flowing {
+    stroke: var(--select) !important;
+    stroke-dasharray: none;
+    animation: none;
   }
   .box.is-changed,
   .xedge.is-changed,

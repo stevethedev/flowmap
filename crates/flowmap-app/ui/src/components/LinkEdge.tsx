@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps } from "@xyflow/react";
 import type { Route } from "../layout";
 import { roundedPath, type Link } from "../model/links";
@@ -7,6 +7,8 @@ import { SINCE_BADGE, xkey, type ExchangeSince } from "../model/since";
 import { edgeLabel, fmtSet, whenLabel } from "../model/text";
 import { shownLevel } from "../model/zoom";
 import { useZoomLevel } from "../hooks/useZoomLevel";
+import { useFocus } from "../hooks/useHoverFocus";
+import { lineState } from "../model/motion";
 import type { Exchange } from "../types";
 import { useUi } from "../ui";
 import { DataSet } from "./DataSet";
@@ -92,6 +94,9 @@ export function Row({
 export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): React.JSX.Element | null {
   const ui = useUi();
   const zoomLevel = useZoomLevel();
+  const focus = useFocus();
+  // The pointer on the card: its line lights up.
+  const [hot, setHot] = useState(false);
   if (!props.data) return null;
   const { link, route, onPick } = props.data;
   const tracing = ui.trace !== null;
@@ -113,24 +118,38 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
   const [curve, mx, my] = getBezierPath(props);
   const path = route ? roundedPath(route.points) : curve;
   const card = route?.card ?? null;
+  const selected = rows.some((r) => r.selected);
+  const since = rows.some((r) => r.since) ? (rows.every((r) => r.since?.change === "added") ? "added" : "changed") : undefined;
+  const inFocus = focus?.links.has(link.key) ?? false;
+  const dimmed = focus !== null && !inFocus;
+  const state = lineState({ mark, selected, hovered: hot || inFocus, since });
   const lineCls = [
     "xedge",
     `m-${mark}`,
+    state.flows ? "is-flowing" : "",
+    hot ? "is-hot" : "",
+    dimmed ? "is-dimmed" : "",
     // Dashed only when every exchange on it is conditional (Rule 8.6).
     rows.every((r) => r.x.when) ? "is-cond" : "",
     rows.some((r) => r.changed) ? "is-changed" : "",
-    rows.some((r) => r.since) ? `since-${rows.every((r) => r.since?.change === "added") ? "added" : "changed"}` : "",
-    rows.some((r) => r.selected) ? "is-selected" : "",
+    since ? `since-${since}` : "",
+    selected ? "is-selected" : "",
   ];
   const at = card ? `translate(${card.x}px, ${card.y}px)` : `translate(-50%, -50%) translate(${mx}px, ${my}px)`;
   return (
     <>
-      <BaseEdge path={path} markerEnd={props.markerEnd} className={lineCls.join(" ")} />
+      <BaseEdge path={path} markerEnd={`url(#fm-arrow-${state.arrow})`} className={lineCls.join(" ")} />
       <EdgeLabelRenderer>
         <div
-          className={`xcard nodrag nopan m-${mark} lvl-${shownLevel(zoomLevel, { selected: rows.some((r) => r.selected), mark })}`}
+          className={`xcard nodrag nopan m-${mark} lvl-${shownLevel(zoomLevel, { selected, mark })}${dimmed ? " is-dimmed" : ""}`}
           style={{ transform: at, width: card?.w }}
           role="group"
+          onMouseEnter={() => {
+            setHot(true);
+          }}
+          onMouseLeave={() => {
+            setHot(false);
+          }}
         >
           {rows.map((r) => (
             <Row key={r.x.id} {...r} commit={ui.since?.commit.short} onPick={onPick} />
