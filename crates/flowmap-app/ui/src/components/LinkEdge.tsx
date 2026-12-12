@@ -106,11 +106,13 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
   // (Canvas lets the line go, the app ends the trace), which hides the rows: the focus goes back to the pill.
   const leftAtOverview = useRef(false);
   useEffect(() => {
+    // An Escape counts for the first change after it only, so one that ended just one of the two moves nothing later.
+    const leftByEscape = leftAtOverview.current;
+    leftAtOverview.current = false;
     if (selected && pickedByPill.current) {
       pickedByPill.current = false;
       card.current?.querySelector<HTMLButtonElement>(".xrow-pick")?.focus();
-    } else if (!selected && !tracing && leftAtOverview.current) {
-      leftAtOverview.current = false;
+    } else if (leftByEscape && !selected && !tracing) {
       card.current?.querySelector<HTMLButtonElement>(".xcount")?.focus();
     }
   }, [selected, tracing]);
