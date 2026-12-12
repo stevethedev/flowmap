@@ -132,7 +132,7 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
       <BaseEdge path={path} markerEnd={props.markerEnd} className={lineCls.join(" ")} />
       <EdgeLabelRenderer>
         <div
-          className={`xcard nodrag nopan m-${mark} lvl-${shownLevel(zoomLevel, { selected: rows.some((r) => r.selected), mark })}`}
+          className={`xcard nodrag nopan m-${mark} lvl-${shownLevel(zoomLevel, { selected: props.selected === true || rows.some((r) => r.selected), mark })}`}
           style={{ transform: at, width: card?.w }}
           role="group"
         >
