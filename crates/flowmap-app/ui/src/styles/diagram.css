@@ -463,9 +463,10 @@ main {
 .xedge {
   transition: opacity 150ms;
 }
-.box.is-dimmed,
-.xcard.is-dimmed,
-.xedge.is-dimmed {
+/* What a trace has faded keeps its own fade: hovering never brightens it. */
+.box.is-dimmed:not(.is-faded),
+.xcard.is-dimmed:not(.m-faded),
+.xedge.is-dimmed:not(.m-faded) {
   opacity: 0.35;
 }
 .xedge.is-hot {
