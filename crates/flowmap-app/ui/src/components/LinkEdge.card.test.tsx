@@ -119,6 +119,48 @@ describe("a line's card at Overview", () => {
     expect(document.activeElement).toBe(container.querySelector(".xcount"));
   });
 
+  it("gives the focus back to the pill when Escape ends the trace that showed an unselected card's rows", async () => {
+    const traced = { datum: "x", path: { upstream: [], downstream: [] } };
+    const card = (trace: typeof traced | null): React.JSX.Element => (
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange: null, trace })}>
+          <div>
+            <LinkEdge {...edge} />
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>
+    );
+    const { container, rerender } = render(card(traced));
+    expect(container.querySelector(".xcard")?.classList.contains("lvl-detail")).toBe(true);
+    container.querySelector<HTMLButtonElement>(".xrow-pick")?.focus();
+    // The app ends the trace on Escape; the card is back at Overview.
+    await userEvent.keyboard("{Escape}");
+    rerender(card(null));
+    expect(document.activeElement).toBe(container.querySelector(".xcount"));
+  });
+
+  it("forgets an Escape that ended only one of selection and trace, so a later change keeps the focus where it is", async () => {
+    const traced = { datum: "x", path: { upstream: [], downstream: [] } };
+    const card = (selectedExchange: number | null, trace: typeof traced | null): React.JSX.Element => (
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange, trace })}>
+          <div>
+            <LinkEdge {...edge} />
+            <button type="button">elsewhere</button>
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>
+    );
+    const { container, rerender } = render(card(1, traced));
+    container.querySelector<HTMLButtonElement>(".xrow-pick")?.focus();
+    await userEvent.keyboard("{Escape}");
+    // Only the trace ended; the line is still selected and its rows still show.
+    rerender(card(1, null));
+    screen.getByRole("button", { name: "elsewhere" }).focus();
+    rerender(card(null, null));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "elsewhere" }));
+  });
+
   it("keeps Enter and Space on its buttons from the line, which would select its first exchange first", async () => {
     const onLineKey = vi.fn<() => void>();
     render(
