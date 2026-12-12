@@ -99,7 +99,8 @@ describe("shownNotes", () => {
 
 describe("leafSize", () => {
   it("gives each kind its smallest width", () => {
-    expect(leafSize(box("a", { kind: "actor" }), [], 0)).toEqual({ w: 110, h: 50 });
+    // An actor's offset second edge takes 4px on two sides.
+    expect(leafSize(box("a", { kind: "actor" }), [], 0)).toEqual({ w: 114, h: 54 });
     expect(leafSize(box("f"), [], 0)).toEqual({ w: 150, h: 50 });
     // A file has a second line under its title.
     expect(leafSize(box("f", { kind: "file" }), [], 0)).toEqual({ w: 150, h: 68 });
@@ -114,6 +115,17 @@ describe("leafSize", () => {
 
   it("is never wider than the widest a box draws", () => {
     expect(leafSize(box("x".repeat(500)), [], 0).w).toBe(340);
+  });
+
+  it("leaves room for each kind's shape beside its text", () => {
+    const label = "a_box_with_a_long_enough_name";
+    const w = (kind: VisibleBox["kind"]): number => leafSize(box(label, { kind }), [], 0).w;
+    const fn = w("function");
+    expect(w("store") - fn).toBe(26); // the compartment
+    expect(w("file") - fn).toBe(22); // the glyph beside the title
+    expect(w("folder") - fn).toBe(22);
+    expect(w("system") - fn).toBe(0);
+    expect(leafSize(box(label, { kind: "folder" }), [], 0).h - leafSize(box(label, { kind: "file" }), [], 0).h).toBe(6); // the tab
   });
 
   it("leaves room for the Open button on a box with children", () => {

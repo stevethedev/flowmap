@@ -3,9 +3,10 @@
 import ELK, { type ElkExtendedEdge, type ElkNode, type ElkPort } from "elkjs/lib/elk-api.js";
 import workerUrl from "elkjs/lib/elk-worker.min.js?url";
 import { groupBy } from "./model/boxes";
+import { glyphOf } from "./model/glyphs";
 import { cardSize, linksOf, type Point } from "./model/links";
 import { fmtSet } from "./model/text";
-import type { Exchange, Note, View, VisibleBox } from "./types";
+import type { BoxKind, Exchange, Note, View, VisibleBox } from "./types";
 
 const ROOT = "__root";
 
@@ -34,20 +35,40 @@ export function shownNotes(notes: readonly Note[]): { shown: Note[]; more: numbe
   return { shown: sorted.slice(0, MAX_NOTES), more: Math.max(0, notes.length - MAX_NOTES) };
 }
 
+/** A glyph beside a title: 14px and an 8px gap (diagram.css, `.glyph`). */
+const GLYPH = 22;
+
+/**
+ * Room a closed box's shape takes beyond its text (diagram.css, "Shapes"): the store's left
+ * compartment, the use case's round ends, the actor's offset second edge, the folder's tab.
+ */
+const SHAPE: Readonly<Record<BoxKind, { readonly w: number; readonly h: number }>> = {
+  store: { w: 26, h: 0 },
+  usecase: { w: 20, h: 0 },
+  actor: { w: 4, h: 4 },
+  folder: { w: 0, h: 6 },
+  file: { w: 0, h: 0 },
+  function: { w: 0, h: 0 },
+  system: { w: 0, h: 0 },
+};
+
 /** How big a closed box or function draws: its title, then one line per annotation shown. */
 export function leafSize(b: VisibleBox, notes: readonly Note[], gaps: number): { w: number; h: number } {
   const { shown, more } = shownNotes(notes);
   const lines = shown.map(noteText);
   if (more > 0) lines.push(`+${more} more`);
   const sub = b.kind === "function" || b.kind === "store" || b.kind === "actor" ? 0 : 1;
+  // A store's glyph sits in its compartment, which SHAPE counts; the others' beside the title.
+  const titleGlyph = b.kind !== "store" && glyphOf(b) !== null ? GLYPH : 0;
+  const shape = SHAPE[b.kind];
   const w = Math.max(
-    width(b.label.length, TEXT) + (b.children > 0 ? 64 : 0),
+    width(b.label.length, TEXT) + titleGlyph + (b.children > 0 ? 64 : 0),
     b.kind === "usecase" ? width("use case · open to see its diagram".length, TEXT) : 0,
     ...lines.map((l) => width(l.length, MONO)),
     b.kind === "actor" ? 110 : 150,
   );
   const h = 22 + PAD * 2 + sub * 18 + lines.length * 18 + Math.min(gaps, 2) * 18;
-  return { w, h };
+  return { w: w + shape.w, h: h + shape.h };
 }
 
 export interface Placed {
