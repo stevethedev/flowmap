@@ -41,12 +41,16 @@ export function focusOf(view: Pick<View, "boxes" | "exchanges">, hovered: string
   return { boxes, links };
 }
 
-/** Glide only when most of the boxes stay (a box opened or closed), not on a first layout or a new use case. */
-export function shouldGlide(before: readonly string[], after: readonly string[]): boolean {
-  if (before.length === 0) return false;
-  const had = new Set(before);
-  const kept = after.filter((id) => had.has(id)).length;
-  return kept * 2 >= Math.min(before.length, after.length);
+/**
+ * Glide only when a box shown before and after opened or closed. Not on a first layout, a save that
+ * keeps the boxes, or a use case that shares some of them: those snap, so their lines never hide.
+ * Each map holds the boxes shown and whether each is open.
+ */
+export function shouldGlide(before: ReadonlyMap<string, boolean>, after: ReadonlyMap<string, boolean>): boolean {
+  return [...after].some(([id, open]) => {
+    const was = before.get(id);
+    return was !== undefined && was !== open;
+  });
 }
 
 /** Whether the person asked for reduced motion. Where the window cannot say, motion is welcome. */

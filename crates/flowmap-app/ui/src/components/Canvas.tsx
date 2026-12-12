@@ -106,11 +106,11 @@ export function Canvas({
   const hover = useHoverFocus(view);
   // Opening or closing a box glides the boxes; the lines wait, hidden, and fade back in.
   const [gliding, setGliding] = useState(false);
-  const shown = useRef<string[]>([]);
+  const shown = useRef<ReadonlyMap<string, boolean>>(new Map());
   useEffect(() => {
-    const ids = view.boxes.filter((b) => placed.has(b.id)).map((b) => b.id);
-    const glide = shouldGlide(shown.current, ids) && motionMs(GLIDE_MS) > 0;
-    shown.current = ids;
+    const now = new Map(view.boxes.filter((b) => placed.has(b.id)).map((b) => [b.id, b.open]));
+    const glide = shouldGlide(shown.current, now) && motionMs(GLIDE_MS) > 0;
+    shown.current = now;
     setGliding(glide);
     if (!glide) return undefined;
     const t = window.setTimeout(() => {

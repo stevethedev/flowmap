@@ -127,7 +127,8 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
     "xedge",
     `m-${mark}`,
     state.flows ? "is-flowing" : "",
-    hot ? "is-hot" : "",
+    // Ink exactly when its arrowhead is: a selected or traced line stays blue under the pointer.
+    state.arrow === "ink" ? "is-hot" : "",
     dimmed ? "is-dimmed" : "",
     // Dashed only when every exchange on it is conditional (Rule 8.6).
     rows.every((r) => r.x.when) ? "is-cond" : "",

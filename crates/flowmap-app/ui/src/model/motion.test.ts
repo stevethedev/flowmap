@@ -44,14 +44,23 @@ describe("hover focus: what stays when a box is hovered", () => {
 });
 
 describe("the glide", () => {
-  it("glides when most boxes stay, as when a box opens or closes", () => {
-    expect(shouldGlide(["a", "b", "c"], ["a", "b", "c", "c1", "c2"])).toBe(true);
-    expect(shouldGlide(["a", "b", "c", "c1", "c2"], ["a", "b", "c"])).toBe(true);
+  // Each box shown, and whether it is open.
+  const shown = (...boxes: [string, boolean][]): ReadonlyMap<string, boolean> => new Map(boxes);
+
+  it("glides when a box shown before and after opens or closes", () => {
+    expect(shouldGlide(shown(["a", false], ["c", false]), shown(["a", false], ["c", true], ["c1", false]))).toBe(true);
+    expect(shouldGlide(shown(["a", false], ["c", true], ["c1", false]), shown(["a", false], ["c", false]))).toBe(true);
   });
 
-  it("does not glide on the first layout or into another use case", () => {
-    expect(shouldGlide([], ["a", "b"])).toBe(false);
-    expect(shouldGlide(["a", "b"], ["x", "y", "z"])).toBe(false);
+  it("does not glide on the first layout, or into another use case", () => {
+    expect(shouldGlide(shown(), shown(["a", false]))).toBe(false);
+    expect(shouldGlide(shown(["a", false]), shown(["x", false], ["y", false]))).toBe(false);
+  });
+
+  it("does not glide when a save or a use case keeps the same boxes without opening or closing one", () => {
+    // The lines would hide for the glide's length on every save.
+    expect(shouldGlide(shown(["a", false], ["b", true]), shown(["a", false], ["b", true]))).toBe(false);
+    expect(shouldGlide(shown(["actor:User", false], ["b", false]), shown(["actor:User", false], ["b", false], ["c", false]))).toBe(false);
   });
 });
 

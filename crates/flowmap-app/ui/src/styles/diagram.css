@@ -674,6 +674,10 @@ main {
     stroke-dasharray: none;
     animation: none;
   }
+  /* An ink arrowhead only ever ends a flowing line, which is still and blue here. */
+  .arrow-ink {
+    fill: var(--select);
+  }
   .box.is-changed,
   .xedge.is-changed,
   .xrow.is-changed {
