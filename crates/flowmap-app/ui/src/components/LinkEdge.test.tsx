@@ -64,7 +64,7 @@ describe("a card's row", () => {
     // The card is sized for three chips a set; the inspector lists the whole set.
     const props = rowFor({ x: exchange(9, "a", "b", { given: ["a", "b", "c", "d", "e"] }) });
     renderInUi(<Row {...props} />);
-    await userEvent.click(screen.getByText(/\+2/));
+    await userEvent.click(screen.getByRole("button", { name: "Select this exchange to see all 5" }));
     expect(props.onPick).toHaveBeenCalledExactlyOnceWith(9);
     expect(screen.queryByRole("button", { name: "d" })).toBeNull();
   });
