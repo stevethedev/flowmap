@@ -106,10 +106,16 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
   const card = useRef<HTMLDivElement>(null);
   // The pill hides once its pick shows the card's Detail: the focus goes on to the first row.
   const pickedByPill = useRef(false);
+  // Escape in the card lets the line go (Canvas); at Overview that hides the rows, so the focus goes back to the pill.
+  const leftAtOverview = useRef(false);
   useEffect(() => {
-    if (!selected || !pickedByPill.current) return;
-    pickedByPill.current = false;
-    card.current?.querySelector<HTMLButtonElement>(".xrow-pick")?.focus();
+    if (selected && pickedByPill.current) {
+      pickedByPill.current = false;
+      card.current?.querySelector<HTMLButtonElement>(".xrow-pick")?.focus();
+    } else if (!selected && leftAtOverview.current) {
+      leftAtOverview.current = false;
+      card.current?.querySelector<HTMLButtonElement>(".xcount")?.focus();
+    }
   }, [selected]);
   if (!props.data) return null;
   const { link, route, onPick } = props.data;
@@ -163,6 +169,7 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
             // The card is a portal inside the line: Enter or Space on one of its buttons would also
             // reach the line, which selects its first exchange before the button's own click.
             if ((e.key === "Enter" || e.key === " ") && e.target instanceof HTMLButtonElement) e.stopPropagation();
+            if (e.key === "Escape") leftAtOverview.current = selected && zoomLevel === "overview";
           }}
           onMouseEnter={() => {
             setHot(true);
