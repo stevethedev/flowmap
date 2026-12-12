@@ -7,7 +7,7 @@ import { GLIDE_MS, motionMs, shouldGlide, type Arrow, type Shown } from "../mode
 import { showsMinimap } from "../model/zoom";
 import { FocusContext, useHoverFocus } from "../hooks/useHoverFocus";
 import { useZoomLevel } from "../hooks/useZoomLevel";
-import { exchangePickedBy, type Selection } from "../model/selection";
+import { escapeLetsGoOfLine, exchangePickedBy, type Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";
 import { BoxView, type BoxNode } from "./BoxView";
 import { LinkEdge, type LinkEdgeType } from "./LinkEdge";
@@ -152,6 +152,9 @@ export function Canvas({
       <ReactFlow<BoxNode, LinkEdgeType>
         ref={root}
         className={gliding ? "is-gliding" : undefined}
+        onKeyDown={(e) => {
+          if (escapeLetsGoOfLine(e.key, e.target)) onSelect(null);
+        }}
         onNodeMouseEnter={(_, n) => {
           // An open box is a frame around others, often most of the canvas: resting on it focuses nothing.
           if (n.data.box.open) hover.leave();

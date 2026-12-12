@@ -46,3 +46,12 @@ export function exchangePickedBy(changes: Iterable<LineChange>, firstOf: (line: 
   }
   return null;
 }
+
+/**
+ * Whether a key lets go of the selected line: Escape on the line or in its card. React Flow lets go of
+ * its own selection there and the app's goes with it. Its other deselects come with a click that
+ * selects something else, so they are not a reason to clear.
+ */
+export function escapeLetsGoOfLine(key: string, target: EventTarget | null): boolean {
+  return key === "Escape" && target instanceof Element && target.closest(".react-flow__edge, .xcard") !== null;
+}
