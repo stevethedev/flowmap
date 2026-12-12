@@ -13,6 +13,12 @@ function setup(): { onExport: (f: ExportFormat) => void; button: HTMLElement } {
 }
 
 describe("ExportMenu", () => {
+  it("carries an icon and its name, so a narrow toolbar can show the icon alone", () => {
+    const { button } = setup();
+    expect(button.querySelector("svg.icon")).not.toBeNull();
+    expect(button.querySelector(".act-words")?.textContent).toBe("Export");
+  });
+
   it("is a button that opens a menu, not a choice that acts on every arrow", async () => {
     const { onExport, button } = setup();
     expect(button.getAttribute("aria-haspopup")).toBe("menu");
