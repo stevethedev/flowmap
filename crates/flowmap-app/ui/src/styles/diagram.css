@@ -478,7 +478,129 @@ main {
 .xrow.is-changed {
   animation: pulse-label 3.5s ease-out 1;
 }
+/* Semantic zoom (design: Cards, zoom and motion). Overview: glyph and title, a gap marker, a count
+   per card. Reading: data only, a condition as an icon. Detail: everything. Levels only hide
+   (opacity and visibility, so nothing moves), cross-fading over --level-fade. */
+.react-flow {
+  --zoom: 1;
+  --level-fade: 180ms;
+}
+.box-rows,
+.xrow,
+.xrow .kw,
+.xrow .when-text,
+.xrow .when .icon,
+.xcount,
+.gap-mark {
+  transition:
+    opacity var(--level-fade),
+    visibility var(--level-fade);
+}
+.lvl-overview .box-rows,
+.lvl-overview .xrow,
+.lvl-reading .xrow .when-text,
+.xcard:not(.lvl-overview) .xcount,
+.box:not(.lvl-overview) .gap-mark,
+.lvl-detail .xrow .when .icon,
+.lvl-overview .xrow .when .icon {
+  opacity: 0;
+  visibility: hidden;
+}
+/* Reading drops the keywords and their spaces: the data close up inside the card's fixed size. */
+.lvl-reading .xrow .kw {
+  display: none;
+}
+/* At Overview a title grows to stay readable, up to twice its size, within its box. */
+.lvl-overview .box-label {
+  font-size: calc(var(--t-md) * min(2, max(1, 0.45 / var(--zoom))));
+  line-height: 1.15;
+}
+.xrow .when {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.xrow .when .icon {
+  width: 10px;
+  height: 10px;
+  color: var(--edge);
+}
+.lvl-reading .xrow .when .icon {
+  order: -1;
+}
+/* How many exchanges a card holds, drawn at a fixed size on screen: a small card must not clip it. */
+.xcard.lvl-overview {
+  overflow: visible;
+}
+.xcount {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  min-width: 22px;
+  padding: 1px 7px;
+  border: 1.5px solid var(--edge);
+  border-radius: 11px;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: var(--t-sm);
+  line-height: var(--lh-sm);
+  font-weight: var(--w-title);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(calc(1 / var(--zoom)));
+}
+/* A closed box with gaps, at Overview: a red corner, since its gap lines are hidden. */
+.gap-mark {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  width: calc(14px / var(--zoom));
+  height: calc(14px / var(--zoom));
+  max-width: 40%;
+  max-height: 40%;
+  background: var(--red);
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
+  pointer-events: none;
+}
+/* The minimap: each box in its kind's colour. */
+.react-flow__minimap {
+  background: var(--bg);
+  border: var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.react-flow__minimap-mask {
+  fill: var(--soft);
+  fill-opacity: 0.7;
+}
+.react-flow__minimap-node {
+  fill: var(--line);
+  stroke: none;
+}
+.react-flow__minimap-node.mm-function {
+  fill: var(--process);
+}
+.react-flow__minimap-node.mm-store {
+  fill: var(--store);
+}
+.react-flow__minimap-node.mm-actor {
+  fill: var(--actor);
+}
+.react-flow__minimap-node.mm-folder,
+.react-flow__minimap-node.mm-file,
+.react-flow__minimap-node.mm-system,
+.react-flow__minimap-node.mm-usecase {
+  fill: none;
+  stroke: var(--edge);
+  stroke-width: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .react-flow {
+    --level-fade: 0ms;
+  }
   .box.is-changed,
   .xedge.is-changed,
   .xrow.is-changed {

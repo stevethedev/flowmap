@@ -1,5 +1,5 @@
 /* The one toolbar (TopBar), the status strip on the canvas, and the side panel's crumbs. */
-.top {
+.toolbar {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(200px, 420px) minmax(0, 1fr);
   align-items: center;
@@ -8,17 +8,17 @@
   padding: 0 12px 0 16px;
   border-bottom: 1px solid var(--line);
 }
-.top-start,
-.top-end {
+.toolbar-start,
+.toolbar-end {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
-.top-start {
+.toolbar-start {
   white-space: nowrap;
 }
-.top-end {
+.toolbar-end {
   justify-content: flex-end;
 }
 h1 {
@@ -37,7 +37,7 @@ h1 {
 .sep {
   color: var(--mute);
 }
-.top select {
+.toolbar select {
   height: var(--control-h);
   border: var(--border);
   border-radius: var(--radius);
@@ -168,7 +168,7 @@ h1 {
 }
 
 /* Compare with an earlier commit: a compact picker. */
-.top select.since-pick {
+.toolbar select.since-pick {
   max-width: 150px;
   font-size: var(--t-sm);
 }

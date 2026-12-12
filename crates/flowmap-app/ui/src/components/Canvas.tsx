@@ -1,8 +1,10 @@
-import { Background, BackgroundVariant, MarkerType, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
-import { useEffect } from "react";
+import { Background, BackgroundVariant, MarkerType, MiniMap, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
+import { useEffect, useRef } from "react";
 import type { Placed, Route } from "../layout";
 import { groupBy } from "../model/boxes";
 import { linksOf } from "../model/links";
+import { showsMinimap } from "../model/zoom";
+import { useZoomLevel } from "../hooks/useZoomLevel";
 import type { Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";
 import { BoxView, type BoxNode } from "./BoxView";
@@ -35,6 +37,22 @@ function nodesOf(view: View, placed: ReadonlyMap<string, Placed>): BoxNode[] {
   return out;
 }
 
+/** At Overview on a large view, a map of the whole diagram: drag it to pan, scroll it to zoom. */
+function OverviewMap({ boxes }: { boxes: number }): React.JSX.Element | null {
+  const level = useZoomLevel();
+  if (!showsMinimap(boxes, level)) return null;
+  return (
+    <MiniMap<BoxNode>
+      position="top-right"
+      pannable
+      zoomable
+      ariaLabel="Map of the diagram"
+      nodeClassName={(n) => `mm-${n.data.box.kind}`}
+      nodeBorderRadius={2}
+    />
+  );
+}
+
 /** The diagram: React Flow owns the node and edge state (it measures them); a layout replaces them. */
 export function Canvas({
   view,
@@ -51,6 +69,9 @@ export function Canvas({
   onSelect: (s: Selection) => void;
   onMoveEnd: () => void;
 }): React.JSX.Element {
+  // The zoom as a CSS variable, for what Overview draws at a fixed size on screen; set on the
+  // element directly, since a React render per zoom step would redraw the whole diagram.
+  const root = useRef<HTMLDivElement>(null);
   const [nodes, setNodes, onNodesChange] = useNodesState<BoxNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<LinkEdgeType>([]);
   useEffect(() => {
@@ -72,6 +93,10 @@ export function Canvas({
 
   return (
     <ReactFlow<BoxNode, LinkEdgeType>
+      ref={root}
+      onMove={(_, v) => {
+        root.current?.style.setProperty("--zoom", String(v.zoom));
+      }}
       nodes={nodes}
       edges={edges}
       onNodesChange={onNodesChange}
@@ -99,6 +124,7 @@ export function Canvas({
     >
       <Background variant={BackgroundVariant.Dots} gap={20} size={2} color="var(--line)" />
       <CanvasZoom />
+      <OverviewMap boxes={view.boxes.length} />
     </ReactFlow>
   );
 }

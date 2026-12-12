@@ -5,9 +5,12 @@ import { roundedPath, type Link } from "../model/links";
 import { strongest, type Mark } from "../model/selection";
 import { SINCE_BADGE, xkey, type ExchangeSince } from "../model/since";
 import { edgeLabel, fmtSet, whenLabel } from "../model/text";
+import { shownLevel } from "../model/zoom";
+import { useZoomLevel } from "../hooks/useZoomLevel";
 import type { Exchange } from "../types";
 import { useUi } from "../ui";
 import { DataSet } from "./DataSet";
+import { Icon } from "./Icon";
 
 export type LinkData = { link: Link; route: Route | undefined; onPick: (id: number) => void };
 export type LinkEdgeType = Edge<LinkData, "link">;
@@ -60,17 +63,24 @@ export function Row({
       />
       {since && <span className="since-badge">{SINCE_BADGE[since.change]}</span>}
       <span>
-        <span className="kw">Exchange</span> <DataSet items={x.given} />
+        <span className="kw">Exchange </span>
+        <DataSet items={x.given} />
       </span>
       <span>
-        <span className="kw">For</span> <DataSet items={x.got} />
+        <span className="kw">For </span>
+        <DataSet items={x.got} />
       </span>
       {was && (
         <span className="since-was">
           was {fmtSet(was.given)} {fmtSet(was.got)}
         </span>
       )}
-      {when && <span className="when">{when}</span>}
+      {when && (
+        <span className="when">
+          <Icon name="when" />
+          <span className="when-text">{when}</span>
+        </span>
+      )}
     </div>
   );
 }
@@ -81,6 +91,7 @@ export function Row({
  */
 export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): React.JSX.Element | null {
   const ui = useUi();
+  const zoomLevel = useZoomLevel();
   if (!props.data) return null;
   const { link, route, onPick } = props.data;
   const tracing = ui.trace !== null;
@@ -116,10 +127,17 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
     <>
       <BaseEdge path={path} markerEnd={props.markerEnd} className={lineCls.join(" ")} />
       <EdgeLabelRenderer>
-        <div className={`xcard nodrag nopan m-${mark}`} style={{ transform: at, width: card?.w }} role="group">
+        <div
+          className={`xcard nodrag nopan m-${mark} lvl-${shownLevel(zoomLevel, { selected: rows.some((r) => r.selected), mark })}`}
+          style={{ transform: at, width: card?.w }}
+          role="group"
+        >
           {rows.map((r) => (
             <Row key={r.x.id} {...r} commit={ui.since?.commit.short} onPick={onPick} />
           ))}
+          <span className="xcount" aria-hidden="true">
+            {rows.length}
+          </span>
         </div>
       </EdgeLabelRenderer>
     </>

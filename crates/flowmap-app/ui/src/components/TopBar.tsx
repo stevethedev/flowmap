@@ -162,8 +162,8 @@ export function TopBar({
 }): React.JSX.Element {
   const gaps = diagnostics?.gaps ?? 0;
   return (
-    <header className="top">
-      <div className="top-start">
+    <header className="toolbar">
+      <div className="toolbar-start">
         <h1>Flowmap</h1>
         <span className="meta">{project ? project.name : "No folder open"}</span>
         {project && project.cases.length > 0 && (
@@ -175,8 +175,8 @@ export function TopBar({
           </>
         )}
       </div>
-      <div className="top-mid">{search && <SearchBox find={search.find} kindOf={search.kindOf} onJump={search.onJump} />}</div>
-      <div className="top-end">
+      <div className="toolbar-mid">{search && <SearchBox find={search.find} kindOf={search.kindOf} onJump={search.onJump} />}</div>
+      <div className="toolbar-end">
         {mode && (
           <span className="modes" role="group" aria-label="Show as">
             <button

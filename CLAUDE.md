@@ -288,6 +288,10 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
      (`StatusStrip`, the live regions), zoom controls and a dot grid on the canvas, and a side panel resizable by a
      `role="separator"` handle. The panel's width and whether it is shown are per user, not per project: the
      webview's `localStorage` (`model/panel.ts`, read as untrusted text), not `views.sqlite`.
+   - Semantic zoom (`model/zoom.ts`): Overview below 0.45 (glyph and title, a red gap corner, a count pill per
+     card, a minimap from 40 boxes), Reading to 0.9 (data only, a condition as a diamond), Detail above. Levels
+     only hide (opacity, visibility), so the layout never changes; selected and traced items always show Detail.
+     The canvas keeps the zoom in `--zoom` (set in `onMove`, no React render) for what Overview draws at screen size.
    - Exports (`flowmap-core/src/export.rs`): the current view as Markdown with Mermaid, SVG or JSON. The app's Export
      menu asks where to save in Rust and writes through a temp file and rename; for SVG the webview sends only the
      box and label positions it drew. The CLI writes Mermaid, Markdown or JSON with `--format`. Names are untrusted:
