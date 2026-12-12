@@ -54,7 +54,7 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
             <span className="sr-only">{KIND_NAME[b.kind]} </span>
             {b.label}
           </span>
-          {since && <span className="since-badge">{SINCE_BADGE[since]}</span>}
+          {since && <span className={since === "inside" ? "since-badge inside" : "since-badge"}>{SINCE_BADGE[since]}</span>}
           {b.children > 0 && (
             <button
               className="box-toggle nodrag"
