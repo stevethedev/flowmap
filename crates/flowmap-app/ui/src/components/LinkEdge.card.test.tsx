@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Position, ReactFlowProvider, type EdgeProps } from "@xyflow/react";
 import type * as Xyflow from "@xyflow/react";
@@ -115,6 +115,23 @@ describe("a line's card at Overview", () => {
     await userEvent.keyboard(" ");
     expect(onLineKey).not.toHaveBeenCalled();
     await userEvent.keyboard("{Escape}");
+    expect(onLineKey).toHaveBeenCalledOnce();
+  });
+
+  it("lets Enter from the card itself, not one of its buttons, reach the line", () => {
+    const onLineKey = vi.fn<() => void>();
+    const { container } = render(
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange: null })}>
+          <div onKeyDown={onLineKey}>
+            <LinkEdge {...edge} />
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>,
+    );
+    const card = container.querySelector(".xcard");
+    if (!card) throw new Error("no card drawn");
+    fireEvent.keyDown(card, { key: "Enter" });
     expect(onLineKey).toHaveBeenCalledOnce();
   });
 
