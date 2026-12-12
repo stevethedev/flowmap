@@ -40,6 +40,7 @@ const TEXT: readonly (readonly [string, string])[] = [
   ["on-actor", "actor"],
   ["select", "bg"],
   ["select", "soft"], // a traced datum's chip in a card
+  ["select", "select-tint"], // a traced datum on a selected row or search hit
   ["red", "bg"],
   ["red", "soft"],
   ["on-signal", "red"],
