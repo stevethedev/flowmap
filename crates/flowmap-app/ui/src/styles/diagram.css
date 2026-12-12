@@ -680,7 +680,8 @@ main {
   .xcard,
   .xedge,
   .react-flow__edges,
-  .react-flow__edgelabel-renderer {
+  .react-flow__edgelabel-renderer,
+  .react-flow.is-gliding .react-flow__node {
     transition: none;
   }
   .xedge.is-flowing {
