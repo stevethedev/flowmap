@@ -12,6 +12,7 @@ export function fakeUi(over: Partial<Ui> = {}): Ui {
     gapsOf: new Map(),
     linesOf: new Map(),
     trace,
+    canTrace: true,
     mark: (d) => markOf(trace, d),
     pickDatum: vi.fn<Ui["pickDatum"]>(),
     toggle: vi.fn<Ui["toggle"]>(),
