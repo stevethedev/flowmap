@@ -25,12 +25,14 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
   const notes = ui.notesOf.get(b.id) ?? [];
   const gaps = ui.gapsOf.get(b.id) ?? [];
   const { shown, more } = shownNotes(notes);
-  const faded = ui.trace && notes.every((n) => [...n.data, ...n.from].every((d) => ui.mark(d) === "faded"));
+  // What the box touches: its annotations, and the data its lines carry, which it may pass on unannotated.
+  const touched = [...notes.flatMap((n) => [...n.data, ...n.from]), ...(ui.linesOf.get(b.id) ?? [])];
+  const faded = ui.trace && touched.every((d) => ui.mark(d) === "faded");
   const since = ui.since?.boxes.get(b.id);
   const glyph = glyphOf(b);
   const isSelected = selected || ui.selectedBox === b.id;
   const mark = strongest(
-    notes.flatMap((n) => [...n.data, ...n.from].map((d) => ui.mark(d))),
+    touched.map((d) => ui.mark(d)),
     ui.trace !== null,
   );
   const cls = [
@@ -68,7 +70,7 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
             <span className="sr-only">{KIND_NAME[b.kind]} </span>
             {b.label}
           </span>
-          {since && <span className="since-badge">{SINCE_BADGE[since]}</span>}
+          {since && <span className={since === "inside" ? "since-badge inside" : "since-badge"}>{SINCE_BADGE[since]}</span>}
           {b.children > 0 && (
             <button
               className="box-toggle nodrag"

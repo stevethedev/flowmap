@@ -575,18 +575,19 @@ main {
   font-size: calc(var(--t-md) * min(2, max(1, 0.45 / var(--zoom))));
   line-height: 1.15;
 }
+/* The condition's icon stands over the start of its text, out of the flow: at Detail the text has the
+   whole width cardSize gave it, and at Reading the icon shows in the text's place. */
 .xrow .when {
-  display: flex;
-  align-items: center;
-  gap: 3px;
+  position: relative;
 }
 .xrow .when .icon {
+  position: absolute;
+  top: 50%;
+  left: 0;
   width: 10px;
   height: 10px;
+  margin-top: -5px;
   color: var(--edge);
-}
-.lvl-reading .xrow .when .icon {
-  order: -1;
 }
 /* How many exchanges a card holds, drawn at a fixed size on screen: a small card must not clip it. */
 .xcard.lvl-overview {
@@ -702,7 +703,6 @@ main {
   vertical-align: 1px;
 }
 .since-changed .since-badge,
-.since-inside > .box-head .since-badge,
 .since-badge.inside {
   background: var(--amber);
 }

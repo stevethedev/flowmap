@@ -1,4 +1,4 @@
-import type { BoxKind, Note, View, VisibleBox } from "../types";
+import type { BoxKind, Exchange, Note, View, VisibleBox } from "../types";
 
 /** Items grouped by a key, each group in the items' order. */
 export function groupBy<T, K>(items: readonly T[], key: (item: T) => K): Map<K, T[]> {
@@ -25,10 +25,24 @@ const COUNTS_FUNCTIONS: Readonly<Record<BoxKind, boolean>> = {
 
 export const countsFunctions = (kind: BoxKind): boolean => COUNTS_FUNCTIONS[kind];
 
-/** What the view says about each box: its annotations, and the text of its gaps. */
+/** What the view says about each box: its annotations, the text of its gaps, and the data on its lines. */
 export interface BoxFacts {
   readonly notesOf: ReadonlyMap<string, readonly Note[]>;
   readonly gapsOf: ReadonlyMap<string, readonly string[]>;
+  /** What the lines a box asks or answers carry: a box can pass a datum on without annotating it. */
+  readonly linesOf: ReadonlyMap<string, readonly string[]>;
+}
+
+function linesOf(exchanges: readonly Exchange[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const x of exchanges) {
+    for (const end of [x.asker, x.answerer]) {
+      const data = out.get(end);
+      if (data) data.push(...x.given, ...x.got);
+      else out.set(end, [...x.given, ...x.got]);
+    }
+  }
+  return out;
 }
 
 export function boxFacts(view: View | null): BoxFacts {
@@ -36,6 +50,7 @@ export function boxFacts(view: View | null): BoxFacts {
   return {
     notesOf: groupBy(view?.notes ?? [], (n) => n.box),
     gapsOf: new Map([...gaps].map(([box, list]) => [box, list.map((g) => g.text)])),
+    linesOf: linesOf(view?.exchanges ?? []),
   };
 }
 

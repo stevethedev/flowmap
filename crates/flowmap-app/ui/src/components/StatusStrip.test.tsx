@@ -22,4 +22,12 @@ describe("The status strip", () => {
     expect(alert.textContent).toBe("Error: tsc did not start");
     expect(alert.classList.contains("is-error")).toBe(true);
   });
+
+  it("shows the whole message on hover, since a long one is cut short to fit", () => {
+    const text = "Error: could not export to /a/long/path/that/does/not/fit/in/the/strip.svg: permission denied";
+    renderStatus({ text, tone: "error" });
+    expect(screen.getByRole("alert").getAttribute("title")).toBe(text);
+    renderStatus({ text: "Tier 2 · 220 ms", tone: "info" });
+    expect(screen.getByRole("status").getAttribute("title")).toBe("Tier 2 · 220 ms");
+  });
 });
