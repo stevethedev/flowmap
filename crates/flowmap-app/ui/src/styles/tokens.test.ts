@@ -41,6 +41,8 @@ const TEXT: readonly (readonly [string, string])[] = [
   ["select", "bg"],
   ["select", "soft"], // a traced datum's chip in a card
   ["select", "select-tint"], // a traced datum on a selected row or search hit
+  ["select", "store-tint"], // a traced datum inside a store
+  ["select", "soft"], // a traced datum on a hovered row
   ["red", "bg"],
   ["red", "soft"],
   ["on-signal", "red"],

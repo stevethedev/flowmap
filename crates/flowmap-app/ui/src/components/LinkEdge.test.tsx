@@ -57,6 +57,15 @@ describe("a card's row", () => {
     expect(pick.getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("selects its exchange from +N rather than growing past the size ELK gave the card", async () => {
+    // The card is sized for three chips a set; the inspector lists the whole set.
+    const props = rowFor({ x: exchange(9, "a", "b", { given: ["a", "b", "c", "d", "e"] }) });
+    renderInUi(<Row {...props} />);
+    await userEvent.click(screen.getByText(/\+2/));
+    expect(props.onPick).toHaveBeenCalledExactlyOnceWith(9);
+    expect(screen.queryByRole("button", { name: "d" })).toBeNull();
+  });
+
   it("marks a conditional row, and only that", () => {
     const { container } = renderInUi(
       <>
