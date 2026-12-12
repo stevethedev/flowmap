@@ -554,10 +554,18 @@ main {
   font-weight: var(--w-title);
   font-variant-numeric: tabular-nums;
   text-align: center;
-  pointer-events: none;
+  font-family: inherit;
+  cursor: pointer;
   transform: translate(-50%, -50%) scale(calc(1 / var(--zoom)));
 }
-/* A closed box with gaps, at Overview: a red corner, since its gap lines are hidden. */
+.xcount:hover {
+  border-color: var(--ink);
+}
+/*
+ * A closed box with gaps, at Overview: a red corner, since its gap lines are hidden. A band of the
+ * canvas along its edge keeps the red against the canvas (tokens.test.ts: red on bg), whatever the
+ * box's kind fill.
+ */
 .gap-mark {
   position: absolute;
   z-index: 3;
@@ -567,7 +575,12 @@ main {
   height: calc(14px / var(--zoom));
   max-width: 40%;
   max-height: 40%;
-  background: var(--red);
+  background: linear-gradient(
+    to bottom left,
+    var(--red) calc(50% - 2px / var(--zoom)),
+    var(--bg) calc(50% - 2px / var(--zoom)) 50%,
+    transparent 50%
+  );
   clip-path: polygon(0 0, 100% 0, 100% 100%);
   pointer-events: none;
 }

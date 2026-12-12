@@ -54,7 +54,11 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
     >
       <Handle type="target" position={Position.Left} />
       <Handle type="source" position={Position.Right} />
-      {gaps.length > 0 && !b.open && <span className="gap-mark" aria-hidden="true" />}
+      {gaps.length > 0 && !b.open && (
+        <span className="gap-mark">
+          <span className="sr-only">{gaps.length === 1 ? "1 gap" : `${String(gaps.length)} gaps`}</span>
+        </span>
+      )}
       {b.kind === "store" && glyph && (
         <div className="box-comp">
           <Glyph name={glyph} />

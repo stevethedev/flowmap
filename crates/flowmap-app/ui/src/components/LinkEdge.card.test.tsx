@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { Position, ReactFlowProvider, type EdgeProps } from "@xyflow/react";
 import type * as Xyflow from "@xyflow/react";
 import type { ReactNode } from "react";
@@ -61,6 +62,21 @@ describe("a line's card at Overview", () => {
 
   it("shows Detail when an exchange on it is selected, however it was chosen", () => {
     expect(cardOf(1).classList.contains("lvl-detail")).toBe(true);
+  });
+
+  it("lets the count pill select the line's first exchange, as a button", async () => {
+    const onPick = vi.fn<(id: number) => void>();
+    render(
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange: null })}>
+          <svg>
+            <LinkEdge {...edge} data={{ link, route: undefined, onPick }} />
+          </svg>
+        </UiContext.Provider>
+      </ReactFlowProvider>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "1 exchange, select" }));
+    expect(onPick).toHaveBeenCalledExactlyOnceWith(1);
   });
 
   it("draws the line selected with its card", () => {
