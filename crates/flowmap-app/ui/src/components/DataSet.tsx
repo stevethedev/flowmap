@@ -13,6 +13,8 @@ export function DataSet({ items, max = 3, onMore }: { items: string[]; max?: num
   if (items.length === 0) return <span className="set is-empty">{EMPTY}</span>;
   const shown = all ? items : items.slice(0, max);
   const more = items.length - shown.length;
+  // On a card the count selects the row rather than showing the rest here: it says so.
+  const selectsRow = onMore ? `Select this exchange to see all ${items.length}` : undefined;
   return (
     <span className="set">
       {"{"}
@@ -34,6 +36,8 @@ export function DataSet({ items, max = 3, onMore }: { items: string[]; max?: num
       {more > 0 && (
         <button
           className="more"
+          aria-label={selectsRow}
+          title={selectsRow}
           onClick={(e) => {
             e.stopPropagation();
             if (onMore) onMore();
