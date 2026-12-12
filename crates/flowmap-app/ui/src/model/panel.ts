@@ -3,6 +3,14 @@
 /** The side panel's narrowest and widest, in CSS pixels, and where it starts. */
 export const PANEL = { min: 260, max: 640, start: 360, step: 16 } as const;
 
+/** The canvas width a shown panel leaves at least, in CSS pixels: room for the zoom buttons and the status strip. */
+const CANVAS_MIN = 400;
+
+/** The width the panel shows at in a window this wide: the saved width, less what the canvas needs. */
+export function shownWidth(width: number, windowWidth: number): number {
+  return Math.max(PANEL.min, Math.min(width, windowWidth - CANVAS_MIN));
+}
+
 /** What is kept between visits. */
 export interface PanelState {
   readonly width: number;

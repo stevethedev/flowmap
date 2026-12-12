@@ -1,14 +1,23 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act } from "react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PANEL } from "../model/panel";
 import { SidePanel } from "./SidePanel";
 
 afterEach(cleanup);
 
-function Harness(): React.JSX.Element {
-  const [width, setWidth] = useState(360);
+/** A window this wide, as a resize would make it. */
+function windowOf(width: number): void {
+  act(() => {
+    window.innerWidth = width;
+    window.dispatchEvent(new Event("resize"));
+  });
+}
+
+function Harness({ saved = 360 }: { saved?: number }): React.JSX.Element {
+  const [width, setWidth] = useState(saved);
   return (
     <SidePanel width={width} onWidth={setWidth}>
       <p>inside</p>
@@ -17,6 +26,11 @@ function Harness(): React.JSX.Element {
 }
 
 describe("SidePanel's separator", () => {
+  // A window wide enough for the widest panel, unless a test narrows it.
+  beforeEach(() => {
+    windowOf(1400);
+  });
+
   it("is a focusable separator that says the width and what it resizes", () => {
     render(<Harness />);
     const handle = screen.getByRole("separator", { name: "Resize the side panel" });
@@ -46,5 +60,23 @@ describe("SidePanel's separator", () => {
     fireEvent.pointerUp(handle, { pointerId: 1 });
     fireEvent.pointerMove(handle, { clientX: 0, pointerId: 1 });
     expect(handle.getAttribute("aria-valuenow")).toBe("400");
+  });
+
+  it("shows at most what leaves the canvas 400px, and says, moves and drags from that width", () => {
+    windowOf(720);
+    render(<Harness saved={640} />);
+    const handle = screen.getByRole("separator");
+    expect(handle.parentElement?.style.width).toBe("320px");
+    expect(handle.getAttribute("aria-valuenow")).toBe("320");
+    expect(handle.getAttribute("aria-valuemax")).toBe("320");
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(handle.getAttribute("aria-valuenow")).toBe(String(320 - PANEL.step));
+  });
+
+  it("comes back to its saved width when the window widens", () => {
+    windowOf(720);
+    render(<Harness saved={640} />);
+    windowOf(1400);
+    expect(screen.getByRole("separator").getAttribute("aria-valuenow")).toBe("640");
   });
 });

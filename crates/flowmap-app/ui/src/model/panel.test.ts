@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PANEL, clampWidth, readPanel, widthForDrag, widthForKey } from "./panel";
+import { PANEL, clampWidth, readPanel, shownWidth, widthForDrag, widthForKey } from "./panel";
 
 describe("the side panel's width", () => {
   it("stays between its narrowest and widest", () => {
@@ -39,5 +39,16 @@ describe("the side panel's saved state", () => {
     for (const bad of ["not json", "null", "[]", '"x"', '{"width":"wide","shown":"yes"}', '{"width":null}']) {
       expect(readPanel(bad)).toEqual({ width: PANEL.start, shown: true });
     }
+  });
+});
+
+describe("the side panel's width in this window", () => {
+  it("is the saved width where the window has room for it", () => {
+    expect(shownWidth(640, 1400)).toBe(640);
+  });
+
+  it("leaves the canvas 400px in a narrow window, but is never narrower than the panel's least", () => {
+    expect(shownWidth(640, 720)).toBe(320);
+    expect(shownWidth(360, 600)).toBe(PANEL.min);
   });
 });
