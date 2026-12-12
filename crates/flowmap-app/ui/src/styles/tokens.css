@@ -1,34 +1,60 @@
 /*
- * White, black, one signal red for the traced datum, one grey; the same at night.
- * Comparing commits adds green (new) and amber (changed). Text on a signal colour uses
- * --on-signal, which keeps AA contrast in both schemes.
+ * Three layers of colour (design: Visual design).
+ *   Kind:  teal processes, plum stores, indigo-slate actors; containers stay neutral.
+ *   State: blue for selection and a traced datum, red for problems only (gaps, errors, Stale),
+ *          green and amber when comparing commits.
+ *   Data:  plain ink.
+ * Each colour is set for light and dark on its own. tokens.test.ts holds the pairs the UI draws
+ * and fails when text drops under 4.5:1 or an edge or mark under 3:1, in either theme.
  */
 :root {
   color-scheme: light dark;
 
-  --bg: light-dark(#ffffff, #0e0e0e);
-  --ink: light-dark(#111111, #f2f2f2);
-  --mute: light-dark(#666666, #9a9a9a);
-  --line: light-dark(#d9d9d9, #2e2e2e);
-  --soft: light-dark(#f4f4f4, #1a1a1a);
-  --edge: light-dark(#7a7a7a, #777777);
-  --store: light-dark(#f1f1f1, #1d1d1d);
-  --red: light-dark(#e4002b, #ff4d6a);
+  /* Neutrals */
+  --bg: light-dark(#ffffff, #0f1115);
+  --ink: light-dark(#14171c, #eef0f3);
+  --mute: light-dark(#5c636e, #9aa1ac);
+  --soft: light-dark(#f3f4f6, #181b21);
+  --line: light-dark(#dfe2e6, #2a2f37); /* hairline rules between rows; decorative */
+  --edge: light-dark(#7c838e, #7f8794); /* exchange lines and field borders */
+
+  /* Kind */
+  --process: light-dark(#0f766e, #2fc4b2);
+  --process-tint: light-dark(#e7f3f1, #0f2a27);
+  --store: light-dark(#86367e, #d98ccf);
+  --store-tint: light-dark(#f7edf5, #2a1827);
+  --actor: light-dark(#3a4766, #8d9bc6);
+  --on-actor: light-dark(#ffffff, #0f1115);
+
+  /* State */
+  --select: light-dark(#1f5fcc, #6ea6ff);
+  --select-tint: light-dark(#e9f0fc, #15243b);
+  --red: light-dark(#c8102e, #ff6b80);
   --add: light-dark(#1a7f37, #3fb950);
   --amber: light-dark(#9a6700, #d29922);
-  --on-signal: light-dark(#ffffff, #0e0e0e);
+  --on-signal: light-dark(#ffffff, #0f1115); /* text on red, green or amber */
 
+  /* Type: system fonts; mono for data, sans for the rest. */
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
-  /* Type scale. The box and label sizes in layout.ts assume 12px monospace and 14px text. */
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-md: 13px;
-  --text-base: 14px;
-  --text-lg: 20px;
-  --text-xl: 22px;
-  --text-2xl: 24px;
+  /* Five sizes, each with its line. The box sizes in layout.ts assume 12px monospace annotations
+     and a 13px title; the card sizes in model/links.ts assume 11px monospace on 14px lines. */
+  --t-xs: 11px;
+  --lh-xs: 14px;
+  --t-sm: 12px;
+  --lh-sm: 16px;
+  --t-md: 13px;
+  --lh-md: 18px;
+  --t-lg: 15px;
+  --lh-lg: 20px;
+  --t-xl: 20px;
+  --lh-xl: 26px;
+
+  /* Three weights. */
+  --w-body: 400;
+  --w-title: 500;
+  --w-heading: 600;
 
   --radius-sm: 4px;
   --radius: 6px;

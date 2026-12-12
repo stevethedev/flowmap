@@ -12,7 +12,8 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
-  font: var(--text-base) / 1.45 var(--sans);
+  font: var(--t-md) / var(--lh-md) var(--sans);
+  font-weight: var(--w-body);
   overflow: hidden;
 }
 #root {
@@ -28,7 +29,7 @@ input {
 code,
 .ev {
   font-family: var(--mono);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
 }
 :where(button, select, input, a, [tabindex]):focus-visible {
   outline: var(--focus-ring);
@@ -55,7 +56,7 @@ code,
 }
 .act.small {
   padding: 2px 10px;
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
   margin-left: 8px;
 }
 .act[aria-pressed="true"] {
@@ -73,7 +74,7 @@ code,
 
 /* Text fields: one look for search, renaming and filtering. */
 .field {
-  font: var(--text-md) var(--mono);
+  font: var(--t-md) var(--mono);
   padding: 4px 6px;
   border: 1px solid var(--edge);
   border-radius: var(--radius-sm);
@@ -87,7 +88,7 @@ code,
 
 .error {
   color: var(--red);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
 }
 
 /* A failure before React draws, shown instead of a blank window (main.tsx). */
@@ -99,6 +100,6 @@ code,
   padding: 8px 16px;
   background: var(--red);
   color: var(--on-signal);
-  font: var(--text-sm) / 1.4 var(--mono);
+  font: var(--t-sm) / 1.4 var(--mono);
   white-space: pre-wrap;
 }

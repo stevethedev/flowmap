@@ -276,7 +276,7 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
      newer version is refused with a message to update Flowmap.
    - Change pulse: after a save, `changes` (`ui/src/layout.ts`) compares the old and new view: new boxes, boxes
      whose annotations or gaps changed, and exchanges that are new or carry other data (matched by what they say,
-     not their index). Those pulse red and fade over 3.5 s; with reduced motion they get a plain red outline.
+     not their index). Those get a blue halo that fades over 3.5 s; with reduced motion, a plain blue outline.
    - Outline (`ui/src/components/Outline.tsx`): the Diagram/Outline switch shows the same view as a WAI-ARIA tree for
      the keyboard and screen readers. Boxes nest as they do in the diagram (actors first), each followed by the
      exchanges it asks. Up/Down move, Right opens a box or steps in, Left closes it or steps out, Enter selects
@@ -330,5 +330,7 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
 
 - Test-first: a rule lands with its fixture passing and its line removed from `fixtures/PENDING`.
 - UI logic (anything outside a component's JSX, such as `layout.ts`) lands with a vitest test beside it (`*.test.ts`).
+- UI colours come only from `ui/src/styles/tokens.css` (kind, state, data; design: Visual design). A new pair of text
+  and background, or of a mark and the canvas, goes in `tokens.test.ts`, which checks contrast in both themes.
 - Goldens are canonical; `flowmap fmt-trace <file>` prints the canonical form.
 - Keep dependencies few; every new crate must pass `cargo deny check`.
