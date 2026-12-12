@@ -19,7 +19,7 @@ import { useSaveView } from "./hooks/useSaveView";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
-import { fromControl } from "./model/keys";
+import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { markOf, type Selection, type Trace } from "./model/selection";
@@ -363,7 +363,7 @@ function Workspace(): React.JSX.Element {
           ref={camera.stageRef}
           tabIndex={-1}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && sel?.kind === "box" && !fromControl(e.target)) {
+            if (e.key === "Enter" && sel?.kind === "box" && !keepsItsKeys(e.target)) {
               const b = boxOf.get(sel.id);
               if (b && b.children > 0) void toggle(b.id, !b.open);
             }

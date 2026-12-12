@@ -118,8 +118,8 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
     rows.map((r) => r.mark),
     tracing,
   );
-  // Selected by a click on a row or the line, or by React Flow from the keyboard (Enter on a focused line).
-  const selected = props.selected === true || rows.some((r) => r.selected);
+  // Selected by a click on a row or the line, or by Enter on the focused line (Canvas passes that on).
+  const selected = rows.some((r) => r.selected);
   // Before ELK has routed it (or when one end holds the other), a curve end to end.
   const [curve, mx, my] = getBezierPath(props);
   const path = route ? roundedPath(route.points) : curve;

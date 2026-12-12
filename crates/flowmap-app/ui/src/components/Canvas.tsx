@@ -1,4 +1,4 @@
-import { Background, BackgroundVariant, MiniMap, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
+import { Background, BackgroundVariant, EdgeChangeset, MiniMap, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
 import { useEffect, useRef, useState } from "react";
 import type { Placed, Route } from "../layout";
 import { groupBy } from "../model/boxes";
@@ -7,7 +7,7 @@ import { GLIDE_MS, motionMs, shouldGlide, type Arrow, type Shown } from "../mode
 import { showsMinimap } from "../model/zoom";
 import { FocusContext, useHoverFocus } from "../hooks/useHoverFocus";
 import { useZoomLevel } from "../hooks/useZoomLevel";
-import type { Selection } from "../model/selection";
+import { exchangePickedBy, type Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";
 import { BoxView, type BoxNode } from "./BoxView";
 import { LinkEdge, type LinkEdgeType } from "./LinkEdge";
@@ -164,7 +164,11 @@ export function Canvas({
         nodes={nodes}
         edges={edges}
         onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
+        onEdgesChange={(changes) => {
+          const picked = exchangePickedBy(changes, (line) => edges.find((e) => e.id === line)?.data?.link.exchanges[0]?.id);
+          if (picked !== null) onSelect({ kind: "exchange", id: picked });
+          onEdgesChange(new EdgeChangeset(changes.toArray().filter((c) => c.type !== "select")));
+        }}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         nodesDraggable={false}
