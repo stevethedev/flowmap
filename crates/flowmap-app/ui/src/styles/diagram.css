@@ -15,7 +15,8 @@ main {
   padding: 0 24px;
 }
 .empty h2 {
-  font-size: var(--text-2xl);
+  font-size: var(--t-xl);
+  line-height: var(--lh-xl);
   letter-spacing: -0.02em;
   margin: 0 0 8px;
 }
@@ -23,7 +24,7 @@ main {
 /* Data names, in boxes, labels and the side panel. */
 .set {
   font-family: var(--mono);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
   overflow-wrap: anywhere;
 }
 .datum,
@@ -39,11 +40,11 @@ main {
   text-decoration: underline;
 }
 .m-datum {
-  color: var(--red) !important;
-  font-weight: 700;
+  color: var(--select) !important;
+  font-weight: var(--w-title);
 }
 .m-path {
-  font-weight: 700;
+  font-weight: var(--w-heading);
 }
 .m-faded {
   opacity: 0.35;
@@ -69,7 +70,8 @@ main {
   background: var(--bg);
   color: var(--ink);
   border: 1.5px solid var(--ink);
-  font-size: var(--text-md);
+  font-size: var(--t-md);
+  line-height: var(--lh-md);
   overflow: hidden;
 }
 .box-head {
@@ -78,7 +80,7 @@ main {
   gap: 8px;
 }
 .box-label {
-  font-weight: 700;
+  font-weight: var(--w-title);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -86,45 +88,55 @@ main {
 }
 .box-sub {
   color: var(--mute);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
+  font-variant-numeric: tabular-nums;
 }
 .box-toggle {
   border: 1px solid var(--ink);
   background: var(--bg);
   border-radius: var(--radius-sm);
   padding: 0 6px;
-  font-size: var(--text-xs);
+  font-size: var(--t-xs);
   cursor: pointer;
   line-height: 18px;
 }
 .box .note {
   font-family: var(--mono);
-  font-size: var(--text-xs);
+  font-size: var(--t-sm);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .box .note b {
   font-family: var(--sans);
-  font-weight: 600;
+  font-weight: var(--w-title);
 }
 .k-actor {
-  background: var(--ink);
-  color: var(--bg);
+  background: var(--actor);
+  border-color: var(--actor);
+  color: var(--on-actor);
 }
 .k-actor .box-label {
-  color: var(--bg);
+  color: var(--on-actor);
+  font-weight: var(--w-heading);
+}
+.k-actor .box-toggle {
+  border-color: var(--on-actor);
+  background: transparent;
 }
 .k-function {
+  border-color: var(--process);
   border-radius: 12px;
 }
 .k-usecase {
+  border-color: var(--process);
   border-width: 2px;
   border-radius: 14px;
 }
 .k-store {
+  border-color: var(--store);
   border-right: 0;
-  background: var(--store);
+  background: var(--store-tint);
 }
 .box.is-open {
   background: transparent;
@@ -134,7 +146,7 @@ main {
   color: var(--mute);
 }
 .box.is-selected {
-  outline: 3px solid var(--ink);
+  outline: 3px solid var(--select);
   outline-offset: 2px;
 }
 .box.has-gap {
@@ -146,7 +158,7 @@ main {
 .gap-line {
   color: var(--red);
   font-family: var(--mono);
-  font-size: var(--text-xs);
+  font-size: var(--t-xs);
   overflow-wrap: anywhere;
 }
 .box .gap-line {
@@ -161,7 +173,7 @@ main {
   stroke-width: 1.4;
 }
 .xedge.m-datum {
-  stroke: var(--red) !important;
+  stroke: var(--select) !important;
   stroke-width: 2.4;
 }
 .xedge.m-path {
@@ -172,7 +184,7 @@ main {
   opacity: 0.25;
 }
 .xedge.is-selected {
-  stroke: var(--ink) !important;
+  stroke: var(--select) !important;
   stroke-width: 2.6;
 }
 /* An exchange in a branch the analysis could not decide (Rule 8.6). */
@@ -205,7 +217,7 @@ main {
   border-color: var(--ink);
 }
 .xcard.m-datum {
-  border-color: var(--red);
+  border-color: var(--select);
 }
 .xcard.m-faded {
   opacity: 0.3;
@@ -219,8 +231,8 @@ main {
   background: none;
   text-align: left;
   font-family: var(--mono);
-  font-size: var(--text-xs);
-  line-height: 14px;
+  font-size: var(--t-xs);
+  line-height: var(--lh-xs);
   color: var(--ink);
   cursor: pointer;
 }
@@ -240,27 +252,24 @@ main {
   outline-offset: -2px;
 }
 .xrow.m-datum {
-  color: var(--red);
-}
-.xrow.m-path {
-  font-weight: 700;
+  color: var(--select);
 }
 .xrow.m-faded {
   opacity: 0.45;
 }
 .xrow.is-selected {
-  box-shadow: inset 3px 0 0 var(--ink);
-  background: var(--soft);
+  box-shadow: inset 3px 0 0 var(--select);
+  background: var(--select-tint);
 }
 .xrow .when {
   color: var(--mute);
   font-style: italic;
 }
 
-/* After a save, what changed pulses red and fades (design: Live updates). */
+/* After a save, what changed gets a blue halo that fades (design: Live updates). */
 @keyframes pulse-box {
   from {
-    box-shadow: 0 0 0 4px var(--red);
+    box-shadow: 0 0 0 4px var(--select);
   }
   to {
     box-shadow: 0 0 0 0 transparent;
@@ -268,7 +277,7 @@ main {
 }
 @keyframes pulse-line {
   from {
-    stroke: var(--red);
+    stroke: var(--select);
     stroke-width: 3px;
   }
   to {
@@ -278,7 +287,7 @@ main {
 }
 @keyframes pulse-label {
   from {
-    outline: 2px solid var(--red);
+    outline: 2px solid var(--select);
   }
   to {
     outline: 2px solid transparent;
@@ -299,7 +308,7 @@ main {
   .xedge.is-changed,
   .xrow.is-changed {
     animation: none;
-    outline: 2px solid var(--red);
+    outline: 2px solid var(--select);
   }
 }
 
@@ -309,9 +318,10 @@ main {
   margin-left: 6px;
   padding: 0 5px;
   border-radius: var(--radius-sm);
-  font-size: var(--text-xs);
-  font-weight: 700;
+  font-size: var(--t-xs);
+  font-weight: var(--w-title);
   font-family: var(--sans);
+  font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
   color: var(--on-signal);
   background: var(--add);
@@ -345,7 +355,7 @@ main {
 .xrow .since-was {
   display: block;
   color: var(--mute);
-  font-size: var(--text-xs);
+  font-size: var(--t-xs);
   text-decoration: line-through;
 }
 .xrow .since-badge {
@@ -376,11 +386,11 @@ main {
   outline-offset: -2px;
 }
 .outline li.sel {
-  background: var(--soft);
+  background: var(--select-tint);
 }
 .outline li.o-exchange {
   font-family: var(--mono);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
   color: var(--ink);
 }
 .outline .twist {
@@ -390,5 +400,5 @@ main {
 }
 .outline .kind {
   color: var(--mute);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
 }

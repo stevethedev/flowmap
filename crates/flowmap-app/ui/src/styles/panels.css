@@ -1,28 +1,30 @@
 /* The side panel: the inspector, and the Find use cases and Diagnostics panels. */
 aside {
   border-left: 1px solid var(--line);
+  font-size: var(--t-sm);
+  line-height: var(--lh-sm);
   overflow: auto;
   padding: 16px 18px 28px;
 }
 aside h2 {
   margin: 0 0 4px;
-  font-size: var(--text-lg);
-  line-height: 1.15;
+  font-size: var(--t-lg);
+  line-height: var(--lh-lg);
   letter-spacing: -0.02em;
-  font-weight: 800;
+  font-weight: var(--w-heading);
   overflow-wrap: anywhere;
 }
 aside h3 {
   margin: 18px 0 6px;
-  font-size: var(--text-md);
-  font-weight: 700;
+  font-size: var(--t-md);
+  font-weight: var(--w-title);
 }
 aside p {
   margin: 6px 0;
 }
 .kind {
   color: var(--mute);
-  font-size: var(--text-md);
+  font-size: var(--t-md);
 }
 
 /* Annotations and lists of exchanges. */
@@ -48,7 +50,7 @@ aside p {
   padding: 6px 10px;
   cursor: pointer;
   font-family: var(--mono);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
 }
 .list button:hover {
   border-color: var(--ink);
@@ -56,13 +58,13 @@ aside p {
 .list button small {
   display: block;
   color: var(--mute);
-  font-size: var(--text-xs);
+  font-size: var(--t-xs);
   overflow-wrap: anywhere;
 }
 
 /* Tracing a datum, and renaming it (Rule 2.11). */
 .tracing {
-  border: 1.5px solid var(--red);
+  border: 1.5px solid var(--select);
   border-radius: var(--radius-lg);
   padding: 4px 12px 8px;
   margin-bottom: 16px;
@@ -76,7 +78,7 @@ aside p {
   margin: 8px 0 12px;
 }
 .rename label {
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
   color: var(--mute);
 }
 .rename .row {
@@ -106,7 +108,7 @@ aside p {
   flex-wrap: wrap;
   gap: 4px 12px;
   font-family: var(--mono);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
 }
 .code-places small {
   color: var(--mute);
@@ -115,13 +117,13 @@ aside p {
   display: block;
   margin-top: 6px;
   color: var(--mute);
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
 }
 
 /* Finding use cases (Rule 6.13). */
 .suggest label.filter {
   display: block;
-  font-size: var(--text-sm);
+  font-size: var(--t-sm);
   color: var(--mute);
   margin-top: 8px;
 }
@@ -132,7 +134,7 @@ aside p {
 }
 .suggest h3 small {
   color: var(--mute);
-  font-weight: normal;
+  font-weight: var(--w-body);
 }
 .suggestions {
   list-style: none;
@@ -152,13 +154,13 @@ aside p {
   min-width: 0;
 }
 .suggestions .what strong {
-  font-weight: 600;
-  font-size: var(--text-md);
+  font-weight: var(--w-title);
+  font-size: var(--t-md);
   overflow-wrap: anywhere;
 }
 .suggestions .what small {
   color: var(--mute);
-  font: var(--text-xs) var(--mono);
+  font: var(--t-xs) var(--mono);
   overflow-wrap: anywhere;
 }
 .suggestions .act.small {
@@ -180,7 +182,7 @@ aside p {
 }
 .stages {
   border-collapse: collapse;
-  font-size: var(--text-md);
+  font-size: var(--t-md);
 }
 .stages td {
   padding: 1px 12px 1px 0;
