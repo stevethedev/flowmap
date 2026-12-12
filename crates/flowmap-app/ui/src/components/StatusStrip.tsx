@@ -9,11 +9,11 @@ export function StatusStrip({ status, stale, onStale }: { status: Status; stale:
   return (
     <div className="status-strip">
       {status.tone === "error" ? (
-        <span className="status is-error" role="alert">
+        <span className="status is-error" role="alert" title={status.text}>
           {status.text}
         </span>
       ) : (
-        <span className="status" role="status">
+        <span className="status" role="status" title={status.text}>
           {status.text}
         </span>
       )}

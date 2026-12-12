@@ -1,7 +1,8 @@
 /* The one toolbar (TopBar), the status strip on the canvas, and the side panel's crumbs. */
 .top {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(200px, 420px) minmax(0, 1fr);
+  /* The actions keep their own width; the project and use case give way first. */
+  grid-template-columns: minmax(120px, 1fr) minmax(160px, 420px) auto;
   align-items: center;
   gap: 16px;
   height: 48px;
@@ -18,8 +19,10 @@
 .top-start {
   white-space: nowrap;
 }
+/* The actions keep their size; the search and the project give way. */
 .top-end {
   justify-content: flex-end;
+  min-width: max-content;
 }
 h1 {
   margin: 0 4px 0 0;
@@ -171,6 +174,16 @@ h1 {
 .top select.since-pick {
   max-width: 150px;
   font-size: var(--t-sm);
+}
+/* A narrow window: closer groups, and a narrower compare picker, before the actions would overflow. */
+@media (max-width: 900px) {
+  .top {
+    grid-template-columns: minmax(88px, 1fr) minmax(120px, 420px) auto;
+    gap: 8px;
+  }
+  .top select.since-pick {
+    max-width: 96px;
+  }
 }
 
 /* Search (design: Search). */

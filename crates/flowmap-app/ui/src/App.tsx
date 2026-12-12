@@ -53,10 +53,15 @@ function Workspace(): React.JSX.Element {
   const [mode, setMode] = useState<Mode>("diagram");
   const side = usePanel();
   const { show: showSide } = side;
-  // Find use cases and Diagnostics bring the side panel back when it is hidden.
-  useEffect(() => {
-    if (panel !== "inspector") showSide();
-  }, [panel, showSide]);
+  // Find use cases, Diagnostics and Stale bring the side panel back when it is hidden, even when
+  // their panel is already the chosen one (so setting it again changes nothing).
+  const openPanel = useCallback(
+    (p: Panel): void => {
+      setPanel(p);
+      showSide();
+    },
+    [showSide],
+  );
   const { changed, pulse } = useChangePulse();
   const camera = useCamera(view, placed);
   const { frameNext, frameNow, restoreNext } = camera;
@@ -298,7 +303,7 @@ function Workspace(): React.JSX.Element {
   };
 
   const findUseCases = useCallback(async () => {
-    setPanel("suggest");
+    openPanel("suggest");
     setSuggested(null);
     try {
       setSuggested(await backend.suggestUseCases());
@@ -306,7 +311,7 @@ function Workspace(): React.JSX.Element {
       setPanel("inspector");
       fail(e);
     }
-  }, [fail]);
+  }, [fail, openPanel]);
   const addUseCase = useCallback(
     async (id: string) => {
       try {
@@ -339,7 +344,7 @@ function Workspace(): React.JSX.Element {
         comparing={view && !inSystem ? comparing : null}
         diagnostics={diag ? { shown: panel === "diagnostics", gaps: view?.gaps.length ?? 0 } : null}
         onDiagnostics={() => {
-          setPanel((p) => (p === "diagnostics" && side.panel.shown ? "inspector" : "diagnostics"));
+          openPanel(panel === "diagnostics" && side.panel.shown ? "inspector" : "diagnostics");
         }}
         sideShown={side.panel.shown}
         onSide={side.toggleShown}
@@ -378,7 +383,7 @@ function Workspace(): React.JSX.Element {
             status={status}
             stale={stale}
             onStale={() => {
-              setPanel("diagnostics");
+              openPanel("diagnostics");
             }}
           />
         </div>
