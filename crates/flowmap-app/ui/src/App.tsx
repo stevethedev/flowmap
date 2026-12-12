@@ -168,6 +168,8 @@ function Workspace(): React.JSX.Element {
     version: updateSettings.version,
     autoCheck: updateSettings.auto_check,
     onCheck: (): void => {
+      // The hook drops a check during an install; one counted here would report a later, automatic one.
+      if (updates.state.status === "installing") return;
       askedUpdate.current = true;
       updates.check();
     },
