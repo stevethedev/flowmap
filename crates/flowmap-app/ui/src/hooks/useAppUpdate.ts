@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { Status } from "../components/StatusStrip";
 import type { UpdateOffer } from "../types";
 
 export type UpdateState =
@@ -29,6 +30,31 @@ export interface AppUpdate {
   readonly check: () => void;
   /** Downloads and installs the update on offer, then restarts. */
   readonly install: () => void;
+}
+
+/** What a check someone asked for has to say; `done` once the check has answered. */
+export interface CheckReport {
+  readonly status: Status;
+  readonly done: boolean;
+}
+
+/**
+ * What the status strip says about a check someone asked for, at `state`. Null when there is nothing
+ * to say (an install's own state is the banner's).
+ */
+export function checkReport(state: UpdateState, version: string): CheckReport | null {
+  switch (state.status) {
+    case "checking":
+      return { status: { text: "Checking for updates…", tone: "info" }, done: false };
+    case "current":
+      return { status: { text: `Flowmap ${version} is the newest version`, tone: "info" }, done: true };
+    case "available":
+      return { status: { text: `Flowmap ${state.update.version} is available`, tone: "info" }, done: true };
+    case "failed":
+      return state.update ? null : { status: { text: state.message, tone: "error" }, done: true };
+    default:
+      return null;
+  }
 }
 
 /** What went wrong, in words. */

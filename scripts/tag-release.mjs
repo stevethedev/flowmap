@@ -1,11 +1,9 @@
 #!/usr/bin/env node
-// Run as changesets/action's `publish` step: by the time this executes,
-// the "Version Packages" PR (produced by `npm run release:version`, see
-// package.json) has already been merged to main, so package.json's
-// version is the new, released one. There's no npm package to publish —
-// instead, tag that commit. Pushing the tag triggers
-// .github/workflows/release.yml, which builds and uploads the
-// cross-platform artifacts.
+// Run as changesets/action's `publish` step, once the "Version Packages" pull request (`npm run release:version`)
+// is merged, so package.json's version is the one to release. There's no npm package to publish: it tags that
+// commit and dispatches .github/workflows/release.yml on the tag, which builds and uploads the installers. A push
+// by the job's own token starts no workflow, so the dispatch is what starts the build. A re-run whose tag exists
+// but never got a release.yml run (the dispatch failed after the push) dispatches again.
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";

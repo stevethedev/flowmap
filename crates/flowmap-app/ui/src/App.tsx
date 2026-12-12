@@ -12,7 +12,7 @@ import { SidePanel } from "./components/SidePanel";
 import { StatusStrip, type Status } from "./components/StatusStrip";
 import { SYSTEM_CASE, TopBar, type Mode, type UpdateItems } from "./components/TopBar";
 import { UpdateBanner } from "./components/UpdateBanner";
-import { useAppUpdate, type UpdateApi, type UpdateState } from "./hooks/useAppUpdate";
+import { checkReport, useAppUpdate, type UpdateApi } from "./hooks/useAppUpdate";
 import { useCamera } from "./hooks/useCamera";
 import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
@@ -33,25 +33,6 @@ type Panel = "inspector" | "suggest" | "diagnostics";
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
-
-/**
- * What the status strip says about a check someone asked for, at `state`; `done` once the check has
- * answered. Null when there is nothing to say (an install's own state is the banner's).
- */
-export function checkReport(state: UpdateState, version: string): { readonly status: Status; readonly done: boolean } | null {
-  switch (state.status) {
-    case "checking":
-      return { status: { text: "Checking for updates…", tone: "info" }, done: false };
-    case "current":
-      return { status: { text: `Flowmap ${version} is the newest version`, tone: "info" }, done: true };
-    case "available":
-      return { status: { text: `Flowmap ${state.update.version} is available`, tone: "info" }, done: true };
-    case "failed":
-      return state.update ? null : { status: { text: state.message, tone: "error" }, done: true };
-    default:
-      return null;
-  }
-}
 
 /** Where the update checks and installs go. */
 const UPDATE_API: UpdateApi = { check: backend.checkUpdate, install: backend.installUpdate };
