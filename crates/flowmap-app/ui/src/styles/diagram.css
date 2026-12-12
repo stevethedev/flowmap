@@ -499,9 +499,10 @@ main {
 .xrow .when .icon,
 .xcount,
 .gap-mark {
+  /* Shown at once, so what a level shows can take the focus and clicks while it fades in. */
   transition:
     opacity var(--level-fade),
-    visibility var(--level-fade);
+    visibility 0s;
 }
 .lvl-overview .box-rows,
 .lvl-overview .xrow,
@@ -512,6 +513,10 @@ main {
 .lvl-overview .xrow .when .icon {
   opacity: 0;
   visibility: hidden;
+  /* Hidden once it has faded out. */
+  transition:
+    opacity var(--level-fade),
+    visibility 0s var(--level-fade);
 }
 /* Reading drops the keywords and their spaces: the data close up inside the card's fixed size. */
 .lvl-reading .xrow .kw {
@@ -526,6 +531,8 @@ main {
    whole width cardSize gave it, and at Reading the icon shows in the text's place. */
 .xrow .when {
   position: relative;
+  /* Positioned, so above the row's button: a click on the condition is the row's. */
+  pointer-events: none;
 }
 .xrow .when .icon {
   position: absolute;

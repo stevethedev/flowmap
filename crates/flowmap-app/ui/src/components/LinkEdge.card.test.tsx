@@ -81,6 +81,65 @@ describe("a line's card at Overview", () => {
     expect(onLine).not.toHaveBeenCalled();
   });
 
+  it("gives the focus to the first row once the pill's pick shows it", async () => {
+    const onPick = vi.fn<(id: number) => void>();
+    // In a div, not an svg: jsdom makes the card's buttons SVG elements there, which take no focus.
+    const card = (selectedExchange: number | null): React.JSX.Element => (
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange })}>
+          <div>
+            <LinkEdge {...edge} data={{ link, route: undefined, onPick }} />
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>
+    );
+    const { container, rerender } = render(card(null));
+    await userEvent.click(screen.getByRole("button", { name: "1 exchange, select" }));
+    rerender(card(1));
+    expect(document.activeElement).toBe(container.querySelector(".xrow-pick"));
+  });
+
+  it("keeps Enter and Space on its buttons from the line, which would select its first exchange first", async () => {
+    const onLineKey = vi.fn<() => void>();
+    render(
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange: null })}>
+          <div onKeyDown={onLineKey}>
+            <LinkEdge {...edge} />
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>,
+    );
+    screen.getByRole("button", { name: "1 exchange, select" }).focus();
+    await userEvent.keyboard("{Enter}");
+    await userEvent.keyboard(" ");
+    expect(onLineKey).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Escape}");
+    expect(onLineKey).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the focus alone when the line is selected some other way", () => {
+    const { rerender } = render(
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange: null })}>
+          <div>
+            <LinkEdge {...edge} />
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>,
+    );
+    rerender(
+      <ReactFlowProvider>
+        <UiContext.Provider value={fakeUi({ selectedExchange: 1 })}>
+          <div>
+            <LinkEdge {...edge} />
+          </div>
+        </UiContext.Provider>
+      </ReactFlowProvider>,
+    );
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("draws the line selected with its card", () => {
     expect(drawn(1).querySelector("path.xedge")?.classList.contains("is-selected")).toBe(true);
   });
