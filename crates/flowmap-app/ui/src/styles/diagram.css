@@ -416,10 +416,6 @@ main {
   border-radius: 3px;
   background: var(--soft);
 }
-.xrow .datum:hover {
-  text-decoration: none;
-  background: var(--select-tint);
-}
 .xrow .kw {
   color: var(--mute);
 }
@@ -431,6 +427,11 @@ main {
 }
 .xrow:hover .datum {
   background: var(--bg);
+}
+/* After the row's hover, which a chip's hover always comes with; a datum shown as text does not light. */
+.xrow button.datum:hover {
+  text-decoration: none;
+  background: var(--select-tint);
 }
 .xrow.m-datum {
   color: var(--select);
