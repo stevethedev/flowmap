@@ -64,12 +64,13 @@ describe("a line's card at Overview", () => {
     expect(cardOf(1).classList.contains("lvl-detail")).toBe(true);
   });
 
-  it("lets the count pill select the line's first exchange, as a button", async () => {
+  it("lets the count pill select the line's first exchange, as a button, and keeps the click from the line", async () => {
     const onPick = vi.fn<(id: number) => void>();
+    const onLine = vi.fn<() => void>();
     render(
       <ReactFlowProvider>
         <UiContext.Provider value={fakeUi({ selectedExchange: null })}>
-          <svg>
+          <svg onClick={onLine}>
             <LinkEdge {...edge} data={{ link, route: undefined, onPick }} />
           </svg>
         </UiContext.Provider>
@@ -77,6 +78,7 @@ describe("a line's card at Overview", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "1 exchange, select" }));
     expect(onPick).toHaveBeenCalledExactlyOnceWith(1);
+    expect(onLine).not.toHaveBeenCalled();
   });
 
   it("draws the line selected with its card", () => {
