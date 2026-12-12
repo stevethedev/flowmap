@@ -36,7 +36,7 @@ describe("a line's card at Overview", () => {
     data: { link, route: undefined, onPick: vi.fn<(id: number) => void>() },
   });
 
-  function cardOf(selected: boolean): Element {
+  function drawn(selected: boolean): HTMLElement {
     const { container } = render(
       <ReactFlowProvider>
         <UiContext.Provider value={fakeUi()}>
@@ -46,7 +46,11 @@ describe("a line's card at Overview", () => {
         </UiContext.Provider>
       </ReactFlowProvider>,
     );
-    const card = container.querySelector(".xcard");
+    return container;
+  }
+
+  function cardOf(selected: boolean): Element {
+    const card = drawn(selected).querySelector(".xcard");
     if (!card) throw new Error("no card drawn");
     return card;
   }
@@ -57,5 +61,9 @@ describe("a line's card at Overview", () => {
 
   it("shows Detail when the line is selected from the keyboard, which React Flow does without a click", () => {
     expect(cardOf(true).classList.contains("lvl-detail")).toBe(true);
+  });
+
+  it("draws the line selected too when React Flow selects it", () => {
+    expect(drawn(true).querySelector("path.xedge")?.classList.contains("is-selected")).toBe(true);
   });
 });
