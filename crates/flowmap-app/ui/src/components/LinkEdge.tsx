@@ -160,9 +160,18 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
           {rows.map((r) => (
             <Row key={r.x.id} {...r} commit={ui.since?.commit.short} onPick={onPick} />
           ))}
-          <span className="xcount" aria-hidden="true">
+          {/* At Overview the rows are hidden: the pill stands for them and selects the first. */}
+          <button
+            type="button"
+            className="xcount"
+            aria-label={`${String(rows.length)} ${rows.length === 1 ? "exchange" : "exchanges"}, select`}
+            onClick={() => {
+              const first = rows.at(0);
+              if (first) onPick(first.x.id);
+            }}
+          >
             {rows.length}
-          </span>
+          </button>
         </div>
       </EdgeLabelRenderer>
     </>

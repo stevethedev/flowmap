@@ -109,6 +109,12 @@ describe("TopBar's use-case picker", () => {
     expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["System: all use cases", "Pay", "Refund"]);
     expect(screen.getByRole("button", { name: "Export" }).getAttribute("aria-haspopup")).toBe("menu");
   });
+
+  it("names the project on the picker too, since a narrow window shows only the picker", () => {
+    const { picker } = setup();
+    expect(picker.title).toBe("shop");
+    expect(screen.getByRole("heading", { name: "Flowmap" })).toBeTruthy();
+  });
 });
 
 describe("TopBar's other controls", () => {

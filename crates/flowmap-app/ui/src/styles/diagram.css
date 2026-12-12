@@ -423,10 +423,6 @@ main {
   border-radius: 3px;
   background: var(--soft);
 }
-.xrow .datum:hover {
-  text-decoration: none;
-  background: var(--select-tint);
-}
 .xrow .kw {
   color: var(--mute);
 }
@@ -438,6 +434,11 @@ main {
 }
 .xrow:hover .datum {
   background: var(--bg);
+}
+/* After the row's hover, which a chip's hover always comes with; a datum shown as text does not light. */
+.xrow button.datum:hover {
+  text-decoration: none;
+  background: var(--select-tint);
 }
 .xrow.m-datum {
   color: var(--select);
@@ -621,10 +622,18 @@ main {
   font-weight: var(--w-title);
   font-variant-numeric: tabular-nums;
   text-align: center;
-  pointer-events: none;
+  font-family: inherit;
+  cursor: pointer;
   transform: translate(-50%, -50%) scale(calc(1 / var(--zoom)));
 }
-/* A closed box with gaps, at Overview: a red corner, since its gap lines are hidden. */
+.xcount:hover {
+  border-color: var(--ink);
+}
+/*
+ * A closed box with gaps, at Overview: a red corner, since its gap lines are hidden. A band of the
+ * canvas along its edge keeps the red against the canvas (tokens.test.ts: red on bg), whatever the
+ * box's kind fill.
+ */
 .gap-mark {
   position: absolute;
   z-index: 3;
@@ -634,7 +643,12 @@ main {
   height: calc(14px / var(--zoom));
   max-width: 40%;
   max-height: 40%;
-  background: var(--red);
+  background: linear-gradient(
+    to bottom left,
+    var(--red) calc(50% - 2px / var(--zoom)),
+    var(--bg) calc(50% - 2px / var(--zoom)) 50%,
+    transparent 50%
+  );
   clip-path: polygon(0 0, 100% 0, 100% 100%);
   pointer-events: none;
 }

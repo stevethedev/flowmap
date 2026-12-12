@@ -78,3 +78,17 @@ describe("a box while a datum is traced", () => {
     expect(el.classList.contains("is-faded")).toBe(true);
   });
 });
+
+describe("a closed box's gap corner at Overview", () => {
+  it("says how many gaps it marks, since its gap lines are hidden", () => {
+    const el = renderBox(box("f"), null, { gapsOf: new Map([["f", ["x is never made", "y is never made"]]]) });
+    const mark = el.querySelector(".gap-mark");
+    expect(mark?.getAttribute("aria-hidden")).toBeNull();
+    expect(mark?.textContent).toBe("2 gaps");
+  });
+
+  it("names a single gap in the singular", () => {
+    const el = renderBox(box("f"), null, { gapsOf: new Map([["f", ["x is never made"]]]) });
+    expect(el.querySelector(".gap-mark")?.textContent).toBe("1 gap");
+  });
+});
