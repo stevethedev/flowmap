@@ -255,6 +255,7 @@ function Workspace(): React.JSX.Element {
     return {
       ...boxFacts(view),
       trace,
+      canTrace: !inSystem,
       mark: (d) => markOf(trace, d),
       pickDatum,
       toggle,
@@ -266,7 +267,7 @@ function Workspace(): React.JSX.Element {
       since: comparing.since,
       open,
     };
-  }, [view, trace, pickDatum, toggle, changed, rename, sel, comparing.since, open]);
+  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {

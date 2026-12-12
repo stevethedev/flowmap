@@ -332,5 +332,6 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
 - UI logic (anything outside a component's JSX, such as `layout.ts`) lands with a vitest test beside it (`*.test.ts`).
 - UI colours come only from `ui/src/styles/tokens.css` (kind, state, data; design: Visual design). A new pair of text
   and background, or of a mark and the canvas, goes in `tokens.test.ts`, which checks contrast in both themes.
+  The SVG export draws in the light theme from its own copy (`export.rs`, `mod ink`); the same test checks the copy.
 - Goldens are canonical; `flowmap fmt-trace <file>` prints the canonical form.
 - Keep dependencies few; every new crate must pass `cargo deny check`.

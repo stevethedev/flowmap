@@ -40,16 +40,31 @@ export const CARD = {
   /** A row's padding: left and right, and top and bottom together. */
   padX: 6,
   padY: 6,
+  /** The mark at a row's left, dashed when the exchange is conditional. */
+  mark: 2,
+  /** What a datum's chip adds to its text: 2px each side. */
+  chip: 4,
   /** The border round the card. */
   border: 1,
   maxW: 300,
 } as const;
 
+/** How many chips a set draws: one per datum shown (`fmtSet` shows three), none for ∅. */
+const chipsOf = (items: readonly string[]): number => Math.min(items.length, 3);
+
+/** How wide each line of an exchange's row draws: its text, and its data's chips. */
+function lineWidths(x: Exchange): number[] {
+  const [given, got, when] = rowLines(x);
+  const at = (text: string | undefined, chips: number): number => (text ?? "").length * CARD.char + chips * CARD.chip;
+  const widths = [at(given, chipsOf(x.given)), at(got, chipsOf(x.got))];
+  return when ? [...widths, at(when, 0)] : widths;
+}
+
 /** How big a link's card draws: one row per exchange, rows separated by a 1px rule. */
 export function cardSize(link: Link): { w: number; h: number } {
-  const rows = link.exchanges.map(rowLines);
-  const chars = Math.max(...rows.flat().map((l) => l.length));
-  const w = Math.min(CARD.maxW, Math.ceil(chars * CARD.char) + 2 * CARD.padX + 2 * CARD.border);
+  const rows = link.exchanges.map(lineWidths);
+  const inner = Math.ceil(Math.max(...rows.flat()));
+  const w = Math.min(CARD.maxW, inner + CARD.mark + 2 * CARD.padX + 2 * CARD.border);
   const h = rows.reduce((sum, lines) => sum + lines.length * CARD.line + CARD.padY, 0) + (rows.length - 1) + 2 * CARD.border;
   return { w, h };
 }
