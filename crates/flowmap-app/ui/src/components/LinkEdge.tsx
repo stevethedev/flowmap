@@ -149,7 +149,7 @@ export const LinkEdge = memo(function LinkEdge(props: EdgeProps<LinkEdgeType>): 
           onKeyDown={(e) => {
             // The card is a portal inside the line: Enter or Space on one of its buttons would also
             // reach the line, which selects its first exchange before the button's own click.
-            if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+            if ((e.key === "Enter" || e.key === " ") && e.target instanceof HTMLButtonElement) e.stopPropagation();
           }}
         >
           {rows.map((r) => (
