@@ -466,7 +466,6 @@ main {
   vertical-align: 1px;
 }
 .since-changed .since-badge,
-.since-inside > .box-head .since-badge,
 .since-badge.inside {
   background: var(--amber);
 }
