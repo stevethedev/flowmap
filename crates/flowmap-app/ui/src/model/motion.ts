@@ -41,14 +41,21 @@ export function focusOf(view: Pick<View, "boxes" | "exchanges">, hovered: string
   return { boxes, links };
 }
 
+/** What a layout showed: its use case, and each box shown with whether it is open. */
+export interface Shown {
+  readonly scope: string;
+  readonly boxes: ReadonlyMap<string, boolean>;
+}
+
 /**
- * Glide only when a box shown before and after opened or closed. Not on a first layout, a save that
- * keeps the boxes, or a use case that shares some of them: those snap, so their lines never hide.
- * Each map holds the boxes shown and whether each is open.
+ * Glide only when, in one use case, a box shown before and after opened or closed. Not on a first
+ * layout, a save that keeps the boxes, or another use case, even one sharing some of them: those
+ * snap, so their lines never hide.
  */
-export function shouldGlide(before: ReadonlyMap<string, boolean>, after: ReadonlyMap<string, boolean>): boolean {
-  return [...after].some(([id, open]) => {
-    const was = before.get(id);
+export function shouldGlide(before: Shown, after: Shown): boolean {
+  if (before.scope !== after.scope) return false;
+  return [...after.boxes].some(([id, open]) => {
+    const was = before.boxes.get(id);
     return was !== undefined && was !== open;
   });
 }

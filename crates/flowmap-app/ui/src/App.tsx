@@ -369,7 +369,7 @@ function Workspace(): React.JSX.Element {
           {view && mode === "outline" ? (
             <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggle(id, o)} />
           ) : view ? (
-            <Canvas view={view} placed={placed} routes={routes} onSelect={setSel} onMoveEnd={saveSoon} />
+            <Canvas view={view} scope={useCase} placed={placed} routes={routes} onSelect={setSel} onMoveEnd={saveSoon} />
           ) : (
             <EmptyState
               opened={project !== null}

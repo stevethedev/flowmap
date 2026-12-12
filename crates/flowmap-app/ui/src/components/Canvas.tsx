@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Placed, Route } from "../layout";
 import { groupBy } from "../model/boxes";
 import { linksOf } from "../model/links";
-import { GLIDE_MS, motionMs, shouldGlide, type Arrow } from "../model/motion";
+import { GLIDE_MS, motionMs, shouldGlide, type Arrow, type Shown } from "../model/motion";
 import { showsMinimap } from "../model/zoom";
 import { FocusContext, useHoverFocus } from "../hooks/useHoverFocus";
 import { useZoomLevel } from "../hooks/useZoomLevel";
@@ -85,12 +85,15 @@ function OverviewMap({ boxes }: { boxes: number }): React.JSX.Element | null {
 /** The diagram: React Flow owns the node and edge state (it measures them); a layout replaces them. */
 export function Canvas({
   view,
+  scope,
   placed,
   routes,
   onSelect,
   onMoveEnd,
 }: {
   view: View;
+  /** The use case shown: a new one snaps rather than glides. */
+  scope: string;
   placed: ReadonlyMap<string, Placed>;
   /** By link key, from the same layout as `placed`. */
   routes: ReadonlyMap<string, Route>;
@@ -106,9 +109,17 @@ export function Canvas({
   const hover = useHoverFocus(view);
   // Opening or closing a box glides the boxes; the lines wait, hidden, and fade back in.
   const [gliding, setGliding] = useState(false);
-  const shown = useRef<ReadonlyMap<string, boolean>>(new Map());
+  const shown = useRef<Shown>({ scope, boxes: new Map() });
+  // The use case changes before its view arrives: the glide reads it when the view does.
+  const scopeNow = useRef(scope);
   useEffect(() => {
-    const now = new Map(view.boxes.filter((b) => placed.has(b.id)).map((b) => [b.id, b.open]));
+    scopeNow.current = scope;
+  }, [scope]);
+  useEffect(() => {
+    const now: Shown = {
+      scope: scopeNow.current,
+      boxes: new Map(view.boxes.filter((b) => placed.has(b.id)).map((b) => [b.id, b.open])),
+    };
     const glide = shouldGlide(shown.current, now) && motionMs(GLIDE_MS) > 0;
     shown.current = now;
     setGliding(glide);

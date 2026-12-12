@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { linkKey } from "./links";
-import { GLIDE_MS, focusOf, lineState, motionMs, reducedMotion, shouldGlide } from "./motion";
+import { GLIDE_MS, focusOf, lineState, motionMs, reducedMotion, shouldGlide, type Shown } from "./motion";
 import { box, exchange, view } from "./test-data";
 
 // src holds a.ts (pay, refund) and b.ts (save); User asks pay; pay asks save; refund asks nothing.
@@ -44,8 +44,9 @@ describe("hover focus: what stays when a box is hovered", () => {
 });
 
 describe("the glide", () => {
-  // Each box shown, and whether it is open.
-  const shown = (...boxes: [string, boolean][]): ReadonlyMap<string, boolean> => new Map(boxes);
+  // Each box shown in use case "c", and whether it is open.
+  const shownIn = (scope: string, ...boxes: [string, boolean][]): Shown => ({ scope, boxes: new Map(boxes) });
+  const shown = (...boxes: [string, boolean][]): Shown => shownIn("c", ...boxes);
 
   it("glides when a box shown before and after opens or closes", () => {
     expect(shouldGlide(shown(["a", false], ["c", false]), shown(["a", false], ["c", true], ["c1", false]))).toBe(true);
@@ -55,6 +56,11 @@ describe("the glide", () => {
   it("does not glide on the first layout, or into another use case", () => {
     expect(shouldGlide(shown(), shown(["a", false]))).toBe(false);
     expect(shouldGlide(shown(["a", false]), shown(["x", false], ["y", false]))).toBe(false);
+  });
+
+  it("does not glide into another use case that shows a shared box open where this one had it closed", () => {
+    // Canvas stays mounted across use cases; their saved cameras snap, and so do the boxes.
+    expect(shouldGlide(shownIn("one", ["src", false]), shownIn("two", ["src", true], ["src/a.ts", false]))).toBe(false);
   });
 
   it("does not glide when a save or a use case keeps the same boxes without opening or closing one", () => {

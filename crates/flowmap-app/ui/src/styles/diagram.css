@@ -310,6 +310,13 @@ main {
   stroke: var(--edge) !important;
   stroke-width: 1.4;
 }
+/* Against an earlier commit, like its arrowhead; the trace, selection and hover below still win. */
+.xedge.since-added {
+  stroke: var(--add) !important;
+}
+.xedge.since-changed {
+  stroke: var(--amber) !important;
+}
 .xedge.m-datum {
   stroke: var(--select) !important;
   stroke-width: 2.4;
@@ -675,6 +682,10 @@ main {
     stroke-dasharray: none;
     animation: none;
   }
+  /* Still, but an undecided branch keeps its dashes (Rule 8.6). */
+  .xedge.is-flowing.is-cond {
+    stroke-dasharray: 6 4;
+  }
   /* An ink arrowhead only ever ends a flowing line, which is still and blue here. */
   .arrow-ink {
     fill: var(--select);
@@ -719,12 +730,6 @@ main {
 }
 .xrow.since-changed {
   box-shadow: inset 3px 0 0 var(--amber);
-}
-.xedge.since-added {
-  stroke: var(--add);
-}
-.xedge.since-changed {
-  stroke: var(--amber);
 }
 .xrow .since-was {
   display: block;
