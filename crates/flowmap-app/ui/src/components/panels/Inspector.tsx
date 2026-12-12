@@ -1,12 +1,56 @@
 import { fmtSet } from "../../model/text";
-import { countsFunctions } from "../../model/boxes";
+import { countsFunctions, crumbs } from "../../model/boxes";
+import { glyphOf } from "../../model/glyphs";
 import type { Selection } from "../../model/selection";
 import type { Exchange, View, VisibleBox } from "../../types";
 import { useUi } from "../../ui";
 import { DataSet, NoteLine } from "../DataSet";
+import { Glyph } from "../Glyph";
 import { CodePlaces } from "./CodePlaces";
 import { RenameDatum } from "./RenameDatum";
 import { SinceSummary } from "./SinceSummary";
+
+/** A box's head: where it is, its glyph and name on a band of its kind's colour, and its kind. */
+function BoxHead({
+  box,
+  path,
+  onSelect,
+}: {
+  box: VisibleBox;
+  /** The box's containers, outermost first. */
+  path: readonly VisibleBox[];
+  onSelect: (s: Selection) => void;
+}): React.JSX.Element {
+  const glyph = glyphOf(box);
+  return (
+    <header className={`panel-head pk-${box.kind}`}>
+      {path.length > 0 && (
+        <nav className="crumbs" aria-label="Inside">
+          {path.map((c, i) => (
+            <span key={c.id}>
+              {i > 0 && <b aria-hidden="true"> › </b>}
+              <button
+                onClick={() => {
+                  onSelect({ kind: "box", id: c.id });
+                }}
+              >
+                {c.label}
+              </button>
+            </span>
+          ))}
+        </nav>
+      )}
+      <h2>
+        {glyph && <Glyph name={glyph} />}
+        {box.label}
+      </h2>
+      <p className="panel-kind">
+        {box.kind}
+        {countsFunctions(box.kind) ? ` · ${box.functions} functions` : ""}
+      </p>
+    </header>
+  );
+}
 
 export function Inspector({
   view,
@@ -129,11 +173,7 @@ export function Inspector({
   return (
     <aside>
       {traceBlock}
-      <h2>{b.label}</h2>
-      <p className="kind">
-        {b.kind}
-        {countsFunctions(b.kind) ? ` · ${b.functions} functions` : ""}
-      </p>
+      <BoxHead box={b} path={crumbs(b.id, boxOf).slice(0, -1)} onSelect={onSelect} />
       <p className="ev">{b.id}</p>
       <CodePlaces target={{ kind: "box", id: b.id }} />
       {b.children > 0 && (
