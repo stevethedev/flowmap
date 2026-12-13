@@ -16,10 +16,12 @@ const HIT_KIND: Readonly<Record<BoxKind, string>> = {
 /** The search shortcut as this platform writes it. */
 const SHORTCUT = /mac|iphone|ipad/i.test(navigator.userAgent) ? "⌘K" : "Ctrl+K";
 
+/** How a search over the toolbar ended: dismissed (Escape or a jump), or left empty for another control. */
+export type SearchEnd = "dismissed" | "left";
+
 /**
  * Finds a box or a datum by name and jumps to it (design: Search). `/` or ⌘K focuses it. In a narrow
- * window it opens over the toolbar (`autoFocus`) and says when it is done: dismissed (Escape or a jump), or
- * left empty for another control.
+ * window it opens over the toolbar (`autoFocus`) and says how it ended (`onDone`).
  */
 export function SearchBox({
   find,
@@ -32,7 +34,7 @@ export function SearchBox({
   kindOf: (box: string) => BoxKind;
   onJump: (h: Hit) => void;
   autoFocus?: boolean;
-  onDone?: (how: "dismissed" | "left") => void;
+  onDone?: (how: SearchEnd) => void;
 }): React.JSX.Element {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Hit[] | null>(null);

@@ -318,4 +318,38 @@ describe("TopBar in a narrow window", () => {
     await userEvent.click(screen.getByRole("menuitem", { name: "Export as SVG image" }));
     expect(onExport).toHaveBeenCalledExactlyOnceWith("svg");
   });
+
+  it("exports from the More menu while an analysis runs, as the Export menu does in a wider window", async () => {
+    const onExport = vi.fn<(f: "mermaid" | "svg" | "json") => void>();
+    renderBar({ busy: true, onExport });
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Export as JSON" }));
+    expect(onExport).toHaveBeenCalledExactlyOnceWith("json");
+  });
+
+  it("forgets an open search when the window widens, so narrowing again does not reopen it", async () => {
+    const listeners = new Set<() => void>();
+    const media = {
+      matches: true,
+      addEventListener: (_: string, f: () => void): void => {
+        listeners.add(f);
+      },
+      removeEventListener: (_: string, f: () => void): void => {
+        listeners.delete(f);
+      },
+    };
+    vi.stubGlobal("matchMedia", (): typeof media => media);
+    const resize = (narrow: boolean): void => {
+      act(() => {
+        media.matches = narrow;
+        for (const f of listeners) f();
+      });
+    };
+    renderBar({ search: search() });
+    await userEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+    resize(false);
+    resize(true);
+    expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Find a function or datum" })).toBeTruthy();
+  });
 });

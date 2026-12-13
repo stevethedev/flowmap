@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { Comparing } from "../hooks/useComparison";
-import type { BoxKind, Hit, Opened } from "../types";
+import type { BoxKind, Commit, Hit, Opened } from "../types";
 import { useNarrow } from "../hooks/useNarrow";
 import { isSearchKey } from "../model/keys";
 import { ExportMenu, FORMATS, type ExportFormat } from "./ExportMenu";
 import { Icon } from "./Icon";
 import { Mark } from "./Mark";
 import { Menu } from "./Menu";
-import { SearchBox } from "./SearchBox";
+import { SearchBox, type SearchEnd } from "./SearchBox";
 
 /** How the view on screen is shown. */
 export type Mode = "diagram" | "outline";
@@ -153,6 +153,13 @@ function moreItems(updates: UpdateItems | null, exports: boolean): (readonly [Mo
   return items;
 }
 
+/** A commit as the Compare picker lists it; the one compared with reads as the chip does. */
+function commitLabel(c: Commit, newest: boolean, chosen: boolean): string {
+  if (chosen) return `Since ${c.short}`;
+  const title = c.title.length > TITLE_MAX ? `${c.title.slice(0, TITLE_MAX - 1)}…` : c.title;
+  return `${c.short} ${newest ? "(checked out) " : ""}${title}`;
+}
+
 /** Comparing with an earlier commit: a compact picker, named for screen readers, and a way back once one is chosen. */
 function ComparePicker({ comparing }: { comparing: Comparing }): React.JSX.Element {
   const on = comparing.sinceId !== "";
@@ -171,9 +178,7 @@ function ComparePicker({ comparing }: { comparing: Comparing }): React.JSX.Eleme
         <option value="">Compare…</option>
         {comparing.commits.map((c, i) => (
           <option key={c.id} value={c.id}>
-            {c.id === comparing.sinceId
-              ? `Since ${c.short}`
-              : `${c.short} ${i === 0 ? "(checked out) " : ""}${c.title.length > TITLE_MAX ? `${c.title.slice(0, TITLE_MAX - 1)}…` : c.title}`}
+            {commitLabel(c, i === 0, c.id === comparing.sinceId)}
           </option>
         ))}
       </select>
@@ -278,7 +283,7 @@ export function TopBar({
   // The search button, and whether it takes the focus back when it returns (a dismissal, not a move elsewhere).
   const searchButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
-  const closeSearch = (how: "dismissed" | "left"): void => {
+  const closeSearch = (how: SearchEnd): void => {
     refocus.current = how === "dismissed";
     setSearching(false);
   };
@@ -289,6 +294,10 @@ export function TopBar({
   }, [searching]);
   // In a narrow window search is a button; its keys open the field over the toolbar.
   const folded = narrow && search !== null;
+  // A wider window shows the field in the toolbar again: the open search is over.
+  useEffect(() => {
+    if (!folded) setSearching(false);
+  }, [folded]);
   useEffect(() => {
     if (!folded || searching) return;
     const onKey = (e: KeyboardEvent): void => {
@@ -386,7 +395,6 @@ export function TopBar({
             name="More"
             menuLabel="More"
             items={more}
-            disabled={busy}
             onPick={(item) => {
               if (item === "update") updates?.onCheck();
               else if (item === "auto-update") updates?.onAutoCheck(!updates.autoCheck);
