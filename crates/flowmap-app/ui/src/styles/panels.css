@@ -5,19 +5,6 @@
   min-height: 0;
   border-left: 1px solid var(--line);
 }
-/* A narrow window: the panel floats over the canvas's right side instead of taking a column from it. */
-@media (max-width: 900px) {
-  .side {
-    position: absolute;
-    z-index: 15;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    max-width: calc(100% - 48px);
-    background: var(--bg);
-    box-shadow: var(--shadow-pop);
-  }
-}
 .side-handle {
   position: absolute;
   z-index: 2;

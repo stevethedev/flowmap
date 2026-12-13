@@ -280,11 +280,14 @@ export function TopBar({
   const gaps = diagnostics?.gaps ?? 0;
   const narrow = useNarrow();
   const [searching, setSearching] = useState(false);
-  // The search button, and whether it takes the focus back when it returns (a dismissal, not a move elsewhere).
+  // The search button, and whether it takes the focus back when it returns: after a dismissal, or when the
+  // focus was still in the search bar (on its close button), not after a move elsewhere.
   const searchButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
+  // The bar search opens over the toolbar: what it holds goes away when search closes.
+  const searchBar = useRef<HTMLElement>(null);
   const closeSearch = (how: SearchEnd): void => {
-    refocus.current = how === "dismissed";
+    refocus.current = how === "dismissed" || searchBar.current?.contains(document.activeElement) === true;
     setSearching(false);
   };
   useEffect(() => {
@@ -312,7 +315,7 @@ export function TopBar({
   }, [folded, searching]);
   if (folded && searching) {
     return (
-      <header className="toolbar is-searching">
+      <header className="toolbar is-searching" ref={searchBar}>
         <SearchBox find={search.find} kindOf={search.kindOf} onJump={search.onJump} autoFocus onDone={closeSearch} />
         <button
           className="act ghost icon-button"

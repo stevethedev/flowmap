@@ -275,6 +275,22 @@ describe("TopBar in a narrow window", () => {
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Find a function or datum" }));
   });
 
+  it("gives the focus back to the search button when search closes empty with the focus on its close button", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderBar({ search: search() });
+      fireEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+      const field = screen.getByRole("combobox", { name: "Find a function or datum" });
+      screen.getByRole("button", { name: "Close search" }).focus();
+      fireEvent.blur(field);
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Find a function or datum" }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("leaves the focus where it went when search closes because it was left empty", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
