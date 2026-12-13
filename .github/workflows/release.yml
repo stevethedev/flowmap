@@ -77,6 +77,9 @@ jobs:
     needs: create-release
     strategy:
       fail-fast: false
+      # One at a time: each build downloads latest.json, adds its platform and uploads it again, so two
+      # finishing together would drop one's entry. A release takes four builds' time; releases are rare.
+      max-parallel: 1
       matrix:
         # Each runner builds for its own processor: the app packs the native tsc that sidecar/ installs there
         # (scripts/stage-tsc.mjs), so a universal macOS build would carry one processor's compiler only.
@@ -152,9 +155,8 @@ jobs:
           uploadUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
           args: --config tauri.bundle.json ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && '--config tauri.release.conf.json' || '' }}
 
-  # Each build merges its platform into latest.json by downloading and re-uploading it, so two finishing
-  # together can drop one's entry. This fails, naming what's wrong, unless the draft is still unpublished and
-  # latest.json offers the update on every platform with this release's own files.
+  # Fails, naming what's wrong, unless the draft is still unpublished and latest.json offers the update on
+  # every platform with this release's own files. A platform missing from it: re-run that platform's build.
   check-release:
     needs: [create-release, build]
     runs-on: ubuntu-latest
