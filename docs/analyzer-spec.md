@@ -1,0 +1,906 @@
+# Analyzer Spec
+
+Dec 5, 2026 · @Steven Jimenez
+
+The rules the analyzer follows to turn TypeScript into the data flow trace, each with a fixture and its expected output, so the analyzer can be built test-first. Companion to the [design doc](https://claude.ai/artifact/QXuXASrbZiBDk37gQz7xHd).
+
+## How to use this spec
+
+Each rule has a statement, a fixture and the trace the analyzer must produce from it. Build test-first: add the fixture, watch it fail, implement the rule.
+
+```
+fixtures/
+  _stubs/              react.d.ts, browser-fs-access.d.ts, tsconfig.base.json
+  <rule>/<name>/
+    src/*.ts(x)        code under analysis
+    tsconfig.json      extends ../../_stubs/tsconfig.base.json
+    entry.json         { "entry": "app.ts#onSave", "actor": "User", "event": "Click" }
+    expected.trace     golden trace
+```
+
+- **Fixtures are real TypeScript.** Continuous integration (CI) runs `tsc --noEmit` (TypeScript 7.1) on every fixture against the stubs only, with no `node_modules`, before any analyzer test. All fixtures below pass it.
+- **Comparison is textual.** The harness sorts the produced trace canonically and diffs it against `expected.trace`; the diff is the failure message.
+- **Two runs per fixture.** `--tier 1` uses oxc facts only; `--tier 2` adds the TypeScript sidecar. A line prefixed `tier2:` is expected only in the Tier 2 run; a line prefixed `tier1:` only in the Tier 1 run, and is always the `gap` that stands where Tier 2 resolved something. Unprefixed lines are expected in both. A Tier 1 run may never drop a fact silently.
+- **Blessing.** `--bless` rewrites `expected.trace`; the diff is reviewed like code.
+- **Scope.** One fixture exercises one rule, though its trace contains every fact the fixture produces. The reference trace under Acceptance exercises all rules together.
+
+In the listings below, a `// file.ts` line names the file and is not part of it; line numbers in traces count from the file's real first line. `entry.json` may also carry `"event"` (the datum an event actor gives) and `"site"` (`file:line` of the handler, when the entry box holds several).
+
+## Output: the trace format
+
+The analyzer writes one fact per line. The viewer's diagram is built from these lines alone, so anything the diagram shows must appear here.
+
+```
+line      := ["tier1: " | "tier2: "] fact
+fact      := actor | exchange | annotate | name | part | gap
+actor     := "actor " Name " : " reason
+exchange  := "exchange " box " -> " box " : " set " -> " set [" when " condition]
+annotate  := "annotate " box " : " verb
+verb      := "reads " set
+           | "creates " set [" from " set]
+           | "updates " set " from " set
+           | "delivers " set
+name      := "name " datum " : " pair {" " pair}
+pair      := box "=" local | "at=" file ":" line
+part      := "part " datum " of " datum
+gap       := "gap " box " : " kind " " detail
+set       := "∅" | "{" item {", " item} "}"
+item      := datum ["?"]
+datum     := label ["#" n]                blob, blob#2 (Rule 2.7)
+box       := file "#" function        app.ts#onSave, editor.ts#Editor.save
+           | file | folder "/"        closed boxes, --level file|folder
+           | "store:" file "#" path  store:editor.ts#Editor.state
+           | "actor:" Name           actor:User, actor:Host
+```
+
+- **Exchange direction.** Left box asks, right box answers. The first set is given, the second is got back: `exchange A -> B : {x} -> {y}` reads "A exchanges {x} for {y} with B".
+- **Paths** are relative to the fixture's `src/`. Methods are `Class.method`; a function bound to a `const` takes the binding's name; an inline closure belongs to the function that encloses it.
+- **Canonical order.** Lines sort by kind (actor, exchange, annotate, name, part, gap), then by text, ignoring the tier prefix. Items inside a set sort by code point; the viewer reorders by source position.
+- **`name` lines** appear only for data whose local name differs from the datum name somewhere, and then list every box that binds it.
+- **`part` lines** record projections (Rule 4) for data that appear in an exchange or annotation.
+- **Gap kinds:** `unresolved-call`, `dynamic-dispatch`, `unknown-type`, `unbalanced`, `depth-limit`.
+- **Lineage is not written.** It is derived from `creates … from`, `updates … from`, `part` and exchanges, so it cannot disagree with them.
+- **Level.** Traces are at function level by default. `--level file` or `--level folder` writes the closed-box trace (Rule 10).
+
+## Rule 1: exchanges
+
+1. A call whose callee resolves to a function in the workspace is one exchange. The box enclosing the call asks; the callee's box answers.
+2. **Given** is the set of argument data, named by Rule 2. A function passed as an argument is not data; it is a resolution fact (Rule 7).
+3. **Got back** is the returned datum, after `await` unwraps it, plus data the callee updates (Rule 5) or delivers (Rule 6). It is `∅` when the return type is `void`, `undefined`, `never` or `Promise<void>` and nothing is updated or delivered.
+4. An item is optional (`x?`) when its parameter or property is optional, or its type includes `undefined` or `null`. Written annotations are enough at Tier 1; inferred types need Tier 2.
+5. Identical lines from one asker to one answerer merge. Calls carrying different sets stay separate lines.
+6. A call that leaves the workspace is not an exchange. The boundary catalog (Rule 6) or built-in catalog (Rule 5) decides what it means; a call found in neither makes the asker create the result from the arguments.
+7. `new C()` is an exchange only when `C` has an explicit constructor in the workspace; otherwise the asker creates the instance.
+8. The entry in `entry.json` is answered by its actor: `exchange actor:<actor> -> <entry> : …`.
+9. `import("./x")` with a literal specifier is the workspace module it names, at Tier 1: `const { embed } = await import("./embed")`, `import("./image").then(({ encodePngMetadata }) => …)` and `(await import("./embed")).stamp(x)` call into it as with a static import. A computed specifier is not followed. Fixture `exchanges/dynamic-import`.
+10. A function property of an object literal bound to a name is a box named `object.property`: `const backend = { openProject: () => invoke("open_project") }` makes `backend.ts#backend.openProject`, called as `backend.openProject()` in its file or through an import. Method shorthand counts. Fixture `exchanges/object-methods`.
+11. Classes. A private method is a box `Class.#name`; a getter `Class.name`; a setter `Class.name=`; a constructor `Class.constructor`, reached by `new` (Rule 1.7) and by `super(…)`. A method found on a superclass is that class's box. An object made by `new C()` knows its class, so `c.m()` is an exchange with `C.m`, reading `c.p` runs a getter, and `c.p = v` runs a setter. Calling a getter's returned function (`c.text("hi")`) is one exchange with the getter. A call through a class field (`this.#notFound(path)`, `this.router.match(path)`) is an exchange with every function, or every class's method, the code puts in that field: its initializer and each `this.field = …` in the class, its superclasses and its subclasses, both sides of `??`, `||` and `? :`. A value from outside (a parameter, `options.router`, `Object.assign(this, …)`) adds a dynamic-dispatch gap at the call. A field given functions holds no data; passed on, it carries those functions, so `onError(error, context)` in a callee resolves the same way. Private fields are stores like others: `store:context.ts#Context.#res`, with data named without the `#`. Fixtures exchanges/class-members and exchanges/field-calls; found on hono.
+12. Calls the walk runs. A function expression called where it is written (`(async () => { … })()`) runs in the enclosing box. A function declared in a body exists from the body's first line, so `return dispatch(0)` above `async function dispatch(i)` runs it. A function calling itself is an exchange from its box to itself with what it passes and nothing got back; it is not entered again. A rest parameter (`(request, ...rest)`) is one datum. Calling an element of data (`matchResult[0][0](c)`) is a dynamic-dispatch gap. A function an actor or a store gives is not data (Rule 1.2); a value a box made stays data when it also calls an element of it. Found on hono; fixture exchanges/calls-run.
+13. JavaScript and CommonJS. `.js`, `.jsx`, `.mjs` and `.cjs` files are sources, and a relative specifier finds them. `var m = require('./m')` is the module, `require('./m').f` and `const { f } = require('./m')` its export; `exports.f = …` and `module.exports.f = …` export `f`, and `module.exports = x` makes the module x. `require('pkg')` is a package import for the catalog, not a store. A function assigned to a property of a module object (`res.send = function send`) is a box `res.send`, in which `this` is that object: `this.json()` is `res.json`, `this.app` is `store:response.js#res.app`. A chain `res.set = res.header = function header` is one box under the first name. An object made by `Object.create(http.ServerResponse.prototype)` has that class's methods: a method it does not define is looked up in the catalog as `ServerResponse.end` of `node:http`. Fixture exchanges/commonjs; found on express.
+14. Workspace packages. Each `package.json` under the source root names its folder; only its `name` is read. A specifier that is a package's name, or starts with it and a slash, is a file in that folder: `@calcom/features/x/y` is `packages/features/x/y.ts`, and `@calcom/dayjs` is that folder's `index.ts`. Other packages stay outside. Fixture actors/database; found on cal.com.
+
+    The package itself starts at the files its manifest names, read as data: `exports["."]`, `types`, `module`, `main`. One under a build folder (`dist/`, `build/`, `lib/`, `out/`) is read as the same path under `src/`, since the build output may not exist; then `src/index.ts`, then `index.ts`. `@outreach/llm`, exporting `./dist/index.js`, is `packages/llm/src/index.ts`. Fixture exchanges/injected-clients; found on change-outreach.
+15. Written types. A parameter or variable typed by an interface or type alias its file declares has that type's members, so destructuring it gives typed parts. A type the file imports keeps its module: `prisma` typed `PrismaClient` from `@calcom/prisma`. A class field's type comes from its annotation or a constructor parameter property (`constructor(private db: PrismaClient)`), which also writes the field. A call on a typed value, through a local or through `this.field`, is looked up in the catalog as the type name and the path called: `PrismaClient.eventType.findUnique` of `@calcom/prisma`. In a catalog `function`, `*` matches one name. Optional chaining (`res?.setHeader(…)`, `req?.cookies?.uid`) is read as the plain call or access. Fixture actors/database; found on cal.com.
+16. Injected objects. A field holds a workspace class when the code puts only that class in it with `new` (`this.#providers = new ProvidersContainer(…)`), or when it is given something else and its written type names a workspace class (`#llmClient: LlmClient`, given a constructor parameter). Its methods are then the callees of calls through it, at any depth: `this.#llmClient.send(…)`, `providers.openai.request(…)`. A field given `new` and something else (`router ?? new Simple()`) still goes through every value, with a gap (Rule 1.11). A value read from such a field carries the class into the calls it is given, and a destructured part of it (`send({ openai }: Providers)`) has its field's class. `new Map()` and other classes outside the workspace give no class. Fixture exchanges/injected-clients; found on change-outreach.
+17. Functions handed to unseen callees. When a call has no callee the walk can see (`this.#limit(…)`, a field holding `pLimit(…)`), each function given to it runs, and the call's result is what they return, beside the gap. `this.#limit(() => this.#createResponse(payload))` reaches `#createResponse`. Fixture exchanges/injected-clients; found on change-outreach.
+18. Array destructuring. `const [a, b] = pair` gives each name a part of its parent (Rule 4.4). From `Promise.all([…])` or `Promise.allSettled([…])` with an array literal, each name is that element's own value: `const [pitchability, topics] = await Promise.all([…])` keeps the two results apart. Fixture exchanges/injected-clients; found on change-outreach.
+19. One call, many callers. When several call paths reach the same call in the code, from the same box to the same box under the same condition, it is one line. Its sets hold what each of those calls gave and got: `request -> getPayload : {model, model#2, …, systemPrompt, …} -> {openaiPayload}` for five commands, not five lines. The line no longer says which caller's data went with which; path tracing still does, from each caller's own line into the box. Different calls stay different lines, even between the same two boxes. Fixture identity/one-site-many-callers; found on change-outreach (438 lines to 424, and the provider's insides each once). Hono's `notFoundHandler -> Context.text` is now one line, since `#dispatch` and `compose` both reach it.
+20. Typed fields, and workspace types by package. A value read from a field takes the field's written type: `const { crmClient } = this.#config`, with `#config: StageConfig` an interface, makes `crmClient` a `CrmClient`, and so a workspace class whose methods are the callees (Rule 1.16). A type imported from a workspace file is named, for the catalog, by that file's package: `Providers` imported as `./providers.js` in packages/crm is `@outreach/crm` `Providers`, so a project catalog can name a package's own seam, `Providers.hubspot.*`, as an actor. Fixture actors/crm-delivery; found on change-outreach's HubSpot delivery stage.
+21. Returned handler objects (1.21). An object literal that a function returns keeps the functions it holds: `handlers.filterCompleted` read from it, or `handlers.bioLinkCompleted(context, result)` called on it, is that function, though the object itself is one datum to the actor (Rule 2.13). A destructuring default that names a function, `{ dispatchCompleted = dispatchAfterBioLinkCompleted }`, applies when the object passed has no such key. Fixture actors/stage-events.
+
+### Fixture `exchanges/basic`
+
+```ts
+// app.ts
+import { makeCard } from "./cards";
+
+export function onSubmit(name: string, email: string, phone?: string) {
+  const card = makeCard(name, email, phone);
+  return card;
+}
+
+// cards.ts
+export interface BusinessCard { name: string; email: string; phone?: string }
+
+export function makeCard(name: string, email: string, phone?: string): BusinessCard {
+  return { name, email, phone };
+}
+```
+
+`entry.json`: `{ "entry": "app.ts#onSubmit", "actor": "Host" }`
+
+```
+actor Host : entry app.ts#onSubmit
+exchange actor:Host -> app.ts#onSubmit : {email, name, phone?} -> {card}
+exchange app.ts#onSubmit -> cards.ts#makeCard : {email, name, phone?} -> {card}
+annotate cards.ts#makeCard : creates {card} from {email, name, phone?}
+```
+
+The returned object literal has no name in `makeCard`; it takes `card` from the caller's binding (Rule 2).
+
+## Rule 2: datum identity
+
+1. A datum's identity is its origin: the expression that first produces the value. Its name is fixed there and kept through every parameter binding, alias, `return` and `await`.
+2. The name is the first binding that holds the value: a `const`, `let` or parameter, or a property key in an object literal.
+3. A value with no binding at its origin takes the nearest binding along its flow: for a returned value, the variable the caller stores it in; for an argument expression, the callee's parameter.
+4. A literal argument with no binding anywhere is named by its source text: `"png"`, `42`.
+5. An object-literal argument expands into one item per property. A value that already has a name keeps it; a new value is named by its key. An object literal nested in one is not expanded: it is one datum named by its key, with a part line for each thing it holds. `exportScene({ type, data: { elements, appState, files }, config: {…} })` is given `{config, data, type}`, and `part exportedElements of data`. The asker made the group, so it balances there; a callee given the group holds what it holds. Fixture `annotations/nested-groups`.
+6. A result that is never bound is named `callee()`. Fixtures avoid this; real code produces it.
+7. Same names. When two named data meet under one name in some box, they are numbered in the order they were made: `blob`, `blob#2`. Data that meet are numbered together, so numbers stay small; literals and unbound call results are not numbered. A numbered datum's name line says where it was made: `name blob#2 : at=data/image.ts:46 …`. Numbers come from the function-level trace and hold in every view. Fixture `identity/same-name`.
+8. Each box's own name for a datum is recorded in a `name` line, so the inspector can show both sides of every exchange in local terms.
+9. A value written to a store with no name of its own takes the field's: `this.#routers = [router]` writes datum `routers`. Found on hono; fixture exchanges/calls-run.
+10. An object literal the entry returns to its actor has no binding to take a name from, so the actor gets what it holds: `return { uid }` gives `{uid}`. Fixture actors/database; found on cal.com.
+11. A datum can be given a name in the app, and that name replaces its code's name on every line, so it still has one name through the system. The name is saved in `.flowmap/names.toml`, one table per use case, as `"box=local" = "name"`. The key is a box and that box's name for the datum, one no other datum in the use case shares, so the name finds the datum again after the code changes; a datum no box names on its own cannot be renamed. Renaming a datum again replaces its older key, and an empty name gives back the code's name. Same-name numbering (Rule 2.7) runs after the names are given. A name holds letters, digits, `_`, `$` and `.`, does not start with a digit or `.`, and is at most 64 characters. Fixture identity/names-from-the-app (with `names.toml`); found on change-outreach, where `topics` arrives at the Queue as `response#4`, its name in ComputeTopics.
+12. One site, many callers. A box reached by several call paths makes one datum per path at each of its expressions, and lineage keeps them apart. They share one label, so the box's work shows once however many callers reach it: `label -> wrap : {trimmed} -> {heading}` and `{trimmed} -> {text}`, not `trimmed` and `trimmed#2`. Lines that become identical are one line. Twins that one line holds together (the same exchange, or what one datum is made from) keep separate labels, numbered as in Rule 2.7: two provider answers that both reach the stage stay `answer` and `answer#2`. A rename (Rule 2.11) names all twins of a label at once. Fixture identity/one-site-many-callers; found on change-outreach, where `OpenAIProvider.request` showed its insides once per command (873 lines to 438; excalidraw 1,422 to 549, with the same box-to-box edges).
+13. Output fields. When a use case's entry returns object literals and a key holds different values in different returns, the actor gets one datum for that key, the output's field, made from all of them, and named by the key without a number: `return { status: "skipped", reason }` and `return { status: "delivered", dealId }` give `{dealId, reason, status}`. A key with one value gives that value, as before (Rule 2.10). Fixture actors/crm-delivery; found on change-outreach, where fifteen early returns gave the Queue `{code, code#2, …, status#15, …}`.
+14. Returned choices. `return c ? a : b` gives a or b: the test decides which and is not part of what is returned, and a ternary inside it is the same. A function that sometimes returns `null` or `undefined` gives what else it returns, since those carry no data. A choice that is bound (`const name = x ? a : b`) or made only of constants (`theme === "dark" ? "light" : "dark"`) stays one datum made from all of it, as before. Two data that some box returns only from different statements are outcomes of different paths, so they can share a label (Rule 2.12) in any line that holds them: twenty `return … ? profile(…) : null` branches give one `profile`. Fixture identity/returned-choices; found on change-outreach's contact bio-link stage (802 lines to 716), whose social-profile parser returned twenty profiles under twenty numbers. Hono's `c.text` now reads as either of its two responses.
+
+### Fixture `identity/rename`
+
+```ts
+// app.ts
+import { save } from "./store";
+
+export async function onSave(draft: string) {
+  const confirmation = await save(draft, { tag: "note" });
+  return confirmation;
+}
+
+// store.ts
+export async function save(doc: string, opts: { tag: string }) {
+  const receipt = await persist(doc, opts.tag);
+  return receipt;
+}
+
+async function persist(record: string, tag: string) {
+  return { id: record.length, tag };
+}
+```
+
+`entry.json`: `{ "entry": "app.ts#onSave", "actor": "Host" }`
+
+```
+actor Host : entry app.ts#onSave
+exchange actor:Host -> app.ts#onSave : {draft} -> {receipt}
+exchange app.ts#onSave -> store.ts#save : {draft, tag} -> {receipt}
+exchange store.ts#save -> store.ts#persist : {draft, tag} -> {receipt}
+annotate app.ts#onSave : creates {tag}
+annotate store.ts#persist : creates {receipt} from {draft, tag}
+name draft : app.ts#onSave=draft store.ts#persist=record store.ts#save=doc
+name receipt : app.ts#onSave=confirmation store.ts#save=receipt
+name tag : app.ts#onSave=tag store.ts#persist=tag store.ts#save=opts.tag
+```
+
+`persist` returns an unbound object; the first binding along its flow is `receipt` in `save`, so the datum is `receipt` and `onSave` calls it `confirmation`. `record.length` is a projection of `draft` (Rule 4), so `receipt` is made from `draft`, not from a new datum.
+
+## Rule 3: stores
+
+1. A store is state that outlives a call: a class field reached through `this`, a module-level `let` or `var`, a module-level object that is mutated, a React state hook (Rule 7), or `localStorage` and `sessionStorage`.
+2. Each store is one box, `store:<file>#<path>`: one per class field, not per instance; one per module binding.
+3. **Read.** An access to store data is an exchange `asker -> store : ∅ -> {x}` and adds `reads {x}` to the asker. The datum is named by the last property of the access path (`this.state.name` is `name`), with `part name of state`.
+4. **Write.** An assignment, compound assignment or mutating call (Rule 5) on store data is an exchange `asker -> store : {v} -> ∅` and adds `updates {x} from {v}` to the store.
+5. Store data keep the store's name when passed on (Rule 2): the store is their origin.
+6. Reads and writes inside getters and methods reach their callers through summaries (Rule 5).
+7. Class components. `this.setState(patch)` in a class with no `setState` of its own is a write to `store:<file>#<Class>.state`: an exchange `asker -> store : {v} -> ∅`, with `{v}` the data in the patch, and `updates {state} from {v}` on the store. Fixture `stores/class-set-state`. Found in the acceptance run, where `onExportImage`'s `setState({ fileHandle })` was dropped.
+8. Initialization. A constructor writing its own class's field sets up the new object; it changes no state the use case had. Such a write stays in the slice only when the use case reads that field. Fixtures exchanges/class-members (kept: `#make` reads `#status`) and actors/database (dropped: nothing reads `SlotRepo.db` as data); found on cal.com, after writes through `this` were fixed (Rule 1.13).
+
+### Fixture `stores/class-fields`
+
+```ts
+// editor.ts
+import { pack } from "./pack";
+
+export class Editor {
+  state = { name: "untitled", zoom: 1 };
+  files: string[] = [];
+
+  label() {
+    const label = pack(this.state.name, this.files);
+    return label;
+  }
+}
+
+// pack.ts
+export function pack(name: string, files: string[]) {
+  return `${name} (${files.length})`;
+}
+```
+
+`entry.json`: `{ "entry": "editor.ts#Editor.label", "actor": "Host" }`
+
+```
+actor Host : entry editor.ts#Editor.label
+exchange actor:Host -> editor.ts#Editor.label : ∅ -> {label}
+exchange editor.ts#Editor.label -> pack.ts#pack : {files, name} -> {label}
+exchange editor.ts#Editor.label -> store:editor.ts#Editor.files : ∅ -> {files}
+exchange editor.ts#Editor.label -> store:editor.ts#Editor.state : ∅ -> {name}
+annotate editor.ts#Editor.label : reads {files, name}
+annotate pack.ts#pack : creates {label} from {files, name}
+part name of state
+```
+
+`zoom` is never read, so it appears nowhere.
+
+### Fixture `stores/module-write`
+
+```ts
+// settings.ts
+let theme: "light" | "dark" = "light";
+
+export function onToggle() {
+  const next = flip(theme);
+  theme = next;
+}
+
+function flip(current: "light" | "dark") {
+  return current === "light" ? "dark" : "light";
+}
+```
+
+`entry.json`: `{ "entry": "settings.ts#onToggle", "actor": "Host" }`
+
+```
+actor Host : entry settings.ts#onToggle
+exchange actor:Host -> settings.ts#onToggle : ∅ -> ∅
+exchange settings.ts#onToggle -> settings.ts#flip : {theme} -> {next}
+exchange settings.ts#onToggle -> store:settings.ts#theme : {next} -> ∅
+exchange settings.ts#onToggle -> store:settings.ts#theme : ∅ -> {theme}
+annotate settings.ts#flip : creates {next} from {theme}
+annotate settings.ts#onToggle : reads {theme}
+annotate store:settings.ts#theme : updates {theme} from {next}
+name theme : settings.ts#flip=current settings.ts#onToggle=theme
+```
+
+The conditional depends on `current`, so `next` is made from `theme` even though both branches are literals. The Host gets back `∅`: a store write is not returned to the caller.
+
+## Rule 4: annotations
+
+Each box's body lists what it does to data, using five verbs.
+
+| Verb | Meaning | Source |
+| --- | --- | --- |
+| `reads {x}` | got `x` from a store | Rule 3 |
+| `creates {x}` | produced `x` from no data: a literal, `new`, `Date.now()` | this rule |
+| `creates {x} from {y}` | produced `x` from data `y` | this rule |
+| `updates {x} from {y}` | changed `x` in place, which it did not create | Rule 5 |
+| `delivers {x}` | handed `x` to an actor | Rule 6 |
+
+1. **Dependencies.** `x` depends on every datum in its value expression: operands, template parts, conditional tests, and arguments of calls that are not exchanges. Locals are traced through to box-level data: given, got back or read.
+2. **What is annotated.** Only data that cross an exchange, or are delivered, get a `creates` line. Locals that never leave the box are traced through and not shown.
+3. **Accumulators.** A local reassigned inside the box that created it (`sum += item.price`) is one creation, not an update.
+4. **Projections.** A projection bound to a name (destructuring, a loop variable) makes a part of its parent, written `part p of x`. A projection is not a creation, so it gets no annotation; lineage reaches the parent through it. An inline access (record.length, item.price) is its parent and makes no part. A loop element that never crosses an exchange is traced through to its collection.
+5. One line per created datum, each with its own `from` set.
+
+### Fixture `annotations/projections`
+
+```ts
+// order.ts
+import { total } from "./sum";
+
+export function summarize(order: { items: { price: number }[]; coupon?: string }) {
+  const { items, coupon } = order;
+  const t = total(items);
+  const summary = { total: t, coupon };
+  return summary;
+}
+
+// sum.ts
+export function total(items: { price: number }[]) {
+  let sum = 0;
+  for (const item of items) sum += item.price;
+  return sum;
+}
+```
+
+`entry.json`: `{ "entry": "order.ts#summarize", "actor": "Host" }`
+
+```
+actor Host : entry order.ts#summarize
+exchange actor:Host -> order.ts#summarize : {order} -> {summary}
+exchange order.ts#summarize -> sum.ts#total : {items} -> {sum}
+annotate order.ts#summarize : creates {summary} from {coupon?, sum}
+annotate sum.ts#total : creates {sum} from {items}
+name sum : order.ts#summarize=t sum.ts#total=sum
+part coupon of order
+part items of order
+```
+
+`item` and `item.price` never leave `total`, so they get no `part` line; `sum` is traced through them to `items`.
+
+## Rule 5: mutation and summaries
+
+1. **Summaries.** Each function gets a summary: for every parameter and store, whether it is read, updated (and from what) or delivered; and what the return value depends on. Summaries are computed bottom-up over the call graph. Mutually recursive functions iterate to a fixed point; past the depth limit the analyzer writes `gap … : depth-limit`.
+2. **Mutation sites.** A box updates `x` when it
+   - assigns to a property of `x` or of a part of `x` (`x.a.b = v`);
+   - calls a mutating built-in on `x` or a part of it: `push`, `pop`, `splice`, `sort`, `reverse`, `fill` on arrays; `set`, `add`, `delete`, `clear` on `Map` and `Set`; `Object.assign` on its target;
+   - draws on a 2D context obtained from `x` (`fillRect`, `drawImage`, `stroke`, …): the context is a part of its canvas;
+   - passes `x` to a callee whose summary updates that parameter.
+3. **Not mutation.** `toBlob`, `toDataURL`, `getImageData`; `map`, `filter`, `slice`, `toSorted`; sorting a copy (`[...x].sort()`) creates the copy.
+4. **Effect on exchanges.** An update adds `updates {x} from {y}`, `y` being the data written in. `x` joins the got-back set of every exchange that carried it to the updating box, back to the box that created it.
+5. **Aliases.** A local bound to a parameter or a part of one is that datum; updating the alias updates it.
+6. **Made below.** A caller updates only data it had before the call. A datum made and changed inside a call (`frameRendering`, made by `getFrameRenderingConfig` and changed by `configExportDimension`) is part of what that call made, so no box above the changing box shows the update. Fixture `mutation/made-below`: `configure` shows `updates {config} from ∅`, and `render` and `onExport` show nothing for `config`.
+
+### Fixture `mutation/through-callees`
+
+```ts
+// canvas.ts
+export class Canvas { lines: string[] = []; }
+
+export function onRender(items: string[]) {
+  const canvas = new Canvas();
+  paint(canvas, items);
+  return canvas;
+}
+
+function paint(canvas: Canvas, items: string[]) {
+  for (const item of items) addLine(canvas, item);
+}
+
+function addLine(canvas: Canvas, item: string) {
+  canvas.lines.push(item);
+}
+```
+
+`entry.json`: `{ "entry": "canvas.ts#onRender", "actor": "Host" }`
+
+```
+actor Host : entry canvas.ts#onRender
+exchange actor:Host -> canvas.ts#onRender : {items} -> {canvas}
+exchange canvas.ts#onRender -> canvas.ts#paint : {canvas, items} -> {canvas}
+exchange canvas.ts#paint -> canvas.ts#addLine : {canvas, item} -> {canvas}
+annotate canvas.ts#addLine : updates {canvas} from {item}
+annotate canvas.ts#onRender : creates {canvas}
+annotate canvas.ts#paint : updates {canvas} from {items}
+part item of items
+```
+
+Neither `paint` nor `addLine` returns anything, yet both exchanges get back `{canvas}`: the mutation two calls deep is the result. This is the `renderStaticScene` case from the spike.
+
+## Rule 6: actors, entries and delivery
+
+1. **Actors** come from `entry.json` and the boundary catalog, a versioned table shipped with the analyzer and extendable in `.flowmap/`.
+
+| Code | Actor | Role |
+| --- | --- | --- |
+| JSX event props (`onClick`, `onKeyDown`, `onDrop`), `addEventListener` | User | entry; gives the event, `onClick` → `Click` |
+| package `exports` / `main` | Host | entry; gives the parameters |
+| `fileSave`, `navigator.clipboard.write*`, download links | User | sink; payload argument is delivered |
+| `fileOpen`, clipboard reads | User | source; result is given by the actor |
+| `fetch`, `WebSocket`, Firebase calls | Server | exchange; request given, response got back |
+
+2. **Entries.** Each entry is an exchange from its actor to the entry box. An event handler is its own use case: its entry is the box that encloses it, its actor is User.
+
+   A `site` is `file:line`, or `file:name` for a handler passed by name (`onClick={openFolder}` is `App.tsx:openFolder`); a name does not move when lines above it change. In a site entry, the setup render is not part of the use case: what the entry's box read from stores while rendering is given to it, like its props, and is not shown as reads. Other calls the render made stay, and slicing keeps those the handler uses (excalidraw's `prepareElementsForExport`). Fixture `actors/named-handler`.
+
+   A site that names no handler the render sets up is an error, not an empty trace: a `file:line` site moves when code above it changes, and the app then keeps the last diagram and says why.
+3. **Delivery.** A sink call in box `B` adds `delivers {x}` to `B`, where `x` is the argument the catalog names as payload; option arguments such as `fileName` are not delivered. `x` joins the got-back set of every exchange from the use case's entry down to `B`, the actor's own exchange included.
+4. **Rendered output.** A component's returned JSX is a datum named by its root tag in angle brackets: `<button>`.
+5. The `actor` line's reason is `entry <box>` or `dom-event <prop> <file>:<line>`.
+6. The catalog is data in TOML. The built-in table ships as `catalog.toml` in the analyzer; a project adds entries in `.flowmap/catalog.toml`, which must be a plain file of at most 256 KB. `[[sink]]` names a `module` as imported (a package, or a workspace specifier such as `./download`), its `function` and the `payload` argument index; `[[mutator]]` lists `methods` that change their receiver (Rule 5.2). Unknown keys are refused, and nothing in the file is run. Fixtures carry one as `catalog.toml` beside `entry.json`; fixture `actors/project-sink`.
+7. Calls an actor answers. A catalog `[[exchange]]` entry (`module`, `function`, `actor`) makes the call an exchange from the calling box to that actor: `exchange api.ts#upload -> actor:Server : {"/api/import", method, text} -> {response}`. The answer is made from what the actor was given, so slicing keeps the request; nothing in the workspace creates it. Built in: `fetch` (Server), `fileOpen` and clipboard reads (User). A global is named under `module = "globalThis"`, with a dotted `function` such as `navigator.clipboard.readText`; clipboard writes are sinks. The actor line is `actor Server : answers fetch`, written only when one of its exchanges is kept. Fixture `actors/answered-calls`.
+8. A sink may name its actor (`actor = "Client"` in `[[sink]]`). The call is then an exchange from the box to that actor, carrying the arguments, and the box delivers the payload; the use case's actor gets nothing back from it. The actor line's reason is `receives <function>`. The built-in catalog has `node:http` `ServerResponse.setHeader` (payload 1), `ServerResponse.write` and `ServerResponse.end` (payload 0), actor Client. Fixture exchanges/commonjs; found on express.
+9. Tagged templates are calls. `` client.$executeRaw`UPDATE … ${patch}`  `` is a call to `client.$executeRaw` given the template's values, so an actor can answer it. The built-in catalog has `@prisma/client` `PrismaClient.$executeRaw`, `$executeRawUnsafe`, `$queryRaw` and `$queryRawUnsafe` (Database). Fixture exchanges/injected-clients; found on change-outreach.
+10. Handlers handed to something outside. An entry with a `site` and no `event` names a function made on that line, such as a route handler in `f.route({ handler: async (request, reply) => … })`. The function is the use case: the entry's actor gives its parameters and gets what it returns or delivers, and a returned object literal gives what it holds (Rule 2.10). The function that sets it up runs first, as for a DOM handler (Rule 6.2), and is not part of the use case. The actor line is `actor Client : handler <file:line>`. Fixture actors/route-handler; found on change-outreach's Fastify API.
+11. Functions a call runs with its receiver. A `[[callback]]` catalog entry (module, `Type.method`) says the method runs the function it is given, with a value of type `Type`, and gives back what that returns. `prisma.$transaction(async (tx) => …)` makes `tx.slot.create(…)` a Database query. Built in: `@prisma/client` `PrismaClient.$transaction`. Fixture actors/transaction; found on change-outreach, where the review write was missing.
+12. Framework types from the catalog. Two more entry kinds, read as data. `[[handler]]` (module, `Type.method`, an optional `option` key, `params`) says the method is handed a function it will call with parameters of those types: Fastify's `FastifyInstance.route` gives its `handler` a `FastifyRequest` and a `FastifyReply`, and `get`, `post` and the other shortcuts give their function argument the same. The function does not run as part of the setup. `[[fluent]]` (module, `Type.method`) says the method returns its receiver: `reply.code(201)` is `reply`, and `fastify.withTypeProvider()` is `fastify`. Catalog lookups by type also apply when the value comes from another call, as in `reply.code(201).send(result)`, and a catalog module matches its own paths (`fastify/types/instance.js` is `fastify`). Built in: `FastifyReply.send` is a sink to the use case's actor, and what a sink call returns is not something the actor gets back. Fixture actors/fastify-reply; found on change-outreach, where the Client got `{code()}` and now gets `{result}`. A handler parameter whose type has a sink method, such as the reply, is the way back to the actor, not something it gives: the Client gives {request}.
+13. Finding use cases. Reading the code, without running or analyzing it, finds the use cases a project probably has, for the person to add: a route registration, `x.route({ url, handler })` or `x.get("/path", …, handler)` with a path or a name as its key, is a Client use case whose entry is the innermost function that registers it and whose site is `file:KEY`; a `handle` or `process` method whose first parameter is named `job` or has a type ending in `Job` is a Queue use case. Test files (`*.test.*`, `*.spec.*`, and folders `test`, `tests`, `__tests__`, `e2e`, `testing`) are skipped. A site may name a handler by the key of the call it is handed to, as well as by its line, so `enrichment-queue.ts:SUBMIT_ENRICHMENT_DECISION_ROUTE` holds when lines above it change (Rule 6.10). On change-outreach: 112 routes and 49 queue stages, all but two of which analyzed at once; those two found literals the trace could not hold, now written with `'` for quotes and parentheses for braces (Rule 2.4, fixture identity/odd-literals). Test: tests/suggest.rs on fixtures/suggest/project; `flowmap suggest <src>` prints them as `use-cases.toml` tables.
+14. Stage events and named targets (6.14). A worker's `x.on("<stage>:completed", handler)` or `:failed` is a Queue use case: what runs when that stage's job ends. Finding use cases (6.13) suggests it with the registering function as entry and site `file:<stage>:<event>`; the handler may be made there or elsewhere (`handlers.filterCompleted`, Rule 1.21). The setup runs whole and reads each handler without running anything, so use cases that share an entry and actor share one setup and each reads the same alone as beside the others; what the setup itself sends out, its gaps and its deliveries are not the use case: its exchanges stay only for what they compute for the handler. A catalog `[[sink]]` may name its target argument (`target_arg`), and `module = "*"` matches a method on a value the code was handed: `context.dispatch(QueueName.SocialIngestionFilter, job)` delivers job to the Queue, to the queue argument 0 names. A target read as `Enum.Member` is the enum's value, followed through parameters and object properties (`dispatchIfComplete({ ctx, target: QueueName.X })`); a target argument the walk cannot name leaves the queue unknown rather than guessing from the receiver. Fixture actors/stage-events; tests/system.rs links three stage events into a chain. On change-outreach the 54 stage events take the suggestions to 215 and the linked queues from 15 of 48 to 33 of 53. A parameter's name for its value is per call: a call that names none clears the last one's, and a string argument is its own name.
+
+### Fixture `actors/delivery`
+
+```tsx
+// ExportButton.tsx
+import React from "react";
+import { fileSave } from "browser-fs-access";
+
+export function ExportButton({ drawing }: { drawing: Blob }) {
+  return (
+    <button onClick={() => fileSave(drawing, { fileName: "drawing.png" })}>Export</button>
+  );
+}
+```
+
+`entry.json`: `{ "entry": "ExportButton.tsx#ExportButton", "actor": "Host" }`
+
+```
+actor Host : entry ExportButton.tsx#ExportButton
+actor User : dom-event onClick ExportButton.tsx:6
+exchange actor:Host -> ExportButton.tsx#ExportButton : {drawing} -> {<button>}
+exchange actor:User -> ExportButton.tsx#ExportButton : {Click} -> {drawing}
+annotate ExportButton.tsx#ExportButton : creates {<button>}
+annotate ExportButton.tsx#ExportButton : delivers {drawing}
+```
+
+Two use cases share one box: the Host renders the button; the User clicks it and gets the drawing as a file. This is the top line of the Export as PNG diagram, `Exchange {Click} For {blob}`, in miniature.
+
+## Rule 7: React
+
+1. **Wrappers.** `memo`, `forwardRef` and their `React.` forms are unwrapped: the box is the inner function, named by the outer binding.
+2. **Derived values.** `useMemo(f, deps)` is a creation in the component: its result is `f`'s return datum. `useCallback(f, deps)` yields a function, which is a resolution fact, not data.
+3. **State.** `const [s, setS] = useState(init)` is a store `store:<file>#<Component>.s`. Reading `s` is a store read; calling `setS(v)` is a store write (Rule 3). `useReducer` is the same, with `dispatch(action)` writing `action`.
+4. **Elements.** `<C a={x} />`, with `C` a workspace component, is an exchange from the enclosing box to `C`. Attributes expand like an object literal (Rule 2.5), `children` included; function-valued attributes are resolution facts. Got back is `C`'s rendered datum (Rule 6.4). Intrinsic tags such as `<li>` are not boxes.
+5. **Callback props.** A call to a function prop (`onPick(item)`) resolves to each function passed for that prop at the component's JSX sites. Each is an exchange from the component to the box enclosing the passed function. The use case that rendered the component supplies the function, so the Tier 1 walk resolves it. When the use case starts inside the component, with no rendering site in it, Tier 2 resolves the prop through its declared type, and Tier 1 writes `gap … : unresolved-call`.
+6. Class props. `this.props` in a class component is data its renderer gave it at render, not a store. A method that reads `this.props.x` gets `{x}` from the Host: `exchange actor:Host -> App.tsx#App.getName : {name#2} -> ∅`, with `actor Host : render App.tsx#App`. Fixture `react/class-props`.
+
+### Fixture `react/callback-prop`
+
+```tsx
+// List.tsx
+import React, { memo, useMemo } from "react";
+
+type Props = { items: string[]; onPick: (item: string) => void };
+
+export const List = memo(function List({ items, onPick }: Props) {
+  const sorted = useMemo(() => [...items].sort(), [items]);
+  return <ul>{sorted.map((item) => <li onClick={() => onPick(item)}>{item}</li>)}</ul>;
+});
+
+// Page.tsx
+import React, { useState } from "react";
+import { List } from "./List";
+
+export function Page({ items }: { items: string[] }) {
+  const [picked, setPicked] = useState<string | null>(null);
+  return <List items={items} onPick={(item) => setPicked(item)} />;
+}
+```
+
+`entry.json`: `{ "entry": "Page.tsx#Page", "actor": "Host" }`
+
+```
+actor Host : entry Page.tsx#Page
+actor User : dom-event onClick List.tsx:7
+tier2: exchange List.tsx#List -> Page.tsx#Page : {item} -> ∅
+exchange Page.tsx#Page -> List.tsx#List : {items} -> {<ul>}
+exchange Page.tsx#Page -> store:Page.tsx#Page.picked : {item} -> ∅
+exchange actor:Host -> Page.tsx#Page : {items} -> {<ul>}
+exchange actor:User -> List.tsx#List : {Click} -> ∅
+annotate List.tsx#List : creates {<ul>} from {sorted}
+annotate List.tsx#List : creates {sorted} from {items}
+annotate store:Page.tsx#Page.picked : updates {picked} from {item}
+part item of sorted
+tier1: gap List.tsx#List : unresolved-call onPick List.tsx:7
+```
+
+`Page` returns `<List …/>`, which is the exchange with `List`, so the Host gets `List`'s `<ul>`. The click gets back `∅`: picking writes state and delivers nothing.
+
+### Fixture `tier2/typed-callback-prop`
+
+The use case starts inside the component, so no rendering site supplies `onExport`. Its declared type, `App["onExport"]`, leads the checker to the method.
+
+```tsx
+// App.ts
+export class App {
+  onExport(doc: string) {
+    return new Blob([doc]);
+  }
+}
+
+// Modal.tsx
+import React from "react";
+import { fileSave } from "browser-fs-access";
+import type { App } from "./App";
+
+// Größe 🙂: non-ASCII before the call site checks UTF-8 to UTF-16 positions.
+type Props = { doc: string; onExport: App["onExport"] };
+
+export function Modal({ doc, onExport }: Props) {
+  return (
+    <button
+      onClick={() => {
+        const blob = onExport(doc);
+        fileSave(blob);
+      }}
+    >
+      Export
+    </button>
+  );
+}
+```
+
+`entry.json`: `{ "entry": "Modal.tsx#Modal", "actor": "Host" }`
+
+```
+actor Host : entry Modal.tsx#Modal
+actor User : dom-event onClick Modal.tsx:11
+tier2: exchange Modal.tsx#Modal -> App.ts#App.onExport : {doc} -> {blob}
+exchange actor:Host -> Modal.tsx#Modal : {doc} -> {<button>}
+exchange actor:User -> Modal.tsx#Modal : {Click} -> {blob}
+tier2: annotate App.ts#App.onExport : creates {blob} from {doc}
+annotate Modal.tsx#Modal : creates {<button>}
+annotate Modal.tsx#Modal : delivers {blob}
+tier1: gap Modal.tsx#Modal : unbalanced {blob}
+tier1: gap Modal.tsx#Modal : unresolved-call onExport Modal.tsx:12
+```
+
+`onExport` is called, so it is a function, not data, and the Host gives only `{doc}` (Rule 1.2). At Tier 1 the call's result is still `blob`, but nothing made it, so the User still gets it and `Modal` is unbalanced (Rule 9.3).
+
+## Rule 8: use-case slicing
+
+The unsliced trace of Export as PNG includes the SVG and clipboard exports, the dialog preview and about fifty store reads in `App.render`. Slicing removes them.
+
+1. **Use case.** One entry with its actor. Every rule above runs per use case.
+2. **Forward pass.** From the entry, propagate constant arguments (literals, enum members, `as const` values) into callees, one context per distinct set of constants. Prune branches whose condition is decided by them: `===`, `!==`, `switch`, and literal booleans.
+3. **Reachability.** Keep calls on surviving branches only.
+4. **Backward pass.** From the use case's outputs (delivered data, the entry's got-back set, and store writes) keep only exchanges and annotations on their lineage. Everything else is dropped, however reachable. A call that leads to a box doing kept work is kept with it.
+5. Slicing never removes a `gap` on a surviving path: an unknown there may be an output's source.
+6. Conditions. An exchange inside a branch the forward pass could not decide ends with `when <source text>`: the condition of the asker's own branches, joined with `&&`, on one line and cut to 80 characters. The else side is `!cond`; `a && f()` runs f `when a`, `a || f()` `when !a`, `a ?? f()` `when a == null`; an undecided switch case is `when d === v`. Conditions of a caller's branches are not repeated on its callee's lines. After an undecided if, a local holds what either branch left in it. The diagram draws these lines dashed. Fixture `slicing/conditional`.
+7. Errors. A `catch` block runs `when throws`, a `.catch(f)` callback `when rejected`, and a `finally` block or callback always. The caught error is made by the box that catches it. Fixture exchanges/calls-run. Found on hono, whose `#dispatch` hands errors to `#handleError`.
+8. Requests to actors are outputs. What a box gives an actor (a Database query, a header to the Client) is an output like a store write, whatever its answer is used for. A call to a box whose kept work reaches outside (asks an actor, writes a store, or calls a box that does) is kept, whatever it gets back. Fixture actors/database; found on cal.com, whose `findUnique` result only decides branches.
+
+### Fixture `slicing/constant-branch`
+
+```ts
+// export.ts
+import { fileSave } from "browser-fs-access";
+
+const scene = { doc: "" };
+
+export function setDoc(doc: string) {
+  scene.doc = doc;
+}
+
+export async function onExportPng() {
+  await exportAs("png", scene.doc);
+}
+
+async function exportAs(type: "png" | "svg", doc: string) {
+  if (type === "svg") {
+    const svg = toSvg(doc);
+    await fileSave(svg, { fileName: "doc.svg" });
+  } else {
+    const png = toPng(doc);
+    await fileSave(png, { fileName: "doc.png" });
+  }
+}
+
+function toSvg(doc: string): Blob {
+  return new Blob([doc], { type: "image/svg+xml" });
+}
+
+function toPng(doc: string): Blob {
+  return new Blob([doc], { type: "image/png" });
+}
+```
+
+`entry.json`: `{ "entry": "export.ts#onExportPng", "actor": "User", "event": "Click" }`
+
+```
+actor User : entry export.ts#onExportPng
+exchange actor:User -> export.ts#onExportPng : {Click} -> {png}
+exchange export.ts#exportAs -> export.ts#toPng : {doc} -> {png}
+exchange export.ts#onExportPng -> export.ts#exportAs : {"png", doc} -> {png}
+exchange export.ts#onExportPng -> store:export.ts#scene : ∅ -> {doc}
+annotate export.ts#exportAs : delivers {png}
+annotate export.ts#onExportPng : reads {doc}
+annotate export.ts#toPng : creates {png} from {doc}
+part doc of scene
+```
+
+`"png"` decides `type === "svg"`, so `toSvg` and the SVG `fileSave` are pruned. `setDoc` is not reachable from the entry. `scene` is a store because `setDoc` mutates it, even though this use case only reads it. `Blob` is a built-in outside both catalogs, so `toPng` creates `png` from its data argument; the MIME string is a constant, not a datum.
+
+## Rule 9: balance and gaps
+
+1. **Balance.** For each box, Out ⊆ In ∪ Reads ∪ Creates ∪ Updates.
+   - In: data given to the box, and data it got back from its own exchanges.
+   - Out: data it gives, data it answers with, and data it delivers.
+2. Each datum in Out that the right side does not cover is written `gap <box> : unbalanced {x}`.
+3. **Gaps are never filled.** The analyzer does not invent a creation, a name or a callee to make a box balance. The result of an unresolved or dynamic call is still a datum, named by its binding, that no box creates: it travels on, and the first box to pass it on is unbalanced.
+4. **Gap sites.** Every gap other than `unbalanced` names `file:line` and the source text of the call:
+   - `unresolved-call`: the callee is a name no tier can resolve.
+   - `dynamic-dispatch`: the callee is chosen at run time (computed key, `any` receiver). Unlike an external call (Rule 1.6), it creates nothing.
+   - `unknown-type`: a datum's type, needed for `?` or for a catalog match, is unknown.
+   - `depth-limit`: summary iteration stopped (Rule 5).
+
+### Fixture `gaps/dynamic-dispatch`
+
+```ts
+// dyn.ts
+export function run(id: string) {
+  const record = (globalThis as any)[id]();
+  return record;
+}
+```
+
+`entry.json`: `{ "entry": "dyn.ts#run", "actor": "Host" }`
+
+```
+actor Host : entry dyn.ts#run
+exchange actor:Host -> dyn.ts#run : {id} -> {record}
+gap dyn.ts#run : dynamic-dispatch dyn.ts:2 (globalThis as any)[id]()
+gap dyn.ts#run : unbalanced {record}
+```
+
+The diagram still shows the Host getting `record` back, with the gap marked on `run`, rather than hiding the exchange or guessing its source.
+
+## Rule 10: closed boxes
+
+A closed box is computed from the function-level trace, never by re-analysis, so every level agrees with the one below it.
+
+1. **Containment.** A folder contains its files and subfolders; a file contains its functions and its stores.
+2. **Exchanges.** An exchange between two boxes inside closed box `B` disappears. One that crosses `B`'s edge is redrawn from or to `B` with its sets unchanged. Identical redrawn lines merge; lines with different sets stay separate.
+3. **Annotations.** `B`'s annotations are the union of its children's, restricted to data that cross `B`'s edge (Rule 4.2 at `B`'s boundary). `from` sets are traced through internal exchanges back to data entering `B`.
+4. **Create then update.** A datum created inside `B` and updated inside `B` becomes one `creates {x} from {…}`, joining both sets.
+5. `name` lines are written at function level only; `part` lines survive only for data still shown.
+
+### Fixture `identity/rename`, `--level file`
+
+```
+actor Host : entry app.ts#onSave
+exchange actor:Host -> app.ts : {draft} -> {receipt}
+exchange app.ts -> store.ts : {draft, tag} -> {receipt}
+annotate app.ts : creates {tag}
+annotate store.ts : creates {receipt} from {draft, tag}
+```
+
+The `save` → `persist` exchange is inside `store.ts`, so it disappears; `persist`'s creation becomes the file's.
+
+### Fixture `mutation/through-callees`, `--level file`
+
+```
+actor Host : entry canvas.ts#onRender
+exchange actor:Host -> canvas.ts : {items} -> {canvas}
+annotate canvas.ts : creates {canvas} from {items}
+```
+
+`onRender` creates `canvas`, `paint` and `addLine` update it, all inside `canvas.ts`: the closed file shows a single creation. `item` no longer crosses any edge, so `part item of items` is gone.
+
+## Acceptance: Export as PNG
+
+Milestone one is met when the analyzer, run on excalidraw at commit `4372494d` with the entry below, passes three checks. Paths are relative to `packages/excalidraw/`.
+
+`entry.json`: `{ "entry": "components/ImageExportDialog.tsx#ImageExportModal", "actor": "User", "event": "Click", "site": "components/ImageExportDialog.tsx:438" }`
+
+The hand-built prototype trace is not the golden. Reading the source against Rules 1–10 shows it skipped helper exchanges and named some data loosely (see Reconciliations). So the checks are structural; the full trace is blessed only after they pass and its diff against the prototype has been reviewed.
+
+**Status, 2026-12-07: met at Tier 2.** The checks live in `fixtures/acceptance/excalidraw-export-png/checks.txt` and run in `tests/acceptance.rs` when `FLOWMAP_EXCALIDRAW` points at a checkout. Tier 2 needs excalidraw's dependencies, installed with `pnpm install --ignore-scripts`: without them the literal type of `EXPORT_IMAGE_TYPES.png` is unknown, the slice cannot decide `exportCanvas`'s branches, and the SVG branch stays. The run takes about a second and yields about 360 lines. The checks stay line by line rather than a full golden trace, so harmless changes elsewhere in the trace don't fail the run.
+
+### Check 1: required edges and annotations
+
+```
+exchange actor:User -> components/ImageExportDialog.tsx#ImageExportModal : {Click} -> {blob}
+edge components/ImageExportDialog.tsx#ImageExportModal -> data/index.ts#prepareElementsForExport
+tier2: edge components/ImageExportDialog.tsx#ImageExportModal -> components/App.tsx#App.onExportImage
+edge components/App.tsx#App.onExportImage -> components/App.tsx#App.getName
+edge components/App.tsx#App.onExportImage -> data/index.ts#exportCanvas
+edge data/index.ts#exportCanvas -> scene/export.ts#exportScene
+edge scene/export.ts#exportScene -> scene/export.ts#exportToCanvas
+edge scene/export.ts#exportToCanvas -> renderer/staticScene.ts#renderStaticScene
+edge data/index.ts#exportCanvas -> data/blob.ts#canvasToBlob
+tier2: edge data/index.ts#exportCanvas -> data/image.ts#encodePngMetadata
+edge data/index.ts#exportCanvas -> data/filesystem.ts#fileSave
+annotate data/blob.ts#canvasToBlob : creates {blob} from {canvas}
+annotate data/filesystem.ts#fileSave : delivers {blob}
+annotate renderer/staticScene.ts#renderStaticScene : updates {canvas} from *
+```
+
+`edge A -> B` matches any exchange from `A` to `B`; `from *` matches any set. Each `tier2:` line is a `gap` in the Tier 1 run: the callback prop `onExportImage` and the dynamic `import("./image")`.
+
+The Tier 1 run is shorter than these lines suggest. With `onExportImage` unresolved, no result of `prepareElementsForExport` reaches the actor, so the slice keeps only `actor:User -> ImageExportModal : {Click} -> ∅` and the `unresolved-call onExportImage` gap at `components/ImageExportDialog.tsx:439`. Its checks are that line, that gap, and Check 2.
+
+### Check 2: nothing off the slice
+
+No box from the SVG export, clipboard export, blob export or dialog preview appears, and `App.render` has no store reads in this use case. Concretely, none of these boxes may appear: `scene/export.ts#exportToSvg`, `scene/export.ts#exportToBlob`, `clipboard.ts#copyBlobToClipboardAsPng`, and any box reached only from the preview's render path.
+
+### Check 3: balance
+
+Every box kept by the slice balances, or carries a gap that names a site. No `unbalanced` gap without a second gap explaining it.
+
+At Tier 2 no box is unbalanced. The one gap is `dynamic-dispatch` at `data/restore.ts:1321`, a call through `LegacyAppStateMigrations[legacyKey]`.
+
+### Reconciliations with the prototype
+
+The blessed trace will differ from the prototype in these places. Each follows from a rule above, so the prototype changes, not the rule.
+
+1. `this.state` passed whole is datum `state` (Rule 3.3); `appState` becomes its local name in `exportCanvas`.
+2. `this.getName()` is an exchange with `App.getName`, which reads `name` from `state`, not a store read by `onExportImage` (Rule 5).
+3. The “App instance” store splits into `store:…#App.fonts` and `store:…#App.renderEnvironment` (Rule 3.2).
+4. `"Export to PNG"` is datum `description`, named by its key (Rule 2.5).
+5. `fileSave`'s result is datum `fileHandle?`, named by `onExportImage`'s binding; “fileSave result” goes away. It shares its name with `exportCanvas`'s `fileHandle` option, a different datum (Rule 2.7).
+6. Helpers the prototype skipped become exchanges: `configExportDimension`, `updateImageCache`, `getExportRenderEnvironment`, the `Scene` methods behind `getNonDeletedElements`.
+7. `transforms` annotations become `creates … from` (Rule 4); `JSX` becomes `<Dialog>` and `<div>` in the render use case (Rule 6.4).
+8. `encodePngMetadata` and the `setState({ fileHandle })` write depend on `this.state.exportEmbedScene`, which is not a constant, so both stay in the slice (Rule 8.2).
+9. The `type` argument is datum `EXPORT_IMAGE_TYPES.png`, named by its source text (Rule 2.4). Tier 2 reads its literal type `"png"`, which decides `exportCanvas`'s branches (Rule 8.2).
+10. fileSave's result is named `fileHandle`, without the `?`. `fileSave` now shows `creates {fileHandle}`, and the `setState({ fileHandle })` write is in the slice (Rule 3.7).
+11. `getName`'s `name` comes from `store:…#App.props` and `store:…#App.state`, because `this.props` is still treated as a store (see the open question).
+12. Each call site makes its own data, so the results of `t()` at different sites are different data and leave the slice when nothing uses them.
+13. `canvas` reaches `canvasToBlob` through `new Promise(executor)` and `.then`. `getContext` makes the context a part of the canvas, so drawing through the context updates `{canvas}`.
+14. `name` stays in the slice as an argument to the sink `fileSave`, though `fileSave` does not deliver it.
+
+## Acceptance: hono app.fetch
+
+The second corpus use case, hand-traced from the source before the analyzer ran on it. Hono is a library: a request comes in through `app.fetch` and a Response goes out, and the route handler is whatever the app registered, so it is an expected gap. Status, 2026-12-09: met at Tier 1 and Tier 2 (the traces are the same), in about half a second, with about 300 lines. The checks run in tests/acceptance.rs when FLOWMAP\_HONO points at a checkout.
+
+Corpus: hono 5.0.0 at commit `f2d1868`, dependencies installed with `pnpm install --ignore-scripts`. Paths are relative to `src/`; Tier 2 uses `tsconfig.build.json`.
+
+`entry.json`: `{ "entry": "hono-base.ts#Hono.fetch", "actor": "Host" }`
+
+### Hand trace
+
+1. `actor:Host -> hono-base.ts#Hono.fetch : {request, rest} -> {res}`. `fetch` is an arrow function in a class property (hono-base.ts:415); `rest` is its `...rest` parameter, read as `rest[0]` and `rest[1]`, which are `rest` itself (Rule 4).
+2. `Hono.fetch -> Hono.#dispatch` (hono-base.ts:420), given `request` and `rest`, with `request.method` passed inline. `#dispatch` is a private method (hono-base.ts:341).
+3. `Hono.#dispatch -> Hono.#dispatch` with `"GET"`, when `method === 'HEAD'` (hono-base.ts:350); the outer call wraps the result in `new Response(null, …)`.
+4. `this.getPath(request, { env })` (hono-base.ts:353): `getPath` is a field set in the constructor to `options.getPath ?? getPath` or `getPathNoStrict` (hono-base.ts:181). Proposed: exchanges with `utils/url.ts#getPath` and `utils/url.ts#getPathNoStrict`, plus a dynamic-dispatch gap for `options.getPath`. `path` is created by getPath from request.
+5. `this.router.match(method, path)` (hono-base.ts:354): `router` is a store, the route table (`store:hono-base.ts#Hono.router`), read by #dispatch. Its value is set by the subclass constructor (hono.ts:26) to `options.router ?? new SmartRouter(…)`. Proposed: an exchange with `router/smart-router/router.ts#SmartRouter.match`, plus a dynamic-dispatch gap.
+6. `#dispatch -> context.ts#Context.constructor` (hono-base.ts:356), given `{env, executionCtx, matchResult, path, request}`; the handlers in the options are functions, not data (Rule 1.2). The constructor writes its fields: `store:context.ts#Context.#rawRequest`, `#path`, `#matchResult`, `env`, `#executionCtx`.
+7. The route handler, `matchResult[0][0][0][0](c, …)` (hono-base.ts:369) and `handler(context, …)` in compose (compose.ts:54): dynamic-dispatch gaps. Expected; they are the app's code.
+8. Not found: `#dispatch -> hono-base.ts#notFoundHandler` when no handler answers (hono-base.ts:380, 383), and `compose -> notFoundHandler` (compose.ts:70). Proposed, as in 4: the `#notFoundHandler` field's initializer (hono-base.ts:195) is a callee, and `app.notFound(handler)` assigning a parameter adds a dynamic-dispatch gap. `notFoundHandler -> context.ts#Context.text` with `{"404 Not Found", 404}` (hono-base.ts:32): `text` is a getter that returns the function called.
+9. `Context.text -> Context.#newResponse` (context.ts:777) and `Context.text -> setDefaultContentType` (context.ts:780); `#newResponse -> createResponseInstance` (context.ts:718), which creates the Response with `new Response` (context.ts:336). `text` and `#newResponse` read `#preparedHeaders`, `#status`, `#res` and `finalized`.
+10. Several handlers: `#dispatch -> compose.ts#compose` (hono-base.ts:386), given `matchResult`, then `await composed(c)` (hono-base.ts:390) calls the closure compose returned, which is compose's box again, given `c`. Compose writes `context.res = res` through the `res` setter: `compose -> Context.res`, which writes `store:context.ts#Context.#res`.
+11. Errors: `#dispatch -> Hono.#handleError` (hono-base.ts:373, 382, 399), given `{c, err}`, which calls `toError` (compose.ts:4), writes `c.error`, and calls the `errorHandler` field, proposed as in 4: `hono-base.ts#errorHandler`, plus a gap for `app.onError(handler)`. Compose calls the same handler as `onError` (compose.ts:62). errorHandler calls `err.getResponse()` (hono-base.ts:37), a dynamic-dispatch gap (the error's class is not known), then `c.newResponse` or `c.text`.
+
+### Checks
+
+`fixtures/acceptance/hono-fetch/checks.txt` holds the edges in 1–11, forbids boxes from `jsx/`, `middleware/`, `helper/`, `client/`, `validator/` and `adapter/`, and allows only these gaps: dynamic-dispatch at hono-base.ts:353 (getPath), 354 (router), 369 (the route handler), 380 and 383 (notFound), 338 (errorHandler), compose.ts:62 (onError) and 70 (onNotFound); unresolved-call `handler` at compose.ts:54; and compose's unbalanced result of that handler (`gaps-only unbalanced <box>` is new for this).
+
+### What the run found
+
+Each new rule has a fixture; the numbers below are the hand trace's items.
+
+- Rules 1.11 (classes and calls through fields, with your choice: the code's values plus a gap), 1.12 (calls the walk runs), 2.9 (store writes name their value) and 8.7 (errors) came from this trace. The call to `#dispatch` that was dropped without a gap now resolves.
+- 3\. The HEAD re-dispatch is an exchange from `#dispatch` to itself, but nothing comes back through it, so slicing drops it.
+- 5\. The router field has three classes: `SmartRouter` from `Hono` and the quick preset, `PatternRouter` from the tiny preset.
+- 11\. `err.getResponse()` is a method of an error whose class is not known, so it is a call outside the workspace (Rule 1.6), not a gap.
+- Each call site makes its own data, so the 404 and 500 responses appear once per site (`text()`, `createResponseInstance()`: hono returns them unbound, Rule 2.6).
+- Getters now run in excalidraw too: `this.renderEnvironment` is an exchange with `App.renderEnvironment`, which reads `store:…#App.host`, and exportCanvas is given `renderEnvironment`. The trace grows to about 530 lines, with the link-icon cache the export's render fills.
+
+## Acceptance: express res.json
+
+The third corpus use case, and the first in plain JavaScript with CommonJS `require`. App code calls `res.json(obj)`; the headers and the body go to the HTTP client through Node's `ServerResponse`. Status, 2026-12-09: met at Tier 1, with about 90 lines. The checks run in tests/acceptance.rs when FLOWMAP\_EXPRESS points at a checkout.
+
+Corpus: express 5.3.0 at commit `43fca52`. Paths are relative to `lib/`. No tsconfig, so Tier 1 only.
+
+`entry.json`: `{ "entry": "response.js#res.json", "actor": "Host" }`
+
+### Hand trace
+
+1. `actor:Host -> response.js#res.json : {obj} -> ∅`. `res` is a module object made by `Object.create(http.ServerResponse.prototype)` (response.js:42), and `res.json = function json(obj)` (response.js:236) makes the box `res.json`, as an object literal's function property would (Rule 1.10). It returns `this`, the response object, which is not data, so the Host gets nothing back: what the call produces goes to the Client.
+2. `this.app` (response.js:238) reads `store:response.js#res.app`; `app.get('json escape')` and the two settings after it are calls on the app object, outside the codebase here (Rule 1.6), so res.json creates `escape`, `replacer` and `spaces` from `app`.
+3. `res.json -> response.js#stringify : {escape, obj, replacer, spaces} -> {json}` (response.js:242). `body` is the caller's name for it.
+4. `res.json -> res.get` (response.js:245), then `res.json -> res.set : {"Content-Type", "application/json"} -> ∅ when !this.get('Content-Type')` (response.js:246). `res.set = res.header = function header` (response.js:671) is one function under two names; its box is `res.set`, the first name.
+5. `res.set -> actor:Client : {field, value} -> ∅` (response.js:685): `this.setHeader` is Node's ServerResponse method, a sink whose actor is the Client; res.set delivers `value`, made from `val` by `mime.contentType` when the field is Content-Type.
+6. `res.json -> res.send : {json} -> ∅` (response.js:249). In send, `typeof chunk` is not a constant, so each `case` is a branch: `res.send -> res.set` for Content-Type with `setCharset` (utils.js:225) when it is a string, `res.send -> res.type` for `'html'`, which calls `res.set`, and `res.send -> res.json` for an object, back to the box that called it (Rule 1.12: not entered again).
+7. `res.send -> res.set` for Content-Length (response.js:183) and ETag (response.js:191); `etagFn(chunk, encoding)` (response.js:190) calls a setting's value: an unresolved-call gap. `res.send -> res.status : {304}` when `req.fresh` (response.js:196), which writes `store:response.js#res.statusCode`.
+8. `res.send -> actor:Client : {chunk, encoding} -> ∅` (response.js:218): `this.end` delivers the body; `this.end()` for HEAD delivers nothing (response.js:215).
+
+### Checks
+
+The edges in 1–8; the lines `res.set -> actor:Client` and `res.send -> actor:Client` with what they deliver; forbidden boxes from `application.js`, `request.js` and `view.js`, and `res.sendFile`, `res.jsonp` and `res.redirect`; and the one gap at response.js:190.
+
+### What the run found
+
+- Rules 1.13 (JavaScript, CommonJS, module objects, prototypes) and 6.8 (a sink's own actor) came from this trace, with fixture exchanges/commonjs. Rule 1.12 now covers any box reached again while it runs, not only a function calling itself: `res.send -> res.json` is such a line.
+- `this.statusCode = code` was not written to its store before: a write to a public field through `this` was dropped. It now is (Rule 3.2), so `res.status -> store:response.js#res.statusCode` appears.
+- 4, 6. `res.contentType = res.type = function contentType` makes the box `res.contentType`, its first name; `this.type('html')` is an exchange with it.
+- `res.set`'s value is `String(val)`, or `mime.contentType` of it for Content-Type: after the undecided `if`, both, so each header line to the Client carries two data (`value`, `value#2`).
+- `len = chunk.length` is an inline access, so `len` is `chunk` (Rule 4.4) and the Content-Length header carries the body's data.
+- The unbalanced `etag` in res.send is the result of the unresolved `etagFn` call, which the one gap explains.
+
+## Acceptance: cal.com reserveSlot
+
+The fourth corpus use case, and the first in a monorepo: the handler imports workspace packages by name (`@calcom/features/…`, `@calcom/lib/…`), and the source root is the whole repository, about 5,000 files. A booker reserves a time slot while filling in the booking form; Prisma calls are exchanges with a Database actor, and the cookie goes to the Client. Status, 2026-12-09: met at Tier 1, from the repository root, in about 0.7 s for about 5,000 files. The checks run in tests/acceptance.rs when FLOWMAP\_CALCOM points at a checkout.
+
+Corpus: cal.com at commit `ae027bb`. Paths are relative to the repository root. Tier 1: Tier 2 needs cal.com's dependencies and its generated Prisma client, too large to install here. The fixture carries a `catalog.toml` naming `@calcom/prisma`'s `PrismaClient`, as a project would in `.flowmap/catalog.toml`.
+
+`entry.json`: `{ "entry": "packages/trpc/server/routers/viewer/slots/reserveSlot.handler.ts#reserveSlotHandler", "actor": "Host" }`
+
+The handler file is `reserveSlot.handler.ts` below, in `packages/trpc/server/routers/viewer/slots/`.
+
+### Hand trace
+
+1. `actor:Host -> reserveSlotHandler : {ctx, input} -> {uid}`. tRPC calls the handler with `{ ctx, input }` (line 24), typed `ReserveSlotOptions` in the same file: ctx holds `prisma`, `req` and `res`. It returns `{ uid }` (line 122).
+2. `uid` is the request's cookie or `uuid()` (line 26), made from `req`; `releaseAt` is made by dayjs from `MINUTES_TO_BOOK` (line 29).
+3. `reserveSlotHandler -> actor:Database : {select, where} -> {eventType}` (line 30): `prisma` is a `PrismaClient` from `@calcom/prisma`, so `prisma.eventType.findUnique(…)` is a Database exchange. Its object argument expands by key; `where` holds `eventTypeId` (Rule 2.5).
+4. `reserveSlotHandler -> actor:Database : {select, where} -> {bookingWithAttendees} when eventType.seatsPerTimeSlot` (line 47).
+5. `new PrismaSelectedSlotRepository(prisma)` (line 67): `@calcom/features/selectedSlots/repositories/PrismaSelectedSlotRepository` is a file in `packages/features`. Its constructor's parameter property `private prismaClient: PrismaClient` writes `store:…#PrismaSelectedSlotRepository.prismaClient`.
+6. `reserveSlotHandler -> PrismaSelectedSlotRepository.findReservedByOthers : {eventTypeId, slot, uid} -> {reservedBySomeoneElse}` (line 68); it calls its private `findFirst` with `{where}`, which asks `actor:Database` through `this.prismaClient.selectedSlots.findFirst` (PrismaSelectedSlotRepository.ts:11), typed by the field.
+7. `reserveSlotHandler -> actor:Database : {create, update, where} -> … when eventType && shouldReserveSlot && !reservedBySomeoneElse && !_isDryRun` (line 83), once per user of the event type, in `eventType.users.map(…)`.
+8. `reserveSlotHandler -> actor:Client : {"Set-Cookie", …}` (line 114): `res` is a `NextApiResponse` from `next`, and `res?.setHeader` a sink to the Client, through optional chaining. The value is `serialize("uid", uid, …)` from the `cookie` package, made from `uid`.
+
+### Checks
+
+The edges and lines in 1–8, nothing from `apps/`, `packages/app-store/` or `packages/ui/`, and no gaps.
+
+### What the run found
+
+- Rules 1.14 (workspace packages), 1.15 (written types and typed catalog lookups), 2.10 (a returned object gives what it holds), 3.8 (initialization) and 8.8 (requests to actors are outputs) came from this trace, with fixture actors/database. The built-in catalog gains `@prisma/client` `PrismaClient.*.*` (Database) and `next` `NextApiResponse.setHeader` (a sink to the Client).
+- 3–4. Without 8.8 the `findUnique` and `findFirst` queries were sliced away: their answers only decide branches.
+- 5\. The constructor's write of `prismaClient` is initialization (Rule 3.8) and nothing reads that field as data, so it and the call to the constructor leave the slice. `findFirst` still reaches the Database through the field's type.
+- 7\. The upsert's answer is unbound, `upsert()` (Rule 2.6); its `where` is `where#4`, numbered with the three other `where` objects the Database is given.
+- Fixing writes through `this` (Rule 1.13) and 3.8 together change excalidraw: constructor writes that something reads, such as `Fonts.fontResolvers`, are now in the trace, about 570 lines.
+
+## Trial: change-outreach petition enrichment
+
+The first run on a codebase Flowmap was not built against: `PetitionEnrichmentStage.handle` in `packages/app-worker`, a queue job that asks OpenAI for four enrichments and saves them to the database. Entry `{ "entry": "packages/app-worker/src/stage/petition-enrichment.ts#PetitionEnrichmentStage.handle", "actor": "Queue" }`, Tier 1, with a project catalog naming `@outreach/db` `PrismaClient.*.*` and `PrismaClient.$executeRaw` (Database) and `openai` `OpenAI.*.*` (OpenAI). 3,240 files, about 0.5 s.
+
+### What the first run showed
+
+Only `Queue -> handle : {job} -> {farmBatchId, petition, signalId}`. Every path below the stage was missing, for five reasons:
+
+1. The four compute classes are `export default class`, which was not indexed as an export.
+2. `@outreach/llm` and `@outreach/repositories` export `./dist/index.js`; with no build, nothing resolved.
+3. The clients are injected: `#llmClient: LlmClient` is given a constructor parameter, so only its written type says which class it is.
+4. `const [pitchability, topics, summary, geos] = await Promise.all([…])` bound nothing.
+5. The OpenAI call runs inside `this.#limit(() => …)`, and the merge is `` client.$executeRaw`…`  ``, a tagged template.
+
+### What the trace shows now
+
+- `Queue -> handle : {job} -> {farmBatchId, geos, petition, pitchability, response#4, response#6, signalId}`.
+- `handle` gives `{petition}` to each of ComputePitchability, ComputeTopics, ComputeSummary and ComputeGeos, and gets back one result each.
+- Each compute makes a command and gives it to `LlmClient.send`, which calls that command's `send` with the providers; all five commands reach `OpenAIProvider.request`, then `#send`, `#createResponse` and `actor:OpenAI` (`OpenAI.responses.create`).
+- ComputeGeos also asks the Database through `Repository.send -> ListZctaCentroidsCommand.invoke` (`zctaCentroid.findMany`).
+- `handle -> Repository.send` with `SignalExistsCommand` (`signal.findUnique`) and `MergeSignalEnrichmentCommand`, whose `invoke` gives `{id, stringify()}` to the Database through `$executeRaw`.
+- Seven gaps, all real: three calls to an injected `random`, and four calls through fields holding functions from outside (`#limit`, `#onRetry`, `#onComplete`, `#isRetryable`).
+
+### Still wrong
+
+- topics and summary show as `response#4` and `response#6` in the Queue's line: each is named where it was made, in the compute class (Rule 2), not by the name the stage gives it. The `name` line holds both. Rule 2.11 now lets you name them topics and summary in the app, on every line from the command that makes them to the Queue.
+- `OpenAIProvider.request` appears once per command, numbered (`openaiPayload#2`, …), because each call site walks it again. Correct, but five near-identical copies.
+- The merge's payload reads `stringify()`, made from `patch`; the line does not say that patch is the four enrichments, though lineage does.
+
+### What the run found
+
+Rules 1.16 (injected objects), 1.17 (functions handed to unseen callees), 1.18 (array destructuring and `Promise.all`), 6.9 (tagged templates are calls) and the manifest entries in 1.14 came from this trace, with fixture exchanges/injected-clients, plus `export default` as an export. The built-in catalog gains `@prisma/client` raw queries. Excalidraw changes: `this.host.renderEnvironment` now runs AppHost's getter, and the font cache is reached through `this.fonts`, with two more real gaps.
+
+## Trial: change-outreach enrichment decision API
+
+The second change-outreach flow, and the first HTTP route: `POST` submit-enrichment-decision in `apps/api/src/routes/enrichment-queue.ts`, a Fastify handler that a reviewer's request reaches. Entry `{ "entry": "apps/api/src/routes/enrichment-queue.ts#enrichmentQueueRoutes", "actor": "Client", "site": "apps/api/src/routes/enrichment-queue.ts:81" }`, Tier 1. The project catalog adds `@outreach/queue` `QueueClient.add` (a sink to the Queue, payload 1) and `@outreach/db` `PrismaClient.$transaction` (a callback). About 130 lines.
+
+### What the first run showed
+
+Nothing: the handler is an arrow in an object passed to `f.route`, and an entry could only be a named function or a DOM event handler.
+
+### What the trace shows now
+
+- `Client -> handler : {reply, request} -> …`, then `SubmitEnrichmentDecisionController.control`, `EnrichmentSendSteps` (`deliveryEnabled`, `precheck`, `assertSendable`, `record`, `enqueueDelivery`) and the repository commands.
+- The Database answers the feature flag, the contact and review lookups, and a raw `sql()` query; the review is written in a transaction (`enrichmentReview.create`, `contactEnrichmentEvent.create` and `createMany`).
+- `enqueueDelivery -> actor:Queue : {"deliver", enrichmentHubspotDeliveryJobId(), …}`: the HubSpot delivery job.
+- One gap, real: `#reportLostEnqueue`, a function the route passes in.
+
+### Still wrong
+
+- The Client gets `{code()}`: the handler returns `reply.code(201).send(result)`, and at Tier 1 nothing says `reply` is a Fastify reply, so the chain is an outside call made from `result` and `reply`. Tier 2, or a type on the handler's parameter, would make `send` a sink to the Client. Fixed by Rule 6.12: the Client now gets {result}.
+- The job's `{ reviewId }` shows as the name the transaction gives the new review's id; renaming it in the app fixes it (Rule 2.11).
+
+### What the run found
+
+Rules 6.10 (handlers handed to something outside) and 6.11 (`[[callback]]` entries), with fixtures actors/route-handler and actors/transaction. A tagged template that no actor answers is named like an unbound call, `Prisma.sql`…\`\` as `sql()` (Rule 2.6).
+
+## Trial: change-outreach HubSpot delivery
+
+The third flow: `EnrichmentHubspotDeliveryStage.handle`, the queue job the decision route enqueues, which sends an approved creator to HubSpot as a contact and a deal. Entry `{ "entry": "packages/app-worker/src/stage/enrichment-hubspot-delivery.ts#EnrichmentHubspotDeliveryStage.handle", "actor": "Queue" }`, Tier 1. The project catalog adds `@outreach/crm` `Providers.hubspot.*` (HubSpot). About 435 lines.
+
+### What the first run showed
+
+Only the Queue's line. The stage takes its clients from `this.#config`, a field typed by an interface, so `crmClient`, `llmClient` and `repository` had no type and every call through them was outside the workspace. The CRM's seam, `providers.hubspot`, is an object of wrapper functions built at run time, imported by commands as `../providers.js`, a path no catalog entry could name.
+
+### What the trace shows now
+
+- `Queue -> handle : {job} -> {dealId, reason, status}`.
+- The Database answers the review, the contact link, the pitch and the feature flag, and the review is updated as delivery goes.
+- OpenAI writes the email copy, through the same provider as petition enrichment.
+- HubSpot answers `findContactByEmail`, `createContact`, `updateContact`, `listContactDeals` and `createDeal`.
+- The Queue receives a stop job when the creator has replied.
+- The gaps are the provider's, as in the first trial.
+
+### Still wrong
+
+- `creates {status}` names no inputs: the statuses are literals, which are constants, not data.
+
+### What the run found
+
+Rules 1.20 (typed fields, workspace types by package) and 2.13 (output fields), with fixture actors/crm-delivery.
+
+## Open questions
+
+Each is decided by running the analyzer on excalidraw and reading the result, then recorded here as a rule change with its fixture.
+
+1. **Conditional exchanges.** Resolved 2026-12-08 by Rule 8.6: an exchange in an undecided branch ends with `when <source text>`. `encodePngMetadata` is asked `when appState.exportEmbedScene`.
+2. **Nested literals.** Resolved 2026-12-08 by Rule 2.5: a nested object literal is one datum named by its key, with part lines. `exportScene` is given `{config#2, data, type}`.
+3. **`this.props` in class components.** Resolved 2026-12-08 by Rule 7.6: data the Host gave at render, not a store. The acceptance trace has `actor:Host -> App.getName : {name#2} -> ∅`.
+4. **Same-name data in one box.** Resolved 2026-12-08 by Rule 2.7: they are numbered (`blob`, `blob#2`), and a numbered datum's name line says where it was made.
+5. **Position units.** Resolved 2026-12-07: the TypeScript API counts UTF-16 code units, so the analyzer converts oxc's UTF-8 byte offsets. The tier2/typed-callback-prop fixture puts non-ASCII text before its call site to keep it that way.
+6. **Tier 1 baseline.** Measured 2026-12-08 with oxc. Started at `App.onExportImage` (Host), Tier 1 and Tier 2 traces are the same: 108 exchanges between 73 pairs of boxes, the same one gap. Their lines differ only in how two `type` data are numbered. On Export as PNG, Tier 2 adds two things: it resolves the `onExportImage` callback prop from inside the dialog (without it, Tier 1 stops at that call), and it reads `EXPORT_IMAGE_TYPES.png` as `"png"`, which prunes the SVG and clipboard branches.
+7. **Dynamic imports.** Resolved 2026-12-08 by Rule 1.9: a literal `import()` specifier is followed at Tier 1.
+8. **Catalog format.** Resolved 2026-12-08 by Rule 6.6: TOML, `[[sink]]` and `[[mutator]]` tables, in `.flowmap/catalog.toml`. Sources and Server exchanges followed the same day as \[\[exchange\]\] entries (Rule 6.7).
+9. **Ancestor updates.** Resolved 2026-12-08 by Rule 5.6: `updates {frameRendering} from ∅` no longer shows on `exportScene`, `exportToCanvas`, `exportCanvas`, `onExportImage` or `ImageExportModal`, only on `configExportDimension`, which changes it. The acceptance checks say so.
