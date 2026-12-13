@@ -10,14 +10,27 @@ import { github } from "./release-draft.mjs";
  * A run of CI for main: a push to main, or one started by hand (which runs every job). A pull request's run
  * never builds the installers.
  */
-const isFull = (run) => (run.event === "push" && run.head_branch === "main") || run.event === "workflow_dispatch";
+const isMainRun = (run) => (run.event === "push" && run.head_branch === "main") || run.event === "workflow_dispatch";
 
-/** Of the full runs, `passed` once one succeeded, `failed` when every one finished without succeeding, else `waiting`. */
+/** Of main's runs, `passed` once one succeeded, `failed` when all finished without succeeding, else `waiting`. */
 export function ciVerdict(allRuns) {
-  const runs = allRuns.filter(isFull);
+  const runs = allRuns.filter(isMainRun);
   if (runs.some((r) => r.status === "completed" && r.conclusion === "success")) return "passed";
   if (runs.length > 0 && runs.every((r) => r.status === "completed")) return "failed";
   return "waiting";
+}
+
+/** The jobs a release needs to have run, not been skipped: a change that touches no Rust skips them. */
+const TESTS = { Rust: /^Rust \(/, Acceptance: /^Acceptance \(/ };
+
+/** Of TESTS, the ones a run's jobs did not run and pass. The installers may skip: the release builds its own. */
+export function untested(jobs) {
+  return Object.entries(TESTS)
+    .filter(([, pattern]) => {
+      const matching = jobs.filter((j) => pattern.test(j.name));
+      return matching.length === 0 || matching.some((j) => j.conclusion !== "success");
+    })
+    .map(([name]) => name);
 }
 
 const POLL_MS = 30_000;
@@ -36,17 +49,26 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (;;) {
     const { workflow_runs: runs } = await github(`/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=100`);
     const verdict = ciVerdict(runs);
-    const fullRuns = runs.filter(isFull).length;
+    const mainRuns = runs.filter(isMainRun).length;
     const waited = Date.now() - started;
     if (verdict === "passed") {
-      console.log(`CI passed on ${sha}.`);
-      break;
+      const passed = runs.filter((r) => isMainRun(r) && r.conclusion === "success");
+      const gaps = await Promise.all(
+        passed.map(async (r) => untested((await github(`/repos/${repository}/actions/runs/${r.id}/jobs?per_page=100`)).jobs)),
+      );
+      if (gaps.some((g) => g.length === 0)) {
+        console.log(`CI passed on ${sha}.`);
+        break;
+      }
+      const skipped = gaps[0].join(" and ");
+      console.log(`::error title=CI skipped tests::CI on ${sha} passed without ${skipped}: run ci.yml on it by hand, then rerun this job.`);
+      process.exit(1);
     }
     if (verdict === "failed") {
       console.log(`::error title=CI failed::CI did not pass on ${sha}: fix it on main and release again, or rerun CI, then this job.`);
       process.exit(1);
     }
-    if (fullRuns === 0 && waited > NO_RUN_MS) {
+    if (mainRuns === 0 && waited > NO_RUN_MS) {
       console.log(`::error title=No CI run::CI never ran for main on ${sha}: run ci.yml on it by hand, then rerun this job.`);
       process.exit(1);
     }

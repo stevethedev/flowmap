@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Which of CI's long jobs a change needs: Rust on three systems, the excalidraw acceptance test, and the
 // installers. ci.yml's `changes` job runs it and the jobs read its outputs; the quick jobs always run.
-// A skipped job counts as passed for required checks, so a pull request that touches none of a job's files
-// isn't held up by it.
+// A change that touches none of a job's files skips that job. Nothing requires these checks by name: a skipped
+// matrix job reports under its unexpanded name, so a required "Rust (ubuntu-latest)" would wait for ever.
 // Usage: node scripts/ci-changes.mjs <base> <head>   (the files changed between two commits)
 //        node scripts/ci-changes.mjs all            (everything, as for a run by hand)
 import { execFileSync } from "node:child_process";

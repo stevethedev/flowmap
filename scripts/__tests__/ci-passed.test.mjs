@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ciVerdict } from "../ci-passed.mjs";
+import { ciVerdict, untested } from "../ci-passed.mjs";
 
 const run = (status, conclusion = null, event = "push", head_branch = "main") => ({ status, conclusion, event, head_branch });
 
@@ -27,5 +27,24 @@ describe("ciVerdict", () => {
     assert.equal(ciVerdict([run("completed", "success", "push", "feature")]), "waiting");
     assert.equal(ciVerdict([run("completed", "success", "pull_request", "feature"), run("completed", "failure")]), "failed");
     assert.equal(ciVerdict([run("completed", "success", "workflow_dispatch", "feature")]), "passed");
+  });
+});
+
+describe("untested", () => {
+  const job = (name, conclusion = "success") => ({ name, conclusion });
+  const rust = ["ubuntu-latest", "macos-latest", "windows-latest"].map((os) => job(`Rust (${os})`));
+
+  it("is empty when Rust and the acceptance test ran and passed; the installers may skip", () => {
+    const jobs = [...rust, job("Acceptance (excalidraw Export as PNG)"), job("App bundle (${{ matrix.os }})", "skipped")];
+    assert.deepEqual(untested(jobs), []);
+  });
+
+  it("names what a change skipped: a skipped matrix job reports once, under its unexpanded name", () => {
+    const jobs = [job("Rust (${{ matrix.os }})", "skipped"), job("Acceptance (excalidraw Export as PNG)", "skipped")];
+    assert.deepEqual(untested(jobs), ["Rust", "Acceptance"]);
+  });
+
+  it("names a job that is missing from the run", () => {
+    assert.deepEqual(untested(rust), ["Acceptance"]);
   });
 });

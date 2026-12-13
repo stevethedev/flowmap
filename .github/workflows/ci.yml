@@ -12,8 +12,8 @@ permissions:
 # (.github/dependabot.yml) proposes newer ones.
 
 jobs:
-  # Which long jobs this change needs (scripts/ci-changes.mjs): the rest of a pull request's run skips
-  # them, and a skipped job counts as passed. A run by hand runs everything.
+  # Which long jobs this change needs (scripts/ci-changes.mjs): the rest of the run skips the others.
+  # A run by hand runs everything.
   changes:
     name: Changed areas
     runs-on: ubuntu-latest
@@ -102,7 +102,7 @@ jobs:
       - run: node scripts/check-fixtures.mjs
 
   ui:
-    name: UI (check and test)
+    name: UI (check, test and build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -121,6 +121,8 @@ jobs:
       # Types, type-aware lint, formatting, and unused code and dependencies ("check:*").
       - run: npm run check
       - run: npm test
+      # The Rust jobs build it too, to embed, but run only when Rust may have changed.
+      - run: npm run build
 
   scripts:
     name: Release scripts
