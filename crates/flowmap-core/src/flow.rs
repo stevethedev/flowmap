@@ -24,6 +24,8 @@ use crate::tsgo::{self, Tsgo, utf16_offset};
 use crate::workspace::{FieldValue, FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, Level};
 
+mod summary;
+
 type D = usize;
 
 /// Array methods whose callback receives the elements.
@@ -475,6 +477,14 @@ struct Run<'w, 'a> {
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
     delivers: BTreeMap<String, BTreeSet<D>>,
+    /// What walks of boxes gave their callers, for later calls like them (Rule 5.1).
+    summaries: HashMap<summary::Digest, std::sync::Arc<summary::Summary>>,
+    /// Recursion cut-offs met by the walks running now: where the box was on the stack, and the box.
+    cuts: Vec<(usize, String)>,
+    /// A walk running now met the depth or inline limit: what it gives depends on where it ran.
+    limited: bool,
+    /// How each datum given to a call was made, worked out the first time it was given.
+    idents: summary::Memo,
 }
 
 /// The name an event prop's handler goes by: `openFolder` in `onClick={openFolder}` or
@@ -621,6 +631,10 @@ fn setup<'w, 'a>(
         updates: BTreeMap::new(),
         store_updates: BTreeMap::new(),
         delivers: BTreeMap::new(),
+        summaries: HashMap::new(),
+        cuts: Vec::new(),
+        limited: false,
+        idents: summary::Memo::new(),
     };
     let mut frame = Frame::new(file, entry.entry.clone());
     let mut given = BTreeSet::new();
@@ -748,19 +762,20 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         i += 1;
         r.run_handler(&h);
     }
-    for (d, file, start) in std::mem::take(&mut r.sites_of) {
+    // Where each file's lines start, found once: a big file has thousands of places to name.
+    let mut newlines: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut line_at = |file: usize, start: u32| {
         let f = ws.files.at(file);
         // Some sites are synthetic (past the end of the text): they have no line.
-        if let Some(before) = f.text.get(..start as usize) {
-            let line = before.matches('\n').count() + 1;
-            r.data.at_mut(d).at = Some(format!("{}:{line}", f.rel));
+        f.text.get(..start as usize)?;
+        let nl = newlines.entry(file).or_insert_with(|| f.text.match_indices('\n').map(|(i, _)| i).collect());
+        Some(format!("{}:{}", f.rel, nl.partition_point(|i| *i < start as usize) + 1))
+    };
+    for (d, file, start) in std::mem::take(&mut r.sites_of) {
+        if let Some(at) = line_at(file, start) {
+            r.data.at_mut(d).at = Some(at);
         }
     }
-    let line_at = |file: usize, start: u32| {
-        let f = ws.files.at(file);
-        let before = f.text.get(..start as usize)?;
-        Some(format!("{}:{}", f.rel, before.matches('\n').count() + 1))
-    };
     for x in &mut r.exchanges {
         x.line = x.site.or(x.at).and_then(|(f, s)| line_at(f, s));
     }
@@ -888,6 +903,7 @@ impl<'a> Run<'_, 'a> {
         datum.name.get_or_insert_with(|| key.to_owned());
         datum.created_in.get_or_insert_with(|| frame.box_id.clone());
         datum.members.extend(members);
+        self.idents.forget(g);
         BTreeSet::from([g])
     }
 
@@ -897,6 +913,7 @@ impl<'a> Run<'_, 'a> {
         let datum = self.data.at_mut(d);
         datum.created_in.get_or_insert_with(|| frame.box_id.clone());
         datum.deps.extend(deps.into_iter().filter(|x| *x != d));
+        self.idents.forget(d);
         d
     }
 
@@ -1112,6 +1129,7 @@ impl<'a> Run<'_, 'a> {
                 // Changing what this box created is part of creating it (Rule 4.3).
                 let add: Vec<D> = from.iter().copied().filter(|x| *x != d).collect();
                 self.data.at_mut(d).deps.extend(add);
+                self.idents.forget(d);
             } else {
                 let r = self.resolve_in(frame, from);
                 frame.updated.entry(d).or_default().extend(r);
@@ -1204,6 +1222,7 @@ impl<'a> Run<'_, 'a> {
                     let d = self.datum(origin);
                     self.data.at_mut(d).created_in = Some(frame.box_id.clone());
                     self.data.at_mut(d).deps = deps;
+                    self.idents.forget(d);
                     d
                 };
                 self.data.at_mut(d).fields = fields;
@@ -1566,6 +1585,7 @@ impl<'a> Run<'_, 'a> {
         let text = self.ws.files.at(frame.file).source(span);
         let d = self.fresh(frame, span.start, BTreeSet::new());
         self.data.at_mut(d).literal.get_or_insert_with(|| text.to_owned());
+        self.idents.forget(d);
         let unquoted = text.strip_prefix(['"', '\'', '`']).and_then(|t| t.strip_suffix(['"', '\'', '`'])).unwrap_or(text);
         self.data.at_mut(d).constant.get_or_insert_with(|| unquoted.to_owned());
         Val::one(d)
@@ -1602,6 +1622,8 @@ impl<'a> Run<'_, 'a> {
 
     /// Tier 2: the value of a string, number or boolean literal type at `start`.
     fn literal_type(&mut self, frame: &Frame, start: u32) -> Option<String> {
+        // Only Tier 2 knows literal types: Tier 1 asks nothing, and finds no position to ask at.
+        self.tsgo.0.as_ref()?;
         let key = (frame.file, start);
         if let Some(v) = self.literal_types.get(&key) {
             return v.clone();
@@ -2036,6 +2058,7 @@ impl<'a> Run<'_, 'a> {
                     if self.data.at(d).created_in.as_deref() == Some(frame.box_id.as_str()) {
                         let add: Vec<D> = right.data().into_iter().filter(|x| *x != d).collect();
                         self.data.at_mut(d).deps.extend(add);
+                        self.idents.forget(d);
                     }
                 }
             }
@@ -2235,6 +2258,10 @@ impl<'a> Run<'_, 'a> {
             Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
             // `mime.contentType(v)`, mime from `require('mime-types')`.
             Some(imp) if imp.name == "*" && imp.file.is_none() => path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join("."))),
+            // `stdout.write(s)`, stdout from `import { stdout } from "node:process"`.
+            Some(imp) if imp.file.is_none() => path.split_first().map(|(_, rest)| {
+                (imp.module.clone(), std::iter::once(imp.name.as_str()).chain(rest.iter().copied()).collect::<Vec<_>>().join("."))
+            }),
             Some(_) => None,
             None => Some(("globalThis".to_owned(), path.join("."))),
         }
@@ -2588,6 +2615,7 @@ impl<'a> Run<'_, 'a> {
         let d = self.datum(self.site(frame.file, at));
         let request: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
         self.data.at_mut(d).deps.extend(request.into_iter().filter(|x| *x != d));
+        self.idents.forget(d);
         self.data.at_mut(d).hint.get_or_insert_with(|| format!("{}()", function.rsplit('.').next().unwrap_or(function)));
         let line = format!("actor {actor} : answers {function}");
         if !self.actors.contains(&line) {
@@ -3339,6 +3367,7 @@ impl<'a> Run<'_, 'a> {
             let out = self.invoke(frame, t, &[arg]).data();
             let out: Vec<D> = out.into_iter().filter(|d| *d != result).collect();
             self.data.at_mut(result).deps.extend(out);
+            self.idents.forget(result);
         }
         Val::one(result)
     }
@@ -3398,18 +3427,26 @@ impl<'a> Run<'_, 'a> {
         }
         let inline = t.box_id == frame.box_id;
         if inline && self.inline_depth >= MAX_INLINE {
+            self.limited = true;
             return Val::Unknown;
         }
         // A box reached again while it runs is not entered again (Rule 1.12).
-        if !inline && self.stack.contains(&t.box_id) {
+        if !inline && let Some(at) = self.stack.iter().position(|b| *b == t.box_id) {
+            self.cuts.push((at, t.box_id.clone()));
             let shown = self.shown_args(frame, args);
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &t.box_id, shown, BTreeSet::new(), &conds);
             return Val::Unknown;
         }
         if !inline && self.stack.len() >= MAX_DEPTH {
+            self.limited = true;
             return Val::Unknown;
         }
+        // A call like an earlier one reuses its walk (Rule 5.1).
+        let key = if inline { None } else { self.summary_key(&t, args) };
+        let reuse = key.as_ref().and_then(|k| self.summaries.get(k)).filter(|s| s.needs.iter().all(|b| self.stack.contains(b))).cloned();
+        let env = if key.is_some() { t.env.clone() } else { HashMap::new() };
+        let mut fresh: Option<(summary::Digest, summary::Summary)> = None;
         // Data made during this call are new to the caller (Rule 5.6).
         let born = self.data.len();
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
@@ -3452,7 +3489,9 @@ impl<'a> Run<'_, 'a> {
         }
         // `constructor(private prismaClient: PrismaClient)`: the argument is written to the
         // field (Rule 1.15).
-        if let Some(class) = t.box_id.split_once('#').and_then(|(_, n)| n.strip_suffix(".constructor")) {
+        if reuse.is_none()
+            && let Some(class) = t.box_id.split_once('#').and_then(|(_, n)| n.strip_suffix(".constructor"))
+        {
             for (i, p) in t.def.params().items.iter().enumerate() {
                 if (p.accessibility.is_some() || p.readonly)
                     && let BindingPattern::BindingIdentifier(id) = &p.pattern
@@ -3474,18 +3513,42 @@ impl<'a> Run<'_, 'a> {
         }
         callee.inset.extend(&given);
         callee.inset.extend(&shown);
-        if inline {
+        if let Some(s) = &reuse {
+            let result = self.replay(s, args, &env, &mut callee);
+            callee.ret = vec![result];
+        } else if inline {
             callee.inset.extend(&frame.inset);
             callee.conds = frame.conds.clone();
             self.inline_depth += 1;
-        } else {
-            self.stack.push(t.box_id.clone());
-        }
-        self.exec_body(&mut callee, t.def);
-        if inline {
+            self.exec_body(&mut callee, t.def);
             self.inline_depth -= 1;
         } else {
+            let entry_len = self.stack.len();
+            let outer_cuts = std::mem::take(&mut self.cuts);
+            let outer_limited = std::mem::take(&mut self.limited);
+            let handlers = self.handlers.len();
+            self.stack.push(t.box_id.clone());
+            self.exec_body(&mut callee, t.def);
             self.stack.pop();
+            // Cut-offs at boxes this walk pushed are its own; the rest it needs running.
+            let mut cuts = std::mem::replace(&mut self.cuts, outer_cuts);
+            cuts.retain(|(at, _)| *at < entry_len);
+            let limited = self.limited;
+            self.limited |= outer_limited;
+            // A walk that handed out handlers runs them once (Rule 6.10): it is not reused.
+            if let Some(key) = key.filter(|_| !limited && self.handlers.len() == handlers) {
+                let summary = summary::Summary {
+                    args: args.to_vec(),
+                    env,
+                    result: Val::Unknown,
+                    updated: callee.updated.clone(),
+                    delivered: callee.delivered.clone(),
+                    born: (born, self.data.len()),
+                    needs: cuts.iter().map(|(_, b)| b.clone()).collect(),
+                };
+                fresh = Some((key, summary));
+            }
+            self.cuts.extend(cuts);
         }
         let result = match callee.ret.as_slice() {
             [single @ (Val::Closure(_) | Val::Func(..) | Val::Group(..))] => single.clone(),
@@ -3497,6 +3560,10 @@ impl<'a> Run<'_, 'a> {
                 if all.iter().any(|d| !empty(d)) { Val::Data(all.into_iter().filter(|d| !empty(d)).collect()) } else { Val::Data(all) }
             }
         };
+        if let Some((key, mut s)) = fresh {
+            s.result = result.clone();
+            self.summaries.insert(key, std::sync::Arc::new(s));
+        }
         if inline {
             for (d, from) in callee.updated {
                 frame.updated.entry(d).or_default().extend(from);
@@ -3520,7 +3587,8 @@ impl<'a> Run<'_, 'a> {
             }
             // The caller updates only what it had before the call: a datum made and changed
             // below it is part of what the call made (Rule 5.6).
-            if d < born && self.data.at(d).created_in.as_deref() != Some(frame.box_id.as_str()) {
+            let reused_made = reuse.as_ref().is_some_and(|s| (s.born.0..s.born.1).contains(&d));
+            if d < born && !reused_made && self.data.at(d).created_in.as_deref() != Some(frame.box_id.as_str()) {
                 let r = self.resolve_in(frame, &from);
                 frame.updated.entry(d).or_default().extend(r);
             }
@@ -3537,6 +3605,71 @@ impl<'a> Run<'_, 'a> {
         }
         frame.inset.extend(&got);
         result
+    }
+
+    /// What makes this call of `t` like an earlier one; `None` when it cannot reuse a walk.
+    fn summary_key(&mut self, t: &Target<'a>, args: &[Val]) -> Option<summary::Digest> {
+        let site = self.sites.last().copied();
+        let memo = &mut self.idents;
+        let shapes = args.iter().map(|a| summary::shape(&self.data, &self.closures, a, 0, memo)).collect::<Option<Vec<_>>>()?;
+        let env = summary::env_shape(&self.data, &self.closures, &t.env, 0, memo)?;
+        let paths = site.and_then(|s| self.arg_paths.get(&s)).cloned();
+        let field_paths =
+            site.map(|(f, at)| (0..args.len()).map(|i| self.arg_field_paths.get(&(f, at, i)).cloned()).collect()).unwrap_or_default();
+        let mut sites: Vec<(usize, u32)> = self.sites.iter().rev().take(summary::CONTEXT).copied().collect();
+        sites.reverse();
+        Some(summary::Key { box_id: t.box_id.clone(), sites, case: self.case, args: shapes, env, paths, field_paths }.digest())
+    }
+
+    /// Gives a call what an earlier walk like it gave, its data mapped from the earlier
+    /// call's arguments onto this one's (Rule 5.1). Returns the result.
+    fn replay(&mut self, s: &summary::Summary, args: &[Val], env: &HashMap<String, Val>, callee: &mut Frame) -> Val {
+        let mut map = HashMap::new();
+        let memo = &mut self.idents;
+        for (old, new) in s.args.iter().zip(args) {
+            summary::pair(&self.data, &self.closures, old, new, &mut map, 0, memo);
+        }
+        summary::pair_env(&self.data, &self.closures, &s.env, env, &mut map, 0, memo);
+        for (d, from) in &s.updated {
+            let d = self.remap(&map, *d);
+            let from: BTreeSet<D> = from.iter().map(|f| self.remap(&map, *f)).collect();
+            callee.updated.entry(d).or_default().extend(from);
+        }
+        callee.delivered = s.delivered.iter().map(|d| self.remap(&map, *d)).collect();
+        // The walk it reuses needed these boxes running: so does the walk running this call.
+        for b in &s.needs {
+            if let Some(at) = self.stack.iter().position(|x| x == b) {
+                self.cuts.push((at, b.clone()));
+            }
+        }
+        self.remap_val(&map, &s.result)
+    }
+
+    /// The datum of this call that `d` of an earlier call stands for: an argument, a part of
+    /// one, or `d` itself (made by the walk, or by no call).
+    fn remap(&mut self, map: &HashMap<D, D>, d: D) -> D {
+        if let Some(x) = map.get(&d) {
+            return *x;
+        }
+        if let Some((p, elem)) = self.data.at(d).part_of {
+            let np = self.remap(map, p);
+            if np != p {
+                let key = self.data.at(d).part_key.clone().unwrap_or_default();
+                let ty = self.data.at(d).ty.clone();
+                return self.part(np, &key, elem, &ty);
+            }
+        }
+        d
+    }
+
+    fn remap_val(&mut self, map: &HashMap<D, D>, v: &Val) -> Val {
+        match v {
+            Val::Data(ds) => Val::Data(ds.iter().map(|d| self.remap(map, *d)).collect()),
+            Val::Group(items, file, start) => {
+                Val::Group(items.iter().map(|(k, v)| (k.clone(), self.remap_val(map, v))).collect(), *file, *start)
+            }
+            other => other.clone(),
+        }
     }
 
     /// Runs one event handler as its own use case, actor User (Rule 6.2).
@@ -3605,6 +3738,7 @@ impl<'a> Run<'_, 'a> {
             self.data.at_mut(field).output = true;
             self.data.at_mut(field).created_in = Some(box_id.to_owned());
             self.data.at_mut(field).deps.extend(ds.iter().copied());
+            self.idents.forget(field);
             for d in &ds {
                 got.remove(d);
             }
@@ -4134,12 +4268,6 @@ impl Model {
 
     /// Rule 8.4: the data on the lineage of the use cases' outputs (what actors get back,
     /// deliveries, store writes), and which exchanges carry them or lead to a box that does.
-    /// Whether group `g` holds `d`, at any depth.
-    fn holds(&self, g: D, d: D) -> bool {
-        let ms = &self.data.at(g).members;
-        ms.contains(&d) || ms.iter().any(|m| self.holds(*m, d))
-    }
-
     fn lineage(&self) -> (BTreeSet<D>, Vec<bool>) {
         let mut todo: Vec<D> = Vec::new();
         for x in &self.exchanges {
@@ -4269,12 +4397,19 @@ impl Model {
             let empty = BTreeSet::new();
             let inset = ins.get(b).unwrap_or(&empty);
             let reads = self.reads.get(*b).unwrap_or(&empty);
+            // A member of a group the box was given came with it, at any depth (Rule 2.5).
+            let mut held = BTreeSet::new();
+            let mut todo: Vec<D> = inset.iter().flat_map(|g| self.data.at(*g).members.iter().copied()).collect();
+            while let Some(m) = todo.pop() {
+                if held.insert(m) {
+                    todo.extend(&self.data.at(m).members);
+                }
+            }
             let covered = |d: D| {
                 let mut cur = Some(d);
                 while let Some(c) = cur {
                     let datum = self.data.at(c);
-                    // A member of a group the box was given came with it (Rule 2.5).
-                    if inset.iter().any(|g| self.holds(*g, c))
+                    if held.contains(&c)
                         || inset.contains(&c)
                         || reads.contains(&c)
                         || datum.created_in.as_deref() == Some(*b)

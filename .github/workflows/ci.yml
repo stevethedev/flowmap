@@ -209,6 +209,13 @@ jobs:
           git -c core.hooksPath=/dev/null checkout -q FETCH_HEAD
           corepack enable
           pnpm install --frozen-lockfile --ignore-scripts
+      # Hedge's compiler: a deep call graph, analyzed at Tier 1 with nothing installed.
+      - name: Fetch hedge
+        run: |
+          git init -q "$RUNNER_TEMP/hedge"
+          cd "$RUNNER_TEMP/hedge"
+          git -c core.hooksPath=/dev/null fetch -q --depth 1 https://github.com/hedge-lang/hedge 8ebde9faa884480b405b81c2ea07b079884d7620
+          git -c core.hooksPath=/dev/null checkout -q FETCH_HEAD
       - run: rustup show active-toolchain
       # Saved by main only, as in the rust job.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -217,6 +224,9 @@ jobs:
       - run: cargo test -p flowmap-core --release --locked --test acceptance
         env:
           FLOWMAP_EXCALIDRAW: ${{ runner.temp }}/excalidraw
+          FLOWMAP_HEDGE: ${{ runner.temp }}/hedge
+          # A runner is slower than a laptop; the exponential walk this guards against takes minutes.
+          FLOWMAP_HEDGE_SECONDS: 120
 
   deny:
     name: cargo-deny

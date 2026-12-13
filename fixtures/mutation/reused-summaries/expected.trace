@@ -1,0 +1,12 @@
+actor Host : entry report.ts#onPrint
+exchange actor:Host -> report.ts#onPrint : {title} -> {doc, doc#2}
+exchange report.ts#onPrint -> report.ts#page : {title} -> {doc#2}
+exchange report.ts#onPrint -> report.ts#page : {title} -> {doc}
+exchange report.ts#page -> report.ts#fill : {doc, doc#2, title} -> {doc, doc#2}
+annotate report.ts#fill : updates {doc#2} from {title}
+annotate report.ts#fill : updates {doc} from {title}
+annotate report.ts#page : creates {doc#2}
+annotate report.ts#page : creates {doc}
+name doc : at=report.ts:11 report.ts#fill=doc report.ts#onPrint=front report.ts#page=doc
+name doc#2 : at=report.ts:11 report.ts#fill=doc report.ts#onPrint=back report.ts#page=doc
+name title : report.ts#fill=line report.ts#onPrint=title report.ts#page=title

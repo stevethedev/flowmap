@@ -78,7 +78,7 @@ npm run changeset                                # a changelog note for a change
 - Config: `.flowmap/` TOML at repo root (sorted keys, one entry per line).
 - Test corpus: excalidraw @ `4372494d` (acceptance: Export as PNG), hono 5.0.0 @ `f2d1868` (acceptance: app.fetch),
   express 5.3.0 @ `43fca52` (acceptance: res.json), cal.com @ `ae027bb` (acceptance: reserveSlot),
-  vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
+  hedge @ `8ebde9f` (acceptance: hedge build; also a time bound), vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
 
 ## Security rules (the analyzed repo is untrusted)
 
@@ -214,6 +214,19 @@ npm run changeset                                # a changelog note for a change
    a file) and hands one URL or path to `open` / `xdg-open` / `rundll32` as a single argument. Editors by URL
    scheme (`editor::EDITORS`: vscode, cursor, idea, webstorm, zed, default), chosen in the inspector and kept in
    the store's `settings` table. Webview `CodePlaces` in the inspector for a box or a line.
+   Hedge `hedge build` (`fixtures/acceptance/hedge-build/`): **done**, Tier 1 from the repository root. Run with
+   `FLOWMAP_HEDGE=/tmp/hedge` (clone hedge-lang/hedge, check out `8ebde9f`; nothing to install); it also fails over
+   `FLOWMAP_HEDGE_SECONDS` (default 60, CI 120). The walk entered a function once per call path, which is
+   exponential on a compiler (the analyzer ran out of memory). Rule 5.1 summaries (`flow/summary.rs`): a call reuses
+   an earlier walk when it is the same call, through the same last `summary::CONTEXT` (3) calls, in the same use
+   case, with arguments made alike (`summary::ident`: where a datum was made and, recursively, from what; kept in
+   `Run::idents` and forgotten, with everything worked out from it, when its deps change). Reuse maps updates and
+   deliveries onto this call's arguments (`replay`, `remap`); what the walk made is one datum for every such path,
+   so twins made alike are no longer numbered apart (fixtures identity/made-alike, mutation/reused-summaries;
+   hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
+   handlers are not reused; ones that met a recursion cut-off only while that box runs (`needs`). Copying what a
+   reused walk made per path was tried and is the exponential again. `FileSystem` and `Terminal` actors in the
+   built-in catalog (Rule 6.8, fixture actors/node-cli). About 16 s and 3.5 GB; memory is the next lever.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.
