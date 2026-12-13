@@ -1,8 +1,15 @@
 /* The stage: the diagram (boxes and exchanges), the outline, and the empty state. */
 main {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   min-height: 0;
+}
+/* The side panel floats in a narrow window (panels.css): the stage takes the whole width. */
+@media (max-width: 720px) {
+  main {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .stage {
   position: relative;

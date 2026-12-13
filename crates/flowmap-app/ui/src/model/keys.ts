@@ -7,3 +7,10 @@ const OWN_KEYS = 'button, input, select, textarea, a[href], [role="tree"]';
 export function keepsItsKeys(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest(OWN_KEYS) !== null;
 }
+
+/** Whether a key opens search (design: Search): Cmd or Ctrl with K or F, or `/` when not typing in a field. */
+export function isSearchKey(e: KeyboardEvent): boolean {
+  const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
+  const key = e.key.toLowerCase();
+  return ((e.metaKey || e.ctrlKey) && (key === "k" || key === "f")) || (e.key === "/" && !typing);
+}

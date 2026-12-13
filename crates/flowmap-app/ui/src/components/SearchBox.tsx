@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { isSearchKey } from "../model/keys";
 import type { BoxKind, Hit } from "../types";
 
 /** The short kind a search hit shows. */
@@ -15,15 +16,22 @@ const HIT_KIND: Readonly<Record<BoxKind, string>> = {
 /** The search shortcut as this platform writes it. */
 const SHORTCUT = /mac|iphone|ipad/i.test(navigator.userAgent) ? "⌘K" : "Ctrl+K";
 
-/** Finds a box or a datum by name and jumps to it (design: Search). `/` or ⌘F focuses it. */
+/**
+ * Finds a box or a datum by name and jumps to it (design: Search). `/` or ⌘K focuses it. In a narrow
+ * window it opens over the toolbar (`autoFocus`) and says when it is done: Escape, a jump, or leaving it empty.
+ */
 export function SearchBox({
   find,
   kindOf,
   onJump,
+  autoFocus = false,
+  onDone,
 }: {
   find: (q: string) => Promise<Hit[]>;
   kindOf: (box: string) => BoxKind;
   onJump: (h: Hit) => void;
+  autoFocus?: boolean;
+  onDone?: () => void;
 }): React.JSX.Element {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Hit[] | null>(null);
@@ -36,9 +44,7 @@ export function SearchBox({
   findRef.current = find;
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
-      const key = e.key.toLowerCase();
-      if (((e.metaKey || e.ctrlKey) && (key === "k" || key === "f")) || (e.key === "/" && !typing)) {
+      if (isSearchKey(e)) {
         e.preventDefault();
         input.current?.focus();
         input.current?.select();
@@ -49,6 +55,9 @@ export function SearchBox({
       window.removeEventListener("keydown", onKey);
     };
   }, []);
+  useEffect(() => {
+    if (autoFocus) input.current?.focus();
+  }, [autoFocus]);
   useEffect(() => {
     if (!q.trim()) {
       setHits(null);
@@ -79,6 +88,7 @@ export function SearchBox({
     onJump(h);
     setHits(null);
     input.current?.blur();
+    onDone?.();
   };
   return (
     <div className="search">
@@ -110,6 +120,7 @@ export function SearchBox({
         onBlur={() =>
           window.setTimeout(() => {
             setHits(null);
+            if (!q.trim()) onDone?.();
           }, 150)
         }
         onKeyDown={(e) => {
@@ -126,6 +137,7 @@ export function SearchBox({
             setQ("");
             setHits(null);
             input.current?.blur();
+            onDone?.();
           }
         }}
       />

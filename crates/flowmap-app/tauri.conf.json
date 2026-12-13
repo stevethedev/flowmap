@@ -21,7 +21,7 @@
         "title": "Flowmap",
         "width": 1280,
         "height": 800,
-        "minWidth": 720,
+        "minWidth": 640,
         "minHeight": 480
       }
     ],
