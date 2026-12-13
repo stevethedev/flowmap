@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { Hit } from "../types";
@@ -93,5 +93,44 @@ describe("SearchBox", () => {
     input.blur();
     await userEvent.keyboard("{Control>}f{/Control}");
     expect(document.activeElement).toBe(input);
+  });
+
+  it("says it is done when left empty, but not when the field is back in use before the pause ends", () => {
+    vi.useFakeTimers();
+    try {
+      const onDone = vi.fn<() => void>();
+      render(<SearchBox find={() => Promise.resolve([])} kindOf={() => "function"} onJump={() => {}} onDone={onDone} />);
+      const input = screen.getByRole("combobox", { name: "Find a function or datum" });
+      input.focus();
+      fireEvent.blur(input);
+      input.focus();
+      fireEvent.change(input, { target: { value: "pa" } });
+      vi.advanceTimersByTime(200);
+      expect(onDone).not.toHaveBeenCalled();
+      fireEvent.change(input, { target: { value: "" } });
+      input.blur();
+      vi.advanceTimersByTime(200);
+      expect(onDone).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says nothing once it is gone, when it was closed in the pause after leaving it", () => {
+    vi.useFakeTimers();
+    try {
+      const onDone = vi.fn<() => void>();
+      const { unmount } = render(
+        <SearchBox find={() => Promise.resolve([])} kindOf={() => "function"} onJump={() => {}} onDone={onDone} />,
+      );
+      const input = screen.getByRole("combobox", { name: "Find a function or datum" });
+      input.focus();
+      input.blur();
+      unmount();
+      vi.advanceTimersByTime(200);
+      expect(onDone).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

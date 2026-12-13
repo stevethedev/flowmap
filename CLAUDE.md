@@ -299,9 +299,10 @@ npm run changeset                                # a changelog note for a change
      The toolbar's controls are quiet (no border or fill at rest): the mark, the project's name as a menu (Open folder,
      Find use cases), the use case, search, Diagram/Outline as a segmented track, Compare (a chip with × once a commit
      is chosen), a hairline, then Diagnostics (its gap count in red), Export, More (updates) and the panel toggle. At
-     1100 px the project, Compare and Export show only their icons; at 720 px (`useNarrow`) search becomes a button
-     that opens the field over the toolbar (`/`, ⌘K; `isSearchKey`), the modes one toggle, Export moves into More, and
-     the side panel floats over the canvas. The window's minimum width is 640.
+     1100 px the project, Compare and Export show only their icons. At 900 px (`useNarrow`; below it the actions and a
+     use case no longer fit beside search: `bars.test.ts`) search becomes a button that opens the field over the
+     toolbar (`/`, ⌘K; `isSearchKey`), the modes one toggle, Export moves into More, and the side panel floats over
+     the canvas. The window's minimum width is 640.
    - Semantic zoom (`model/zoom.ts`): Overview below 0.45 (glyph and title, a red gap corner, a count pill per
      card, a minimap from 40 boxes), Reading to 0.9 (data only, a condition as a diamond), Detail above. Levels
      only hide (opacity, visibility), so the layout never changes; selected and traced items always show Detail.

@@ -334,13 +334,18 @@
     padding: 0;
     opacity: 0;
   }
+  /* The picker is see-through over its icon here, so the icon's box shows the focus instead. */
+  .compare:not(.is-on):has(.compare-pick:focus-visible) {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
+  }
   .pick select {
     max-width: 200px;
   }
 }
 
 /* A narrow window: search, the modes and Export have folded into buttons and the More menu (TopBar). */
-@media (max-width: 720px) {
+@media (max-width: 900px) {
   .toolbar {
     grid-template-columns: minmax(0, 1fr) auto;
     padding: 0 8px 0 12px;
@@ -350,9 +355,6 @@
   }
   .toolbar.is-searching {
     grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .compare-pick {
-    max-width: 110px;
   }
 }
 

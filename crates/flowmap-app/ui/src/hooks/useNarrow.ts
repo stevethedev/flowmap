@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 /** The width at and below which the toolbar folds search, the modes and Export away, and the side panel floats (bars.css). */
-export const NARROW = "(max-width: 720px)";
+export const NARROW = "(max-width: 900px)";
 
 /** Whether the window is narrow, kept up to date as it resizes. False where the webview cannot tell. */
 export function useNarrow(): boolean {

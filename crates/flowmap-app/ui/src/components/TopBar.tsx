@@ -275,6 +275,18 @@ export function TopBar({
   const gaps = diagnostics?.gaps ?? 0;
   const narrow = useNarrow();
   const [searching, setSearching] = useState(false);
+  // The search button, and whether it takes the focus back when it returns (a dismissal, not a move elsewhere).
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const refocus = useRef(false);
+  const closeSearch = (how: "dismissed" | "left"): void => {
+    refocus.current = how === "dismissed";
+    setSearching(false);
+  };
+  useEffect(() => {
+    if (searching || !refocus.current) return;
+    refocus.current = false;
+    searchButton.current?.focus();
+  }, [searching]);
   // In a narrow window search is a button; its keys open the field over the toolbar.
   const folded = narrow && search !== null;
   useEffect(() => {
@@ -292,21 +304,13 @@ export function TopBar({
   if (folded && searching) {
     return (
       <header className="toolbar is-searching">
-        <SearchBox
-          find={search.find}
-          kindOf={search.kindOf}
-          onJump={search.onJump}
-          autoFocus
-          onDone={() => {
-            setSearching(false);
-          }}
-        />
+        <SearchBox find={search.find} kindOf={search.kindOf} onJump={search.onJump} autoFocus onDone={closeSearch} />
         <button
           className="act ghost icon-button"
           aria-label="Close search"
           title="Close search"
           onClick={() => {
-            setSearching(false);
+            closeSearch("dismissed");
           }}
         >
           <Icon name="close" />
@@ -345,6 +349,7 @@ export function TopBar({
       <div className="toolbar-end">
         {folded && (
           <button
+            ref={searchButton}
             className="act ghost icon-button"
             aria-label="Find a function or datum"
             title="Find a function or datum"

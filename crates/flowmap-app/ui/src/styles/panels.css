@@ -6,7 +6,7 @@
   border-left: 1px solid var(--line);
 }
 /* A narrow window: the panel floats over the canvas's right side instead of taking a column from it. */
-@media (max-width: 720px) {
+@media (max-width: 900px) {
   .side {
     position: absolute;
     z-index: 15;

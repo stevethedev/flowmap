@@ -18,7 +18,8 @@ const SHORTCUT = /mac|iphone|ipad/i.test(navigator.userAgent) ? "⌘K" : "Ctrl+K
 
 /**
  * Finds a box or a datum by name and jumps to it (design: Search). `/` or ⌘K focuses it. In a narrow
- * window it opens over the toolbar (`autoFocus`) and says when it is done: Escape, a jump, or leaving it empty.
+ * window it opens over the toolbar (`autoFocus`) and says when it is done: dismissed (Escape or a jump), or
+ * left empty for another control.
  */
 export function SearchBox({
   find,
@@ -31,13 +32,21 @@ export function SearchBox({
   kindOf: (box: string) => BoxKind;
   onJump: (h: Hit) => void;
   autoFocus?: boolean;
-  onDone?: () => void;
+  onDone?: (how: "dismissed" | "left") => void;
 }): React.JSX.Element {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Hit[] | null>(null);
   const [active, setActive] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const asked = useRef(0);
+  // The pause after leaving the field, before the hits close; cancelled by coming back or unmounting.
+  const leaving = useRef<number | undefined>(undefined);
+  useEffect(
+    () => (): void => {
+      window.clearTimeout(leaving.current);
+    },
+    [],
+  );
   const listId = useId();
   // The latest `find`, so a new view does not ask again for what is typed.
   const findRef = useRef(find);
@@ -88,7 +97,7 @@ export function SearchBox({
     onJump(h);
     setHits(null);
     input.current?.blur();
-    onDone?.();
+    onDone?.("dismissed");
   };
   return (
     <div className="search">
@@ -108,6 +117,7 @@ export function SearchBox({
           setQ(e.target.value);
         }}
         onFocus={() => {
+          window.clearTimeout(leaving.current);
           if (!q.trim()) return;
           const n = ++asked.current;
           find(q).then(
@@ -117,12 +127,13 @@ export function SearchBox({
             () => {},
           );
         }}
-        onBlur={() =>
-          window.setTimeout(() => {
+        onBlur={() => {
+          window.clearTimeout(leaving.current);
+          leaving.current = window.setTimeout(() => {
             setHits(null);
-            if (!q.trim()) onDone?.();
-          }, 150)
-        }
+            if (!input.current?.value.trim()) onDone?.("left");
+          }, 150);
+        }}
         onKeyDown={(e) => {
           if (e.key === "ArrowDown") {
             e.preventDefault();
@@ -137,7 +148,7 @@ export function SearchBox({
             setQ("");
             setHits(null);
             input.current?.blur();
-            onDone?.();
+            onDone?.("dismissed");
           }
         }}
       />

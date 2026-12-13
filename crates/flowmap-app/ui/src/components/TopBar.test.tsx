@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { NARROW } from "../hooks/useNarrow";
@@ -263,6 +263,35 @@ describe("TopBar in a narrow window", () => {
     expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
     fireEvent.keyDown(document.body, { key: "k", metaKey: true });
     expect(screen.getByRole("combobox", { name: "Find a function or datum" })).toBeTruthy();
+  });
+
+  it("gives the focus back to the search button after Escape or the close button", async () => {
+    renderBar({ search: search() });
+    await userEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+    await userEvent.keyboard("{Escape}");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Find a function or datum" }));
+    await userEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+    await userEvent.click(screen.getByRole("button", { name: "Close search" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Find a function or datum" }));
+  });
+
+  it("leaves the focus where it went when search closes because it was left empty", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderBar({ search: search() });
+      fireEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+      const field = screen.getByRole("combobox", { name: "Find a function or datum" });
+      const elsewhere = document.createElement("button");
+      document.body.append(elsewhere);
+      elsewhere.focus();
+      fireEvent.blur(field);
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("switches to the other mode with one button", async () => {

@@ -6,7 +6,7 @@ main {
   min-height: 0;
 }
 /* The side panel floats in a narrow window (panels.css): the stage takes the whole width. */
-@media (max-width: 720px) {
+@media (max-width: 900px) {
   main {
     grid-template-columns: minmax(0, 1fr);
   }
