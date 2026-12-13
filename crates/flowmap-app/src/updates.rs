@@ -43,6 +43,16 @@ impl UpdateProgress {
     }
 }
 
+/// Whether the update Rust holds now is the one the webview offered and was accepted: a check that
+/// answered since may have replaced it, or found none.
+pub(crate) fn still_on_offer(held: Option<&str>, accepted: &str) -> Result<(), String> {
+    match held {
+        Some(v) if v == accepted => Ok(()),
+        Some(v) => Err(format!("Flowmap {v} is on offer now, not {accepted}: check again")),
+        None => Err(format!("Flowmap {accepted} is no longer on offer: check again")),
+    }
+}
+
 /// Whether a stored setting leaves the automatic checks on.
 pub(crate) fn checks_by_itself(setting: Option<&str>) -> bool {
     setting != Some("off")
@@ -66,6 +76,14 @@ mod tests {
     fn progress_without_a_size_is_unknown() {
         assert_eq!(UpdateProgress::of(10, None).percent, None);
         assert_eq!(UpdateProgress::of(10, Some(0)).percent, None);
+    }
+
+    #[test]
+    fn installs_only_the_version_that_was_accepted() {
+        assert_eq!(still_on_offer(Some("0.2.0"), "0.2.0"), Ok(()));
+        // A check that answered after Install was pressed found a newer release, or none.
+        assert!(still_on_offer(Some("0.3.0"), "0.2.0").unwrap_err().contains("check again"));
+        assert!(still_on_offer(None, "0.2.0").unwrap_err().contains("check again"));
     }
 
     #[test]

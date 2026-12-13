@@ -86,7 +86,7 @@ describe("in-app updates", () => {
     let report: (p: number | null) => void = () => {};
     const a = api({
       check: vi.fn(() => Promise.resolve(offer)),
-      install: vi.fn((onProgress: (p: number | null) => void) => {
+      install: vi.fn((_version: string, onProgress: (p: number | null) => void) => {
         report = onProgress;
         return new Promise(() => {});
       }),
@@ -100,6 +100,8 @@ describe("in-app updates", () => {
       result.current.install();
     });
     expect(result.current.state).toEqual({ status: "installing", update: offer, percent: 0 });
+    // The version on offer goes with it, so Rust installs that one or none.
+    expect(a.install).toHaveBeenCalledWith("0.2.0", expect.any(Function));
     act(() => {
       report(40);
     });
@@ -136,6 +138,30 @@ describe("in-app updates", () => {
       result.current.install();
     });
     expect(a.install).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a failed install's error when a check begun before the install answers after it", async () => {
+    const later1 = later<UpdateOffer | null>();
+    const answers = [Promise.resolve(offer), later1.promise];
+    const installed = later<unknown>();
+    const a = api({ check: vi.fn(() => answers.shift() ?? Promise.resolve(null)), install: vi.fn(() => installed.promise) });
+    const { result } = renderHook(() => useAppUpdate(a, true));
+    await act(() => vi.advanceTimersByTimeAsync(FIRST_CHECK_MS));
+    expect(result.current.state).toEqual({ status: "available", update: offer });
+    await act(() => vi.advanceTimersByTimeAsync(CHECK_EVERY_MS)); // the next check, still waiting for its answer
+    expect(a.check).toHaveBeenCalledTimes(2);
+    act(() => {
+      result.current.install();
+    });
+    await act(async () => {
+      installed.reject(new Error("offline"));
+      await installed.promise.catch(() => {});
+    });
+    await act(async () => {
+      later1.resolve(null);
+      await later1.promise;
+    });
+    expect(result.current.state).toEqual({ status: "failed", message: "The update didn't install: offline", update: offer });
   });
 
   it("does nothing on Install when nothing is on offer", () => {

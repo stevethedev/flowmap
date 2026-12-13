@@ -16,8 +16,8 @@ export type UpdateState =
 /** What the hook asks the backend: `backend`'s calls, given so tests can stand in. */
 export interface UpdateApi {
   readonly check: () => Promise<UpdateOffer | null>;
-  /** Installs and restarts; resolves only if that fails. */
-  readonly install: (onProgress: (percent: number | null) => void) => Promise<unknown>;
+  /** Installs `version` and restarts; resolves only if that fails, as when another check has replaced it. */
+  readonly install: (version: string, onProgress: (percent: number | null) => void) => Promise<unknown>;
 }
 
 /** The first automatic check: soon after launch, but not during the first analysis. */
@@ -69,9 +69,11 @@ function messageOf(e: unknown): string {
  */
 export function useAppUpdate(api: UpdateApi, autoCheck: boolean): AppUpdate {
   const [state, setState] = useState<UpdateState>({ status: "idle" });
-  // Separate flags: a check never interrupts an install (its answer is dropped), and an install is
-  // not held up by a check that happens to be on its way.
-  const checking = useRef(false);
+  // Starting an install begins a new generation: a check begun before it answers into the void, so
+  // it can't replace the install's progress or its failure. Each answer knows which generation asked.
+  const generation = useRef(0);
+  // The generation of the check on its way, if any; a newer generation starts a check of its own.
+  const checking = useRef<number | null>(null);
   const installing = useRef(false);
   // Someone asked during the check on its way: report its failure too.
   const asked = useRef(false);
@@ -84,19 +86,24 @@ export function useAppUpdate(api: UpdateApi, autoCheck: boolean): AppUpdate {
         asked.current = true;
         setState({ status: "checking" });
       }
-      if (checking.current) return; // the check on its way answers this one
-      checking.current = true;
+      const began = generation.current;
+      if (checking.current === began) return; // the check on its way answers this one
+      checking.current = began;
+      const settle = (): boolean => {
+        if (checking.current === began) checking.current = null;
+        return generation.current === began;
+      };
       ask().then(
         (update) => {
-          checking.current = false;
+          if (!settle()) return;
           asked.current = false;
-          if (!installing.current) setState(update ? { status: "available", update } : { status: "current" });
+          setState(update ? { status: "available", update } : { status: "current" });
         },
         (e: unknown) => {
-          checking.current = false;
+          if (!settle()) return;
           const report = asked.current;
           asked.current = false;
-          if (report && !installing.current) setState({ status: "failed", message: `Couldn't check for updates: ${messageOf(e)}` });
+          if (report) setState({ status: "failed", message: `Couldn't check for updates: ${messageOf(e)}` });
         },
       );
     },
@@ -121,8 +128,10 @@ export function useAppUpdate(api: UpdateApi, autoCheck: boolean): AppUpdate {
     const update = state.status === "available" || state.status === "failed" ? state.update : undefined;
     if (!update || installing.current) return;
     installing.current = true;
+    generation.current += 1;
+    asked.current = false;
     setState({ status: "installing", update, percent: 0 });
-    put((percent) => {
+    put(update.version, (percent) => {
       setState({ status: "installing", update, percent });
     }).then(
       // Installing restarts Flowmap, so an answer at all means it did not.

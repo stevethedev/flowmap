@@ -66,13 +66,13 @@ export const backend = {
   setUpdateCheck: (on: boolean): Promise<null> => invoke<null>("set_update_check", { on }),
   /** A newer published release, or null when this is the newest. */
   checkUpdate: (): Promise<UpdateOffer | null> => invoke<UpdateOffer | null>("check_update"),
-  /** Downloads, verifies and installs what the last check found, then restarts; resolves only if that fails. */
-  installUpdate: (onProgress: (percent: number | null) => void): Promise<null> => {
+  /** Downloads, verifies and installs `version`, the one on offer, then restarts; resolves only if that fails. */
+  installUpdate: (version: string, onProgress: (percent: number | null) => void): Promise<null> => {
     const progress = new Channel<UpdateProgress>();
     progress.onmessage = (p): void => {
       onProgress(p.percent);
     };
-    return invoke<null>("install_update", { progress });
+    return invoke<null>("install_update", { version, progress });
   },
   /** Called after the backend re-analyzed a source change. */
   onUpdated: (f: (u: Updated) => void): Promise<UnlistenFn> =>

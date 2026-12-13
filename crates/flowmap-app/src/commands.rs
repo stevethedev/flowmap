@@ -470,11 +470,14 @@ pub(crate) async fn check_update(app: AppHandle, state: State<'_, App>) -> Res<O
     Ok(offer)
 }
 
-/// Downloads the release the last check found, verifies its signature, installs it and restarts
-/// Flowmap; `progress` hears how far the download has got. Returns only if it fails.
+/// Downloads `version`, the release the webview offered, verifies its signature, installs it and
+/// restarts Flowmap; `progress` hears how far the download has got. A check that answered since
+/// the offer may have replaced it: then nothing installs. Returns only if it fails.
 #[tauri::command]
-pub(crate) async fn install_update(app: AppHandle, state: State<'_, App>, progress: Channel<UpdateProgress>) -> Res<()> {
-    let update = lock(&state.update).clone().ok_or("no update to install: check for updates first")?;
+pub(crate) async fn install_update(app: AppHandle, state: State<'_, App>, version: String, progress: Channel<UpdateProgress>) -> Res<()> {
+    let held = lock(&state.update).clone();
+    updates::still_on_offer(held.as_ref().map(|u| u.version.as_str()), &version)?;
+    let update = held.ok_or("no update to install: check for updates first")?;
     let mut received: u64 = 0;
     update
         .download_and_install(
