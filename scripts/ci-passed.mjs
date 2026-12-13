@@ -12,14 +12,6 @@ import { github } from "./release-draft.mjs";
  */
 const isMainRun = (run) => (run.event === "push" && run.head_branch === "main") || run.event === "workflow_dispatch";
 
-/** Of main's runs, `passed` once one succeeded, `failed` when all finished without succeeding, else `waiting`. */
-export function ciVerdict(allRuns) {
-  const runs = allRuns.filter(isMainRun);
-  if (runs.some((r) => r.status === "completed" && r.conclusion === "success")) return "passed";
-  if (runs.length > 0 && runs.every((r) => r.status === "completed")) return "failed";
-  return "waiting";
-}
-
 /** The jobs a release needs to have run, not been skipped: a change that touches no Rust skips them. */
 const TESTS = { Rust: /^Rust \(/, Acceptance: /^Acceptance \(/ };
 
@@ -31,6 +23,21 @@ export function untested(jobs) {
       return matching.length === 0 || matching.some((j) => j.conclusion !== "success");
     })
     .map(([name]) => name);
+}
+
+/**
+ * What main's runs on the commit say. Each successful run carries `untested`, what it skipped of TESTS.
+ * `passed` once one succeeded having run them all; while any run is going, `waiting`; then `skipped`, with the
+ * least any passing run left untested, or `failed` when none passed.
+ */
+export function ciVerdict(allRuns) {
+  const runs = allRuns.filter(isMainRun);
+  const passed = runs.filter((r) => r.status === "completed" && r.conclusion === "success");
+  if (passed.some((r) => r.untested.length === 0)) return { verdict: "passed" };
+  if (runs.length === 0 || runs.some((r) => r.status !== "completed")) return { verdict: "waiting" };
+  if (passed.length === 0) return { verdict: "failed" };
+  const fewest = passed.map((r) => r.untested).reduce((a, b) => (b.length < a.length ? b : a));
+  return { verdict: "skipped", untested: fewest };
 }
 
 const POLL_MS = 30_000;
@@ -47,21 +54,24 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   const started = Date.now();
   for (;;) {
-    const { workflow_runs: runs } = await github(`/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=100`);
-    const verdict = ciVerdict(runs);
+    const { workflow_runs: listed } = await github(`/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=100`);
+    const runs = await Promise.all(
+      listed.map(async (r) => {
+        if (!isMainRun(r) || r.conclusion !== "success") return r;
+        const { jobs } = await github(`/repos/${repository}/actions/runs/${r.id}/jobs?per_page=100`);
+        return { ...r, untested: untested(jobs) };
+      }),
+    );
+    const { verdict, untested: skipped } = ciVerdict(runs);
     const mainRuns = runs.filter(isMainRun).length;
     const waited = Date.now() - started;
     if (verdict === "passed") {
-      const passed = runs.filter((r) => isMainRun(r) && r.conclusion === "success");
-      const gaps = await Promise.all(
-        passed.map(async (r) => untested((await github(`/repos/${repository}/actions/runs/${r.id}/jobs?per_page=100`)).jobs)),
-      );
-      if (gaps.some((g) => g.length === 0)) {
-        console.log(`CI passed on ${sha}.`);
-        break;
-      }
-      const skipped = gaps[0].join(" and ");
-      console.log(`::error title=CI skipped tests::CI on ${sha} passed without ${skipped}: run ci.yml on it by hand, then rerun this job.`);
+      console.log(`CI passed on ${sha}.`);
+      break;
+    }
+    if (verdict === "skipped") {
+      const what = skipped.join(" and ");
+      console.log(`::error title=CI skipped tests::CI on ${sha} passed without ${what}: run ci.yml on it by hand, then rerun this job.`);
       process.exit(1);
     }
     if (verdict === "failed") {
