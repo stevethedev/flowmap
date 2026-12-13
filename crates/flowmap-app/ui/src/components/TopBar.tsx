@@ -3,6 +3,7 @@ import type { Comparing } from "../hooks/useComparison";
 import type { BoxKind, Hit, Opened } from "../types";
 import { ExportMenu, type ExportFormat } from "./ExportMenu";
 import { Icon } from "./Icon";
+import { Mark } from "./Mark";
 import { Menu } from "./Menu";
 import { SearchBox } from "./SearchBox";
 
@@ -190,6 +191,7 @@ export function TopBar({
   return (
     <header className="toolbar">
       <div className="toolbar-start">
+        <Mark size={18} className="toolbar-mark" />
         <h1>Flowmap</h1>
         <span className="meta">{project ? project.name : "No folder open"}</span>
         {project && project.cases.length > 0 && (

@@ -112,3 +112,17 @@ code,
   font: var(--t-sm) / 1.4 var(--mono);
   white-space: pre-wrap;
 }
+
+/* The Flowmap mark (Mark.tsx): the F in ink, its datum in the traced-datum blue. */
+.mark {
+  flex-shrink: 0;
+}
+.mark-route {
+  fill: none;
+  stroke: var(--ink);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.mark-datum {
+  fill: var(--select);
+}
