@@ -4,7 +4,7 @@
 //! cases meet.
 //!
 //! Each use case is analyzed on its own; the view joins what each exchanged with actors.
-//! A Prisma model is its own actor, `Database: enrichmentReview`, so the tables show which
+//! A Prisma model is its own actor, `Database: orderReview`, so the tables show which
 //! use cases they connect. Labels are each use case's own.
 
 use crate::model::Touch;
@@ -25,8 +25,8 @@ pub fn case_box(id: &str) -> String {
     format!("case:{id}")
 }
 
-/// The actor a touch reaches: a Prisma model is its own, `Database.enrichmentReview`, and a
-/// named queue its own, `Queue.enrichment-hubspot-delivery`, joined to the stage that runs
+/// The actor a touch reaches: a Prisma model is its own, `Database.orderReview`, and a
+/// named queue its own, `Queue.order-crm-sync`, joined to the stage that runs
 /// from it (`queues` maps a producer's name to the stage's).
 fn resource(t: &Touch, queues: &BTreeMap<String, String>) -> String {
     if t.actor == "Queue"
@@ -45,7 +45,7 @@ fn resource(t: &Touch, queues: &BTreeMap<String, String>) -> String {
 }
 
 /// A producer's queue name matched to the queue a stage runs from: the same name, or one
-/// that ends the other, `dm-reply-stop` and `enrichment-dm-reply-stop` (design: System view).
+/// that ends the other, `email-unsubscribe` and `order-email-unsubscribe` (design: System view).
 fn join_queues(cases: &[Case]) -> BTreeMap<String, String> {
     let consumed: BTreeSet<&String> =
         cases.iter().flat_map(|c| &c.touches).filter(|t| t.from_actor && t.actor == "Queue").filter_map(|t| t.target.as_ref()).collect();
@@ -134,8 +134,8 @@ mod tests {
             function: function.map(str::to_owned),
             from_actor,
             target: match (actor, from_actor) {
-                ("Queue", true) => Some("enrichment-hubspot-delivery".into()),
-                ("Queue", false) => Some("hubspot-delivery".into()),
+                ("Queue", true) => Some("order-crm-sync".into()),
+                ("Queue", false) => Some("crm-sync".into()),
                 _ => None,
             },
             given: given.iter().map(ToString::to_string).collect(),
@@ -151,18 +151,18 @@ mod tests {
                 title: "Submit a decision".into(),
                 touches: vec![
                     touch("Client", None, true, &["request"], &["result"]),
-                    touch("Database", Some("PrismaClient.enrichmentReview.create"), false, &["data"], &["created"]),
+                    touch("Database", Some("PrismaClient.orderReview.create"), false, &["data"], &["created"]),
                     touch("Queue", Some("QueueClient.add"), false, &["reviewId"], &[]),
                 ],
             },
             Case {
                 id: "deliver".into(),
-                title: "HubSpot delivery".into(),
+                title: "CRM sync".into(),
                 touches: vec![
                     touch("Queue", None, true, &["job"], &["status"]),
-                    touch("Database", Some("PrismaClient.enrichmentReview.findUnique"), false, &["where"], &["review"]),
-                    touch("Database", Some("PrismaClient.enrichmentReview.update"), false, &["data"], &[]),
-                    touch("HubSpot", Some("Providers.hubspot.createDeal"), false, &["properties"], &["deal"]),
+                    touch("Database", Some("PrismaClient.orderReview.findUnique"), false, &["where"], &["review"]),
+                    touch("Database", Some("PrismaClient.orderReview.update"), false, &["data"], &[]),
+                    touch("Crm", Some("Providers.crm.createDeal"), false, &["properties"], &["deal"]),
                 ],
             },
         ]);
@@ -172,14 +172,14 @@ mod tests {
             lines,
             [
                 "actor:Client -> case:decide : [\"request\"] -> [\"result\"]",
-                "actor:Queue.enrichment-hubspot-delivery -> case:deliver : [\"job\"] -> [\"status\"]",
-                "case:decide -> actor:Database.enrichmentReview : [\"data\"] -> [\"created\"]",
-                "case:decide -> actor:Queue.enrichment-hubspot-delivery : [\"reviewId\"] -> []",
-                "case:deliver -> actor:Database.enrichmentReview : [\"data\", \"where\"] -> [\"review\"]",
-                "case:deliver -> actor:HubSpot : [\"properties\"] -> [\"deal\"]",
+                "actor:Queue.order-crm-sync -> case:deliver : [\"job\"] -> [\"status\"]",
+                "case:decide -> actor:Database.orderReview : [\"data\"] -> [\"created\"]",
+                "case:decide -> actor:Queue.order-crm-sync : [\"reviewId\"] -> []",
+                "case:deliver -> actor:Crm : [\"properties\"] -> [\"deal\"]",
+                "case:deliver -> actor:Database.orderReview : [\"data\", \"where\"] -> [\"review\"]",
             ]
         );
         let labels: Vec<&str> = v.boxes.iter().map(|b| b.label.as_str()).collect();
-        assert!(labels.contains(&"Database: enrichmentReview"), "{labels:?}");
+        assert!(labels.contains(&"Database: orderReview"), "{labels:?}");
     }
 }

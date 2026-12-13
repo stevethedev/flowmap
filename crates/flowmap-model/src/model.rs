@@ -45,7 +45,7 @@ pub struct Datum {
     /// The return statements that returned it, by box and where the statement starts: twins
     /// that a box returns from different statements are alternatives (Rule 2.12).
     pub returns: Vec<(String, u32)>,
-    /// For a part: its key in the parent, `enrichmentHubspotDelivery` of `fastify.queues`.
+    /// For a part: its key in the parent, `orderCrmSync` of `fastify.queues`.
     pub part_key: Option<String>,
     /// An output field made for the use case's actor: it takes the plain name (Rule 2.13).
     pub output: bool,
@@ -74,10 +74,10 @@ pub struct Exchange {
     /// callers is one line (Rule 1.19).
     pub site: Option<(usize, u32)>,
     /// For an exchange with an actor: the catalog function it was, such as
-    /// `PrismaClient.enrichmentReview.create` (design: System view).
+    /// `PrismaClient.orderReview.create` (design: System view).
     pub function: Option<String>,
     /// What the actor's side is called, when the code says: the queue a job is added to,
-    /// `enrichment-hubspot-delivery` (design: System view).
+    /// `order-crm-sync` (design: System view).
     pub target: Option<String>,
     /// The call it was made in, while the run goes on: the frontend's own place, which the model does not read.
     pub at: Option<(usize, u32)>,

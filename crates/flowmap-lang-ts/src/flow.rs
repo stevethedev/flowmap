@@ -53,7 +53,7 @@ struct Ty {
 type DispatchingType<'t> = (Vec<&'t str>, Option<&'t (String, String)>, Option<&'t (usize, String)>);
 
 /// The queue a stage runs from, read from its file: a class's `name = X`, where X is a
-/// string, a constant the file declares, or an enum member such as `QueueName.PetitionEnrichment`
+/// string, a constant the file declares, or an enum member such as `QueueName.OrderScoring`
 /// (design: System view). Read as text; nothing runs.
 fn stage_queue(ws: &Workspace<'_>, file: usize) -> Option<String> {
     let text = ws.files.at(file).text;
@@ -86,7 +86,7 @@ fn resolve_const(ws: &Workspace<'_>, file: usize, expr: &str, depth: u8) -> Opti
         && ident(en)
         && ident(member)
     {
-        // `QueueName.PetitionEnrichment`: the member's value in `enum QueueName { … }`.
+        // `QueueName.OrderScoring`: the member's value in `enum QueueName { … }`.
         for f in &ws.files {
             let Some((_, body)) = f.text.split_once(&format!("enum {en} {{")) else {
                 continue;
@@ -115,8 +115,8 @@ fn resolve_const(ws: &Workspace<'_>, file: usize, expr: &str, depth: u8) -> Opti
     None
 }
 
-/// The queue a site keyed by a completion event names: `index.ts:petition-enrichment:completed`
-/// is `petition-enrichment` (design: System view).
+/// The queue a site keyed by a completion event names: `index.ts:order-scoring:completed`
+/// is `order-scoring` (design: System view).
 fn event_of_site(site: &str) -> Option<String> {
     let (_, key) = site.split_once(':')?;
     let (queue, event) = key.rsplit_once(':')?;
@@ -134,8 +134,8 @@ pub(crate) fn queue_name(ws: &Workspace<'_>, path: &str) -> String {
     kebab_name(path.rsplit('.').next().unwrap_or(path))
 }
 
-/// `enrichmentHubspotDelivery` or `EnrichmentHubspotDelivery` as `enrichment-hubspot-delivery`,
-/// without trailing `queue`s (`dmReplyStopQueue` is `dm-reply-stop`).
+/// `orderCrmSync` or `OrderCrmSync` as `order-crm-sync`,
+/// without trailing `queue`s (`emailUnsubscribeQueue` is `email-unsubscribe`).
 #[must_use]
 pub fn kebab_name(s: &str) -> String {
     let s = s.trim_start_matches('#');
@@ -258,7 +258,7 @@ struct Datum {
     /// The return statements that returned it, by box and where the statement starts: twins
     /// that a box returns from different statements are alternatives (Rule 2.12).
     returns: Vec<(String, u32)>,
-    /// For a part: its key in the parent, `enrichmentHubspotDelivery` of `fastify.queues`.
+    /// For a part: its key in the parent, `orderCrmSync` of `fastify.queues`.
     part_key: Option<String>,
     /// An output field made for the use case's actor: it takes the plain name (Rule 2.13).
     output: bool,
@@ -645,8 +645,8 @@ struct Run<'w, 'a> {
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
     /// handler, when one element hands one function to several (Rule 6.15).
     entry_event: Option<String>,
-    /// The names arguments were read by, per call site: `fastify.queues.enrichmentHubspotDelivery`
-    /// is `enrichmentHubspotDelivery` (design: System view).
+    /// The names arguments were read by, per call site: `fastify.queues.orderCrmSync`
+    /// is `orderCrmSync` (design: System view).
     arg_paths: HashMap<(usize, u32), Vec<Option<String>>>,
     /// The names an object argument's properties were read by, by call and argument.
     arg_field_paths: HashMap<(usize, u32, usize), Vec<(String, String)>>,
@@ -1372,7 +1372,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         delivers: r.delivers,
         init_only: r.inits.difference(&r.later).cloned().collect(),
         consumes: (entry.actor == "Queue")
-            // `index.ts:social-ingestion-filter:completed`: the event it runs on, else its stage's queue.
+            // `index.ts:import-filter:completed`: the event it runs on, else its stage's queue.
             .then(|| entry.site.as_deref().and_then(event_of_site).or_else(|| stage_queue(ws, file)))
             .flatten(),
     }))
@@ -2007,7 +2007,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             BindingPattern::AssignmentPattern(a) => {
-                // `{ dispatchCompleted = dispatchAfterBioLinkCompleted }` given no such key:
+                // `{ dispatchCompleted = dispatchAfterParseCompleted }` given no such key:
                 // the default, when it names a function.
                 let v = match (&v, a.right.without_parentheses()) {
                     (Val::Unknown, Expression::Identifier(id)) => match frame.locals.get(id.name.as_str()) {
@@ -2469,7 +2469,7 @@ impl<'a> Run<'_, 'a> {
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
         // (Rule 6.10).
         // A site names it by line, or by the key of the call it is handed to, which does not
-        // move when lines above it change: `enrichment-queue.ts:SUBMIT_ROUTE`.
+        // move when lines above it change: `review-queue.ts:SUBMIT_ROUTE`.
         // A call entry point names only the argument it says is the handler, by key or by line, so
         // `registerAfter("x", () => before(), () => job())` names the second function.
         let start = def.span_start();
@@ -3298,7 +3298,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// What an argument names, for a sink's target: a string as written, or the name it was
-    /// read by (`QueueName.SocialIngestionFilter`, or a parameter given it) (Rule 6.14).
+    /// read by (`QueueName.ImportFilter`, or a parameter given it) (Rule 6.14).
     fn arg_name(&self, frame: &Frame, args: &[Argument<'_>], i: Option<usize>) -> Option<String> {
         self.expr_name(frame, args.get(i?).and_then(Argument::as_expression))
     }
@@ -3420,7 +3420,7 @@ impl<'a> Run<'_, 'a> {
 
     /// Lists a call that no catalog entry covers and nothing in the code runs, unless the
     /// catalog dismisses it: a call to an outside package, or a method of a value typed by a
-    /// workspace interface that nothing implements (`providers.hubspot.createDeal`, named by
+    /// workspace interface that nothing implements (`providers.crm.createDeal`, named by
     /// package and type as the catalog names it). Globals, workspace functions and methods of
     /// the code's own values are not listed (design: Teaching Flowmap).
     /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
@@ -4345,7 +4345,7 @@ impl<'a> Run<'_, 'a> {
     /// a parameter's value was read by.
     fn path_of(&self, frame: &Frame, e: &Expression<'_>) -> Option<String> {
         match e.without_parentheses() {
-            // `QueueName.SocialIngestionFilter` whole, so the enum's value can name it.
+            // `QueueName.ImportFilter` whole, so the enum's value can name it.
             Expression::StaticMemberExpression(m) => Some(match &m.object {
                 Expression::Identifier(o) if !frame.locals.contains_key(o.name.as_str()) => {
                     format!("{}.{}", o.name, m.property.name)
@@ -4353,7 +4353,7 @@ impl<'a> Run<'_, 'a> {
                 _ => m.property.name.to_string(),
             }),
             Expression::Identifier(id) => self.param_paths.get(&(frame.box_id.clone(), id.name.to_string())).cloned(),
-            // `target: "social-ingestion-engagement-score"`: the name as written, whole and in kebab case, so
+            // `target: "import-ranking"`: the name as written, whole and in kebab case, so
             // `"billing.digest"` is `billing-digest`, not a member path's last name.
             Expression::StringLiteral(sl) => {
                 sl.value.as_str().filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)).map(kebab_name)
@@ -4421,7 +4421,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// A queue's name from what it was read by: an enum member's value
-    /// (`QueueName.SocialIngestionFilter` is `social-ingestion-filter`), else the last name,
+    /// (`QueueName.ImportFilter` is `import-filter`), else the last name,
     /// in kebab case.
     fn queue_name(&self, path: &str) -> String {
         queue_name(self.ws, path)
@@ -4446,15 +4446,15 @@ impl<'a> Run<'_, 'a> {
 
     /// The name of the queue a job is added to, from what the queue client was: the key it
     /// was read from, through fields and the values written to them, in kebab case without
-    /// a trailing `queue`: `fastify.queues.enrichmentHubspotDelivery`, then the field
-    /// `#deliveryQueue`, is `enrichment-hubspot-delivery` (design: System view).
+    /// a trailing `queue`: `fastify.queues.orderCrmSync`, then the field
+    /// `#deliveryQueue`, is `order-crm-sync` (design: System view).
     fn queue_key(&self, receiver: &BTreeSet<D>) -> Option<String> {
         // A client a seam made from a name: `createQueue(QueueName.Digest)` (Rule 6.18).
         if let Some(p) = receiver.iter().find_map(|d| self.made_by.get(d)) {
             return Some(self.queue_name(p));
         }
         // A field written from a value read by name: `this.#deliveryQueue = deliveryQueue`,
-        // given `fastify.queues.enrichmentHubspotDelivery`.
+        // given `fastify.queues.orderCrmSync`.
         if let Some(p) = receiver.iter().find_map(|d| self.data.at(*d).store.as_ref().and_then(|s| self.field_paths.get(s))) {
             return Some(self.queue_name(p));
         }
@@ -4479,7 +4479,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
         }
-        // A local or parameter's own name, `dmReplyStopQueue`, or a field's, `#retryQueue`,
+        // A local or parameter's own name, `emailUnsubscribeQueue`, or a field's, `#retryQueue`,
         // when nothing in the use case says what it was given.
         receiver.iter().find_map(|d| {
             let x = self.data.at(*d);
@@ -4642,7 +4642,7 @@ impl<'a> Run<'_, 'a> {
             self.data.at_mut(result).hint.get_or_insert_with(|| format!("{name}()"));
             return Val::one(result);
         }
-        // `handlers.bioLinkCompleted(context, result)`, handlers an object a function returned
+        // `handlers.parseCompleted(context, result)`, handlers an object a function returned
         // with its functions in it (Rule 1.21).
         if let Expression::StaticMemberExpression(m) = &c.callee
             && let Expression::Identifier(id) = &m.object

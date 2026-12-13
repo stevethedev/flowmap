@@ -49,7 +49,7 @@ impl Suggestion {
     }
 }
 
-/// `create-enrichment-review` from `CreateEnrichmentReview`, `SUBMIT_ROUTE` or `/users/:id`.
+/// `create-order-review` from `CreateOrderReview`, `SUBMIT_ROUTE` or `/users/:id`.
 #[must_use]
 pub fn slug(s: &str) -> String {
     let mut out = String::new();

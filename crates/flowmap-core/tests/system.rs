@@ -88,18 +88,14 @@ fn a_stage_event_hands_its_job_to_the_queue_it_names() {
         };
         Case { id: event.into(), title: event.into(), touches: analyze_model(&src, &e, &opts).unwrap().touches() }
     };
-    let v = system(&[
-        case("social-ingestion-score:completed"),
-        case("social-ingestion-filter:completed"),
-        case("social-ingestion-deduplicate:failed"),
-    ]);
+    let v = system(&[case("import-score:completed"), case("import-filter:completed"), case("import-deduplicate:failed")]);
     let lines: Vec<String> = v.exchanges.iter().map(|x| format!("{} -> {}", x.asker, x.answerer)).collect();
     for want in [
-        "actor:Queue.social-ingestion-score -> case:social-ingestion-score:completed",
-        "case:social-ingestion-score:completed -> actor:Queue.social-ingestion-filter",
-        "actor:Queue.social-ingestion-filter -> case:social-ingestion-filter:completed",
-        "case:social-ingestion-filter:completed -> actor:Queue.social-ingestion-deduplicate",
-        "actor:Queue.social-ingestion-deduplicate -> case:social-ingestion-deduplicate:failed",
+        "actor:Queue.import-score -> case:import-score:completed",
+        "case:import-score:completed -> actor:Queue.import-filter",
+        "actor:Queue.import-filter -> case:import-filter:completed",
+        "case:import-filter:completed -> actor:Queue.import-deduplicate",
+        "actor:Queue.import-deduplicate -> case:import-deduplicate:failed",
     ] {
         assert!(lines.contains(&want.to_owned()), "{want}\n{lines:#?}");
     }
@@ -112,7 +108,7 @@ fn stage_events_with_one_setup_read_as_each_alone() {
     let mut opts = Options::new(Tier::One, Level::Function);
     opts.catalog = catalog.clone();
     let src = dir.join("src");
-    let cases: Vec<_> = ["social-ingestion-score:completed", "social-ingestion-filter:completed", "social-ingestion-deduplicate:failed"]
+    let cases: Vec<_> = ["import-score:completed", "import-filter:completed", "import-deduplicate:failed"]
         .into_iter()
         .map(|ev| {
             (
@@ -201,7 +197,7 @@ fn each_site_of_a_shared_setup_is_handed_on_as_it_finishes() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/stage-events");
     let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let src = dir.join("src");
-    let cases: Vec<_> = ["social-ingestion-score:completed", "social-ingestion-filter:completed", "social-ingestion-deduplicate:failed"]
+    let cases: Vec<_> = ["import-score:completed", "import-filter:completed", "import-deduplicate:failed"]
         .into_iter()
         .map(|ev| {
             (

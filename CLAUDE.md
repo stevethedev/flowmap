@@ -141,8 +141,8 @@ npm run changeset                                # a changelog note for a change
    `@calcom/prisma`'s PrismaClient. It added Rules 1.14 (workspace packages by `package.json` name), 1.15 (written
    types, field types, catalog lookups by type with `*`, optional chaining), 2.10, 3.8 (constructor writes are
    initialization) and 8.8 (requests to actors are outputs). `gaps-only none` allows no gap.
-   change-outreach trial (the user's own repo, private: not vendored, no acceptance test): Petition enrichment,
-   `PetitionEnrichmentStage.handle`, Tier 1, about 0.5 s over 3,240 files; reaches OpenAI and the Database. It
+   Private monorepo trial (the user's own repo: not vendored, no acceptance test, never named here): a queue
+   stage's `handle`, Tier 1, about 0.5 s over 3,240 files; reaches OpenAI and the Database. It
    added `export default` as an export, package entries from `package.json` (`dist/` read as `src/`), Rules 1.16
    (injected objects: a field's one `new` class or its written type), 1.17 (functions handed to unseen callees
    run), 1.18 (array destructuring, `Promise.all`) and 6.9 (tagged templates are calls). Fixture
@@ -153,36 +153,36 @@ npm run changeset                                # a changelog note for a change
    one use case's flat table; fixtures may carry `names.toml` (identity/names-from-the-app, tests/names.rs).
    One site, many callers (Rule 2.12): data one expression makes in different call paths share a label unless a
    single line (an exchange, or what one datum is made from) holds two of them, so a box's insides show once.
-   Lineage keeps them apart. change-outreach 873 to 438 lines, excalidraw 1,422 to 549, same box-to-box edges.
+   Lineage keeps them apart. the private monorepo 873 to 438 lines, excalidraw 1,422 to 549, same box-to-box edges.
    One call, many callers (Rule 1.19): exchanges keep their call site; the same call reached by several call
    paths (same boxes, same condition) is one line with the union of what each gave and got.
-   change-outreach API trial (submit enrichment decision, a Fastify route): an entry with `site` and no `event`
+   Private monorepo API trial (a Fastify route): an entry with `site` and no `event`
    names any function made on that line (Rule 6.10, fixture actors/route-handler); `[[callback]]` catalog entries
    run the function a call is given with a value of the receiver's type (Rule 6.11, Prisma `$transaction`,
    fixture actors/transaction). Rule 6.12: `[[handler]]` (parameter types for a function a framework will call)
    and `[[fluent]]` (returns its receiver) catalog entries; typed lookups also on call results; a catalog module
    matches its own paths. Built-in Fastify entries: the Client gets what `reply.send` delivers (actors/fastify-reply).
    A handler parameter whose type has a sink method (the reply) is not something the actor gives.
-   change-outreach HubSpot delivery trial: a field's written type types what is read from it (destructured
-   config clients), workspace types are named by package for the catalog (`@outreach/crm` Providers), and
+   Private monorepo CRM delivery trial: a field's written type types what is read from it (destructured
+   config clients), workspace types are named by package for the catalog (`@acme/crm` Providers), and
    output fields (Rule 2.13): a key with different values across returns is one datum for the actor
    (actors/crm-delivery).
    Finding use cases (Rule 6.13): `flowmap_core::suggest` reads the code for route registrations (Client,
    site `file:KEY`) and queue stages (`handle(job)`, Queue), skipping tests; `flowmap suggest <src>` prints
    them; the app's "Find use cases" lists them and Add appends to `.flowmap/use-cases.toml` (atomic, creating
    `.flowmap/` if needed). Sites can name a handler by the key of the call it is handed to. Every suggestion on
-   change-outreach (161) analyzes; that run found literals the trace couldn't hold (identity/odd-literals).
+   the private monorepo (161) analyzes; that run found literals the trace couldn't hold (identity/odd-literals).
    Returned choices (Rule 2.14): `return c ? a : b` is a or b (not bound choices, not constants-only), null and
    undefined drop out of a function's result, and data a box returns from different statements are alternatives
-   that share a label (identity/returned-choices). Contact bio-link stage 802 to 716 lines.
+   that share a label (identity/returned-choices). One trial stage went from 802 to 716 lines.
    System view (design: System view): `Model::touches()` lists a use case's exchanges with actors (with the catalog
    function); `flowmap_core::system::system` joins use cases into one View, a Prisma model per actor
-   (`Database.enrichmentReview`), each use case a `BoxKind::UseCase` box `case:<id>`. App command `system_view`
+   (`Database.orderReview`), each use case a `BoxKind::UseCase` box `case:<id>`. App command `system_view`
    (Tier 1, all use cases); the picker's "System: all use cases"; opening a case box runs that use case.
    CLI `flowmap system <src> --entry …`. Queues are named: a stage's from its class's `name` (string, const or
    enum member, read as text: `stage_queue`), a job's from the name its queue client was read by, through
    parameters and fields (`arg_paths`, `param_paths`, `field_paths`), kebab case, suffix match when unique
-   (`system::join_queues`). Test tests/system.rs on fixtures/system/project. change-outreach: 15 of 19 named
+   (`system::join_queues`). Test tests/system.rs on fixtures/system/project. the private monorepo: 15 of 19 named
    producer queues reach their stage.
    Stage events (wiring): `suggest` also finds `x.on("<stage>:completed"|":failed", handler)` (Queue, site
    `file:<stage>:<event>`); a site handler by call key may be any function the call is handed, made elsewhere
@@ -200,7 +200,7 @@ npm run changeset                                # a changelog note for a change
    and `module = "*"` matches a method on a value the code was handed (`context.dispatch(QueueName.X, job)`);
    targets read by `Enum.Member` resolve to the enum's value (`queue_name`), through parameters and object
    properties (`arg_field_paths`). Fixture actors/stage-events, tests/system.rs, tests/suggest.rs.
-   change-outreach (215 use cases with the dispatch sink in its catalog): 31 of 53 queues linked (was 15 of 48);
+   the private monorepo (215 use cases with the dispatch sink in its catalog): 31 of 53 queues linked (was 15 of 48);
    unlinked consumers are mostly cron schedules. With shared setups: 33 of 53 linked, 9 s on two cloud cores
    for all 215 (17 s when each stage event ran `main` itself); one stage event alone takes about 1.7 s. Route
    handlers by key now get their catalog parameter types again (Fastify reply is the way back, not given).
@@ -210,7 +210,7 @@ npm run changeset                                # a changelog note for a change
    opens a box's containers. App commands `search` and `reveal`; the webview's search box (`/` or Ctrl/Cmd+F,
    arrows, Enter) reveals, centres at most 1.1x (`MAX_FOCUS`), selects, and for a datum traces it. In the system
    view the webview filters its own boxes. CLI `analyze … --search <q>` prints hits, `--reveal <id>` opens a
-   box's containers. Checked in Chromium against a mocked IPC with change-outreach's decision route; not yet in
+   box's containers. Checked in Chromium against a mocked IPC with a private monorepo's API route; not yet in
    the Tauri window.
    Comparing commits (design: Comparing commits): feature `git` (gix 0.80, no default features, `revision`)
    adds `history::{commits, sources_at}`: objects only, repository opened `isolated` (no system, user or env
@@ -271,7 +271,7 @@ npm run changeset                                # a changelog note for a change
    built-in catalog (Rule 6.8, fixture actors/node-cli). Effects, lines and inputs are kept once
    each (`summary::Table`; journals and summaries hold numbers). About 60 s and 8.6 GB.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
-   parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
+   parse of the shared text (the oxc AST is not Sync). 161 use cases of the private monorepo: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.
    vscode scale benchmark (`tests/scale.rs`, `FLOWMAP_VSCODE=/tmp/vscode cargo test --release --test scale`):
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
@@ -282,7 +282,7 @@ npm run changeset                                # a changelog note for a change
    keys narrowest first: `OpenAI.responses.create`, `OpenAI.responses.*`, `OpenAI.*.*`), `unknown::group` across use
    cases (sites, use cases, calls each key matches), CLI `flowmap unknown <src> --entry …`. `[[ignore]]` catalog entries
    dismiss a call. Globals, workspace modules and methods of the code's own values are not listed, except a method a
-   workspace interface declares that nothing runs, named by package and type (`@acme/crm` `Providers.hubspot.createDeal`,
+   workspace interface declares that nothing runs, named by package and type (`@acme/crm` `Providers.crm.createDeal`,
    `Workspace::declares_method`; Rule 1.20, tests/unknown.rs on actors/crm-delivery). `import * as x` is now
    recorded as an import (`name = "*"`, as `require` was). Fixture fixtures/unknown/project (`use-case.json`),
    tests/unknown.rs. The app watches `.flowmap/` and reads the project again when a `*.toml` there changes
@@ -346,7 +346,7 @@ npm run changeset                                # a changelog note for a change
    walk (also check.rs's keys). A `new` value is made for its first argument's name (`made_by`, read by `queue_key`); a sink
    on a workspace interface's method covers the classes that implement it (`Workspace::implemented`, `receiver_sink`), and
    `add` there is a sink, not a mutation. Subpath exports (`@acme/queue/memory`) resolve (`subpath_entries`). Fixture
-   actors/schedules, tests/system.rs, tests/suggest.rs. change-outreach with `repeat_arg = 2`: 21 schedules, 47 of 50
+   actors/schedules, tests/system.rs, tests/suggest.rs. The private monorepo with `repeat_arg = 2`: 21 schedules, 47 of 50
    consumed queues linked (was 33).
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes

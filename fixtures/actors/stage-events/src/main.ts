@@ -9,7 +9,7 @@ declare function sendAlert(text: string): void
 export async function main(): Promise<void> {
   const handlers = createHandlers({ prefix: 'p' })
   worker
-    .on('social-ingestion-score:completed', handlers.scoreCompleted)
-    .on('social-ingestion-filter:completed', handlers.filterCompleted)
-    .on('social-ingestion-deduplicate:failed', () => sendAlert('dedup failed'))
+    .on('import-score:completed', handlers.scoreCompleted)
+    .on('import-filter:completed', handlers.filterCompleted)
+    .on('import-deduplicate:failed', () => sendAlert('dedup failed'))
 }

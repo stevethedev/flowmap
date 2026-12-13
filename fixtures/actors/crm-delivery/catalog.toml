@@ -1,4 +1,4 @@
 [[exchange]]
 module = "@acme/crm"
-function = "Providers.hubspot.*"
-actor = "HubSpot"
+function = "Providers.crm.*"
+actor = "Crm"

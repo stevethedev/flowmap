@@ -29,7 +29,7 @@ pub struct Sink {
     #[serde(default)]
     pub actor: Option<String>,
     /// Index of the argument that names where on the actor it goes: the queue of
-    /// `dispatch(QueueName.SocialIngestionFilter, job)` (Rule 6.14).
+    /// `dispatch(QueueName.ImportFilter, job)` (Rule 6.14).
     #[serde(default)]
     pub target_arg: Option<usize>,
     /// Index of an options argument: when the object given there has a `repeat` key, the

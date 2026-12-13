@@ -13,8 +13,8 @@ export function createHandlers({ prefix, log = logOnly }: { prefix: string; log?
     context.dispatch(target, { id: log(id), prefix })
   return {
     scoreCompleted: (context: any, { data }: { data: { id: string } }) =>
-      handOff(context, QueueName.SocialIngestionFilter, data.id),
+      handOff(context, QueueName.ImportFilter, data.id),
     filterCompleted: (context: any, { data }: { data: { batchId: string } }) =>
-      dispatchIfComplete({ ctx: context, target: QueueName.SocialIngestionDeduplicate, batchId: data.batchId }),
+      dispatchIfComplete({ ctx: context, target: QueueName.ImportDeduplicate, batchId: data.batchId }),
   }
 }

@@ -1,4 +1,4 @@
-import { Providers, type HubspotApi } from './providers.js'
+import { Providers, type CrmApi } from './providers.js'
 
 export abstract class Command<T> {
   abstract invoke(providers: Providers): Promise<T>
@@ -13,14 +13,14 @@ export class CreateDealCommand extends Command<{ id: string }> {
   }
 
   async invoke(providers: Providers): Promise<{ id: string }> {
-    return await providers.hubspot.createDeal({ name: this.#name })
+    return await providers.crm.createDeal({ name: this.#name })
   }
 }
 
 export class CrmClient {
   readonly #providers: Providers
 
-  constructor(api: HubspotApi) {
+  constructor(api: CrmApi) {
     this.#providers = new Providers(api)
   }
 

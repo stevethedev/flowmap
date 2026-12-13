@@ -48,18 +48,18 @@ unknown keys are refused.
 One table per use case. Paths are relative to the folder you opened.
 
 ```toml
-[submit-decision]
-title = "Submit an enrichment decision"
+[approve-order]
+title = "Approve an order"
 source = "."                                   # the folder to analyze
 tsconfig = "tsconfig.json"                      # for Tier 2; leave it out for Tier 1
-entry = "apps/api/src/routes/enrichment-queue.ts#enrichmentQueueRoutes"
+entry = "apps/api/src/routes/orders.ts#orderRoutes"
 actor = "Client"                                # who starts it: Client, User, Queue, Host…
-site = "apps/api/src/routes/enrichment-queue.ts:SUBMIT_ENRICHMENT_DECISION_ROUTE"
+site = "apps/api/src/routes/orders.ts:APPROVE_ORDER_ROUTE"
 ```
 
 - `entry` is `file#function`, or `file#Class.method`.
 - `site`, for an entry that registers handlers (routes, event listeners), names the one handler to draw: by line,
-  `file:42`, or by the key of the call it is handed to, `file:SUBMIT_ROUTE` or `file:petition-enrichment:completed`.
+  `file:42`, or by the key of the call it is handed to, `file:APPROVE_ROUTE` or `file:order-scoring:completed`.
   A key keeps working when lines above it change.
 - `event`, for a UI handler, names the datum the actor hands it, such as `Click`.
 
@@ -89,7 +89,7 @@ actor = "User"           # leave it out to hand it to the use case's own actor
 
 [[sink]]                 # a method on any value the code was handed, by name alone
 module = "*"
-function = "dispatch"    # context.dispatch(QueueName.SocialIngestionFilter, job)
+function = "dispatch"    # context.dispatch(QueueName.ImportFilter, job)
 payload = 1
 target_arg = 0           # the argument that names where it goes: here, the queue
 actor = "Queue"
@@ -119,8 +119,8 @@ something unhelpful, rename it in the app (trace a datum, then **Rename**); the 
 case:
 
 ```toml
-[submit-decision]
-"apps/api/src/controller/enrichment-queue.ts#SubmitEnrichmentDecisionController.control=result" = "decision"
+[approve-order]
+"apps/api/src/controllers/orders.ts#ApproveOrderController.handle=result" = "approval"
 ```
 
 ## Using the app

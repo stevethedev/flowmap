@@ -15,14 +15,14 @@ describe("glyphOf", () => {
   });
 
   it("reads the role from the name before the first dot", () => {
-    expect(actor("Database.enrichmentReview")).toBe("cylinder");
-    expect(actor("Queue.enrichment")).toBe("bars");
+    expect(actor("Database.orderReview")).toBe("cylinder");
+    expect(actor("Queue.orders")).toBe("bars");
   });
 
   it("reads the role from the id, not the label the system view formats", () => {
-    // The system view labels `actor:Database.enrichmentReview` as "Database: enrichmentReview".
-    expect(glyphOf({ kind: "actor", id: "actor:Database.enrichmentReview" })).toBe("cylinder");
-    expect(glyphOf({ kind: "actor", id: "actor:Queue.hubspot-delivery" })).toBe("bars");
+    // The system view labels `actor:Database.orderReview` as "Database: orderReview".
+    expect(glyphOf({ kind: "actor", id: "actor:Database.orderReview" })).toBe("cylinder");
+    expect(glyphOf({ kind: "actor", id: "actor:Queue.crm-sync" })).toBe("bars");
   });
 
   it("draws any other actor as a cloud, matching roles exactly", () => {

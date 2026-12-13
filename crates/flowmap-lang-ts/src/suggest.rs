@@ -5991,8 +5991,8 @@ mod tests {
 
     #[test]
     fn slugs_are_kebab_case() {
-        assert_eq!(slug("EnrichmentHubspotDeliveryStage"), "enrichment-hubspot-delivery-stage");
-        assert_eq!(slug("SUBMIT_ENRICHMENT_DECISION_ROUTE"), "submit-enrichment-decision-route");
+        assert_eq!(slug("OrderCrmSyncStage"), "order-crm-sync-stage");
+        assert_eq!(slug("SUBMIT_REVIEW_DECISION_ROUTE"), "submit-review-decision-route");
         assert_eq!(slug("/users/:id"), "users-id");
         assert_eq!(slug("$$"), "use-case");
     }
