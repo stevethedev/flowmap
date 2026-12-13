@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
-import { jobsFor } from "../ci-changes.mjs";
+import { changedFiles, jobsFor } from "../ci-changes.mjs";
 
 const none = { rust: false, acceptance: false, bundle: false };
 const all = { rust: true, acceptance: true, bundle: true };
@@ -37,5 +41,35 @@ describe("jobsFor", () => {
 
   it("runs the union for several files", () => {
     assert.deepEqual(jobsFor(["crates/flowmap-core/src/view.rs", "crates/flowmap-app/ui/src/App.tsx"]), all);
+  });
+});
+
+describe("changedFiles", () => {
+  it("lists both sides of a rename, and names outside ASCII as they are", () => {
+    const repo = mkdtempSync(join(tmpdir(), "ci-changes-"));
+    try {
+      const identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+      const git = (...args) => execFileSync("git", [...identity, ...args], { cwd: repo, encoding: "utf8" }).trim();
+      const write = (path, text) => {
+        mkdirSync(dirname(join(repo, path)), { recursive: true });
+        writeFileSync(join(repo, path), text);
+      };
+      git("init", "-q");
+      write("crates/flowmap-core/src/old.rs", "fn analyzer() {}\n".repeat(20));
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      const base = git("rev-parse", "HEAD");
+      write("docs/café.md", "notes\n");
+      git("mv", "crates/flowmap-core/src/old.rs", "docs/old.rs");
+      git("add", "-A");
+      git("commit", "-q", "-m", "head");
+      const head = git("rev-parse", "HEAD");
+
+      const files = changedFiles(base, head, repo);
+      assert.deepEqual([...files].sort(), ["crates/flowmap-core/src/old.rs", "docs/café.md", "docs/old.rs"]);
+      assert.deepEqual(jobsFor(files), { rust: true, acceptance: true, bundle: false });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

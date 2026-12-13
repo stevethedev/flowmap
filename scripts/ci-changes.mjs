@@ -31,6 +31,15 @@ export function jobsFor(files) {
   return Object.fromEntries(Object.entries(JOBS).map(([job, patterns]) => [job, touches(patterns)]));
 }
 
+/**
+ * The files changed between two commits, each side of a rename apart (moving a file out of a crate changes the
+ * crate), with names exactly as stored: `-z` stops git quoting names outside ASCII.
+ */
+export function changedFiles(base, head, cwd = process.cwd()) {
+  const out = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${base}...${head}`], { cwd, encoding: "utf8" });
+  return out.split("\0").filter(Boolean);
+}
+
 /** A commit id as git prints it; anything else is refused before it reaches git. */
 const SHA = /^[0-9a-f]{40}$/;
 
@@ -41,8 +50,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     jobs = Object.fromEntries(Object.keys(JOBS).map((job) => [job, true]));
   } else {
     if (!SHA.test(base ?? "") || !SHA.test(head ?? "")) throw new Error("Usage: node scripts/ci-changes.mjs <base sha> <head sha> | all");
-    const files = execFileSync("git", ["diff", "--name-only", `${base}...${head}`], { encoding: "utf8" }).split("\n").filter(Boolean);
-    jobs = jobsFor(files);
+    jobs = jobsFor(changedFiles(base, head));
   }
   const lines = Object.entries(jobs).map(([job, run]) => `${job}=${String(run)}`);
   console.log(lines.join("\n"));

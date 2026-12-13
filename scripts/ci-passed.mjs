@@ -6,8 +6,15 @@
 import { fileURLToPath } from "node:url";
 import { github } from "./release-draft.mjs";
 
-/** `passed` once a run succeeded, `failed` when every run finished without succeeding, else `waiting`. */
-export function ciVerdict(runs) {
+/**
+ * A run of CI for main: a push to main, or one started by hand (which runs every job). A pull request's run
+ * never builds the installers.
+ */
+const isFull = (run) => (run.event === "push" && run.head_branch === "main") || run.event === "workflow_dispatch";
+
+/** Of the full runs, `passed` once one succeeded, `failed` when every one finished without succeeding, else `waiting`. */
+export function ciVerdict(allRuns) {
+  const runs = allRuns.filter(isFull);
   if (runs.some((r) => r.status === "completed" && r.conclusion === "success")) return "passed";
   if (runs.length > 0 && runs.every((r) => r.status === "completed")) return "failed";
   return "waiting";
@@ -29,17 +36,18 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (;;) {
     const { workflow_runs: runs } = await github(`/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=100`);
     const verdict = ciVerdict(runs);
+    const fullRuns = runs.filter(isFull).length;
     const waited = Date.now() - started;
     if (verdict === "passed") {
       console.log(`CI passed on ${sha}.`);
       break;
     }
     if (verdict === "failed") {
-      console.log(`::error title=CI failed::CI did not pass on ${sha}; fix it on main and release again, or re-run CI there and then this job.`);
+      console.log(`::error title=CI failed::CI did not pass on ${sha}: fix it on main and release again, or rerun CI, then this job.`);
       process.exit(1);
     }
-    if (runs.length === 0 && waited > NO_RUN_MS) {
-      console.log(`::error title=No CI run::CI never ran on ${sha}: run ci.yml on it by hand, then re-run this job.`);
+    if (fullRuns === 0 && waited > NO_RUN_MS) {
+      console.log(`::error title=No CI run::CI never ran for main on ${sha}: run ci.yml on it by hand, then rerun this job.`);
       process.exit(1);
     }
     if (waited > GIVE_UP_MS) {

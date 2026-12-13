@@ -39,10 +39,10 @@ jobs:
         run: |
           if [ "$EVENT" = pull_request ]; then
             node scripts/ci-changes.mjs "$PR_BASE" "$PR_HEAD"
-          elif [ "$EVENT" = push ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+          elif [ "$EVENT" = push ] && git merge-base --is-ancestor "$BEFORE" "$AFTER" 2>/dev/null; then
             node scripts/ci-changes.mjs "$BEFORE" "$AFTER"
           else
-            # A run by hand, or a push whose previous commit is unknown (a new branch, a force-push).
+            # A run by hand, or a push that doesn't build on the previous commit (a new branch, a force-push).
             node scripts/ci-changes.mjs all
           fi
 
