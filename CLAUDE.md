@@ -32,7 +32,9 @@ crates/flowmap-app    Tauri shell; ui/ is the webview (React Flow, ELK in a work
 fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace
 fixtures/PENDING      fixtures expected to fail; delete a line when its fixture passes
 sidecar/              dev-only npm package: pins TypeScript 7.1 (fixture typecheck, and the native tsc for Tier 2 tests)
-scripts/              check-fixtures.mjs
+scripts/              check-fixtures.mjs, stage-tsc.mjs; release scripts (sync-version, tag-release, release-draft,
+                      release-notes, release-check) with node:test tests in scripts/__tests__
+package.json          root: release tooling only (changesets); the version every crate and the app take
 ```
 
 Planned: SQLite cache, incremental analysis.
@@ -53,6 +55,8 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
 (cd crates/flowmap-app/ui && npm ci --ignore-scripts)  # the app's JS deps
 (cd crates/flowmap-app/ui && npm run check)  # the webview: types, oxlint, Prettier, knip (`npm run fix` fixes what it can)
 (cd crates/flowmap-app/ui && npm test)       # the webview's unit tests (vitest; `layout.ts` so far)
+npm ci --ignore-scripts && npm test             # root: changesets and the release scripts' tests
+npm run changeset                                # a changelog note for a change users will notice (.changeset/README.md)
 (cd crates/flowmap-app/ui && npm run tauri dev)  # the app; the script runs the CLI from crates/flowmap-app, beside
                                                  # tauri.conf.json; `npm run tauri -- dev -- -- <folder>` opens one
 ```
@@ -309,6 +313,19 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs   # once: `git blame` ski
      reads them directly, so a cache could not skip parsing, and parsing (about 65 ms) already hides inside
      the compiler's start. Revisit if a corpus makes parsing, not tsc, the long pole.
    - After a failed re-analysis the kept compiler stays, unless the compiler itself failed (`AnalyzeError::Tier2`).
+   - Releases (from domino): changesets at the root. `npm run release:version` bumps `package.json`, and
+     `scripts/sync-version.mjs` copies the version into `Cargo.toml` (workspace and `flowmap-core`'s entry), `Cargo.lock`,
+     `tauri.conf.json` and `package-lock.json` as text, running nothing. Merging the bot's "Version Packages" pull
+     request tags it (`.github/workflows/changesets.yml`); `release.yml` reruns `ci.yml` (`workflow_call`, `release:
+     true` skips its bundle job), makes one draft release and builds on four runners, macOS arm64 and Intel apart
+     because each packs its own native tsc. `check-release` must pass before the draft is published by hand.
+   - In-app updates (`src/updates.rs`, `tauri-plugin-updater`): the updater runs in Rust behind Flowmap's own
+     commands (`update_settings`, `set_update_check`, `check_update`, `install_update` with a progress `Channel`), so
+     the webview still has only `core:default`. It reads the latest published release's `latest.json` and verifies
+     the download against `plugins.updater.pubkey`. Signed only when `TAURI_SIGNING_PRIVATE_KEY` and its password
+     are repository secrets (`tauri.release.conf.json`). Webview: `useAppUpdate` (checks 10 s after launch and every
+     6 hours unless turned off, never in `tauri dev`), `UpdateBanner` over the stage, and the More menu's "Check for
+     updates" and automatic-check items; the setting is `update_check` in the store's `settings` table.
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
 
 ## Code rules

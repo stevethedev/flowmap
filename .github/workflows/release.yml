@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # tag-release.mjs pushes the tag with the job's GITHUB_TOKEN, and a push by that token starts no other
+  # workflow (loop prevention), so the tag trigger above never fires for it. It dispatches this instead.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.2.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+# Two runs for one tag (a tag push and a dispatch, say) would each find no draft and make their own: the
+# second waits for the first, and reuses its draft.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # ci.yml checks out the run's own ref, and the builds check out the tag: a dispatch from another ref
+  # (main, say, with a tag as its input) would test one commit and ship another. Refuse it.
+  same-ref:
+    runs-on: ubuntu-latest
+    steps:
+      - name: The run's ref is the tag it releases
+        env:
+          REF: ${{ github.ref }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [ "$REF" != "refs/tags/$TAG" ]; then
+            echo "::error title=Wrong ref::Run this on the tag it releases (ref $REF, tag $TAG): dispatch it with --ref $TAG."
+            exit 1
+          fi
+
+  # ci.yml runs on main and pull requests, not on tags: run it again on the tagged commit as a gate.
+  verify:
+    needs: same-ref
+    uses: ./.github/workflows/ci.yml
+    with:
+      release: true
+    permissions:
+      contents: read
+
+  # One draft for the tag, made before the builds and handed to them by id. Left to find it by tag, each build
+  # makes its own draft when it can't see one, and the release splits. A re-run reuses the first attempt's draft.
+  create-release:
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # The release body is this version's CHANGELOG.md section; fails if the section is missing.
+      - name: Find or make the draft release
+        id: draft
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          id="$(node scripts/release-draft.mjs "$TAG")" # an assignment, so the step fails with the script
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: create-release
+    strategy:
+      fail-fast: false
+      # One at a time: each build downloads latest.json, adds its platform and uploads it again, so two
+      # finishing together would drop one's entry. A release takes four builds' time; releases are rare.
+      max-parallel: 1
+      matrix:
+        # Each runner builds for its own processor: the app packs the native tsc that sidecar/ installs there
+        # (scripts/stage-tsc.mjs), so a universal macOS build would carry one processor's compiler only.
+        include:
+          - platform: darwin-aarch64
+            runner: macos-latest
+          - platform: darwin-x86_64
+            runner: macos-15-intel
+          # The oldest supported Ubuntu, so the AppImage runs on older glibc too.
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+          - platform: windows-x86_64
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # A dispatch runs on whatever ref it names; check out the tag being released.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            sidecar/package-lock.json
+            crates/flowmap-app/ui/package-lock.json
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
+      - run: npm ci --ignore-scripts
+        working-directory: sidecar
+      - run: npm ci --ignore-scripts
+        working-directory: crates/flowmap-app/ui
+      - run: node scripts/stage-tsc.mjs
+      # Reads main's cache; a release saves none.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+
+      # tauri-action writes these into latest.json, where the app shows them as "What's new".
+      - name: Read release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          notes="$(node scripts/release-notes.mjs "$TAG")"
+          delimiter="NOTES_$(openssl rand -hex 16)" # no changelog line can end the output early
+          {
+            echo "body<<$delimiter"
+            echo "$notes"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      # Signed updater files and latest.json are built here only (tauri.release.conf.json), so a local
+      # `npm run bundle` needs no signing key, and only once the signing secret exists. The app looks at the
+      # latest *published* release, so an update reaches users when this draft is published.
+      - name: Build and upload release assets
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: crates/flowmap-app
+          # The CLI is installed in ui/, and `tauri` must run beside tauri.conf.json.
+          tauriScript: node ui/node_modules/@tauri-apps/cli/tauri.js
+          releaseId: ${{ needs.create-release.outputs.id }}
+          # With releaseId these don't find the release; they set latest.json's download links.
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseDraft: true
+          releaseBody: ${{ steps.notes.outputs.body }}
+          uploadUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          args: --config tauri.bundle.json ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && '--config tauri.release.conf.json' || '' }}
+
+  # Fails, naming what's wrong, unless the draft is still unpublished and latest.json offers the update on
+  # every platform with this release's own files. A platform missing from it: re-run that platform's build.
+  check-release:
+    needs: [create-release, build]
+    runs-on: ubuntu-latest
+    env:
+      # Unsigned builds upload no latest.json, so there's nothing to check.
+      SIGNED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.SIGNED == 'true'
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: env.SIGNED == 'true'
+        with:
+          node-version: 22
+      - name: Check the draft is ready to publish
+        if: env.SIGNED == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.id }}
+        run: node scripts/release-check.mjs "$RELEASE_ID"

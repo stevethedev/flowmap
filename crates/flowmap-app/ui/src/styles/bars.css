@@ -328,3 +328,57 @@ h1 {
   background: var(--soft);
   outline: none;
 }
+
+/* In-app update offer, over the stage's top right: what is on offer, its notes, and the actions. */
+.update-banner {
+  position: absolute;
+  z-index: 6;
+  top: 12px;
+  right: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  max-width: min(560px, calc(100% - 24px));
+  padding: 8px 12px;
+  border: var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--t-sm);
+}
+.update-banner.is-error {
+  border-color: var(--red);
+}
+.update-banner.is-error strong {
+  color: var(--red);
+}
+.update-banner strong {
+  font-weight: var(--w-heading);
+}
+.update-banner .meta {
+  color: var(--mute);
+  font-weight: var(--w-body);
+}
+.update-banner progress {
+  width: 160px;
+}
+.update-notes {
+  flex-basis: 100%;
+}
+.update-notes summary {
+  cursor: pointer;
+}
+.update-notes p {
+  margin: 4px 0 0;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-line;
+}
+.update-actions {
+  display: flex;
+  margin-left: auto;
+}
+.update-actions .act.small:first-child {
+  margin-left: 0;
+}

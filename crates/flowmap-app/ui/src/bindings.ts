@@ -206,3 +206,29 @@ export type Point = { x: number, y: number, };
 export type Rect = { x: number, y: number, w: number, h: number, };
 
 export type Line = { exchanges: Array<number>, points: Array<Point>, card: Rect | null, };
+
+export type UpdateSettings = { 
+/**
+ * The running version, from the bundle.
+ */
+version: string, 
+/**
+ * Look for a newer release shortly after launch and every few hours.
+ */
+auto_check: boolean, };
+
+export type UpdateOffer = { version: string, 
+/**
+ * The running version.
+ */
+current: string, 
+/**
+ * What's new: the release's section of CHANGELOG.md.
+ */
+notes: string | null, };
+
+export type UpdateProgress = { 
+/**
+ * 0 to 100, or nothing while the server has not said how big the download is.
+ */
+percent: number | null, };

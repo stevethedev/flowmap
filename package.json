@@ -1,0 +1,16 @@
+{
+  "name": "flowmap",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Release tooling only: changesets keeps the version and CHANGELOG.md; scripts/ tags and drafts releases.",
+  "scripts": {
+    "changeset": "changeset",
+    "release:version": "changeset version && node scripts/sync-version.mjs",
+    "test": "node --test \"scripts/__tests__/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@changesets/changelog-github": "1.0.1",
+    "@changesets/cli": "3.0.3"
+  }
+}

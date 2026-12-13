@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Analyzed,
@@ -15,6 +15,9 @@ import type {
   Shown,
   SuggestedUseCase,
   Updated,
+  UpdateOffer,
+  UpdateProgress,
+  UpdateSettings,
 } from "./types";
 
 /** The editor code opens in, and the ones Flowmap knows, as `[id, name]`. */
@@ -58,6 +61,19 @@ export const backend = {
   /** Asks where to save, in Rust; resolves to the file's name, or null if cancelled. */
   exportView: (format: "mermaid" | "svg" | "json", open: readonly string[], boxes: Placed[], lines: Line[]): Promise<string | null> =>
     invoke<string | null>("export_view", { format, open, boxes, lines }),
+  /** The running version, and whether Flowmap looks for updates by itself. */
+  updateSettings: (): Promise<UpdateSettings> => invoke<UpdateSettings>("update_settings"),
+  setUpdateCheck: (on: boolean): Promise<null> => invoke<null>("set_update_check", { on }),
+  /** A newer published release, or null when this is the newest. */
+  checkUpdate: (): Promise<UpdateOffer | null> => invoke<UpdateOffer | null>("check_update"),
+  /** Downloads, verifies and installs `version`, the one on offer, then restarts; resolves only if that fails. */
+  installUpdate: (version: string, onProgress: (percent: number | null) => void): Promise<null> => {
+    const progress = new Channel<UpdateProgress>();
+    progress.onmessage = (p): void => {
+      onProgress(p.percent);
+    };
+    return invoke<null>("install_update", { version, progress });
+  },
   /** Called after the backend re-analyzed a source change. */
   onUpdated: (f: (u: Updated) => void): Promise<UnlistenFn> =>
     listen<Updated>("flowmap://updated", (e) => {

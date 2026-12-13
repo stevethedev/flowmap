@@ -8,6 +8,7 @@ mod commands;
 mod editor;
 mod project;
 mod store;
+mod updates;
 
 use flowmap_core::diagnostics::Diagnostics;
 use flowmap_core::flow::Model;
@@ -55,6 +56,8 @@ struct App {
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
+    /// The newer release the last check found, for Install to download.
+    update: Mutex<Option<tauri_plugin_updater::Update>>,
 }
 
 struct Earlier {
@@ -494,6 +497,8 @@ pub fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .setup(|app| {
+            // In-app updates: the webview reaches them only through Flowmap's commands (`updates`).
+            app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
             if let Ok(dir) = app.path().app_data_dir() {
                 let store = Store::open(&dir.join("views.sqlite")).ok();
                 *lock(&app.state::<App>().store) = store;
@@ -520,7 +525,11 @@ pub fn run() -> tauri::Result<()> {
             commands::code_places,
             commands::open_code,
             commands::editors,
-            commands::set_editor
+            commands::set_editor,
+            commands::update_settings,
+            commands::set_update_check,
+            commands::check_update,
+            commands::install_update
         ])
         .run(tauri::generate_context!())
 }
@@ -570,6 +579,9 @@ mod bindings {
             flowmap_core::export::Point::decl(&cfg),
             flowmap_core::export::Rect::decl(&cfg),
             flowmap_core::export::Line::decl(&cfg),
+            updates::UpdateSettings::decl(&cfg),
+            updates::UpdateOffer::decl(&cfg),
+            updates::UpdateProgress::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`.\n\

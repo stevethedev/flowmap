@@ -1,6 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Flowmap",
+  "version": "0.1.0",
   "identifier": "dev.stevethedev.flowmap",
   "build": {
     "frontendDist": "ui/dist",
@@ -50,5 +51,11 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE4Rjk0NEQxQzc1MTJFRUUKUldUdUxsSEgwVVQ1R0RnNWI5empybU9wOHgwcGlZcU9GdE5LL2xpNnZlckpjUDU0TnQyclM3c24K",
+      "endpoints": ["https://github.com/stevethedev/flowmap/releases/latest/download/latest.json"]
+    }
   }
 }
