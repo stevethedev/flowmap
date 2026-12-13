@@ -38,19 +38,31 @@ jobs:
             exit 1
           fi
 
-  # ci.yml runs on main and pull requests, not on tags: run it again on the tagged commit as a gate.
-  verify:
+  # The tag is the merge of the "Version Packages" pull request, which the push to main runs through CI: wait
+  # for that run on this commit and require it to pass, rather than run all of CI again.
+  ci-passed:
     needs: same-ref
-    uses: ./.github/workflows/ci.yml
-    with:
-      release: true
+    runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Wait for CI to pass on the tagged commit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci-passed.mjs "$(git rev-parse HEAD)"
 
   # One draft for the tag, made before the builds and handed to them by id. Left to find it by tag, each build
   # makes its own draft when it can't see one, and the release splits. A re-run reuses the first attempt's draft.
   create-release:
-    needs: verify
+    needs: ci-passed
     runs-on: ubuntu-latest
     outputs:
       id: ${{ steps.draft.outputs.id }}

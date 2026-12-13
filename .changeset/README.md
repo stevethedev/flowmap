@@ -17,8 +17,8 @@ fix. Skip it for refactors, tests or tooling no one using the app or the CLI wil
 2. The bot opens a "Version Packages" pull request. It bumps `package.json`, then `scripts/sync-version.mjs` sets the
    same version in `Cargo.toml` (every crate inherits it), `Cargo.lock`, `crates/flowmap-app/tauri.conf.json` and
    `package-lock.json`, and `CHANGELOG.md` gets the notes.
-3. Merging it tags the release (`scripts/tag-release.mjs`). `.github/workflows/release.yml` runs CI again on the tag,
-   makes one **draft** GitHub release (`scripts/release-draft.mjs`), and builds signed installers into it on four
+3. Merging it tags the release (`scripts/tag-release.mjs`). `.github/workflows/release.yml` waits for main's CI run on the
+   tagged commit to pass (`scripts/ci-passed.mjs`), makes one **draft** GitHub release (`scripts/release-draft.mjs`), and builds signed installers into it on four
    runners: macOS on Apple silicon and on Intel (each packs its own native `tsc`), Linux and Windows.
 4. Publish the draft once the run's `check-release` job passes (`scripts/release-check.mjs`): it is still a draft, and
    its `latest.json` offers the update on every platform. The app looks for updates in the latest _published_ release,

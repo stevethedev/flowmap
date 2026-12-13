@@ -1,0 +1,92 @@
+#!/usr/bin/env node
+// The release's gate: waits for ci.yml's run on the commit being released and fails unless it passed.
+// The tag points at the merge of the "Version Packages" pull request, which the push to main has already
+// run through CI, so the release checks that result instead of running all of CI again.
+// Usage: GITHUB_REPOSITORY=owner/repo GITHUB_TOKEN=... node scripts/ci-passed.mjs <commit sha>
+import { fileURLToPath } from "node:url";
+import { github } from "./release-draft.mjs";
+
+/**
+ * A run of CI for main: a push to main, or one started by hand (which runs every job). A pull request's run
+ * never builds the installers.
+ */
+const isMainRun = (run) => (run.event === "push" && run.head_branch === "main") || run.event === "workflow_dispatch";
+
+/** The jobs a release needs to have run, not been skipped: a change that touches no Rust skips them. */
+const TESTS = { Rust: /^Rust \(/, Acceptance: /^Acceptance \(/ };
+
+/** Of TESTS, the ones a run's jobs did not run and pass. The installers may skip: the release builds its own. */
+export function untested(jobs) {
+  return Object.entries(TESTS)
+    .filter(([, pattern]) => {
+      const matching = jobs.filter((j) => pattern.test(j.name));
+      return matching.length === 0 || matching.some((j) => j.conclusion !== "success");
+    })
+    .map(([name]) => name);
+}
+
+/**
+ * What main's runs on the commit say. Each successful run carries `untested`, what it skipped of TESTS.
+ * `passed` once one succeeded having run them all; while any run is going, `waiting`; then `skipped`, with the
+ * least any passing run left untested, or `failed` when none passed.
+ */
+export function ciVerdict(allRuns) {
+  const runs = allRuns.filter(isMainRun);
+  const passed = runs.filter((r) => r.status === "completed" && r.conclusion === "success");
+  if (passed.some((r) => r.untested.length === 0)) return { verdict: "passed" };
+  if (runs.length === 0 || runs.some((r) => r.status !== "completed")) return { verdict: "waiting" };
+  if (passed.length === 0) return { verdict: "failed" };
+  const fewest = passed.map((r) => r.untested).reduce((a, b) => (b.length < a.length ? b : a));
+  return { verdict: "skipped", untested: fewest };
+}
+
+const POLL_MS = 30_000;
+/** CI on main takes about 10 minutes; longer than this, something is stuck. */
+const GIVE_UP_MS = 60 * 60_000;
+/** A run starts within seconds of the push; none by then means the commit was never pushed to a branch CI runs on. */
+const NO_RUN_MS = 10 * 60_000;
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const sha = process.argv[2];
+  const repository = process.env.GITHUB_REPOSITORY;
+  if (!/^[0-9a-f]{40}$/.test(sha ?? "") || !repository) {
+    throw new Error("Usage: GITHUB_REPOSITORY=owner/repo node scripts/ci-passed.mjs <commit sha>");
+  }
+  const started = Date.now();
+  for (;;) {
+    const { workflow_runs: listed } = await github(`/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=100`);
+    const runs = await Promise.all(
+      listed.map(async (r) => {
+        if (!isMainRun(r) || r.conclusion !== "success") return r;
+        const { jobs } = await github(`/repos/${repository}/actions/runs/${r.id}/jobs?per_page=100`);
+        return { ...r, untested: untested(jobs) };
+      }),
+    );
+    const { verdict, untested: skipped } = ciVerdict(runs);
+    const mainRuns = runs.filter(isMainRun).length;
+    const waited = Date.now() - started;
+    if (verdict === "passed") {
+      console.log(`CI passed on ${sha}.`);
+      break;
+    }
+    if (verdict === "skipped") {
+      const what = skipped.join(" and ");
+      console.log(`::error title=CI skipped tests::CI on ${sha} passed without ${what}: run ci.yml on it by hand, then rerun this job.`);
+      process.exit(1);
+    }
+    if (verdict === "failed") {
+      console.log(`::error title=CI failed::CI did not pass on ${sha}: fix it on main and release again, or rerun CI, then this job.`);
+      process.exit(1);
+    }
+    if (mainRuns === 0 && waited > NO_RUN_MS) {
+      console.log(`::error title=No CI run::CI never ran for main on ${sha}: run ci.yml on it by hand, then rerun this job.`);
+      process.exit(1);
+    }
+    if (waited > GIVE_UP_MS) {
+      console.log(`::error title=CI still running::CI on ${sha} has not finished after an hour; re-run this job once it does.`);
+      process.exit(1);
+    }
+    console.log(`Waiting for CI on ${sha} (${Math.round(waited / 60_000)} min).`);
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+  }
+}

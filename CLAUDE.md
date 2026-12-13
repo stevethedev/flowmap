@@ -316,9 +316,14 @@ npm run changeset                                # a changelog note for a change
    - Releases (from domino): changesets at the root. `npm run release:version` bumps `package.json`, and
      `scripts/sync-version.mjs` copies the version into `Cargo.toml` (workspace and `flowmap-core`'s entry), `Cargo.lock`,
      `tauri.conf.json` and `package-lock.json` as text, running nothing. Merging the bot's "Version Packages" pull
-     request tags it (`.github/workflows/changesets.yml`); `release.yml` reruns `ci.yml` (`workflow_call`, `release:
-     true` skips its bundle job), makes one draft release and builds on four runners, macOS arm64 and Intel apart
+     request tags it (`.github/workflows/changesets.yml`); `release.yml` waits for main's own CI run on the tagged
+     commit to pass with its Rust and acceptance jobs run, not skipped (`scripts/ci-passed.mjs`, polling the API),
+     instead of running CI again. It makes one draft release and builds on four runners, macOS arm64 and Intel apart
      because each packs its own native tsc. `check-release` must pass before the draft is published by hand.
+     CI gates its costly jobs by the files changed (`scripts/ci-changes.mjs`, a `changes` job): `rust` when crates
+     other than the webview, `bindings.ts`, fixtures, Cargo files, the toolchain or `sidecar/` change; `acceptance`
+     for `flowmap-core` and acceptance fixtures; `bundle` (main only) for `flowmap-app` and `stage-tsc.mjs`. A
+     change to `ci.yml` runs all; the `ui` job builds the webview on every run.
    - In-app updates (`src/updates.rs`, `tauri-plugin-updater`): the updater runs in Rust behind Flowmap's own
      commands (`update_settings`, `set_update_check`, `check_update`, `install_update` with a progress `Channel`), so
      the webview still has only `core:default`. It reads the latest published release's `latest.json` and verifies
