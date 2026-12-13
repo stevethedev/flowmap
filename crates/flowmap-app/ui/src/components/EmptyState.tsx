@@ -1,3 +1,5 @@
+import { Mark } from "./Mark";
+
 /** What the stage shows with no diagram: a folder with no use cases, or no folder yet. */
 export function EmptyState({
   opened,
@@ -16,6 +18,7 @@ export function EmptyState({
   if (!problem) {
     return (
       <div className="empty">
+        <Mark size={56} className="empty-mark" />
         <h2>Open a folder to see how its data flows</h2>
         <p>Flowmap reads the code and never runs it.</p>
         {!opened && (

@@ -14,6 +14,10 @@ main {
   margin: 12vh auto;
   padding: 0 24px;
 }
+.empty-mark {
+  display: block;
+  margin-bottom: 20px;
+}
 .empty h2 {
   font-size: var(--t-xl);
   line-height: var(--lh-xl);

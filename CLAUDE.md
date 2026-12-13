@@ -32,7 +32,7 @@ crates/flowmap-app    Tauri shell; ui/ is the webview (React Flow, ELK in a work
 fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace
 fixtures/PENDING      fixtures expected to fail; delete a line when its fixture passes
 sidecar/              dev-only npm package: pins TypeScript 7.1 (fixture typecheck, and the native tsc for Tier 2 tests)
-scripts/              check-fixtures.mjs, stage-tsc.mjs; release scripts (sync-version, tag-release, release-draft,
+scripts/              check-fixtures.mjs, stage-tsc.mjs, make-icons.mjs; release scripts (sync-version, tag-release, release-draft,
                       release-notes, release-check) with node:test tests in scripts/__tests__
 package.json          root: release tooling only (changesets); the version every crate and the app take
 ```
@@ -241,6 +241,10 @@ npm run changeset                                # a changelog note for a change
      from `sidecar/` to `crates/flowmap-app/tsc/` (git-ignored), then `tauri build --config tauri.bundle.json`
      packs it as a resource. tsc needs the `lib.*.d.ts` beside it, so it is a resource folder, not an
      `externalBin`. The app uses the packed copy, else `sidecar/`'s. On macOS the packed tsc is not signed yet.
+   - App icons: `node scripts/make-icons.mjs` (macOS) makes every file in `crates/flowmap-app/icons/` from the SVG
+     masters in `icons/source/`: the mark drawn large, and small (heavier strokes) for 32 px and below; macOS's
+     padded tile for `icon.icns`, a full tile for the rest. A white F on the dark `--bg`, its datum dot in
+     `--select`'s dark blue (`#6ea6ff`). Edit the SVGs, never the PNGs.
    - CI's `bundle` job builds installers on all three platforms on main and by hand (not on pull requests).
    - `ui/package.json`'s `tauri` script runs from `crates/flowmap-app`: the CLI finds `tauri.conf.json` from there.
    - Live updates: `analyze` starts a watcher (notify) on the whole project, since the compiler reads files outside
