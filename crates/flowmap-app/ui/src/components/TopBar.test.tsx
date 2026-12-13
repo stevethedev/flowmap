@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { NARROW } from "../hooks/useNarrow";
 import { commit } from "../model/test-data";
-import type { Opened } from "../types";
+import type { BoxKind, Hit, Opened } from "../types";
 import { SYSTEM_CASE, TopBar } from "./TopBar";
 
 type Props = Parameters<typeof TopBar>[0];
@@ -118,14 +119,15 @@ describe("TopBar's use-case picker", () => {
 });
 
 describe("TopBar's other controls", () => {
-  it("opens a folder or finds use cases from the More menu", async () => {
+  it("opens a folder or finds use cases from the project's menu", async () => {
     const onOpenFolder = vi.fn<() => void>();
     const onFindUseCases = vi.fn<() => void>();
     renderBar({ onOpenFolder, onFindUseCases });
-    const more = screen.getByRole("button", { name: "More" });
-    expect(more.getAttribute("aria-haspopup")).toBe("menu");
-    await userEvent.click(more);
-    const menu = screen.getByRole("menu", { name: "More" });
+    const projectMenu = screen.getByRole("button", { name: "Project: shop" });
+    expect(projectMenu.getAttribute("aria-haspopup")).toBe("menu");
+    expect(projectMenu.textContent).toBe("shop");
+    await userEvent.click(projectMenu);
+    const menu = screen.getByRole("menu", { name: "Project" });
     expect(
       within(menu)
         .getAllByRole("menuitem")
@@ -133,17 +135,19 @@ describe("TopBar's other controls", () => {
     ).toEqual(["Open folder…", "Find use cases"]);
     await userEvent.keyboard("{ArrowDown}{Enter}");
     expect(onFindUseCases).toHaveBeenCalledOnce();
-    expect(document.activeElement).toBe(more);
-    await userEvent.click(more);
+    expect(document.activeElement).toBe(projectMenu);
+    await userEvent.click(projectMenu);
     await userEvent.click(screen.getByRole("menuitem", { name: "Open folder…" }));
     expect(onOpenFolder).toHaveBeenCalledOnce();
   });
 
-  it("offers only Open folder in the More menu with no folder open", async () => {
-    renderBar({ project: null, canExport: false });
-    await userEvent.click(screen.getByRole("button", { name: "More" }));
-    expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Open folder…"]);
+  it("offers Open folder as a button with no folder open, and no More menu with nothing in it", async () => {
+    const onOpenFolder = vi.fn<() => void>();
+    renderBar({ project: null, canExport: false, onOpenFolder });
+    await userEvent.click(screen.getByRole("button", { name: "Open folder…" }));
+    expect(onOpenFolder).toHaveBeenCalledOnce();
     expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "More" })).toBeNull();
   });
 
   it("checks for updates from the More menu, and turns the automatic checks off and on", async () => {
@@ -196,6 +200,19 @@ describe("TopBar's other controls", () => {
     renderBar({ comparing: { commits, sinceId: "", setSinceId, since: null } });
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Compare with" }), "bbbbbbbb2");
     expect(setSinceId).toHaveBeenCalledWith("bbbbbbbb2");
+    expect(screen.queryByRole("button", { name: "Stop comparing" })).toBeNull();
+  });
+
+  it("shows the commit compared with as a chip, and stops comparing", async () => {
+    const setSinceId = vi.fn<(id: string) => void>();
+    const commits = [commit("aaaaaaaa1", "now"), commit("bbbbbbbb2", "before")];
+    renderBar({ comparing: { commits, sinceId: "bbbbbbbb2", setSinceId, since: null } });
+    const picker = screen.getByRole("combobox", { name: "Compare with" });
+    if (!(picker instanceof HTMLSelectElement)) throw new Error("the compare picker is not a select");
+    expect(picker.selectedOptions[0]?.textContent).toBe("Since bbbbbbb");
+    expect(screen.getByRole("option", { name: "aaaaaaa (checked out) now" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Stop comparing" }));
+    expect(setSinceId).toHaveBeenCalledExactlyOnceWith("");
   });
 
   it("shows and hides the side panel", async () => {
@@ -205,5 +222,150 @@ describe("TopBar's other controls", () => {
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     await userEvent.click(toggle);
     expect(onSide).toHaveBeenCalledOnce();
+  });
+});
+
+describe("TopBar in a narrow window", () => {
+  beforeEach(() => {
+    vi.stubGlobal("matchMedia", (q: string) => ({
+      matches: q === NARROW,
+      addEventListener: (): void => {},
+      removeEventListener: (): void => {},
+    }));
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const search = (): Props["search"] => ({
+    find: (): Promise<Hit[]> => Promise.resolve([]),
+    kindOf: (): BoxKind => "function",
+    onJump: (): void => {},
+  });
+
+  it("folds search into a button that opens the field over the toolbar, and closes it with Escape", async () => {
+    renderBar({ search: search() });
+    expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+    const field = screen.getByRole("combobox", { name: "Find a function or datum" });
+    expect(document.activeElement).toBe(field);
+    expect(screen.queryByRole("combobox", { name: "Use case" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+    expect(screen.getByRole("combobox", { name: "Use case" })).toBeTruthy();
+  });
+
+  it("opens search with / and Cmd+K, and closes it from its close button", async () => {
+    renderBar({ search: search() });
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(screen.getByRole("combobox", { name: "Find a function or datum" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Close search" }));
+    expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "k", metaKey: true });
+    expect(screen.getByRole("combobox", { name: "Find a function or datum" })).toBeTruthy();
+  });
+
+  it("gives the focus back to the search button after Escape or the close button", async () => {
+    renderBar({ search: search() });
+    await userEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+    await userEvent.keyboard("{Escape}");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Find a function or datum" }));
+    await userEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+    await userEvent.click(screen.getByRole("button", { name: "Close search" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Find a function or datum" }));
+  });
+
+  it("gives the focus back to the search button when search closes empty with the focus on its close button", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderBar({ search: search() });
+      fireEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+      const field = screen.getByRole("combobox", { name: "Find a function or datum" });
+      screen.getByRole("button", { name: "Close search" }).focus();
+      fireEvent.blur(field);
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Find a function or datum" }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves the focus where it went when search closes because it was left empty", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderBar({ search: search() });
+      fireEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+      const field = screen.getByRole("combobox", { name: "Find a function or datum" });
+      const elsewhere = document.createElement("button");
+      document.body.append(elsewhere);
+      elsewhere.focus();
+      fireEvent.blur(field);
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("switches to the other mode with one button", async () => {
+    const onMode = vi.fn<(m: "diagram" | "outline") => void>();
+    renderBar({ mode: "diagram", onMode });
+    expect(screen.queryByRole("group", { name: "Show as" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show as outline" }));
+    expect(onMode).toHaveBeenCalledExactlyOnceWith("outline");
+    cleanup();
+    renderBar({ mode: "outline", onMode });
+    expect(screen.getByRole("button", { name: "Show as diagram" })).toBeTruthy();
+  });
+
+  it("puts the export formats in the More menu", async () => {
+    const onExport = vi.fn<(f: "mermaid" | "svg" | "json") => void>();
+    renderBar({ onExport });
+    expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual([
+      "Export as Mermaid (Markdown)",
+      "Export as SVG image",
+      "Export as JSON",
+    ]);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Export as SVG image" }));
+    expect(onExport).toHaveBeenCalledExactlyOnceWith("svg");
+  });
+
+  it("exports from the More menu while an analysis runs, as the Export menu does in a wider window", async () => {
+    const onExport = vi.fn<(f: "mermaid" | "svg" | "json") => void>();
+    renderBar({ busy: true, onExport });
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Export as JSON" }));
+    expect(onExport).toHaveBeenCalledExactlyOnceWith("json");
+  });
+
+  it("forgets an open search when the window widens, so narrowing again does not reopen it", async () => {
+    const listeners = new Set<() => void>();
+    const media = {
+      matches: true,
+      addEventListener: (_: string, f: () => void): void => {
+        listeners.add(f);
+      },
+      removeEventListener: (_: string, f: () => void): void => {
+        listeners.delete(f);
+      },
+    };
+    vi.stubGlobal("matchMedia", (): typeof media => media);
+    const resize = (narrow: boolean): void => {
+      act(() => {
+        media.matches = narrow;
+        for (const f of listeners) f();
+      });
+    };
+    renderBar({ search: search() });
+    await userEvent.click(screen.getByRole("button", { name: "Find a function or datum" }));
+    resize(false);
+    resize(true);
+    expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Find a function or datum" })).toBeTruthy();
   });
 });

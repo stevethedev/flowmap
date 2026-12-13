@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { isSearchKey } from "../model/keys";
 import type { BoxKind, Hit } from "../types";
 
 /** The short kind a search hit shows. */
@@ -15,30 +16,46 @@ const HIT_KIND: Readonly<Record<BoxKind, string>> = {
 /** The search shortcut as this platform writes it. */
 const SHORTCUT = /mac|iphone|ipad/i.test(navigator.userAgent) ? "⌘K" : "Ctrl+K";
 
-/** Finds a box or a datum by name and jumps to it (design: Search). `/` or ⌘F focuses it. */
+/** How a search over the toolbar ended: dismissed (Escape or a jump), or left empty for another control. */
+export type SearchEnd = "dismissed" | "left";
+
+/**
+ * Finds a box or a datum by name and jumps to it (design: Search). `/` or ⌘K focuses it. In a narrow
+ * window it opens over the toolbar (`autoFocus`) and says how it ended (`onDone`).
+ */
 export function SearchBox({
   find,
   kindOf,
   onJump,
+  autoFocus = false,
+  onDone,
 }: {
   find: (q: string) => Promise<Hit[]>;
   kindOf: (box: string) => BoxKind;
   onJump: (h: Hit) => void;
+  autoFocus?: boolean;
+  onDone?: (how: SearchEnd) => void;
 }): React.JSX.Element {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Hit[] | null>(null);
   const [active, setActive] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const asked = useRef(0);
+  // The pause after leaving the field, before the hits close; cancelled by coming back or unmounting.
+  const leaving = useRef<number | undefined>(undefined);
+  useEffect(
+    () => (): void => {
+      window.clearTimeout(leaving.current);
+    },
+    [],
+  );
   const listId = useId();
   // The latest `find`, so a new view does not ask again for what is typed.
   const findRef = useRef(find);
   findRef.current = find;
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
-      const key = e.key.toLowerCase();
-      if (((e.metaKey || e.ctrlKey) && (key === "k" || key === "f")) || (e.key === "/" && !typing)) {
+      if (isSearchKey(e)) {
         e.preventDefault();
         input.current?.focus();
         input.current?.select();
@@ -49,6 +66,9 @@ export function SearchBox({
       window.removeEventListener("keydown", onKey);
     };
   }, []);
+  useEffect(() => {
+    if (autoFocus) input.current?.focus();
+  }, [autoFocus]);
   useEffect(() => {
     if (!q.trim()) {
       setHits(null);
@@ -79,6 +99,7 @@ export function SearchBox({
     onJump(h);
     setHits(null);
     input.current?.blur();
+    onDone?.("dismissed");
   };
   return (
     <div className="search">
@@ -98,6 +119,7 @@ export function SearchBox({
           setQ(e.target.value);
         }}
         onFocus={() => {
+          window.clearTimeout(leaving.current);
           if (!q.trim()) return;
           const n = ++asked.current;
           find(q).then(
@@ -107,11 +129,13 @@ export function SearchBox({
             () => {},
           );
         }}
-        onBlur={() =>
-          window.setTimeout(() => {
+        onBlur={() => {
+          window.clearTimeout(leaving.current);
+          leaving.current = window.setTimeout(() => {
             setHits(null);
-          }, 150)
-        }
+            if (!input.current?.value.trim()) onDone?.("left");
+          }, 150);
+        }}
         onKeyDown={(e) => {
           if (e.key === "ArrowDown") {
             e.preventDefault();
@@ -126,6 +150,7 @@ export function SearchBox({
             setQ("");
             setHits(null);
             input.current?.blur();
+            onDone?.("dismissed");
           }
         }}
       />

@@ -13,6 +13,7 @@ export function Menu<T extends string>({
   menuLabel,
   items,
   disabled = false,
+  className,
   onPick,
 }: {
   /** What the button shows. */
@@ -22,6 +23,8 @@ export function Menu<T extends string>({
   menuLabel: string;
   items: readonly (readonly [T, string])[];
   disabled?: boolean;
+  /** A class for the menu button's wrapper, beside `menu-button`. */
+  className?: string;
   onPick: (item: T) => void;
 }): React.JSX.Element {
   const [open, setOpen] = useState(false);
@@ -60,7 +63,7 @@ export function Menu<T extends string>({
   const last = items.length - 1;
 
   return (
-    <div className="menu-button" ref={root}>
+    <div className={className ? `menu-button ${className}` : "menu-button"} ref={root}>
       <button
         ref={button}
         className="act ghost"

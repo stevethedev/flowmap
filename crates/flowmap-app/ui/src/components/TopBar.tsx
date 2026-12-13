@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { Comparing } from "../hooks/useComparison";
-import type { BoxKind, Hit, Opened } from "../types";
-import { ExportMenu, type ExportFormat } from "./ExportMenu";
+import type { BoxKind, Commit, Hit, Opened } from "../types";
+import { useNarrow } from "../hooks/useNarrow";
+import { isSearchKey } from "../model/keys";
+import { ExportMenu, FORMATS, type ExportFormat } from "./ExportMenu";
 import { Icon } from "./Icon";
 import { Mark } from "./Mark";
 import { Menu } from "./Menu";
-import { SearchBox } from "./SearchBox";
+import { SearchBox, type SearchEnd } from "./SearchBox";
 
 /** How the view on screen is shown. */
 export type Mode = "diagram" | "outline";
@@ -89,7 +91,49 @@ function UseCasePicker({
   );
 }
 
-type More = "open" | "find" | "update" | "auto-update";
+/** What the project menu does. */
+type ProjectItem = "open" | "find";
+
+/** The project's name, opening a menu to open another folder or find use cases in this one. */
+function ProjectMenu({
+  project,
+  busy,
+  onOpenFolder,
+  onFindUseCases,
+}: {
+  project: Opened;
+  busy: boolean;
+  onOpenFolder: () => void;
+  onFindUseCases: () => void;
+}): React.JSX.Element {
+  const items: readonly (readonly [ProjectItem, string])[] = [
+    ["open", "Open folder…"],
+    ["find", "Find use cases"],
+  ];
+  const label = (
+    <>
+      <Icon name="folder" />
+      <span className="project-name">{project.name}</span>
+      <Icon name="chevron" />
+    </>
+  );
+  return (
+    <Menu
+      className="project-menu"
+      label={label}
+      name={`Project: ${project.name}`}
+      menuLabel="Project"
+      items={items}
+      disabled={busy}
+      onPick={(item) => {
+        if (item === "open") onOpenFolder();
+        else onFindUseCases();
+      }}
+    />
+  );
+}
+
+type More = "update" | "auto-update" | ExportFormat;
 
 /** Looking for a newer Flowmap from the More menu: the running version, and the automatic checks. */
 export interface UpdateItems {
@@ -99,47 +143,93 @@ export interface UpdateItems {
   readonly onAutoCheck: (on: boolean) => void;
 }
 
-/** Open folder, Find use cases, and updates: seldom needed once a project is open. */
-function MoreMenu({
-  busy,
-  canFind,
-  updates,
-  onPick,
-}: {
-  busy: boolean;
-  canFind: boolean;
-  updates: UpdateItems | null;
-  onPick: (item: More) => void;
-}): React.JSX.Element {
-  const items: (readonly [More, string])[] = [["open", "Open folder…"]];
-  if (canFind) items.push(["find", "Find use cases"]);
+/** What the More menu holds: the update items, and in a narrow window the export formats. */
+function moreItems(updates: UpdateItems | null, exports: boolean): (readonly [More, string])[] {
+  const items: (readonly [More, string])[] = exports ? FORMATS.map(([f, text]) => [f, `Export as ${text}`] as const) : [];
   if (updates) {
     items.push(["update", `Check for updates (you have ${updates.version})`]);
     items.push(["auto-update", updates.autoCheck ? "Stop checking for updates by itself" : "Check for updates by itself"]);
   }
-  return <Menu label={<Icon name="more" />} name="More" menuLabel="More" items={items} disabled={busy} onPick={onPick} />;
+  return items;
 }
 
-/** Comparing with an earlier commit: a compact picker, named for screen readers. */
+/** A commit as the Compare picker lists it; the one compared with reads as the chip does. */
+function commitLabel(c: Commit, newest: boolean, chosen: boolean): string {
+  if (chosen) return `Since ${c.short}`;
+  const title = c.title.length > TITLE_MAX ? `${c.title.slice(0, TITLE_MAX - 1)}…` : c.title;
+  return `${c.short} ${newest ? "(checked out) " : ""}${title}`;
+}
+
+/** Comparing with an earlier commit: a compact picker, named for screen readers, and a way back once one is chosen. */
 function ComparePicker({ comparing }: { comparing: Comparing }): React.JSX.Element {
+  const on = comparing.sinceId !== "";
   return (
-    <select
-      className="since-pick"
-      aria-label="Compare with"
-      title="Compare with an earlier commit"
-      value={comparing.sinceId}
-      onChange={(e) => {
-        comparing.setSinceId(e.target.value);
-      }}
-    >
-      <option value="">Compare…</option>
-      {comparing.commits.map((c, i) => (
-        <option key={c.id} value={c.id}>
-          {c.short} {i === 0 ? "(checked out) " : ""}
-          {c.title.length > TITLE_MAX ? `${c.title.slice(0, TITLE_MAX - 1)}…` : c.title}
-        </option>
+    <span className={on ? "compare is-on" : "compare"}>
+      <Icon name="when" />
+      <select
+        className="compare-pick"
+        aria-label="Compare with"
+        title="Compare with an earlier commit"
+        value={comparing.sinceId}
+        onChange={(e) => {
+          comparing.setSinceId(e.target.value);
+        }}
+      >
+        <option value="">Compare…</option>
+        {comparing.commits.map((c, i) => (
+          <option key={c.id} value={c.id}>
+            {commitLabel(c, i === 0, c.id === comparing.sinceId)}
+          </option>
+        ))}
+      </select>
+      {on && (
+        <button
+          className="compare-clear"
+          aria-label="Stop comparing"
+          title="Stop comparing"
+          onClick={() => {
+            comparing.setSinceId("");
+          }}
+        >
+          <Icon name="close" />
+        </button>
+      )}
+    </span>
+  );
+}
+
+/** Diagram or Outline: two segments, or in a narrow window one button that switches to the other. */
+function Modes({ mode, narrow, onMode }: { mode: Mode; narrow: boolean; onMode: (m: Mode) => void }): React.JSX.Element {
+  if (narrow) {
+    const other: Mode = mode === "diagram" ? "outline" : "diagram";
+    return (
+      <button
+        className="act ghost icon-button"
+        aria-label={`Show as ${other}`}
+        title={`Show as ${other}`}
+        onClick={() => {
+          onMode(other);
+        }}
+      >
+        <Icon name={other} />
+      </button>
+    );
+  }
+  return (
+    <span className="modes" role="group" aria-label="Show as">
+      {(["diagram", "outline"] as const).map((m) => (
+        <button
+          key={m}
+          className="act ghost small"
+          aria-pressed={mode === m}
+          onClick={() => {
+            onMode(m);
+          }}
+        >
+          {m === "diagram" ? "Diagram" : "Outline"}
+        </button>
       ))}
-    </select>
+    </span>
   );
 }
 
@@ -188,49 +278,106 @@ export function TopBar({
   updates?: UpdateItems | null;
 }): React.JSX.Element {
   const gaps = diagnostics?.gaps ?? 0;
+  const narrow = useNarrow();
+  const [searching, setSearching] = useState(false);
+  // The search button, and whether it takes the focus back when it returns: after a dismissal, or when the
+  // focus was still in the search bar (on its close button), not after a move elsewhere.
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const refocus = useRef(false);
+  // The bar search opens over the toolbar: what it holds goes away when search closes.
+  const searchBar = useRef<HTMLElement>(null);
+  const closeSearch = (how: SearchEnd): void => {
+    refocus.current = how === "dismissed" || searchBar.current?.contains(document.activeElement) === true;
+    setSearching(false);
+  };
+  useEffect(() => {
+    if (searching || !refocus.current) return;
+    refocus.current = false;
+    searchButton.current?.focus();
+  }, [searching]);
+  // In a narrow window search is a button; its keys open the field over the toolbar.
+  const folded = narrow && search !== null;
+  // A wider window shows the field in the toolbar again: the open search is over.
+  useEffect(() => {
+    if (!folded) setSearching(false);
+  }, [folded]);
+  useEffect(() => {
+    if (!folded || searching) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (!isSearchKey(e)) return;
+      e.preventDefault();
+      setSearching(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return (): void => {
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [folded, searching]);
+  if (folded && searching) {
+    return (
+      <header className="toolbar is-searching" ref={searchBar}>
+        <SearchBox find={search.find} kindOf={search.kindOf} onJump={search.onJump} autoFocus onDone={closeSearch} />
+        <button
+          className="act ghost icon-button"
+          aria-label="Close search"
+          title="Close search"
+          onClick={() => {
+            closeSearch("dismissed");
+          }}
+        >
+          <Icon name="close" />
+        </button>
+      </header>
+    );
+  }
+  const more = moreItems(updates, narrow && canExport);
   return (
     <header className="toolbar">
       <div className="toolbar-start">
         <Mark size={18} className="toolbar-mark" />
-        <h1>Flowmap</h1>
-        <span className="meta">{project ? project.name : "No folder open"}</span>
+        <h1 className="sr-only">Flowmap</h1>
+        {project ? (
+          <ProjectMenu project={project} busy={busy} onOpenFolder={onOpenFolder} onFindUseCases={onFindUseCases} />
+        ) : (
+          <button className="act ghost" disabled={busy} onClick={onOpenFolder}>
+            Open folder…
+          </button>
+        )}
         {project && project.cases.length > 0 && (
           <>
             <span className="sep" aria-hidden="true">
-              ›
+              /
             </span>
-            <UseCasePicker project={project} useCase={useCase} busy={busy} onPick={onPickCase} />
+            <span className="pick">
+              <UseCasePicker project={project} useCase={useCase} busy={busy} onPick={onPickCase} />
+              <Icon name="chevron" />
+            </span>
           </>
         )}
       </div>
-      <div className="toolbar-mid">{search && <SearchBox find={search.find} kindOf={search.kindOf} onJump={search.onJump} />}</div>
+      <div className="toolbar-mid">
+        {search && !narrow && <SearchBox find={search.find} kindOf={search.kindOf} onJump={search.onJump} />}
+      </div>
       <div className="toolbar-end">
-        {mode && (
-          <span className="modes" role="group" aria-label="Show as">
-            <button
-              className="act ghost small"
-              aria-pressed={mode === "diagram"}
-              onClick={() => {
-                onMode("diagram");
-              }}
-            >
-              Diagram
-            </button>
-            <button
-              className="act ghost small"
-              aria-pressed={mode === "outline"}
-              onClick={() => {
-                onMode("outline");
-              }}
-            >
-              Outline
-            </button>
-          </span>
+        {folded && (
+          <button
+            ref={searchButton}
+            className="act ghost icon-button"
+            aria-label="Find a function or datum"
+            title="Find a function or datum"
+            onClick={() => {
+              setSearching(true);
+            }}
+          >
+            <Icon name="search" />
+          </button>
         )}
+        {mode && <Modes mode={mode} narrow={narrow} onMode={onMode} />}
         {comparing && comparing.commits.length > 0 && <ComparePicker comparing={comparing} />}
+        <span className="toolbar-divider" aria-hidden="true" />
         {diagnostics && (
           <button
-            className="act ghost icon-button"
+            className="act ghost diag-button"
             aria-pressed={diagnostics.shown}
             aria-label={gaps > 0 ? `Diagnostics, ${String(gaps)} ${gaps === 1 ? "gap" : "gaps"}` : "Diagnostics"}
             title="Diagnostics"
@@ -244,18 +391,20 @@ export function TopBar({
             )}
           </button>
         )}
-        {canExport && <ExportMenu onExport={onExport} />}
-        <MoreMenu
-          busy={busy}
-          canFind={project !== null}
-          updates={updates}
-          onPick={(item) => {
-            if (item === "open") onOpenFolder();
-            else if (item === "find") onFindUseCases();
-            else if (item === "update") updates?.onCheck();
-            else updates?.onAutoCheck(!updates.autoCheck);
-          }}
-        />
+        {canExport && !narrow && <ExportMenu onExport={onExport} />}
+        {more.length > 0 && (
+          <Menu
+            label={<Icon name="more" />}
+            name="More"
+            menuLabel="More"
+            items={more}
+            onPick={(item) => {
+              if (item === "update") updates?.onCheck();
+              else if (item === "auto-update") updates?.onAutoCheck(!updates.autoCheck);
+              else onExport(item);
+            }}
+          />
+        )}
         <button className="act ghost icon-button" aria-pressed={sideShown} aria-label="Side panel" title="Side panel" onClick={onSide}>
           <Icon name="panel" />
         </button>

@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { PANEL, clampWidth, readPanel, shownWidth, widthForDrag, widthForKey } from "./panel";
+import tauri from "../../../tauri.conf.json";
+import { CANVAS_MIN, PANEL, clampWidth, readPanel, shownWidth, widthForDrag, widthForKey } from "./panel";
 
 describe("the side panel's width", () => {
+  it("leaves the canvas its room beside the narrowest panel in the smallest window the app allows", () => {
+    const smallest = Math.min(...tauri.app.windows.map((w) => w.minWidth));
+    expect(smallest - shownWidth(PANEL.min, smallest)).toBeGreaterThanOrEqual(CANVAS_MIN);
+  });
+
   it("stays between its narrowest and widest", () => {
     expect(clampWidth(10)).toBe(PANEL.min);
     expect(clampWidth(5000)).toBe(PANEL.max);

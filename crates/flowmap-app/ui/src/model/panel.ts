@@ -4,7 +4,7 @@
 export const PANEL = { min: 260, max: 640, start: 360, step: 16 } as const;
 
 /** The canvas width a shown panel leaves at least, in CSS pixels: room for the zoom buttons and the status strip. */
-const CANVAS_MIN = 400;
+export const CANVAS_MIN = 400;
 
 /** The width the panel shows at in a window this wide: the saved width, less what the canvas needs. */
 export function shownWidth(width: number, windowWidth: number): number {
