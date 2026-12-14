@@ -100,12 +100,16 @@ pub(super) fn ident(data: &Arena<Datum>, d: D, memo: &mut Memo) -> Ident {
 
 type Closures<'a> = Arena<Closure<'a>>;
 
+fn hash_of<T: std::hash::Hash + ?Sized>(x: &T) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
 /// A box id as [`Summary::entered`] keeps it.
 pub(super) fn box_hash(box_id: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    box_id.hash(&mut h);
-    h.finish()
+    hash_of(box_id)
 }
 
 /// `hs` sorted, without repeats.
@@ -120,10 +124,7 @@ pub(super) fn sorted(hs: &[u64]) -> Box<[u64]> {
 /// class (methods) and whether it is a 2D context (drawing). Data made alike but learned apart
 /// are walked apart.
 fn dispatch(d: &Datum) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&d.ty, &d.class, d.context).hash(&mut h);
-    h.finish()
+    hash_of(&(&d.ty, &d.class, d.context))
 }
 
 /// The shape of `v`; `None` when a call given it cannot reuse a summary: a promise's
