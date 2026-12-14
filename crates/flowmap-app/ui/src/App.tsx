@@ -306,10 +306,20 @@ function Workspace(): React.JSX.Element {
   }, [runCase, say, redrawSystem]);
 
   /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
+  const { tried, toggle: toggleTried } = trying;
   const toggleBox = useCallback(
     async (id: string, opening: boolean) => {
       // A preview is a picture of what an entry would do: its boxes do not open.
       if (teach.previewing) return;
+      // A suggestion being tried opens its boxes in its own diagram, not the use case's.
+      if (tried !== null) {
+        try {
+          await toggleTried(id, opening);
+        } catch (e) {
+          fail(e);
+        }
+        return;
+      }
       // In the system view a use case opens as its own diagram.
       if (id.startsWith(CASE_PREFIX)) {
         if (opening) void runCase(id.slice(CASE_PREFIX.length));
@@ -323,7 +333,7 @@ function Workspace(): React.JSX.Element {
         fail(e);
       }
     },
-    [open, show, runCase, fail, teach.previewing],
+    [open, show, runCase, fail, teach.previewing, tried, toggleTried],
   );
 
   const pickDatum = useCallback(
@@ -399,7 +409,7 @@ function Workspace(): React.JSX.Element {
       canTrace: !inSystem && !teach.previewing && trying.tried === null,
       mark: (d) => markOf(trace, d),
       pickDatum,
-      toggle: trying.tried !== null ? (id, o): void => void trying.toggle(id, o) : toggleBox,
+      toggle: toggleBox,
       madeAt: (d) => at.get(d) ?? null,
       changed,
       rename,
@@ -425,7 +435,6 @@ function Workspace(): React.JSX.Element {
     teach.since,
     teach.unknown,
     trying.tried,
-    trying.toggle,
   ]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
