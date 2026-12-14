@@ -423,14 +423,14 @@ enum Effect {
 }
 
 impl Effect {
-    fn data(&self) -> Box<dyn Iterator<Item = D> + '_> {
-        let (one, many): (Option<D>, Option<&BTreeSet<D>>) = match self {
-            Self::Bind(d, ..) | Self::Read(_, d) | Self::SinkResult(d) => (Some(*d), None),
-            Self::StoreWrite(_, d, ds, _) | Self::Update(_, d, ds) => (Some(*d), Some(ds)),
-            Self::Deliver(_, ds) | Self::SinkInputs(ds) | Self::Called(ds) => (None, Some(ds)),
-            Self::Line(_, given, got, written) => return Box::new(given.iter().chain(got.iter()).chain(written).copied()),
-        };
-        Box::new(one.into_iter().chain(many.into_iter().flatten().copied()))
+    /// Whether any datum it names is one `f` holds for.
+    fn any(&self, mut f: impl FnMut(D) -> bool) -> bool {
+        match self {
+            Self::Bind(d, ..) | Self::Read(_, d) | Self::SinkResult(d) => f(*d),
+            Self::StoreWrite(_, d, ds, _) | Self::Update(_, d, ds) => f(*d) || ds.iter().any(|x| f(*x)),
+            Self::Deliver(_, ds) | Self::SinkInputs(ds) | Self::Called(ds) => ds.iter().any(|x| f(*x)),
+            Self::Line(_, given, got, written) => given.iter().chain(got.iter()).chain(written).any(|x| f(*x)),
+        }
     }
 }
 
@@ -786,6 +786,9 @@ fn setup<'w, 'a>(
         });
         r.reads.remove(&entry_box);
         r.setup_given = Some((entry.entry.clone(), given));
+        // The setup's walks are not the handlers' (each runs as its own use case, Rule 6.2),
+        // and what they recorded was just dropped: no call reuses them.
+        r.summaries.clear();
     } else {
         r.exchanges.push(Exchange {
             asker: format!("actor:{}", entry.actor),
@@ -3771,8 +3774,7 @@ impl<'a> Run<'_, 'a> {
         // What the walk recorded below the call, for this call's data: one more line where
         // the data differ, merged with the earlier one when they are drawn alike. A walk
         // running above keeps all of it, changed or not, for calls like its own.
-        let lines =
-            s.exchanges.iter().map(|line| Effect::Line(line.like, line.given.clone(), line.got.clone(), self.like(line.like).written));
+        let lines = s.exchanges.iter().map(|line| Effect::Line(line.like, line.given.clone(), line.got.clone(), line.written));
         let all: Vec<Effect> = s.effects.iter().cloned().chain(lines).collect();
         for e in all {
             let r = self.remap_effect(&map, &e);
@@ -3805,7 +3807,7 @@ impl<'a> Run<'_, 'a> {
             .get(from..)
             .unwrap_or_default()
             .iter()
-            .filter(|e| !matches!(e, Effect::Line(..)) && e.data().any(|d| self.older(d, born)) && seen.insert(*e))
+            .filter(|e| !matches!(e, Effect::Line(..)) && e.any(|d| self.older(d, born)) && seen.insert(*e))
             .cloned()
             .collect()
     }
@@ -3814,16 +3816,23 @@ impl<'a> Run<'_, 'a> {
     /// reused walks gave unchanged), that carry older data: one per line with what each
     /// carried together (Rule 1.19).
     fn kept_exchanges(&self, from: usize, journal: usize, born: D) -> Vec<summary::Line> {
-        let mut lines: BTreeMap<LineKey<'_>, (usize, BTreeSet<D>, BTreeSet<D>)> = BTreeMap::new();
+        /// One line as it is gathered: the first exchange like it, and what all of them carried.
+        struct Gathered {
+            like: usize,
+            written: Option<D>,
+            given: BTreeSet<D>,
+            got: BTreeSet<D>,
+        }
+        let mut lines: BTreeMap<LineKey<'_>, Gathered> = BTreeMap::new();
         let mut keep = |like: usize, given: &[D], got: &[D], written: Option<D>| {
             if !given.iter().chain(got).chain(&written).any(|d| self.older(*d, born)) {
                 return;
             }
             let x = self.like(like);
             let key = (x.asker.as_str(), x.answerer.as_str(), x.case, &x.when, written, x.site, &x.function, &x.target, x.at);
-            let y = lines.entry(key).or_insert_with(|| (like, BTreeSet::new(), BTreeSet::new()));
-            y.1.extend(given);
-            y.2.extend(got);
+            let line = lines.entry(key).or_insert_with(|| Gathered { like, written, given: BTreeSet::new(), got: BTreeSet::new() });
+            line.given.extend(given);
+            line.got.extend(got);
         };
         for (i, x) in self.exchanges.iter().enumerate().skip(from) {
             // Most lines below a walk carry only what it made: test before copying any.
@@ -3839,12 +3848,20 @@ impl<'a> Run<'_, 'a> {
         }
         lines
             .into_values()
-            .map(|(like, given, got)| summary::Line { like, given: given.into_iter().collect(), got: got.into_iter().collect() })
+            .map(|g| summary::Line {
+                like: g.like,
+                written: g.written,
+                given: g.given.into_iter().collect(),
+                got: g.got.into_iter().collect(),
+            })
             .collect()
     }
 
     /// The run's exchange a line is like.
-    #[expect(clippy::indexing_slicing, reason = "exchanges only grow while the walk runs, and `like` was taken from their length")]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "exchanges only grow while summaries are kept: `setup` drops the summaries when it trims them"
+    )]
     fn like(&self, like: usize) -> &Exchange {
         &self.exchanges[like]
     }

@@ -224,12 +224,13 @@ npm run changeset                                # a changelog note for a change
    deliveries onto this call's arguments (`replay`, `remap`), gives again what the walk journalled below the call
    for its data (`Effect`, `Run::journal` while `recording`; lines by `summary::Line`, once per line), and remaps
    returned closures; the key holds the function's definition and which arguments are one datum (`summary::aliases`;
-   fixtures mutation/replayed-effects, identity/reused-closures, identity/aliased-arguments); what the walk made is one datum for every such path,
+   fixtures mutation/replayed-effects, mutation/nested-replays, stores/reused-constructor, identity/reused-closures,
+   identity/aliased-arguments); what the walk made is one datum for every such path,
    so twins made alike are no longer numbered apart (fixtures identity/made-alike, mutation/reused-summaries;
    hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
    handlers are not reused; ones that met a recursion cut-off only while that box runs (`needs`). Copying what a
    reused walk made per path was tried and is the exponential again. `FileSystem` and `Terminal` actors in the
-   built-in catalog (Rule 6.8, fixture actors/node-cli). About 26 s and 5 GB; memory is the next lever.
+   built-in catalog (Rule 6.8, fixture actors/node-cli). About 39 s and 7.5 GB; memory is the next lever.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

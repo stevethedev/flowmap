@@ -235,10 +235,11 @@ pub(super) struct Summary {
 }
 
 /// A line below a summarized walk: an exchange of the run it is like (its boxes, call and
-/// condition), and the data it carried, in order.
+/// condition), the store datum it wrote, and the data it carried, in order.
 #[derive(Clone)]
 pub(super) struct Line {
     pub(super) like: usize,
+    pub(super) written: Option<D>,
     pub(super) given: Box<[D]>,
     pub(super) got: Box<[D]>,
 }
