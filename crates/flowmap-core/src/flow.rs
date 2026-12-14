@@ -3854,15 +3854,18 @@ impl<'a> Run<'_, 'a> {
         let mut out = BTreeSet::new();
         for d in ds {
             let x = self.remap(map, *d);
-            let label = |d: D| {
-                let v = self.data.at(d);
-                (v.name.clone(), v.literal.clone(), v.hint.clone(), v.site.clone())
-            };
-            if x != *d && label(x) != label(*d) {
+            if x != *d && !self.drawn_alike(x, *d) {
                 out.insert(x);
             }
         }
         out
+    }
+
+    /// Whether `a` and `b` share a label: the same name, literal and call, made at the same
+    /// place (Rule 2.12).
+    fn drawn_alike(&self, a: D, b: D) -> bool {
+        let (a, b) = (self.data.at(a), self.data.at(b));
+        a.name == b.name && a.literal == b.literal && a.hint == b.hint && a.site == b.site
     }
 
     /// Whether `d` was there before data numbered from `born` were made, or is a part of
