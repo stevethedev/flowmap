@@ -179,19 +179,29 @@ pub(super) fn aliases(data: &[D]) -> Vec<u32> {
     out
 }
 
-/// The data of `vals`, in order, those of the functions among them too: what [`aliases`] and
-/// [`idents`] are worked out from.
-pub(super) fn data_of<'v>(closures: &Closures<'_>, vals: impl Iterator<Item = &'v Val>) -> Vec<D> {
-    fn collect(closures: &Closures<'_>, v: &Val, depth: usize, out: &mut Vec<D>) {
+/// The data of `vals`, in order, each followed by the data it is a part of, those of the
+/// functions among them too: what [`aliases`] and [`idents`] are worked out from. A walk given
+/// a part changes its whole (Rule 5.2), so the wholes pair too.
+pub(super) fn data_of<'v>(data: &Arena<Datum>, closures: &Closures<'_>, vals: impl Iterator<Item = &'v Val>) -> Vec<D> {
+    fn collect(data: &Arena<Datum>, closures: &Closures<'_>, v: &Val, depth: usize, out: &mut Vec<D>) {
         match v {
-            Val::Data(ds) => out.extend(ds),
-            Val::Group(items, ..) => items.iter().for_each(|(_, v)| collect(closures, v, depth, out)),
+            Val::Data(ds) => {
+                for d in ds {
+                    out.push(*d);
+                    let mut x = *d;
+                    while let Some((p, _)) = data.at(x).part_of {
+                        out.push(p);
+                        x = p;
+                    }
+                }
+            }
+            Val::Group(items, ..) => items.iter().for_each(|(_, v)| collect(data, closures, v, depth, out)),
             Val::Closure(c) if depth < MAX_SHAPE_DEPTH => {
                 let env = &closures.at(*c).env;
                 let mut names: Vec<&String> = env.keys().collect();
                 names.sort();
                 for v in names.into_iter().filter_map(|n| env.get(n)) {
-                    collect(closures, v, depth + 1, out);
+                    collect(data, closures, v, depth + 1, out);
                 }
             }
             _ => {}
@@ -199,7 +209,7 @@ pub(super) fn data_of<'v>(closures: &Closures<'_>, vals: impl Iterator<Item = &'
     }
     let mut out = Vec::new();
     for v in vals {
-        collect(closures, v, 0, &mut out);
+        collect(data, closures, v, 0, &mut out);
     }
     out
 }
@@ -296,12 +306,21 @@ pub(super) struct Line {
     pub(super) written: Option<D>,
     pub(super) given: Box<[D]>,
     pub(super) got: Box<[D]>,
+    /// The receiver its queue was named by, when it was (Rule 6.14): a reuse names it again.
+    pub(super) receiver: Box<[D]>,
 }
 
 /// Pairs the data of an earlier call's value with the data of a later call's value of the
 /// same shape, earlier datum to later datum, by their idents as each call began (`old` and
 /// `new`). False when a datum finds no partner: the later call is walked.
-pub(super) fn pair(closures: &Closures<'_>, (a, b): (&Val, &Val), ids: Began<'_>, out: &mut HashMap<D, D>, depth: usize) -> bool {
+pub(super) fn pair(
+    data: &Arena<Datum>,
+    closures: &Closures<'_>,
+    (a, b): (&Val, &Val),
+    ids: Began<'_>,
+    out: &mut HashMap<D, D>,
+    depth: usize,
+) -> bool {
     match (a, b) {
         (Val::Data(a), Val::Data(b)) => {
             // Data made at one place pair in order: a set holds at most a few twins.
@@ -315,30 +334,53 @@ pub(super) fn pair(closures: &Closures<'_>, (a, b): (&Val, &Val), ids: Began<'_>
                 let Some(id) = ident_in(ids.old, *d) else { return false };
                 let n = taken.entry(id).or_default();
                 let Some(x) = by_ident.get(&id).and_then(|v| v.get(*n)) else { return false };
-                if x != d {
-                    out.insert(*d, *x);
+                if !pair_wholes(data, *d, *x, out) {
+                    return false;
                 }
                 *n += 1;
             }
             true
         }
-        (Val::Group(a, ..), Val::Group(b, ..)) => a.iter().zip(b).all(|((_, x), (_, y))| pair(closures, (x, y), ids, out, depth)),
+        (Val::Group(a, ..), Val::Group(b, ..)) => a.iter().zip(b).all(|((_, x), (_, y))| pair(data, closures, (x, y), ids, out, depth)),
         (Val::Closure(a), Val::Closure(b)) if depth < MAX_SHAPE_DEPTH => {
-            pair_env(closures, (&closures.at(*a).env, &closures.at(*b).env), ids, out, depth + 1)
+            pair_env(data, closures, (&closures.at(*a).env, &closures.at(*b).env), ids, out, depth + 1)
         }
         _ => true,
     }
 }
 
+/// Pairs `old` with `new`, and the data each is a part of with the other's, up to the whole:
+/// an update a walk gave a part is recorded on its whole. False when one of them is paired
+/// with another datum already.
+fn pair_wholes(data: &Arena<Datum>, mut old: D, mut new: D, out: &mut HashMap<D, D>) -> bool {
+    loop {
+        if old != new {
+            match out.get(&old) {
+                Some(x) if *x != new => return false,
+                Some(_) => {}
+                None => {
+                    out.insert(old, new);
+                }
+            }
+        }
+        match (data.at(old).part_of, data.at(new).part_of) {
+            (Some((a, _)), Some((b, _))) => (old, new) = (a, b),
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 /// [`pair`] for two environments of one function.
 pub(super) fn pair_env(
+    data: &Arena<Datum>,
     closures: &Closures<'_>,
     (a, b): (&HashMap<String, Val>, &HashMap<String, Val>),
     ids: Began<'_>,
     out: &mut HashMap<D, D>,
     depth: usize,
 ) -> bool {
-    a.iter().all(|(k, x)| b.get(k).is_none_or(|y| pair(closures, (x, y), ids, out, depth)))
+    a.iter().all(|(k, x)| b.get(k).is_none_or(|y| pair(data, closures, (x, y), ids, out, depth)))
 }
 
 #[cfg(test)]

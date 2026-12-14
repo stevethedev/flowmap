@@ -35,7 +35,7 @@ const ELEMENT_CALLBACKS: [&str; 11] =
     ["replace", "replaceAll", "map", "forEach", "filter", "find", "findIndex", "some", "every", "flatMap", "findLast"];
 
 /// Declared type, as far as Tier 1 can read it from written annotations.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
 struct Ty {
     optional: bool,
     members: BTreeMap<String, Self>,
@@ -418,18 +418,26 @@ enum Effect {
     SinkResult(D),
     Called(BTreeSet<D>),
     Update(String, D, BTreeSet<D>),
-    /// A line like the run's exchange `like` (its boxes, call and condition), carrying these.
-    Line(usize, Box<[D]>, Box<[D]>, Option<D>),
+    /// A line like the run's exchange `like` (its boxes, call and condition), carrying these,
+    /// and the receiver a queue's name was read from, when it was (Rule 6.14).
+    Line(usize, Box<[D]>, Box<[D]>, Option<D>, Box<[D]>),
+    /// A declared type given to a datum: of a parameter it was bound to, or a field (Rule 1.15).
+    Typed(D, Box<Ty>),
+    /// What a reused walk made, made from these too (Rule 5.1).
+    Inputs(D, Box<[D]>, Box<[D]>),
 }
 
 impl Effect {
     /// Whether any datum it names is one `f` holds for.
     fn any(&self, mut f: impl FnMut(D) -> bool) -> bool {
         match self {
-            Self::Bind(d, ..) | Self::Read(_, d) | Self::SinkResult(d) => f(*d),
+            Self::Bind(d, ..) | Self::Read(_, d) | Self::SinkResult(d) | Self::Typed(d, _) => f(*d),
             Self::StoreWrite(_, d, ds, _) | Self::Update(_, d, ds) => f(*d) || ds.iter().any(|x| f(*x)),
             Self::Deliver(_, ds) | Self::SinkInputs(ds) | Self::Called(ds) => ds.iter().any(|x| f(*x)),
-            Self::Line(_, given, got, written) => given.iter().chain(got.iter()).chain(written).any(|x| f(*x)),
+            Self::Line(_, given, got, written, receiver) => {
+                given.iter().chain(got.iter()).chain(written).chain(receiver.iter()).any(|x| f(*x))
+            }
+            Self::Inputs(d, deps, members) => f(*d) || deps.iter().chain(members.iter()).any(|x| f(*x)),
         }
     }
 }
@@ -522,6 +530,9 @@ struct Run<'w, 'a> {
     delivers: BTreeMap<String, BTreeSet<D>>,
     /// What walks of boxes gave their callers, for later calls like them (Rule 5.1).
     summaries: HashMap<summary::Digest, std::sync::Arc<summary::Summary>>,
+    /// For exchanges with a queue named by its receiver, that receiver (Rule 6.14): a reuse
+    /// names the queue again from its own.
+    receivers: HashMap<usize, Box<[D]>>,
     /// Recursion cut-offs met by the walks running now: where the box was on the stack, and the box.
     cuts: Vec<(usize, String)>,
     /// A walk running now met the depth or inline limit: what it gives depends on where it ran.
@@ -531,6 +542,8 @@ struct Run<'w, 'a> {
     /// Effects recorded while a walk that may be reused runs (`recording` of them), in order.
     journal: Vec<Effect>,
     recording: usize,
+    /// Where the data of each walk being recorded start, innermost last.
+    recording_born: Vec<D>,
     /// The box ids and local names journalled binds use, numbered (`sym`).
     syms: Arena<String>,
     sym_of: HashMap<String, u32>,
@@ -692,11 +705,13 @@ fn setup<'w, 'a>(
         store_updates: BTreeMap::new(),
         delivers: BTreeMap::new(),
         summaries: HashMap::new(),
+        receivers: HashMap::new(),
         cuts: Vec::new(),
         limited: false,
         idents: summary::Memo::new(),
         journal: Vec::new(),
         recording: 0,
+        recording_born: Vec::new(),
         syms: Arena::new(),
         sym_of: HashMap::new(),
     };
@@ -789,6 +804,7 @@ fn setup<'w, 'a>(
         // The setup's walks are not the handlers' (each runs as its own use case, Rule 6.2),
         // and what they recorded was just dropped: no call reuses them.
         r.summaries.clear();
+        r.receivers.clear();
     } else {
         r.exchanges.push(Exchange {
             asker: format!("actor:{}", entry.actor),
@@ -1152,16 +1168,58 @@ impl<'a> Run<'_, 'a> {
             }
             Effect::Called(ds) => self.called.extend(ds),
             Effect::Update(box_id, d, from) => self.updates.entry((box_id, d)).or_default().extend(from),
-            Effect::Line(like, given, got, written) => {
-                let x = Exchange {
+            Effect::Line(like, given, got, written, receiver) => {
+                let mut x = Exchange {
                     given: given.iter().copied().collect(),
                     got: got.iter().copied().collect(),
                     written,
                     ..self.like(like).clone()
                 };
+                if !receiver.is_empty() {
+                    x.target = self.queue_key(&receiver.iter().copied().collect());
+                    self.receivers.insert(self.exchanges.len(), receiver);
+                }
                 self.exchanges.push(x);
             }
+            Effect::Typed(d, ty) => {
+                self.fill_ty(d, &ty);
+            }
+            Effect::Inputs(d, deps, members) => {
+                let x = self.data.at_mut(d);
+                x.deps.extend(deps.iter());
+                x.members.extend(members.iter());
+                self.idents.forget(d);
+            }
         }
+    }
+
+    /// Gives `d` what of `ty` it lacks, and keeps that for a later call like this one.
+    fn give_ty(&mut self, d: D, ty: &Ty) {
+        if ty == &Ty::default() {
+            return;
+        }
+        // Only what it changes: a datum that had its type has nothing to give again.
+        if self.fill_ty(d, ty) && self.recording > 0 {
+            self.journal.push(Effect::Typed(d, Box::new(ty.clone())));
+        }
+    }
+
+    /// Fills in what `d`'s type lacks from `ty`; whether that changed anything.
+    fn fill_ty(&mut self, d: D, ty: &Ty) -> bool {
+        let x = &mut self.data.at_mut(d).ty;
+        let members = x.members.is_empty() && !ty.members.is_empty();
+        let named = x.named.is_none() && ty.named.is_some();
+        let class = x.class.is_none() && ty.class.is_some();
+        if members {
+            x.members = ty.members.clone();
+        }
+        if named {
+            x.named.clone_from(&ty.named);
+        }
+        if class {
+            x.class.clone_from(&ty.class);
+        }
+        members || named || class
     }
 
     fn exchange(&mut self, asker: &str, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>) {
@@ -1369,15 +1427,7 @@ impl<'a> Run<'_, 'a> {
                     Val::Data(ds) => {
                         for d in ds.clone() {
                             self.bind(d, kind, &frame.box_id.clone(), name);
-                            if self.data.at(d).ty.members.is_empty() {
-                                self.data.at_mut(d).ty.members = ty.members.clone();
-                            }
-                            if self.data.at(d).ty.named.is_none() {
-                                self.data.at_mut(d).ty.named.clone_from(&ty.named);
-                            }
-                            if self.data.at(d).ty.class.is_none() {
-                                self.data.at_mut(d).ty.class.clone_from(&ty.class);
-                            }
+                            self.give_ty(d, ty);
                         }
                     }
                     Val::Group(items, ..) if kind == Bind::Param => {
@@ -2667,16 +2717,7 @@ impl<'a> Run<'_, 'a> {
         };
         let ty = self.ty_named(cf, &t.clone());
         for d in v.data() {
-            let x = self.data.at_mut(d);
-            if x.ty.members.is_empty() {
-                x.ty.members = ty.members.clone();
-            }
-            if x.ty.named.is_none() {
-                x.ty.named.clone_from(&ty.named);
-            }
-            if x.ty.class.is_none() {
-                x.ty.class.clone_from(&ty.class);
-            }
+            self.give_ty(d, &ty);
         }
     }
 
@@ -2908,10 +2949,10 @@ impl<'a> Run<'_, 'a> {
         let payload = sink.payload;
         let delivered = args.get(payload).map(Val::data).unwrap_or_default();
         // A sink whose argument names its target goes there, or nowhere known (Rule 6.14).
-        let target = match self.sink_target.take() {
-            Some(Some(t)) => Some(self.queue_name(&t)),
-            Some(None) => None,
-            None => self.queue_key(receiver),
+        let (target, by_receiver) = match self.sink_target.take() {
+            Some(Some(t)) => (Some(self.queue_name(&t)), false),
+            Some(None) => (None, false),
+            None => (self.queue_key(receiver), true),
         };
         // A sink with its own actor: an exchange with that actor, which receives the
         // payload; the use case's actor gets nothing back from it (Rule 6.8).
@@ -2926,6 +2967,9 @@ impl<'a> Run<'_, 'a> {
             if let Some(x) = self.exchanges.last_mut() {
                 x.function = Some(function.to_owned());
                 x.target = target;
+            }
+            if by_receiver && !receiver.is_empty() {
+                self.receivers.insert(self.exchanges.len() - 1, receiver.iter().copied().collect());
             }
             if !delivered.is_empty() {
                 self.effect(Effect::Deliver(frame.box_id.clone(), delivered));
@@ -3657,10 +3701,16 @@ impl<'a> Run<'_, 'a> {
             let handlers = self.handlers.len();
             let (exchanges, journal) = (self.exchanges.len(), self.journal.len());
             self.recording += usize::from(key.is_some());
+            if key.is_some() {
+                self.recording_born.push(born);
+            }
             self.stack.push(t.box_id.clone());
             self.exec_body(&mut callee, t.def);
             self.stack.pop();
             self.recording -= usize::from(key.is_some());
+            if key.is_some() {
+                self.recording_born.pop();
+            }
             // Cut-offs at boxes this walk pushed are its own; the rest it needs running.
             let mut cuts = std::mem::replace(&mut self.cuts, outer_cuts);
             cuts.retain(|(at, _)| *at < entry_len);
@@ -3757,7 +3807,7 @@ impl<'a> Run<'_, 'a> {
         let site = self.sites.last().copied();
         let mut names: Vec<&String> = t.env.keys().collect();
         names.sort();
-        let given = summary::data_of(&self.closures, args.iter().chain(names.into_iter().filter_map(|n| t.env.get(n))));
+        let given = summary::data_of(&self.data, &self.closures, args.iter().chain(names.into_iter().filter_map(|n| t.env.get(n))));
         if given.iter().any(|d| self.fn_fields.contains_key(d)) {
             return None;
         }
@@ -3787,8 +3837,8 @@ impl<'a> Run<'_, 'a> {
     ) -> Option<HashMap<D, D>> {
         let mut map = HashMap::new();
         let ids = summary::Began { old: &s.idents, new: idents };
-        let args_pair = s.args.iter().zip(args).all(|(old, new)| summary::pair(&self.closures, (old, new), ids, &mut map, 0));
-        (args_pair && summary::pair_env(&self.closures, (&s.env, env), ids, &mut map, 0)).then_some(map)
+        let args_pair = s.args.iter().zip(args).all(|(old, new)| summary::pair(&self.data, &self.closures, (old, new), ids, &mut map, 0));
+        (args_pair && summary::pair_env(&self.data, &self.closures, (&s.env, env), ids, &mut map, 0)).then_some(map)
     }
 
     /// The data made from `born` on that were made from older data, and those older data.
@@ -3811,14 +3861,7 @@ impl<'a> Run<'_, 'a> {
         // name, made at the same place, shares its label (Rule 2.12), and would only be
         // numbered apart from it.
         for input in &s.inputs {
-            let deps: BTreeSet<D> = self.apart(map, &input.deps);
-            let members: BTreeSet<D> = self.apart(map, &input.members);
-            if !deps.is_empty() || !members.is_empty() {
-                let x = self.data.at_mut(input.made);
-                x.deps.extend(deps);
-                x.members.extend(members);
-                self.idents.forget(input.made);
-            }
+            self.add_inputs(map, input.made, &input.deps, &input.members);
         }
         for (d, from) in &s.updated {
             let d = self.remap(map, *d);
@@ -3829,9 +3872,16 @@ impl<'a> Run<'_, 'a> {
         // What the walk recorded below the call, for this call's data: one more line where
         // the data differ, merged with the earlier one when they are drawn alike. A walk
         // running above keeps all of it, changed or not, for calls like its own.
-        let lines = s.exchanges.iter().map(|line| Effect::Line(line.like, line.given.clone(), line.got.clone(), line.written));
+        let lines = s
+            .exchanges
+            .iter()
+            .map(|line| Effect::Line(line.like, line.given.clone(), line.got.clone(), line.written, line.receiver.clone()));
         let all: Vec<Effect> = s.effects.iter().cloned().chain(lines).collect();
         for e in all {
+            if let Effect::Inputs(made, deps, members) = &e {
+                self.add_inputs(map, *made, deps, members);
+                continue;
+            }
             let r = self.remap_effect(map, &e);
             if r != e {
                 self.effect(r);
@@ -3846,6 +3896,25 @@ impl<'a> Run<'_, 'a> {
             }
         }
         self.remap_val(map, &s.result, 0)
+    }
+
+    /// `made`, made by an earlier walk from `deps` and `members`, is made from what this call's
+    /// data stand for too, where they are drawn apart. A walk running above that `made` is
+    /// older than keeps that, for calls like its own; a younger one sees it in what it made.
+    fn add_inputs(&mut self, map: &HashMap<D, D>, made: D, deps: &[D], members: &[D]) {
+        if self.recording_born.last().is_some_and(|b| made < *b) {
+            let (all_deps, all_members) =
+                (deps.iter().map(|d| self.remap(map, *d)).collect(), members.iter().map(|d| self.remap(map, *d)).collect());
+            self.journal.push(Effect::Inputs(made, all_deps, all_members));
+        }
+        let deps = self.apart(map, deps);
+        let members = self.apart(map, members);
+        if !deps.is_empty() || !members.is_empty() {
+            let x = self.data.at_mut(made);
+            x.deps.extend(deps);
+            x.members.extend(members);
+            self.idents.forget(made);
+        }
     }
 
     /// The data of this call that `ds` of an earlier call stand for and that are drawn apart
@@ -3897,28 +3966,37 @@ impl<'a> Run<'_, 'a> {
             written: Option<D>,
             given: BTreeSet<D>,
             got: BTreeSet<D>,
+            receiver: Box<[D]>,
         }
         let mut lines: BTreeMap<LineKey<'_>, Gathered> = BTreeMap::new();
-        let mut keep = |like: usize, given: &[D], got: &[D], written: Option<D>| {
-            if !given.iter().chain(got).chain(&written).any(|d| self.older(*d, born)) {
+        let mut keep = |like: usize, given: &[D], got: &[D], written: Option<D>, receiver: &[D]| {
+            if !given.iter().chain(got).chain(&written).chain(receiver).any(|d| self.older(*d, born)) {
                 return;
             }
             let x = self.like(like);
             let key = (x.asker.as_str(), x.answerer.as_str(), x.case, &x.when, written, x.site, &x.function, &x.target, x.at);
-            let line = lines.entry(key).or_insert_with(|| Gathered { like, written, given: BTreeSet::new(), got: BTreeSet::new() });
+            let line = lines.entry(key).or_insert_with(|| Gathered {
+                like,
+                written,
+                given: BTreeSet::new(),
+                got: BTreeSet::new(),
+                receiver: receiver.into(),
+            });
             line.given.extend(given);
             line.got.extend(got);
         };
+        let none: &[D] = &[];
         for (i, x) in self.exchanges.iter().enumerate().skip(from) {
+            let receiver = self.receivers.get(&i).map_or(none, |r| &**r);
             // Most lines below a walk carry only what it made: test before copying any.
-            if x.given.iter().chain(&x.got).chain(&x.written).any(|d| self.older(*d, born)) {
+            if x.given.iter().chain(&x.got).chain(&x.written).chain(receiver).any(|d| self.older(*d, born)) {
                 let (given, got): (Vec<D>, Vec<D>) = (x.given.iter().copied().collect(), x.got.iter().copied().collect());
-                keep(i, &given, &got, x.written);
+                keep(i, &given, &got, x.written, receiver);
             }
         }
         for e in self.journal.get(journal..).unwrap_or_default() {
-            if let Effect::Line(like, given, got, written) = e {
-                keep(*like, given, got, *written);
+            if let Effect::Line(like, given, got, written, receiver) = e {
+                keep(*like, given, got, *written, receiver);
             }
         }
         lines
@@ -3928,6 +4006,7 @@ impl<'a> Run<'_, 'a> {
                 written: g.written,
                 given: g.given.into_iter().collect(),
                 got: g.got.into_iter().collect(),
+                receiver: g.receiver,
             })
             .collect()
     }
@@ -3957,8 +4036,16 @@ impl<'a> Run<'_, 'a> {
             Effect::SinkResult(d) => Effect::SinkResult(self.remap(map, *d)),
             Effect::Called(ds) => Effect::Called(self.remap_all(map, ds)),
             Effect::Update(b, d, ds) => Effect::Update(b.clone(), self.remap(map, *d), self.remap_all(map, ds)),
-            Effect::Line(like, given, got, written) => {
-                Effect::Line(*like, self.remap_all(map, given.iter()), self.remap_all(map, got.iter()), written.map(|d| self.remap(map, d)))
+            Effect::Line(like, given, got, written, receiver) => Effect::Line(
+                *like,
+                self.remap_all(map, given.iter()),
+                self.remap_all(map, got.iter()),
+                written.map(|d| self.remap(map, d)),
+                self.remap_all(map, receiver.iter()),
+            ),
+            Effect::Typed(d, ty) => Effect::Typed(self.remap(map, *d), ty.clone()),
+            Effect::Inputs(d, deps, members) => {
+                Effect::Inputs(self.remap(map, *d), self.remap_all(map, deps.iter()), self.remap_all(map, members.iter()))
             }
         }
     }

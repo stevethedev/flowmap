@@ -93,3 +93,15 @@ fn stage_events_with_one_setup_read_as_each_alone() {
         );
     }
 }
+
+#[test]
+fn queue_clients_made_alike_keep_their_own_queues_when_a_walk_is_reused() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/queue-names/src");
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin()
+        .with(Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"enqueue\"\npayload = 1\nactor = \"Queue\"\n").unwrap());
+    let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let targets: std::collections::BTreeSet<Option<String>> =
+        analyze_model(&src, &e, &opts).unwrap().touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
+    assert_eq!(targets, [Some("alpha".to_owned()), Some("beta".to_owned())].into_iter().collect(), "{targets:?}");
+}
