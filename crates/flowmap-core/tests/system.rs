@@ -105,3 +105,29 @@ fn queue_clients_made_alike_keep_their_own_queues_when_a_walk_is_reused() {
         analyze_model(&src, &e, &opts).unwrap().touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
     assert_eq!(targets, [Some("alpha".to_owned()), Some("beta".to_owned())].into_iter().collect(), "{targets:?}");
 }
+
+/// The queues each job of `src` goes to, in order, with the `./queues` client's `add` as the sink.
+fn queue_targets(dir: &str) -> Vec<Option<String>> {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system").join(dir).join("src");
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin().with(
+        Catalog::parse("[[sink]]\nmodule = \"./queues\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\n")
+            .unwrap_or_default(),
+    );
+    let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None };
+    analyze_model(&src, &e, &opts)
+        .map(|m| m.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_reused_walk_names_the_queue_its_field_was_written_from() {
+    assert_eq!(queue_targets("queue-rewritten"), [Some("alpha".to_owned())], "the third holder is alpha's");
+}
+
+#[test]
+fn a_reused_walk_sends_each_job_to_the_queue_it_had_then() {
+    let alpha = Some("alpha".to_owned());
+    let beta = Some("beta".to_owned());
+    assert_eq!(queue_targets("queue-switched"), [alpha.clone(), beta.clone(), alpha, beta]);
+}

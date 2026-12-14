@@ -236,9 +236,13 @@ npm run changeset                                # a changelog note for a change
    so twins made alike are no longer numbered apart (fixtures identity/made-alike, mutation/reused-summaries;
    hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
    handlers are not reused; ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
-   (`Summary::entered`, `Run::entered`; exchanges/reused-cycles). Copying what a
+   (`Summary::entered`, `Run::entered`; exchanges/reused-cycles) or while a store it read dispatches otherwise
+   (`Summary::reads`; actors/reused-store-types). Shapes keep their data's order (exchanges/reused-union-order); field paths
+   are journalled (`Effect::FieldPath`) and replayed lines keep their queue unless the receiver moved
+   (system/queue-rewritten, system/queue-switched). Node modules' default imports are the module
+   (`is_node_module`, actors/node-default-imports). Copying what a
    reused walk made per path was tried and is the exponential again. `FileSystem` and `Terminal` actors in the
-   built-in catalog (Rule 6.8, fixture actors/node-cli). About 54 s and 9.2 GB; memory is the next lever.
+   built-in catalog (Rule 6.8, fixture actors/node-cli). About 54 s and 10.8 GB; memory is the next lever.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

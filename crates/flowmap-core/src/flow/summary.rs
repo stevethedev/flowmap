@@ -123,7 +123,7 @@ pub(super) fn sorted(hs: &[u64]) -> Box<[u64]> {
 /// What decides how calls on a datum dispatch: its learned type (catalog lookups, sinks), its
 /// class (methods) and whether it is a 2D context (drawing). Data made alike but learned apart
 /// are walked apart.
-fn dispatch(d: &Datum) -> u64 {
+pub(super) fn dispatch(d: &Datum) -> u64 {
     hash_of(&(&d.ty, &d.class, d.context))
 }
 
@@ -132,9 +132,8 @@ fn dispatch(d: &Datum) -> u64 {
 pub(super) fn shape(data: &Arena<Datum>, closures: &Closures<'_>, v: &Val, depth: usize, memo: &mut Memo) -> Option<Shape> {
     Some(match v {
         Val::Data(ds) => {
-            let mut ids: Vec<(Ident, u64)> = ds.iter().map(|d| (ident(data, *d, memo), dispatch(data.at(*d)))).collect();
-            ids.sort();
-            Shape::Data(ids)
+            // In the data's order: which of them dispatches first decides a method (Rule 1.7).
+            Shape::Data(ds.iter().map(|d| (ident(data, *d, memo), dispatch(data.at(*d)))).collect())
         }
         Val::Group(items, file, start) => Shape::Group(
             items.iter().map(|(k, v)| Some((k.clone(), shape(data, closures, v, depth, memo)?))).collect::<Option<_>>()?,
@@ -310,6 +309,9 @@ pub(super) struct Summary {
     /// The boxes the walk entered, itself included, sorted ([`box_hash`]): a call reuses it only
     /// while none of them runs.
     pub(super) entered: Box<[u64]>,
+    /// The stores the walk read, each with how it dispatched ([`dispatch`]): a call reuses it
+    /// only while they dispatch alike.
+    pub(super) reads: Box<[(D, u64)]>,
     /// What the walk recorded on the run about data it was given, and the lines below it that
     /// carry them, one per line: a later call gets them for its own data.
     pub(super) effects: Vec<Effect>,

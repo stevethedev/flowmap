@@ -418,6 +418,9 @@ enum Effect {
     SinkResult(D),
     Called(BTreeSet<D>),
     Update(String, D, BTreeSet<D>),
+    /// A store was written from a value read by this key (`field_paths`): a queue it holds
+    /// is named by it (Rule 6.14).
+    FieldPath(String, String),
     /// A line like the run's exchange `like` (its boxes, call and condition), carrying these,
     /// and the receiver a queue's name was read from, when it was (Rule 6.14).
     Line(usize, Box<[D]>, Box<[D]>, Option<D>, Box<[D]>),
@@ -438,6 +441,7 @@ impl Effect {
                 given.iter().chain(got.iter()).chain(written).chain(receiver.iter()).any(|x| f(*x))
             }
             Self::Inputs(d, deps, members) => f(*d) || deps.iter().chain(members.iter()).any(|x| f(*x)),
+            Self::FieldPath(..) => false,
         }
     }
 }
@@ -599,6 +603,33 @@ fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
             }
         }
     }
+}
+
+/// Node's own modules, `node:fs` or bare `fs`: their default export is the module.
+fn is_node_module(module: &str) -> bool {
+    const NODE: [&str; 20] = [
+        "assert",
+        "buffer",
+        "child_process",
+        "crypto",
+        "dns",
+        "events",
+        "fs",
+        "fs/promises",
+        "http",
+        "https",
+        "net",
+        "os",
+        "path",
+        "process",
+        "readline",
+        "stream",
+        "timers",
+        "url",
+        "util",
+        "zlib",
+    ];
+    module.starts_with("node:") || NODE.contains(&module)
 }
 
 /// The class whose `this.props` a store chain reads, if it does.
@@ -1116,7 +1147,7 @@ impl<'a> Run<'_, 'a> {
 
     fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>) {
         if let Some(p) = self.write_path.take() {
-            self.field_paths.insert(store.to_owned(), p);
+            self.effect(Effect::FieldPath(store.to_owned(), p));
         }
         // A value with no name takes the field it is written to: `this.#routers = [router]`
         // (Rule 2.3).
@@ -1171,6 +1202,9 @@ impl<'a> Run<'_, 'a> {
             }
             Effect::Called(ds) => self.called.extend(ds),
             Effect::Update(box_id, d, from) => self.updates.entry((box_id, d)).or_default().extend(from),
+            Effect::FieldPath(store, path) => {
+                self.field_paths.insert(store, path);
+            }
             Effect::Line(like, given, got, written, receiver) => {
                 let mut x = Exchange {
                     given: given.iter().copied().collect(),
@@ -1179,7 +1213,11 @@ impl<'a> Run<'_, 'a> {
                     ..self.like(like).clone()
                 };
                 if !receiver.is_empty() {
-                    x.target = self.queue_key(&receiver.iter().copied().collect());
+                    // The line keeps the queue it had when it was walked; a receiver of this
+                    // call's own is named again.
+                    if self.receivers.get(&like) != Some(&receiver) {
+                        x.target = self.queue_key(&receiver.iter().copied().collect());
+                    }
                     self.receivers.insert(self.exchanges.len(), receiver);
                 }
                 self.exchanges.push(x);
@@ -2428,8 +2466,11 @@ impl<'a> Run<'_, 'a> {
         match file.imports.get(root) {
             // An imported function, called directly; a workspace module by its specifier.
             Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
-            // `mime.contentType(v)`, mime from `require('mime-types')`.
-            Some(imp) if imp.name == "*" && imp.file.is_none() => path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join("."))),
+            // `mime.contentType(v)`, mime from `require('mime-types')`; `fs.writeFile(…)`, fs a
+            // Node module's default import, which is the module (Rule 6.8).
+            Some(imp) if (imp.name == "*" || (imp.name == "default" && is_node_module(&imp.module))) && imp.file.is_none() => {
+                path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join(".")))
+            }
             // `stdout.write(s)`, stdout from `import { stdout } from "node:process"`.
             Some(imp) if imp.file.is_none() => path.split_first().map(|(_, rest)| {
                 (imp.module.clone(), std::iter::once(imp.name.as_str()).chain(rest.iter().copied()).collect::<Vec<_>>().join("."))
@@ -3620,6 +3661,8 @@ impl<'a> Run<'_, 'a> {
             .filter(|s| s.needs.iter().all(|b| self.stack.contains(b)))
             // A box its walk entered that runs now would be cut off there (Rule 1.12).
             .filter(|s| !self.stack.iter().any(|b| s.entered.binary_search(&summary::box_hash(b)).is_ok()))
+            // A store it read dispatches as it did then (Rule 6.12).
+            .filter(|s| s.reads.iter().all(|(d, h)| summary::dispatch(self.data.at(*d)) == *h))
             .cloned()
             .and_then(|s| Some((self.pairing(&s, args, &env, idents.as_deref()?)?, s)));
         let mut fresh: Option<(summary::Digest, summary::Summary)> = None;
@@ -3732,6 +3775,7 @@ impl<'a> Run<'_, 'a> {
                     born: (born, self.data.len()),
                     needs: cuts.iter().map(|(_, b)| b.clone()).collect(),
                     entered: summary::sorted(self.entered.get(entered..).unwrap_or_default()),
+                    reads: self.store_reads(journal),
                     effects: self.kept_effects(journal, born),
                     exchanges: self.kept_exchanges(exchanges, journal, born),
                     idents: idents.unwrap_or_default(),
@@ -3889,6 +3933,11 @@ impl<'a> Run<'_, 'a> {
                 self.add_inputs(map, *made, deps, members);
                 continue;
             }
+            // A field path is the run's state, which later walks may have changed since.
+            if matches!(e, Effect::FieldPath(..)) {
+                self.effect(e);
+                continue;
+            }
             let r = self.remap_effect(map, &e);
             if r != e {
                 self.effect(r);
@@ -3957,14 +4006,34 @@ impl<'a> Run<'_, 'a> {
     /// The effects journalled from `from` on that touch older data, once each, in the order
     /// the walk made them: the first binding of a datum names it (Rule 2.2).
     fn kept_effects(&self, from: usize, born: D) -> Vec<Effect> {
+        let journal = self.journal.get(from..).unwrap_or_default();
         let mut seen: HashSet<&Effect> = HashSet::new();
-        self.journal
-            .get(from..)
-            .unwrap_or_default()
+        let mut kept: Vec<Effect> = journal
             .iter()
             .filter(|e| !matches!(e, Effect::Line(..)) && e.any(|d| self.older(d, born)) && seen.insert(*e))
             .cloned()
-            .collect()
+            .collect();
+        // Each store's last field path is the one it holds once the walk is done.
+        let mut paths: BTreeMap<&str, &str> = BTreeMap::new();
+        for e in journal {
+            if let Effect::FieldPath(store, path) = e {
+                paths.insert(store, path);
+            }
+        }
+        kept.extend(paths.into_iter().map(|(store, path)| Effect::FieldPath(store.to_owned(), path.to_owned())));
+        kept
+    }
+
+    /// The stores the walk journalled from `journal` on read, each with how it dispatches now.
+    fn store_reads(&self, journal: usize) -> Box<[(D, u64)]> {
+        let read: BTreeSet<D> = self
+            .journal
+            .get(journal..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|e| if let Effect::Read(_, d) = e { Some(*d) } else { None })
+            .collect();
+        read.into_iter().map(|d| (d, summary::dispatch(self.data.at(d)))).collect()
     }
 
     /// The exchanges made from `from` on, and the lines journalled from `journal` on (those
@@ -4047,6 +4116,7 @@ impl<'a> Run<'_, 'a> {
             Effect::SinkResult(d) => Effect::SinkResult(self.remap(map, *d)),
             Effect::Called(ds) => Effect::Called(self.remap_all(map, ds)),
             Effect::Update(b, d, ds) => Effect::Update(b.clone(), self.remap(map, *d), self.remap_all(map, ds)),
+            Effect::FieldPath(..) => e.clone(),
             Effect::Line(like, given, got, written, receiver) => Effect::Line(
                 *like,
                 self.remap_all(map, given.iter()),
