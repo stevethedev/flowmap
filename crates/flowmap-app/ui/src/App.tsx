@@ -25,6 +25,7 @@ import { useTeaching } from "./hooks/useTeaching";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
+import { afterRemoving } from "./model/cases";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -242,19 +243,50 @@ function Workspace(): React.JSX.Element {
     };
   }, [show, pulse, say, fail]);
 
-  // Settings edited on disk: the use cases may differ. The diagram follows in the re-run's
-  // update (design: Teaching Flowmap).
+  // Settings edited on disk: the use cases may differ. A use case still there follows in the
+  // re-run's update; one removed or renamed gives way to its neighbour; the system view is made
+  // again (design: Teaching Flowmap).
+  const shown = useRef({ project, useCase });
+  shown.current = { project, useCase };
   useEffect(() => {
-    const off = backend.onProject(setProject);
+    const onProject = async (p: Opened): Promise<void> => {
+      const { project: before, useCase: id } = shown.current;
+      setProject(p);
+      if (id === "") return;
+      if (id === SYSTEM_CASE) {
+        try {
+          const s = await backend.systemView();
+          await show(s.view, s.open, undefined, true);
+        } catch (e) {
+          fail(e);
+        }
+        return;
+      }
+      const next = afterRemoving(before?.cases ?? [], p.cases, id);
+      if (next === id) return;
+      if (next) {
+        void runCase(next);
+        return;
+      }
+      setUseCase("");
+      setView(null);
+      say("No use cases are left in .flowmap/use-cases.toml");
+    };
+    const off = backend.onProject((p) => {
+      void onProject(p);
+    });
     return (): void => {
       void off.then((f) => {
         f();
       });
     };
-  }, []);
+  }, [show, runCase, say, fail]);
 
-  const toggle = useCallback(
+  /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
+  const toggleBox = useCallback(
     async (id: string, opening: boolean) => {
+      // A preview is a picture of what an entry would do: its boxes do not open.
+      if (teach.previewing) return;
       // In the system view a use case opens as its own diagram.
       if (id.startsWith(CASE_PREFIX)) {
         if (opening) void runCase(id.slice(CASE_PREFIX.length));
@@ -268,7 +300,7 @@ function Workspace(): React.JSX.Element {
         fail(e);
       }
     },
-    [open, show, runCase, fail],
+    [open, show, runCase, fail, teach.previewing],
   );
 
   const pickDatum = useCallback(
@@ -342,8 +374,7 @@ function Workspace(): React.JSX.Element {
       canTrace: !inSystem && !teach.previewing,
       mark: (d) => markOf(trace, d),
       pickDatum,
-      // A preview is a picture of what an entry would do: its boxes do not open.
-      toggle: teach.previewing ? (): void => {} : toggle,
+      toggle: toggleBox,
       madeAt: (d) => at.get(d) ?? null,
       changed,
       rename,
@@ -354,7 +385,21 @@ function Workspace(): React.JSX.Element {
       // A preview shows what an entry would change; the marks are for the diagram as analyzed.
       unknownOf: teach.previewing ? new Map() : unknownOf(teach.unknown, view),
     };
-  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open, teach.previewing, teach.since, teach.unknown]);
+  }, [
+    view,
+    trace,
+    inSystem,
+    pickDatum,
+    toggleBox,
+    changed,
+    rename,
+    sel,
+    comparing.since,
+    open,
+    teach.previewing,
+    teach.since,
+    teach.unknown,
+  ]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {
@@ -445,7 +490,7 @@ function Workspace(): React.JSX.Element {
         }}
         sideShown={side.panel.shown}
         onSide={side.toggleShown}
-        canExport={view !== null && !inSystem}
+        canExport={view !== null && !inSystem && !teach.previewing}
         onExport={(f) => void exportAs(f)}
         onFindUseCases={() => void findUseCases()}
         onCatalog={showCatalog}
@@ -460,13 +505,13 @@ function Workspace(): React.JSX.Element {
           onKeyDown={(e) => {
             if (e.key === "Enter" && sel?.kind === "box" && !keepsItsKeys(e.target)) {
               const b = boxOf.get(sel.id);
-              if (b && b.children > 0) void toggle(b.id, !b.open);
+              if (b && b.children > 0) void toggleBox(b.id, !b.open);
             }
             if (e.key === "Escape") setTrace(null);
           }}
         >
           {view && mode === "outline" ? (
-            <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggle(id, o)} />
+            <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggleBox(id, o)} />
           ) : view ? (
             <Canvas view={view} scope={useCase} placed={placed} routes={routes} onSelect={setSel} onMoveEnd={saveSoon} />
           ) : (
@@ -521,6 +566,7 @@ function Workspace(): React.JSX.Element {
                 initial={teach.editing?.teach ? formOf(teach.editing.teach) : undefined}
                 editing={teach.editing !== null}
                 actors={actorsOf(view)}
+                previewing={teach.previewing}
                 toToml={(e) => backend.entryToml(e, teach.teaching?.site ?? "")}
                 reach={backend.keyReach}
                 onPreview={async (toml) => {

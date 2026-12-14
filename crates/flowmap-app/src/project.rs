@@ -110,6 +110,16 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
     std::fs::read_to_string(path).map(Some).map_err(|e| ProjectError::Io(e.to_string()))
 }
 
+/// Writes a config file through a temporary file and a rename, refusing text over the 256 KB
+/// `read_config` takes, so Flowmap never writes a file it would then refuse to read. `name`
+/// is the file as the person knows it, for messages.
+fn write_config(path: &Path, name: &str, text: &str) -> Result<(), ProjectError> {
+    if u64::try_from(text.len()).map_or(true, |n| n > MAX_CONFIG) {
+        return Err(ProjectError::Config(format!("{name}: would be larger than 256 KB")));
+    }
+    crate::write_atomic(path, text).map_err(|e| ProjectError::Io(format!("{name}: {e}")))
+}
+
 /// Adds a use case table to `use-cases.toml`, creating `.flowmap/` and the file if needed.
 /// The new table goes after what is there, so the person's comments and order stay; the
 /// file is written through a temporary file and a rename. `.flowmap` may not be a link.
@@ -132,7 +142,7 @@ pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), 
     text.push_str(table);
     // What is written must still read back.
     toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
-    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CONFIG}: {e}")))
+    write_config(&path, CONFIG, &text)
 }
 
 /// The project root, canonical, with a plain `.flowmap/` folder in it, made if missing.
@@ -175,7 +185,7 @@ pub(crate) fn append_catalog(root: &Path, entry: &str) -> Result<(), ProjectErro
     }
     text.push_str(entry);
     Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
-    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CATALOG}: {e}")))
+    write_config(&path, CATALOG, &text)
 }
 
 /// One entry of a catalog as the app lists it (design: Teaching Flowmap, the catalog panel):
@@ -271,7 +281,7 @@ fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, en
         text.push_str(entry);
     }
     Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
-    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CATALOG}: {e}")))
+    write_config(&path, CATALOG, &text)
 }
 
 /// Reads `names.toml`: an optional `version`, then a table of names per use case.
@@ -383,7 +393,7 @@ impl Project {
         }
         // The folder must be the project's own: `.flowmap` itself may not lead elsewhere.
         let dir = self.inside(".flowmap")?;
-        crate::write_atomic(&dir.join("names.toml"), &write_names(&self.names)?).map_err(|e| ProjectError::Io(format!("{NAMES}: {e}")))
+        write_config(&dir.join("names.toml"), NAMES, &write_names(&self.names)?)
     }
 
     pub(crate) fn summaries(&self) -> Vec<UseCaseSummary> {
@@ -571,6 +581,20 @@ mod tests {
         assert_eq!(kinds, ["ignore", "handler", "exchange"]);
         let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
         assert!(!text.contains("Our own") && text.contains("# Taught at a.ts:9\n[[exchange]]"), "{text}");
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_append_that_would_pass_the_size_cap_writes_nothing() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let pad = usize::try_from(MAX_CONFIG).unwrap() - 64;
+        let text = format!("version = 1\n#{}\n", "x".repeat(pad));
+        std::fs::write(dir.join(CATALOG), &text).unwrap();
+        let entry = "# Taught at app.ts:3\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n";
+        let e = append_catalog(&dir, entry).unwrap_err();
+        assert!(e.to_string().contains("256 KB"), "{e}");
+        assert_eq!(std::fs::read_to_string(dir.join(CATALOG)).unwrap(), text);
         drop(std::fs::remove_dir_all(dir));
     }
 

@@ -121,13 +121,15 @@ fn dedup<'h>(hits: impl Iterator<Item = &'h Hit>) -> Vec<Hit> {
 #[derive(Clone, Debug)]
 pub(crate) struct Facts {
     pub id: String,
+    /// The use case's source folder, relative to the project.
+    pub source: String,
     pub unknown: Vec<UnknownCall>,
     pub hits: Vec<Hit>,
 }
 
 impl Facts {
-    pub(crate) fn of(id: &str, model: &Model) -> Self {
-        Self { id: id.to_owned(), unknown: model.unknown_calls().to_vec(), hits: model.catalog_hits().to_vec() }
+    pub(crate) fn of(id: &str, source: &str, model: &Model) -> Self {
+        Self { id: id.to_owned(), source: source.to_owned(), unknown: model.unknown_calls().to_vec(), hits: model.catalog_hits().to_vec() }
     }
 }
 
@@ -200,8 +202,14 @@ pub(crate) fn uses(rows: Vec<CatalogRow>, facts: &[Facts]) -> Vec<CatalogUse> {
         .collect()
 }
 
-/// For each key, the unknown calls across `cases` (each use case's id and its calls) that an
-/// entry with it would cover, the files they are in, and the use cases that make them.
+/// `site` (`file:line` within `source`) relative to the project, so use cases reading
+/// different folders do not mix their files up, and two reading one file agree on it.
+fn project_site(source: &str, site: &str) -> String {
+    source.split(['/', '\\']).chain(site.split(['/', '\\'])).filter(|p| !p.is_empty() && *p != ".").collect::<Vec<_>>().join("/")
+}
+
+/// For each key, the unknown calls across `cases` that an entry with it would cover, the
+/// files they are in, and the use cases that make them.
 pub(crate) fn reach(cases: &[Facts], keys: &[Key]) -> Vec<Reach> {
     keys.iter()
         .map(|k| {
@@ -211,8 +219,8 @@ pub(crate) fn reach(cases: &[Facts], keys: &[Key]) -> Vec<Reach> {
             for case in cases {
                 for u in &case.unknown {
                     if u.keys.first().is_some_and(|e| probe.covers(&e.module, &e.function)) {
-                        sites.insert(u.site.clone());
-                        users.insert(case.id.clone());
+                        sites.insert(project_site(&case.source, &u.site));
+                        users.insert(case.id.as_str());
                     }
                 }
             }
@@ -231,6 +239,7 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
         Job {
             src: dir.join("src"),
+            source: "src".into(),
             tsconfig: None,
             entry: flowmap_core::Entry::load(&dir.join("use-case.json")).unwrap(),
             name: "src".into(),
@@ -247,7 +256,7 @@ mod tests {
     fn a_preview_shows_the_actor_an_entry_adds_and_whether_it_covers_the_call() {
         let teach = Teach::Exchange { module: "openai".into(), function: "OpenAI.*.*".into(), actor: "OpenAI".into() };
         let origin = key("openai", "OpenAI.responses.create");
-        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:18", &origin)).unwrap();
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:22", &origin)).unwrap();
         assert!(p.covers_origin);
         assert_eq!(p.matched_here, 1);
         assert!(p.view.boxes.iter().any(|b| b.id == "actor:OpenAI"), "{:?}", p.view.boxes);
@@ -258,7 +267,7 @@ mod tests {
     fn an_entry_that_matches_nothing_covers_nothing() {
         let teach = Teach::Fluent { module: "openai".into(), function: "Nope.x".into() };
         let origin = key("openai", "OpenAI.responses.create");
-        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:18", &origin)).unwrap();
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:22", &origin)).unwrap();
         assert!(!p.covers_origin);
         assert_eq!(p.matched_here, 0);
         assert!(p.comparison.is_empty(), "{:?}", p.comparison);
@@ -316,13 +325,21 @@ mod tests {
             callee: String::new(),
             args: Vec::new(),
         };
-        let facts = |id: &str, unknown: Vec<UnknownCall>| Facts { id: id.into(), unknown, hits: Vec::new() };
+        let case = |id: &str, source: &str, unknown| Facts { id: id.into(), source: source.into(), unknown, hits: Vec::new() };
         let cases = vec![
-            facts("a", vec![call("x.ts:1", "OpenAI.responses.create"), call("x.ts:5", "OpenAI.files.list")]),
-            facts("b", vec![call("y.ts:2", "OpenAI.responses.create"), call("x.ts:1", "OpenAI.responses.create")]),
+            case("a", ".", vec![call("x.ts:1", "OpenAI.responses.create"), call("x.ts:5", "OpenAI.files.list")]),
+            case("b", ".", vec![call("y.ts:2", "OpenAI.responses.create"), call("x.ts:1", "OpenAI.responses.create")]),
         ];
         let r = reach(&cases, &[key("openai", "OpenAI.responses.create"), key("openai", "OpenAI.*.*")]);
         assert_eq!(r, [Reach { calls: 2, files: 2, use_cases: 2 }, Reach { calls: 3, files: 2, use_cases: 2 }]);
+
+        // The same file name in two source folders is two files.
+        let create = || vec![call("x.ts:1", "OpenAI.responses.create")];
+        let apart = [case("a", "a", create()), case("b", "b", create())];
+        assert_eq!(reach(&apart, &[key("openai", "OpenAI.*.*")]), [Reach { calls: 2, files: 2, use_cases: 2 }]);
+        // One file read from the project root and from its own folder is one call.
+        let same = [case("a", ".", vec![call("pkg/x.ts:1", "OpenAI.responses.create")]), case("b", "./pkg/", create())];
+        assert_eq!(reach(&same, &[key("openai", "OpenAI.*.*")]), [Reach { calls: 1, files: 1, use_cases: 2 }]);
     }
 
     #[test]
@@ -337,11 +354,13 @@ mod tests {
         let facts = [
             Facts {
                 id: "a".into(),
+                source: ".".into(),
                 unknown: Vec::new(),
                 hits: vec![hit("x.ts:1", "exchange", "OpenAI.*.*"), hit("x.ts:2", "exchange", "OpenAI.*.*")],
             },
             Facts {
                 id: "b".into(),
+                source: ".".into(),
                 unknown: Vec::new(),
                 hits: vec![hit("x.ts:1", "exchange", "OpenAI.*.*"), hit("y.ts:1", "ignore", "OpenAI.*.*")],
             },
@@ -383,7 +402,7 @@ mod tests {
 
     #[test]
     fn a_hit_is_credited_to_the_entry_that_ran_it_alone() {
-        let facts = [Facts { id: "a".into(), unknown: Vec::new(), hits: vec![hit("x.ts:1", "sink", "OpenAI.send")] }];
+        let facts = [Facts { id: "a".into(), source: ".".into(), unknown: Vec::new(), hits: vec![hit("x.ts:1", "sink", "OpenAI.send")] }];
         let calls = |rows: Vec<CatalogRow>| -> Vec<Option<usize>> { uses(rows, &facts).into_iter().map(|u| u.calls).collect() };
         // Built-ins are looked up first: the project's entry with the same key never runs.
         assert_eq!(calls(vec![row("sink", "OpenAI.send", false), row("sink", "OpenAI.send", true)]), [Some(0), Some(1)]);
