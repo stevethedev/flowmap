@@ -31,7 +31,7 @@ const props = (b: VisibleBox): NodeProps<BoxNode> => ({
 });
 
 const sinceFor = (id: string, change: BoxSince): Since => ({
-  commit: { id: "abc1234", short: "abc1234", title: "", author: "", time: 0n },
+  commit: { short: "abc1234", title: "" },
   boxes: new Map([[id, change]]),
   exchanges: new Map(),
   cmp: { boxes: [], exchanges: [], changed: [], inside: [] },

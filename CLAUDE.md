@@ -230,6 +230,17 @@ npm run changeset                                # a changelog note for a change
    tests/unknown.rs. The app watches `.flowmap/` and reads the project again when a `*.toml` there changes
    (`project::is_config`, `Project::same_settings`): only a real change replaces the settings, sends `flowmap://project`
    and re-runs; a file that does not read keeps the old settings and says why.
+   Teaching a call (design: Teaching Flowmap, PR 2 of 7): `catalog::Teach` (sink, exchange, callback, fluent, ignore)
+   writes one table (`to_toml`, values quoted by the TOML writer, the note one comment line) and reads one back
+   (`Teach::parse`, through `Catalog::parse`); `Teach::covers` matches as the walk does. Unknown calls carry `callee`
+   and `args` as written (`unknown::one_line`, 400 characters at most). App: `teach::{preview, reach}` (both sides
+   Tier 1, compared; whether the starting call is still unknown; calls, files and use cases per key), commands
+   `unknown_calls`, `entry_toml`, `preview_entry`, `key_reach` (every use case once, kept in `App.across` beside the
+   system view), `save_entry` (`project::append_catalog`, atomic, the whole file must parse). Webview: `model/teach.ts`
+   (effects in words, none chosen at first; `entryOf`, `saveBlock`), `TeachPanel` (arguments clicked in the code,
+   scopes with their reach, a TOML view), Diagnostics lists the calls with Teach, `useTeaching` shows the preview on the
+   canvas with Compare's marks (`Since.commit` is now `Pick<Commit, "short" | "title">`), boxes do not open in it,
+   and an update lets it go.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

@@ -1,0 +1,120 @@
+import { describe, expect, it } from "vitest";
+import type { Key, Preview, UnknownCall } from "../types";
+import { EFFECTS, actorsOf, emptyForm, entryOf, previewLines, saveBlock, scopeLabel } from "./teach";
+import { box, comparison, view } from "./test-data";
+
+const openai: Key = { module: "openai", function: "OpenAI.responses.create" };
+const call: UnknownCall = {
+  site: "stage.ts:18",
+  box_id: "stage.ts#SummaryStage.handle",
+  keys: [openai, { module: "openai", function: "OpenAI.responses.*" }, { module: "openai", function: "OpenAI.*.*" }],
+  callee: "this.#client.responses.create",
+  args: ["{ input: job.title }"],
+};
+
+const preview = (over: Partial<Preview> = {}): Preview => ({
+  view: view(),
+  comparison: comparison(),
+  covers_origin: true,
+  matched_here: 1,
+  gaps_before: 0,
+  gaps_after: 0,
+  ...over,
+});
+
+describe("the effects a person picks from", () => {
+  it("are written in plain words, and none is chosen at first", () => {
+    expect(EFFECTS.map((e) => e.label)).toContain("Sends data out to someone");
+    expect(EFFECTS.map((e) => e.label)).toContain("Nothing that matters");
+    expect(emptyForm(call).effect).toBeNull();
+  });
+
+  it("start from the call's exact key", () => {
+    expect(emptyForm(call).key).toEqual(openai);
+  });
+});
+
+describe("entryOf", () => {
+  it("asks for what is missing, one thing at a time", () => {
+    const f = emptyForm(call);
+    expect(entryOf(f, call)).toEqual({ problem: "Pick what the call does." });
+    expect(entryOf({ ...f, effect: "sends" }, call)).toEqual({ problem: "Name who it reaches, in one word: OpenAI, Database." });
+    expect(entryOf({ ...f, effect: "sends", actor: "OpenAI" }, call)).toEqual({ problem: "Click the argument it sends." });
+  });
+
+  it("refuses an actor of more than one word", () => {
+    expect(entryOf({ ...emptyForm(call), effect: "asks", actor: "Open AI" }, call)).toEqual({
+      problem: "Name who it reaches, in one word: OpenAI, Database.",
+    });
+  });
+
+  it("makes the entry each effect stands for, with the chosen key", () => {
+    const f = { ...emptyForm(call), key: call.keys[2] ?? openai };
+    expect(entryOf({ ...f, effect: "sends", actor: "OpenAI", arg: 0 }, call)).toEqual({
+      entry: { kind: "sink", module: "openai", function: "OpenAI.*.*", payload: 0, actor: "OpenAI", target_arg: null },
+    });
+    expect(entryOf({ ...f, effect: "asks", actor: "OpenAI" }, call)).toEqual({
+      entry: { kind: "exchange", module: "openai", function: "OpenAI.*.*", actor: "OpenAI" },
+    });
+    expect(entryOf({ ...f, effect: "store", actor: "Database" }, call)).toEqual({
+      entry: { kind: "exchange", module: "openai", function: "OpenAI.*.*", actor: "Database" },
+    });
+    expect(entryOf({ ...f, effect: "runs" }, call)).toEqual({ entry: { kind: "callback", module: "openai", function: "OpenAI.*.*" } });
+    expect(entryOf({ ...f, effect: "chains" }, call)).toEqual({ entry: { kind: "fluent", module: "openai", function: "OpenAI.*.*" } });
+    expect(entryOf({ ...f, effect: "nothing" }, call)).toEqual({ entry: { kind: "ignore", module: "openai", function: "OpenAI.*.*" } });
+  });
+
+  it("drops an argument the call does not have", () => {
+    expect(entryOf({ ...emptyForm(call), effect: "sends", actor: "OpenAI", arg: 3 }, call)).toEqual({
+      problem: "Click the argument it sends.",
+    });
+  });
+});
+
+describe("scopeLabel", () => {
+  it("says how wide a key reaches, with its counts once known", () => {
+    expect(scopeLabel(openai, null)).toBe("Only OpenAI.responses.create");
+    expect(scopeLabel({ module: "openai", function: "OpenAI.*.*" }, { calls: 23, files: 9, use_cases: 4 })).toBe(
+      "Every OpenAI.*.* · 23 calls in 9 files · 4 use cases",
+    );
+    expect(scopeLabel(openai, { calls: 1, files: 1, use_cases: 1 })).toBe("Only OpenAI.responses.create · 1 call in 1 file · 1 use case");
+  });
+});
+
+describe("previewLines", () => {
+  it("counts what the entry adds and the gaps it closes or opens", () => {
+    const cmp = comparison({
+      boxes: [{ id: "actor:OpenAI", label: "OpenAI", kind: "actor", change: "added", parent: null }],
+      exchanges: [
+        { change: "added", id: 1, asker: "a", answerer: "actor:OpenAI", given: [], got: [], was_given: [], was_got: [] },
+        { change: "changed", id: 2, asker: "a", answerer: "b", given: [], got: [], was_given: [], was_got: [] },
+      ],
+    });
+    expect(previewLines(preview({ comparison: cmp, gaps_before: 3, gaps_after: 1 }))).toEqual([
+      "+1 actor (OpenAI)",
+      "+1 line, 1 changed",
+      "2 gaps closed",
+    ]);
+    expect(previewLines(preview({ gaps_before: 0, gaps_after: 1 }))).toEqual(["No change in this view", "1 new gap"]);
+  });
+});
+
+describe("saveBlock", () => {
+  it("lets an entry be saved only once a preview shows it covers the call", () => {
+    expect(saveBlock(null)).toBe("Preview it first.");
+    expect(saveBlock(preview({ covers_origin: false, matched_here: 0 }))).toBe("This entry matches no call here: pick a key the call has.");
+    expect(saveBlock(preview({ covers_origin: false, matched_here: 2 }))).toBe(
+      "This entry misses the call you started from: pick a key the call has.",
+    );
+    expect(saveBlock(preview())).toBeNull();
+  });
+});
+
+describe("actorsOf", () => {
+  it("offers the actors the view already names, sorted", () => {
+    const v = view({
+      boxes: [box("actor:Queue", { kind: "actor", label: "Queue" }), box("actor:Database", { kind: "actor", label: "Database" }), box("f")],
+    });
+    expect(actorsOf(v)).toEqual(["Database", "Queue"]);
+  });
+});

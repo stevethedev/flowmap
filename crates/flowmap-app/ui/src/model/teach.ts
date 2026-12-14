@@ -1,0 +1,110 @@
+// Teaching Flowmap a call it could not follow (design: Teaching Flowmap): the effects a
+// person picks from in plain words, and the catalog entry each one stands for.
+import type { Key, Preview, Reach, Teach, UnknownCall, View } from "../types";
+import { plural } from "./since";
+
+export type Effect = "sends" | "asks" | "store" | "runs" | "chains" | "nothing";
+
+export interface EffectChoice {
+  readonly id: Effect;
+  readonly label: string;
+  /** Whether it reaches an actor, whom the person names. */
+  readonly actor: boolean;
+  /** Whether the person clicks the argument it sends. */
+  readonly arg: boolean;
+}
+
+/** In the order a person reads them; none is chosen until they choose (no guessing an actor). */
+export const EFFECTS: readonly EffectChoice[] = [
+  { id: "sends", label: "Sends data out to someone", actor: true, arg: true },
+  { id: "asks", label: "Asks someone and gets an answer", actor: true, arg: false },
+  { id: "store", label: "Reads or writes a store or database", actor: true, arg: false },
+  { id: "runs", label: "Runs a function I give it", actor: false, arg: false },
+  { id: "chains", label: "Returns the same object, for chaining", actor: false, arg: false },
+  { id: "nothing", label: "Nothing that matters", actor: false, arg: false },
+];
+
+export interface TeachForm {
+  readonly effect: Effect | null;
+  readonly actor: string;
+  /** The argument it sends, by index into the call's arguments. */
+  readonly arg: number | null;
+  /** Where the entry applies: one of the call's keys. */
+  readonly key: Key;
+}
+
+export function emptyForm(call: UnknownCall): TeachForm {
+  return { effect: null, actor: "", arg: null, key: call.keys[0] ?? { module: "", function: "" } };
+}
+
+/** One word, as the trace holds actors: letters, digits and `_`. */
+const ONE_WORD = /^[\p{L}\p{N}_]+$/u;
+
+/** The entry the form describes, or what is still missing. */
+export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | { problem: string } {
+  const choice = EFFECTS.find((e) => e.id === form.effect);
+  if (!choice) return { problem: "Pick what the call does." };
+  const actor = form.actor.trim();
+  if (choice.actor && !ONE_WORD.test(actor)) return { problem: "Name who it reaches, in one word: OpenAI, Database." };
+  const { module, function: fn } = form.key;
+  switch (choice.id) {
+    case "sends":
+      if (form.arg === null || form.arg < 0 || form.arg >= call.args.length) return { problem: "Click the argument it sends." };
+      return { entry: { kind: "sink", module, function: fn, payload: form.arg, actor, target_arg: null } };
+    case "asks":
+    case "store":
+      return { entry: { kind: "exchange", module, function: fn, actor } };
+    case "runs":
+      return { entry: { kind: "callback", module, function: fn } };
+    case "chains":
+      return { entry: { kind: "fluent", module, function: fn } };
+    case "nothing":
+      return { entry: { kind: "ignore", module, function: fn } };
+  }
+}
+
+/** A key as a scope: "Only" the exact call, "Every" call a wider one matches, with its reach once counted. */
+export function scopeLabel(key: Key, reach: Reach | null): string {
+  const what = `${key.function.includes("*") ? "Every" : "Only"} ${key.function}`;
+  if (!reach) return what;
+  const calls = plural(reach.calls, "call", "calls");
+  const files = plural(reach.files, "file", "files");
+  return `${what} · ${calls} in ${files} · ${plural(reach.use_cases, "use case", "use cases")}`;
+}
+
+/** What the preview shows, a short line each. */
+export function previewLines(p: Preview): string[] {
+  const out: string[] = [];
+  const actors = p.comparison.boxes.filter((b) => b.change === "added" && b.kind === "actor").map((b) => b.label);
+  if (actors.length > 0) out.push(`+${plural(actors.length, "actor", "actors")} (${actors.join(", ")})`);
+  const boxes = p.comparison.boxes.filter((b) => b.change === "added" && b.kind !== "actor").length;
+  if (boxes > 0) out.push(`+${plural(boxes, "box", "boxes")}`);
+  const lines = (c: string): number => p.comparison.exchanges.filter((x) => x.change === c).length;
+  const [added, changed, gone] = [lines("added"), lines("changed"), lines("removed")];
+  if (added + changed + gone > 0) {
+    const parts = [
+      added > 0 ? `+${plural(added, "line", "lines")}` : "",
+      changed > 0 ? `${changed} changed` : "",
+      gone > 0 ? `${gone} gone` : "",
+    ];
+    out.push(parts.filter((x) => x !== "").join(", "));
+  }
+  if (out.length === 0) out.push("No change in this view");
+  const delta = p.gaps_after - p.gaps_before;
+  if (delta < 0) out.push(`${plural(-delta, "gap", "gaps")} closed`);
+  if (delta > 0) out.push(plural(delta, "new gap", "new gaps"));
+  return out;
+}
+
+/** Why Save is not offered yet, or null when it is. */
+export function saveBlock(p: Preview | null): string | null {
+  if (!p) return "Preview it first.";
+  if (p.matched_here === 0) return "This entry matches no call here: pick a key the call has.";
+  if (!p.covers_origin) return "This entry misses the call you started from: pick a key the call has.";
+  return null;
+}
+
+/** The actors the view names, to offer as the one a call reaches. */
+export function actorsOf(v: View | null): string[] {
+  return [...new Set((v?.boxes ?? []).filter((b) => b.kind === "actor").map((b) => b.label))].sort();
+}

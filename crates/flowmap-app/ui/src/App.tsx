@@ -7,6 +7,7 @@ import { Outline } from "./components/Outline";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
+import { TeachPanel } from "./components/panels/TeachPanel";
 import type { ExportFormat } from "./components/ExportMenu";
 import { SidePanel } from "./components/SidePanel";
 import { StatusStrip, type Status } from "./components/StatusStrip";
@@ -18,18 +19,20 @@ import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
 import { usePanel } from "./hooks/usePanel";
 import { useSaveView } from "./hooks/useSaveView";
+import { useTeaching } from "./hooks/useTeaching";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
+import { actorsOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
 import type { BoxKind, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach";
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
@@ -94,6 +97,10 @@ function Workspace(): React.JSX.Element {
     },
     [frameNext],
   );
+
+  // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
+  const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
+  const teach = useTeaching(backend, { view, open, show: showKept, enabled: useCase !== "" && !inSystem, scope: useCase });
 
   const runCase = useCallback(
     async (id: string) => {
@@ -181,7 +188,10 @@ function Workspace(): React.JSX.Element {
     },
   };
 
-  // A saved file re-analyzes the use case on screen; redraw it with the same boxes open.
+  // A saved file re-analyzes the use case on screen; redraw it with the same boxes open. A
+  // preview on screen gives way to it.
+  const dropPreview = useRef(teach.drop);
+  dropPreview.current = teach.drop;
   const latest = useRef({ open, trace, view });
   latest.current = { open, trace, view };
   useEffect(() => {
@@ -198,6 +208,7 @@ function Workspace(): React.JSX.Element {
         return;
       }
       setStale(null);
+      dropPreview.current();
       try {
         const s = await backend.refresh(latest.current.open);
         const before = latest.current.view;
@@ -318,19 +329,20 @@ function Workspace(): React.JSX.Element {
     return {
       ...boxFacts(view),
       trace,
-      canTrace: !inSystem,
+      canTrace: !inSystem && !teach.previewing,
       mark: (d) => markOf(trace, d),
       pickDatum,
-      toggle,
+      // A preview is a picture of what an entry would do: its boxes do not open.
+      toggle: teach.previewing ? (): void => {} : toggle,
       madeAt: (d) => at.get(d) ?? null,
       changed,
       rename,
       selectedBox: sel?.kind === "box" ? sel.id : null,
       selectedExchange: sel?.kind === "exchange" ? sel.id : null,
-      since: comparing.since,
+      since: teach.since ?? comparing.since,
       open,
     };
-  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open]);
+  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open, teach.previewing, teach.since]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {
@@ -447,7 +459,46 @@ function Workspace(): React.JSX.Element {
             {panel === "suggest" ? (
               <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={backToInspector} />
             ) : panel === "diagnostics" && diag ? (
-              <DiagnosticsPanel diag={diag} view={view} stale={stale} onClose={backToInspector} />
+              <DiagnosticsPanel
+                diag={diag}
+                view={view}
+                stale={stale}
+                unknown={teach.unknown}
+                onTeach={(c) => {
+                  teach.start(c);
+                  openPanel("teach");
+                }}
+                onClose={backToInspector}
+              />
+            ) : panel === "teach" && teach.teaching ? (
+              <TeachPanel
+                key={`${teach.teaching.site} ${teach.teaching.callee}`}
+                call={teach.teaching}
+                actors={actorsOf(view)}
+                toToml={(e) => backend.entryToml(e, teach.teaching?.site ?? "")}
+                reach={backend.keyReach}
+                onPreview={async (toml) => {
+                  const p = await teach.preview(toml);
+                  if (typeof p !== "string") say("Preview, not saved");
+                  return p;
+                }}
+                onSave={async (toml) => {
+                  const e = await teach.save(toml);
+                  if (!e) {
+                    say("Saved to .flowmap/catalog.toml");
+                    setPanel("diagnostics");
+                  }
+                  return e;
+                }}
+                onBack={() => {
+                  void teach.back();
+                  say("");
+                }}
+                onClose={() => {
+                  void teach.stop();
+                  setPanel("diagnostics");
+                }}
+              />
             ) : view ? (
               <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
             ) : (

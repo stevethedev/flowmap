@@ -35,6 +35,11 @@ fn outside_calls_no_entry_covers_are_listed_with_their_keys() {
         "{rows:#?}"
     );
 
+    // The call as written, its arguments apart, so a person can point at one.
+    let openai = &model.unknown_calls()[0];
+    assert_eq!(openai.callee, "this.#client.responses.create");
+    assert_eq!(openai.args, ["{ input: job.title }"]);
+
     // Across use cases, a call is one row per exact key, and each candidate key says how
     // many call sites an entry with it would match.
     let groups = group(&[&model, &model]);

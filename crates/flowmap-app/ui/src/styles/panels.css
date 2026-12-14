@@ -264,3 +264,79 @@ aside p {
   font-variant-numeric: tabular-nums;
   color: var(--mute);
 }
+
+/* Teaching Flowmap a call (design: Teaching Flowmap). */
+.teach .call {
+  font: var(--t-md) var(--mono);
+  overflow-wrap: anywhere;
+  line-height: var(--lh-lg);
+}
+.teach .arg {
+  font: inherit;
+  color: var(--ink);
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 0 4px;
+  cursor: pointer;
+}
+.teach .arg:disabled {
+  cursor: default;
+  background: none;
+  border-color: transparent;
+}
+.teach .arg[aria-pressed="true"] {
+  background: var(--select-tint);
+  border-color: var(--select);
+}
+.teach .arg:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 1px;
+}
+.teach fieldset {
+  border: none;
+  margin: 12px 0 0;
+  padding: 0;
+}
+.teach legend {
+  font-weight: var(--w-heading);
+  font-size: var(--t-md);
+  margin-bottom: 4px;
+}
+.teach .choice {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  margin: 3px 0;
+  font-size: var(--t-md);
+  overflow-wrap: anywhere;
+}
+.teach label[for] {
+  display: block;
+  font-size: var(--t-sm);
+  color: var(--mute);
+  margin-top: 8px;
+}
+.teach input.field,
+.teach textarea.toml {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+}
+.teach details {
+  margin-top: 12px;
+}
+.teach .preview {
+  border-left: 3px solid var(--add);
+  padding-left: 8px;
+  margin-top: 12px;
+}
+.teach .preview ul {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+.teach-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}

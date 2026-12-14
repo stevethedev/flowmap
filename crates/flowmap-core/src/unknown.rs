@@ -5,17 +5,19 @@
 //! the ones that matter do, with the keys a catalog entry could take, narrowest first.
 
 use crate::flow::Model;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How a catalog entry names a call: the package and the dotted function.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Key {
     pub module: String,
     pub function: String,
 }
 
 /// One call no catalog entry covers.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UnknownCall {
     /// `rel:line` of the call.
@@ -24,6 +26,23 @@ pub struct UnknownCall {
     pub box_id: String,
     /// The keys an entry could take, narrowest first; the first is the call's exact name.
     pub keys: Vec<Key>,
+    /// What is called, as written: `this.#client.responses.create`.
+    pub callee: String,
+    /// Each argument as written, in order; an entry's `payload` is an index into these.
+    pub args: Vec<String>,
+}
+
+/// Longest text kept for a callee or an argument; longer ones end in `…`.
+const MAX_TEXT: usize = 400;
+
+/// Source text on one line, whitespace runs made one space, at most `MAX_TEXT` characters.
+#[must_use]
+pub fn one_line(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match joined.char_indices().nth(MAX_TEXT) {
+        Some((cut, _)) => format!("{}…", joined.get(..cut).unwrap_or(&joined)),
+        None => joined,
+    }
 }
 
 /// The calls of one exact key across use cases.
@@ -109,6 +128,14 @@ mod tests {
     fn keys_widen_from_the_end_and_keep_the_first_name() {
         assert_eq!(fns(&widen("openai", "OpenAI.responses.create")), ["OpenAI.responses.create", "OpenAI.responses.*", "OpenAI.*.*"]);
         assert_eq!(fns(&widen("lodash-es", "kebabCase")), ["kebabCase"]);
+    }
+
+    #[test]
+    fn text_is_one_line_and_long_text_is_cut() {
+        assert_eq!(one_line("{\n    input: job.title,\n  }"), "{ input: job.title, }");
+        let long = "x".repeat(MAX_TEXT + 5);
+        assert_eq!(one_line(&long).chars().count(), MAX_TEXT + 1);
+        assert!(one_line(&long).ends_with('…'));
     }
 
     #[test]

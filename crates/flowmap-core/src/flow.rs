@@ -2324,7 +2324,8 @@ impl<'a> Run<'_, 'a> {
     /// Lists a call to an outside package that no catalog entry covers, unless the catalog
     /// dismisses it. Globals, workspace modules and methods of the code's own values are not
     /// listed (design: Teaching Flowmap).
-    fn note_unknown(&mut self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>, start: u32) {
+    fn note_unknown(&mut self, frame: &Frame, c: &CallExpression<'_>, receiver: &BTreeSet<D>) {
+        let callee = &c.callee;
         let typed = || {
             let Expression::StaticMemberExpression(m) = callee else {
                 return None;
@@ -2347,11 +2348,18 @@ impl<'a> Run<'_, 'a> {
         let Some(exact) = keys.first().cloned() else {
             return;
         };
-        let site = self.line_of(frame.file, start);
+        let site = self.line_of(frame.file, c.span.start);
+        // As written, on one line, so a person can point at an argument (design: Teaching Flowmap).
+        let file = self.ws.files.at(frame.file);
+        let text = |span: Span| crate::unknown::one_line(file.source(span));
+        let args = c.arguments.iter().map(|a| text(a.span())).collect();
+        let callee = text(callee.span());
         self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
             site,
             box_id: frame.box_id.clone(),
             keys,
+            callee,
+            args,
         });
     }
 
@@ -3349,7 +3357,7 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
         }
-        self.note_unknown(frame, &c.callee, &receiver, c.span.start);
+        self.note_unknown(frame, c, &receiver);
         let args = self.eval_args(frame, &c.arguments);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();

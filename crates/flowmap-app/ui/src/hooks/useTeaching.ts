@@ -1,0 +1,142 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { sinceOf, type Since } from "../model/since";
+import type { Key, Preview, UnknownCall, View } from "../types";
+
+/** What teaching needs from the backend. */
+export interface TeachApi {
+  readonly unknownCalls: () => Promise<UnknownCall[]>;
+  readonly previewEntry: (toml: string, site: string, origin: Key, open: readonly string[]) => Promise<Preview>;
+  readonly saveEntry: (toml: string, site: string) => Promise<null>;
+}
+
+export interface Teaching {
+  /** The use case's calls Flowmap cannot see into, once read. */
+  readonly unknown: readonly UnknownCall[] | null;
+  /** The call being taught, if one is. */
+  readonly teaching: UnknownCall | null;
+  readonly start: (call: UnknownCall) => void;
+  readonly stop: () => Promise<void>;
+  /** Whether the canvas shows a preview rather than the analysis. */
+  readonly previewing: boolean;
+  /** The preview's marks against the diagram without the entry. */
+  readonly since: Since | null;
+  readonly preview: (toml: string) => Promise<Preview | string>;
+  readonly back: () => Promise<void>;
+  /** Lets the preview go without redrawing: a re-analysis has put the diagram back already. */
+  readonly drop: () => void;
+  readonly save: (toml: string) => Promise<string | null>;
+}
+
+/** What the preview is marked against, in the words a line's tooltip uses. */
+const WITHOUT = { short: "without the entry", title: "The diagram before this entry" };
+
+/**
+ * Teaching Flowmap a call (design: Teaching Flowmap): the preview takes the canvas, marked
+ * as Compare marks a commit, and Back puts the diagram back. A save re-runs the analysis,
+ * whose update redraws, so the preview is simply let go.
+ */
+export function useTeaching(
+  api: TeachApi,
+  {
+    view,
+    open,
+    show,
+    enabled,
+    scope,
+  }: {
+    view: View | null;
+    open: readonly string[];
+    show: (v: View, o: readonly string[]) => Promise<void>;
+    enabled: boolean;
+    /** The use case on screen: another one lets go of the call and its preview. */
+    scope: string;
+  },
+): Teaching {
+  const [unknown, setUnknown] = useState<readonly UnknownCall[] | null>(null);
+  const [teaching, setTeaching] = useState<UnknownCall | null>(null);
+  const [shown, setShown] = useState<{ since: Since; before: { view: View; open: readonly string[] } } | null>(null);
+  const previewing = shown !== null;
+  const latest = useRef({ view, open, shown });
+  latest.current = { view, open, shown };
+
+  useEffect(() => {
+    setTeaching(null);
+    setShown(null);
+  }, [scope]);
+
+  useEffect(() => {
+    if (!enabled || !view) {
+      setUnknown(null);
+      return;
+    }
+    if (latest.current.shown) return;
+    let live = true;
+    api.unknownCalls().then(
+      (u) => {
+        if (live) setUnknown(u);
+      },
+      () => {
+        if (live) setUnknown(null);
+      },
+    );
+    return (): void => {
+      live = false;
+    };
+  }, [api, view, enabled]);
+
+  const back = useCallback(async (): Promise<void> => {
+    const s = latest.current.shown;
+    if (!s) return;
+    setShown(null);
+    await show(s.before.view, s.before.open);
+  }, [show]);
+
+  const preview = useCallback(
+    async (toml: string): Promise<Preview | string> => {
+      if (!teaching) return "Pick a call to teach first.";
+      const origin = teaching.keys.at(0);
+      if (!origin) return "This call has no name Flowmap can look up.";
+      const { view: v, open: o, shown: s } = latest.current;
+      const before = s?.before ?? (v ? { view: v, open: o } : null);
+      if (!before) return "Nothing is analyzed.";
+      try {
+        const p = await api.previewEntry(toml, teaching.site, origin, before.open);
+        await show(p.view, before.open);
+        setShown({ since: sinceOf(WITHOUT, p.comparison), before });
+        return p;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [api, show, teaching],
+  );
+
+  const save = useCallback(
+    async (toml: string): Promise<string | null> => {
+      if (!teaching) return "Pick a call to teach first.";
+      try {
+        await api.saveEntry(toml, teaching.site);
+        setShown(null);
+        setTeaching(null);
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [api, teaching],
+  );
+
+  const drop = useCallback((): void => {
+    setShown(null);
+  }, []);
+
+  const start = useCallback((call: UnknownCall): void => {
+    setTeaching(call);
+  }, []);
+  const stop = useCallback(async (): Promise<void> => {
+    setTeaching(null);
+    await back();
+  }, [back]);
+
+  return { unknown, teaching, start, stop, previewing, since: shown?.since ?? null, preview, back, drop, save };
+}

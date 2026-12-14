@@ -8,6 +8,7 @@ mod commands;
 mod editor;
 mod project;
 mod store;
+mod teach;
 mod updates;
 
 use flowmap_core::diagnostics::Diagnostics;
@@ -53,6 +54,8 @@ struct App {
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The system view, until a file in the project or its use cases change.
     system: Mutex<Option<View>>,
+    /// Each use case's unknown calls, by id, kept as the system view is (design: Teaching Flowmap).
+    across: Mutex<Option<UnknownLists>>,
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
@@ -85,6 +88,9 @@ impl App {
         p.as_ref().map(|p| p.root.to_string_lossy().into_owned())
     }
 }
+
+/// Each use case's id and its unknown calls (design: Teaching Flowmap).
+type UnknownLists = Vec<(String, Vec<flowmap_core::unknown::UnknownCall>)>;
 
 /// What one analysis needs, read from the project.
 struct Job {
@@ -138,6 +144,7 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
     *lock(&state.system) = None;
+    *lock(&state.across) = None;
     *lock(&state.earlier) = None;
     match Project::open(root) {
         Ok(p) => {
@@ -292,6 +299,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             if !changes.is_empty() || reread {
                 // Any change can change any use case: the system view is made again.
                 *lock(&app.state::<App>().system) = None;
+                *lock(&app.state::<App>().across) = None;
                 reanalyze(&app, &changes);
             }
         }
@@ -563,6 +571,11 @@ pub fn run() -> tauri::Result<()> {
             commands::reveal,
             commands::commits,
             commands::compare,
+            commands::unknown_calls,
+            commands::entry_toml,
+            commands::preview_entry,
+            commands::key_reach,
+            commands::save_entry,
             commands::code_places,
             commands::open_code,
             commands::editors,
@@ -600,6 +613,11 @@ mod bindings {
             flowmap_core::compare::BoxChange::decl(&cfg),
             flowmap_core::compare::ExchangeChange::decl(&cfg),
             flowmap_core::compare::Comparison::decl(&cfg),
+            flowmap_core::unknown::Key::decl(&cfg),
+            flowmap_core::unknown::UnknownCall::decl(&cfg),
+            flowmap_core::catalog::Teach::decl(&cfg),
+            teach::Preview::decl(&cfg),
+            teach::Reach::decl(&cfg),
             flowmap_core::history::Commit::decl(&cfg),
             CodeTarget::decl(&cfg),
             EditorChoice::decl(&cfg),

@@ -1,0 +1,163 @@
+// @vitest-environment jsdom
+import { act, renderHook, waitFor, type RenderHookResult } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { box, comparison, view } from "../model/test-data";
+import type { Preview, UnknownCall, View } from "../types";
+import { useTeaching, type TeachApi, type Teaching } from "./useTeaching";
+
+const call: UnknownCall = {
+  site: "stage.ts:18",
+  box_id: "f",
+  keys: [{ module: "openai", function: "OpenAI.responses.create" }],
+  callee: "client.responses.create",
+  args: ["req"],
+};
+const before = view({ boxes: [box("f")] });
+const after = view({ boxes: [box("f"), box("actor:OpenAI", { kind: "actor", label: "OpenAI" })] });
+const preview: Preview = {
+  view: after,
+  comparison: comparison({ boxes: [{ id: "actor:OpenAI", label: "OpenAI", kind: "actor", change: "added", parent: null }] }),
+  covers_origin: true,
+  matched_here: 1,
+  gaps_before: 0,
+  gaps_after: 0,
+};
+
+function api(over: Partial<TeachApi> = {}): TeachApi {
+  return {
+    unknownCalls: vi.fn(() => Promise.resolve([call])),
+    previewEntry: vi.fn(() => Promise.resolve(preview)),
+    saveEntry: vi.fn(() => Promise.resolve(null)),
+    ...over,
+  };
+}
+
+function setup(a: TeachApi): {
+  show: ReturnType<typeof vi.fn>;
+  hook: RenderHookResult<Teaching, { v: View; scope: string }>;
+} {
+  const show = vi.fn((_v: View, _o: readonly string[]) => Promise.resolve());
+  const hook = renderHook(({ v, scope }) => useTeaching(a, { view: v, open: ["f"], show, enabled: true, scope }), {
+    initialProps: { v: before, scope: "case-a" },
+  });
+  return { show, hook };
+}
+
+describe("useTeaching", () => {
+  it("reads the calls Flowmap cannot see into for the view on screen", async () => {
+    const a = api();
+    const { hook } = setup(a);
+    await waitFor(() => {
+      expect(hook.result.current.unknown).toEqual([call]);
+    });
+  });
+
+  it("shows the preview with its marks, and Back puts the diagram back", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let got: Preview | string = "";
+    await act(async () => {
+      got = await hook.result.current.preview("[[ignore]]");
+    });
+    expect(got).toBe(preview);
+    expect(a.previewEntry).toHaveBeenCalledWith("[[ignore]]", "stage.ts:18", call.keys[0], ["f"]);
+    expect(show).toHaveBeenLastCalledWith(after, ["f"]);
+    expect(hook.result.current.since?.boxes.get("actor:OpenAI")).toBe("added");
+    expect(hook.result.current.previewing).toBe(true);
+    hook.rerender({ v: after, scope: "case-a" });
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    expect(show).toHaveBeenLastCalledWith(before, ["f"]);
+    expect(hook.result.current.since).toBeNull();
+  });
+
+  it("does not read the calls again while a preview is on screen", async () => {
+    const a = api();
+    const { hook } = setup(a);
+    await waitFor(() => {
+      expect(a.unknownCalls).toHaveBeenCalledTimes(1);
+    });
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    hook.rerender({ v: after, scope: "case-a" });
+    expect(a.unknownCalls).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves, then leaves the redraw to the update the save starts", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    show.mockClear();
+    let saved: string | null = "x";
+    await act(async () => {
+      saved = await hook.result.current.save("[[ignore]]");
+    });
+    expect(saved).toBeNull();
+    expect(a.saveEntry).toHaveBeenCalledWith("[[ignore]]", "stage.ts:18");
+    expect(show).not.toHaveBeenCalled();
+    expect(hook.result.current.teaching).toBeNull();
+    expect(hook.result.current.previewing).toBe(false);
+  });
+
+  it("lets go of the call and the preview when another use case opens, without redrawing", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    show.mockClear();
+    hook.rerender({ v: before, scope: "case-b" });
+    expect(hook.result.current.teaching).toBeNull();
+    expect(hook.result.current.previewing).toBe(false);
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it("lets the preview go without redrawing when a re-analysis replaces the diagram", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    show.mockClear();
+    act(() => {
+      hook.result.current.drop();
+    });
+    expect(hook.result.current.previewing).toBe(false);
+    expect(hook.result.current.teaching).toBe(call);
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it("gives back why a preview or a save failed", async () => {
+    const a = api({
+      previewEntry: vi.fn(() => Promise.reject(new Error("write exactly one entry, not 0"))),
+      saveEntry: vi.fn(() => Promise.reject(new Error("catalog.toml: bad"))),
+    });
+    const { hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      expect(await hook.result.current.preview("")).toBe("Error: write exactly one entry, not 0");
+      expect(await hook.result.current.save("")).toBe("Error: catalog.toml: bad");
+    });
+  });
+});

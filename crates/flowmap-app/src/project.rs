@@ -113,16 +113,7 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
 /// The new table goes after what is there, so the person's comments and order stay; the
 /// file is written through a temporary file and a rename. `.flowmap` may not be a link.
 pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), ProjectError> {
-    let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
-    let dir = root.join(".flowmap");
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            return Err(ProjectError::Config(".flowmap: must be a plain folder".into()));
-        }
-        #[expect(clippy::create_dir, reason = "only .flowmap itself: the project root exists, and nothing above it is made")]
-        Err(_) => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
-    }
+    let root = settings_root(root)?;
     let path = root.join(CONFIG);
     let mut text = read_config(&path)?.unwrap_or_default();
     if text.is_empty() {
@@ -141,6 +132,41 @@ pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), 
     // What is written must still read back.
     toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
     crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CONFIG}: {e}")))
+}
+
+/// The project root, canonical, with a plain `.flowmap/` folder in it, made if missing.
+fn settings_root(root: &Path) -> Result<PathBuf, ProjectError> {
+    let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
+    let dir = root.join(".flowmap");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(ProjectError::Config(".flowmap: must be a plain folder".into()));
+        }
+        #[expect(clippy::create_dir, reason = "only .flowmap itself: the project root exists, and nothing above it is made")]
+        Err(_) => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
+    }
+    Ok(root)
+}
+
+/// Adds a taught entry to `catalog.toml` (design: Teaching Flowmap), creating `.flowmap/`
+/// and the file if needed. As with use cases, the entry goes after what is there, and the
+/// whole file must still read as a catalog before it is written.
+pub(crate) fn append_catalog(root: &Path, entry: &str) -> Result<(), ProjectError> {
+    let root = settings_root(root)?;
+    let path = root.join(CATALOG);
+    let mut text = read_config(&path)?.unwrap_or_default();
+    if text.is_empty() {
+        write!(text, "version = {FORMAT}\n\n")?;
+    } else {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    text.push_str(entry);
+    Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
+    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CATALOG}: {e}")))
 }
 
 /// Reads `names.toml`: an optional `version`, then a table of names per use case.
@@ -336,6 +362,29 @@ mod tests {
         // A name the trace cannot hold is refused when read.
         std::fs::write(dir.join(NAMES), "[save]\n\"a#f=x\" = \"two words\"\n").unwrap();
         assert!(matches!(Project::open(&dir), Err(ProjectError::Config(_))));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_taught_entry_is_appended_to_the_catalog_and_read() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let entry = "# Taught at app.ts:3\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n";
+        append_catalog(&dir, entry).unwrap();
+        // The person's own text stays as it was, and the next entry goes after it.
+        std::fs::write(dir.join(CATALOG), format!("# ours\n{}", std::fs::read_to_string(dir.join(CATALOG)).unwrap())).unwrap();
+        let more = "# Taught at app.ts:9\n[[fluent]]\nmodule = \"m\"\nfunction = \"A.b\"\n";
+        append_catalog(&dir, more).unwrap();
+        let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        assert!(text.starts_with("version = 1\n") || text.starts_with("# ours\n"), "{text}");
+        assert!(text.contains("# ours\n"), "{text}");
+        assert!(text.ends_with(more), "{text}");
+        let p = Project::open(&dir).unwrap();
+        assert!(p.catalog.ignored("clsx", "default"));
+        assert!(p.catalog.fluent("m", "A.b"));
+        // An entry that would not read back is not written.
+        append_catalog(&dir, "[[sink]]\nmodule = \"x\"\n").unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CATALOG)).unwrap(), text);
         drop(std::fs::remove_dir_all(dir));
     }
 
