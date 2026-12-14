@@ -34,7 +34,7 @@ pub(crate) const FORMAT: i64 = 1;
 /// site = "components/ImageExportDialog.tsx:438"
 /// ```
 /// Unknown keys are refused by the flattened entry.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct UseCase {
     #[serde(default)]
     pub title: Option<String>,
@@ -177,7 +177,18 @@ fn write_names(names: &BTreeMap<String, Names>) -> Result<String, std::fmt::Erro
     Ok(out)
 }
 
+/// Whether `path` is one of the project's settings files: a `.toml` file directly in
+/// `<root>/.flowmap/`. Editing one re-reads the project (design: Teaching Flowmap).
+pub(crate) fn is_config(root: &Path, path: &Path) -> bool {
+    path.parent() == Some(root.join(".flowmap").as_path()) && path.extension().is_some_and(|e| e == "toml")
+}
+
 impl Project {
+    /// Whether `other`, the same project read again, has the same use cases, catalog and names.
+    pub(crate) fn same_settings(&self, other: &Self) -> bool {
+        self.cases == other.cases && self.catalog == other.catalog && self.names == other.names
+    }
+
     pub(crate) fn open(root: &Path) -> Result<Self, ProjectError> {
         let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
         let config = root.join(CONFIG);
@@ -325,6 +336,29 @@ mod tests {
         // A name the trace cannot hold is refused when read.
         std::fs::write(dir.join(NAMES), "[save]\n\"a#f=x\" = \"two words\"\n").unwrap();
         assert!(matches!(Project::open(&dir), Err(ProjectError::Config(_))));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn config_files_are_the_toml_files_directly_in_flowmap() {
+        let root = Path::new("/p");
+        assert!(is_config(root, Path::new("/p/.flowmap/catalog.toml")));
+        assert!(is_config(root, Path::new("/p/.flowmap/use-cases.toml")));
+        assert!(!is_config(root, Path::new("/p/.flowmap/.catalog.toml.flowmap-7")), "the temp file of an atomic write");
+        assert!(!is_config(root, Path::new("/p/.flowmap/notes.md")));
+        assert!(!is_config(root, Path::new("/p/.flowmap/sub/catalog.toml")));
+        assert!(!is_config(root, Path::new("/p/src/catalog.toml")));
+        assert!(!is_config(root, Path::new("/q/.flowmap/catalog.toml")));
+    }
+
+    #[test]
+    fn a_reread_project_says_whether_its_settings_changed() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, p) = project(case);
+        let p = p.unwrap();
+        assert!(p.same_settings(&Project::open(&dir).unwrap()));
+        std::fs::write(dir.join(CATALOG), "[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n").unwrap();
+        assert!(!p.same_settings(&Project::open(&dir).unwrap()));
         drop(std::fs::remove_dir_all(dir));
     }
 

@@ -1,0 +1,55 @@
+//! Calls that leave the workspace and that no catalog entry covers (design: Teaching Flowmap).
+
+use flowmap_core::catalog::Catalog;
+use flowmap_core::unknown::{Key, group};
+use flowmap_core::{Entry, Level, Options, Tier, analyze_model};
+use std::path::PathBuf;
+
+fn key(module: &str, function: &str) -> Key {
+    Key { module: module.into(), function: function.into() }
+}
+
+#[test]
+fn outside_calls_no_entry_covers_are_listed_with_their_keys() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+    let entry = Entry::load(&dir.join("use-case.json")).unwrap();
+    let mut opts = Options::new(Tier::One, Level::Function);
+    let project = Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap();
+    opts.catalog = Catalog::builtin().with(project);
+    let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let rows: Vec<String> = model
+        .unknown_calls()
+        .iter()
+        .map(|u| {
+            let keys: Vec<String> = u.keys.iter().map(|k| format!("{} {}", k.module, k.function)).collect();
+            format!("{} | {} | {}", u.site, u.box_id, keys.join(", "))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "stage.ts:18 | stage.ts#SummaryStage.handle | openai OpenAI.responses.create, openai OpenAI.responses.*, openai OpenAI.*.*",
+            "stage.ts:19 | stage.ts#SummaryStage.handle | lodash-es kebabCase",
+            "stage.ts:20 | stage.ts#SummaryStage.handle | mime-types lookup",
+        ],
+        "{rows:#?}"
+    );
+
+    // Across use cases, a call is one row per exact key, and each candidate key says how
+    // many call sites an entry with it would match.
+    let groups = group(&[&model, &model]);
+    let openai = groups.iter().find(|g| g.key == key("openai", "OpenAI.responses.create")).unwrap();
+    assert_eq!(openai.sites, ["stage.ts:18"]);
+    assert_eq!(openai.use_cases, 2);
+    let counts: Vec<(String, usize)> = openai.keys.iter().map(|(k, n)| (k.function.clone(), *n)).collect();
+    assert_eq!(counts, [("OpenAI.responses.create".into(), 1), ("OpenAI.responses.*".into(), 1), ("OpenAI.*.*".into(), 1)]);
+}
+
+#[test]
+fn a_dismissed_call_is_listed_without_its_entry() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+    let entry = Entry::load(&dir.join("use-case.json")).unwrap();
+    let model = analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let keys: Vec<Key> = model.unknown_calls().iter().map(|u| u.keys[0].clone()).collect();
+    assert!(keys.contains(&key("slugify-lite", "slugify")), "{keys:?}");
+}

@@ -13,6 +13,7 @@ pub mod suggest;
 pub mod system;
 pub mod trace;
 pub mod tsgo;
+pub mod unknown;
 pub mod view;
 mod workspace;
 pub use workspace::Sources;

@@ -102,7 +102,7 @@ struct Analysis {
     tier: u8,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Clone, Serialize, ts_rs::TS)]
 struct Opened {
     name: String,
     cases: Vec<UseCaseSummary>,
@@ -244,18 +244,23 @@ struct Updated {
 }
 
 /// Watches the project at `root` and re-analyzes the use case on screen when a source file
-/// changes, once the changes have been quiet for a moment. Each folder is watched on its
+/// or one of its `.flowmap/*.toml` settings changes, once the changes have been quiet for a moment. Each folder is watched on its
 /// own, skipping dependencies and build output: a recursive watch on Linux would take one
 /// inotify watch per folder of `node_modules` (11,000 on excalidraw, against 150).
 fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
     use notify::Watcher;
     let (tx, rx) = std::sync::mpsc::channel::<notify::Event>();
-    let (dirs, ignores) = folders(root);
-    let ignores = std::sync::Arc::new(ignores);
+    let (mut dirs, ignores) = folders(root);
+    // Settings live in a hidden folder, which `folders` skips (design: Teaching Flowmap).
+    let settings = root.join(".flowmap");
+    if std::fs::symlink_metadata(&settings).is_ok_and(|m| m.is_dir()) {
+        dirs.push(settings);
+    }
     let kept = ignores;
+    let at = root.to_path_buf();
     let handler = move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
-            && ev.paths.iter().any(|p| watched(p) && !ignored(&kept, p))
+            && ev.paths.iter().any(|p| (watched(p) && !ignored(&kept, p)) || project::is_config(&at, p))
         {
             drop(tx.send(ev));
         }
@@ -275,14 +280,16 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
     // Replacing the watcher drops the old one, whose channel then closes its thread.
     *lock(&state.watcher) = Some(watcher);
     let app = app.clone();
+    let root = root.to_path_buf();
     std::thread::spawn(move || {
         while let Ok(first) = rx.recv() {
             let mut changes = FileChanges::default();
-            note(&app, &mut changes, first);
+            let mut settings = note(&app, &root, &mut changes, first);
             while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(300)) {
-                note(&app, &mut changes, ev);
+                settings |= note(&app, &root, &mut changes, ev);
             }
-            if !changes.is_empty() {
+            let reread = settings && reread(&app, &root);
+            if !changes.is_empty() || reread {
                 // Any change can change any use case: the system view is made again.
                 *lock(&app.state::<App>().system) = None;
                 reanalyze(&app, &changes);
@@ -337,14 +344,22 @@ fn ignored(ignores: &[ignore::gitignore::Gitignore], p: &std::path::Path) -> boo
 
 /// Adds a watcher event's source files to `changes`, as the compiler names them: real
 /// paths, without symlinks in the folders above. A new folder is watched too, and the
-/// source files already in it count as created.
-fn note(app: &AppHandle, changes: &mut FileChanges, ev: notify::Event) {
+/// source files already in it count as created. True when the event touches the
+/// project's settings, including a `.flowmap/` folder made while the project is open.
+fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: notify::Event) -> bool {
     use notify::{EventKind, Watcher};
+    let mut settings = ev.paths.iter().any(|p| project::is_config(root, p));
     let mut paths = Vec::new();
     for p in ev.paths {
         let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
         let skipped = p.file_name().and_then(|n| n.to_str()).is_none_or(flowmap_core::tsgo::skipped_dir);
-        if is_dir && matches!(ev.kind, EventKind::Create(_)) && !skipped {
+        if is_dir && matches!(ev.kind, EventKind::Create(_)) && p == root.join(".flowmap") {
+            if let Some(w) = lock(&app.state::<App>().watcher).as_mut() {
+                drop(w.watch(&p, notify::RecursiveMode::NonRecursive));
+            }
+            // What was written before the watch began.
+            settings |= std::fs::read_dir(&p).into_iter().flatten().flatten().any(|f| project::is_config(root, &f.path()));
+        } else if is_dir && matches!(ev.kind, EventKind::Create(_)) && !skipped {
             let dirs = folders(&p).0;
             let state = app.state::<App>();
             let mut guard = lock(&state.watcher);
@@ -381,6 +396,32 @@ fn note(app: &AppHandle, changes: &mut FileChanges, ev: notify::Event) {
             list.push(real);
         }
     }
+    settings
+}
+
+/// Reads the project's settings again after a `.flowmap/*.toml` file changed. True when
+/// they differ from those in use, which are then replaced and the webview told. A file
+/// that does not read keeps the settings in use, and the webview is told why.
+fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
+    let state = app.state::<App>();
+    let fresh = match Project::open(root) {
+        Ok(p) => p,
+        Err(e) => {
+            let problem = Some(format!("{e}; still using the settings read before"));
+            drop(app.emit("flowmap://updated", Updated { tier: 0, millis: 0, problem, diagnostics: None, stale: false }));
+            return false;
+        }
+    };
+    let mut guard = lock(&state.project);
+    if guard.as_ref().is_some_and(|p| p.same_settings(&fresh)) {
+        return false;
+    }
+    let last_case = lock(&state.case).clone().filter(|c| fresh.cases.contains_key(c));
+    let opened = Opened { name: fresh.name.clone(), cases: fresh.summaries(), problem: None, last_case };
+    *guard = Some(fresh);
+    drop(guard);
+    drop(app.emit("flowmap://project", opened));
+    true
 }
 
 fn reanalyze(app: &AppHandle, changes: &FileChanges) {

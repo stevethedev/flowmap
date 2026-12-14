@@ -1,0 +1,4 @@
+# The team said slugify has no effect that matters: it is not listed again.
+[[ignore]]
+module = "slugify-lite"
+function = "slugify"

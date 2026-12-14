@@ -221,6 +221,17 @@ function Workspace(): React.JSX.Element {
     };
   }, [show, pulse, say, fail]);
 
+  // Settings edited on disk: the use cases may differ. The diagram follows in the re-run's
+  // update (design: Teaching Flowmap).
+  useEffect(() => {
+    const off = backend.onProject(setProject);
+    return (): void => {
+      void off.then((f) => {
+        f();
+      });
+    };
+  }, []);
+
   const toggle = useCallback(
     async (id: string, opening: boolean) => {
       // In the system view a use case opens as its own diagram.

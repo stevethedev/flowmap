@@ -68,6 +68,15 @@ pub struct Handler {
     pub params: Vec<String>,
 }
 
+/// A call the team says has no effect that matters, such as a pure helper: it is not
+/// listed among the calls no entry covers (design: Teaching Flowmap).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Ignore {
+    pub module: String,
+    pub function: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Mutators {
@@ -92,6 +101,8 @@ pub struct Catalog {
     pub fluent: Vec<Fluent>,
     #[serde(default)]
     pub handler: Vec<Handler>,
+    #[serde(default)]
+    pub ignore: Vec<Ignore>,
 }
 
 impl Catalog {
@@ -135,6 +146,7 @@ impl Catalog {
         self.callback.extend(more.callback);
         self.fluent.extend(more.fluent);
         self.handler.extend(more.handler);
+        self.ignore.extend(more.ignore);
         self
     }
 
@@ -173,6 +185,12 @@ impl Catalog {
     #[must_use]
     pub fn handler(&self, module: &str, function: &str) -> Option<&Handler> {
         self.handler.iter().find(|h| module_is(&h.module, module) && matches(&h.function, function))
+    }
+
+    /// Whether the catalog dismisses `module`'s `function`: an `[[ignore]]` entry matches it.
+    #[must_use]
+    pub fn ignored(&self, module: &str, function: &str) -> bool {
+        self.ignore.iter().any(|i| module_is(&i.module, module) && matches(&i.function, function))
     }
 
     #[must_use]

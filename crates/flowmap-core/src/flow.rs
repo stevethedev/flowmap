@@ -409,6 +409,8 @@ struct Run<'w, 'a> {
     called: BTreeSet<D>,
     /// `(box, kind and detail)`.
     gaps: BTreeSet<(String, String)>,
+    /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
+    unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
     data: Arena<Datum>,
     intern: HashMap<Origin, D>,
     closures: Arena<Closure<'a>>,
@@ -582,6 +584,7 @@ fn setup<'w, 'a>(
         wanted,
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
+        unknown: BTreeMap::new(),
         data: Arena::new(),
         intern: HashMap::new(),
         closures: Arena::new(),
@@ -799,6 +802,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         code,
         called: r.called,
         gaps: r.gaps,
+        unknown: r.unknown.into_values().collect(),
         data: r.data,
         exchanges: r.exchanges,
         actors: r.actors,
@@ -2317,6 +2321,40 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    /// Lists a call to an outside package that no catalog entry covers, unless the catalog
+    /// dismisses it. Globals, workspace modules and methods of the code's own values are not
+    /// listed (design: Teaching Flowmap).
+    fn note_unknown(&mut self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>, start: u32) {
+        let typed = || {
+            let Expression::StaticMemberExpression(m) = callee else {
+                return None;
+            };
+            let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
+            Some((module, format!("{ty}.{}", m.property.name)))
+        };
+        let Some((module, function)) = self.boundary_name(frame, callee).or_else(typed) else {
+            return;
+        };
+        let outside = !module.is_empty()
+            && module != "globalThis"
+            && !module.starts_with('.')
+            && !module.starts_with('/')
+            && self.ws.resolve_module(frame.file, &module).is_none();
+        if !outside || self.ws.catalog.ignored(&module, &function) {
+            return;
+        }
+        let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
+        let Some(exact) = keys.first().cloned() else {
+            return;
+        };
+        let site = self.line_of(frame.file, start);
+        self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
+            site,
+            box_id: frame.box_id.clone(),
+            keys,
+        });
+    }
+
     /// The actor the catalog says answers `callee` (Rule 6.7).
     fn answering_actor(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
         let (module, function) = self.boundary_name(frame, callee)?;
@@ -3311,6 +3349,7 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
         }
+        self.note_unknown(frame, &c.callee, &receiver, c.span.start);
         let args = self.eval_args(frame, &c.arguments);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
@@ -3657,6 +3696,7 @@ impl<'a> Run<'_, 'a> {
 pub struct Model {
     called: BTreeSet<D>,
     gaps: BTreeSet<(String, String)>,
+    unknown: Vec<crate::unknown::UnknownCall>,
     data: Arena<Datum>,
     exchanges: Vec<Exchange>,
     actors: Vec<String>,
@@ -3764,6 +3804,12 @@ pub struct Touch {
 }
 
 impl Model {
+    /// Calls out of the workspace that no catalog entry covers, by site (design: Teaching Flowmap).
+    #[must_use]
+    pub fn unknown_calls(&self) -> &[crate::unknown::UnknownCall] {
+        &self.unknown
+    }
+
     /// Where box `id` is written, `rel:line` relative to the source folder: a function
     /// where it starts, a store where its name is first written, a file at its top. A
     /// closed folder or an actor has none.

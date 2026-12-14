@@ -74,6 +74,11 @@ export const backend = {
     };
     return invoke<null>("install_update", { version, progress });
   },
+  /** Called when a `.flowmap/*.toml` file changed and the project's settings were read again. */
+  onProject: (f: (p: Opened) => void): Promise<UnlistenFn> =>
+    listen<Opened>("flowmap://project", (e) => {
+      f(e.payload);
+    }),
   /** Called after the backend re-analyzed a source change. */
   onUpdated: (f: (u: Updated) => void): Promise<UnlistenFn> =>
     listen<Updated>("flowmap://updated", (e) => {
