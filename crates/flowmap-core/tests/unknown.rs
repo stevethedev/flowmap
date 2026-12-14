@@ -96,3 +96,32 @@ fn a_call_an_entry_point_names_is_known_not_listed() {
     assert!(!sites.contains(&"stage.ts:19"), "{sites:?}");
     assert!(sites.contains(&"stage.ts:18"), "{sites:?}");
 }
+
+/// A call through a workspace interface that nothing in the code implements runs nothing:
+/// it is listed as unknown, named by package and type as the catalog names it, until an
+/// entry covers it (design: Teaching Flowmap).
+#[test]
+fn calls_through_a_workspace_interface_with_no_implementation_are_listed() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/crm-delivery");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let plain = analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let rows: Vec<String> = plain
+        .unknown_calls()
+        .iter()
+        .map(|u| {
+            let keys: Vec<String> = u.keys.iter().map(|k| format!("{} {}", k.module, k.function)).collect();
+            format!("{} | {} | {} | {}", u.site, u.box_id, u.callee, keys.join(", "))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        ["packages/crm/src/index.ts:16 | packages/crm/src/index.ts#CreateDealCommand.invoke | providers.hubspot.createDeal | \
+             @acme/crm Providers.hubspot.createDeal, @acme/crm Providers.hubspot.*, @acme/crm Providers.*.*"],
+        "{rows:#?}"
+    );
+    // The project's entry covers it, so it is no longer unknown.
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let taught = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    assert!(taught.unknown_calls().is_empty(), "{:?}", taught.unknown_calls());
+}

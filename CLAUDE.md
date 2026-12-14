@@ -231,7 +231,9 @@ npm run changeset                                # a changelog note for a change
    catalog entry covers where it gives up on them (Rule 1.6), not as gaps: `Model::unknown_calls()` (site, box, candidate
    keys narrowest first: `OpenAI.responses.create`, `OpenAI.responses.*`, `OpenAI.*.*`), `unknown::group` across use
    cases (sites, use cases, calls each key matches), CLI `flowmap unknown <src> --entry …`. `[[ignore]]` catalog entries
-   dismiss a call. Globals, workspace modules and methods of the code's own values are not listed. `import * as x` is now
+   dismiss a call. Globals, workspace modules and methods of the code's own values are not listed, except a method a
+   workspace interface declares that nothing runs, named by package and type (`@acme/crm` `Providers.hubspot.createDeal`,
+   `Workspace::declares_method`; Rule 1.20, tests/unknown.rs on actors/crm-delivery). `import * as x` is now
    recorded as an import (`name = "*"`, as `require` was). Fixture fixtures/unknown/project (`use-case.json`),
    tests/unknown.rs. The app watches `.flowmap/` and reads the project again when a `*.toml` there changes
    (`project::is_config`, `Project::same_settings`): only a real change replaces the settings, sends `flowmap://project`

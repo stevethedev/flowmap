@@ -2348,9 +2348,11 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// Lists a call to an outside package that no catalog entry covers, unless the catalog
-    /// dismisses it. Globals, workspace modules and methods of the code's own values are not
-    /// listed (design: Teaching Flowmap).
+    /// Lists a call that no catalog entry covers and nothing in the code runs, unless the
+    /// catalog dismisses it: a call to an outside package, or a method of a value typed by a
+    /// workspace interface that nothing implements (`providers.hubspot.createDeal`, named by
+    /// package and type as the catalog names it). Globals, workspace functions and methods of
+    /// the code's own values are not listed (design: Teaching Flowmap).
     fn note_unknown(&mut self, frame: &Frame, c: &CallExpression<'_>, receiver: &BTreeSet<D>, handed: &[Val]) {
         let callee = &c.callee;
         let typed = || {
@@ -2363,12 +2365,26 @@ impl<'a> Run<'_, 'a> {
         let Some((module, function)) = self.boundary_name(frame, callee).or_else(typed) else {
             return;
         };
-        let outside = !module.is_empty()
-            && module != "globalThis"
-            && !module.starts_with('.')
-            && !module.starts_with('/')
-            && self.ws.resolve_module(frame.file, &module).is_none();
-        if !outside {
+        // Named by a value's type, not by an import: the call's root is no imported name.
+        let mut root = callee.without_parentheses();
+        loop {
+            root = match root {
+                Expression::StaticMemberExpression(m) => m.object.without_parentheses(),
+                Expression::PrivateFieldExpression(p) => p.object.without_parentheses(),
+                Expression::ComputedMemberExpression(m) => m.object.without_parentheses(),
+                Expression::CallExpression(c) => c.callee.without_parentheses(),
+                _ => break,
+            };
+        }
+        let by_type = !matches!(root, Expression::Identifier(id) if self.ws.files.at(frame.file).imports.contains_key(id.name.as_str()));
+        let package = !module.is_empty() && module != "globalThis" && !module.starts_with('.') && !module.starts_with('/');
+        // A workspace type's method reaches here only when the walk found nothing to run.
+        let listed = package
+            && match self.ws.resolve_module(frame.file, &module) {
+                None => true,
+                Some(_) => by_type && self.ws.declares_method(&module, &function),
+            };
+        if !listed {
             return;
         }
         if let Some(entry) = self.ws.catalog.ignore_entry(&module, &function).cloned() {

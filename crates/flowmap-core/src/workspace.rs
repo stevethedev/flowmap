@@ -499,6 +499,81 @@ impl<'a> Workspace<'a> {
         Some((file, name.to_owned()))
     }
 
+    /// Whether `function`, a call named by a workspace type (`Providers.hubspot.createDeal`), is
+    /// a method a workspace interface declares: the first name a class or interface of
+    /// package `module`, each middle name a field followed by its written type, the last a
+    /// method signature of the interface reached (design: Teaching Flowmap). Methods of values
+    /// that are not workspace interfaces (`name.localeCompare`, a schema's `parse`) are not.
+    pub(crate) fn declares_method(&self, module: &str, function: &str) -> bool {
+        let names: Vec<&str> = function.split('.').collect();
+        let [first, fields @ .., method] = names.as_slice() else {
+            return false;
+        };
+        let starts = (0..self.files.len()).filter(|&i| {
+            let f = self.files.at(i);
+            (f.classes.contains_key(*first) || f.types.contains_key(*first)) && self.package_of(i).as_deref() == Some(module)
+        });
+        starts.into_iter().any(|i| {
+            let mut at = Some((i, (*first).to_owned()));
+            for field in fields {
+                at = at.and_then(|(f, t)| self.field_type(f, &t, field));
+            }
+            at.is_some_and(|(f, t)| self.interface_method(f, &t, method))
+        })
+    }
+
+    /// The type a field of class or interface `ty` (declared in `file`) is written with, where
+    /// that type is declared.
+    fn field_type(&self, file: usize, ty: &str, field: &str) -> Option<(usize, String)> {
+        let f = self.files.at(file);
+        let written = match (f.classes.get(ty), f.types.get(ty)) {
+            (Some(c), _) => c.field_types.get(field).cloned(),
+            (None, Some(TypeDef::Interface(body))) => body.body.iter().find_map(|m| match m {
+                oxc_ast::ast::TSSignature::TSPropertySignature(p) if key_name(&p.key).as_deref() == Some(field) => {
+                    match &p.type_annotation.as_ref()?.type_annotation {
+                        TSType::TSTypeReference(r) => match &r.type_name {
+                            TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }),
+            _ => None,
+        }?;
+        self.type_at(file, &written)
+    }
+
+    /// Where a type name used in `file` is declared: in the file, or in the file it imports
+    /// it from.
+    fn type_at(&self, file: usize, name: &str) -> Option<(usize, String)> {
+        let f = self.files.at(file);
+        if f.types.contains_key(name) || f.classes.contains_key(name) {
+            return Some((file, name.to_owned()));
+        }
+        let imp = f.imports.get(name)?;
+        let (t, local) = self.follow(imp.file?, &imp.name, 0)?;
+        let tf = self.files.at(t);
+        (tf.types.contains_key(&local) || tf.classes.contains_key(&local)).then_some((t, local))
+    }
+
+    /// Whether interface `ty` in `file` declares `method`: a method signature, or a property
+    /// whose type is a function.
+    fn interface_method(&self, file: usize, ty: &str, method: &str) -> bool {
+        let Some(TypeDef::Interface(body)) = self.files.at(file).types.get(ty) else {
+            return false;
+        };
+        body.body.iter().any(|m| match m {
+            oxc_ast::ast::TSSignature::TSMethodSignature(s) => key_name(&s.key).as_deref() == Some(method),
+            oxc_ast::ast::TSSignature::TSPropertySignature(p) => {
+                key_name(&p.key).as_deref() == Some(method)
+                    && p.type_annotation.as_ref().is_some_and(|a| matches!(a.type_annotation, TSType::TSFunctionType(_)))
+            }
+            _ => false,
+        })
+    }
+
     /// The superclass of a class, when it is in the workspace.
     pub fn superclass(&self, file: usize, class: &str) -> Option<(usize, String)> {
         let sup = self.files.at(file).classes.get(class)?.superclass.as_ref()?;
