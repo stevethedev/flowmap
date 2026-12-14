@@ -235,7 +235,7 @@ npm run changeset                                # a changelog note for a change
    context and class (mutation/reused-context); what the walk made is one datum for every such path,
    so twins made alike are no longer numbered apart (fixtures identity/made-alike, mutation/reused-summaries;
    hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
-   handlers are not reused; ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
+   handlers are not reused, nor are walks where their depth below the call no longer fits (`summary::Reach`; limits/reused-depth); ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
    (`Summary::entered`, `Run::entered`; exchanges/reused-cycles) or while a store it read dispatches otherwise
    (`Summary::reads`, with the queue key it holds, `store_state`; actors/reused-store-types), while a store a sink named a queue by
    names another (`Summary::queues`; system/queue-held, system/queue-returned), or while a part it reached of its data, parameter
@@ -243,7 +243,7 @@ npm run changeset                                # a changelog note for a change
    `counterpart`; actors/reused-part-learned, reused-param-parts, reused-send-then-learn, reused-nested-send-then-learn); remade parts dispatch as the walk left them
    (`Summary::parts`, `Remap`; actors/reused-part-types). Shapes keep their data's order (exchanges/reused-union-order); field paths
    are journalled (`Effect::FieldPath`) and replayed lines keep their queue unless the receiver moved
-   (system/queue-rewritten, system/queue-switched). Node modules' default imports are the module
+   (system/queue-rewritten, system/queue-switched; one line per receiver, system/queue-receivers). Node modules' default imports are the module
    (`is_node_module`, actors/node-default-imports). Copying what a
    reused walk made per path was tried and is the exponential again. `FileSystem` and `Terminal` actors in the
    built-in catalog (Rule 6.8, fixture actors/node-cli). About 58 s and 11.8 GB; memory is the next lever.

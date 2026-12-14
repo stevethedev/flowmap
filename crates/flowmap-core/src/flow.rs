@@ -399,7 +399,8 @@ struct Exchange {
 }
 
 /// What makes two exchanges one line (Rule 1.19): asker, answerer, use case, condition, store
-/// datum written, call, catalog function, target, and the call it was made in.
+/// datum written, call, catalog function, target, the call it was made in, and the receiver
+/// a sink named its queue by: a reuse names each receiver's queue again (Rule 6.14).
 type LineKey<'x> = (
     &'x str,
     &'x str,
@@ -410,6 +411,7 @@ type LineKey<'x> = (
     &'x Option<String>,
     &'x Option<String>,
     Option<(usize, u32)>,
+    Box<[D]>,
 );
 
 /// What a walk records on the run rather than in its frame, kept while a walk that may be
@@ -479,6 +481,10 @@ struct Run<'w, 'a> {
     exchanges: Vec<Exchange>,
     stack: Vec<String>,
     inline_depth: usize,
+    /// The deepest the walk has checked the limits at: boxes running, functions inlined
+    /// (`None`: none yet). A walk that may be reused starts them where its call is.
+    deepest: usize,
+    deepest_inline: Option<usize>,
     /// Store data a constructor wrote to its own class's fields, and those written elsewhere.
     inits: BTreeSet<(String, D)>,
     later: BTreeSet<(String, D)>,
@@ -722,6 +728,8 @@ fn setup<'w, 'a>(
         exchanges: Vec::new(),
         stack: vec![entry.entry.clone()],
         inline_depth: 0,
+        deepest: 0,
+        deepest_inline: None,
         inits: BTreeSet::new(),
         later: BTreeSet::new(),
         quiet: false,
@@ -3694,6 +3702,9 @@ impl<'a> Run<'_, 'a> {
             return Val::Unknown;
         }
         let inline = t.box_id == frame.box_id;
+        if inline {
+            self.deepest_inline = Some(self.deepest_inline.map_or(self.inline_depth, |d| d.max(self.inline_depth)));
+        }
         if inline && self.inline_depth >= MAX_INLINE {
             self.limited = true;
             return Val::Unknown;
@@ -3705,6 +3716,9 @@ impl<'a> Run<'_, 'a> {
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &t.box_id, shown, BTreeSet::new(), &conds);
             return Val::Unknown;
+        }
+        if !inline {
+            self.deepest = self.deepest.max(self.stack.len());
         }
         if !inline && self.stack.len() >= MAX_DEPTH {
             self.limited = true;
@@ -3725,6 +3739,8 @@ impl<'a> Run<'_, 'a> {
             .filter(|s| s.reads.iter().all(|(d, h)| self.store_state(*d) == *h))
             // A store a sink named a queue by names the same one now (Rule 6.14).
             .filter(|s| s.queues.iter().all(|(d, q)| self.store_queue(*d) == *q))
+            // A walk from here would not meet a limit the reused walk did not.
+            .filter(|s| s.reach.fits(self.stack.len(), self.inline_depth, MAX_DEPTH, MAX_INLINE))
             .cloned()
             .and_then(|s| Some((self.pairing(&s, args, &env, idents.as_deref()?)?, s)))
             // The parts it reached of what it was given dispatch as they did then (Rule 6.12).
@@ -3804,6 +3820,12 @@ impl<'a> Run<'_, 'a> {
             }
             let result = self.replay(s, map, &mut callee);
             callee.ret = vec![result];
+            // As deep as the reused walk went, for a walk running above that may be reused.
+            self.deepest = self.deepest.max(self.stack.len().saturating_add(s.reach.calls));
+            if let Some(n) = s.reach.inlined {
+                let at = self.inline_depth.saturating_add(n);
+                self.deepest_inline = Some(self.deepest_inline.map_or(at, |d| d.max(at)));
+            }
         } else if inline {
             callee.inset.extend(&frame.inset);
             callee.conds = frame.conds.clone();
@@ -3824,9 +3846,17 @@ impl<'a> Run<'_, 'a> {
             if self.recording > 0 {
                 self.entered.push(summary::box_hash(&t.box_id));
             }
+            let outer_deepest = std::mem::replace(&mut self.deepest, entry_len);
+            let outer_inline = self.deepest_inline.take();
             self.stack.push(t.box_id.clone());
             self.exec_body(&mut callee, t.def);
             self.stack.pop();
+            let reach = summary::Reach {
+                calls: self.deepest.saturating_sub(entry_len),
+                inlined: self.deepest_inline.map(|d| d.saturating_sub(self.inline_depth)),
+            };
+            self.deepest = self.deepest.max(outer_deepest);
+            self.deepest_inline = self.deepest_inline.max(outer_inline);
             self.recording -= usize::from(key.is_some());
             if key.is_some() {
                 self.recording_born.pop();
@@ -3855,6 +3885,7 @@ impl<'a> Run<'_, 'a> {
                     parts: HashMap::new(),
                     parts_read: self.parts_read(parts, born),
                     queues: summary::first_seen(self.read_queues.get(queues..).unwrap_or_default()),
+                    reach,
                 };
                 fresh = Some((key, summary));
             }
@@ -4211,7 +4242,8 @@ impl<'a> Run<'_, 'a> {
                 return;
             }
             let x = self.like(like);
-            let key = (x.asker.as_str(), x.answerer.as_str(), x.case, &x.when, written, x.site, &x.function, &x.target, x.at);
+            let key =
+                (x.asker.as_str(), x.answerer.as_str(), x.case, &x.when, written, x.site, &x.function, &x.target, x.at, receiver.into());
             let line = lines.entry(key).or_insert_with(|| Gathered {
                 like,
                 written,

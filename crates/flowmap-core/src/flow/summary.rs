@@ -341,6 +341,29 @@ pub(super) struct Summary {
     /// Data the walk made from data it was given, and what of those each was made from: a
     /// later call's data are added, so the one datum both calls share is made from both.
     pub(super) inputs: Vec<Input>,
+    /// How deep below the call the walk went: a call reuses it only where a walk would not
+    /// meet a limit there.
+    pub(super) reach: Reach,
+}
+
+/// How many calls, and how many inlined functions, deeper than the call a walk checked the
+/// limits at (`MAX_DEPTH`, `MAX_INLINE`): `None` when it inlined none.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Reach {
+    pub(super) calls: usize,
+    pub(super) inlined: Option<usize>,
+}
+
+impl Reach {
+    /// Whether a walk from a call with `stack` boxes running and `inline` functions inlined
+    /// stays under the limits, as the walk it reached so did.
+    pub(super) const fn fits(self, stack: usize, inline: usize, max_depth: usize, max_inline: usize) -> bool {
+        stack.saturating_add(self.calls) < max_depth
+            && match self.inlined {
+                Some(n) => inline.saturating_add(n) < max_inline,
+                None => true,
+            }
+    }
 }
 
 /// A part of data a walk was given, as the walk first found it: how it dispatched then
@@ -452,7 +475,7 @@ pub(super) fn pair_env(
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, Key, MAX_SHAPE_DEPTH, Val, aliases, too_deep};
+    use super::{HashMap, Key, MAX_SHAPE_DEPTH, Reach, Val, aliases, too_deep};
 
     fn key(def: (usize, u32), aliases: Vec<u32>) -> Key {
         Key {
@@ -492,5 +515,15 @@ mod tests {
         assert!(too_deep(&env, &Val::Closure(0), 0));
         assert!(!too_deep(&env, &Val::Closure(1), 0));
         assert!(!too_deep(&env, &Val::one(7), 0));
+    }
+
+    #[test]
+    fn a_walk_fits_only_where_its_depth_below_the_call_stays_under_the_limits() {
+        let reach = Reach { calls: 4, inlined: Some(2) };
+        assert!(reach.fits(59, 29, 64, 32));
+        assert!(!reach.fits(60, 0, 64, 32), "four calls below a call with 60 running reach the limit");
+        assert!(!reach.fits(0, 30, 64, 32), "two inlined below 30 reach the limit");
+        let none = Reach { calls: 0, inlined: None };
+        assert!(none.fits(63, 32, 64, 32), "a walk that inlined nothing does not meet the inline limit");
     }
 }
