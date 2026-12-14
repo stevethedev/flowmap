@@ -32,9 +32,3 @@ export function startProblem(title: string, actor: string): string | null {
   if (!ONE_WORD.test(actor.trim())) return "Name who starts it, in one word: Queue, Client.";
   return null;
 }
-
-/** The use case to show once one is removed: the one on screen if it is still there, else the first left. */
-export function afterRemoving(cases: readonly { id: string }[], current: string): string | null {
-  if (cases.some((c) => c.id === current)) return current;
-  return cases.at(0)?.id ?? null;
-}

@@ -34,7 +34,7 @@ import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
-import { actorChoices, afterRemoving as afterRemovingOne } from "./model/start";
+import { actorChoices } from "./model/start";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
 import type {
@@ -583,11 +583,12 @@ function Workspace(): React.JSX.Element {
   );
   const removeCase = useCallback(async (): Promise<string | null> => {
     try {
+      const before = project?.cases ?? [];
       const p = await backend.removeUseCase(useCase);
       setProject(p);
       setPanel("inspector");
       say("Removed from .flowmap/use-cases.toml");
-      const next = afterRemovingOne(p.cases, useCase);
+      const next = afterRemoving(before, p.cases, useCase);
       if (next === null) {
         setUseCase("");
         setView(null);
@@ -596,7 +597,7 @@ function Workspace(): React.JSX.Element {
     } catch (e) {
       return String(e);
     }
-  }, [useCase, runCase, say]);
+  }, [project, useCase, runCase, say]);
   const shownCase = project?.cases.find((c) => c.id === useCase);
 
   // Diagnostics is on screen only while the side panel is: the toolbar's pressed state says so.

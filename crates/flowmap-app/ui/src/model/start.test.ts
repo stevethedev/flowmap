@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { UnknownCall } from "../types";
-import { actorChoices, afterRemoving, canStart, startProblem, startsOf } from "./start";
+import { actorChoices, canStart, startProblem, startsOf } from "./start";
 import { box, view } from "./test-data";
 
 const call = (starts: UnknownCall["starts"]): UnknownCall => ({
@@ -50,14 +50,5 @@ describe("starting one", () => {
     expect(startProblem("digest", "")).toBe("Name who starts it, in one word: Queue, Client.");
     expect(startProblem("digest", "Job queue")).toBe("Name who starts it, in one word: Queue, Client.");
     expect(startProblem("digest", "Queue")).toBeNull();
-  });
-});
-
-describe("afterRemoving", () => {
-  it("keeps the use case on screen, or moves to the first left, or none", () => {
-    const cases = [{ id: "a" }, { id: "b" }];
-    expect(afterRemoving(cases, "b")).toBe("b");
-    expect(afterRemoving(cases, "gone")).toBe("a");
-    expect(afterRemoving([], "gone")).toBeNull();
   });
 });

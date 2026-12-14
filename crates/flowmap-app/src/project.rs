@@ -211,8 +211,9 @@ pub(crate) fn remove_use_case(root: &Path, id: &str) -> Result<(), ProjectError>
 }
 
 /// Changes `use-cases.toml` where use case `id` is, in one write; nothing when `id` is not there.
+/// `.flowmap` may not be a link.
 fn edit_use_cases(root: &Path, id: &str, edit: impl FnOnce(&mut toml_edit::DocumentMut)) -> Result<(), ProjectError> {
-    let path = root.join(CONFIG);
+    let path = settings_dir(root, false)?.join(CONFIG);
     let gone = || ProjectError::Config(format!("{CONFIG}: no use case `{id}`; look again"));
     let text = read_config(&path)?.ok_or_else(gone)?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
@@ -685,6 +686,24 @@ mod tests {
         remove_catalog_entry(&dir, "ignore", 0, &clsx).unwrap_err();
         replace_catalog_entry(&dir, "ignore", 0, &clsx, "[[ignore]]\nmodule = \"a\"\nfunction = \"b\"\n").unwrap_err();
         assert_eq!(std::fs::read_to_string(outside.join("catalog.toml")).unwrap(), OURS);
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(outside));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_use_case_is_never_renamed_or_removed_through_a_linked_settings_folder() {
+        let (dir, _) = project("");
+        let outside = dir.with_extension("outside-cases");
+        drop(std::fs::remove_dir_all(&outside));
+        std::fs::create_dir_all(&outside).unwrap();
+        let cases = "[a]\ntitle = \"A\"\nsource = \"src\"\nentry = \"app.ts#a\"\nactor = \"User\"\n";
+        std::fs::write(outside.join("use-cases.toml"), cases).unwrap();
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".flowmap")).unwrap();
+        remove_use_case(&dir, "a").unwrap_err();
+        rename_use_case(&dir, "a", "B").unwrap_err();
+        assert_eq!(std::fs::read_to_string(outside.join("use-cases.toml")).unwrap(), cases);
         drop(std::fs::remove_dir_all(dir));
         drop(std::fs::remove_dir_all(outside));
     }
