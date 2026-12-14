@@ -120,6 +120,12 @@ pub(super) fn sorted(hs: &[u64]) -> Box<[u64]> {
     v.into_boxed_slice()
 }
 
+/// Each store in `reads` with how it dispatched when first read.
+pub(super) fn first_seen(reads: &[(D, u64)]) -> Box<[(D, u64)]> {
+    let mut seen = std::collections::HashSet::new();
+    reads.iter().filter(|(d, _)| seen.insert(*d)).copied().collect()
+}
+
 /// What decides how calls on a datum dispatch: its learned type (catalog lookups, sinks), its
 /// class (methods) and whether it is a 2D context (drawing). Data made alike but learned apart
 /// are walked apart.
@@ -309,8 +315,8 @@ pub(super) struct Summary {
     /// The boxes the walk entered, itself included, sorted ([`box_hash`]): a call reuses it only
     /// while none of them runs.
     pub(super) entered: Box<[u64]>,
-    /// The stores the walk read, each with how it dispatched ([`dispatch`]): a call reuses it
-    /// only while they dispatch alike.
+    /// The stores the walk read, each with how it dispatched when first read ([`dispatch`]): a
+    /// call reuses it only while they dispatch so.
     pub(super) reads: Box<[(D, u64)]>,
     /// What the walk recorded on the run about data it was given, and the lines below it that
     /// carry them, one per line: a later call gets them for its own data.

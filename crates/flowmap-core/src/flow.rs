@@ -550,6 +550,8 @@ struct Run<'w, 'a> {
     recording_born: Vec<D>,
     /// The boxes walks entered while one is recorded, by [`summary::box_hash`], in order.
     entered: Vec<u64>,
+    /// The stores walks read while one is recorded, each with how it dispatched then, in order.
+    read_stores: Vec<(D, u64)>,
     /// The box ids and local names journalled binds use, numbered (`sym`).
     syms: Arena<String>,
     sym_of: HashMap<String, u32>,
@@ -746,6 +748,7 @@ fn setup<'w, 'a>(
         recording: 0,
         recording_born: Vec::new(),
         entered: Vec::new(),
+        read_stores: Vec::new(),
         syms: Arena::new(),
         sym_of: HashMap::new(),
     };
@@ -1141,6 +1144,9 @@ impl<'a> Run<'_, 'a> {
         let conds = frame.conds.clone();
         self.exchange_when(&frame.box_id, &chain.0, BTreeSet::new(), BTreeSet::from([d]), &conds);
         self.effect(Effect::Read(frame.box_id.clone(), d));
+        if self.recording > 0 {
+            self.read_stores.push((d, summary::dispatch(self.data.at(d))));
+        }
         frame.inset.insert(d);
         Val::one(d)
     }
@@ -3744,7 +3750,8 @@ impl<'a> Run<'_, 'a> {
             let outer_cuts = std::mem::take(&mut self.cuts);
             let outer_limited = std::mem::take(&mut self.limited);
             let handlers = self.handlers.len();
-            let (exchanges, journal, entered) = (self.exchanges.len(), self.journal.len(), self.entered.len());
+            let (exchanges, journal, entered, read) =
+                (self.exchanges.len(), self.journal.len(), self.entered.len(), self.read_stores.len());
             self.recording += usize::from(key.is_some());
             if key.is_some() {
                 self.recording_born.push(born);
@@ -3775,7 +3782,7 @@ impl<'a> Run<'_, 'a> {
                     born: (born, self.data.len()),
                     needs: cuts.iter().map(|(_, b)| b.clone()).collect(),
                     entered: summary::sorted(self.entered.get(entered..).unwrap_or_default()),
-                    reads: self.store_reads(journal),
+                    reads: summary::first_seen(self.read_stores.get(read..).unwrap_or_default()),
                     effects: self.kept_effects(journal, born),
                     exchanges: self.kept_exchanges(exchanges, journal, born),
                     idents: idents.unwrap_or_default(),
@@ -3786,6 +3793,7 @@ impl<'a> Run<'_, 'a> {
             if self.recording == 0 {
                 self.journal.clear();
                 self.entered.clear();
+                self.read_stores.clear();
             }
             self.cuts.extend(cuts);
         }
@@ -3948,6 +3956,7 @@ impl<'a> Run<'_, 'a> {
         // The walk running this call enters what the reused walk entered.
         if self.recording > 0 {
             self.entered.extend(s.entered.iter());
+            self.read_stores.extend(s.reads.iter());
         }
         // The walk it reuses needed these boxes running: so does the walk running this call.
         for b in &s.needs {
@@ -4022,18 +4031,6 @@ impl<'a> Run<'_, 'a> {
         }
         kept.extend(paths.into_iter().map(|(store, path)| Effect::FieldPath(store.to_owned(), path.to_owned())));
         kept
-    }
-
-    /// The stores the walk journalled from `journal` on read, each with how it dispatches now.
-    fn store_reads(&self, journal: usize) -> Box<[(D, u64)]> {
-        let read: BTreeSet<D> = self
-            .journal
-            .get(journal..)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|e| if let Effect::Read(_, d) = e { Some(*d) } else { None })
-            .collect();
-        read.into_iter().map(|d| (d, summary::dispatch(self.data.at(d)))).collect()
     }
 
     /// The exchanges made from `from` on, and the lines journalled from `journal` on (those
