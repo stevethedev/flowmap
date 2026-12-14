@@ -73,6 +73,7 @@ mod tests {
         let queue = "[[sink]]\nmodule = \"./queues\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\n";
         Job {
             src,
+            source: ".".into(),
             tsconfig: None,
             entry: flowmap_core::Entry { entry: entry.into(), actor: actor.into(), event: None, site: None },
             name: "src".into(),

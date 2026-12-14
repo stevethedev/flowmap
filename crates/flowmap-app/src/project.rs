@@ -140,6 +140,16 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
     std::fs::read_to_string(path).map(Some).map_err(|e| ProjectError::Io(e.to_string()))
 }
 
+/// Writes a config file through a temporary file and a rename, refusing text over the 256 KB
+/// `read_config` takes, so Flowmap never writes a file it would then refuse to read. `name`
+/// is the file as the person knows it, for messages.
+fn write_config(path: &Path, name: &str, text: &str) -> Result<(), ProjectError> {
+    if u64::try_from(text.len()).map_or(true, |n| n > MAX_CONFIG) {
+        return Err(ProjectError::Config(format!("{name}: would be larger than 256 KB")));
+    }
+    crate::write_atomic(path, text).map_err(|e| ProjectError::Io(format!("{name}: {e}")))
+}
+
 /// Adds use case tables, each `(id, table)`, to `use-cases.toml` in one write.
 ///
 /// `.flowmap/` and the file are made if needed. The new tables go after what is there, so the
@@ -169,11 +179,18 @@ pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(
     }
     // What is written must still read back.
     toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
-    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CONFIG}: {e}")))
+    write_config(&path, CONFIG, &text)
 }
 
 /// The project root, canonical, with a plain `.flowmap/` folder in it, made if missing.
 fn settings_root(root: &Path) -> Result<PathBuf, ProjectError> {
+    settings_dir(root, true)
+}
+
+/// The project root, canonical, when `.flowmap/` in it is a plain folder and not a link
+/// (a committed link could point anywhere, and a write through it would land there).
+/// With `create`, a missing `.flowmap/` is made; without, it is an error.
+pub(crate) fn settings_dir(root: &Path, create: bool) -> Result<PathBuf, ProjectError> {
     let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
     let dir = root.join(".flowmap");
     match std::fs::symlink_metadata(&dir) {
@@ -182,7 +199,8 @@ fn settings_root(root: &Path) -> Result<PathBuf, ProjectError> {
             return Err(ProjectError::Config(".flowmap: must be a plain folder".into()));
         }
         #[expect(clippy::create_dir, reason = "only .flowmap itself: the project root exists, and nothing above it is made")]
-        Err(_) => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
+        Err(_) if create => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
+        Err(e) => return Err(ProjectError::Io(format!(".flowmap: {e}"))),
     }
     Ok(root)
 }
@@ -204,7 +222,7 @@ pub(crate) fn append_catalog(root: &Path, entry: &str) -> Result<(), ProjectErro
     }
     text.push_str(entry);
     Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
-    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CATALOG}: {e}")))
+    write_config(&path, CATALOG, &text)
 }
 
 /// One entry of a catalog as the app lists it (design: Teaching Flowmap, the catalog panel):
@@ -277,7 +295,7 @@ pub(crate) fn replace_catalog_entry(root: &Path, kind: &str, index: usize, expec
 }
 
 fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, entry: Option<&str>) -> Result<(), ProjectError> {
-    let path = root.join(CATALOG);
+    let path = settings_dir(root, false)?.join(CATALOG);
     let changed = || ProjectError::Config(format!("{CATALOG} changed on disk; look again"));
     let text = read_config(&path)?.ok_or_else(changed)?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
@@ -300,7 +318,7 @@ fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, en
         text.push_str(entry);
     }
     Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
-    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CATALOG}: {e}")))
+    write_config(&path, CATALOG, &text)
 }
 
 /// Reads `names.toml`: an optional `version`, then a table of names per use case.
@@ -412,7 +430,7 @@ impl Project {
         }
         // The folder must be the project's own: `.flowmap` itself may not lead elsewhere.
         let dir = self.inside(".flowmap")?;
-        crate::write_atomic(&dir.join("names.toml"), &write_names(&self.names)?).map_err(|e| ProjectError::Io(format!("{NAMES}: {e}")))
+        write_config(&dir.join("names.toml"), NAMES, &write_names(&self.names)?)
     }
 
     pub(crate) fn summaries(&self) -> Vec<UseCaseSummary> {
@@ -563,6 +581,24 @@ mod tests {
                         # Taught at a.ts:3\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n\n\
                         [[handler]]\nmodule = \"fastify\"\nfunction = \"FastifyInstance.get\"\nparams = [\"FastifyRequest\"]\n";
 
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_settings_folder_is_never_written_through() {
+        let (dir, _) = project("");
+        let outside = dir.with_extension("outside");
+        drop(std::fs::remove_dir_all(&outside));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("catalog.toml"), OURS).unwrap();
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".flowmap")).unwrap();
+        let clsx = Key { module: "clsx".into(), function: "default".into() };
+        remove_catalog_entry(&dir, "ignore", 0, &clsx).unwrap_err();
+        replace_catalog_entry(&dir, "ignore", 0, &clsx, "[[ignore]]\nmodule = \"a\"\nfunction = \"b\"\n").unwrap_err();
+        assert_eq!(std::fs::read_to_string(outside.join("catalog.toml")).unwrap(), OURS);
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(outside));
+    }
+
     #[test]
     fn the_project_catalog_is_listed_entry_by_entry() {
         let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
@@ -619,6 +655,20 @@ mod tests {
         assert_eq!(kinds, ["ignore", "handler", "exchange"]);
         let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
         assert!(!text.contains("Our own") && text.contains("# Taught at a.ts:9\n[[exchange]]"), "{text}");
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_append_that_would_pass_the_size_cap_writes_nothing() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let pad = usize::try_from(MAX_CONFIG).unwrap() - 64;
+        let text = format!("version = 1\n#{}\n", "x".repeat(pad));
+        std::fs::write(dir.join(CATALOG), &text).unwrap();
+        let entry = "# Taught at app.ts:3\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n";
+        let e = append_catalog(&dir, entry).unwrap_err();
+        assert!(e.to_string().contains("256 KB"), "{e}");
+        assert_eq!(std::fs::read_to_string(dir.join(CATALOG)).unwrap(), text);
         drop(std::fs::remove_dir_all(dir));
     }
 
