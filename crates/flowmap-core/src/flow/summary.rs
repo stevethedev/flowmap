@@ -348,7 +348,7 @@ pub(super) struct Summary {
 
 /// How many calls, and how many inlined functions, deeper than the call a walk checked the
 /// limits at (`MAX_DEPTH`, `MAX_INLINE`): `None` when it inlined none.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Reach {
     pub(super) calls: usize,
     pub(super) inlined: Option<usize>,
