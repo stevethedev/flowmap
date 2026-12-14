@@ -41,7 +41,9 @@ scripts/              check-fixtures.mjs, stage-tsc.mjs, make-icons.mjs; release
 package.json          root: release tooling only (changesets); the version every crate and the app take
 ```
 
-Planned: SQLite cache, incremental analysis.
+Planned, if a corpus needs it: parsing only the files a use case reaches (memory on vscode, `tests/scale.rs`) and
+re-parsing only changed files (oxc re-parses all of them on each save, about 70 ms on excalidraw). Built: incremental
+Tier 2 (the kept compiler) and SQLite for saved views (`views.sqlite`). Not planned: a per-file fact cache (see Cold start).
 
 ## Commands
 
