@@ -344,6 +344,9 @@ pub(super) struct Summary {
     /// How deep below the call the walk went: a call reuses it only where a walk would not
     /// meet a limit there.
     pub(super) reach: Reach,
+    /// What it made that its result carries, each with how it dispatched once the walk was
+    /// done (`Run::made_state`): a call reuses it only while each still does.
+    pub(super) made: Box<[(D, u64)]>,
 }
 
 /// How many calls, and how many inlined functions, deeper than the call a walk checked the

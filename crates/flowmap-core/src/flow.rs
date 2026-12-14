@@ -437,6 +437,8 @@ enum Effect {
     Typed(D, Box<Ty>),
     /// What a reused walk made, made from these too (Rule 5.1).
     Inputs(D, Box<[D]>, Box<[D]>),
+    /// A datum the box created, changed there, made from these too (Rule 4.3).
+    Deps(D, Box<[D]>),
 }
 
 impl Effect {
@@ -450,6 +452,7 @@ impl Effect {
                 given.iter().chain(got.iter()).chain(written).chain(receiver.iter()).any(|x| f(*x))
             }
             Self::Inputs(d, deps, members) => f(*d) || deps.iter().chain(members.iter()).any(|x| f(*x)),
+            Self::Deps(d, deps) => f(*d) || deps.iter().any(|x| f(*x)),
             Self::FieldPath(..) => false,
         }
     }
@@ -1165,6 +1168,10 @@ impl<'a> Run<'_, 'a> {
             self.actors.push(actor);
         }
         self.exchange("actor:Host", &frame.box_id.clone(), BTreeSet::from([d]), BTreeSet::new());
+        // A walk that read the props depends on how calls on them dispatch, as for a store.
+        if self.recording > 0 {
+            self.read_stores.push((d, self.store_state(d)));
+        }
         frame.inset.insert(d);
         Val::one(d)
     }
@@ -1185,6 +1192,16 @@ impl<'a> Run<'_, 'a> {
         }
         frame.inset.insert(d);
         Val::one(d)
+    }
+
+    /// How calls on `d`, which a reused walk made, would dispatch differently were it made
+    /// anew: its class, 2D context, and a learned type that is a way back to an actor (a sink's,
+    /// Rule 6.12). Types learned from the code's own declarations dispatch the same whichever
+    /// datum holds them.
+    fn made_state(&self, d: D) -> u64 {
+        let datum = self.data.at(d);
+        let named = datum.ty.named.as_ref().filter(|(m, t)| self.ws.catalog.sink_type(m, t));
+        summary::hash_of(&(named, &datum.class, datum.context))
     }
 
     /// What a walk that read store `d` depended on: how calls on it dispatch, and the key the
@@ -1286,6 +1303,10 @@ impl<'a> Run<'_, 'a> {
                 x.members.extend(members.iter());
                 self.idents.forget(d);
             }
+            Effect::Deps(d, deps) => {
+                self.data.at_mut(d).deps.extend(deps.iter().filter(|x| **x != d));
+                self.idents.forget(d);
+            }
         }
     }
 
@@ -1379,10 +1400,10 @@ impl<'a> Run<'_, 'a> {
             if let Some(store) = self.data.at(d).store.clone() {
                 self.store_write(frame, &store, d, from.clone());
             } else if self.data.at(d).created_in.as_deref() == Some(frame.box_id.as_str()) {
-                // Changing what this box created is part of creating it (Rule 4.3).
-                let add: Vec<D> = from.iter().copied().filter(|x| *x != d).collect();
-                self.data.at_mut(d).deps.extend(add);
-                self.idents.forget(d);
+                // Changing what this box created is part of creating it (Rule 4.3). An effect:
+                // a reused walk changes this call's datum so too.
+                let add: Box<[D]> = from.iter().copied().filter(|x| *x != d).collect();
+                self.effect(Effect::Deps(d, add));
             } else {
                 let r = self.resolve_in(frame, from);
                 frame.updated.entry(d).or_default().extend(r);
@@ -3739,6 +3760,9 @@ impl<'a> Run<'_, 'a> {
             .filter(|s| s.reads.iter().all(|(d, h)| self.store_state(*d) == *h))
             // A store a sink named a queue by names the same one now (Rule 6.14).
             .filter(|s| s.queues.iter().all(|(d, q)| self.store_queue(*d) == *q))
+            // What it made and gives back dispatches as when it was done: a datum learned of
+            // since is the earlier call's, and a walk from here makes one anew (Rule 6.12).
+            .filter(|s| s.made.iter().all(|(d, h)| self.made_state(*d) == *h))
             // A walk from here would not meet a limit the reused walk did not.
             .filter(|s| s.reach.fits(self.stack.len(), self.inline_depth, MAX_DEPTH, MAX_INLINE))
             .cloned()
@@ -3886,6 +3910,7 @@ impl<'a> Run<'_, 'a> {
                     parts_read: self.parts_read(parts, born),
                     queues: summary::first_seen(self.read_queues.get(queues..).unwrap_or_default()),
                     reach,
+                    made: Box::default(),
                 };
                 fresh = Some((key, summary));
             }
@@ -3916,6 +3941,7 @@ impl<'a> Run<'_, 'a> {
         {
             s.result = result.clone();
             s.parts = self.part_states(&s);
+            s.made = result.data().into_iter().filter(|d| (s.born.0..s.born.1).contains(d)).map(|d| (d, self.made_state(d))).collect();
             self.summaries.insert(key, std::sync::Arc::new(s));
         }
         if inline {
@@ -4317,6 +4343,7 @@ impl<'a> Run<'_, 'a> {
             Effect::Inputs(d, deps, members) => {
                 Effect::Inputs(self.remap(map, *d), self.remap_all(map, deps.iter()), self.remap_all(map, members.iter()))
             }
+            Effect::Deps(d, deps) => Effect::Deps(self.remap(map, *d), self.remap_all(map, deps.iter())),
         }
     }
 

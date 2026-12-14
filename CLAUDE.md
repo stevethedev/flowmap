@@ -235,7 +235,7 @@ npm run changeset                                # a changelog note for a change
    context and class (mutation/reused-context); what the walk made is one datum for every such path,
    so twins made alike are no longer numbered apart (fixtures identity/made-alike, mutation/reused-summaries;
    hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
-   handlers are not reused, nor are walks where their depth below the call no longer fits (`summary::Reach`; limits/reused-depth); ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
+   handlers are not reused, nor are walks where their depth below the call no longer fits (`summary::Reach`; limits/reused-depth), or whose returned made data have since learned a sink's type, class or context (`Summary::made`, `made_state`; actors/reused-made-learned); props reads count as store reads (react/reused-props), and a box changing data it created is an effect (`Effect::Deps`; mutation/reused-closure-deps); ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
    (`Summary::entered`, `Run::entered`; exchanges/reused-cycles) or while a store it read dispatches otherwise
    (`Summary::reads`, with the queue key it holds, `store_state`; actors/reused-store-types), while a store a sink named a queue by
    names another (`Summary::queues`; system/queue-held, system/queue-returned), or while a part it reached of its data, parameter
