@@ -111,7 +111,11 @@ args: Array<string>,
  */
 starts: Array<Start>, };
 
-export type Teach = { "kind": "sink", module: string, function: string, payload: number, actor: string | null, target_arg: number | null, } | { "kind": "exchange", module: string, function: string, actor: string, } | { "kind": "callback", module: string, function: string, } | { "kind": "fluent", module: string, function: string, } | { "kind": "ignore", module: string, function: string, } | { "kind": "entry_point", module: string, function: string, handler: number, title: number | null, actor: string, };
+export type Teach = { "kind": "sink", module: string, function: string, payload: number, actor: string | null, target_arg: number | null, 
+/**
+ * Kept when an entry is edited; the app does not offer it (Rule 6.18).
+ */
+repeat_arg?: number, } | { "kind": "exchange", module: string, function: string, actor: string, } | { "kind": "callback", module: string, function: string, } | { "kind": "fluent", module: string, function: string, } | { "kind": "ignore", module: string, function: string, } | { "kind": "entry_point", module: string, function: string, handler: number, title: number | null, actor: string, };
 
 export type Preview = { 
 /**

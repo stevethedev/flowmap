@@ -235,3 +235,12 @@ actor = "Client"
 form = "jsx"
 props = "on*"
 actor = "User"
+
+# BullMQ: a queue's add gives the job to the queue its client was made for; with `repeat`
+# in its options the add is a schedule, a use case the Scheduler starts (Rule 6.18).
+[[sink]]
+module = "bullmq"
+function = "Queue.add"
+payload = 1
+actor = "Queue"
+repeat_arg = 2

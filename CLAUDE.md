@@ -290,6 +290,14 @@ npm run changeset                                # a changelog note for a change
    `repair:<case>:<nth>` try, as a suggestion's), `repoint_use_case` (`project::repoint_use_case`), `decline_key_site`.
    Webview: `model/upkeep.ts`, `RepairPanel`, the toolbar's "N use cases need attention" and marks in the picker,
    "Point … here" in the Inspector; checked when the project is read and after each update. Fixture upkeep/project.
+   Schedules (Rule 6.18): a `[[sink]]` may name its options argument (`repeat_arg`); an add whose options have `repeat`
+   (inline, or in an object a function returns) is a Scheduler use case, site `file:<queue>:schedule`, kept by `finish` from
+   the shared setup (`Scheduled`, `keep_schedules`). Built in: bullmq `Queue.add`. `suggest::Schedules` finds them without a
+   walk (also check.rs's keys). A `new` value is made for its first argument's name (`made_by`, read by `queue_key`); a sink
+   on a workspace interface's method covers the classes that implement it (`Workspace::implemented`, `receiver_sink`), and
+   `add` there is a sink, not a mutation. Subpath exports (`@acme/queue/memory`) resolve (`subpath_entries`). Fixture
+   actors/schedules, tests/system.rs, tests/suggest.rs. change-outreach with `repeat_arg = 2`: 21 schedules, 47 of 50
+   consumed queues linked (was 33).
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

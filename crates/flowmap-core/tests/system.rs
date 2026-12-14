@@ -123,3 +123,49 @@ fn stage_events_with_one_setup_read_as_each_alone() {
         );
     }
 }
+
+/// A repeatable job is the Scheduler's use case: it gives the job to the queue the add names,
+/// so the stage that runs from that queue is linked (Rule 6.18).
+#[test]
+fn a_schedule_gives_its_job_to_the_queue_its_stage_runs_from() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/schedules");
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let src = dir.join("src");
+    let case = |id: &str, entry: &str, actor: &str, site: Option<&str>| {
+        let e = Entry { entry: entry.into(), actor: actor.into(), event: None, site: site.map(str::to_owned) };
+        Case { id: id.into(), title: id.into(), touches: analyze_model(&src, &e, &opts).unwrap_or_else(|e| panic!("{id}: {e}")).touches() }
+    };
+    let v = system(&[
+        case("export", "worker/main.ts#main", "Scheduler", Some("worker/main.ts:coverage-export:schedule")),
+        case("digest", "worker/main.ts#main", "Scheduler", Some("worker/main.ts:digest:schedule")),
+        case("reports", "worker/main.ts#main", "Scheduler", Some("worker/main.ts:reports:schedule")),
+        case("local", "worker/local.ts#startLocal", "Scheduler", Some("worker/local.ts:digest:schedule")),
+        case("stage", "worker/stages/coverage-export.ts#CoverageExportStage.handle", "Queue", None),
+    ]);
+    let lines: Vec<String> = v.exchanges.iter().map(|x| format!("{} -> {}", x.asker, x.answerer)).collect();
+    assert_eq!(
+        lines,
+        [
+            "actor:Queue.coverage-export -> case:stage",
+            "actor:Scheduler -> case:digest",
+            "actor:Scheduler -> case:export",
+            "actor:Scheduler -> case:local",
+            "actor:Scheduler -> case:reports",
+            "case:digest -> actor:Queue.digest",
+            "case:export -> actor:Queue.coverage-export",
+            "case:local -> actor:Queue.digest",
+            "case:reports -> actor:Queue.reports",
+        ],
+        "{lines:#?}"
+    );
+    // The digest's add without `repeat` is not part of its schedule.
+    let digest = Entry {
+        entry: "worker/main.ts#main".into(),
+        actor: "Scheduler".into(),
+        event: None,
+        site: Some("worker/main.ts:digest:schedule".into()),
+    };
+    let trace = analyze_model(&src, &digest, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(!trace.contains("'now'"), "{trace}");
+}

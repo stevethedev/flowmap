@@ -53,7 +53,7 @@ pub fn check(src: &Path, cases: &[(String, Entry)], catalog: &Catalog) -> Result
     let mut broken = Vec::new();
     let programs = workspace::parse(&sources, &allocs, &mut broken);
     let ws = Workspace::index(&sources, &programs, catalog);
-    let places: Vec<Places> = ws.files.iter().zip(&programs).map(|(f, p)| Places::of(f, p)).collect();
+    let places: Vec<Places> = ws.files.iter().zip(&programs).enumerate().map(|(i, (f, p))| Places::of(&ws, i, f, p)).collect();
     let lookup = Lookup { ws: &ws, places: &places };
     Ok(cases.iter().map(|(id, e)| lookup.health(id, e)).collect())
 }
@@ -71,7 +71,7 @@ struct Places {
 }
 
 impl Places {
-    fn of(f: &File<'_>, program: &oxc_ast::ast::Program<'_>) -> Self {
+    fn of(ws: &Workspace<'_>, file: usize, f: &File<'_>, program: &oxc_ast::ast::Program<'_>) -> Self {
         let mut spans: Vec<(u32, u32, &str)> = f
             .fns
             .iter()
@@ -87,6 +87,11 @@ impl Places {
         // A DOM event is named by a function the file makes, not by a prop it was handed.
         let made = crate::suggest::made_fns(f, program);
         v.out.jsx.retain(|n| made.contains(n));
+        // A repeatable job is found by `<queue>:schedule` in the function that adds it.
+        for (start, queue) in crate::suggest::Schedules::of(ws, file, program) {
+            let inside = v.inside(start).unwrap_or_default();
+            v.out.keys.entry(format!("{queue}:schedule")).or_default().insert(inside);
+        }
         v.out
     }
 }

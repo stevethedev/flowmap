@@ -1,0 +1,1 @@
+{ "extends": "../../_stubs/tsconfig.base.json", "compilerOptions": { "paths": { "@acme/queue": ["./src/packages/queue/src/index.ts"], "@acme/queue/memory": ["./src/packages/queue/src/providers/memory.ts"] } }, "files": ["../../_stubs/bullmq.d.ts"], "include": ["src"] }

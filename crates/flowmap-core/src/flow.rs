@@ -115,6 +115,17 @@ fn event_of_site(site: &str) -> Option<String> {
     matches!(event, "completed" | "failed").then(|| kebab_name(queue))
 }
 
+/// A queue's name from the path it was read by: an enum member's value (`QueueName.Digest`),
+/// else the path's last name, in kebab case.
+pub(crate) fn queue_name(ws: &Workspace<'_>, path: &str) -> String {
+    if path.contains('.')
+        && let Some(v) = resolve_const(ws, 0, path, 0)
+    {
+        return kebab_name(&v);
+    }
+    kebab_name(path.rsplit('.').next().unwrap_or(path))
+}
+
 /// `enrichmentHubspotDelivery` or `EnrichmentHubspotDelivery` as `enrichment-hubspot-delivery`,
 /// without a trailing `queue` (`dmReplyStopQueue` is `dm-reply-stop`).
 #[must_use]
@@ -501,6 +512,23 @@ struct Run<'w, 'a> {
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
     delivers: BTreeMap<String, BTreeSet<D>>,
+    /// What a value a workspace seam made was made from by name: the queue client
+    /// `createQueue(QueueName.Digest)` returns is the digest queue's (Rule 6.18).
+    made_by: HashMap<D, String>,
+    /// The schedules the setup made that a wanted site names: kept when the setup's own
+    /// effects are dropped, as the use case itself (Rule 6.18).
+    schedules: Vec<Scheduled>,
+}
+
+/// A repeatable job a setup adds: its site `file:<queue>:schedule`, the exchange that gives the
+/// job to the queue, the box that adds it and what it delivers, and the line naming the actor.
+#[derive(Clone, Debug)]
+struct Scheduled {
+    site: String,
+    exchange: Exchange,
+    box_id: String,
+    delivered: BTreeSet<D>,
+    actor: String,
 }
 
 /// The name an event prop's handler goes by: `openFolder` in `onClick={openFolder}` or
@@ -649,6 +677,8 @@ fn setup<'w, 'a>(
         updates: BTreeMap::new(),
         store_updates: BTreeMap::new(),
         delivers: BTreeMap::new(),
+        made_by: HashMap::new(),
+        schedules: Vec::new(),
     };
     let mut frame = Frame::new(file, entry.entry.clone());
     let mut given = BTreeSet::new();
@@ -755,6 +785,43 @@ fn setup<'w, 'a>(
     Ok((r, file))
 }
 
+/// A schedule is the setup's own add, kept: the Scheduler starts it (Rule 6.18). Whether
+/// the setup made one for `site`.
+fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
+    let scheduled: Vec<Scheduled> = r.schedules.iter().filter(|s| s.site == site).cloned().collect();
+    if scheduled.is_empty() {
+        return false;
+    }
+    // The setup is the use case, and the Scheduler gives it what an actor gives a
+    // function it starts.
+    let given = r.setup_given.take().map(|(_, g)| g).unwrap_or_default();
+    r.actors = vec![format!("actor {} : schedule {site}", entry.actor)];
+    r.exchanges.push(Exchange {
+        asker: format!("actor:{}", entry.actor),
+        answerer: entry.entry.clone(),
+        given,
+        got: BTreeSet::new(),
+        case: 0,
+        when: None,
+        written: None,
+        site: None,
+        function: None,
+        target: None,
+        at: None,
+        line: None,
+    });
+    for s in scheduled {
+        if !r.actors.contains(&s.actor) {
+            r.actors.push(s.actor);
+        }
+        r.exchanges.push(s.exchange);
+        if !s.delivered.is_empty() {
+            r.delivers.entry(s.box_id).or_default().extend(s.delivered);
+        }
+    }
+    true
+}
+
 /// Runs the handlers the setup collected, for `entry`'s site when it has one, and closes
 /// the run into its model.
 fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, AnalyzeError> {
@@ -762,7 +829,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
     if !r.wanted.is_empty() {
         let site = entry.site.clone().unwrap_or_default();
         r.handlers.retain(|h| h.named.as_ref().unwrap_or(&h.site) == &site);
-        if r.handlers.is_empty() {
+        if !keep_schedules(&mut r, entry, &site) && r.handlers.is_empty() {
             return Err(AnalyzeError::SiteNotFound(site));
         }
         r.wanted.clear();
@@ -1830,6 +1897,22 @@ impl<'a> Run<'_, 'a> {
                     self.invoke(frame, t, &args);
                 }
                 let d = self.fresh(frame, n.span.start, deps);
+                // `new Queue("reports")`, Queue from an outside package: a value of that type.
+                if class.is_none()
+                    && let Expression::Identifier(id) = &n.callee
+                    && !frame.locals.contains_key(id.name.as_str())
+                    && let Some(imp) = self.ws.files.at(frame.file).imports.get(id.name.as_str())
+                    && imp.file.is_none()
+                    && imp.name != "*"
+                {
+                    let named = Some((imp.module.clone(), imp.name.clone()));
+                    self.data.at_mut(d).ty.named = named;
+                }
+                // Made for the name it was given, which names the queue a sink on it goes to
+                // (Rule 6.18): `new Queue("reports")`, `new BullMQQueueClient(name, …)`.
+                if let Some(p) = n.arguments.first().and_then(|a| a.as_expression()).and_then(|e| self.path_of(frame, e)) {
+                    self.made_by.insert(d, p);
+                }
                 if class.is_some() {
                     self.data.at_mut(d).class = class;
                 }
@@ -2355,28 +2438,9 @@ impl<'a> Run<'_, 'a> {
     /// the code's own values are not listed (design: Teaching Flowmap).
     fn note_unknown(&mut self, frame: &Frame, c: &CallExpression<'_>, receiver: &BTreeSet<D>, handed: &[Val]) {
         let callee = &c.callee;
-        let typed = || {
-            let Expression::StaticMemberExpression(m) = callee else {
-                return None;
-            };
-            let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
-            Some((module, format!("{ty}.{}", m.property.name)))
-        };
-        let Some((module, function)) = self.boundary_name(frame, callee).or_else(typed) else {
+        let Some((module, function, by_type)) = self.call_name(frame, callee, receiver) else {
             return;
         };
-        // Named by a value's type, not by an import: the call's root is no imported name.
-        let mut root = callee.without_parentheses();
-        loop {
-            root = match root {
-                Expression::StaticMemberExpression(m) => m.object.without_parentheses(),
-                Expression::PrivateFieldExpression(p) => p.object.without_parentheses(),
-                Expression::ComputedMemberExpression(m) => m.object.without_parentheses(),
-                Expression::CallExpression(c) => c.callee.without_parentheses(),
-                _ => break,
-            };
-        }
-        let by_type = !matches!(root, Expression::Identifier(id) if self.ws.files.at(frame.file).imports.contains_key(id.name.as_str()));
         let package = !module.is_empty() && module != "globalThis" && !module.starts_with('.') && !module.starts_with('/');
         // A workspace type's method reaches here only when the walk found nothing to run.
         let listed = package
@@ -2416,6 +2480,39 @@ impl<'a> Run<'_, 'a> {
             args,
             starts,
         });
+    }
+
+    /// The package and name a call is looked up by: an import's, or a value's type's; and
+    /// whether the type named it (the call's root is no imported name).
+    fn call_name(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String, bool)> {
+        let typed = || {
+            let Expression::StaticMemberExpression(m) = callee else {
+                return None;
+            };
+            let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
+            Some((module, format!("{ty}.{}", m.property.name)))
+        };
+        let (module, function) = self.boundary_name(frame, callee).or_else(typed)?;
+        let mut root = callee.without_parentheses();
+        loop {
+            root = match root {
+                Expression::StaticMemberExpression(m) => m.object.without_parentheses(),
+                Expression::PrivateFieldExpression(p) => p.object.without_parentheses(),
+                Expression::ComputedMemberExpression(m) => m.object.without_parentheses(),
+                Expression::CallExpression(c) => c.callee.without_parentheses(),
+                _ => break,
+            };
+        }
+        let by_type = !matches!(root, Expression::Identifier(id) if self.ws.files.at(frame.file).imports.contains_key(id.name.as_str()));
+        Some((module, function, by_type))
+    }
+
+    /// The package and name of a call to a method a workspace interface declares and nothing
+    /// runs (Rule 1.20).
+    fn seam_call(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String)> {
+        let (module, function, by_type) = self.call_name(frame, callee, receiver)?;
+        (by_type && self.ws.resolve_module(frame.file, &module).is_some() && self.ws.declares_method(&module, &function))
+            .then_some((module, function))
     }
 
     /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
@@ -2794,6 +2891,10 @@ impl<'a> Run<'_, 'a> {
         let at = Some((frame.file, c.span.start));
         let (obj, name) = member_of(&c.callee)?;
         if let Some((cf, class)) = self.class_of(frame, obj) {
+            if let Some((sk, function)) = self.interface_sink(cf, &class, &name) {
+                let receiver = self.receiver_data(frame, &c.callee);
+                return Some(self.catalog_sink(frame, c, &sk, &function, &receiver));
+            }
             if let Some((f, m)) = self.ws.method(cf, &class, &name) {
                 let args = self.eval_args(frame, &c.arguments);
                 if self.ws.files.at(f).getters.contains(&m) {
@@ -2897,19 +2998,37 @@ impl<'a> Run<'_, 'a> {
             Some(None) => None,
             None => self.queue_key(receiver),
         };
+        // An add whose options repeat is a schedule: wanted by its site, `file:<queue>:schedule`
+        // in the file that adds it (Rule 6.18).
+        let schedule = sink
+            .repeat_arg
+            .and_then(|i| args.get(i))
+            .filter(|v| self.repeats(v))
+            .and(target.as_ref())
+            .map(|q| format!("{}:{q}:schedule", self.ws.files.at(frame.file).rel))
+            .and_then(|site| self.site_match(&site));
         // A sink with its own actor: an exchange with that actor, which receives the
         // payload; the use case's actor gets nothing back from it (Rule 6.8).
         if let Some(actor) = &sink.actor {
             let given = self.shown_args(frame, args);
             let line = format!("actor {actor} : receives {function}");
             if !self.actors.contains(&line) {
-                self.actors.push(line);
+                self.actors.push(line.clone());
             }
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &format!("actor:{actor}"), given, BTreeSet::new(), &conds);
             if let Some(x) = self.exchanges.last_mut() {
                 x.function = Some(function.to_owned());
                 x.target = target;
+            }
+            if let (Some(site), Some(x)) = (schedule, self.exchanges.last()) {
+                self.schedules.push(Scheduled {
+                    site,
+                    exchange: x.clone(),
+                    box_id: frame.box_id.clone(),
+                    delivered: delivered.clone(),
+                    actor: line,
+                });
             }
             if !delivered.is_empty() {
                 self.delivers.entry(frame.box_id.clone()).or_default().extend(delivered);
@@ -2930,6 +3049,51 @@ impl<'a> Run<'_, 'a> {
         let r = self.fresh(frame, start, BTreeSet::new());
         self.sink_results.insert(r);
         Val::one(r)
+    }
+
+    /// Whether an options value says the job repeats: an object with a `repeat` key, as
+    /// written or as a function returned it (Rule 6.18).
+    /// The sink the catalog names for a method of a value: by the value's type, or by an
+    /// interface its workspace class implements, the class being the seam's adapter
+    /// (`BullMQQueueClient implements QueueClient`, Rule 6.18).
+    fn receiver_sink(&self, receiver: &BTreeSet<D>, method: &str) -> Option<(Sink, String)> {
+        let by_type = receiver.iter().find_map(|d| self.data.at(*d).ty.named.as_ref()).and_then(|(module, ty)| {
+            let function = format!("{ty}.{method}");
+            self.ws.catalog.sink(module, &function).map(|s| (s.clone(), function))
+        });
+        by_type.or_else(|| {
+            let (f, class) = receiver.iter().find_map(|d| self.data.at(*d).class.clone().or_else(|| self.data.at(*d).ty.class.clone()))?;
+            self.interface_sink(f, &class, method)
+        })
+    }
+
+    /// A sink the catalog names on an interface workspace class `class` implements.
+    fn interface_sink(&self, file: usize, class: &str, method: &str) -> Option<(Sink, String)> {
+        self.ws.implemented(file, class).into_iter().find_map(|(module, ty)| {
+            let function = format!("{ty}.{method}");
+            self.ws.catalog.sink(&module, &function).map(|s| (s.clone(), function))
+        })
+    }
+
+    /// A call to a catalog sink: what it delivers, to its actor when it names one (Rule 6.3).
+    fn catalog_sink(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>, sk: &Sink, function: &str, receiver: &BTreeSet<D>) -> Val {
+        self.hit(frame, "sink", &sk.module, &sk.function, c.span.start);
+        let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
+        let args = self.eval_args(frame, &c.arguments);
+        self.sink_target = named;
+        self.sink_call(frame, sk, function, &args, c.span.start, receiver)
+    }
+
+    fn repeats(&self, v: &Val) -> bool {
+        match v {
+            Val::Group(items, ..) => items.iter().any(|(k, _)| k == "repeat"),
+            // An object a function returned keeps its keys; one read in parts, its parts.
+            Val::Data(ds) => ds.iter().any(|d| {
+                self.data.at(*d).fields.iter().any(|(k, _)| k == "repeat")
+                    || self.intern.contains_key(&Origin::Part(*d, "repeat".to_owned()))
+            }),
+            _ => false,
+        }
     }
 
     /// The name a value is read by, for naming queues: the last key of a member path, or what
@@ -2980,12 +3144,7 @@ impl<'a> Run<'_, 'a> {
     /// (`QueueName.SocialIngestionFilter` is `social-ingestion-filter`), else the last name,
     /// in kebab case.
     fn queue_name(&self, path: &str) -> String {
-        if path.contains('.')
-            && let Some(v) = resolve_const(self.ws, 0, path, 0)
-        {
-            return kebab_name(&v);
-        }
-        kebab_name(path.rsplit('.').next().unwrap_or(path))
+        queue_name(self.ws, path)
     }
 
     /// The data a method call is made on, read without running anything: a local, or a
@@ -3010,6 +3169,10 @@ impl<'a> Run<'_, 'a> {
     /// a trailing `queue`: `fastify.queues.enrichmentHubspotDelivery`, then the field
     /// `#deliveryQueue`, is `enrichment-hubspot-delivery` (design: System view).
     fn queue_key(&self, receiver: &BTreeSet<D>) -> Option<String> {
+        // A client a seam made from a name: `createQueue(QueueName.Digest)` (Rule 6.18).
+        if let Some(p) = receiver.iter().find_map(|d| self.made_by.get(d)) {
+            return Some(self.queue_name(p));
+        }
         // A field written from a value read by name: `this.#deliveryQueue = deliveryQueue`,
         // given `fastify.queues.enrichmentHubspotDelivery`.
         if let Some(p) = receiver.iter().find_map(|d| self.data.at(*d).store.as_ref().and_then(|s| self.field_paths.get(s))) {
@@ -3119,12 +3282,8 @@ impl<'a> Run<'_, 'a> {
             };
         }
         if let Some((sk, function)) = self.sink(frame, &c.callee) {
-            self.hit(frame, "sink", &sk.module, &sk.function, c.span.start);
             let receiver = self.receiver_data(frame, &c.callee);
-            let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
-            let args = self.eval_args(frame, &c.arguments);
-            self.sink_target = named;
-            return self.sink_call(frame, &sk, &function, &args, c.span.start, &receiver);
+            return self.catalog_sink(frame, c, &sk, &function, &receiver);
         }
         // `prisma.$transaction(async (tx) => …)`: the function runs, given a value of the
         // receiver's type, and the call gives back what it returns (Rule 6.11).
@@ -3316,20 +3475,29 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
         }
-        if let Some(m) = method
+        // A method that changes its receiver (`items.push(x)`), unless the receiver's type
+        // names a sink for it: `queue.add(name, job)` on a queue client (Rule 6.18).
+        let typed_receiver = if let Some(m) = method
             && self.ws.catalog.mutates(m.property.name.as_str())
         {
-            let args = self.eval_args(frame, &c.arguments);
-            let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
             if let Some(chain) = self.store_chain(frame, &m.object) {
+                let args = self.eval_args(frame, &c.arguments);
+                let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
                 let d = self.store_datum(&chain);
                 self.store_write(frame, &chain.0, d, written);
                 return Val::Unknown;
             }
             let target = self.eval(frame, &m.object).data();
-            self.mutate(frame, target.clone(), &written);
-            return Val::Data(target);
-        }
+            if self.receiver_sink(&target, &m.property.name).is_none() {
+                let args = self.eval_args(frame, &c.arguments);
+                let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+                self.mutate(frame, target.clone(), &written);
+                return Val::Data(target);
+            }
+            Some(target)
+        } else {
+            None
+        };
         // `p.then(f)`, `p.catch(f)`, `p.finally(f)` pass the promise's value on; only
         // `then` hands it to its callback.
         if let Some(m) = method
@@ -3365,7 +3533,19 @@ impl<'a> Run<'_, 'a> {
             }
             return receiver;
         }
-        let receiver = method.map_or_else(BTreeSet::new, |m| self.eval(frame, &m.object).data());
+        let receiver = match (typed_receiver, method) {
+            (Some(r), _) => r,
+            (None, Some(m)) => self.eval(frame, &m.object).data(),
+            (None, None) => BTreeSet::new(),
+        };
+        // A method of a workspace class that implements an interface the catalog names a
+        // sink on: the catalog's, not the class's code (Rule 6.18).
+        if let Some(m) = method
+            && !receiver.iter().any(|d| self.data.at(*d).ty.named.is_some())
+            && let Some((sk, function)) = self.receiver_sink(&receiver, &m.property.name)
+        {
+            return self.catalog_sink(frame, c, &sk, &function, &receiver);
+        }
         // A method of a value whose type the catalog knows, whatever expression gave the
         // value: `reply.code(201).send(result)` (Rule 6.12).
         if let Some(m) = method
@@ -3378,11 +3558,7 @@ impl<'a> Run<'_, 'a> {
                 return Val::Data(receiver);
             }
             if let Some(sk) = self.ws.catalog.sink(&module, &function).cloned() {
-                self.hit(frame, "sink", &sk.module, &sk.function, c.span.start);
-                let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
-                let args = self.eval_args(frame, &c.arguments);
-                self.sink_target = named;
-                return self.sink_call(frame, &sk, &function, &args, c.span.start, &receiver);
+                return self.catalog_sink(frame, c, &sk, &function, &receiver);
             }
             if let Some(h) = self.ws.catalog.handler(&module, &function).cloned() {
                 self.hit(frame, "handler", &h.module, &h.function, c.span.start);
@@ -3439,6 +3615,21 @@ impl<'a> Run<'_, 'a> {
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));
         let result = self.fresh(frame, c.span.start, deps);
+        // A seam method nothing runs gives what its interface says it returns, typed for the
+        // catalog by its package; made from a name (`createQueue(QueueName.Digest)`), it is
+        // named by it (Rule 6.18).
+        if let Some((module, function)) = self.seam_call(frame, &c.callee, &receiver)
+            && let Some((tf, t)) = self.ws.seam_returns(&module, &function)
+        {
+            let package = self.ws.package_of(tf).unwrap_or(module);
+            let class = self.ws.files.at(tf).classes.contains_key(&t).then(|| (tf, t.clone()));
+            let x = self.data.at_mut(result);
+            x.ty.named = Some((package, t));
+            x.ty.class = class;
+            if let Some(p) = c.arguments.first().and_then(|a| a.as_expression()).and_then(|e| self.path_of(frame, e)) {
+                self.made_by.insert(result, p);
+            }
+        }
         let callee_name = match &c.callee {
             Expression::Identifier(id) => Some(id.name.to_string()),
             Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),

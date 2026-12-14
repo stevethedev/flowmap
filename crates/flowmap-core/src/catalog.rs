@@ -24,6 +24,10 @@ pub struct Sink {
     /// `dispatch(QueueName.SocialIngestionFilter, job)` (Rule 6.14).
     #[serde(default)]
     pub target_arg: Option<usize>,
+    /// Index of an options argument: when the object given there has a `repeat` key, the
+    /// call is a schedule, the Scheduler's use case (`BullMQ`'s repeatable jobs, Rule 6.18).
+    #[serde(default)]
+    pub repeat_arg: Option<usize>,
 }
 
 /// A function an actor answers: `fetch` (Server), `fileOpen` (User).
@@ -259,7 +263,17 @@ impl Catalog {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Teach {
     /// Sends one of its arguments out to an actor.
-    Sink { module: String, function: String, payload: usize, actor: Option<String>, target_arg: Option<usize> },
+    Sink {
+        module: String,
+        function: String,
+        payload: usize,
+        actor: Option<String>,
+        target_arg: Option<usize>,
+        /// Kept when an entry is edited; the app does not offer it (Rule 6.18).
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        repeat_arg: Option<usize>,
+    },
     /// An actor answers it.
     Exchange { module: String, function: String, actor: String },
     /// Runs the function it is given.
@@ -326,13 +340,16 @@ impl Teach {
         writeln!(out, "module = {}", q(module))?;
         writeln!(out, "function = {}", q(function))?;
         match self {
-            Self::Sink { payload, actor, target_arg, .. } => {
+            Self::Sink { payload, actor, target_arg, repeat_arg, .. } => {
                 writeln!(out, "payload = {payload}")?;
                 if let Some(a) = actor {
                     writeln!(out, "actor = {}", q(a))?;
                 }
                 if let Some(t) = target_arg {
                     writeln!(out, "target_arg = {t}")?;
+                }
+                if let Some(r) = repeat_arg {
+                    writeln!(out, "repeat_arg = {r}")?;
                 }
             }
             Self::Exchange { actor, .. } => writeln!(out, "actor = {}", q(actor))?,
@@ -369,6 +386,7 @@ impl Teach {
             payload: s.payload,
             actor: s.actor,
             target_arg: s.target_arg,
+            repeat_arg: s.repeat_arg,
         }));
         all.extend(c.exchange.into_iter().map(|x| Self::Exchange { module: x.module, function: x.function, actor: x.actor }));
         all.extend(c.callback.into_iter().map(|x| Self::Callback { module: x.module, function: x.function }));
@@ -565,6 +583,7 @@ mod tests {
             payload: 0,
             actor: Some("OpenAI".into()),
             target_arg: None,
+            repeat_arg: None,
         };
         let text = sink.to_toml("stage.ts:18").unwrap();
         assert_eq!(
@@ -573,9 +592,25 @@ mod tests {
         );
         assert_eq!(Teach::parse(&text).unwrap(), sink);
         // A queue sink names where its job goes (Rule 6.14): the TOML view keeps it.
-        let dispatch =
-            Teach::Sink { module: "*".into(), function: "dispatch".into(), payload: 1, actor: Some("Queue".into()), target_arg: Some(0) };
+        let dispatch = Teach::Sink {
+            module: "*".into(),
+            function: "dispatch".into(),
+            payload: 1,
+            actor: Some("Queue".into()),
+            target_arg: Some(0),
+            repeat_arg: None,
+        };
         assert_eq!(Teach::parse(&dispatch.to_toml("a.ts:1").unwrap()).unwrap(), dispatch);
+        // A schedule's options argument is kept when an entry is edited (Rule 6.18).
+        let schedule = Teach::Sink {
+            module: "@acme/queue".into(),
+            function: "QueueClient.add".into(),
+            payload: 1,
+            actor: Some("Queue".into()),
+            target_arg: None,
+            repeat_arg: Some(2),
+        };
+        assert_eq!(Teach::parse(&schedule.to_toml("a.ts:1").unwrap()).unwrap(), schedule);
         let ignore = Teach::Ignore { module: "clsx".into(), function: "default".into() };
         assert_eq!(Teach::parse(&ignore.to_toml("a.ts:1").unwrap()).unwrap(), ignore);
     }

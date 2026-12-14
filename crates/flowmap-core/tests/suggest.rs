@@ -82,3 +82,37 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     let click = found.iter().find(|s| s.id == "toolbar-export-drawing-click").unwrap();
     assert!(click.to_toml(".").unwrap().contains("\nevent = \"Click\"\n"), "{}", click.to_toml(".").unwrap());
 }
+
+/// Each repeatable job is suggested as a Scheduler use case, found where it is added; a
+/// one-off add is not (Rule 6.18).
+#[test]
+fn repeatable_jobs_are_suggested_as_scheduler_use_cases() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/schedules");
+    let src = dir.join("src");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let found = suggest_with(&src, &catalog).unwrap();
+    let rows: Vec<String> = found
+        .iter()
+        .map(|s| format!("{} | {} | {} | {} | {}", s.id, s.title, s.entry.entry, s.entry.actor, s.entry.site.as_deref().unwrap_or("-")))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "digest-schedule | digest schedule | worker/local.ts#startLocal | Scheduler | worker/local.ts:digest:schedule",
+            "coverage-export-schedule | coverage-export schedule | worker/main.ts#main | Scheduler | worker/main.ts:coverage-export:schedule",
+            "digest-schedule-2 | digest schedule | worker/main.ts#main | Scheduler | worker/main.ts:digest:schedule",
+            "reports-schedule | reports schedule | worker/main.ts#main | Scheduler | worker/main.ts:reports:schedule",
+            "coverage-export-stage | CoverageExportStage | worker/stages/coverage-export.ts#CoverageExportStage.handle | Queue | -",
+        ],
+        "{rows:#?}"
+    );
+    let opts = Options { catalog: catalog.clone(), ..Options::new(Tier::One, Level::Function) };
+    let cases: Vec<(String, flowmap_core::Entry)> = found.iter().map(|s| (s.id.clone(), s.entry.clone())).collect();
+    for s in &found {
+        analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
+    }
+    // And each checks healthy: the lookup knows the site form.
+    for h in flowmap_core::check::check(&src, &cases, &catalog).unwrap() {
+        assert_eq!(h.problem, None, "{}", h.id);
+    }
+}

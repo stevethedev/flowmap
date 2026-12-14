@@ -10,6 +10,8 @@
 //!   Queue use case.
 //! - A stage event handler, `worker.on("filter:completed", handler)`, is a Queue use case
 //!   whose site is the event's name: what runs when that stage's job ends.
+//! - A repeatable job, `queue.add(name, job, { repeat })`, is a Scheduler use case whose site
+//!   is `<queue>:schedule`: the setup that adds it, which the Scheduler starts.
 
 use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
@@ -93,7 +95,31 @@ fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Sugge
     // By site: the innermost function that registers a route is its entry.
     let mut found: BTreeMap<(String, u32), (u32, Suggestion)> = BTreeMap::new();
     let points = &ws.catalog.entry_point;
-    for (f, program) in ws.files.iter().zip(programs).filter(|(f, _)| !is_test(&f.rel)) {
+    for (i, (f, program)) in ws.files.iter().zip(programs).enumerate().filter(|(_, (f, _))| !is_test(&f.rel)) {
+        // A repeatable job is the Scheduler's use case, entered at the innermost function
+        // that adds it (Rule 6.18).
+        for (start, queue) in Schedules::of(ws, i, program) {
+            let inner = f
+                .fns
+                .iter()
+                .filter(|(_, d)| def_span(d).0 <= start && start < def_span(d).1)
+                .min_by_key(|(_, d)| def_span(d).1 - def_span(d).0);
+            if let Some((name, _)) = inner {
+                let s = Suggestion {
+                    id: slug(&format!("{queue} schedule")),
+                    title: format!("{queue} schedule"),
+                    entry: Entry {
+                        entry: format!("{}#{name}", f.rel),
+                        actor: "Scheduler".into(),
+                        event: None,
+                        site: Some(format!("{}:{queue}:schedule", f.rel)),
+                    },
+                    at: format!("{}:{}", f.rel, line(f.text, start)),
+                    package: None,
+                };
+                found.insert((f.rel.clone(), start), (0, s));
+            }
+        }
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
         for (start, s) in top_level(f, program, points).into_iter().chain(files(f, points)) {
@@ -306,6 +332,120 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
                 // The handler may be made here or elsewhere: `handlers.filterCompleted`.
                 let start = function_start(handler).unwrap_or_else(|| handler.span().start);
                 self.out.push((start, format!("{stage} {what}"), key.to_owned(), "Queue"));
+            }
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+/// Repeatable jobs in a file (Rule 6.18): a call to a sink with `repeat_arg` whose options
+/// argument has a `repeat` key, written there or in what a workspace function returns, on a
+/// client made for a queue's name (`provider.createQueue(QueueName.Digest)`, or a local
+/// `const reports = new Queue("reports")`). Each is where the add starts and the queue's name.
+pub(crate) struct Schedules<'w, 'a> {
+    ws: &'w Workspace<'a>,
+    file: usize,
+    /// The sinks' method names and the argument that holds their options.
+    methods: Vec<(String, usize)>,
+    /// Locals made for a queue, by name.
+    clients: BTreeMap<String, String>,
+    pub(crate) out: Vec<(u32, String)>,
+}
+
+impl<'w, 'a> Schedules<'w, 'a> {
+    pub(crate) fn of(ws: &'w Workspace<'a>, file: usize, program: &oxc_ast::ast::Program<'_>) -> Vec<(u32, String)> {
+        let methods: Vec<(String, usize)> =
+            ws.catalog.sink.iter().filter_map(|s| Some((s.function.rsplit('.').next()?.to_owned(), s.repeat_arg?))).collect();
+        if methods.is_empty() {
+            return Vec::new();
+        }
+        let mut v = Self { ws, file, methods, clients: BTreeMap::new(), out: Vec::new() };
+        v.visit_program(program);
+        v.out
+    }
+
+    /// The queue a client is made for: its first argument, a name or an enum member.
+    fn made_for(&self, e: &Expression<'_>) -> Option<String> {
+        let args = match e.without_parentheses() {
+            Expression::AwaitExpression(a) => return self.made_for(&a.argument),
+            Expression::NewExpression(n) => &n.arguments,
+            Expression::CallExpression(c) => &c.arguments,
+            _ => return None,
+        };
+        let text = self.ws.files.at(self.file).text;
+        match args.first()?.as_expression()?.without_parentheses() {
+            Expression::StringLiteral(sl) => sl.value.as_str().filter(|v| !v.is_empty()).map(crate::flow::kebab_name),
+            Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Identifier(_)) => {
+                text.get(m.span.start as usize..m.span.end as usize).map(|p| crate::flow::queue_name(self.ws, p))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether options repeat: `{ repeat: … }`, or a call to a workspace function that writes
+    /// a `repeat` key.
+    fn repeats(&self, e: &Expression<'_>) -> bool {
+        match e.without_parentheses() {
+            Expression::ObjectExpression(o) => o
+                .properties
+                .iter()
+                .any(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if crate::flow::key_text(&p.key).as_deref() == Some("repeat"))),
+            Expression::CallExpression(c) => {
+                let Expression::Identifier(id) = c.callee.without_parentheses() else {
+                    return false;
+                };
+                let Some((f, name)) = self.ws.resolve(self.file, id.name.as_str()) else {
+                    return false;
+                };
+                let Some(def) = self.ws.files.at(f).fns.get(&name) else {
+                    return false;
+                };
+                let mut has = HasRepeat(false);
+                match def {
+                    FnDef::Func(func) => {
+                        if let Some(b) = &func.body {
+                            has.visit_function_body(b);
+                        }
+                    }
+                    FnDef::Arrow(a) => has.visit_arrow_function_expression(a),
+                }
+                has.0
+            }
+            _ => false,
+        }
+    }
+}
+
+struct HasRepeat(bool);
+
+impl<'a> Visit<'a> for HasRepeat {
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        self.0 |= crate::flow::key_text(&it.key).as_deref() == Some("repeat");
+        walk::walk_object_property(self, it);
+    }
+}
+
+impl<'a> Visit<'a> for Schedules<'_, 'a> {
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(id) = &it.id
+            && let Some(q) = it.init.as_ref().and_then(|e| self.made_for(e))
+        {
+            self.clients.insert(id.name.to_string(), q);
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(m) = &it.callee
+            && let Some((_, arg)) = self.methods.iter().find(|(n, _)| n == m.property.name.as_str())
+            && it.arguments.get(*arg).and_then(|a| a.as_expression()).is_some_and(|e| self.repeats(e))
+        {
+            let queue = match m.object.without_parentheses() {
+                Expression::Identifier(id) => self.clients.get(id.name.as_str()).cloned(),
+                o => self.made_for(o),
+            };
+            if let Some(q) = queue {
+                self.out.push((it.span.start, q));
             }
         }
         walk::walk_call_expression(self, it);

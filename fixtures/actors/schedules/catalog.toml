@@ -1,0 +1,8 @@
+# The worker's queue client: a job added to it goes to the Queue, argument 1 the job. An add
+# whose argument 2 holds `repeat` is a schedule (Rule 6.18).
+[[sink]]
+module = "@acme/queue"
+function = "QueueClient.add"
+payload = 1
+actor = "Queue"
+repeat_arg = 2
