@@ -1934,6 +1934,8 @@ impl<'a> Run<'_, 'a> {
                 if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
                     return self.ask_actor(frame, &actor, &function, &args, t.span.start);
                 }
+                let receiver = self.receiver_data(frame, &t.tag);
+                self.note_unknown(frame, &t.tag, &receiver, t.span.start);
                 // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
                 let deps = args.iter().flat_map(Val::data).collect();
                 let d = self.fresh(frame, t.span.start, deps);
@@ -2237,8 +2239,15 @@ impl<'a> Run<'_, 'a> {
         match file.imports.get(root) {
             // An imported function, called directly; a workspace module by its specifier.
             Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
-            // `mime.contentType(v)`, mime from `require('mime-types')`.
-            Some(imp) if imp.name == "*" && imp.file.is_none() => path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join("."))),
+            // `mime.contentType(v)`, mime from `require('mime-types')`, `import * as mime` or a
+            // default import: the module object, so the path after it.
+            Some(imp) if (imp.name == "*" || imp.name == "default") && imp.file.is_none() => {
+                path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join(".")))
+            }
+            // `http.fetch(v)`, `import { client as http } from "sdk"`: the export's own name.
+            Some(imp) if imp.file.is_none() => {
+                path.split_first().map(|(_, rest)| (imp.module.clone(), format!("{}.{}", imp.name, rest.join("."))))
+            }
             Some(_) => None,
             None => Some(("globalThis".to_owned(), path.join("."))),
         }
@@ -2339,6 +2348,7 @@ impl<'a> Run<'_, 'a> {
             && module != "globalThis"
             && !module.starts_with('.')
             && !module.starts_with('/')
+            && !self.ws.is_workspace_specifier(&module)
             && self.ws.resolve_module(frame.file, &module).is_none();
         if !outside || self.ws.catalog.ignored(&module, &function) {
             return;
@@ -3052,20 +3062,31 @@ impl<'a> Run<'_, 'a> {
         if let Some((module, function)) = self.boundary_name(frame, &c.callee)
             && self.ws.catalog.callback(&module, &function)
         {
+            let receiver = self.receiver_data(frame, &c.callee);
             let args = self.eval_args(frame, &c.arguments);
             let ty = function.split('.').next().unwrap_or(&function).to_owned();
             let mut out = BTreeSet::new();
+            let mut ran = false;
             for a in &args {
                 if let Some(t) = self.target(a.clone()) {
                     let given = self.fresh(frame, c.span.start, BTreeSet::new());
                     self.data.at_mut(given).ty.named = Some((module.clone(), ty.clone()));
                     self.call_at = Some((frame.file, c.span.start));
                     out.extend(self.invoke(frame, t, &[Val::one(given)]).data());
+                    ran = true;
                 }
             }
-            if !out.is_empty() {
+            if ran {
                 return Val::Data(out);
             }
+            // Given no function (`$transaction([a, b])`): the catalog still covers the call, and
+            // the asker creates its result from what it was given (Rule 1.6).
+            let mut deps = receiver;
+            deps.extend(args.iter().flat_map(Val::data));
+            let result = self.fresh(frame, c.span.start, deps);
+            let name = function.rsplit('.').next().unwrap_or(&function);
+            self.data.at_mut(result).hint.get_or_insert_with(|| format!("{name}()"));
+            return Val::one(result);
         }
         // `handlers.bioLinkCompleted(context, result)`, handlers an object a function returned
         // with its functions in it (Rule 1.21).

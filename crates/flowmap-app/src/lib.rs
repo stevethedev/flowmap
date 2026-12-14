@@ -19,7 +19,7 @@ use project::{Project, UseCaseSummary};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use store::{SavedView, Store};
 use tauri::{AppHandle, Emitter, Manager};
@@ -58,6 +58,8 @@ struct App {
     earlier: Mutex<Option<Earlier>>,
     /// The newer release the last check found, for Install to download.
     update: Mutex<Option<tauri_plugin_updater::Update>>,
+    /// The last read of the settings failed, so reading the ones in use again is news.
+    settings_failed: AtomicBool,
 }
 
 struct Earlier {
@@ -134,6 +136,10 @@ fn tsc(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn opened(state: &App, root: &std::path::Path) -> Opened {
+    // The last project's watcher and use case go with it: a batch it collected is not this one's.
+    *lock(&state.watcher) = None;
+    *lock(&state.case) = None;
+    state.settings_failed.store(false, Ordering::SeqCst);
     *lock(&state.analysis) = None;
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
@@ -158,6 +164,17 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
             }
         }
     }
+}
+
+/// Opens the folder at `root` and watches it, so settings made or edited by hand are read
+/// before any use case runs: a folder without them, or without use cases, too.
+fn open_watching(app: &AppHandle, state: &App, root: &std::path::Path) -> Opened {
+    let o = opened(state, root);
+    let at = lock(&state.root).clone();
+    if let Some(at) = at {
+        watch(app, state, &at);
+    }
+    o
 }
 
 fn job(state: &App, case: &str) -> Res<Job> {
@@ -260,7 +277,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
     let at = root.to_path_buf();
     let handler = move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
-            && ev.paths.iter().any(|p| (watched(p) && !ignored(&kept, p)) || project::is_config(&at, p))
+            && ev.paths.iter().any(|p| wanted(&kept, &at, p))
         {
             drop(tx.send(ev));
         }
@@ -292,7 +309,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             if !changes.is_empty() || reread {
                 // Any change can change any use case: the system view is made again.
                 *lock(&app.state::<App>().system) = None;
-                reanalyze(&app, &changes);
+                reanalyze(&app, &root, &changes);
             }
         }
     });
@@ -301,6 +318,17 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
 /// Whether a watcher event's path matters: a source file, or a folder that may hold some.
 fn watched(p: &std::path::Path) -> bool {
     flowmap_core::tsgo::is_source(p) || p.extension().is_none()
+}
+
+/// Whether the watcher of the project at `root` passes on an event at `p`: a watched path
+/// no `.gitignore` ignores, or the project's settings and their folder, even when ignored.
+fn wanted(ignores: &[ignore::gitignore::Gitignore], root: &std::path::Path, p: &std::path::Path) -> bool {
+    (watched(p) && !ignored(ignores, p)) || project::is_config(root, p) || *p == root.join(".flowmap")
+}
+
+/// Whether a batch the watcher of `batch` collected is for the folder open now.
+fn same_root(open: Option<&std::path::Path>, batch: &std::path::Path) -> bool {
+    open == Some(batch)
 }
 
 /// `root` and the folders under it, without skipped folders, folders a `.gitignore`
@@ -399,32 +427,81 @@ fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: 
     settings
 }
 
+/// What reading the settings again found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reread {
+    /// They differ from those in use.
+    Changed,
+    /// They are those in use.
+    Same,
+    /// A file does not read.
+    Failed,
+}
+
+/// Whether the webview hears of the settings, and the use case runs again: when they changed,
+/// or when they read again after a failure, so the webview's error clears.
+const fn tell(now: Reread, failed_before: bool) -> bool {
+    match now {
+        Reread::Changed => true,
+        Reread::Same => failed_before,
+        Reread::Failed => false,
+    }
+}
+
+/// The use case on screen, unless the settings no longer have it.
+fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> Option<String> {
+    case.filter(|c| has(c))
+}
+
 /// Reads the project's settings again after a `.flowmap/*.toml` file changed. True when
-/// they differ from those in use, which are then replaced and the webview told. A file
-/// that does not read keeps the settings in use, and the webview is told why.
+/// the use case on screen should run again (`tell`); the settings are then replaced and the
+/// webview told. A file that does not read keeps the settings in use, and the webview is
+/// told why. Nothing is done when another folder was opened since the batch began.
 fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     let state = app.state::<App>();
-    let fresh = match Project::open(root) {
-        Ok(p) => p,
+    let read = Project::open(root);
+    let open = lock(&state.root);
+    if !same_root(open.as_deref(), root) {
+        return false;
+    }
+    let mut guard = lock(&state.project);
+    let now = match &read {
+        Err(_) => Reread::Failed,
+        Ok(fresh) if guard.as_ref().is_some_and(|p| p.same_settings(fresh)) => Reread::Same,
+        Ok(_) => Reread::Changed,
+    };
+    let failed_before = state.settings_failed.swap(now == Reread::Failed, Ordering::SeqCst);
+    let fresh = match read {
+        Ok(fresh) => fresh,
         Err(e) => {
             let problem = Some(format!("{e}; still using the settings read before"));
             drop(app.emit("flowmap://updated", Updated { tier: 0, millis: 0, problem, diagnostics: None, stale: false }));
             return false;
         }
     };
-    let mut guard = lock(&state.project);
-    if guard.as_ref().is_some_and(|p| p.same_settings(&fresh)) {
+    if !tell(now, failed_before) {
         return false;
     }
-    let last_case = lock(&state.case).clone().filter(|c| fresh.cases.contains_key(c));
-    let opened = Opened { name: fresh.name.clone(), cases: fresh.summaries(), problem: None, last_case };
-    *guard = Some(fresh);
+    if now == Reread::Changed {
+        *guard = Some(fresh);
+    }
+    let Some(p) = guard.as_ref() else {
+        return false;
+    };
+    // A use case removed or renamed by hand is not run again; the webview picks another.
+    let mut case = lock(&state.case);
+    *case = still_shown(case.take(), |c| p.cases.contains_key(c));
+    let opened = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case: case.clone() };
+    drop(case);
     drop(guard);
+    // The system view joins every use case: made again for the new ones.
+    *lock(&state.system) = None;
     drop(app.emit("flowmap://project", opened));
+    drop(open);
     true
 }
 
-fn reanalyze(app: &AppHandle, changes: &FileChanges) {
+fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
     let state = app.state::<App>();
     let Some(case) = lock(&state.case).clone() else {
         return;
@@ -440,7 +517,9 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
         }
         Err(e) => Err(e),
     };
-    if state.generation.load(Ordering::SeqCst) != generation {
+    // Another folder opened meanwhile: this run is not about what is on screen.
+    let open = lock(&state.root);
+    if state.generation.load(Ordering::SeqCst) != generation || !same_root(open.as_deref(), root) {
         return;
     }
     let updated = match result {
@@ -459,6 +538,7 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
         Err(e) => Updated { tier: 0, millis: millis(started), problem: Some(e), diagnostics: None, stale: false },
     };
     drop(app.emit("flowmap://updated", updated));
+    drop(open);
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -669,6 +749,52 @@ mod watch_tests {
         assert!(ignored(&ignores, &root.join("src/app/debug.log")));
         assert!(ignored(&ignores, &root.join("src/gen/a.ts")));
         assert!(!ignored(&ignores, &root.join("src/app/a.ts")));
+        drop(std::fs::remove_dir_all(&root));
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_batch_counts_only_for_the_project_open_now() {
+        assert!(same_root(Some(Path::new("/p/a")), Path::new("/p/a")));
+        assert!(!same_root(Some(Path::new("/p/b")), Path::new("/p/a")));
+        assert!(!same_root(None, Path::new("/p/a")));
+    }
+
+    #[test]
+    fn same_settings_after_a_failed_read_are_told_once() {
+        assert!(tell(Reread::Changed, false));
+        assert!(tell(Reread::Changed, true));
+        assert!(!tell(Reread::Same, false));
+        assert!(tell(Reread::Same, true));
+        assert!(!tell(Reread::Failed, false));
+        assert!(!tell(Reread::Failed, true));
+    }
+
+    #[test]
+    fn a_use_case_gone_from_the_settings_is_no_longer_shown() {
+        let cases: BTreeSet<&str> = ["a", "b"].into_iter().collect();
+        assert_eq!(still_shown(Some("a".into()), |c| cases.contains(c)), Some("a".into()));
+        assert_eq!(still_shown(Some("gone".into()), |c| cases.contains(c)), None);
+        assert_eq!(still_shown(None, |c| cases.contains(c)), None);
+    }
+
+    #[test]
+    fn the_settings_folder_is_watched_even_when_gitignored() {
+        let root = std::env::temp_dir().join(format!("flowmap-wanted-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(root.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join(".gitignore"), ".flowmap/\n/out\n").unwrap();
+        let (_, ignores) = folders(&root);
+        assert!(wanted(&ignores, &root, &root.join(".flowmap")));
+        assert!(wanted(&ignores, &root, &root.join(".flowmap/catalog.toml")));
+        assert!(!wanted(&ignores, &root, &root.join("out")));
+        assert!(wanted(&ignores, &root, &root.join("a.ts")));
         drop(std::fs::remove_dir_all(&root));
     }
 }
