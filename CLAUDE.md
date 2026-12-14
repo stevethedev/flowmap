@@ -261,6 +261,13 @@ npm run changeset                                # a changelog note for a change
    written when an id is taken or repeated), `rank_suggestions(onRank: Channel<Ranked>)` (a newer ranking or
    `stop_ranking` stops it; so does a closed channel). Webview: `model/suggest.ts` (groups, ranking order, small flows
    under 3 lines last, `toggled`), `useTrying`, `useRanking` (stops when the panel closes), `SuggestionsPanel`.
+   Entry points (design: Teaching Flowmap, PR 5 of 7; Rule 6.15): `[[entry_point]]` catalog entries in three forms,
+   `call` (module, function matched on the callee's tail, `handler` and `title` arguments, actor), `file` (`files` glob,
+   `exports`) and `jsx` (`props`, DOM events on lowercase elements). `suggest::suggest_with(src, catalog)` reads them
+   (the app passes the project's catalog); built-ins cover node-cron, node-schedule, tRPC, Next.js `app/**/route.*` and
+   `on*` props. At a file's top level only named handlers are found. A call an entry point names is not an unknown call.
+   `Teach::EntryPoint` (call form only); the webview's "Registers a function that runs later" effect (`whoLabel`).
+   Catalog rows of the file and jsx forms are named by their pattern (`project::key_of`). Fixture suggest/entry-points.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

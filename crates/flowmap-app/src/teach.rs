@@ -215,6 +215,17 @@ mod tests {
     }
 
     #[test]
+    fn a_taught_entry_point_covers_the_call_it_names_and_changes_nothing_else_here() {
+        let teach =
+            Teach::EntryPoint { module: "lodash-es".into(), function: "kebabCase".into(), handler: 0, title: None, actor: "Queue".into() };
+        let origin = key("lodash-es", "kebabCase");
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:19", &origin)).unwrap();
+        assert!(p.covers_origin);
+        assert_eq!(p.matched_here, 1);
+        assert_eq!(p.gaps_before, p.gaps_after);
+    }
+
+    #[test]
     fn an_entry_that_matches_nothing_covers_nothing() {
         let teach = Teach::Fluent { module: "openai".into(), function: "Nope.x".into() };
         let origin = key("openai", "OpenAI.responses.create");

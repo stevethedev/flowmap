@@ -77,6 +77,9 @@ describe("editing an entry", () => {
       { kind: "callback", module: "m", function: "f" },
       { kind: "fluent", module: "m", function: "f" },
       { kind: "ignore", module: "m", function: "f" },
+      { kind: "entry_point", module: "m", function: "f", handler: 1, title: 0, actor: "Queue" },
+      // Written by hand: a title that is not the first argument is kept.
+      { kind: "entry_point", module: "m", function: "f", handler: 0, title: 2, actor: "Scheduler" },
     ] as const) {
       const r = row({ kind: teach.kind, module: "m", function: "f", teach });
       const call = callOf(r);

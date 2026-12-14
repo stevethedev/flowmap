@@ -182,3 +182,56 @@ params = ["FastifyRequest", "FastifyReply"]
 # Methods that change their receiver in place (Rule 5.2).
 [[mutator]]
 methods = ["push", "pop", "splice", "sort", "reverse", "fill", "set", "add", "delete", "clear"]
+
+# Entry points (spec: Rule 6.15): where use cases start, for Find use cases to suggest.
+# Schedules: the function runs on its own, titled by its schedule.
+[[entry_point]]
+form = "call"
+module = "node-cron"
+function = "schedule"
+handler = 1
+title = 0
+actor = "Scheduler"
+
+[[entry_point]]
+form = "call"
+module = "node-schedule"
+function = "scheduleJob"
+handler = 1
+title = 0
+actor = "Scheduler"
+
+# tRPC procedures, `t.procedure.input(schema).mutation(fn)`, titled by their router key.
+[[entry_point]]
+form = "call"
+module = "*"
+function = "*.mutation"
+handler = 0
+actor = "Client"
+
+[[entry_point]]
+form = "call"
+module = "*"
+function = "*.query"
+handler = 0
+actor = "Client"
+
+[[entry_point]]
+form = "call"
+module = "*"
+function = "*.subscription"
+handler = 0
+actor = "Client"
+
+# Next.js route handlers in the app router.
+[[entry_point]]
+form = "file"
+files = "**/app/**/route.*"
+exports = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+actor = "Client"
+
+# React DOM events: `onClick` on an element.
+[[entry_point]]
+form = "jsx"
+props = "on*"
+actor = "User"

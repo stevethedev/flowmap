@@ -193,6 +193,14 @@ pub(crate) struct CatalogRow {
     pub builtin: bool,
 }
 
+/// What names an entry: its `module` and `function`, or for an entry point of the file or jsx
+/// form, none and its `files` or `props` pattern.
+fn key_of(table: &toml_edit::Table) -> (&str, &str) {
+    let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str);
+    let function = field("function").or_else(|| field("files")).or_else(|| field("props"));
+    (field("module").unwrap_or_default(), function.unwrap_or_default())
+}
+
 /// The rows of a catalog's text, in the order they are written.
 fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
@@ -200,7 +208,7 @@ fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
     for (kind, item) in doc.iter() {
         let Some(tables) = item.as_array_of_tables() else { continue };
         for (index, table) in tables.iter().enumerate() {
-            let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str).unwrap_or_default().to_owned();
+            let (module, function) = key_of(table);
             let mut one = toml_edit::DocumentMut::new();
             let mut alone = toml_edit::ArrayOfTables::new();
             alone.push(table.clone());
@@ -209,8 +217,8 @@ fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
             let row = CatalogRow {
                 kind: kind.to_owned(),
                 index,
-                module: field("module"),
-                function: field("function"),
+                module: module.to_owned(),
+                function: function.to_owned(),
                 teach: Teach::parse(&text).ok(),
                 text: text.trim().to_owned(),
                 builtin,
@@ -253,8 +261,7 @@ fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, en
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
     let tables = doc.get_mut(kind).and_then(toml_edit::Item::as_array_of_tables_mut).ok_or_else(changed)?;
     let table = tables.get(index).ok_or_else(changed)?;
-    let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str);
-    if field("module") != Some(expect.module.as_str()) || field("function") != Some(expect.function.as_str()) {
+    if key_of(table) != (expect.module.as_str(), expect.function.as_str()) {
         return Err(changed());
     }
     tables.remove(index);
@@ -553,6 +560,27 @@ mod tests {
         assert!(text.contains("# Our own: the email client.\n[[sink]]"), "{text}");
         assert!(text.contains("[[handler]]"), "{text}");
         assert!(!Project::open(&dir).unwrap().catalog.ignored("clsx", "default"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn entry_points_are_rows_named_by_their_call_files_or_props_and_can_be_removed() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let text = "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerJob\"\nhandler = 1\nactor = \"Queue\"\n\n\
+                    [[entry_point]]\nform = \"file\"\nfiles = \"pages/**/*.ts\"\nexports = [\"default\"]\nactor = \"Client\"\n\n\
+                    [[entry_point]]\nform = \"jsx\"\nprops = \"on*\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(CATALOG), text).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let brief: Vec<(usize, &str, &str, bool)> =
+            rows.iter().map(|r| (r.index, r.module.as_str(), r.function.as_str(), r.teach.is_some())).collect();
+        assert_eq!(brief, [(0, "@acme/jobs", "registerJob", true), (1, "", "pages/**/*.ts", false), (2, "", "on*", false)]);
+        let props = Key { module: String::new(), function: "on*".into() };
+        remove_catalog_entry(&dir, "entry_point", 2, &props).unwrap();
+        let files = Key { module: String::new(), function: "pages/**/*.ts".into() };
+        remove_catalog_entry(&dir, "entry_point", 1, &files).unwrap();
+        let left = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        assert!(left.contains("registerJob") && !left.contains("pages/") && !left.contains("on*"), "{left}");
         drop(std::fs::remove_dir_all(dir));
     }
 

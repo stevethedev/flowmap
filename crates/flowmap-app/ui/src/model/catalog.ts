@@ -54,6 +54,8 @@ export function formOf(teach: Teach): TeachForm {
       return { effect: "asks", actor: teach.actor, arg: null, key };
     case "callback":
       return { effect: "runs", actor: "", arg: null, key };
+    case "entry_point":
+      return { effect: "registers", actor: teach.actor, arg: teach.handler, title: teach.title, key };
     case "fluent":
       return { effect: "chains", actor: "", arg: null, key };
     case "ignore":
@@ -66,7 +68,7 @@ const ARGS = 3;
 
 /** A call for Teach's panel to edit an entry by: its own key, its arguments by place. */
 export function callOf(row: CatalogRow): UnknownCall {
-  const sent = row.teach?.kind === "sink" ? row.teach.payload + 1 : 0;
+  const sent = row.teach?.kind === "sink" ? row.teach.payload + 1 : row.teach?.kind === "entry_point" ? row.teach.handler + 1 : 0;
   return {
     site: siteOf(row),
     box_id: "",

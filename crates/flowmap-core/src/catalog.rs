@@ -120,6 +120,8 @@ pub struct Catalog {
     pub handler: Vec<Handler>,
     #[serde(default)]
     pub ignore: Vec<Ignore>,
+    #[serde(default)]
+    pub entry_point: Vec<EntryPoint>,
 }
 
 impl Catalog {
@@ -152,9 +154,10 @@ impl Catalog {
             }
             Some(v) => return Err(format!("version must be 1, not {v}")),
         }
-        for x in &c.exchange {
-            if x.actor.is_empty() || !x.actor.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
-                return Err(format!("actor `{}` must be one word", x.actor));
+        let actors = c.exchange.iter().map(|x| x.actor.as_str()).chain(c.entry_point.iter().map(EntryPoint::actor));
+        for actor in actors {
+            if actor.is_empty() || !actor.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+                return Err(format!("actor `{actor}` must be one word"));
             }
         }
         Ok(c)
@@ -170,6 +173,7 @@ impl Catalog {
         self.fluent.extend(more.fluent);
         self.handler.extend(more.handler);
         self.ignore.extend(more.ignore);
+        self.entry_point.extend(more.entry_point);
         self
     }
 
@@ -264,6 +268,9 @@ pub enum Teach {
     Fluent { module: String, function: String },
     /// Has no effect that matters.
     Ignore { module: String, function: String },
+    /// Registers a function something else runs later, which starts a use case (Rule 6.15).
+    #[serde(rename = "entry_point")]
+    EntryPoint { module: String, function: String, handler: usize, title: Option<usize>, actor: String },
 }
 
 impl Teach {
@@ -275,13 +282,18 @@ impl Teach {
             | Self::Exchange { module, function, .. }
             | Self::Callback { module, function }
             | Self::Fluent { module, function }
-            | Self::Ignore { module, function } => (module, function),
+            | Self::Ignore { module, function }
+            | Self::EntryPoint { module, function, .. } => (module, function),
         }
     }
 
     /// Whether the entry matches a call named `module`'s `function`, as the walk would look it up.
     #[must_use]
     pub fn covers(&self, module: &str, function: &str) -> bool {
+        if let Self::EntryPoint { module: m, function: f, handler, title, actor } = self {
+            let point = EntryPoint::Call { module: m.clone(), function: f.clone(), handler: *handler, title: *title, actor: actor.clone() };
+            return point.calls(Some(module), &function.split('.').collect::<Vec<_>>());
+        }
         let (m, f) = self.key();
         module_is(m, module) && matches(f, function)
     }
@@ -303,10 +315,14 @@ impl Teach {
             Self::Callback { .. } => ("callback", self.key()),
             Self::Fluent { .. } => ("fluent", self.key()),
             Self::Ignore { .. } => ("ignore", self.key()),
+            Self::EntryPoint { .. } => ("entry_point", self.key()),
         };
         let mut out = String::new();
         writeln!(out, "# Taught at {note}")?;
         writeln!(out, "[[{table}]]")?;
+        if matches!(self, Self::EntryPoint { .. }) {
+            writeln!(out, "form = \"call\"")?;
+        }
         writeln!(out, "module = {}", q(module))?;
         writeln!(out, "function = {}", q(function))?;
         match self {
@@ -320,6 +336,13 @@ impl Teach {
                 }
             }
             Self::Exchange { actor, .. } => writeln!(out, "actor = {}", q(actor))?,
+            Self::EntryPoint { handler, title, actor, .. } => {
+                writeln!(out, "handler = {handler}")?;
+                if let Some(t) = title {
+                    writeln!(out, "title = {t}")?;
+                }
+                writeln!(out, "actor = {}", q(actor))?;
+            }
             Self::Callback { .. } | Self::Fluent { .. } | Self::Ignore { .. } => {}
         }
         Ok(out)
@@ -334,7 +357,10 @@ impl Teach {
     pub fn parse(text: &str) -> Result<Self, String> {
         let c = Catalog::parse(text)?;
         if !c.mutator.is_empty() || !c.handler.is_empty() {
-            return Err("only sink, exchange, callback, fluent and ignore entries are taught here".into());
+            return Err("only sink, exchange, callback, fluent, ignore and call entry_point entries are taught here".into());
+        }
+        if c.entry_point.iter().any(|p| !matches!(p, EntryPoint::Call { .. })) {
+            return Err("only a call entry_point is taught from a call".into());
         }
         let mut all: Vec<Self> = Vec::new();
         all.extend(c.sink.into_iter().map(|s| Self::Sink {
@@ -348,6 +374,12 @@ impl Teach {
         all.extend(c.callback.into_iter().map(|x| Self::Callback { module: x.module, function: x.function }));
         all.extend(c.fluent.into_iter().map(|x| Self::Fluent { module: x.module, function: x.function }));
         all.extend(c.ignore.into_iter().map(|x| Self::Ignore { module: x.module, function: x.function }));
+        all.extend(c.entry_point.into_iter().filter_map(|p| match p {
+            EntryPoint::Call { module, function, handler, title, actor } => {
+                Some(Self::EntryPoint { module, function, handler, title, actor })
+            }
+            EntryPoint::File { .. } | EntryPoint::Jsx { .. } => None,
+        }));
         match <[Self; 1]>::try_from(all) {
             Ok([one]) => Ok(one),
             Err(all) => Err(format!("write exactly one entry, not {}", all.len())),
@@ -361,6 +393,90 @@ fn module_is(entry: &str, module: &str) -> bool {
     module == entry || module.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Where a use case starts, for Find use cases to suggest (design: Teaching Flowmap; spec:
+/// Rule 6.15).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "form", rename_all = "lowercase", deny_unknown_fields)]
+pub enum EntryPoint {
+    /// A call that registers a function something else runs later: `cron.schedule(spec, fn)`.
+    /// `function` matches the end of the callee's dotted path, calls in a chain skipped, so
+    /// `*.mutation` matches `t.procedure.input(s).mutation`; `module = "*"` matches any
+    /// receiver, imported or not.
+    Call {
+        module: String,
+        function: String,
+        /// The argument that is the function.
+        handler: usize,
+        /// The argument whose text titles it; else the key it is the value of, if any.
+        #[serde(default)]
+        title: Option<usize>,
+        actor: String,
+    },
+    /// Files whose path matches `files` (`*` within a name, `**` any folders) and that make
+    /// one of `exports`: `app/**/route.ts` exporting `GET`.
+    File { files: String, exports: Vec<String>, actor: String },
+    /// Event props on DOM elements whose name matches `props` (`on*` is `on` and a capital).
+    Jsx { props: String, actor: String },
+}
+
+impl EntryPoint {
+    /// The actor whose request starts what the entry point registers.
+    #[must_use]
+    pub fn actor(&self) -> &str {
+        match self {
+            Self::Call { actor, .. } | Self::File { actor, .. } | Self::Jsx { actor, .. } => actor,
+        }
+    }
+
+    /// Whether a call matches: `module` is what the callee's root was imported from (None
+    /// for a root that is not an import), `path` the dotted names after it.
+    #[must_use]
+    pub fn calls(&self, module: Option<&str>, path: &[&str]) -> bool {
+        let Self::Call { module: m, function, .. } = self else {
+            return false;
+        };
+        let module_ok = m == "*" || module.is_some_and(|got| module_is(m, got));
+        let p: Vec<&str> = function.split('.').collect();
+        module_ok && path.len() >= p.len() && p.iter().rev().zip(path.iter().rev()).all(|(a, b)| *a == "*" || a == b)
+    }
+}
+
+/// Whether `name` matches a props pattern: `on*` is `on` and a capital letter, then anything.
+#[must_use]
+pub fn prop_matches(pattern: &str, name: &str) -> bool {
+    pattern
+        .strip_suffix('*')
+        .map_or(pattern == name, |head| name.strip_prefix(head).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase())))
+}
+
+/// What a files pattern matched in `rel`: the folders the last `**` stood for, joined by `/`
+/// (`""` for none); None when it does not match.
+#[must_use]
+pub fn glob(pattern: &str, rel: &str) -> Option<String> {
+    fn name(p: &str, n: &str) -> bool {
+        match p.split_once('*') {
+            None => p == n,
+            Some((head, tail)) => {
+                n.strip_prefix(head).is_some_and(|rest| (0..=rest.len()).any(|i| rest.get(i..).is_some_and(|r| name(tail, r))))
+            }
+        }
+    }
+    // What matched, and what the last `**` stood for (`""` until one has).
+    fn go(p: &[&str], r: &[&str], last: &str) -> Option<String> {
+        match (p.split_first(), r.split_first()) {
+            (None, None) => Some(last.to_owned()),
+            (Some((&"**", rest)), _) => {
+                (0..=r.len()).rev().find_map(|k| go(rest, r.get(k..).unwrap_or_default(), &r.get(..k).unwrap_or_default().join("/")))
+            }
+            (Some((pp, prest)), Some((rr, rrest))) if name(pp, rr) => go(prest, rrest, last),
+            _ => None,
+        }
+    }
+    let p: Vec<&str> = pattern.split('/').collect();
+    let r: Vec<&str> = rel.split('/').collect();
+    go(&p, &r, "")
+}
+
 /// Whether a catalog function matches a called one: the same dotted names, where `*`
 /// matches any one name (`PrismaClient.*.*` matches `PrismaClient.booking.findFirst`).
 fn matches(pattern: &str, function: &str) -> bool {
@@ -371,6 +487,54 @@ fn matches(pattern: &str, function: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taught_entry_point_is_a_call_form_table_that_reads_back() {
+        let job = Teach::EntryPoint {
+            module: "@acme/jobs".into(),
+            function: "registerJob".into(),
+            handler: 1,
+            title: Some(0),
+            actor: "Queue".into(),
+        };
+        let text = job.to_toml("jobs.ts:10").unwrap();
+        assert!(text.contains("[[entry_point]]\nform = \"call\"\n"), "{text}");
+        assert_eq!(Teach::parse(&text).unwrap(), job);
+        assert!(job.covers("@acme/jobs", "registerJob") && !job.covers("@acme/jobs", "register"));
+        // The file and DOM forms are not taught from a call.
+        Teach::parse("[[entry_point]]\nform = \"jsx\"\nprops = \"on*\"\nactor = \"User\"\n").unwrap_err();
+        // Its actor is one word, as an exchange's is.
+        Catalog::parse("[[entry_point]]\nform = \"jsx\"\nprops = \"on*\"\nactor = \"Two words\"\n").unwrap_err();
+    }
+
+    #[test]
+    fn entry_points_read_and_match() {
+        let c = Catalog::parse(
+            "[[entry_point]]\nform = \"call\"\nmodule = \"*\"\nfunction = \"*.mutation\"\nhandler = 0\nactor = \"Client\"\n\n\
+             [[entry_point]]\nform = \"file\"\nfiles = \"**/app/**/route.*\"\nexports = [\"GET\"]\nactor = \"Client\"\n",
+        )
+        .unwrap();
+        let call = &c.entry_point[0];
+        assert!(call.calls(None, &["t", "procedure", "input", "mutation"]));
+        assert!(!call.calls(None, &["mutation"]));
+        let cron =
+            EntryPoint::Call { module: "node-cron".into(), function: "schedule".into(), handler: 1, title: Some(0), actor: "S".into() };
+        assert!(cron.calls(Some("node-cron"), &["schedule"]));
+        assert!(!cron.calls(None, &["schedule"]));
+        assert!(!cron.calls(Some("cron"), &["schedule"]));
+        Catalog::parse("[[entry_point]]\nform = \"call\"\nmodule = \"m\"\nfunction = \"f\"\nhandler = 0\nactor = \"A\"\nextra = 1\n")
+            .unwrap_err();
+        Catalog::parse("[[entry_point]]\nform = \"cron\"\nactor = \"A\"\n").unwrap_err();
+    }
+
+    #[test]
+    fn files_patterns_match_and_say_what_the_last_double_star_stood_for() {
+        assert_eq!(glob("**/app/**/route.*", "app/users/[id]/route.ts").as_deref(), Some("users/[id]"));
+        assert_eq!(glob("**/app/**/route.*", "src/app/route.js").as_deref(), Some(""));
+        assert_eq!(glob("**/app/**/route.*", "app/users/page.tsx"), None);
+        assert_eq!(glob("pages/api/*.ts", "pages/api/users.ts").as_deref(), Some(""));
+        assert!(prop_matches("on*", "onClick") && !prop_matches("on*", "one") && !prop_matches("on*", "on"));
+    }
 
     #[test]
     fn a_module_matches_its_own_paths_only() {

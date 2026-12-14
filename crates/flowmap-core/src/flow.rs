@@ -2353,6 +2353,12 @@ impl<'a> Run<'_, 'a> {
             self.hit(frame, "ignore", &entry.module, &entry.function, c.span.start);
             return;
         }
+        // A call that registers a use case's start is known: Find use cases lists what it
+        // registers (Rule 6.15).
+        let path: Vec<&str> = function.split('.').collect();
+        if self.ws.catalog.entry_point.iter().any(|p| p.calls(Some(&module), &path)) {
+            return;
+        }
         let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
         let Some(exact) = keys.first().cloned() else {
             return;

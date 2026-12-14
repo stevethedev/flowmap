@@ -83,3 +83,16 @@ fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
         "{rows:#?}"
     );
 }
+
+#[test]
+fn a_call_an_entry_point_names_is_known_not_listed() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+    let entry = Entry::load(&dir.join("use-case.json")).unwrap();
+    let mut opts = Options::new(Tier::One, Level::Function);
+    let point = "[[entry_point]]\nform = \"call\"\nmodule = \"lodash-es\"\nfunction = \"kebabCase\"\nhandler = 0\nactor = \"Queue\"\n";
+    opts.catalog = Catalog::builtin().with(Catalog::parse(point).unwrap());
+    let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let sites: Vec<&str> = model.unknown_calls().iter().map(|u| u.site.as_str()).collect();
+    assert!(!sites.contains(&"stage.ts:19"), "{sites:?}");
+    assert!(sites.contains(&"stage.ts:18"), "{sites:?}");
+}

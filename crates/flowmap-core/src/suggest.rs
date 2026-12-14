@@ -11,9 +11,13 @@
 //! - A stage event handler, `worker.on("filter:completed", handler)`, is a Queue use case
 //!   whose site is the event's name: what runs when that stage's job ends.
 
+use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
-use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind};
+use oxc_ast::ast::{
+    ArrowFunctionBody, BindingPattern, CallExpression, Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
+    JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 use std::collections::BTreeMap;
@@ -64,21 +68,52 @@ const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head"
 ///
 /// `AnalyzeError::Io` when `src` cannot be read.
 pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
+    suggest_with(src, &Catalog::builtin())
+}
+
+/// As `suggest`, with `catalog`'s entry points (Rule 6.15): the built-in ones and a
+/// project's own.
+///
+/// # Errors
+///
+/// `AnalyzeError::Io` when `src` cannot be read.
+pub fn suggest_with(src: &Path, catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
     let sources = workspace::Sources::load(src)?;
     let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
     let mut broken = Vec::new();
     let programs = workspace::parse(&sources, &allocs, &mut broken);
-    let catalog = crate::catalog::Catalog::builtin();
-    let ws = Workspace::index(&sources, &programs, &catalog);
-    Ok(find(&ws))
+    let ws = Workspace::index(&sources, &programs, catalog);
+    Ok(find(&ws, &programs))
 }
 
-fn find(ws: &Workspace<'_>) -> Vec<Suggestion> {
+fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Suggestion> {
     // By site: the innermost function that registers a route is its entry.
     let mut found: BTreeMap<(String, u32), (u32, Suggestion)> = BTreeMap::new();
-    for f in ws.files.iter().filter(|f| !is_test(&f.rel)) {
+    let points = &ws.catalog.entry_point;
+    for (f, program) in ws.files.iter().zip(programs).filter(|(f, _)| !is_test(&f.rel)) {
+        // At the top level, and files that are entry points by where they are and what they
+        // export: no function holds them, so the first found stays.
+        for (start, s) in top_level(f, program, points).into_iter().chain(files(f, points)) {
+            found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
+        }
         for (name, def) in &f.fns {
             let span = def_span(def);
+            let size = span.1 - span.0;
+            let mut entries = Entries { file: f, points, inside: Some(name.as_str()), prop: None, out: Vec::new() };
+            match def {
+                FnDef::Func(func) => {
+                    if let Some(b) = &func.body {
+                        entries.visit_function_body(b);
+                    }
+                }
+                FnDef::Arrow(a) => entries.visit_arrow_function_expression(a),
+            }
+            for (start, s) in entries.out {
+                let keep = found.get(&(f.rel.clone(), start)).is_none_or(|(s, _)| size < *s);
+                if keep {
+                    found.insert((f.rel.clone(), start), (size, s));
+                }
+            }
             if let Some(s) = stage(f, name, def) {
                 found.insert((f.rel.clone(), span.0), (span.1 - span.0, s));
             }
@@ -269,6 +304,186 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
             }
         }
         walk::walk_call_expression(self, it);
+    }
+}
+
+/// Registrations at the top level (Rule 6.15): only a named handler, its own entry.
+fn top_level(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
+    let mut top = Entries { file: f, points, inside: None, prop: None, out: Vec::new() };
+    for st in &program.body {
+        if let Statement::ExpressionStatement(x) = st
+            && let Expression::CallExpression(c) = x.expression.without_parentheses()
+        {
+            top.call(c);
+        }
+    }
+    top.out
+}
+
+/// A file entry point (Rule 6.15): each export it names that the file makes, titled by the
+/// folders the pattern's last `**` stood for: `GET /users/[id]`.
+fn files(f: &workspace::File<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
+    let mut out = Vec::new();
+    for p in points {
+        let EntryPoint::File { files, exports, actor } = p else { continue };
+        let Some(route) = crate::catalog::glob(files, &f.rel) else { continue };
+        for e in exports {
+            let Some(def) = f.fns.get(e) else { continue };
+            let start = def_span(def).0;
+            out.push((
+                start,
+                Suggestion {
+                    id: slug(&format!("{e} {route}")),
+                    title: format!("{e} /{route}"),
+                    entry: Entry { entry: format!("{}#{e}", f.rel), actor: actor.clone(), event: None, site: None },
+                    at: format!("{}:{}", f.rel, line(f.text, start)),
+                    package: None,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Registrations and DOM events the catalog's entry points name (Rule 6.15), inside a function
+/// (its name), or at the top level, where only a named handler makes a suggestion.
+struct Entries<'f, 'a> {
+    file: &'f workspace::File<'a>,
+    points: &'f [EntryPoint],
+    inside: Option<&'f str>,
+    /// Where the value of the object property being visited starts, and its key.
+    prop: Option<(u32, String)>,
+    /// Where each starts, and the suggestion, its id not yet made unique.
+    out: Vec<(u32, Suggestion)>,
+}
+
+/// A callee's root name and the dotted names after it, calls in a chain skipped.
+fn callee_path(e: &Expression<'_>) -> Option<(String, Vec<String>)> {
+    match e.without_parentheses() {
+        Expression::Identifier(id) => Some((id.name.to_string(), Vec::new())),
+        Expression::ThisExpression(_) => Some(("this".to_owned(), Vec::new())),
+        Expression::StaticMemberExpression(m) => {
+            let (root, mut rest) = callee_path(&m.object)?;
+            rest.push(m.property.name.to_string());
+            Some((root, rest))
+        }
+        Expression::CallExpression(c) => callee_path(&c.callee),
+        _ => None,
+    }
+}
+
+impl Entries<'_, '_> {
+    fn text(&self, e: &Expression<'_>) -> Option<String> {
+        match e.without_parentheses() {
+            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+            Expression::Identifier(id) => Some(id.name.to_string()),
+            Expression::StaticMemberExpression(m) => Some(self.file.source(m.span).to_owned()),
+            _ => None,
+        }
+    }
+
+    fn push(&mut self, start: u32, title: String, entry: Entry) {
+        let at = format!("{}:{}", self.file.rel, line(self.file.text, start));
+        self.out.push((start, Suggestion { id: slug(&title), title, entry, at, package: None }));
+    }
+
+    fn call(&mut self, it: &CallExpression<'_>) {
+        let Some((root, rest)) = callee_path(&it.callee) else { return };
+        let (module, names): (Option<&str>, Vec<String>) = match self.file.imports.get(&root) {
+            Some(imp) if imp.name == "*" || imp.name == "default" => (Some(&imp.module), rest),
+            Some(imp) => (Some(&imp.module), std::iter::once(imp.name.clone()).chain(rest).collect()),
+            None => (None, std::iter::once(root).chain(rest).collect()),
+        };
+        let path: Vec<&str> = names.iter().map(String::as_str).collect();
+        let Some(EntryPoint::Call { handler, title, actor, .. }) = self.points.iter().find(|p| p.calls(module, &path)) else {
+            return;
+        };
+        let args: Vec<&Expression<'_>> = it.arguments.iter().filter_map(|a| a.as_expression()).collect();
+        let Some(h) = args.get(*handler).map(|h| h.without_parentheses()) else { return };
+        let last = path.last().copied().unwrap_or_default();
+        let by_arg = title.and_then(|i| args.get(i)).and_then(|a| self.text(a));
+        let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
+        let title = by_arg.or(by_key).map_or_else(|| last.to_owned(), |t| format!("{last} {t}"));
+        let inline = function_start(h);
+        let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
+        let named_fn = match h {
+            Expression::Identifier(id) => own(id.name.as_str()),
+            _ => None,
+        };
+        let entry = |entry: String, site: Option<String>| Entry { entry, actor: actor.clone(), event: None, site };
+        let rel = &self.file.rel;
+        match self.inside {
+            Some(f) => {
+                // The key the walk names a site by: the first argument's text, when it is not the
+                // handler and holds no space (`registerJob("rebuild-index", fn)`).
+                let key = (*handler != 0)
+                    .then(|| args.first().and_then(|a| self.text(a)))
+                    .flatten()
+                    .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace));
+                if let Some(k) = key.filter(|_| inline.is_some() || named_fn.is_some()) {
+                    self.push(inline.unwrap_or(it.span.start), title, entry(format!("{rel}#{f}"), Some(format!("{rel}:{k}"))));
+                } else if let Some(start) = inline {
+                    let site = format!("{rel}:{}", line(self.file.text, start));
+                    self.push(start, title, entry(format!("{rel}#{f}"), Some(site)));
+                } else if let Some(e) = named_fn {
+                    self.push(it.span.start, title, entry(e, None));
+                }
+            }
+            None => {
+                if let Some(e) = named_fn {
+                    self.push(it.span.start, title, entry(e, None));
+                }
+            }
+        }
+    }
+
+    fn dom(&mut self, it: &JSXOpeningElement<'_>) {
+        let (Some(component), JSXElementName::Identifier(tag)) = (self.inside, &it.name) else { return };
+        for item in &it.attributes {
+            let JSXAttributeItem::Attribute(attr) = item else { continue };
+            let JSXAttributeName::Identifier(name) = &attr.name else { continue };
+            let prop = name.name.as_str();
+            let Some(actor) = self.points.iter().find_map(|p| match p {
+                EntryPoint::Jsx { props, actor } if crate::catalog::prop_matches(props, prop) => Some(actor.clone()),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let Some(JSXAttributeValue::ExpressionContainer(value)) = &attr.value else { continue };
+            let Some(e) = value.expression.as_expression() else { continue };
+            let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
+            let rel = &self.file.rel;
+            let (site, what) = match e.without_parentheses() {
+                Expression::Identifier(id) => (format!("{rel}:{}", id.name), id.name.to_string()),
+                Expression::StaticMemberExpression(m) => (format!("{rel}:{}", m.property.name), m.property.name.to_string()),
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                    (format!("{rel}:{}", line(self.file.text, attr.span.start)), tag.name.to_string())
+                }
+                _ => continue,
+            };
+            let title = format!("{component} {what} {event}");
+            let entry = Entry { entry: format!("{rel}#{component}"), actor, event: Some(event), site: Some(site) };
+            self.push(attr.span.start, title, entry);
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Entries<'_, 'a> {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.call(it);
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let was = self.prop.take();
+        self.prop = crate::flow::key_text(&it.key).map(|k| (it.value.span().start, k));
+        walk::walk_object_property(self, it);
+        self.prop = was;
+    }
+
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        self.dom(it);
+        walk::walk_jsx_opening_element(self, it);
     }
 }
 

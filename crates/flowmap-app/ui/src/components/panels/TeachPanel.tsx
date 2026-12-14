@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { EFFECTS, emptyForm, entryOf, previewLines, saveBlock, scopeLabel, type TeachForm } from "../../model/teach";
+import { EFFECTS, emptyForm, entryOf, previewLines, saveBlock, scopeLabel, whoLabel, type TeachForm } from "../../model/teach";
 import type { Key, Preview, Reach, Teach, UnknownCall } from "../../types";
 
 /**
  * Teaches Flowmap a call it could not follow (design: Teaching Flowmap): what it does in
- * plain words, the argument it sends clicked in the code, where the entry applies, then a
+ * plain words, the argument it sends (or function it registers) clicked in the code, where the entry applies, then a
  * preview on the canvas before anything is written to `.flowmap/catalog.toml`.
  */
 export function TeachPanel({
@@ -176,7 +176,7 @@ export function TeachPanel({
 
       {choice?.actor && (
         <p>
-          <label htmlFor="teach-actor">Who it reaches</label>
+          <label htmlFor="teach-actor">{whoLabel(form.effect)}</label>
           <input
             id="teach-actor"
             className="field"
@@ -214,6 +214,8 @@ export function TeachPanel({
         {reaches === undefined && <small className="kind">Counting calls across use cases…</small>}
         {reaches === null && <small className="kind">Calls in other use cases could not be counted.</small>}
       </fieldset>
+
+      {form.effect === "registers" && <p className="kind">Once saved, Find use cases lists each function a call like this registers.</p>}
 
       {problem && <p className="kind">{problem}</p>}
 

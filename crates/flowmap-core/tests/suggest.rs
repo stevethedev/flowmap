@@ -1,6 +1,8 @@
 //! Use cases found by reading the code (spec: Rule 6.13).
 
-use flowmap_core::suggest::suggest;
+use flowmap_core::catalog::Catalog;
+use flowmap_core::suggest::{suggest, suggest_with};
+use flowmap_core::{Level, Options, Tier, analyze_model};
 use std::path::PathBuf;
 
 #[test]
@@ -29,4 +31,50 @@ fn routes_stages_and_stage_events_are_found_and_tests_are_not() {
     let toml = found[0].to_toml("src").unwrap();
     assert!(toml.starts_with("[\"decision-route\"]\n"), "{toml}");
     assert!(toml.contains("site = \"routes/decisions.ts:DECISION_ROUTE\"\n"), "{toml}");
+}
+
+#[test]
+fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
+    let src = dir.join("src");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let found = suggest_with(&src, &catalog).unwrap();
+    let rows: Vec<String> = found
+        .iter()
+        .map(|s| {
+            let e = &s.entry;
+            format!(
+                "{} | {} | {} | {} | {} | {}",
+                s.id,
+                s.title,
+                e.entry,
+                e.actor,
+                e.event.as_deref().unwrap_or("-"),
+                e.site.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "mutation-create-user | mutation createUser | api/router.ts#makeRouter | Client | - | api/router.ts:5",
+            "query-users | query users | api/router.ts#makeRouter | Client | - | api/router.ts:6",
+            "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
+            "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
+            "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
+            "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:6",
+            "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
+            "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
+            "schedule-5 | schedule */5 * * * * | jobs/digest.ts#pollInbox | Scheduler | - | -",
+        ],
+        "{rows:#?}"
+    );
+    // Without the team's entry, its wrapper is not a registration.
+    let plain = suggest_with(&src, &Catalog::builtin()).unwrap();
+    assert!(plain.iter().all(|s| !s.title.starts_with("registerJob")));
+    // Every suggestion runs: its entry and site name a function the walk finds.
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    for s in &found {
+        analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
+    }
 }

@@ -1,0 +1,8 @@
+# The team's own wrapper, taught: argument 1 is the job, argument 0 names it.
+[[entry_point]]
+form = "call"
+module = "@acme/jobs"
+function = "registerJob"
+handler = 1
+title = 0
+actor = "Queue"
