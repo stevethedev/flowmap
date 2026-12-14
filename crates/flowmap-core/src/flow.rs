@@ -3987,6 +3987,8 @@ impl<'a> Run<'_, 'a> {
     /// call's arguments onto this one's (Rule 5.1). Returns the result.
     fn replay(&mut self, s: &summary::Summary, pairs: &HashMap<D, D>, callee: &mut Frame) -> Val {
         let map = &Remap { pairs, parts: &s.parts };
+        // Where what this replay notes of the parts it reaches begins: see the end.
+        let noted = self.read_parts.len();
         // What the walk made is one datum for both calls, made from this call's data too.
         // Only a datum drawn apart from the one it stands for is added: a twin of the same
         // name, made at the same place, shares its label (Rule 2.12), and would only be
@@ -4030,12 +4032,13 @@ impl<'a> Run<'_, 'a> {
             self.entered.extend(s.entered.iter());
             self.read_stores.extend(s.reads.iter());
             self.read_queues.extend(s.queues.iter().cloned());
-            // As the walk running this call finds them: this call's parts as they are now.
-            for (part, _) in &s.parts_read {
-                if let Some(x) = self.counterpart(pairs, *part) {
-                    self.read_parts.push((x, summary::Found { state: summary::dispatch(self.data.at(x)), made: false }));
-                }
-            }
+            // This call's parts as the reused walk found them, before it ran: the reuse was
+            // given them so. Ahead of what the replay noted, since the replay leaves them as
+            // the walk did (typed, made), and the walk running this call keeps what it found first.
+            let found: Vec<(D, summary::Found)> =
+                s.parts_read.iter().filter_map(|(part, found)| Some((self.counterpart(pairs, *part)?, *found))).collect();
+            let at = noted.min(self.read_parts.len());
+            self.read_parts.splice(at..at, found);
         }
         // The walk it reuses needed these boxes running: so does the walk running this call.
         for b in &s.needs {

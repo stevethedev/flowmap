@@ -240,7 +240,7 @@ npm run changeset                                # a changelog note for a change
    (`Summary::reads`, with the queue key it holds, `store_state`; actors/reused-store-types), while a store a sink named a queue by
    names another (`Summary::queues`; system/queue-held, system/queue-returned), or while a part it reached of its data, parameter
    destructuring included (`Run::binding`), dispatches otherwise than first found (`Summary::parts_read`, `summary::Found`,
-   `counterpart`; actors/reused-part-learned, reused-param-parts, reused-send-then-learn); remade parts dispatch as the walk left them
+   `counterpart`; actors/reused-part-learned, reused-param-parts, reused-send-then-learn, reused-nested-send-then-learn); remade parts dispatch as the walk left them
    (`Summary::parts`, `Remap`; actors/reused-part-types). Shapes keep their data's order (exchanges/reused-union-order); field paths
    are journalled (`Effect::FieldPath`) and replayed lines keep their queue unless the receiver moved
    (system/queue-rewritten, system/queue-switched). Node modules' default imports are the module
