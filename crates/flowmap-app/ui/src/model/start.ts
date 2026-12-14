@@ -16,10 +16,12 @@ export function canStart(b: VisibleBox | undefined): boolean {
   return b?.kind === "function";
 }
 
-/** Each function `call` is handed, as a place to start from. */
+/** Each function `call` is handed, as a place to start from: the call by its line and narrowest key, since a line can hold two. */
 export function startsOf(call: UnknownCall): { from: Extract<StartFrom, { kind: "call" }>; label: string }[] {
+  const key = call.keys.at(0);
+  if (!key) return [];
   return call.starts.map((s) => ({
-    from: { kind: "call", site: call.site, arg: s.arg },
+    from: { kind: "call", site: call.site, key, arg: s.arg },
     label: call.starts.length === 1 ? "Start here" : `Start from argument ${String(s.arg + 1)}`,
   }));
 }

@@ -649,7 +649,7 @@ function Workspace(): React.JSX.Element {
                   teach.start(c);
                   openPanel("teach");
                 }}
-                onStart={(f) => void startHere(f)}
+                onStart={canStartHere ? (f): void => void startHere(f) : undefined}
                 onClose={backToInspector}
               />
             ) : panel === "start" && starting ? (

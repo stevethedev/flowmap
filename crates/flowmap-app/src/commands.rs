@@ -296,7 +296,7 @@ pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: Stri
         let guard = lock(&state.project);
         let p = guard.as_ref().ok_or("no project is open")?;
         let like = p.cases.get(&case).ok_or("no such use case")?;
-        let id = start::id_for(title, |id| p.cases.contains_key(id));
+        let id = start::id_for(title, |id| project::is_reserved(id) || p.cases.contains_key(id));
         let table = start::table(&id, title, actor, like, &draft).map_err(|e| e.to_string())?;
         let root = p.root.clone();
         drop(guard);

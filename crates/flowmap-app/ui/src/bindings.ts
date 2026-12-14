@@ -226,7 +226,7 @@ export type Shown = { open: Array<string>, view: View, };
 
 export type Renamed = { shown: Shown, label: string | null, };
 
-export type StartFrom = { "kind": "box", id: string, } | { "kind": "call", site: string, arg: number, };
+export type StartFrom = { "kind": "box", id: string, } | { "kind": "call", site: string, key: Key, arg: number, };
 
 export type Draft = { entry: string, site: string | null, 
 /**

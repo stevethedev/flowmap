@@ -110,12 +110,17 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
     std::fs::read_to_string(path).map(Some).map_err(|e| ProjectError::Io(e.to_string()))
 }
 
+/// Whether `id` is a key the file keeps for itself, never a use case: `version`, its format.
+pub(crate) fn is_reserved(id: &str) -> bool {
+    id == "version"
+}
+
 /// Adds use case tables, each `(id, table)`, to `use-cases.toml` in one write.
 ///
 /// `.flowmap/` and the file are made if needed. The new tables go after what is there, so the
 /// person's comments and order stay; the file is written through a temporary file and a
-/// rename. `.flowmap` may not be a link. When any id is already a use case, or comes twice,
-/// nothing is written.
+/// rename. `.flowmap` may not be a link. When any id is already a use case, comes twice, or is
+/// reserved (`version`), nothing is written.
 pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(), ProjectError> {
     let root = settings_root(root)?;
     let path = root.join(CONFIG);
@@ -128,6 +133,9 @@ pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(
         existing.keys().cloned().collect()
     };
     for (id, table) in tables {
+        if is_reserved(id) {
+            return Err(ProjectError::Config(format!("{CONFIG}: `{id}` names the file's format, not a use case")));
+        }
         if !ids.insert((*id).to_owned()) {
             return Err(ProjectError::Config(format!("{CONFIG}: `{id}` is already a use case")));
         }
@@ -488,6 +496,22 @@ mod tests {
         append_use_cases(&dir, &[("route", more)]).unwrap();
         assert_eq!(Project::open(&dir).unwrap().cases.len(), 2);
         append_use_cases(&dir, &[("route", more)]).unwrap_err();
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn version_is_never_a_use_case_id() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("flowmap-app-version-id-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        // No `version = 1` line: `[version]` would be written, and the project would no longer open.
+        std::fs::write(dir.join(CONFIG), "[a]\nsource = \"src\"\nentry = \"a.ts#a\"\nactor = \"Host\"\n").unwrap();
+        let table = "[version]\nsource = \"src\"\nentry = \"a.ts#v\"\nactor = \"Host\"\n";
+        append_use_cases(&dir, &[("version", table)]).unwrap_err();
+        assert_eq!(Project::open(&dir).unwrap().cases.len(), 1);
         drop(std::fs::remove_dir_all(dir));
     }
 

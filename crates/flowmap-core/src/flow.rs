@@ -2381,11 +2381,16 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
-    /// a workspace function is its own entry; one made in the call is this box's, at the site
-    /// the walk would find it by (Rule 6.10): the call's key, else the function's line.
+    /// a workspace function is its own entry; any other is the box that made it, at the site
+    /// the walk would find it by (Rule 6.10): the call's key when the call is handed that one
+    /// function and makes it, else the function's line. Of two functions on one line, only
+    /// the first can be found by it, so only the first is offered.
     fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
-        let key = self.call_key(frame, c);
+        let made_here = |cl: &Closure<'_>| cl.file == frame.file && c.span.start <= cl.def.span_start() && cl.def.span_start() < c.span.end;
+        let functions = handed.iter().filter(|v| matches!(v, Val::Func(..) | Val::Closure(_))).count();
+        let key = if functions == 1 { self.call_key(frame, c) } else { None };
         let rel = &self.ws.files.at(frame.file).rel;
+        let mut lines = HashSet::new();
         handed
             .iter()
             .enumerate()
@@ -2393,7 +2398,10 @@ impl<'a> Run<'_, 'a> {
                 Val::Func(file, name) => Some(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
                 Val::Closure(i) => {
                     let cl = self.closures.at(*i);
-                    let site = key.as_ref().map_or_else(|| self.line_of(cl.file, cl.def.span_start()), |k| format!("{rel}:{k}"));
+                    let site = match &key {
+                        Some(k) if made_here(cl) => format!("{rel}:{k}"),
+                        _ => Some(self.line_of(cl.file, cl.def.span_start())).filter(|l| lines.insert(l.clone()))?,
+                    };
                     Some(crate::unknown::Start { arg, entry: cl.box_id.clone(), site: Some(site) })
                 }
                 _ => None,

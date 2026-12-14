@@ -23,7 +23,7 @@ describe("where a use case can start", () => {
   it("is each function an unknown call is handed, by its argument", () => {
     expect(startsOf(call([]))).toEqual([]);
     expect(startsOf(call([{ arg: 1, entry: "worker.ts#main", site: "worker.ts:digest" }]))).toEqual([
-      { from: { kind: "call", site: "worker.ts:7", arg: 1 }, label: "Start here" },
+      { from: { kind: "call", site: "worker.ts:7", key: { module: "bullish", function: "process" }, arg: 1 }, label: "Start here" },
     ]);
     const two = startsOf(
       call([
@@ -32,6 +32,8 @@ describe("where a use case can start", () => {
       ]),
     );
     expect(two.map((s) => s.label)).toEqual(["Start from argument 1", "Start from argument 2"]);
+    // A call with no key to name it offers nothing to start from.
+    expect(startsOf({ ...call([{ arg: 1, entry: "worker.ts#main", site: "worker.ts:digest" }]), keys: [] })).toEqual([]);
   });
 });
 
