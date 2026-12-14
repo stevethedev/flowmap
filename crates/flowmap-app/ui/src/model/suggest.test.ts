@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+import type { Rank, SuggestedUseCase } from "../types";
+import { groupName, groups, progressLabel, rankLabel, toggled } from "./suggest";
+
+const s = (id: string, over: Partial<SuggestedUseCase> = {}): SuggestedUseCase => ({
+  id,
+  title: id,
+  entry: `src/${id}.ts#f`,
+  actor: "Client",
+  site: null,
+  at: `src/${id}.ts:1`,
+  package: null,
+  added: null,
+  ...over,
+});
+const rank = (actors: string[], queues: number, lines: number): Rank => ({ actors, queues, lines });
+
+describe("groupName", () => {
+  it("is the package, else the folder the entry is in", () => {
+    expect(groupName(s("a", { package: "@shop/api" }))).toBe("@shop/api");
+    expect(groupName(s("a", { at: "apps/web/routes/a.ts:3" }))).toBe("apps/web/routes");
+    expect(groupName(s("a", { at: "main.ts:3" }))).toBe("(top folder)");
+  });
+});
+
+describe("groups", () => {
+  it("sorts groups by name and puts the rows that reach most first, small flows last", () => {
+    const found = [s("health"), s("users"), s("orders"), s("unranked"), s("billing", { package: "@shop/billing" })];
+    const ranks = new Map([
+      ["health", rank(["Client"], 0, 1)],
+      ["users", rank(["Client", "Database"], 0, 12)],
+      ["orders", rank(["Client", "Database", "Queue"], 2, 30)],
+    ]);
+    const g = groups(found, ranks);
+    expect(g.map((x) => x.name)).toEqual(["@shop/billing", "src"]);
+    expect(g[1]?.rows.map((r) => r.id)).toEqual(["orders", "users", "unranked", "health"]);
+  });
+});
+
+describe("rankLabel", () => {
+  it("names the actors reached, the queues and the size, without the one that starts it", () => {
+    expect(rankLabel(rank(["Client", "Database", "OpenAI", "Queue"], 3, 42))).toBe("Database · OpenAI · 3 queues, 42 lines");
+    expect(rankLabel(rank(["Client"], 0, 1))).toBe("1 line");
+    expect(rankLabel(rank(["Queue", "Database"], 1, 5))).toBe("Database · 1 queue, 5 lines");
+  });
+});
+
+describe("progressLabel", () => {
+  it("counts while it runs and says nothing once done", () => {
+    expect(progressLabel({ done: 37, total: 215 })).toBe("Analyzing 37/215");
+    expect(progressLabel({ done: 215, total: 215 })).toBeNull();
+    expect(progressLabel(null)).toBeNull();
+  });
+});
+
+describe("toggled", () => {
+  it("opens a box, and closing one closes what is inside it", () => {
+    expect(toggled(["."], "src/", true)).toEqual([".", "src/"]);
+    expect(toggled([".", "src/", "src/a/", "src/a/x.ts", "srcs/"], "src/", false)).toEqual([".", "srcs/"]);
+    expect(toggled([".", "src/x.ts", "src/x.ts#f", "src/x.tsx"], "src/x.ts", false)).toEqual([".", "src/x.tsx"]);
+  });
+});

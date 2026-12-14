@@ -212,7 +212,19 @@ export type SuggestedUseCase = { id: string, title: string, entry: string, actor
 /**
  * `file:line` of what was found.
  */
-at: string, };
+at: string, 
+/**
+ * The workspace package it is in, for grouping.
+ */
+package: string | null, 
+/**
+ * The use case already added for it, by id: the row opens it rather than adding it.
+ */
+added: string | null, };
+
+export type Rank = { actors: Array<string>, queues: number, lines: number, };
+
+export type Ranked = { id: string, rank: Rank | null, error: string | null, done: number, total: number, };
 
 export type Updated = { tier: number, millis: number, 
 /**

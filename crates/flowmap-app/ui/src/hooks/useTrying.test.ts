@@ -1,0 +1,74 @@
+// @vitest-environment jsdom
+import { act, renderHook, type RenderHookResult } from "@testing-library/react";
+import { useCallback, useState } from "react";
+import { describe, expect, it, vi } from "vitest";
+import { box, view } from "../model/test-data";
+import type { Shown, View } from "../types";
+import { useTrying, type TryApi, type Trying } from "./useTrying";
+
+const before = view({ boxes: [box("a.ts#f")] });
+const tried = (open: string[]): Shown => ({ view: view({ boxes: [box("src/")] }), open });
+
+function setup(): { api: TryApi; show: ReturnType<typeof vi.fn>; hook: RenderHookResult<Trying, unknown> } {
+  const api: TryApi = {
+    trySuggestion: vi.fn((_id: string, open: readonly string[]) => Promise.resolve(tried([...open]))),
+    stopTrying: vi.fn(() => Promise.resolve(null)),
+  };
+  const show = vi.fn((_v: View, _o: readonly string[]) => Promise.resolve());
+  // As the app does: what is shown becomes the view and the open boxes the hook is given.
+  const hook = renderHook(() => {
+    const [on, setOn] = useState<{ view: View; open: readonly string[] }>({ view: before, open: ["."] });
+    const shown = useCallback(async (v: View, o: readonly string[]): Promise<void> => {
+      await show(v, o);
+      setOn({ view: v, open: o });
+    }, []);
+    return useTrying(api, { view: on.view, open: on.open, show: shown });
+  });
+  return { api, show, hook };
+}
+
+describe("useTrying", () => {
+  it("shows a suggestion's diagram, opens its boxes there, and Back puts the diagram back", async () => {
+    const { api, show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    expect(hook.result.current.tried).toBe("users");
+    expect(api.trySuggestion).toHaveBeenLastCalledWith("users", []);
+    await act(async () => {
+      await hook.result.current.toggle("src/", true);
+    });
+    expect(api.trySuggestion).toHaveBeenLastCalledWith("users", ["src/"]);
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    expect(api.stopTrying).toHaveBeenCalled();
+    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(hook.result.current.tried).toBeNull();
+  });
+
+  it("keeps the diagram from before the first try when another suggestion is tried", async () => {
+    const { show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    await act(async () => {
+      await hook.result.current.start("orders");
+    });
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+  });
+
+  it("gives back why a suggestion could not be tried", async () => {
+    const { api, hook } = setup();
+    vi.mocked(api.trySuggestion).mockRejectedValueOnce("entry not found");
+    let got: string | null = null;
+    await act(async () => {
+      got = await hook.result.current.start("bad");
+    });
+    expect(got).toBe("entry not found");
+    expect(hook.result.current.tried).toBeNull();
+  });
+});

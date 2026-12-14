@@ -252,6 +252,15 @@ npm run changeset                                # a changelog note for a change
    read-only, Remove confirmed), Edit reuses `TeachPanel` (`initial`, `editing`: saved without a preview),
    `FromCatalog` in the inspector, and the `?` mark on a box making unknown calls (`unknownOf`, `holderOf`: the core's
    `view::chain` in TypeScript).
+   Find use cases (design: Teaching Flowmap, PR 4 of 7): suggestions carry their workspace package (`Suggestion.package`,
+   `Workspace::package_at`) and, in the app, the use case already added for them (`added`). `analyze_each` (core) hands
+   each result on as it is walked and skips the walks not started once `stop` is set; `analyze_many` is built on it.
+   App `find.rs`: `Rank` (actors, the starter first; queues jobs go to; exchange lines) and `Trying` (a suggestion run
+   once at Tier 1 over the whole folder with the project's catalog, kept in `App.trying` so its boxes open). Commands
+   `try_suggestion(id, open)`, `stop_trying`, `add_use_cases(ids)` (`project::append_use_cases`, one write, nothing
+   written when an id is taken or repeated), `rank_suggestions(onRank: Channel<Ranked>)` (a newer ranking or
+   `stop_ranking` stops it; so does a closed channel). Webview: `model/suggest.ts` (groups, ranking order, small flows
+   under 3 lines last, `toggled`), `useTrying`, `useRanking` (stops when the panel closes), `SuggestionsPanel`.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

@@ -15,6 +15,8 @@ export type {
   Provenance,
   Key,
   Preview,
+  Rank,
+  Ranked,
   Reach,
   Teach,
   UnknownCall,

@@ -20,7 +20,9 @@ import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
 import { usePanel } from "./hooks/usePanel";
 import { useSaveView } from "./hooks/useSaveView";
+import { useRanking } from "./hooks/useRanking";
 import { useTeaching } from "./hooks/useTeaching";
+import { useTrying } from "./hooks/useTrying";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
@@ -103,6 +105,9 @@ function Workspace(): React.JSX.Element {
   // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
   const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
   const teach = useTeaching(backend, { view, open, show: showKept, enabled: useCase !== "" && !inSystem, scope: useCase });
+  // A suggested use case tried before it is added takes the canvas (design: Teaching Flowmap).
+  const trying = useTrying(backend, { view, open, show });
+  const dropTry = trying.drop;
 
   const runCase = useCallback(
     async (id: string) => {
@@ -193,7 +198,10 @@ function Workspace(): React.JSX.Element {
   // A saved file re-analyzes the use case on screen; redraw it with the same boxes open. A
   // preview on screen gives way to it.
   const dropPreview = useRef(teach.drop);
-  dropPreview.current = teach.drop;
+  dropPreview.current = (): void => {
+    teach.drop();
+    trying.drop();
+  };
   const latest = useRef({ open, trace, view });
   latest.current = { open, trace, view };
   useEffect(() => {
@@ -331,11 +339,11 @@ function Workspace(): React.JSX.Element {
     return {
       ...boxFacts(view),
       trace,
-      canTrace: !inSystem && !teach.previewing,
+      canTrace: !inSystem && !teach.previewing && trying.tried === null,
       mark: (d) => markOf(trace, d),
       pickDatum,
       // A preview is a picture of what an entry would do: its boxes do not open.
-      toggle: teach.previewing ? (): void => {} : toggle,
+      toggle: teach.previewing ? (): void => {} : trying.tried !== null ? (id, o): void => void trying.toggle(id, o) : toggle,
       madeAt: (d) => at.get(d) ?? null,
       changed,
       rename,
@@ -346,7 +354,23 @@ function Workspace(): React.JSX.Element {
       // A preview shows what an entry would change; the marks are for the diagram as analyzed.
       unknownOf: teach.previewing ? new Map() : unknownOf(teach.unknown, view),
     };
-  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open, teach.previewing, teach.since, teach.unknown]);
+  }, [
+    view,
+    trace,
+    inSystem,
+    pickDatum,
+    toggle,
+    changed,
+    rename,
+    sel,
+    comparing.since,
+    open,
+    teach.previewing,
+    teach.since,
+    teach.unknown,
+    trying.tried,
+    trying.toggle,
+  ]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {
@@ -379,22 +403,26 @@ function Workspace(): React.JSX.Element {
       fail(e);
     }
   }, [fail, openPanel]);
-  const addUseCase = useCallback(
-    async (id: string) => {
+  const addUseCases = useCallback(
+    async (ids: string[]) => {
       try {
-        const p = await backend.addUseCase(id);
+        const p = await backend.addUseCases(ids);
+        dropTry();
         setPanel("inspector");
         setProject(p);
-        say(p.problem ?? "");
-        if (p.cases.some((c) => c.id === id)) void runCase(id);
+        say(p.problem ?? (ids.length > 1 ? `Added ${String(ids.length)} use cases` : ""));
+        const first = ids.at(0);
+        if (first !== undefined && p.cases.some((c) => c.id === first)) void runCase(first);
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [runCase, say],
+    [runCase, say, dropTry],
   );
+  const ranking = useRanking(backend, suggested, panel === "suggest" && side.panel.shown);
   const backToInspector = (): void => {
+    if (trying.tried !== null) void trying.back();
     setPanel("inspector");
   };
 
@@ -488,7 +516,28 @@ function Workspace(): React.JSX.Element {
         {side.panel.shown && (
           <SidePanel width={side.panel.width} onWidth={side.setWidth}>
             {panel === "suggest" ? (
-              <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={backToInspector} />
+              <SuggestionsPanel
+                found={suggested}
+                ranks={ranking.ranks}
+                progress={ranking.progress}
+                tried={trying.tried}
+                onTry={async (id) => {
+                  const e = await trying.start(id);
+                  if (!e) say("Preview, not saved");
+                  return e;
+                }}
+                onBack={() => {
+                  void trying.back();
+                  say("");
+                }}
+                onAdd={addUseCases}
+                onOpen={(id) => {
+                  trying.drop();
+                  setPanel("inspector");
+                  void runCase(id);
+                }}
+                onClose={backToInspector}
+              />
             ) : panel === "catalog" ? (
               <CatalogPanel
                 list={catalog}

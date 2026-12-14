@@ -110,26 +110,33 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
     std::fs::read_to_string(path).map(Some).map_err(|e| ProjectError::Io(e.to_string()))
 }
 
-/// Adds a use case table to `use-cases.toml`, creating `.flowmap/` and the file if needed.
-/// The new table goes after what is there, so the person's comments and order stay; the
-/// file is written through a temporary file and a rename. `.flowmap` may not be a link.
-pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), ProjectError> {
+/// Adds use case tables, each `(id, table)`, to `use-cases.toml` in one write.
+///
+/// `.flowmap/` and the file are made if needed. The new tables go after what is there, so the
+/// person's comments and order stay; the file is written through a temporary file and a
+/// rename. `.flowmap` may not be a link. When any id is already a use case, or comes twice,
+/// nothing is written.
+pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(), ProjectError> {
     let root = settings_root(root)?;
     let path = root.join(CONFIG);
     let mut text = read_config(&path)?.unwrap_or_default();
-    if text.is_empty() {
-        write!(text, "version = {FORMAT}\n\n")?;
+    let mut ids: std::collections::BTreeSet<String> = if text.is_empty() {
+        writeln!(text, "version = {FORMAT}")?;
+        std::collections::BTreeSet::new()
     } else {
         let existing: toml::Table = toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
-        if existing.contains_key(id) {
+        existing.keys().cloned().collect()
+    };
+    for (id, table) in tables {
+        if !ids.insert((*id).to_owned()) {
             return Err(ProjectError::Config(format!("{CONFIG}: `{id}` is already a use case")));
         }
         if !text.ends_with('\n') {
             text.push('\n');
         }
         text.push('\n');
+        text.push_str(table);
     }
-    text.push_str(table);
     // What is written must still read back.
     toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
     crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CONFIG}: {e}")))
@@ -431,14 +438,34 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let table = "[stage]\nsource = \"src\"\nentry = \"a.ts#S.handle\"\nactor = \"Queue\"\n";
-        append_use_case(&dir, "stage", table).unwrap();
+        append_use_cases(&dir, &[("stage", table)]).unwrap();
         let p = Project::open(&dir).unwrap();
         assert_eq!(p.cases["stage"].entry.actor, "Queue");
         // A second table keeps the first, and the same id twice is refused.
         let more = "[route]\nsource = \"src\"\nentry = \"r.ts#routes\"\nactor = \"Client\"\nsite = \"r.ts:/x\"\n";
-        append_use_case(&dir, "route", more).unwrap();
+        append_use_cases(&dir, &[("route", more)]).unwrap();
         assert_eq!(Project::open(&dir).unwrap().cases.len(), 2);
-        append_use_case(&dir, "route", more).unwrap_err();
+        append_use_cases(&dir, &[("route", more)]).unwrap_err();
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn several_use_cases_are_added_in_one_write_or_none_are() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("flowmap-app-bulk-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let table = |id: &str| format!("[{id}]\nsource = \"src\"\nentry = \"a.ts#{id}\"\nactor = \"Client\"\n");
+        let (a, b) = (table("a"), table("b"));
+        append_use_cases(&dir, &[("a", a.as_str()), ("b", b.as_str())]).unwrap();
+        assert_eq!(Project::open(&dir).unwrap().cases.len(), 2);
+        // One already there, or the same id twice: nothing is written.
+        let c = table("c");
+        let before = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        append_use_cases(&dir, &[("c", c.as_str()), ("a", a.as_str())]).unwrap_err();
+        append_use_cases(&dir, &[("c", c.as_str()), ("c", c.as_str())]).unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), before);
         drop(std::fs::remove_dir_all(dir));
     }
 

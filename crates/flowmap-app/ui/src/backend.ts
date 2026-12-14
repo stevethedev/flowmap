@@ -14,6 +14,7 @@ import type {
   Placed,
   Preview,
   Provenance,
+  Ranked,
   Reach,
   Renamed,
   SavedView,
@@ -79,8 +80,18 @@ export const backend = {
   rename: (open: readonly string[], datum: string, name: string): Promise<Renamed> => invoke<Renamed>("rename", { open, datum, name }),
   /** Use cases the open folder's code seems to have; reads the code, runs nothing. */
   suggestUseCases: (): Promise<SuggestedUseCase[]> => invoke<SuggestedUseCase[]>("suggest_use_cases"),
-  /** Appends a suggested use case to .flowmap/use-cases.toml and reopens the project. */
-  addUseCase: (id: string): Promise<Opened> => invoke<Opened>("add_use_case", { id }),
+  /** Appends several suggested use cases in one write and reopens the project. */
+  addUseCases: (ids: readonly string[]): Promise<Opened> => invoke<Opened>("add_use_cases", { ids }),
+  /** A suggestion's diagram before it is added, a throwaway Tier 1 run kept while it is tried. */
+  trySuggestion: (id: string, open: readonly string[]): Promise<Shown> => invoke<Shown>("try_suggestion", { id, open }),
+  stopTrying: (): Promise<null> => invoke<null>("stop_trying"),
+  /** Runs every suggestion in the background, each one's reach sent as it is done. */
+  rankSuggestions: (onRank: (r: Ranked) => void): Promise<null> => {
+    const channel = new Channel<Ranked>();
+    channel.onmessage = onRank;
+    return invoke<null>("rank_suggestions", { onRank: channel });
+  },
+  stopRanking: (): Promise<null> => invoke<null>("stop_ranking"),
   /** Every use case as one box, joined by the actors and tables they share. */
   systemView: (): Promise<Shown> => invoke<Shown>("system_view"),
   refresh: (open: readonly string[]): Promise<Shown> => invoke<Shown>("refresh", { open }),

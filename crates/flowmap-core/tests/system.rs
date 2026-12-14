@@ -41,6 +41,36 @@ fn many_use_cases_from_one_parse_match_each_on_its_own() {
 }
 
 #[test]
+fn each_use_case_is_handed_on_as_it_is_walked_and_a_stop_ends_the_rest() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");
+    let e = Entry { entry: "decide.ts#onDecide".into(), actor: "Client".into(), event: None, site: None };
+    let cases: Vec<_> = (0..20).map(|_| (e.clone(), flowmap_core::flow::Names::default())).collect();
+    let catalog = Catalog::builtin();
+    let seen = Mutex::new(Vec::new());
+    let go = AtomicBool::new(false);
+    flowmap_core::analyze_each(&src, &cases, &catalog, &go, &|i, m| {
+        assert!(m.is_ok());
+        seen.lock().unwrap().push(i);
+    })
+    .unwrap();
+    let mut all = seen.into_inner().unwrap();
+    all.sort_unstable();
+    assert_eq!(all, (0..20).collect::<Vec<_>>());
+    // Stopped from the first result on: the walks that had not started do not run.
+    let stop = AtomicBool::new(false);
+    let count = Mutex::new(0);
+    flowmap_core::analyze_each(&src, &cases, &catalog, &stop, &|_, _| {
+        *count.lock().unwrap() += 1;
+        stop.store(true, Ordering::SeqCst);
+    })
+    .unwrap();
+    let n = count.into_inner().unwrap();
+    assert!((1..20).contains(&n), "{n} of 20 ran");
+}
+
+#[test]
 fn a_stage_event_hands_its_job_to_the_queue_it_names() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/stage-events");
     let mut opts = Options::new(Tier::One, Level::Function);

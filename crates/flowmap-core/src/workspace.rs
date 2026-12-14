@@ -391,7 +391,11 @@ impl<'a> Workspace<'a> {
     /// The workspace package a file is in: the `package.json` name of the deepest folder
     /// above it that has one (Rule 1.14).
     pub fn package_of(&self, file: usize) -> Option<String> {
-        let rel = &self.files.at(file).rel;
+        self.package_at(&self.files.at(file).rel)
+    }
+
+    /// The workspace package of the file at `rel`, as `package_of` reads it.
+    pub fn package_at(&self, rel: &str) -> Option<String> {
         self.lookup
             .packages
             .iter()

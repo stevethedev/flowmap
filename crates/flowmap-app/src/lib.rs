@@ -6,6 +6,7 @@
 
 mod commands;
 mod editor;
+mod find;
 mod project;
 mod store;
 mod teach;
@@ -52,6 +53,10 @@ struct App {
     root: Mutex<Option<PathBuf>>,
     /// The use cases suggested for it last, by id.
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
+    /// The suggestion being tried before it is added (design: Teaching Flowmap).
+    trying: Mutex<Option<find::Trying>>,
+    /// Set to stop the ranking under way; each ranking gets a new one.
+    ranking: Mutex<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The system view, until a file in the project or its use cases change.
     system: Mutex<Option<View>>,
     /// Each use case's unknown calls and catalog hits, kept as the system view is (design: Teaching Flowmap).
@@ -148,6 +153,8 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *lock(&state.analysis) = None;
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
+    *lock(&state.trying) = None;
+    lock(&state.ranking).store(true, Ordering::SeqCst);
     *lock(&state.system) = None;
     *lock(&state.across) = None;
     *lock(&state.earlier) = None;
@@ -509,6 +516,23 @@ struct SuggestedUseCase {
     site: Option<String>,
     /// `file:line` of what was found.
     at: String,
+    /// The workspace package it is in, for grouping.
+    package: Option<String>,
+    /// The use case already added for it, by id: the row opens it rather than adding it.
+    added: Option<String>,
+}
+
+/// One suggestion ranked (design: Teaching Flowmap): what it reaches, or why it did not run,
+/// and how many of the `total` are done.
+#[derive(Clone, Serialize, ts_rs::TS)]
+struct Ranked {
+    id: String,
+    rank: Option<find::Rank>,
+    error: Option<String>,
+    #[ts(type = "number")]
+    done: usize,
+    #[ts(type = "number")]
+    total: usize,
 }
 
 fn places(a: &Analysis, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
@@ -570,7 +594,11 @@ pub fn run() -> tauri::Result<()> {
             commands::datum_path,
             commands::rename,
             commands::suggest_use_cases,
-            commands::add_use_case,
+            commands::add_use_cases,
+            commands::try_suggestion,
+            commands::stop_trying,
+            commands::rank_suggestions,
+            commands::stop_ranking,
             commands::system_view,
             commands::search,
             commands::reveal,
@@ -642,6 +670,8 @@ mod bindings {
             Shown::decl(&cfg),
             Renamed::decl(&cfg),
             SuggestedUseCase::decl(&cfg),
+            find::Rank::decl(&cfg),
+            Ranked::decl(&cfg),
             Updated::decl(&cfg),
             Diagnostics::decl(&cfg),
             flowmap_core::diagnostics::Broken::decl(&cfg),

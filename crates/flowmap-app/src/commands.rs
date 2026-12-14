@@ -8,12 +8,13 @@
 #![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
 
 use crate::Across;
+use crate::find;
 use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, job, lock,
-    millis, opened, places, project, run_job, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, SuggestedUseCase, editor, job,
+    lock, millis, opened, places, project, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -198,7 +199,8 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
     Ok(Renamed { label, shown: Shown { view, open: set.into_iter().collect() } })
 }
 
-/// Finds use cases in the open folder by reading its code. Nothing is run or analyzed.
+/// Finds use cases in the open folder by reading its code. Nothing is run or analyzed. Those
+/// already added are kept, marked with the use case's id.
 #[tauri::command]
 pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -206,11 +208,10 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let known: BTreeSet<String> = lock(&state.project)
+    let known: std::collections::BTreeMap<String, String> = lock(&state.project)
         .as_ref()
-        .map(|p| p.cases.values().map(|c| format!("{}|{:?}", c.entry.entry, c.entry.site)).collect())
+        .map(|p| p.cases.iter().map(|(id, c)| (format!("{}|{:?}", c.entry.entry, c.entry.site), id.clone())).collect())
         .unwrap_or_default();
-    let found: Vec<_> = found.into_iter().filter(|s| !known.contains(&format!("{}|{:?}", s.entry.entry, s.entry.site))).collect();
     let out = found
         .iter()
         .map(|s| SuggestedUseCase {
@@ -220,21 +221,98 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
             actor: s.entry.actor.clone(),
             site: s.entry.site.clone(),
             at: s.at.clone(),
+            package: s.package.clone(),
+            added: known.get(&format!("{}|{:?}", s.entry.entry, s.entry.site)).cloned(),
         })
         .collect();
     *lock(&state.suggestions) = found;
     Ok(out)
 }
 
-/// Adds a suggested use case to `.flowmap/use-cases.toml`, by id, and opens the project
-/// again with it.
+/// Adds suggested use cases to `.flowmap/use-cases.toml` in one write, by id, and opens the
+/// project again with them.
 #[tauri::command]
-pub(crate) fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
+pub(crate) fn add_use_cases(state: State<'_, App>, ids: Vec<String>) -> Res<Opened> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    let all = lock(&state.suggestions).clone();
+    let mut tables = Vec::new();
+    for id in &ids {
+        let s = all.iter().find(|s| &s.id == id).ok_or("no such suggestion")?;
+        tables.push((s.id.as_str(), s.to_toml(".").map_err(|e| e.to_string())?));
+    }
+    let tables: Vec<(&str, &str)> = tables.iter().map(|(id, t)| (*id, t.as_str())).collect();
+    project::append_use_cases(&root, &tables).map_err(|e| e.to_string())?;
+    *lock(&state.trying) = None;
+    Ok(opened(&state, &root))
+}
+
+/// A suggestion as a job: the whole folder, its entry, the project's catalog.
+fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job> {
+    let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    let catalog = lock(&state.project).as_ref().map_or_else(flowmap_core::catalog::Catalog::builtin, |p| p.catalog.clone());
+    let name = root.file_name().map_or_else(|| "project".to_owned(), |n| n.to_string_lossy().into_owned());
+    Ok(Job { src: root, tsconfig: None, entry: s.entry.clone(), name, catalog, names: flowmap_core::flow::Names::default() })
+}
+
+/// A suggestion's diagram before it is added, with `open` boxes open (design: Teaching Flowmap).
+/// It runs once at Tier 1 and is kept while it is tried; nothing is watched or written.
+#[tauri::command]
+pub(crate) async fn try_suggestion(state: State<'_, App>, id: String, open: Vec<String>) -> Res<Shown> {
+    let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open));
+    if let Some((view, open)) = kept {
+        return Ok(Shown { open, view });
+    }
     let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
-    project::append_use_case(&root, &s.id, &s.to_toml(".").map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let o = opened(&state, &root);
-    Ok(o)
+    let j = suggestion_job(&state, &s)?;
+    let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
+    let (view, open) = t.view(&open);
+    *lock(&state.trying) = Some(t);
+    Ok(Shown { open, view })
+}
+
+/// Lets go of the suggestion being tried.
+#[tauri::command]
+pub(crate) fn stop_trying(state: State<'_, App>) {
+    *lock(&state.trying) = None;
+}
+
+/// Runs every suggestion at Tier 1 in the background, sending each one's reach as it is done
+/// (design: Teaching Flowmap). A newer ranking, or `stop_ranking`, stops this one.
+#[tauri::command]
+pub(crate) async fn rank_suggestions(state: State<'_, App>, on_rank: Channel<Ranked>) -> Res<()> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let old = std::mem::replace(&mut *lock(&state.ranking), std::sync::Arc::clone(&stop));
+    old.store(true, Ordering::SeqCst);
+    let all = lock(&state.suggestions).clone();
+    let Some(first) = all.first() else { return Ok(()) };
+    let j = suggestion_job(&state, first)?;
+    let cases: Vec<_> = all.iter().map(|s| (s.entry.clone(), flowmap_core::flow::Names::default())).collect();
+    let ids: Vec<String> = all.iter().map(|s| s.id.clone()).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let total = cases.len();
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        flowmap_core::analyze_each(&j.src, &cases, &j.catalog, &stop, &|i, m| {
+            let n = done.fetch_add(1, Ordering::SeqCst) + 1;
+            let (rank, error) = match m {
+                Ok(m) => (Some(find::Rank::of(&m)), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            let id = ids.get(i).cloned().unwrap_or_default();
+            // A closed webview stops the ranking.
+            if on_rank.send(Ranked { id, rank, error, done: n, total }).is_err() {
+                stop.store(true, Ordering::SeqCst);
+            }
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Stops the ranking under way, if any: the walks not yet started do not run.
+#[tauri::command]
+pub(crate) fn stop_ranking(state: State<'_, App>) {
+    lock(&state.ranking).store(true, Ordering::SeqCst);
 }
 
 /// The system view (design: System view): every use case analyzed at Tier 1, joined by the
