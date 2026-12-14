@@ -10,7 +10,7 @@ use flowmap_core::unknown::{Key, UnknownCall};
 use flowmap_core::view::{self, Tree, View};
 use flowmap_core::{Level, Options, Tier};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The use case on screen with an entry held in memory, against it without.
 #[derive(Serialize, ts_rs::TS)]
@@ -72,9 +72,23 @@ pub(crate) enum Target<'a> {
 
 /// The catalog entries behind `target` in the view with `open` boxes (design: Teaching
 /// Flowmap): for a line, those applied at its calls; for an actor, at the calls of the lines
-/// that reach it; for a box of the code, those applied inside it.
-pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: &BTreeSet<String>) -> Vec<Hit> {
+/// that reach it; for a box of the code, those applied inside it. A sink without an actor
+/// delivers to the use case's actor and makes no line of its own, so it is behind that
+/// actor and behind each line between it and the box that makes the call.
+pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: &BTreeSet<String>, own: &Own<'_>) -> Vec<Hit> {
     let fold = |b: &str| Tree::fold(b, open);
+    let actor = format!("actor:{}", own.actor);
+    let actor_less = |h: &Hit| {
+        h.kind == "sink" && own.catalog.sink.iter().any(|s| s.actor.is_none() && s.module == h.module && s.function == h.function)
+    };
+    // The box at the other end from the use case's actor, when the target touches it.
+    let beyond: Option<Option<&str>> = match target {
+        Target::Box(id) if *id == actor => Some(None),
+        Target::Line { asker, answerer } if *asker == actor => Some(Some(answerer)),
+        Target::Line { asker, answerer } if *answerer == actor => Some(Some(asker)),
+        _ => None,
+    };
+    let delivered = |h: &Hit| beyond.is_some_and(|end| actor_less(h) && end.is_none_or(|b| fold(&h.box_id) == b));
     let sites: BTreeSet<String> = match target {
         Target::Line { asker, answerer } => model.calls_between(&fold, asker, answerer).into_iter().collect(),
         Target::Box(id) if id.starts_with("actor:") => view::view(model, tree, open)
@@ -87,7 +101,13 @@ pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: 
             return dedup(model.catalog_hits().iter().filter(|h| fold(&h.box_id) == *id));
         }
     };
-    dedup(model.catalog_hits().iter().filter(|h| sites.contains(&h.site)))
+    dedup(model.catalog_hits().iter().filter(|h| sites.contains(&h.site) || delivered(h)))
+}
+
+/// What provenance needs of the use case on screen: its actor and the catalog it ran with.
+pub(crate) struct Own<'a> {
+    pub actor: &'a str,
+    pub catalog: &'a Catalog,
 }
 
 /// One hit per entry: the first site it was applied at.
@@ -137,25 +157,45 @@ pub(crate) struct Provenance {
     pub builtin: bool,
 }
 
+/// Whether the entry behind `hit` is Flowmap's own: a built-in has its key. Built-ins are
+/// looked up first, so a project entry with the same key never runs.
+pub(crate) fn is_builtin(hit: &Hit, builtins: &[CatalogRow]) -> bool {
+    builtins.iter().any(|r| r.builtin && same_key(r, hit))
+}
+
+fn same_key(row: &CatalogRow, hit: &Hit) -> bool {
+    row.kind == hit.kind && row.module == hit.module && row.function == hit.function
+}
+
 /// The kinds of entry whose use the walk records as hits.
 const RECORDED: [&str; 6] = ["sink", "exchange", "callback", "fluent", "handler", "ignore"];
 
-/// Each row with its use across `facts`.
+/// Each row with its use across `facts`. A hit names the key of the entry that ran, and
+/// when rows share a key only the first in lookup order runs (built-ins, then the project's
+/// in file order), so the hit is credited to that row alone.
 pub(crate) fn uses(rows: Vec<CatalogRow>, facts: &[Facts]) -> Vec<CatalogUse> {
+    let mut lookup: Vec<(usize, &CatalogRow)> = rows.iter().enumerate().collect();
+    lookup.sort_by_key(|(_, r)| !r.builtin);
+    let mut used: BTreeMap<usize, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+    for f in facts {
+        for h in &f.hits {
+            if let Some((i, _)) = lookup.iter().find(|(_, r)| same_key(r, h)) {
+                let (sites, cases) = used.entry(*i).or_default();
+                sites.insert(h.site.as_str());
+                cases.insert(f.id.as_str());
+            }
+        }
+    }
+    let counts: Vec<(usize, usize)> =
+        (0..rows.len()).map(|i| used.get(&i).map_or((0, 0), |(sites, cases)| (sites.len(), cases.len()))).collect();
     rows.into_iter()
-        .map(|row| {
-            if !RECORDED.contains(&row.kind.as_str()) {
-                return CatalogUse { row, calls: None, use_cases: None };
+        .zip(counts)
+        .map(|(row, (calls, use_cases))| {
+            if RECORDED.contains(&row.kind.as_str()) {
+                CatalogUse { calls: Some(calls), use_cases: Some(use_cases), row }
+            } else {
+                CatalogUse { row, calls: None, use_cases: None }
             }
-            let mut sites = BTreeSet::new();
-            let mut cases = BTreeSet::new();
-            for f in facts {
-                for h in f.hits.iter().filter(|h| h.kind == row.kind && h.module == row.module && h.function == row.function) {
-                    sites.insert(h.site.as_str());
-                    cases.insert(f.id.as_str());
-                }
-            }
-            CatalogUse { calls: Some(sites.len()), use_cases: Some(cases.len()), row }
         })
         .collect()
 }
@@ -235,13 +275,36 @@ mod tests {
         let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
         let handle = "stage.ts#SummaryStage.handle";
         let names = |t: Target<'_>| -> Vec<String> {
-            provenance(&model, &tree, &t, &open).iter().map(|h| format!("{} {} {}", h.kind, h.module, h.function)).collect()
+            provenance(&model, &tree, &t, &open, &Own { actor: &j.entry.actor, catalog: &j.catalog })
+                .iter()
+                .map(|h| format!("{} {} {}", h.kind, h.module, h.function))
+                .collect()
         };
         let openai = ["exchange openai OpenAI.*.*".to_owned()];
         assert_eq!(names(Target::Line { asker: handle, answerer: "actor:OpenAI" }), openai);
         assert_eq!(names(Target::Box("actor:OpenAI")), openai);
         assert_eq!(names(Target::Box(handle)), openai);
         assert!(names(Target::Box("actor:Queue")).is_empty());
+    }
+
+    #[test]
+    fn the_use_cases_actor_is_behind_its_actor_less_sinks() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/fastify-reply");
+        let entry = flowmap_core::Entry::load(&dir.join("entry.json")).unwrap();
+        let catalog = Catalog::builtin();
+        let opts = Options { catalog: catalog.clone(), ..Options::new(Tier::One, Level::Function) };
+        let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
+        let own = Own { actor: &entry.actor, catalog: &catalog };
+        let names = |t: Target<'_>| -> Vec<String> {
+            provenance(&model, &tree, &t, &open, &own).iter().map(|h| format!("{} {} {}", h.kind, h.module, h.function)).collect()
+        };
+        let send = "sink fastify FastifyReply.send".to_owned();
+        assert!(names(Target::Box("actor:Client")).contains(&send), "{:?}", names(Target::Box("actor:Client")));
+        let sender = model.catalog_hits().iter().find(|h| h.function == "FastifyReply.send").unwrap().box_id.clone();
+        assert!(names(Target::Line { asker: "actor:Client", answerer: &sender }).contains(&send));
+        assert!(names(Target::Line { asker: &sender, answerer: "actor:Client" }).contains(&send));
     }
 
     #[test]
@@ -300,5 +363,39 @@ mod tests {
         // Two calls (x.ts:1 counts once), in both use cases; the sink in none, so it is stale;
         // the walk records no use of a mutator, so its count is unknown.
         assert_eq!(used, [(Some(2), Some(2)), (Some(0), Some(0)), (None, None)]);
+    }
+
+    fn row(kind: &str, function: &str, builtin: bool) -> CatalogRow {
+        CatalogRow {
+            kind: kind.into(),
+            index: 0,
+            module: "openai".into(),
+            function: function.into(),
+            teach: None,
+            text: String::new(),
+            builtin,
+        }
+    }
+
+    fn hit(site: &str, kind: &str, function: &str) -> Hit {
+        Hit { site: site.into(), kind: kind.into(), module: "openai".into(), function: function.into(), box_id: "b".into() }
+    }
+
+    #[test]
+    fn a_hit_is_credited_to_the_entry_that_ran_it_alone() {
+        let facts = [Facts { id: "a".into(), unknown: Vec::new(), hits: vec![hit("x.ts:1", "sink", "OpenAI.send")] }];
+        let calls = |rows: Vec<CatalogRow>| -> Vec<Option<usize>> { uses(rows, &facts).into_iter().map(|u| u.calls).collect() };
+        // Built-ins are looked up first: the project's entry with the same key never runs.
+        assert_eq!(calls(vec![row("sink", "OpenAI.send", false), row("sink", "OpenAI.send", true)]), [Some(0), Some(1)]);
+        // Of two project entries with one key, the first in the file wins.
+        assert_eq!(calls(vec![row("sink", "OpenAI.send", false), row("sink", "OpenAI.send", false)]), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn a_hit_is_built_in_when_a_built_in_entry_has_its_key() {
+        let builtins = [row("sink", "OpenAI.send", true)];
+        assert!(is_builtin(&hit("x.ts:1", "sink", "OpenAI.send"), &builtins));
+        assert!(!is_builtin(&hit("x.ts:1", "exchange", "OpenAI.send"), &builtins));
+        assert!(!is_builtin(&hit("x.ts:1", "sink", "OpenAI.other"), &builtins));
     }
 }

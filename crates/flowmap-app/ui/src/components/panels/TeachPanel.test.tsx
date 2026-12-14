@@ -151,5 +151,34 @@ describe("TeachPanel", () => {
     expect(screen.getByLabelText("Who it reaches")).toHaveProperty("value", "OpenAI");
     await userEvent.click(await screen.findByRole("button", { name: "Save changes" }));
     expect(onSave).toHaveBeenCalledWith('[[exchange]]\nfunction = "OpenAI.*.*"\n');
+    // The project's catalog, the entry being edited in it, would win in a preview: none is offered.
+    expect(screen.queryByRole("button", { name: "Preview" })).toBeNull();
+  });
+
+  it("lets a sink send back to the use case's own actor, naming none", async () => {
+    const toToml = vi.fn((e: Teach) => Promise.resolve(`[[${e.kind}]]\n`));
+    const teach: Teach = { kind: "sink", module: "fastify", function: "FastifyReply.send", payload: 0, actor: null, target_arg: null };
+    render(
+      <TeachPanel
+        call={{ ...call, keys: [{ module: "fastify", function: "FastifyReply.send" }] }}
+        initial={formOf(teach)}
+        editing
+        actors={[]}
+        toToml={toToml}
+        reach={() => Promise.resolve([])}
+        onPreview={() => Promise.resolve(preview())}
+        onSave={() => Promise.resolve(null)}
+        onBack={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    const own = screen.getByRole("checkbox", { name: "Back to whoever started the use case" });
+    expect(own).toHaveProperty("checked", true);
+    expect(screen.queryByLabelText("Who it reaches")).toBeNull();
+    await screen.findByRole("button", { name: "Save changes" });
+    expect(toToml).toHaveBeenLastCalledWith(teach);
+    await userEvent.click(own);
+    expect(screen.getByLabelText("Who it reaches")).toBeTruthy();
+    expect(screen.getByText("Name who it reaches, in one word: OpenAI, Database.")).toBeTruthy();
   });
 });

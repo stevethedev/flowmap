@@ -7,6 +7,10 @@ use serde::Deserialize;
 
 const BUILTIN: &str = include_str!("catalog.toml");
 
+/// The highest argument index an entry may name: no call has more, and an index read from
+/// the project's file must not size anything it likes.
+pub const MAX_ARG: usize = 64;
+
 /// A function from a package that delivers one of its arguments to the actor.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -151,6 +155,13 @@ impl Catalog {
                 return Err(format!("version {v} is newer than this Flowmap reads (1)"));
             }
             Some(v) => return Err(format!("version must be 1, not {v}")),
+        }
+        for s in &c.sink {
+            for (name, at) in [("payload", Some(s.payload)), ("target_arg", s.target_arg)] {
+                if at.is_some_and(|at| at > MAX_ARG) {
+                    return Err(format!("{name} of `{}` must be at most {MAX_ARG}", s.function));
+                }
+            }
         }
         for x in &c.exchange {
             if x.actor.is_empty() || !x.actor.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
@@ -378,6 +389,15 @@ mod tests {
         assert!(module_is("fastify", "fastify/types/instance.js"));
         assert!(!module_is("fastify", "fastify-type-provider-zod"));
         assert!(!module_is("fastify", "fast"));
+    }
+
+    #[test]
+    fn an_argument_index_past_the_limit_is_refused() {
+        let sink = |fields: &str| Catalog::parse(&format!("[[sink]]\nmodule = \"m\"\nfunction = \"f\"\n{fields}"));
+        sink(&format!("payload = {MAX_ARG}\ntarget_arg = {MAX_ARG}\n")).unwrap();
+        assert!(sink(&format!("payload = {}\n", MAX_ARG + 1)).unwrap_err().contains("payload"));
+        assert!(sink(&format!("payload = 0\ntarget_arg = {}\n", MAX_ARG + 1)).unwrap_err().contains("target_arg"));
+        sink("payload = 4294967295\n").unwrap_err();
     }
 
     #[test]

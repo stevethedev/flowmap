@@ -16,6 +16,7 @@ import { SYSTEM_CASE, TopBar, type Mode, type UpdateItems } from "./components/T
 import { UpdateBanner } from "./components/UpdateBanner";
 import { checkReport, useAppUpdate, type UpdateApi } from "./hooks/useAppUpdate";
 import { useCamera } from "./hooks/useCamera";
+import { useCatalog } from "./hooks/useCatalog";
 import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
 import { usePanel } from "./hooks/usePanel";
@@ -30,7 +31,7 @@ import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
-import type { BoxKind, CatalogList, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
+import type { BoxKind, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
@@ -138,16 +139,23 @@ function Workspace(): React.JSX.Element {
     [show, restoreNext, say, fail],
   );
 
+  // Bumped each time a project opens: the catalog panel drops what it read for the one before.
+  const [projectKey, setProjectKey] = useState(0);
+  const { stop: stopTeaching } = teach;
   const opened = useCallback(
     (p: Opened | null) => {
       if (!p) return;
       setProject(p);
+      setProjectKey((k) => k + 1);
+      // The catalog and a teaching in progress were the old project's.
+      setPanel("inspector");
+      void stopTeaching();
       setView(null);
       say(p.problem ?? "");
       const first = p.cases.at(0);
       if (first) void runCase(p.last_case ?? first.id);
     },
-    [runCase, say],
+    [runCase, say, stopTeaching],
   );
 
   const started = useRef(false);
@@ -399,13 +407,7 @@ function Workspace(): React.JSX.Element {
   };
 
   // The catalog panel (design: Teaching Flowmap): read when it opens and after each change to it.
-  const [catalog, setCatalog] = useState<CatalogList | null | undefined>(undefined);
-  const readCatalog = useCallback((): void => {
-    setCatalog(undefined);
-    backend.catalogEntries().then(setCatalog, () => {
-      setCatalog(null);
-    });
-  }, []);
+  const { list: catalog, refresh: readCatalog } = useCatalog(backend.catalogEntries, projectKey);
   const showCatalog = useCallback((): void => {
     openPanel("catalog");
     readCatalog();

@@ -27,10 +27,14 @@ export const EFFECTS: readonly EffectChoice[] = [
 export interface TeachForm {
   readonly effect: Effect | null;
   readonly actor: string;
+  /** A sink that sends back to the use case's own actor (the one that started it), so it names none. */
+  readonly ownActor?: boolean;
   /** The argument it sends, by index into the call's arguments. */
   readonly arg: number | null;
   /** Where the entry applies: one of the call's keys. */
   readonly key: Key;
+  /** A sink's fields the form does not ask for, kept as the entry had them when it is edited. */
+  readonly targetArg?: number | null;
 }
 
 export function emptyForm(call: UnknownCall): TeachForm {
@@ -45,12 +49,22 @@ export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | 
   const choice = EFFECTS.find((e) => e.id === form.effect);
   if (!choice) return { problem: "Pick what the call does." };
   const actor = form.actor.trim();
-  if (choice.actor && !ONE_WORD.test(actor)) return { problem: "Name who it reaches, in one word: OpenAI, Database." };
+  const ownActor = choice.id === "sends" && form.ownActor === true;
+  if (choice.actor && !ownActor && !ONE_WORD.test(actor)) return { problem: "Name who it reaches, in one word: OpenAI, Database." };
   const { module, function: fn } = form.key;
   switch (choice.id) {
     case "sends":
       if (form.arg === null || form.arg < 0 || form.arg >= call.args.length) return { problem: "Click the argument it sends." };
-      return { entry: { kind: "sink", module, function: fn, payload: form.arg, actor, target_arg: null } };
+      return {
+        entry: {
+          kind: "sink",
+          module,
+          function: fn,
+          payload: form.arg,
+          actor: ownActor ? null : actor,
+          target_arg: form.targetArg ?? null,
+        },
+      };
     case "asks":
     case "store":
       return { entry: { kind: "exchange", module, function: fn, actor } };

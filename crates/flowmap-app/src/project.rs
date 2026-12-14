@@ -137,6 +137,13 @@ pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), 
 
 /// The project root, canonical, with a plain `.flowmap/` folder in it, made if missing.
 fn settings_root(root: &Path) -> Result<PathBuf, ProjectError> {
+    settings_dir(root, true)
+}
+
+/// The project root, canonical, when `.flowmap/` in it is a plain folder and not a link
+/// (a committed link could point anywhere, and a write through it would land there).
+/// With `create`, a missing `.flowmap/` is made; without, it is an error.
+pub(crate) fn settings_dir(root: &Path, create: bool) -> Result<PathBuf, ProjectError> {
     let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
     let dir = root.join(".flowmap");
     match std::fs::symlink_metadata(&dir) {
@@ -145,7 +152,8 @@ fn settings_root(root: &Path) -> Result<PathBuf, ProjectError> {
             return Err(ProjectError::Config(".flowmap: must be a plain folder".into()));
         }
         #[expect(clippy::create_dir, reason = "only .flowmap itself: the project root exists, and nothing above it is made")]
-        Err(_) => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
+        Err(_) if create => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
+        Err(e) => return Err(ProjectError::Io(format!(".flowmap: {e}"))),
     }
     Ok(root)
 }
@@ -240,7 +248,7 @@ pub(crate) fn replace_catalog_entry(root: &Path, kind: &str, index: usize, expec
 }
 
 fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, entry: Option<&str>) -> Result<(), ProjectError> {
-    let path = root.join(CATALOG);
+    let path = settings_dir(root, false)?.join(CATALOG);
     let changed = || ProjectError::Config(format!("{CATALOG} changed on disk; look again"));
     let text = read_config(&path)?.ok_or_else(changed)?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
@@ -488,6 +496,24 @@ mod tests {
     const OURS: &str = "version = 1\n\n# Our own: the email client.\n[[sink]]\nmodule = \"mailer\"\nfunction = \"send\"\npayload = 0\nactor = \"Mail\"\n\n\
                         # Taught at a.ts:3\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n\n\
                         [[handler]]\nmodule = \"fastify\"\nfunction = \"FastifyInstance.get\"\nparams = [\"FastifyRequest\"]\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_settings_folder_is_never_written_through() {
+        let (dir, _) = project("");
+        let outside = dir.with_extension("outside");
+        drop(std::fs::remove_dir_all(&outside));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("catalog.toml"), OURS).unwrap();
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".flowmap")).unwrap();
+        let clsx = Key { module: "clsx".into(), function: "default".into() };
+        remove_catalog_entry(&dir, "ignore", 0, &clsx).unwrap_err();
+        replace_catalog_entry(&dir, "ignore", 0, &clsx, "[[ignore]]\nmodule = \"a\"\nfunction = \"b\"\n").unwrap_err();
+        assert_eq!(std::fs::read_to_string(outside.join("catalog.toml")).unwrap(), OURS);
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(outside));
+    }
 
     #[test]
     fn the_project_catalog_is_listed_entry_by_entry() {

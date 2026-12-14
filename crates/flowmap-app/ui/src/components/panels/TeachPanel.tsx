@@ -174,7 +174,20 @@ export function TeachPanel({
         ))}
       </fieldset>
 
-      {choice?.actor && (
+      {choice?.id === "sends" && (
+        <label className="choice">
+          <input
+            type="checkbox"
+            checked={form.ownActor === true}
+            onChange={(e) => {
+              update({ ownActor: e.target.checked });
+            }}
+          />
+          Back to whoever started the use case
+        </label>
+      )}
+
+      {choice?.actor && !(choice.id === "sends" && form.ownActor === true) && (
         <p>
           <label htmlFor="teach-actor">Who it reaches</label>
           <input
@@ -269,9 +282,12 @@ export function TeachPanel({
       )}
 
       <p className="teach-actions">
-        <button className="act" disabled={working || toml.trim() === ""} onClick={() => void preview()}>
-          Preview
-        </button>
+        {/* While editing, the project's catalog (the entry being edited in it) would win in a preview. */}
+        {!editing && (
+          <button className="act" disabled={working || toml.trim() === ""} onClick={() => void preview()}>
+            Preview
+          </button>
+        )}
         {(current !== null || editing) && (
           <button className="act" disabled={working || blocked !== null || toml.trim() === ""} onClick={() => void save()}>
             {editing ? "Save changes" : "Save to catalog"}

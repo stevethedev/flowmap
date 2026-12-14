@@ -409,24 +409,26 @@ async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -
 /// `open` open, each marked built in or the project's.
 #[tauri::command]
 pub(crate) fn provenance(state: State<'_, App>, target: CodeTarget, open: Vec<String>) -> Res<Vec<Provenance>> {
-    let root = lock(&state.root).clone();
-    let ours = root.map(|r| project::catalog_rows(&r).unwrap_or_default()).unwrap_or_default();
+    let builtins = project::builtin_rows();
     let open: BTreeSet<String> = open.into_iter().collect();
+    let case = lock(&state.case).clone().ok_or("no use case is shown")?;
+    let (actor, catalog) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let c = p.cases.get(&case).ok_or("no such use case")?;
+        let pair = (c.entry.actor.clone(), p.catalog.clone());
+        drop(guard);
+        pair
+    };
     let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
     let t = match &target {
         CodeTarget::Box { id } => teach::Target::Box(id),
         CodeTarget::Line { asker, answerer } => teach::Target::Line { asker, answerer },
     };
-    let hits = teach::provenance(&a.model, &a.tree, &t, &open);
+    let hits = teach::provenance(&a.model, &a.tree, &t, &open, &teach::Own { actor: &actor, catalog: &catalog });
     drop(guard);
-    Ok(hits
-        .into_iter()
-        .map(|hit| {
-            let builtin = !ours.iter().any(|r| r.kind == hit.kind && r.module == hit.module && r.function == hit.function);
-            Provenance { hit, builtin }
-        })
-        .collect())
+    Ok(hits.into_iter().map(|hit| Provenance { builtin: teach::is_builtin(&hit, &builtins), hit }).collect())
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
