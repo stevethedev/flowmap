@@ -13,7 +13,7 @@ use crate::teach::{self, Preview, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, job, lock,
-    millis, opened, places, project, run_job, tsc, watch, write_atomic,
+    millis, open_watching, places, project, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -32,10 +32,10 @@ use tauri_plugin_updater::UpdaterExt;
 /// The folder named on the command line (`flowmap-app <folder>`), else the project
 /// open last time, if any.
 #[tauri::command]
-pub(crate) fn startup(state: State<'_, App>) -> Option<Opened> {
+pub(crate) fn startup(app: AppHandle, state: State<'_, App>) -> Option<Opened> {
     let root =
         std::env::args_os().nth(1).map(PathBuf::from).or_else(|| state.with_store(Store::last_project).flatten().map(PathBuf::from))?;
-    Some(opened(&state, &root))
+    Some(open_watching(&app, &state, &root))
 }
 
 /// Asks for a folder with the native picker and reads its use cases.
@@ -45,7 +45,7 @@ pub(crate) async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<O
         return Ok(None);
     };
     let root = picked.into_path().map_err(|e| e.to_string())?;
-    Ok(Some(opened(&state, &root)))
+    Ok(Some(open_watching(&app, &state, &root)))
 }
 
 /// Analyzes one use case of the open project and returns its top view. From then on,
@@ -229,12 +229,11 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
 /// Adds a suggested use case to `.flowmap/use-cases.toml`, by id, and opens the project
 /// again with it.
 #[tauri::command]
-pub(crate) fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
+pub(crate) fn add_use_case(app: AppHandle, state: State<'_, App>, id: String) -> Res<Opened> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
     project::append_use_case(&root, &s.id, &s.to_toml(".").map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let o = opened(&state, &root);
-    Ok(o)
+    Ok(open_watching(&app, &state, &root))
 }
 
 /// The system view (design: System view): every use case analyzed at Tier 1, joined by the
@@ -376,7 +375,9 @@ pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: Stri
     project::append_catalog(&root, &teach.to_toml(&site).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     state.forget_caches();
     if crate::reread(&app, &root) {
-        tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &FileChanges::default())).await.map_err(|e| e.to_string())?;
+        tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &root, &FileChanges::default()))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

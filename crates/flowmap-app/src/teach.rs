@@ -126,7 +126,7 @@ mod tests {
     fn a_preview_shows_the_actor_an_entry_adds_and_whether_it_covers_the_call() {
         let teach = Teach::Exchange { module: "openai".into(), function: "OpenAI.*.*".into(), actor: "OpenAI".into() };
         let origin = key("openai", "OpenAI.responses.create");
-        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:18", &origin)).unwrap();
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:22", &origin)).unwrap();
         assert!(p.covers_origin);
         assert_eq!(p.matched_here, 1);
         assert!(p.view.boxes.iter().any(|b| b.id == "actor:OpenAI"), "{:?}", p.view.boxes);
@@ -137,7 +137,7 @@ mod tests {
     fn an_entry_that_matches_nothing_covers_nothing() {
         let teach = Teach::Fluent { module: "openai".into(), function: "Nope.x".into() };
         let origin = key("openai", "OpenAI.responses.create");
-        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:18", &origin)).unwrap();
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:22", &origin)).unwrap();
         assert!(!p.covers_origin);
         assert_eq!(p.matched_here, 0);
         assert!(p.comparison.is_empty(), "{:?}", p.comparison);
