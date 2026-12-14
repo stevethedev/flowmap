@@ -131,6 +131,17 @@ describe("TopBar's use-case options", () => {
   });
 });
 
+describe("TopBar's use-case health", () => {
+  it("marks broken use cases in the picker and says how many need attention", async () => {
+    const onOpen = vi.fn<() => void>();
+    renderBar({ health: { broken: new Set(["refund"]), label: "1 use case needs attention", onOpen } });
+    expect(screen.getByRole("option", { name: "Refund (needs attention)" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Pay" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "1 use case needs attention" }));
+    expect(onOpen).toHaveBeenCalledOnce();
+  });
+});
+
 describe("TopBar's other controls", () => {
   it("opens a folder or finds use cases from the project's menu", async () => {
     const onOpenFolder = vi.fn<() => void>();

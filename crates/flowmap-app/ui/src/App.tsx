@@ -7,6 +7,7 @@ import { Outline } from "./components/Outline";
 import { CatalogPanel } from "./components/panels/CatalogPanel";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
+import { RepairPanel } from "./components/panels/RepairPanel";
 import { StartPanel } from "./components/panels/StartPanel";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
 import { TeachPanel } from "./components/panels/TeachPanel";
@@ -33,6 +34,7 @@ import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorChoices, afterRemoving } from "./model/start";
+import { attention, broken, isRepairKey, keyOffers, ofRepairKey, repairKey } from "./model/upkeep";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
 import type {
@@ -41,8 +43,11 @@ import type {
   CatalogRow,
   Diagnostics,
   Draft,
+  Health,
   Hit,
   Opened,
+  Repoint,
+  Shown,
   StartFrom,
   SuggestedUseCase,
   Updated,
@@ -52,7 +57,7 @@ import type {
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase" | "repair";
 
 /** A use case being started here: where from, and what Rust read for it (design: Teaching Flowmap). */
 interface Starting {
@@ -63,6 +68,15 @@ interface Starting {
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
+
+/** Trying a suggestion, or a repair by its key (design: Teaching Flowmap): one canvas preview at a time. */
+const TRY_API = {
+  trySuggestion: (id: string, open: readonly string[]): Promise<Shown> => {
+    const r = ofRepairKey(id);
+    return r ? backend.tryRepair(r.useCase, r.nth, open) : backend.trySuggestion(id, open);
+  },
+  stopTrying: backend.stopTrying,
+};
 
 /** Where the update checks and installs go. */
 const UPDATE_API: UpdateApi = { check: backend.checkUpdate, install: backend.installUpdate };
@@ -129,7 +143,7 @@ function Workspace(): React.JSX.Element {
   const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
   const teach = useTeaching(backend, { view, open, show: showKept, enabled: useCase !== "" && !inSystem, scope: useCase });
   // A suggested use case tried before it is added takes the canvas (design: Teaching Flowmap).
-  const trying = useTrying(backend, { view, open, show });
+  const trying = useTrying(TRY_API, { view, open, show });
   const dropTry = trying.drop;
 
   const runCase = useCallback(
@@ -251,6 +265,7 @@ function Workspace(): React.JSX.Element {
         const t = latest.current.trace;
         setTrace(t ? { datum: t.datum, path: await backend.datumPath(s.open, t.datum) } : null);
         say(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
+        recheckSoon.current();
       } catch (e) {
         fail(e);
       }
@@ -520,22 +535,74 @@ function Workspace(): React.JSX.Element {
     },
     [useCase, say],
   );
-  const removeCase = useCallback(async (): Promise<string | null> => {
-    try {
-      const p = await backend.removeUseCase(useCase);
-      setProject(p);
-      setPanel("inspector");
-      say("Removed from .flowmap/use-cases.toml");
-      const next = afterRemoving(p.cases, useCase);
-      if (next === null) {
-        setUseCase("");
-        setView(null);
-      } else void runCase(next);
-      return null;
-    } catch (e) {
-      return String(e);
-    }
-  }, [useCase, runCase, say]);
+  const removeCase = useCallback(
+    async (id: string): Promise<string | null> => {
+      try {
+        const p = await backend.removeUseCase(id);
+        setProject(p);
+        setPanel("inspector");
+        say("Removed from .flowmap/use-cases.toml");
+        const next = afterRemoving(p.cases, useCase);
+        if (next === null) {
+          setUseCase("");
+          setView(null);
+        } else if (next !== useCase) void runCase(next);
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [useCase, runCase, say],
+  );
+
+  // Upkeep (design: Teaching Flowmap): every use case is checked when the project is read and after
+  // each save, a lookup in Rust; broken ones are marked and repaired with a preview.
+  const [health, setHealth] = useState<readonly Health[]>([]);
+  const recheck = useCallback((): void => {
+    backend.checkUseCases().then(setHealth, () => {
+      setHealth([]);
+    });
+  }, []);
+  useEffect(() => {
+    if (project && project.cases.length > 0) recheck();
+    else setHealth([]);
+  }, [project, recheck]);
+  const recheckSoon = useRef(recheck);
+  recheckSoon.current = recheck;
+  const [pointing, setPointing] = useState<string | null>(null);
+  const titleOf = useCallback((id: string): string => project?.cases.find((c) => c.id === id)?.title ?? id, [project]);
+  const repoint = useCallback(
+    async (id: string, to: Repoint): Promise<string | null> => {
+      try {
+        const p = await backend.repointUseCase(id, to);
+        dropTry();
+        setPointing(null);
+        setProject(p);
+        say(to.kind === "key" ? `${titleOf(id)} now starts by its key` : `Re-pointed ${titleOf(id)}`);
+        // A repaired use case is shown; a key site changes nothing on screen unless it is this one.
+        if (to.kind !== "key" || id === useCase) {
+          setPanel("inspector");
+          void runCase(id);
+        }
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [dropTry, say, titleOf, useCase, runCase],
+  );
+  const healthBar = useMemo(() => {
+    const label = attention(health);
+    return label === null
+      ? null
+      : {
+          broken: new Set(broken(health).map((h) => h.id)),
+          label,
+          onOpen: (): void => {
+            openPanel("repair");
+          },
+        };
+  }, [health, openPanel]);
   const shownCase = project?.cases.find((c) => c.id === useCase);
 
   // Diagnostics is on screen only while the side panel is: the toolbar's pressed state says so.
@@ -566,6 +633,7 @@ function Workspace(): React.JSX.Element {
         onUseCase={() => {
           openPanel("usecase");
         }}
+        health={healthBar}
         updates={updateItems}
       />
       <main>
@@ -665,7 +733,46 @@ function Workspace(): React.JSX.Element {
                 }}
               />
             ) : panel === "usecase" && shownCase ? (
-              <UseCasePanel key={shownCase.id} summary={shownCase} onRename={renameCase} onRemove={removeCase} onClose={backToInspector} />
+              <UseCasePanel
+                key={shownCase.id}
+                summary={shownCase}
+                onRename={renameCase}
+                onRemove={() => removeCase(shownCase.id)}
+                onClose={backToInspector}
+              />
+            ) : panel === "repair" ? (
+              <RepairPanel
+                broken={broken(health)}
+                offers={keyOffers(health)}
+                titleOf={titleOf}
+                tried={trying.tried !== null && isRepairKey(trying.tried) ? trying.tried : null}
+                onTry={async (id, nth) => {
+                  const e = await trying.start(repairKey(id, nth));
+                  if (!e) say("Preview, not saved");
+                  return e;
+                }}
+                onBack={() => {
+                  void trying.back();
+                  say("");
+                }}
+                onRepoint={repoint}
+                onRemove={removeCase}
+                onPick={(id) => {
+                  setPointing(id);
+                  setPanel("inspector");
+                  say(`Find the function with search, then choose Point ${titleOf(id)} here`);
+                }}
+                onDecline={async (id) => {
+                  try {
+                    await backend.declineKeySite(id);
+                    setHealth((all) => all.map((h) => (h.id === id ? { ...h, key_site: null } : h)));
+                    return null;
+                  } catch (e) {
+                    return String(e);
+                  }
+                }}
+                onClose={backToInspector}
+              />
             ) : panel === "teach" && teach.teaching ? (
               <TeachPanel
                 key={`${teach.teaching.site} ${teach.teaching.callee} ${teach.editing ? "edit" : "teach"}`}
@@ -707,6 +814,11 @@ function Workspace(): React.JSX.Element {
                 boxOf={boxOf}
                 onSelect={setSel}
                 onStart={canStartHere ? (id): void => void startHere({ kind: "box", id }) : undefined}
+                pointing={
+                  pointing !== null && canStartHere
+                    ? { title: titleOf(pointing), point: (id): void => void repoint(pointing, { kind: "box", id }) }
+                    : undefined
+                }
               />
             ) : (
               <aside />

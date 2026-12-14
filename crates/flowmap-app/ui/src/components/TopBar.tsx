@@ -18,6 +18,9 @@ const TITLE_MAX = 48;
 /** The use-case picker's entry for the system view (design: System view). */
 export const SYSTEM_CASE = "__system__";
 
+/** No use case needs attention. */
+const NONE: ReadonlySet<string> = new Set();
+
 /** How long the arrows must rest on a use case before it runs. */
 const SETTLE_MS = 700;
 
@@ -33,11 +36,14 @@ function UseCasePicker({
   project,
   useCase,
   busy,
+  broken,
   onPick,
 }: {
   project: Opened;
   useCase: string;
   busy: boolean;
+  /** Use cases that no longer find their code, marked as such. */
+  broken: ReadonlySet<string>;
   onPick: (id: string) => void;
 }): React.JSX.Element {
   const [pending, setPending] = useState<string | null>(null);
@@ -84,7 +90,7 @@ function UseCasePicker({
       {project.cases.length > 1 && <option value={SYSTEM_CASE}>System: all use cases</option>}
       {project.cases.map((c) => (
         <option key={c.id} value={c.id}>
-          {c.title}
+          {broken.has(c.id) ? `${c.title} (needs attention)` : c.title}
         </option>
       ))}
     </select>
@@ -257,6 +263,7 @@ export function TopBar({
   onCatalog,
   onOpenFolder,
   onUseCase = null,
+  health = null,
   updates = null,
 }: {
   project: Opened | null;
@@ -284,6 +291,8 @@ export function TopBar({
   onOpenFolder: () => void;
   /** Opens rename and remove for the use case on screen. */
   onUseCase?: (() => void) | null;
+  /** The use cases that need attention, and what to say about them, when any do (design: Teaching Flowmap, Upkeep). */
+  health?: { broken: ReadonlySet<string>; label: string; onOpen: () => void } | null;
   /** The update items, once the running version is known. */
   updates?: UpdateItems | null;
 }): React.JSX.Element {
@@ -359,7 +368,7 @@ export function TopBar({
               /
             </span>
             <span className="pick">
-              <UseCasePicker project={project} useCase={useCase} busy={busy} onPick={onPickCase} />
+              <UseCasePicker project={project} useCase={useCase} busy={busy} broken={health?.broken ?? NONE} onPick={onPickCase} />
               <Icon name="chevron" />
             </span>
             {onUseCase && useCase !== SYSTEM_CASE && useCase !== "" && (
@@ -371,6 +380,11 @@ export function TopBar({
                 onClick={onUseCase}
               >
                 <Icon name="more" />
+              </button>
+            )}
+            {health && (
+              <button className="act ghost small attention" onClick={health.onOpen}>
+                {health.label}
               </button>
             )}
           </>

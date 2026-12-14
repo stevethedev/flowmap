@@ -27,6 +27,8 @@ export type {
   Placed,
   Renamed,
   Draft,
+  Health,
+  Repoint,
   StartFrom,
   Started,
   SavedView,

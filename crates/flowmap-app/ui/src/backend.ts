@@ -8,6 +8,7 @@ import type {
   Comparison,
   DatumPath,
   Draft,
+  Health,
   Hit,
   Key,
   Line,
@@ -18,6 +19,7 @@ import type {
   Ranked,
   Reach,
   Renamed,
+  Repoint,
   SavedView,
   Shown,
   StartFrom,
@@ -92,6 +94,12 @@ export const backend = {
     invoke<Started>("start_use_case", { from, title, actor }),
   renameUseCase: (id: string, title: string): Promise<Opened> => invoke<Opened>("rename_use_case", { id, title }),
   removeUseCase: (id: string): Promise<Opened> => invoke<Opened>("remove_use_case", { id }),
+  /** Whether each use case still finds its code (design: Teaching Flowmap, Upkeep). */
+  checkUseCases: (): Promise<Health[]> => invoke<Health[]>("check_use_cases"),
+  tryRepair: (useCase: string, nth: number, open: readonly string[]): Promise<Shown> =>
+    invoke<Shown>("try_repair", { case: useCase, nth, open }),
+  repointUseCase: (useCase: string, to: Repoint): Promise<Opened> => invoke<Opened>("repoint_use_case", { case: useCase, to }),
+  declineKeySite: (useCase: string): Promise<null> => invoke<null>("decline_key_site", { case: useCase }),
   trySuggestion: (id: string, open: readonly string[]): Promise<Shown> => invoke<Shown>("try_suggestion", { id, open }),
   stopTrying: (): Promise<null> => invoke<null>("stop_trying"),
   /** Runs every suggestion in the background, each one's reach sent as it is done. */

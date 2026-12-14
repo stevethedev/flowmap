@@ -156,6 +156,23 @@ pub(crate) fn rename_use_case(root: &Path, id: &str, title: &str) -> Result<(), 
     })
 }
 
+/// Points use case `id` at `entry` and `site` (none: no site), the rest as written.
+pub(crate) fn repoint_use_case(root: &Path, id: &str, entry: &str, site: Option<&str>) -> Result<(), ProjectError> {
+    edit_use_cases(root, id, |doc| {
+        if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_mut) {
+            t.insert("entry", toml_edit::value(entry));
+            match site {
+                Some(s) => {
+                    t.insert("site", toml_edit::value(s));
+                }
+                None => {
+                    t.remove("site");
+                }
+            }
+        }
+    })
+}
+
 /// Removes use case `id` from `use-cases.toml`, with the comment written above it.
 pub(crate) fn remove_use_case(root: &Path, id: &str) -> Result<(), ProjectError> {
     edit_use_cases(root, id, |doc| {
@@ -532,6 +549,22 @@ mod tests {
         assert!(!text.contains("save") && text.contains("# Nightly.\n[digest]"), "{text}");
         assert_eq!(Project::open(&dir).unwrap().cases.keys().collect::<Vec<_>>(), ["digest"]);
         remove_use_case(&dir, "save").unwrap_err();
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_is_re_pointed_with_its_site_set_or_dropped() {
+        let config = "# Nightly.\n[digest]\ntitle = \"Digest\"\nsource = \"src\"\nentry = \"jobs.ts#main\"\nactor = \"Queue\"\nsite = \"jobs.ts:12\"\n";
+        let (dir, _) = project(config);
+        repoint_use_case(&dir, "digest", "jobs.ts#main", Some("jobs.ts:digest")).unwrap();
+        let c = &Project::open(&dir).unwrap().cases["digest"];
+        assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("jobs.ts#main", Some("jobs.ts:digest")));
+        repoint_use_case(&dir, "digest", "now/jobs.ts#run", None).unwrap();
+        let c = &Project::open(&dir).unwrap().cases["digest"];
+        assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("now/jobs.ts#run", None));
+        let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        assert!(text.starts_with("# Nightly.\n[digest]\ntitle = \"Digest\""), "{text}");
+        repoint_use_case(&dir, "gone", "a.ts#x", None).unwrap_err();
         drop(std::fs::remove_dir_all(dir));
     }
 

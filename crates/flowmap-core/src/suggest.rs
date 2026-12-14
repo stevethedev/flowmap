@@ -181,7 +181,7 @@ fn is_test(rel: &str) -> bool {
         || rel.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "testing"))
 }
 
-const fn def_span(def: &FnDef<'_>) -> (u32, u32) {
+pub(crate) const fn def_span(def: &FnDef<'_>) -> (u32, u32) {
     match def {
         FnDef::Func(f) => (f.span.start, f.span.end),
         FnDef::Arrow(a) => (a.span.start, a.span.end),

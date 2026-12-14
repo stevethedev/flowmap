@@ -164,6 +164,28 @@ pub(crate) fn key_text(k: &PropertyKey<'_>) -> Option<String> {
     key_name(k)
 }
 
+/// The key a call names what it registers by, in `text`, its file's source: its first argument
+/// when that is a string, a name or a member (no spaces), or an object's `url` or `path`
+/// (Rule 6.10). A site `file:KEY` names the function the call is handed.
+pub(crate) fn call_key_in(text: &str, c: &CallExpression<'_>) -> Option<String> {
+    let of = |e: &Expression<'_>| -> Option<String> {
+        match e.without_parentheses() {
+            Expression::StringLiteral(sl) => sl.value.as_str().map(str::to_owned),
+            Expression::Identifier(id) => Some(id.name.to_string()),
+            Expression::StaticMemberExpression(m) => text.get(m.span.start as usize..m.span.end as usize).map(str::to_owned),
+            _ => None,
+        }
+    };
+    let first = c.arguments.first()?.as_expression()?;
+    if let Expression::ObjectExpression(o) = first.without_parentheses() {
+        return o.properties.iter().find_map(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) if matches!(key_name(&p.key).as_deref(), Some("url" | "path")) => of(&p.value),
+            _ => None,
+        });
+    }
+    of(first).filter(|k| !k.is_empty() && !k.contains(char::is_whitespace))
+}
+
 fn key_name(k: &PropertyKey<'_>) -> Option<String> {
     match k {
         PropertyKey::StaticIdentifier(i) => Some(i.name.to_string()),
@@ -3028,25 +3050,7 @@ impl<'a> Run<'_, 'a> {
     /// argument when that is a name or a string (`app.get("/x", h)`), or the `url` or `path`
     /// of an object argument (`f.route({ url: SUBMIT_ROUTE, handler })`) (Rule 6.10).
     fn call_key(&self, frame: &Frame, c: &CallExpression<'_>) -> Option<String> {
-        let text = |e: &Expression<'_>| -> Option<String> {
-            match e.without_parentheses() {
-                Expression::StringLiteral(sl) => sl.value.as_str().map(str::to_owned),
-                Expression::Identifier(id) => Some(id.name.to_string()),
-                Expression::StaticMemberExpression(m) => {
-                    let sp = m.span;
-                    self.ws.files.at(frame.file).text.get(sp.start as usize..sp.end as usize).map(str::to_owned)
-                }
-                _ => None,
-            }
-        };
-        let first = c.arguments.first()?.as_expression()?;
-        if let Expression::ObjectExpression(o) = first.without_parentheses() {
-            return o.properties.iter().find_map(|p| match p {
-                ObjectPropertyKind::ObjectProperty(p) if matches!(key_name(&p.key).as_deref(), Some("url" | "path")) => text(&p.value),
-                _ => None,
-            });
-        }
-        text(first).filter(|k| !k.is_empty() && !k.contains(char::is_whitespace))
+        call_key_in(self.ws.files.at(frame.file).text, c)
     }
 
     fn call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {

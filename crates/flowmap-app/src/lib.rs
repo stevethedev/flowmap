@@ -12,6 +12,7 @@ mod start;
 mod store;
 mod teach;
 mod updates;
+mod upkeep;
 
 use flowmap_core::diagnostics::Diagnostics;
 use flowmap_core::flow::Model;
@@ -65,6 +66,8 @@ struct App {
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
+    /// What the last upkeep check found, by use case, for a repair to name a candidate by its place.
+    health: Mutex<Vec<flowmap_core::check::Health>>,
     /// The newer release the last check found, for Install to download.
     update: Mutex<Option<tauri_plugin_updater::Update>>,
 }
@@ -159,6 +162,7 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *lock(&state.system) = None;
     *lock(&state.across) = None;
     *lock(&state.earlier) = None;
+    lock(&state.health).clear();
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
@@ -607,6 +611,10 @@ pub fn run() -> tauri::Result<()> {
             commands::start_use_case,
             commands::rename_use_case,
             commands::remove_use_case,
+            commands::check_use_cases,
+            commands::try_repair,
+            commands::repoint_use_case,
+            commands::decline_key_site,
             commands::try_suggestion,
             commands::stop_trying,
             commands::rank_suggestions,
@@ -683,6 +691,9 @@ mod bindings {
             Shown::decl(&cfg),
             Renamed::decl(&cfg),
             start::StartFrom::decl(&cfg),
+            flowmap_core::check::Health::decl(&cfg),
+            flowmap_core::check::Candidate::decl(&cfg),
+            upkeep::Repoint::decl(&cfg),
             start::Draft::decl(&cfg),
             Started::decl(&cfg),
             SuggestedUseCase::decl(&cfg),

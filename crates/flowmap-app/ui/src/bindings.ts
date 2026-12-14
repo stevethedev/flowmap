@@ -228,6 +228,29 @@ export type Renamed = { shown: Shown, label: string | null, };
 
 export type StartFrom = { "kind": "box", id: string, } | { "kind": "call", site: string, arg: number, };
 
+export type Health = { id: string, 
+/**
+ * What the use case says now.
+ */
+entry: string, site: string | null, 
+/**
+ * Why its entry or site finds nothing; none when it is fine.
+ */
+problem: string | null, 
+/**
+ * Where a broken one may have gone, each from a name in the code.
+ */
+candidates: Array<Candidate>, 
+/**
+ * For a line site whose function a keyed call is handed: the key site, which survives
+ * edits above it.
+ */
+key_site: string | null, };
+
+export type Candidate = { entry: string, site: string | null, why: string, };
+
+export type Repoint = { "kind": "candidate", nth: number, } | { "kind": "box", id: string, } | { "kind": "key" };
+
 export type Draft = { entry: string, site: string | null, 
 /**
  * The function's name, or the call's and its key: what the person sees first.

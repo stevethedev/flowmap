@@ -275,6 +275,13 @@ npm run changeset                                # a changelog note for a change
    remove_use_case}`, toml_edit, comments kept). Webview: `model/start.ts`, `StartPanel`, `UseCasePanel` (the toolbar's ⋯
    beside the picker, a native select), Start in the Inspector for a function box and in Diagnostics per handed function.
    `Suggestion::to_toml` now writes `event`. Fixture start/project, tests/start.rs.
+   Upkeep (design: Teaching Flowmap, PR 7 of 7; Rule 6.17): `flowmap_core::check` (a lookup, not a walk: `Health` with
+   `problem`, `candidates` from names in the code, `key_site` for a line site a key would keep). App `upkeep.rs`
+   (`Repoint`: a candidate by place, a box on screen of the same folder, or the key site; `declined` settings key, so a
+   key site is offered once), commands `check_use_cases` (each folder once, kept in `App.health`), `try_repair` (a
+   `repair:<case>:<nth>` try, as a suggestion's), `repoint_use_case` (`project::repoint_use_case`), `decline_key_site`.
+   Webview: `model/upkeep.ts`, `RepairPanel`, the toolbar's "N use cases need attention" and marks in the picker,
+   "Point … here" in the Inspector; checked when the project is read and after each update. Fixture upkeep/project.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

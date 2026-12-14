@@ -60,6 +60,7 @@ export function Inspector({
   boxOf,
   onSelect,
   onStart,
+  pointing,
 }: {
   view: View;
   sel: Selection;
@@ -67,6 +68,8 @@ export function Inspector({
   onSelect: (s: Selection) => void;
   /** Starts a use case at a function's box, where the view can (design: Teaching Flowmap). */
   onStart?: (id: string) => void;
+  /** A broken use case being repaired by picking its function (design: Teaching Flowmap, Upkeep). */
+  pointing?: { title: string; point: (id: string) => void } | undefined;
 }): React.JSX.Element {
   const ui = useUi();
   const label = (id: string): string => boxOf.get(id)?.label ?? id;
@@ -201,6 +204,16 @@ export function Inspector({
           }}
         >
           Start a use case here
+        </button>
+      )}
+      {pointing && canStart(b) && (
+        <button
+          className="act"
+          onClick={() => {
+            pointing.point(b.id);
+          }}
+        >
+          Point {pointing.title} here
         </button>
       )}
       {notes.length > 0 && <h3>Annotations</h3>}

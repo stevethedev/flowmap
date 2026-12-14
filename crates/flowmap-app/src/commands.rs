@@ -13,11 +13,13 @@ use crate::start::{self, Draft, StartFrom};
 use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
+use crate::upkeep::{self, Repoint};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, Started, SuggestedUseCase,
     editor, job, lock, millis, opened, places, project, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
+use flowmap_core::check::Health;
 use flowmap_core::flow::Model;
 use flowmap_core::tsgo::FileChanges;
 use flowmap_core::unknown::{Key, UnknownCall};
@@ -320,6 +322,109 @@ pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> 
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     project::remove_use_case(&root, &id).map_err(|e| e.to_string())?;
     reread(&state)
+}
+
+/// Whether each use case still finds its code (design: Teaching Flowmap, Upkeep): a lookup in
+/// each use case's folder, not a walk, with where a broken one may have gone. A key site the
+/// person turned down is not offered again.
+#[tauri::command]
+pub(crate) async fn check_use_cases(state: State<'_, App>) -> Res<Vec<Health>> {
+    let (root, groups, catalog) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let mut groups: std::collections::BTreeMap<PathBuf, Vec<(String, flowmap_core::Entry)>> = std::collections::BTreeMap::new();
+        for (id, c) in &p.cases {
+            let src = p.inside(&c.source).map_err(|e| e.to_string())?;
+            groups.entry(src).or_default().push((id.clone(), c.entry.clone()));
+        }
+        let out = (p.root.to_string_lossy().into_owned(), groups, p.catalog.clone());
+        drop(guard);
+        out
+    };
+    let mut found = tauri::async_runtime::spawn_blocking(move || -> Res<Vec<Health>> {
+        let mut all = Vec::new();
+        for (src, cases) in groups {
+            all.extend(flowmap_core::check::check(&src, &cases, &catalog).map_err(|e| e.to_string())?);
+        }
+        Ok(all)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    for h in &mut found {
+        if h.key_site.is_some() && state.with_store(|s| s.setting(&upkeep::declined(&root, &h.id))).flatten().is_some() {
+            h.key_site = None;
+        }
+    }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    lock(&state.health).clone_from(&found);
+    Ok(found)
+}
+
+/// The use case and the check's word on it, with its job pointed at `entry` and `site`.
+fn repair_job(state: &App, case: &str, entry: String, site: Option<String>) -> Res<Job> {
+    let mut j = job(state, case)?;
+    j.entry = flowmap_core::Entry { entry, site, ..j.entry };
+    Ok(j)
+}
+
+fn health_of(state: &App, case: &str) -> Res<Health> {
+    lock(&state.health).iter().find(|h| h.id == case).cloned().ok_or_else(|| "check the use cases again".to_owned())
+}
+
+/// A broken use case's diagram at the check's `nth` candidate, before it is re-pointed: a
+/// Tier 1 run kept while it is tried, as a suggestion is (design: Teaching Flowmap).
+#[tauri::command]
+pub(crate) async fn try_repair(state: State<'_, App>, case: String, nth: usize, open: Vec<String>) -> Res<Shown> {
+    let id = format!("repair:{case}:{nth}");
+    let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open));
+    if let Some((view, open)) = kept {
+        return Ok(Shown { open, view });
+    }
+    let h = health_of(&state, &case)?;
+    let entry = lock(&state.project).as_ref().and_then(|p| p.cases.get(&case).map(|c| c.entry.entry.clone())).ok_or("no such use case")?;
+    let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { nth }, None)?;
+    let j = repair_job(&state, &case, to, site)?;
+    let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
+    let (view, open) = t.view(&open);
+    *lock(&state.trying) = Some(t);
+    Ok(Shown { open, view })
+}
+
+/// Points a use case where `to` says: a candidate of the check, a function's box on screen
+/// (of the same folder), or its offered key site. The webview sends no path.
+#[tauri::command]
+pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint) -> Res<Opened> {
+    let h = health_of(&state, &case)?;
+    let (root, entry, same_folder) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let c = p.cases.get(&case).ok_or("no such use case")?;
+        let shown = lock(&state.case).clone().and_then(|s| p.cases.get(&s).map(|sc| sc.source == c.source));
+        let out = (p.root.clone(), c.entry.entry.clone(), shown == Some(true));
+        drop(guard);
+        out
+    };
+    let (entry, site) = {
+        let guard = lock(&state.analysis);
+        let tree = guard.as_ref().filter(|_| same_folder).map(|a| &a.tree);
+        let t = upkeep::target(&h, &entry, &to, tree);
+        drop(guard);
+        t?
+    };
+    project::repoint_use_case(&root, &case, &entry, site.as_deref()).map_err(|e| e.to_string())?;
+    *lock(&state.trying) = None;
+    reread(&state)
+}
+
+/// The person turned down a use case's key site: it is not offered again.
+#[tauri::command]
+pub(crate) fn decline_key_site(state: State<'_, App>, case: String) -> Res<()> {
+    let root = state.root().ok_or("no project is open")?;
+    state.with_store(|s| s.set_setting(&upkeep::declined(&root, &case), "1")).ok_or("the choice could not be saved")?;
+    if let Some(h) = lock(&state.health).iter_mut().find(|h| h.id == case) {
+        h.key_site = None;
+    }
+    Ok(())
 }
 
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
