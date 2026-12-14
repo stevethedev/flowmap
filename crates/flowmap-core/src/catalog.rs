@@ -162,10 +162,13 @@ impl Catalog {
             }
             Some(v) => return Err(format!("version must be 1, not {v}")),
         }
-        let sinks = c.sink.iter().map(|s| (s.function.as_str(), [("payload", Some(s.payload)), ("target_arg", s.target_arg)]));
+        let sinks = c
+            .sink
+            .iter()
+            .map(|s| (s.function.as_str(), vec![("payload", Some(s.payload)), ("target_arg", s.target_arg), ("repeat_arg", s.repeat_arg)]));
         let points = c.entry_point.iter().filter_map(|p| match p {
             EntryPoint::Call { function, handler, title, .. } => {
-                Some((function.as_str(), [("handler", Some(*handler)), ("title", *title)]))
+                Some((function.as_str(), vec![("handler", Some(*handler)), ("title", *title)]))
             }
             EntryPoint::File { .. } | EntryPoint::Jsx { .. } => None,
         });
@@ -593,6 +596,8 @@ mod tests {
         assert!(sink(&format!("payload = {}\n", MAX_ARG + 1)).unwrap_err().contains("payload"));
         assert!(sink(&format!("payload = 0\ntarget_arg = {}\n", MAX_ARG + 1)).unwrap_err().contains("target_arg"));
         sink("payload = 4294967295\n").unwrap_err();
+        sink(&format!("payload = 0\nrepeat_arg = {MAX_ARG}\n")).unwrap();
+        assert!(sink(&format!("payload = 0\nrepeat_arg = {}\n", MAX_ARG + 1)).unwrap_err().contains("repeat_arg"));
     }
 
     #[test]

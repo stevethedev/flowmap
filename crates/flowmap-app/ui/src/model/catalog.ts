@@ -56,6 +56,7 @@ export function formOf(teach: Teach): TeachForm {
         arg: teach.payload,
         key,
         targetArg: teach.target_arg,
+        repeatArg: teach.repeat_arg,
       };
     case "exchange":
       return { effect: "asks", actor: teach.actor, arg: null, key };

@@ -96,6 +96,19 @@ describe("editing an entry", () => {
     }
   });
 
+  it("keeps a sink's options argument, so an edited schedule sink still schedules", () => {
+    const teach = {
+      kind: "sink",
+      module: "bullmq",
+      function: "Queue.add",
+      payload: 1,
+      actor: "Queue",
+      target_arg: null,
+      repeat_arg: 2,
+    } as const;
+    expect(entryOf(formOf(teach), callOf(row({ kind: "sink", teach })))).toEqual({ entry: teach });
+  });
+
   it("offers at most a few arguments, whatever index an entry names", () => {
     const teach = { kind: "sink", module: "m", function: "f", payload: 1e9, actor: "Mail", target_arg: null } as const;
     const call = callOf(row({ kind: "sink", teach }));
