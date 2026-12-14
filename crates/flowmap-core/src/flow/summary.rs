@@ -168,7 +168,20 @@ pub(super) struct Key {
 /// each datum, in order, where it first appears. `f(a, a)` is `[0, 0]` and `f(b, c)` is
 /// `[0, 1]`, so a walk of one is not reused for the other: its data would pair with two data
 /// at once.
-pub(super) fn aliases<'v>(closures: &Closures<'_>, vals: impl Iterator<Item = &'v Val>) -> Vec<u32> {
+pub(super) fn aliases(data: &[D]) -> Vec<u32> {
+    let mut first: HashMap<D, u32> = HashMap::new();
+    let mut out = Vec::new();
+    for &d in data {
+        #[expect(clippy::cast_possible_truncation, reason = "a call is given far fewer than 2^32 data")]
+        let next = first.len() as u32;
+        out.push(*first.entry(d).or_insert(next));
+    }
+    out
+}
+
+/// The data of `vals`, in order, those of the functions among them too: what [`aliases`] and
+/// [`idents`] are worked out from.
+pub(super) fn data_of<'v>(closures: &Closures<'_>, vals: impl Iterator<Item = &'v Val>) -> Vec<D> {
     fn collect(closures: &Closures<'_>, v: &Val, depth: usize, out: &mut Vec<D>) {
         match v {
             Val::Data(ds) => out.extend(ds),
@@ -184,18 +197,46 @@ pub(super) fn aliases<'v>(closures: &Closures<'_>, vals: impl Iterator<Item = &'
             _ => {}
         }
     }
-    let mut data = Vec::new();
-    for v in vals {
-        collect(closures, v, 0, &mut data);
-    }
-    let mut first: HashMap<D, u32> = HashMap::new();
     let mut out = Vec::new();
-    for d in data {
-        #[expect(clippy::cast_possible_truncation, reason = "a call is given far fewer than 2^32 data")]
-        let next = first.len() as u32;
-        out.push(*first.entry(d).or_insert(next));
+    for v in vals {
+        collect(closures, v, 0, &mut out);
     }
     out
+}
+
+/// The idents of `ds` as they are now, by datum: a call's data as it began, which [`pair`]
+/// goes by. Its data may be changed later, and their idents with them.
+pub(super) fn idents(data: &Arena<Datum>, ds: &[D], memo: &mut Memo) -> Idents {
+    let mut out: Vec<(D, Ident)> = ds.iter().map(|d| (*d, ident(data, *d, memo))).collect();
+    out.sort_unstable_by_key(|(d, _)| *d);
+    out.dedup_by_key(|(d, _)| *d);
+    out.into()
+}
+
+/// Idents of a call's data as it began, sorted by datum.
+pub(super) type Idents = Box<[(D, Ident)]>;
+
+/// The idents of the earlier call's data and of the later call's, as each began.
+#[derive(Clone, Copy)]
+pub(super) struct Began<'i> {
+    pub(super) old: &'i [(D, Ident)],
+    pub(super) new: &'i [(D, Ident)],
+}
+
+fn ident_in(ids: &[(D, Ident)], d: D) -> Option<Ident> {
+    ids.binary_search_by_key(&d, |(x, _)| *x).ok().and_then(|i| ids.get(i)).map(|(_, id)| *id)
+}
+
+/// Whether `v` holds a function deeper than [`pair`] and a reuse's remap look: a walk that
+/// returns one is not kept, since that function would close over the first call's data.
+/// `env` gives a function's environment by its index.
+pub(super) fn too_deep<'e>(env: &impl Fn(usize) -> &'e HashMap<String, Val>, v: &Val, depth: usize) -> bool {
+    match v {
+        Val::Group(items, ..) => items.iter().any(|(_, v)| too_deep(env, v, depth)),
+        Val::Closure(_) if depth >= MAX_SHAPE_DEPTH => true,
+        Val::Closure(c) => env(*c).values().any(|v| too_deep(env, v, depth + 1)),
+        _ => false,
+    }
 }
 
 /// A key as it is kept: two hashes of it, salted apart. Keys hold the shapes of every argument,
@@ -232,6 +273,19 @@ pub(super) struct Summary {
     /// carry them, one per line: a later call gets them for its own data.
     pub(super) effects: Vec<Effect>,
     pub(super) exchanges: Vec<Line>,
+    /// The idents of its arguments' data as the call began.
+    pub(super) idents: Idents,
+    /// Data the walk made from data it was given, and what of those each was made from: a
+    /// later call's data are added, so the one datum both calls share is made from both.
+    pub(super) inputs: Vec<Input>,
+}
+
+/// A datum a walk made from data it was given, and those data.
+#[derive(Clone)]
+pub(super) struct Input {
+    pub(super) made: D,
+    pub(super) deps: Box<[D]>,
+    pub(super) members: Box<[D]>,
 }
 
 /// A line below a summarized walk: an exchange of the run it is like (its boxes, call and
@@ -245,67 +299,51 @@ pub(super) struct Line {
 }
 
 /// Pairs the data of an earlier call's value with the data of a later call's value of the
-/// same shape: earlier datum to later datum.
-pub(super) fn pair(
-    data: &Arena<Datum>,
-    closures: &Closures<'_>,
-    old: &Val,
-    new: &Val,
-    out: &mut HashMap<D, D>,
-    depth: usize,
-    memo: &mut Memo,
-) {
-    match (old, new) {
+/// same shape, earlier datum to later datum, by their idents as each call began (`old` and
+/// `new`). False when a datum finds no partner: the later call is walked.
+pub(super) fn pair(closures: &Closures<'_>, (a, b): (&Val, &Val), ids: Began<'_>, out: &mut HashMap<D, D>, depth: usize) -> bool {
+    match (a, b) {
         (Val::Data(a), Val::Data(b)) => {
             // Data made at one place pair in order: a set holds at most a few twins.
             let mut by_ident: BTreeMap<Ident, Vec<D>> = BTreeMap::new();
             for d in b {
-                by_ident.entry(ident(data, *d, memo)).or_default().push(*d);
+                let Some(id) = ident_in(ids.new, *d) else { return false };
+                by_ident.entry(id).or_default().push(*d);
             }
             let mut taken: BTreeMap<Ident, usize> = BTreeMap::new();
             for d in a {
-                let id = ident(data, *d, memo);
+                let Some(id) = ident_in(ids.old, *d) else { return false };
                 let n = taken.entry(id).or_default();
-                if let Some(x) = by_ident.get(&id).and_then(|v| v.get(*n)) {
-                    if x != d {
-                        out.insert(*d, *x);
-                    }
-                    *n += 1;
+                let Some(x) = by_ident.get(&id).and_then(|v| v.get(*n)) else { return false };
+                if x != d {
+                    out.insert(*d, *x);
                 }
+                *n += 1;
             }
+            true
         }
-        (Val::Group(a, ..), Val::Group(b, ..)) => {
-            for ((_, x), (_, y)) in a.iter().zip(b) {
-                pair(data, closures, x, y, out, depth, memo);
-            }
-        }
+        (Val::Group(a, ..), Val::Group(b, ..)) => a.iter().zip(b).all(|((_, x), (_, y))| pair(closures, (x, y), ids, out, depth)),
         (Val::Closure(a), Val::Closure(b)) if depth < MAX_SHAPE_DEPTH => {
-            pair_env(data, closures, &closures.at(*a).env, &closures.at(*b).env, out, depth + 1, memo);
+            pair_env(closures, (&closures.at(*a).env, &closures.at(*b).env), ids, out, depth + 1)
         }
-        _ => {}
+        _ => true,
     }
 }
 
 /// [`pair`] for two environments of one function.
 pub(super) fn pair_env(
-    data: &Arena<Datum>,
     closures: &Closures<'_>,
-    old: &HashMap<String, Val>,
-    new: &HashMap<String, Val>,
+    (a, b): (&HashMap<String, Val>, &HashMap<String, Val>),
+    ids: Began<'_>,
     out: &mut HashMap<D, D>,
     depth: usize,
-    memo: &mut Memo,
-) {
-    for (k, x) in old {
-        if let Some(y) = new.get(k) {
-            pair(data, closures, x, y, out, depth, memo);
-        }
-    }
+) -> bool {
+    a.iter().all(|(k, x)| b.get(k).is_none_or(|y| pair(closures, (x, y), ids, out, depth)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Arena, Key, Val, aliases};
+    use super::{HashMap, Key, MAX_SHAPE_DEPTH, Val, aliases, too_deep};
 
     fn key(def: (usize, u32), aliases: Vec<u32>) -> Key {
         Key {
@@ -329,11 +367,21 @@ mod tests {
 
     #[test]
     fn aliases_say_which_arguments_are_one_datum() {
-        let closures = Arena::new();
-        let (a, b, c) = (Val::one(1), Val::one(2), Val::one(3));
-        assert_eq!(aliases(&closures, [&a, &a].into_iter()), vec![0, 0]);
-        assert_eq!(aliases(&closures, [&b, &c].into_iter()), vec![0, 1]);
-        let (same, apart) = (aliases(&closures, [&a, &a].into_iter()), aliases(&closures, [&b, &c].into_iter()));
+        assert_eq!(aliases(&[1, 1]), vec![0, 0]);
+        assert_eq!(aliases(&[2, 3]), vec![0, 1]);
+        let (same, apart) = (aliases(&[1, 1]), aliases(&[2, 3]));
         assert_ne!(key((0, 40), same).digest(), key((0, 40), apart).digest());
+    }
+
+    #[test]
+    fn functions_deeper_than_a_remap_looks_are_too_deep() {
+        // Function i closes over function i + 1; the last closes over a datum.
+        let n = MAX_SHAPE_DEPTH + 1;
+        let envs: Vec<HashMap<String, Val>> =
+            (0..n).map(|i| HashMap::from([("x".to_owned(), if i + 1 < n { Val::Closure(i + 1) } else { Val::one(7) })])).collect();
+        let env = |i: usize| &envs[i];
+        assert!(too_deep(&env, &Val::Closure(0), 0));
+        assert!(!too_deep(&env, &Val::Closure(1), 0));
+        assert!(!too_deep(&env, &Val::one(7), 0));
     }
 }

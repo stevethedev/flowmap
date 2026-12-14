@@ -497,7 +497,7 @@ struct Run<'w, 'a> {
     #[expect(clippy::option_option, reason = "None: no sink call is being made; Some(None): one is, naming no target")]
     sink_target: Option<Option<String>>,
     /// The functions an object literal held when it became a datum (Rule 1.21).
-    fn_fields: HashMap<D, Vec<(String, Val)>>,
+    fn_fields: BTreeMap<D, Vec<(String, Val)>>,
     /// The call being made, for the exchanges made in it.
     cur: Option<(usize, u32)>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
@@ -679,7 +679,7 @@ fn setup<'w, 'a>(
         field_paths: HashMap::new(),
         write_path: None,
         sink_target: None,
-        fn_fields: HashMap::new(),
+        fn_fields: BTreeMap::new(),
         cur: None,
         param_types: HashMap::new(),
         sink_results: BTreeSet::new(),
@@ -3566,9 +3566,16 @@ impl<'a> Run<'_, 'a> {
             return Val::Unknown;
         }
         // A call like an earlier one reuses its walk (Rule 5.1).
-        let key = if inline { None } else { self.summary_key(&t, args) };
-        let reuse = key.as_ref().and_then(|k| self.summaries.get(k)).filter(|s| s.needs.iter().all(|b| self.stack.contains(b))).cloned();
+        let (key, idents) = if inline { None } else { self.summary_key(&t, args) }.unzip();
         let env = if key.is_some() { t.env.clone() } else { HashMap::new() };
+        // Paired by how the data were made as each call began; a datum with no partner means
+        // the call is walked.
+        let reuse = key
+            .as_ref()
+            .and_then(|k| self.summaries.get(k))
+            .filter(|s| s.needs.iter().all(|b| self.stack.contains(b)))
+            .cloned()
+            .and_then(|s| Some((self.pairing(&s, args, &env, idents.as_deref()?)?, s)));
         let mut fresh: Option<(summary::Digest, summary::Summary)> = None;
         // Data made during this call are new to the caller (Rule 5.6).
         let born = self.data.len();
@@ -3634,8 +3641,8 @@ impl<'a> Run<'_, 'a> {
         }
         callee.inset.extend(&given);
         callee.inset.extend(&shown);
-        if let Some(s) = &reuse {
-            let result = self.replay(s, args, &env, &mut callee);
+        if let Some((map, s)) = &reuse {
+            let result = self.replay(s, map, &mut callee);
             callee.ret = vec![result];
         } else if inline {
             callee.inset.extend(&frame.inset);
@@ -3671,6 +3678,8 @@ impl<'a> Run<'_, 'a> {
                     needs: cuts.iter().map(|(_, b)| b.clone()).collect(),
                     effects: self.kept_effects(journal, born),
                     exchanges: self.kept_exchanges(exchanges, journal, born),
+                    idents: idents.unwrap_or_default(),
+                    inputs: self.inputs(born),
                 };
                 fresh = Some((key, summary));
             }
@@ -3689,7 +3698,12 @@ impl<'a> Run<'_, 'a> {
                 if all.iter().any(|d| !empty(d)) { Val::Data(all.into_iter().filter(|d| !empty(d)).collect()) } else { Val::Data(all) }
             }
         };
-        if let Some((key, mut s)) = fresh {
+        // A walk is not kept when what it gives holds functions over the data it was given
+        // that a reuse cannot remap: ones nested too deep, and ones on data it made (Rule 1.21).
+        if let Some((key, mut s)) = fresh
+            && !summary::too_deep(&|c| &self.closures.at(c).env, &result, 0)
+            && self.fn_fields.range(born..).next().is_none()
+        {
             s.result = result.clone();
             self.summaries.insert(key, std::sync::Arc::new(s));
         }
@@ -3716,7 +3730,7 @@ impl<'a> Run<'_, 'a> {
             }
             // The caller updates only what it had before the call: a datum made and changed
             // below it is part of what the call made (Rule 5.6).
-            let reused_made = reuse.as_ref().is_some_and(|s| (s.born.0..s.born.1).contains(&d));
+            let reused_made = reuse.as_ref().is_some_and(|(_, s)| (s.born.0..s.born.1).contains(&d));
             if d < born && !reused_made && self.data.at(d).created_in.as_deref() != Some(frame.box_id.as_str()) {
                 let r = self.resolve_in(frame, &from);
                 frame.updated.entry(d).or_default().extend(r);
@@ -3736,9 +3750,17 @@ impl<'a> Run<'_, 'a> {
         result
     }
 
-    /// What makes this call of `t` like an earlier one; `None` when it cannot reuse a walk.
-    fn summary_key(&mut self, t: &Target<'a>, args: &[Val]) -> Option<summary::Digest> {
+    /// What makes this call of `t` like an earlier one, and the idents of its data as it
+    /// begins; `None` when it cannot reuse a walk: given data that hold functions, which
+    /// close over data a key does not see (Rule 1.21).
+    fn summary_key(&mut self, t: &Target<'a>, args: &[Val]) -> Option<(summary::Digest, summary::Idents)> {
         let site = self.sites.last().copied();
+        let mut names: Vec<&String> = t.env.keys().collect();
+        names.sort();
+        let given = summary::data_of(&self.closures, args.iter().chain(names.into_iter().filter_map(|n| t.env.get(n))));
+        if given.iter().any(|d| self.fn_fields.contains_key(d)) {
+            return None;
+        }
         let memo = &mut self.idents;
         let shapes = args.iter().map(|a| summary::shape(&self.data, &self.closures, a, 0, memo)).collect::<Option<Vec<_>>>()?;
         let env = summary::env_shape(&self.data, &self.closures, &t.env, 0, memo)?;
@@ -3747,37 +3769,70 @@ impl<'a> Run<'_, 'a> {
             site.map(|(f, at)| (0..args.len()).map(|i| self.arg_field_paths.get(&(f, at, i)).cloned()).collect()).unwrap_or_default();
         let mut sites: Vec<(usize, u32)> = self.sites.iter().rev().take(summary::CONTEXT).copied().collect();
         sites.reverse();
-        let mut names: Vec<&String> = t.env.keys().collect();
-        names.sort();
-        let aliases = summary::aliases(&self.closures, args.iter().chain(names.into_iter().filter_map(|n| t.env.get(n))));
+        let aliases = summary::aliases(&given);
+        let idents = summary::idents(&self.data, &given, &mut self.idents);
         let def = (t.file, t.def.span_start());
-        Some(
-            summary::Key { box_id: t.box_id.clone(), def, sites, case: self.case, args: shapes, env, paths, field_paths, aliases }.digest(),
-        )
+        let key = summary::Key { box_id: t.box_id.clone(), def, sites, case: self.case, args: shapes, env, paths, field_paths, aliases };
+        Some((key.digest(), idents))
+    }
+
+    /// The earlier call's data that this call's stand for, paired by how each call's data
+    /// were made as it began (`idents`); `None` when one finds no partner.
+    fn pairing(
+        &self,
+        s: &summary::Summary,
+        args: &[Val],
+        env: &HashMap<String, Val>,
+        idents: &[(D, summary::Ident)],
+    ) -> Option<HashMap<D, D>> {
+        let mut map = HashMap::new();
+        let ids = summary::Began { old: &s.idents, new: idents };
+        let args_pair = s.args.iter().zip(args).all(|(old, new)| summary::pair(&self.closures, (old, new), ids, &mut map, 0));
+        (args_pair && summary::pair_env(&self.closures, (&s.env, env), ids, &mut map, 0)).then_some(map)
+    }
+
+    /// The data made from `born` on that were made from older data, and those older data.
+    fn inputs(&self, born: D) -> Vec<summary::Input> {
+        let older = |ds: &BTreeSet<D>| -> Box<[D]> { ds.iter().copied().filter(|x| self.older(*x, born)).collect() };
+        (born..self.data.len())
+            .filter_map(|d| {
+                let x = self.data.at(d);
+                let (deps, members) = (older(&x.deps), older(&x.members));
+                (!deps.is_empty() || !members.is_empty()).then_some(summary::Input { made: d, deps, members })
+            })
+            .collect()
     }
 
     /// Gives a call what an earlier walk like it gave, its data mapped from the earlier
     /// call's arguments onto this one's (Rule 5.1). Returns the result.
-    fn replay(&mut self, s: &summary::Summary, args: &[Val], env: &HashMap<String, Val>, callee: &mut Frame) -> Val {
-        let mut map = HashMap::new();
-        let memo = &mut self.idents;
-        for (old, new) in s.args.iter().zip(args) {
-            summary::pair(&self.data, &self.closures, old, new, &mut map, 0, memo);
+    fn replay(&mut self, s: &summary::Summary, map: &HashMap<D, D>, callee: &mut Frame) -> Val {
+        // What the walk made is one datum for both calls, made from this call's data too.
+        // Only a datum drawn apart from the one it stands for is added: a twin of the same
+        // name, made at the same place, shares its label (Rule 2.12), and would only be
+        // numbered apart from it.
+        for input in &s.inputs {
+            let deps: BTreeSet<D> = self.apart(map, &input.deps);
+            let members: BTreeSet<D> = self.apart(map, &input.members);
+            if !deps.is_empty() || !members.is_empty() {
+                let x = self.data.at_mut(input.made);
+                x.deps.extend(deps);
+                x.members.extend(members);
+                self.idents.forget(input.made);
+            }
         }
-        summary::pair_env(&self.data, &self.closures, &s.env, env, &mut map, 0, memo);
         for (d, from) in &s.updated {
-            let d = self.remap(&map, *d);
-            let from: BTreeSet<D> = self.remap_all(&map, from);
+            let d = self.remap(map, *d);
+            let from: BTreeSet<D> = self.remap_all(map, from);
             callee.updated.entry(d).or_default().extend(from);
         }
-        callee.delivered = self.remap_all(&map, &s.delivered);
+        callee.delivered = self.remap_all(map, &s.delivered);
         // What the walk recorded below the call, for this call's data: one more line where
         // the data differ, merged with the earlier one when they are drawn alike. A walk
         // running above keeps all of it, changed or not, for calls like its own.
         let lines = s.exchanges.iter().map(|line| Effect::Line(line.like, line.given.clone(), line.got.clone(), line.written));
         let all: Vec<Effect> = s.effects.iter().cloned().chain(lines).collect();
         for e in all {
-            let r = self.remap_effect(&map, &e);
+            let r = self.remap_effect(map, &e);
             if r != e {
                 self.effect(r);
             } else if self.recording > 0 {
@@ -3790,7 +3845,24 @@ impl<'a> Run<'_, 'a> {
                 self.cuts.push((at, b.clone()));
             }
         }
-        self.remap_val(&map, &s.result, 0)
+        self.remap_val(map, &s.result, 0)
+    }
+
+    /// The data of this call that `ds` of an earlier call stand for and that are drawn apart
+    /// from them: another name, literal or call, or made elsewhere.
+    fn apart(&mut self, map: &HashMap<D, D>, ds: &[D]) -> BTreeSet<D> {
+        let mut out = BTreeSet::new();
+        for d in ds {
+            let x = self.remap(map, *d);
+            let label = |d: D| {
+                let v = self.data.at(d);
+                (v.name.clone(), v.literal.clone(), v.hint.clone(), v.site.clone())
+            };
+            if x != *d && label(x) != label(*d) {
+                out.insert(x);
+            }
+        }
+        out
     }
 
     /// Whether `d` was there before data numbered from `born` were made, or is a part of
