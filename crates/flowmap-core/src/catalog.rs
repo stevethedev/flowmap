@@ -158,10 +158,17 @@ impl Catalog {
             }
             Some(v) => return Err(format!("version must be 1, not {v}")),
         }
-        for s in &c.sink {
-            for (name, at) in [("payload", Some(s.payload)), ("target_arg", s.target_arg)] {
+        let sinks = c.sink.iter().map(|s| (s.function.as_str(), [("payload", Some(s.payload)), ("target_arg", s.target_arg)]));
+        let points = c.entry_point.iter().filter_map(|p| match p {
+            EntryPoint::Call { function, handler, title, .. } => {
+                Some((function.as_str(), [("handler", Some(*handler)), ("title", *title)]))
+            }
+            EntryPoint::File { .. } | EntryPoint::Jsx { .. } => None,
+        });
+        for (function, indexes) in sinks.chain(points) {
+            for (name, at) in indexes {
                 if at.is_some_and(|at| at > MAX_ARG) {
-                    return Err(format!("{name} of `{}` must be at most {MAX_ARG}", s.function));
+                    return Err(format!("{name} of `{function}` must be at most {MAX_ARG}"));
                 }
             }
         }
@@ -568,6 +575,16 @@ mod tests {
         assert!(sink(&format!("payload = {}\n", MAX_ARG + 1)).unwrap_err().contains("payload"));
         assert!(sink(&format!("payload = 0\ntarget_arg = {}\n", MAX_ARG + 1)).unwrap_err().contains("target_arg"));
         sink("payload = 4294967295\n").unwrap_err();
+    }
+
+    #[test]
+    fn an_entry_point_argument_index_past_the_limit_is_refused() {
+        let point = |fields: &str| {
+            Catalog::parse(&format!("[[entry_point]]\nform = \"call\"\nmodule = \"m\"\nfunction = \"f\"\nactor = \"Queue\"\n{fields}"))
+        };
+        point(&format!("handler = {MAX_ARG}\ntitle = {MAX_ARG}\n")).unwrap();
+        assert!(point(&format!("handler = {}\n", MAX_ARG + 1)).unwrap_err().contains("handler"));
+        assert!(point(&format!("handler = 0\ntitle = {}\n", MAX_ARG + 1)).unwrap_err().contains("title"));
     }
 
     #[test]
