@@ -8,7 +8,7 @@
 //! makes data at the same sites, so it shows the same lines (Rule 2.12). Such a call reuses
 //! the earlier walk instead of walking again.
 
-use super::{Chain, Closure, D, Datum, Effect, Val};
+use super::{Chain, Closure, D, Datum, Effect, Ty, Val};
 use crate::arena::Arena;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -100,7 +100,7 @@ pub(super) fn ident(data: &Arena<Datum>, d: D, memo: &mut Memo) -> Ident {
 
 type Closures<'a> = Arena<Closure<'a>>;
 
-fn hash_of<T: std::hash::Hash + ?Sized>(x: &T) -> u64 {
+pub(super) fn hash_of<T: std::hash::Hash + ?Sized>(x: &T) -> u64 {
     use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     x.hash(&mut h);
@@ -120,8 +120,8 @@ pub(super) fn sorted(hs: &[u64]) -> Box<[u64]> {
     v.into_boxed_slice()
 }
 
-/// Each store in `reads` with how it dispatched when first read.
-pub(super) fn first_seen(reads: &[(D, u64)]) -> Box<[(D, u64)]> {
+/// Each datum in `reads` with what was noted of it when first read.
+pub(super) fn first_seen<T: Copy>(reads: &[(D, T)]) -> Box<[(D, T)]> {
     let mut seen = std::collections::HashSet::new();
     reads.iter().filter(|(d, _)| seen.insert(*d)).copied().collect()
 }
@@ -131,6 +131,11 @@ pub(super) fn first_seen(reads: &[(D, u64)]) -> Box<[(D, u64)]> {
 /// are walked apart.
 pub(super) fn dispatch(d: &Datum) -> u64 {
     hash_of(&(&d.ty, &d.class, d.context))
+}
+
+/// [`dispatch`] of a datum nothing was learned of: a part not made yet.
+pub(super) fn unlearned() -> u64 {
+    dispatch(&Datum::default())
 }
 
 /// The shape of `v`; `None` when a call given it cannot reuse a summary: a promise's
@@ -315,8 +320,8 @@ pub(super) struct Summary {
     /// The boxes the walk entered, itself included, sorted ([`box_hash`]): a call reuses it only
     /// while none of them runs.
     pub(super) entered: Box<[u64]>,
-    /// The stores the walk read, each with how it dispatched when first read ([`dispatch`]): a
-    /// call reuses it only while they dispatch so.
+    /// The stores the walk read, each with how it dispatched and the key of the queue it held
+    /// when first read (`Run::store_state`): a call reuses it only while they are so.
     pub(super) reads: Box<[(D, u64)]>,
     /// What the walk recorded on the run about data it was given, and the lines below it that
     /// carry them, one per line: a later call gets them for its own data.
@@ -324,9 +329,33 @@ pub(super) struct Summary {
     pub(super) exchanges: Vec<Line>,
     /// The idents of its arguments' data as the call began.
     pub(super) idents: Idents,
+    /// The parts of data it was given that the walk reached: a call reuses it only while each
+    /// dispatches as the walk found it or left it.
+    pub(super) parts_read: Box<[PartRead]>,
+    /// How the parts a reuse may make again dispatched once the walk was done, for those that
+    /// dispatch otherwise than a new part: a remade part dispatches so.
+    pub(super) parts: HashMap<D, Dispatch>,
     /// Data the walk made from data it was given, and what of those each was made from: a
     /// later call's data are added, so the one datum both calls share is made from both.
     pub(super) inputs: Vec<Input>,
+}
+
+/// A part of data a walk was given, as the walk first reached it.
+#[derive(Clone, Copy)]
+pub(super) struct PartRead {
+    pub(super) part: D,
+    /// How it dispatched then ([`dispatch`]); `None` when the walk made it.
+    pub(super) then: Option<u64>,
+    /// How it dispatched once the walk was done.
+    pub(super) after: u64,
+}
+
+/// How calls on a part dispatch: its learned type, 2D context and class ([`dispatch`]).
+#[derive(Clone, Default)]
+pub(super) struct Dispatch {
+    pub(super) ty: Ty,
+    pub(super) context: bool,
+    pub(super) class: Option<(usize, String)>,
 }
 
 /// A datum a walk made from data it was given, and those data.

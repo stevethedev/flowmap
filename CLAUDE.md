@@ -237,7 +237,9 @@ npm run changeset                                # a changelog note for a change
    hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
    handlers are not reused; ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
    (`Summary::entered`, `Run::entered`; exchanges/reused-cycles) or while a store it read dispatches otherwise
-   (`Summary::reads`; actors/reused-store-types). Shapes keep their data's order (exchanges/reused-union-order); field paths
+   (`Summary::reads`, with the queue key it holds, `store_state`; actors/reused-store-types, system/queue-held) or a part it reached of
+   its data does (`Summary::parts_read`, `counterpart`; actors/reused-part-learned); remade parts dispatch as the walk left them
+   (`Summary::parts`, `Remap`; actors/reused-part-types). Shapes keep their data's order (exchanges/reused-union-order); field paths
    are journalled (`Effect::FieldPath`) and replayed lines keep their queue unless the receiver moved
    (system/queue-rewritten, system/queue-switched). Node modules' default imports are the module
    (`is_node_module`, actors/node-default-imports). Copying what a
