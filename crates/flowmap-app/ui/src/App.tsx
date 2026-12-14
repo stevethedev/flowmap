@@ -246,6 +246,15 @@ function Workspace(): React.JSX.Element {
   // Settings edited on disk: the use cases may differ. A use case still there follows in the
   // re-run's update; one removed or renamed gives way to its neighbour; the system view is made
   // again (design: Teaching Flowmap).
+  // The system view made again, where the camera is: Rust forgets it whenever the settings change.
+  const redrawSystem = useCallback(async (): Promise<void> => {
+    try {
+      const s = await backend.systemView();
+      await show(s.view, s.open, undefined, true);
+    } catch (e) {
+      fail(e);
+    }
+  }, [show, fail]);
   const shown = useRef({ project, useCase });
   shown.current = { project, useCase };
   useEffect(() => {
@@ -254,12 +263,7 @@ function Workspace(): React.JSX.Element {
       setProject(p);
       if (id === "") return;
       if (id === SYSTEM_CASE) {
-        try {
-          const s = await backend.systemView();
-          await show(s.view, s.open, undefined, true);
-        } catch (e) {
-          fail(e);
-        }
+        await redrawSystem();
         return;
       }
       const next = afterRemoving(before?.cases ?? [], p.cases, id);
@@ -280,7 +284,7 @@ function Workspace(): React.JSX.Element {
         f();
       });
     };
-  }, [show, runCase, say, fail]);
+  }, [runCase, say, redrawSystem]);
 
   /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
   const toggleBox = useCallback(
@@ -463,12 +467,14 @@ function Workspace(): React.JSX.Element {
         await backend.removeEntry(row.kind, row.index, { module: row.module, function: row.function });
         say(`Removed ${row.module} ${row.function} from .flowmap/catalog.toml`);
         readCatalog();
+        // Re-running the use case on screen does not draw the system view: it is made again here.
+        if (inSystem) void redrawSystem();
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [readCatalog, say],
+    [readCatalog, say, inSystem, redrawSystem],
   );
   // Diagnostics is on screen only while the side panel is: the toolbar's pressed state says so.
   const diagnosticsShown = panel === "diagnostics" && side.panel.shown;
@@ -579,6 +585,7 @@ function Workspace(): React.JSX.Element {
                   const e = await teach.save(toml);
                   if (!e) {
                     say("Saved to .flowmap/catalog.toml");
+                    if (inSystem) void redrawSystem();
                     if (edited) showCatalog();
                     else setPanel("diagnostics");
                   }
