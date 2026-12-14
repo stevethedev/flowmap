@@ -25,11 +25,15 @@ zoomable **data flow diagram** (DFD). It is not a dependency graph and not a seq
 ## Layout
 
 ```
-crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk), view.rs (views)
-crates/flowmap-cli    `flowmap` command: analyze (--open <box>, --format mermaid|markdown|json prints a view), check-trace, fmt-trace
+crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk), view.rs (views);
+                      catalog.rs, suggest.rs, unknown.rs, check.rs (teaching Flowmap: entries, use cases, upkeep)
+crates/flowmap-cli    `flowmap` command: analyze (--open <box>, --format mermaid|markdown|json prints a view), suggest, unknown,
+                      system, commits, compare, check-trace, fmt-trace
 crates/flowmap-app    Tauri shell; ui/ is the webview (React Flow, ELK in a worker). Not a default member:
-                      it embeds ui/dist, so build the UI first
-fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace
+                      it embeds ui/dist, so build the UI first. project.rs writes `.flowmap/`; teach.rs, find.rs, start.rs
+                      and upkeep.rs back the teaching panels
+fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace; folders without
+                      entry.json (system, suggest, compare, unknown, start, upkeep) are read by their own tests in tests/
 fixtures/PENDING      fixtures expected to fail; delete a line when its fixture passes
 sidecar/              dev-only npm package: pins TypeScript 7.1 (fixture typecheck, and the native tsc for Tier 2 tests)
 scripts/              check-fixtures.mjs, stage-tsc.mjs, make-icons.mjs; release scripts (sync-version, tag-release, release-draft,
