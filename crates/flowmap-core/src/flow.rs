@@ -1059,8 +1059,8 @@ impl<'a> Run<'_, 'a> {
     fn part(&mut self, parent: D, key: &str, elem: bool, ty: &Ty) -> D {
         let len = self.data.len();
         let d = self.datum(Origin::Part(parent, key.to_owned()));
-        let noting = self.recording > 0 || self.binding > 0;
-        let had = summary::dispatch(self.data.at(d));
+        // Only while a walk that may be reused notes it: a type's hash is not free.
+        let had = (self.recording > 0 || self.binding > 0).then(|| summary::dispatch(self.data.at(d)));
         self.data.at_mut(d).part_of = Some((parent, elem));
         self.data.at_mut(d).part_key = Some(key.to_owned());
         self.data.at_mut(d).optional |= ty.optional;
@@ -1068,7 +1068,7 @@ impl<'a> Run<'_, 'a> {
             self.data.at_mut(d).ty = ty.clone();
         }
         // As the walk found it: a part it made, as it was made.
-        if noting {
+        if let Some(had) = had {
             let made = d >= len;
             let state = if made { summary::dispatch(self.data.at(d)) } else { had };
             self.read_parts.push((d, summary::Found { state, made }));
@@ -3043,11 +3043,15 @@ impl<'a> Run<'_, 'a> {
             None => (self.queue_key(receiver), true),
         };
         // A queue named by a store the receiver is: the walk depends on what the store holds now,
-        // whether its field was written from a key or from a value (Rule 6.14).
+        // whether its field was written from a key or from a value (Rule 6.14), and on how the
+        // store dispatches, since the sink was found by it and the store was not read through
+        // `store_read`.
         if by_receiver && self.recording > 0 {
             let stores: Vec<D> = receiver.iter().copied().filter(|d| self.data.at(*d).store.is_some()).collect();
             for d in stores {
+                let state = self.store_state(d);
                 let named = self.store_queue(d);
+                self.read_stores.push((d, state));
                 self.read_queues.push((d, named));
             }
         }
