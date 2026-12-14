@@ -28,12 +28,16 @@ export const EFFECTS: readonly EffectChoice[] = [
 export interface TeachForm {
   readonly effect: Effect | null;
   readonly actor: string;
+  /** A sink that sends back to the use case's own actor (the one that started it), so it names none. */
+  readonly ownActor?: boolean;
   /** The argument it sends, or the function it registers, by index into the call's arguments. */
   readonly arg: number | null;
   /** The argument an entry point is titled from, when an entry written by hand names one; else the first before the function. */
   readonly title?: number | null;
   /** Where the entry applies: one of the call's keys. */
   readonly key: Key;
+  /** A sink's fields the form does not ask for, kept as the entry had them when it is edited. */
+  readonly targetArg?: number | null;
 }
 
 export function emptyForm(call: UnknownCall): TeachForm {
@@ -53,7 +57,8 @@ export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | 
   const choice = EFFECTS.find((e) => e.id === form.effect);
   if (!choice) return { problem: "Pick what the call does." };
   const actor = form.actor.trim();
-  if (choice.actor && !ONE_WORD.test(actor)) {
+  const ownActor = choice.id === "sends" && form.ownActor === true;
+  if (choice.actor && !ownActor && !ONE_WORD.test(actor)) {
     if (choice.id === "registers") return { problem: "Name who starts it, in one word: Queue, Scheduler." };
     return { problem: "Name who it reaches, in one word: OpenAI, Database." };
   }
@@ -62,7 +67,16 @@ export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | 
   switch (choice.id) {
     case "sends":
       if (argMissing) return { problem: "Click the argument it sends." };
-      return { entry: { kind: "sink", module, function: fn, payload: form.arg, actor, target_arg: null } };
+      return {
+        entry: {
+          kind: "sink",
+          module,
+          function: fn,
+          payload: form.arg,
+          actor: ownActor ? null : actor,
+          target_arg: form.targetArg ?? null,
+        },
+      };
     case "registers": {
       if (argMissing) return { problem: "Click the function it registers." };
       const title = form.title === undefined ? (form.arg === 0 ? null : 0) : form.title;

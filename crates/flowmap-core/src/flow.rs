@@ -555,15 +555,37 @@ pub fn run<'w>(ws: &'w Workspace<'_>, entry: &Entry, root: &'w Path, tsgo: Optio
 /// of it (Rule 6.10). Tier 1 only.
 #[must_use]
 pub fn run_sites<'w>(ws: &'w Workspace<'_>, entries: &[Entry], root: &'w Path) -> Vec<Result<Model, AnalyzeError>> {
+    let mut out = Vec::with_capacity(entries.len());
+    run_sites_each(ws, entries, root, &mut |_, m| {
+        out.push(m);
+        std::ops::ControlFlow::Continue(())
+    });
+    out
+}
+
+/// As `run_sites`, each site's result handed to `each` (with its index in `entries`) as soon as it
+/// is run, in order. When `each` breaks, the sites after it are not run.
+pub fn run_sites_each<'w>(
+    ws: &'w Workspace<'_>,
+    entries: &[Entry],
+    root: &'w Path,
+    each: &mut dyn FnMut(usize, Result<Model, AnalyzeError>) -> std::ops::ControlFlow<()>,
+) {
     let Some(first) = entries.first() else {
-        return Vec::new();
+        return;
     };
     let wanted: HashSet<String> = entries.iter().filter_map(|e| e.site.clone()).collect();
     let base = Entry { site: None, ..first.clone() };
-    match setup(ws, &base, root, None, wanted) {
-        Ok((r, file)) => entries.iter().map(|e| finish(r.clone(), e, file)).collect(),
-        // The error is each use case's own: run them one by one for it.
-        Err(_) => entries.iter().map(|e| run(ws, e, root, None)).collect(),
+    let shared = setup(ws, &base, root, None, wanted);
+    for (i, e) in entries.iter().enumerate() {
+        let m = match &shared {
+            Ok((r, file)) => finish(r.clone(), e, *file),
+            // The error is each use case's own: run them one by one for it.
+            Err(_) => run(ws, e, root, None),
+        };
+        if each(i, m).is_break() {
+            return;
+        }
     }
 }
 
@@ -1939,6 +1961,9 @@ impl<'a> Run<'_, 'a> {
                     self.hit(frame, "exchange", &entry.module, &entry.function, t.span.start);
                     return self.ask_actor(frame, &entry.actor, &function, &args, t.span.start);
                 }
+                let receiver = self.receiver_data(frame, &t.tag);
+                let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
+                self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start);
                 // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
                 let deps = args.iter().flat_map(Val::data).collect();
                 let d = self.fresh(frame, t.span.start, deps);
@@ -2252,8 +2277,15 @@ impl<'a> Run<'_, 'a> {
         match file.imports.get(root) {
             // An imported function, called directly; a workspace module by its specifier.
             Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
-            // `mime.contentType(v)`, mime from `require('mime-types')`.
-            Some(imp) if imp.name == "*" && imp.file.is_none() => path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join("."))),
+            // `mime.contentType(v)`, mime from `require('mime-types')`, `import * as mime` or a
+            // default import: the module object, so the path after it.
+            Some(imp) if (imp.name == "*" || imp.name == "default") && imp.file.is_none() => {
+                path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join(".")))
+            }
+            // `http.fetch(v)`, `import { client as http } from "sdk"`: the export's own name.
+            Some(imp) if imp.file.is_none() => {
+                path.split_first().map(|(_, rest)| (imp.module.clone(), format!("{}.{}", imp.name, rest.join("."))))
+            }
             Some(_) => None,
             None => Some(("globalThis".to_owned(), path.join("."))),
         }
@@ -2349,8 +2381,8 @@ impl<'a> Run<'_, 'a> {
     /// Lists a call to an outside package that no catalog entry covers, unless the catalog
     /// dismisses it. Globals, workspace modules and methods of the code's own values are not
     /// listed (design: Teaching Flowmap).
-    fn note_unknown(&mut self, frame: &Frame, c: &CallExpression<'_>, receiver: &BTreeSet<D>) {
-        let callee = &c.callee;
+    /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
+    fn note_unknown(&mut self, frame: &Frame, callee: &Expression<'_>, args: &[Span], receiver: &BTreeSet<D>, start: u32) {
         let typed = || {
             let Expression::StaticMemberExpression(m) = callee else {
                 return None;
@@ -2365,12 +2397,13 @@ impl<'a> Run<'_, 'a> {
             && module != "globalThis"
             && !module.starts_with('.')
             && !module.starts_with('/')
+            && !self.ws.is_workspace_specifier(&module)
             && self.ws.resolve_module(frame.file, &module).is_none();
         if !outside {
             return;
         }
         if let Some(entry) = self.ws.catalog.ignore_entry(&module, &function).cloned() {
-            self.hit(frame, "ignore", &entry.module, &entry.function, c.span.start);
+            self.hit(frame, "ignore", &entry.module, &entry.function, start);
             return;
         }
         // A call that registers a use case's start is known: Find use cases lists what it
@@ -2383,11 +2416,11 @@ impl<'a> Run<'_, 'a> {
         let Some(exact) = keys.first().cloned() else {
             return;
         };
-        let site = self.line_of(frame.file, c.span.start);
+        let site = self.line_of(frame.file, start);
         // As written, on one line, so a person can point at an argument (design: Teaching Flowmap).
         let file = self.ws.files.at(frame.file);
         let text = |span: Span| crate::unknown::one_line(file.source(span));
-        let args = c.arguments.iter().map(|a| text(a.span())).collect();
+        let args = args.iter().map(|a| text(*a)).collect();
         let callee = text(callee.span());
         self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
             site,
@@ -3114,20 +3147,31 @@ impl<'a> Run<'_, 'a> {
             && let Some(entry) = self.ws.catalog.callback_entry(&module, &function).cloned()
         {
             self.hit(frame, "callback", &entry.module, &entry.function, c.span.start);
+            let receiver = self.receiver_data(frame, &c.callee);
             let args = self.eval_args(frame, &c.arguments);
             let ty = function.split('.').next().unwrap_or(&function).to_owned();
             let mut out = BTreeSet::new();
+            let mut ran = false;
             for a in &args {
                 if let Some(t) = self.target(a.clone()) {
                     let given = self.fresh(frame, c.span.start, BTreeSet::new());
                     self.data.at_mut(given).ty.named = Some((module.clone(), ty.clone()));
                     self.call_at = Some((frame.file, c.span.start));
                     out.extend(self.invoke(frame, t, &[Val::one(given)]).data());
+                    ran = true;
                 }
             }
-            if !out.is_empty() {
+            if ran {
                 return Val::Data(out);
             }
+            // Given no function (`$transaction([a, b])`): the catalog still covers the call, and
+            // the asker creates its result from what it was given (Rule 1.6).
+            let mut deps = receiver;
+            deps.extend(args.iter().flat_map(Val::data));
+            let result = self.fresh(frame, c.span.start, deps);
+            let name = function.rsplit('.').next().unwrap_or(&function);
+            self.data.at_mut(result).hint.get_or_insert_with(|| format!("{name}()"));
+            return Val::one(result);
         }
         // `handlers.bioLinkCompleted(context, result)`, handlers an object a function returned
         // with its functions in it (Rule 1.21).
@@ -3415,7 +3459,8 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
         }
-        self.note_unknown(frame, c, &receiver);
+        let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
+        self.note_unknown(frame, &c.callee, &given, &receiver, c.span.start);
         let args = self.eval_args(frame, &c.arguments);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();

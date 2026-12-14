@@ -62,12 +62,23 @@ export function useTeaching(
   const previewing = shown !== null;
   const latest = useRef({ view, open, shown });
   latest.current = { view, open, shown };
+  // Bumped whenever what a pending preview was asked for is let go: one that lands after shows nothing.
+  const request = useRef(0);
 
-  useEffect(() => {
+  const forget = useCallback((): void => {
+    request.current += 1;
     setTeaching(null);
     setEditing(null);
     setShown(null);
-  }, [scope]);
+  }, []);
+
+  useEffect(forget, [scope, forget]);
+
+  // The analysis went away (another project): the call and its preview go with it.
+  const analyzed = view !== null;
+  useEffect(() => {
+    if (!analyzed) forget();
+  }, [analyzed, forget]);
 
   useEffect(() => {
     if (!enabled || !view) {
@@ -104,9 +115,14 @@ export function useTeaching(
       const { view: v, open: o, shown: s } = latest.current;
       const before = s?.before ?? (v ? { view: v, open: o } : null);
       if (!before) return "Nothing is analyzed.";
+      request.current += 1;
+      const asked = request.current;
+      const stale = "The preview was let go.";
       try {
         const p = await api.previewEntry(toml, teaching.site, origin, before.open);
+        if (asked !== request.current) return stale;
         await show(p.view, before.open);
+        if (asked !== request.current) return stale;
         setShown({ since: sinceOf(WITHOUT, p.comparison), before });
         return p;
       } catch (e) {
@@ -126,18 +142,17 @@ export function useTeaching(
         } else {
           await api.saveEntry(toml, teaching.site);
         }
-        setShown(null);
-        setTeaching(null);
-        setEditing(null);
+        forget();
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [api, teaching, editing],
+    [api, teaching, editing, forget],
   );
 
   const drop = useCallback((): void => {
+    request.current += 1;
     setShown(null);
   }, []);
 
@@ -146,6 +161,7 @@ export function useTeaching(
     setEditing(row ?? null);
   }, []);
   const stop = useCallback(async (): Promise<void> => {
+    request.current += 1;
     setTeaching(null);
     setEditing(null);
     await back();

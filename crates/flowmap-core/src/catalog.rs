@@ -7,6 +7,10 @@ use serde::Deserialize;
 
 const BUILTIN: &str = include_str!("catalog.toml");
 
+/// The highest argument index an entry may name: no call has more, and an index read from
+/// the project's file must not size anything it likes.
+pub const MAX_ARG: usize = 64;
+
 /// A function from a package that delivers one of its arguments to the actor.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -154,7 +158,20 @@ impl Catalog {
             }
             Some(v) => return Err(format!("version must be 1, not {v}")),
         }
-        let actors = c.exchange.iter().map(|x| x.actor.as_str()).chain(c.entry_point.iter().map(EntryPoint::actor));
+        for s in &c.sink {
+            for (name, at) in [("payload", Some(s.payload)), ("target_arg", s.target_arg)] {
+                if at.is_some_and(|at| at > MAX_ARG) {
+                    return Err(format!("{name} of `{}` must be at most {MAX_ARG}", s.function));
+                }
+            }
+        }
+        // An actor is one word: the trace format reads it as one (`Trace::parse`).
+        let actors = c
+            .exchange
+            .iter()
+            .map(|x| x.actor.as_str())
+            .chain(c.sink.iter().filter_map(|s| s.actor.as_deref()))
+            .chain(c.entry_point.iter().map(EntryPoint::actor));
         for actor in actors {
             if actor.is_empty() || !actor.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
                 return Err(format!("actor `{actor}` must be one word"));
@@ -545,6 +562,15 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_index_past_the_limit_is_refused() {
+        let sink = |fields: &str| Catalog::parse(&format!("[[sink]]\nmodule = \"m\"\nfunction = \"f\"\n{fields}"));
+        sink(&format!("payload = {MAX_ARG}\ntarget_arg = {MAX_ARG}\n")).unwrap();
+        assert!(sink(&format!("payload = {}\n", MAX_ARG + 1)).unwrap_err().contains("payload"));
+        assert!(sink(&format!("payload = 0\ntarget_arg = {}\n", MAX_ARG + 1)).unwrap_err().contains("target_arg"));
+        sink("payload = 4294967295\n").unwrap_err();
+    }
+
+    #[test]
     fn a_newer_version_is_refused() {
         Catalog::parse("version = 1\n").unwrap();
         assert!(Catalog::parse("version = 2\n").unwrap_err().contains("newer"));
@@ -594,6 +620,7 @@ mod tests {
         Teach::parse("[[fluent]]\nmodule = \"m\"\nfunction = \"A.b\"\n[[fluent]]\nmodule = \"m\"\nfunction = \"A.c\"\n").unwrap_err();
         Teach::parse("[[mutator]]\nmethods = [\"draw\"]\n").unwrap_err();
         Teach::parse("[[exchange]]\nmodule = \"m\"\nfunction = \"f\"\nactor = \"two words\"\n").unwrap_err();
+        Teach::parse("[[sink]]\nmodule=\"m\"\nfunction=\"f\"\npayload=0\nactor=\"two words\"\n").unwrap_err();
         let c = Teach::parse("[[callback]]\nmodule = \"m\"\nfunction = \"A.run\"\n").unwrap();
         assert_eq!(c, Teach::Callback { module: "m".into(), function: "A.run".into() });
     }
@@ -614,6 +641,7 @@ mod tests {
         assert!(c.mutates("push") && !c.mutates("map"));
         assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
         Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n").unwrap_err();
+        Catalog::parse("[[sink]]\nmodule=\"m\"\nfunction=\"f\"\npayload=0\nactor=\"two words\"\n").unwrap_err();
         let more =
             Catalog::parse("[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n")
                 .unwrap();
