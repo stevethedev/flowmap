@@ -121,9 +121,9 @@ pub(super) fn sorted(hs: &[u64]) -> Box<[u64]> {
 }
 
 /// Each datum in `reads` with what was noted of it when first read.
-pub(super) fn first_seen<T: Copy>(reads: &[(D, T)]) -> Box<[(D, T)]> {
+pub(super) fn first_seen<T: Clone>(reads: &[(D, T)]) -> Box<[(D, T)]> {
     let mut seen = std::collections::HashSet::new();
-    reads.iter().filter(|(d, _)| seen.insert(*d)).copied().collect()
+    reads.iter().filter(|(d, _)| seen.insert(*d)).cloned().collect()
 }
 
 /// What decides how calls on a datum dispatch: its learned type (catalog lookups, sinks), its
@@ -329,9 +329,12 @@ pub(super) struct Summary {
     pub(super) exchanges: Vec<Line>,
     /// The idents of its arguments' data as the call began.
     pub(super) idents: Idents,
+    /// The stores sinks below it named a queue by, each with the queue it named first: a call
+    /// reuses it only while they name those.
+    pub(super) queues: Box<[(D, Option<String>)]>,
     /// The parts of data it was given that the walk reached: a call reuses it only while each
-    /// dispatches as the walk found it or left it.
-    pub(super) parts_read: Box<[PartRead]>,
+    /// dispatches as the walk found it.
+    pub(super) parts_read: Box<[(D, Found)]>,
     /// How the parts a reuse may make again dispatched once the walk was done, for those that
     /// dispatch otherwise than a new part: a remade part dispatches so.
     pub(super) parts: HashMap<D, Dispatch>,
@@ -340,14 +343,12 @@ pub(super) struct Summary {
     pub(super) inputs: Vec<Input>,
 }
 
-/// A part of data a walk was given, as the walk first reached it.
+/// A part of data a walk was given, as the walk first found it: how it dispatched then
+/// ([`dispatch`]), and whether the walk made it (then as it was made).
 #[derive(Clone, Copy)]
-pub(super) struct PartRead {
-    pub(super) part: D,
-    /// How it dispatched then ([`dispatch`]); `None` when the walk made it.
-    pub(super) then: Option<u64>,
-    /// How it dispatched once the walk was done.
-    pub(super) after: u64,
+pub(super) struct Found {
+    pub(super) state: u64,
+    pub(super) made: bool,
 }
 
 /// How calls on a part dispatch: its learned type, 2D context and class ([`dispatch`]).

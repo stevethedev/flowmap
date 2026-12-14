@@ -559,9 +559,15 @@ struct Run<'w, 'a> {
     entered: Vec<u64>,
     /// The stores walks read while one is recorded, each with how it dispatched then, in order.
     read_stores: Vec<(D, u64)>,
-    /// The parts of data reached while a walk that may be reused runs, each with how it
-    /// dispatched then (`None`: made then): see [`summary::PartRead`].
-    read_parts: Vec<(D, Option<u64>)>,
+    /// The parts of data reached while a walk that may be reused runs, each as it was found,
+    /// in order.
+    read_parts: Vec<(D, summary::Found)>,
+    /// The stores sinks named a queue by while a walk that may be reused runs, each with the
+    /// queue it named: see [`summary::Summary::queues`].
+    read_queues: Vec<(D, Option<String>)>,
+    /// Above zero while a call that may be summarized binds its parameters: the parts it
+    /// reaches are noted in `read_parts` before its walk records.
+    binding: usize,
     /// The box ids and local names journalled binds use, numbered (`sym`).
     syms: Arena<String>,
     sym_of: HashMap<String, u32>,
@@ -760,6 +766,8 @@ fn setup<'w, 'a>(
         entered: Vec::new(),
         read_stores: Vec::new(),
         read_parts: Vec::new(),
+        read_queues: Vec::new(),
+        binding: 0,
         syms: Arena::new(),
         sym_of: HashMap::new(),
     };
@@ -1049,17 +1057,21 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn part(&mut self, parent: D, key: &str, elem: bool, ty: &Ty) -> D {
-        let made = self.data.len();
+        let len = self.data.len();
         let d = self.datum(Origin::Part(parent, key.to_owned()));
-        if self.recording > 0 {
-            let then = (d < made).then(|| summary::dispatch(self.data.at(d)));
-            self.read_parts.push((d, then));
-        }
+        let noting = self.recording > 0 || self.binding > 0;
+        let had = summary::dispatch(self.data.at(d));
         self.data.at_mut(d).part_of = Some((parent, elem));
         self.data.at_mut(d).part_key = Some(key.to_owned());
         self.data.at_mut(d).optional |= ty.optional;
         if self.data.at(d).ty.members.is_empty() {
             self.data.at_mut(d).ty = ty.clone();
+        }
+        // As the walk found it: a part it made, as it was made.
+        if noting {
+            let made = d >= len;
+            let state = if made { summary::dispatch(self.data.at(d)) } else { had };
+            self.read_parts.push((d, summary::Found { state, made }));
         }
         d
     }
@@ -1173,6 +1185,11 @@ impl<'a> Run<'_, 'a> {
         let datum = self.data.at(d);
         let path = datum.store.as_ref().and_then(|s| self.field_paths.get(s));
         summary::hash_of(&(summary::dispatch(datum), path))
+    }
+
+    /// The queue a sink given store `d` as its receiver sends to (Rule 6.14).
+    fn store_queue(&self, d: D) -> Option<String> {
+        self.queue_key(&BTreeSet::from([d]))
     }
 
     fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>) {
@@ -3025,11 +3042,13 @@ impl<'a> Run<'_, 'a> {
             Some(None) => (None, false),
             None => (self.queue_key(receiver), true),
         };
-        // A queue named by a store the receiver is: the walk depends on what the store holds now.
+        // A queue named by a store the receiver is: the walk depends on what the store holds now,
+        // whether its field was written from a key or from a value (Rule 6.14).
         if by_receiver && self.recording > 0 {
             let stores: Vec<D> = receiver.iter().copied().filter(|d| self.data.at(*d).store.is_some()).collect();
             for d in stores {
-                self.read_stores.push((d, self.store_state(d)));
+                let named = self.store_queue(d);
+                self.read_queues.push((d, named));
             }
         }
         // A sink with its own actor: an exchange with that actor, which receives the
@@ -3700,6 +3719,8 @@ impl<'a> Run<'_, 'a> {
             .filter(|s| !self.stack.iter().any(|b| s.entered.binary_search(&summary::box_hash(b)).is_ok()))
             // A store it read dispatches as it did then and holds the same queue (Rules 6.12, 6.14).
             .filter(|s| s.reads.iter().all(|(d, h)| self.store_state(*d) == *h))
+            // A store a sink named a queue by names the same one now (Rule 6.14).
+            .filter(|s| s.queues.iter().all(|(d, q)| self.store_queue(*d) == *q))
             .cloned()
             .and_then(|s| Some((self.pairing(&s, args, &env, idents.as_deref()?)?, s)))
             // The parts it reached of what it was given dispatch as they did then (Rule 6.12).
@@ -3711,6 +3732,9 @@ impl<'a> Run<'_, 'a> {
         let shown = if inline { BTreeSet::new() } else { self.shown_args(frame, args) };
         let mut callee = Frame::new(t.file, t.box_id.clone());
         callee.locals = t.env;
+        // The parts a summarized call's parameters destructure are reached by its walk too.
+        let parts_from = self.read_parts.len();
+        self.binding += usize::from(key.is_some());
         let paths = self.sites.last().and_then(|s| self.arg_paths.get(s)).cloned();
         let site = self.sites.last().copied();
         for (i, p) in t.def.params().items.iter().enumerate() {
@@ -3767,9 +3791,13 @@ impl<'a> Run<'_, 'a> {
             let v = if ds.is_empty() { Val::Unknown } else { Val::Data(ds) };
             self.bind_pattern(&mut callee, &rest.rest.argument, v, &Ty::default(), Bind::Param);
         }
+        self.binding -= usize::from(key.is_some());
         callee.inset.extend(&given);
         callee.inset.extend(&shown);
         if let Some((map, s)) = &reuse {
+            if self.recording == 0 {
+                self.read_parts.truncate(parts_from);
+            }
             let result = self.replay(s, map, &mut callee);
             callee.ret = vec![result];
         } else if inline {
@@ -3783,8 +3811,8 @@ impl<'a> Run<'_, 'a> {
             let outer_cuts = std::mem::take(&mut self.cuts);
             let outer_limited = std::mem::take(&mut self.limited);
             let handlers = self.handlers.len();
-            let (exchanges, journal, entered, read, parts) =
-                (self.exchanges.len(), self.journal.len(), self.entered.len(), self.read_stores.len(), self.read_parts.len());
+            let (exchanges, journal, entered, read, parts, queues) =
+                (self.exchanges.len(), self.journal.len(), self.entered.len(), self.read_stores.len(), parts_from, self.read_queues.len());
             self.recording += usize::from(key.is_some());
             if key.is_some() {
                 self.recording_born.push(born);
@@ -3822,6 +3850,7 @@ impl<'a> Run<'_, 'a> {
                     inputs: self.inputs(born),
                     parts: HashMap::new(),
                     parts_read: self.parts_read(parts, born),
+                    queues: summary::first_seen(self.read_queues.get(queues..).unwrap_or_default()),
                 };
                 fresh = Some((key, summary));
             }
@@ -3830,6 +3859,7 @@ impl<'a> Run<'_, 'a> {
                 self.entered.clear();
                 self.read_stores.clear();
                 self.read_parts.clear();
+                self.read_queues.clear();
             }
             self.cuts.extend(cuts);
         }
@@ -3995,10 +4025,11 @@ impl<'a> Run<'_, 'a> {
         if self.recording > 0 {
             self.entered.extend(s.entered.iter());
             self.read_stores.extend(s.reads.iter());
+            self.read_queues.extend(s.queues.iter().cloned());
             // As the walk running this call finds them: this call's parts as they are now.
-            for r in &s.parts_read {
-                if let Some(x) = self.counterpart(pairs, r.part) {
-                    self.read_parts.push((x, Some(summary::dispatch(self.data.at(x)))));
+            for (part, _) in &s.parts_read {
+                if let Some(x) = self.counterpart(pairs, *part) {
+                    self.read_parts.push((x, summary::Found { state: summary::dispatch(self.data.at(x)), made: false }));
                 }
             }
         }
@@ -4051,22 +4082,19 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The parts of data older than `born` the walk reached from `from` on, each as first
-    /// reached and as the walk left it.
-    fn parts_read(&self, from: usize, born: D) -> Box<[summary::PartRead]> {
-        summary::first_seen(self.read_parts.get(from..).unwrap_or_default())
-            .iter()
-            .filter(|(d, _)| self.older(*d, born))
-            .map(|&(part, then)| summary::PartRead { part, then, after: summary::dispatch(self.data.at(part)) })
-            .collect()
+    /// found.
+    fn parts_read(&self, from: usize, born: D) -> Box<[(D, summary::Found)]> {
+        summary::first_seen(self.read_parts.get(from..).unwrap_or_default()).into_iter().filter(|(d, _)| self.older(*d, born)).collect()
     }
 
     /// Whether each part `s`'s walk reached of what it was given is, for this call, as the walk
-    /// found it or left it: a part the walk made may be missing still.
+    /// found it: a part the walk made may be missing still. One it found otherwise, or learned
+    /// of later, would be walked otherwise (Rule 6.12).
     fn parts_alike(&self, s: &summary::Summary, pairs: &HashMap<D, D>) -> bool {
-        s.parts_read.iter().all(|r| {
-            let now = self.counterpart(pairs, r.part);
+        s.parts_read.iter().all(|(part, found)| {
+            let now = self.counterpart(pairs, *part);
             let state = now.map_or_else(summary::unlearned, |x| summary::dispatch(self.data.at(x)));
-            state == r.after || r.then.map_or_else(|| now.is_none(), |then| state == then)
+            state == found.state || (found.made && now.is_none())
         })
     }
 

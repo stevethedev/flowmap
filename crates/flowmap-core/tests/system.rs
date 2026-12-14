@@ -131,6 +131,11 @@ fn a_walk_is_not_reused_once_its_store_holds_another_queue() {
 }
 
 #[test]
+fn a_walk_is_not_reused_once_its_store_holds_a_client_named_otherwise() {
+    assert_eq!(queue_targets("queue-returned"), [Some("alpha".to_owned()), Some("beta".to_owned())]);
+}
+
+#[test]
 fn a_reused_walk_sends_each_job_to_the_queue_it_had_then() {
     let alpha = Some("alpha".to_owned());
     let beta = Some("beta".to_owned());
