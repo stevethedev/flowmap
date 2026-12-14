@@ -7,6 +7,7 @@ import { useUi } from "../../ui";
 import { DataSet, NoteLine } from "../DataSet";
 import { Glyph } from "../Glyph";
 import { CodePlaces } from "./CodePlaces";
+import { FromCatalog } from "./FromCatalog";
 import { RenameDatum } from "./RenameDatum";
 import { SinceSummary } from "./SinceSummary";
 
@@ -143,6 +144,7 @@ export function Inspector({
         <h3>Got back</h3>
         <DataSet items={x.got} max={100} />
         <CodePlaces target={{ kind: "line", asker: x.asker, answerer: x.answerer }} />
+        <FromCatalog target={{ kind: "line", asker: x.asker, answerer: x.answerer }} />
       </aside>
     );
   }
@@ -176,6 +178,7 @@ export function Inspector({
       <BoxHead box={b} path={crumbs(b.id, boxOf).slice(0, -1)} onSelect={onSelect} />
       <p className="ev">{b.id}</p>
       <CodePlaces target={{ kind: "box", id: b.id }} />
+      <FromCatalog target={{ kind: "box", id: b.id }} />
       {b.children > 0 && (
         <button
           className="act"

@@ -3,8 +3,9 @@
 //! something inside it, and nothing from it is executed.
 
 use flowmap_core::Entry;
-use flowmap_core::catalog::Catalog;
+use flowmap_core::catalog::{Catalog, Teach};
 use flowmap_core::flow::Names;
+use flowmap_core::unknown::Key;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -165,6 +166,102 @@ pub(crate) fn append_catalog(root: &Path, entry: &str) -> Result<(), ProjectErro
         text.push('\n');
     }
     text.push_str(entry);
+    Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
+    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CATALOG}: {e}")))
+}
+
+/// One entry of a catalog as the app lists it (design: Teaching Flowmap, the catalog panel):
+/// its table kind and place among that kind's tables, the key it matches, what Teach would
+/// make of it (handlers and mutators are not taught), and its text with its comment.
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
+pub(crate) struct CatalogRow {
+    pub kind: String,
+    #[ts(type = "number")]
+    pub index: usize,
+    pub module: String,
+    pub function: String,
+    pub teach: Option<Teach>,
+    pub text: String,
+    /// Flowmap's own entry: shown, never edited.
+    pub builtin: bool,
+}
+
+/// The rows of a catalog's text, in the order they are written.
+fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
+    let mut rows = Vec::new();
+    for (kind, item) in doc.iter() {
+        let Some(tables) = item.as_array_of_tables() else { continue };
+        for (index, table) in tables.iter().enumerate() {
+            let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str).unwrap_or_default().to_owned();
+            let mut one = toml_edit::DocumentMut::new();
+            let mut alone = toml_edit::ArrayOfTables::new();
+            alone.push(table.clone());
+            one.insert(kind, toml_edit::Item::ArrayOfTables(alone));
+            let text = one.to_string();
+            let row = CatalogRow {
+                kind: kind.to_owned(),
+                index,
+                module: field("module"),
+                function: field("function"),
+                teach: Teach::parse(&text).ok(),
+                text: text.trim().to_owned(),
+                builtin,
+            };
+            rows.push((table.position().unwrap_or(isize::MAX), row));
+        }
+    }
+    rows.sort_by_key(|(at, _)| *at);
+    Ok(rows.into_iter().map(|(_, r)| r).collect())
+}
+
+/// The project's own catalog entries; none when it has no `catalog.toml`.
+pub(crate) fn catalog_rows(root: &Path) -> Result<Vec<CatalogRow>, ProjectError> {
+    read_config(&root.join(CATALOG))?.map_or_else(|| Ok(Vec::new()), |text| rows_of(&text, false))
+}
+
+/// Flowmap's built-in entries, as rows.
+pub(crate) fn builtin_rows() -> Vec<CatalogRow> {
+    rows_of(Catalog::builtin_text(), true).unwrap_or_default()
+}
+
+/// Removes one entry from `catalog.toml`, with the comment written above it; the rest
+/// keeps its comments and order. `expect` is the key the person saw: when the entry at
+/// that place no longer has it, the file changed since it was listed, and nothing is removed.
+pub(crate) fn remove_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key) -> Result<(), ProjectError> {
+    rewrite_catalog_entry(root, kind, index, expect, None)
+}
+
+/// Edits one entry: it is removed as `remove_catalog_entry` does and `entry` (one entry's
+/// text, comment and all) goes after the rest, in one write. When the result does not read
+/// as a catalog, the file is left as it was.
+pub(crate) fn replace_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, entry: &str) -> Result<(), ProjectError> {
+    rewrite_catalog_entry(root, kind, index, expect, Some(entry))
+}
+
+fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, entry: Option<&str>) -> Result<(), ProjectError> {
+    let path = root.join(CATALOG);
+    let changed = || ProjectError::Config(format!("{CATALOG} changed on disk; look again"));
+    let text = read_config(&path)?.ok_or_else(changed)?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
+    let tables = doc.get_mut(kind).and_then(toml_edit::Item::as_array_of_tables_mut).ok_or_else(changed)?;
+    let table = tables.get(index).ok_or_else(changed)?;
+    let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str);
+    if field("module") != Some(expect.module.as_str()) || field("function") != Some(expect.function.as_str()) {
+        return Err(changed());
+    }
+    tables.remove(index);
+    if tables.is_empty() {
+        doc.remove(kind);
+    }
+    let mut text = doc.to_string();
+    if let Some(entry) = entry {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(entry);
+    }
     Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
     crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CATALOG}: {e}")))
 }
@@ -385,6 +482,69 @@ mod tests {
         // An entry that would not read back is not written.
         append_catalog(&dir, "[[sink]]\nmodule = \"x\"\n").unwrap_err();
         assert_eq!(std::fs::read_to_string(dir.join(CATALOG)).unwrap(), text);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    const OURS: &str = "version = 1\n\n# Our own: the email client.\n[[sink]]\nmodule = \"mailer\"\nfunction = \"send\"\npayload = 0\nactor = \"Mail\"\n\n\
+                        # Taught at a.ts:3\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n\n\
+                        [[handler]]\nmodule = \"fastify\"\nfunction = \"FastifyInstance.get\"\nparams = [\"FastifyRequest\"]\n";
+
+    #[test]
+    fn the_project_catalog_is_listed_entry_by_entry() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let brief: Vec<(String, usize, String, String, bool)> =
+            rows.iter().map(|r| (r.kind.clone(), r.index, r.module.clone(), r.function.clone(), r.teach.is_some())).collect();
+        assert_eq!(
+            brief,
+            [
+                ("sink".into(), 0, "mailer".into(), "send".into(), true),
+                ("ignore".into(), 0, "clsx".into(), "default".into(), true),
+                ("handler".into(), 0, "fastify".into(), "FastifyInstance.get".into(), false),
+            ]
+        );
+        assert!(rows[0].text.contains("# Our own: the email client."), "{}", rows[0].text);
+        assert!(rows.iter().all(|r| !r.builtin));
+        assert!(builtin_rows().iter().all(|r| r.builtin) && builtin_rows().iter().any(|r| r.module == "fastify"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_entry_is_removed_with_its_comment_and_the_rest_kept_as_written() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let clsx = Key { module: "clsx".into(), function: "default".into() };
+        // The file changed since it was listed: nothing is removed.
+        let wrong = Key { module: "clsx".into(), function: "other".into() };
+        remove_catalog_entry(&dir, "ignore", 0, &wrong).unwrap_err();
+        remove_catalog_entry(&dir, "ignore", 0, &clsx).unwrap();
+        let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        assert!(!text.contains("clsx") && !text.contains("Taught at a.ts:3"), "{text}");
+        assert!(text.contains("# Our own: the email client.\n[[sink]]"), "{text}");
+        assert!(text.contains("[[handler]]"), "{text}");
+        assert!(!Project::open(&dir).unwrap().catalog.ignored("clsx", "default"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_edit_replaces_the_entry_in_one_write_or_not_at_all() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let mailer = Key { module: "mailer".into(), function: "send".into() };
+        let bad = "[[sink]]\nmodule = \"mailer\"\n";
+        replace_catalog_entry(&dir, "sink", 0, &mailer, bad).unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CATALOG)).unwrap(), OURS);
+        let good = "# Taught at a.ts:9\n[[exchange]]\nmodule = \"mailer\"\nfunction = \"send\"\nactor = \"Mail\"\n";
+        replace_catalog_entry(&dir, "sink", 0, &mailer, good).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["ignore", "handler", "exchange"]);
+        let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        assert!(!text.contains("Our own") && text.contains("# Taught at a.ts:9\n[[exchange]]"), "{text}");
         drop(std::fs::remove_dir_all(dir));
     }
 

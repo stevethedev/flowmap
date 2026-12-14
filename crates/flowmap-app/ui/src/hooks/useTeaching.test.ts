@@ -2,7 +2,7 @@
 import { act, renderHook, waitFor, type RenderHookResult } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { box, comparison, view } from "../model/test-data";
-import type { Preview, UnknownCall, View } from "../types";
+import type { CatalogRow, Preview, UnknownCall, View } from "../types";
 import { useTeaching, type TeachApi, type Teaching } from "./useTeaching";
 
 const call: UnknownCall = {
@@ -28,6 +28,7 @@ function api(over: Partial<TeachApi> = {}): TeachApi {
     unknownCalls: vi.fn(() => Promise.resolve([call])),
     previewEntry: vi.fn(() => Promise.resolve(preview)),
     saveEntry: vi.fn(() => Promise.resolve(null)),
+    replaceEntry: vi.fn(() => Promise.resolve(null)),
     ...over,
   };
 }
@@ -159,5 +160,30 @@ describe("useTeaching", () => {
       expect(await hook.result.current.preview("")).toBe("Error: write exactly one entry, not 0");
       expect(await hook.result.current.save("")).toBe("Error: catalog.toml: bad");
     });
+  });
+
+  it("saves an edited entry in place of the one it started from", async () => {
+    const a = api();
+    const { hook } = setup(a);
+    const row: CatalogRow = {
+      kind: "ignore",
+      index: 2,
+      module: "clsx",
+      function: "default",
+      teach: { kind: "ignore", module: "clsx", function: "default" },
+      text: "",
+      builtin: false,
+    };
+    act(() => {
+      hook.result.current.start({ ...call, site: "a.ts:3" }, row);
+    });
+    expect(hook.result.current.editing).toBe(row);
+    await act(async () => {
+      await hook.result.current.save("[[fluent]]");
+    });
+    expect(a.saveEntry).not.toHaveBeenCalled();
+    expect(a.replaceEntry).toHaveBeenCalledWith("ignore", 2, { module: "clsx", function: "default" }, "[[fluent]]", "a.ts:3");
+    expect(hook.result.current.editing).toBeNull();
+    expect(hook.result.current.teaching).toBeNull();
   });
 });

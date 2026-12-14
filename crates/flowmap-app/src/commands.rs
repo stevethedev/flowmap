@@ -7,9 +7,9 @@
 )]
 #![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
 
-use crate::UnknownLists;
+use crate::Across;
 use crate::store::{SavedView, Store};
-use crate::teach::{self, Preview, Reach};
+use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, job, lock,
@@ -250,7 +250,7 @@ pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Sh
     }
     let jobs = all_jobs(&state)?;
     let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-    *lock(&state.across) = Some(unknown_lists(&models));
+    *lock(&state.across) = Some(facts(&models));
     let cases: Vec<_> = models
         .iter()
         .map(|(id, title, m)| flowmap_core::system::Case {
@@ -301,8 +301,10 @@ fn run_all(jobs: Vec<(String, String, Job)>) -> Vec<(String, String, Option<Mode
     jobs.into_iter().enumerate().map(|(i, (id, title, _))| (id, title, models.remove(&i))).collect()
 }
 
-fn unknown_lists(models: &[(String, String, Option<Model>)]) -> UnknownLists {
-    models.iter().filter_map(|(id, _, m)| m.as_ref().map(|m| (id.clone(), m.unknown_calls().to_vec()))).collect()
+/// What each use case that ran says about the catalog, and whether every one ran.
+fn facts(models: &[(String, String, Option<Model>)]) -> Across {
+    let facts = models.iter().filter_map(|(id, _, m)| m.as_ref().map(|m| teach::Facts::of(id, m))).collect();
+    Across { facts, complete: models.iter().all(|(_, _, m)| m.is_some()) }
 }
 
 /// Calls in the use case on screen that leave the workspace with no catalog entry
@@ -336,17 +338,95 @@ pub(crate) async fn preview_entry(state: State<'_, App>, toml: String, site: Str
 /// The use cases are analyzed once, then kept until a file or the settings change.
 #[tauri::command]
 pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<Reach>> {
+    Ok(teach::reach(&across(&state).await?.facts, &keys))
+}
+
+/// Every use case's facts, run once and kept until a file or the settings change.
+async fn across(state: &App) -> Res<Across> {
     let cached = lock(&state.across).clone();
-    let lists = if let Some(l) = cached {
-        l
-    } else {
-        let jobs = all_jobs(&state)?;
-        let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-        let lists = unknown_lists(&models);
-        *lock(&state.across) = Some(lists.clone());
-        lists
+    if let Some(a) = cached {
+        return Ok(a);
+    }
+    let jobs = all_jobs(state)?;
+    let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
+    let a = facts(&models);
+    *lock(&state.across) = Some(a.clone());
+    Ok(a)
+}
+
+/// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
+/// Flowmap's own, each with the calls and use cases it was applied in across every use case.
+/// `complete` is false when a use case did not run, so a count of 0 does not prove an entry stale.
+#[tauri::command]
+pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
+    let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    let mut rows = project::catalog_rows(&root).map_err(|e| e.to_string())?;
+    rows.extend(project::builtin_rows());
+    let a = across(&state).await?;
+    Ok(CatalogList { entries: teach::uses(rows, &a.facts), complete: a.complete })
+}
+
+/// Removes the project's entry `kind` number `index`, if it still has the key `expect`, then
+/// reads the project again and re-runs the use case on screen.
+#[tauri::command]
+pub(crate) async fn remove_entry(app: AppHandle, state: State<'_, App>, kind: String, index: usize, expect: Key) -> Res<()> {
+    let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    project::remove_catalog_entry(&root, &kind, index, &expect).map_err(|e| e.to_string())?;
+    settings_changed(app, &state, &root).await
+}
+
+/// Puts the entry `toml` holds, after a comment naming `site`, in place of the project's entry
+/// `kind` number `index`, if it still has the key `expect`.
+#[tauri::command]
+pub(crate) async fn replace_entry(
+    app: AppHandle,
+    state: State<'_, App>,
+    kind: String,
+    index: usize,
+    expect: Key,
+    toml: String,
+    site: String,
+) -> Res<()> {
+    let teach = Teach::parse(&toml)?;
+    let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    let text = teach.to_toml(&site).map_err(|e| e.to_string())?;
+    project::replace_catalog_entry(&root, &kind, index, &expect, &text).map_err(|e| e.to_string())?;
+    settings_changed(app, &state, &root).await
+}
+
+/// After Flowmap wrote the catalog: what was kept from the old one goes, the project is read
+/// again, and the use case on screen runs with it.
+async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -> Res<()> {
+    *lock(&state.system) = None;
+    *lock(&state.across) = None;
+    if crate::reread(&app, root) {
+        tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &FileChanges::default())).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The catalog entries behind a box or a line in the use case on screen, with the boxes in
+/// `open` open, each marked built in or the project's.
+#[tauri::command]
+pub(crate) fn provenance(state: State<'_, App>, target: CodeTarget, open: Vec<String>) -> Res<Vec<Provenance>> {
+    let root = lock(&state.root).clone();
+    let ours = root.map(|r| project::catalog_rows(&r).unwrap_or_default()).unwrap_or_default();
+    let open: BTreeSet<String> = open.into_iter().collect();
+    let guard = lock(&state.analysis);
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    let t = match &target {
+        CodeTarget::Box { id } => teach::Target::Box(id),
+        CodeTarget::Line { asker, answerer } => teach::Target::Line { asker, answerer },
     };
-    Ok(teach::reach(&lists, &keys))
+    let hits = teach::provenance(&a.model, &a.tree, &t, &open);
+    drop(guard);
+    Ok(hits
+        .into_iter()
+        .map(|hit| {
+            let builtin = !ours.iter().any(|r| r.kind == hit.kind && r.module == hit.module && r.function == hit.function);
+            Provenance { hit, builtin }
+        })
+        .collect())
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
@@ -356,12 +436,7 @@ pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: Stri
     let teach = Teach::parse(&toml)?;
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     project::append_catalog(&root, &teach.to_toml(&site).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    *lock(&state.system) = None;
-    *lock(&state.across) = None;
-    if crate::reread(&app, &root) {
-        tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &FileChanges::default())).await.map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    settings_changed(app, &state, &root).await
 }
 
 /// Where in the code a box or a line is: a box where it is written, a line each call it

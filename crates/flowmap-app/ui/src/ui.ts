@@ -26,6 +26,8 @@ export interface Ui extends BoxFacts {
   readonly since: Since | null;
   /** The boxes open now, for finding a line's calls in the code. */
   readonly open: readonly string[];
+  /** How many calls Flowmap cannot see into each box on screen makes (design: Teaching Flowmap). */
+  readonly unknownOf: ReadonlyMap<string, number>;
 }
 
 export const UiContext = createContext<Ui | null>(null);

@@ -11,6 +11,7 @@ export function fakeUi(over: Partial<Ui> = {}): Ui {
     notesOf: new Map(),
     gapsOf: new Map(),
     linesOf: new Map(),
+    unknownOf: new Map(),
     trace,
     canTrace: true,
     mark: (d) => markOf(trace, d),

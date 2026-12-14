@@ -58,3 +58,28 @@ fn a_dismissed_call_is_listed_without_its_entry() {
     let keys: Vec<Key> = model.unknown_calls().iter().map(|u| u.keys[0].clone()).collect();
     assert!(keys.contains(&key("slugify-lite", "slugify")), "{keys:?}");
 }
+
+#[test]
+fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+    let entry = Entry::load(&dir.join("use-case.json")).unwrap();
+    let mut opts = Options::new(Tier::One, Level::Function);
+    let taught = Catalog::parse(
+        "[[exchange]]\nmodule = \"openai\"\nfunction = \"OpenAI.*.*\"\nactor = \"OpenAI\"\n\n\
+         [[ignore]]\nmodule = \"slugify-lite\"\nfunction = \"slugify\"\n\n\
+         [[fluent]]\nmodule = \"nothing-calls-this\"\nfunction = \"A.b\"\n",
+    )
+    .unwrap();
+    opts.catalog = Catalog::builtin().with(taught);
+    let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let rows: Vec<String> =
+        model.catalog_hits().iter().map(|h| format!("{} {} {} | {} | {}", h.kind, h.module, h.function, h.site, h.box_id)).collect();
+    assert_eq!(
+        rows,
+        [
+            "exchange openai OpenAI.*.* | stage.ts:18 | stage.ts#SummaryStage.handle",
+            "ignore slugify-lite slugify | stage.ts:21 | stage.ts#SummaryStage.handle",
+        ],
+        "{rows:#?}"
+    );
+}

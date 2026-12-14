@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { sinceOf, type Since } from "../model/since";
-import type { Key, Preview, UnknownCall, View } from "../types";
+import type { CatalogRow, Key, Preview, UnknownCall, View } from "../types";
 
 /** What teaching needs from the backend. */
 export interface TeachApi {
   readonly unknownCalls: () => Promise<UnknownCall[]>;
   readonly previewEntry: (toml: string, site: string, origin: Key, open: readonly string[]) => Promise<Preview>;
   readonly saveEntry: (toml: string, site: string) => Promise<null>;
+  readonly replaceEntry: (kind: string, index: number, expect: Key, toml: string, site: string) => Promise<null>;
 }
 
 export interface Teaching {
@@ -14,7 +15,9 @@ export interface Teaching {
   readonly unknown: readonly UnknownCall[] | null;
   /** The call being taught, if one is. */
   readonly teaching: UnknownCall | null;
-  readonly start: (call: UnknownCall) => void;
+  /** The catalog entry being edited, when Teach was opened from the catalog rather than a call. */
+  readonly editing: CatalogRow | null;
+  readonly start: (call: UnknownCall, editing?: CatalogRow) => void;
   readonly stop: () => Promise<void>;
   /** Whether the canvas shows a preview rather than the analysis. */
   readonly previewing: boolean;
@@ -54,6 +57,7 @@ export function useTeaching(
 ): Teaching {
   const [unknown, setUnknown] = useState<readonly UnknownCall[] | null>(null);
   const [teaching, setTeaching] = useState<UnknownCall | null>(null);
+  const [editing, setEditing] = useState<CatalogRow | null>(null);
   const [shown, setShown] = useState<{ since: Since; before: { view: View; open: readonly string[] } } | null>(null);
   const previewing = shown !== null;
   const latest = useRef({ view, open, shown });
@@ -61,6 +65,7 @@ export function useTeaching(
 
   useEffect(() => {
     setTeaching(null);
+    setEditing(null);
     setShown(null);
   }, [scope]);
 
@@ -115,28 +120,36 @@ export function useTeaching(
     async (toml: string): Promise<string | null> => {
       if (!teaching) return "Pick a call to teach first.";
       try {
-        await api.saveEntry(toml, teaching.site);
+        if (editing) {
+          const expect = { module: editing.module, function: editing.function };
+          await api.replaceEntry(editing.kind, editing.index, expect, toml, teaching.site);
+        } else {
+          await api.saveEntry(toml, teaching.site);
+        }
         setShown(null);
         setTeaching(null);
+        setEditing(null);
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [api, teaching],
+    [api, teaching, editing],
   );
 
   const drop = useCallback((): void => {
     setShown(null);
   }, []);
 
-  const start = useCallback((call: UnknownCall): void => {
+  const start = useCallback((call: UnknownCall, row?: CatalogRow): void => {
     setTeaching(call);
+    setEditing(row ?? null);
   }, []);
   const stop = useCallback(async (): Promise<void> => {
     setTeaching(null);
+    setEditing(null);
     await back();
   }, [back]);
 
-  return { unknown, teaching, start, stop, previewing, since: shown?.since ?? null, preview, back, drop, save };
+  return { unknown, teaching, editing, start, stop, previewing, since: shown?.since ?? null, preview, back, drop, save };
 }

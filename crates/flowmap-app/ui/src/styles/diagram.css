@@ -857,3 +857,14 @@ main {
   font-size: var(--t-sm);
   font-variant-numeric: tabular-nums;
 }
+
+/* A box that makes calls Flowmap cannot see into (design: Teaching Flowmap): a quiet dashed "?". */
+.unknown-mark {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 1px dashed var(--mute);
+  border-radius: var(--radius-sm);
+  color: var(--mute);
+  font: var(--w-title) var(--t-xs) var(--sans);
+}

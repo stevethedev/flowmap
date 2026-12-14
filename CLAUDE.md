@@ -241,6 +241,17 @@ npm run changeset                                # a changelog note for a change
    scopes with their reach, a TOML view), Diagnostics lists the calls with Teach, `useTeaching` shows the preview on the
    canvas with Compare's marks (`Since.commit` is now `Pick<Commit, "short" | "title">`), boxes do not open in it,
    and an update lets it go.
+   Catalog panel (design: Teaching Flowmap, PR 3 of 7): the walk records each catalog entry it applies (`catalog::Hit`:
+   site, kind, the entry's own key, box; `Model::catalog_hits()`; TS name `CatalogHit`, since search has a `Hit`).
+   App: `project::{catalog_rows, builtin_rows, remove_catalog_entry, replace_catalog_entry}` through `toml_edit` (comments
+   and order kept, the comment above an entry goes with it; a removal is refused when the entry at that place no longer has
+   the key the person saw), `teach::{Facts, uses, provenance}` (`App.across` now holds each use case's unknown calls and
+   hits, and whether every use case ran; mutators are not recorded, so they are never stale). Commands `catalog_entries`,
+   `remove_entry`, `replace_entry` (one write: the old entry out, the new one at the end), `provenance`. Webview:
+   `model/catalog.ts`, `CatalogPanel` (project menu's Catalog: by package, All/Stale/Dismissed, built-ins folded and
+   read-only, Remove confirmed), Edit reuses `TeachPanel` (`initial`, `editing`: saved without a preview),
+   `FromCatalog` in the inspector, and the `?` mark on a box making unknown calls (`unknownOf`, `holderOf`: the core's
+   `view::chain` in TypeScript).
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

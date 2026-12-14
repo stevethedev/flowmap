@@ -92,23 +92,26 @@ function UseCasePicker({
 }
 
 /** What the project menu does. */
-type ProjectItem = "open" | "find";
+type ProjectItem = "open" | "find" | "catalog";
 
-/** The project's name, opening a menu to open another folder or find use cases in this one. */
+/** The project's name, opening a menu to open another folder, find use cases in this one, or see its catalog. */
 function ProjectMenu({
   project,
   busy,
   onOpenFolder,
   onFindUseCases,
+  onCatalog,
 }: {
   project: Opened;
   busy: boolean;
   onOpenFolder: () => void;
   onFindUseCases: () => void;
+  onCatalog: () => void;
 }): React.JSX.Element {
   const items: readonly (readonly [ProjectItem, string])[] = [
     ["open", "Open folder…"],
     ["find", "Find use cases"],
+    ["catalog", "Catalog"],
   ];
   const label = (
     <>
@@ -127,7 +130,8 @@ function ProjectMenu({
       disabled={busy}
       onPick={(item) => {
         if (item === "open") onOpenFolder();
-        else onFindUseCases();
+        else if (item === "find") onFindUseCases();
+        else onCatalog();
       }}
     />
   );
@@ -250,6 +254,7 @@ export function TopBar({
   canExport,
   onExport,
   onFindUseCases,
+  onCatalog,
   onOpenFolder,
   updates = null,
 }: {
@@ -273,6 +278,8 @@ export function TopBar({
   canExport: boolean;
   onExport: (format: ExportFormat) => void;
   onFindUseCases: () => void;
+  /** Shows the project's catalog entries. */
+  onCatalog: () => void;
   onOpenFolder: () => void;
   /** The update items, once the running version is known. */
   updates?: UpdateItems | null;
@@ -337,7 +344,7 @@ export function TopBar({
         <Mark size={18} className="toolbar-mark" />
         <h1 className="sr-only">Flowmap</h1>
         {project ? (
-          <ProjectMenu project={project} busy={busy} onOpenFolder={onOpenFolder} onFindUseCases={onFindUseCases} />
+          <ProjectMenu project={project} busy={busy} onOpenFolder={onOpenFolder} onFindUseCases={onFindUseCases} onCatalog={onCatalog} />
         ) : (
           <button className="act ghost" disabled={busy} onClick={onOpenFolder}>
             Open folder…

@@ -29,6 +29,7 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
   const touched = [...notes.flatMap((n) => [...n.data, ...n.from]), ...(ui.linesOf.get(b.id) ?? [])];
   const faded = ui.trace && touched.every((d) => ui.mark(d) === "faded");
   const since = ui.since?.boxes.get(b.id);
+  const unknown = ui.unknownOf.get(b.id) ?? 0;
   const glyph = glyphOf(b);
   const isSelected = selected || ui.selectedBox === b.id;
   const mark = strongest(
@@ -75,6 +76,15 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
             {b.label}
           </span>
           {since && <span className={since === "inside" ? "since-badge inside" : "since-badge"}>{SINCE_BADGE[since]}</span>}
+          {unknown > 0 && (
+            <span
+              className="unknown-mark"
+              title={`${plural(unknown, "call", "calls")} Flowmap cannot see into: Diagnostics lists them to teach`}
+            >
+              <span aria-hidden="true">?</span>
+              <span className="sr-only">{plural(unknown, "call", "calls")} Flowmap cannot see into</span>
+            </span>
+          )}
           {b.children > 0 && (
             <button
               className="box-toggle nodrag"

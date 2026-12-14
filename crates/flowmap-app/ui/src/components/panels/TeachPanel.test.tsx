@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { comparison, view } from "../../model/test-data";
 import type { Key, Preview, Reach, Teach, UnknownCall } from "../../types";
+import { formOf } from "../../model/catalog";
 import { TeachPanel } from "./TeachPanel";
 
 afterEach(cleanup);
@@ -126,5 +127,29 @@ describe("TeachPanel", () => {
     await userEvent.click(screen.getByRole("radio", { name: "Nothing that matters" }));
     await userEvent.click(screen.getByRole("button", { name: "Preview" }));
     expect((await screen.findByRole("alert")).textContent).toBe("write exactly one entry, not 0");
+  });
+
+  it("edits an entry: its choices filled in, and saved without a preview", async () => {
+    const onSave = vi.fn(() => Promise.resolve(null));
+    const teach: Teach = { kind: "exchange", module: "openai", function: "OpenAI.*.*", actor: "OpenAI" };
+    render(
+      <TeachPanel
+        call={{ ...call, keys: [{ module: "openai", function: "OpenAI.*.*" }] }}
+        initial={formOf(teach)}
+        editing
+        actors={[]}
+        toToml={(e: Teach) => Promise.resolve(`[[${e.kind}]]\nfunction = "${e.function}"\n`)}
+        reach={() => Promise.resolve([])}
+        onPreview={() => Promise.resolve(preview())}
+        onSave={onSave}
+        onBack={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "Edit a catalog entry" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Asks someone and gets an answer" })).toHaveProperty("checked", true);
+    expect(screen.getByLabelText("Who it reaches")).toHaveProperty("value", "OpenAI");
+    await userEvent.click(await screen.findByRole("button", { name: "Save changes" }));
+    expect(onSave).toHaveBeenCalledWith('[[exchange]]\nfunction = "OpenAI.*.*"\n');
   });
 });

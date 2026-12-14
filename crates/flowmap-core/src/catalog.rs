@@ -68,6 +68,23 @@ pub struct Handler {
     pub params: Vec<String>,
 }
 
+/// A catalog entry the walk applied at a call: which entry, by its kind and own key, and
+/// where (design: Teaching Flowmap). An entry with none in any use case is stale.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(rename = "CatalogHit"))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct Hit {
+    /// `rel:line` of the call.
+    pub site: String,
+    /// The entry's table: `sink`, `exchange`, `callback`, `fluent`, `handler` or `ignore`.
+    pub kind: String,
+    pub module: String,
+    /// The entry's function as written, `*` and all.
+    pub function: String,
+    /// The box that makes the call.
+    pub box_id: String,
+}
+
 /// A call the team says has no effect that matters, such as a pure helper: it is not
 /// listed among the calls no entry covers (design: Teaching Flowmap).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -106,6 +123,12 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// The built-in catalog as written, for the app to list.
+    #[must_use]
+    pub const fn builtin_text() -> &'static str {
+        BUILTIN
+    }
+
     /// The catalog that ships with the analyzer.
     ///
     /// # Panics
@@ -158,13 +181,25 @@ impl Catalog {
     /// The actor that answers `module`'s `function`, if the catalog names one.
     #[must_use]
     pub fn actor(&self, module: &str, function: &str) -> Option<&str> {
-        self.exchange.iter().find(|x| module_is(&x.module, module) && matches(&x.function, function)).map(|x| x.actor.as_str())
+        self.exchange_entry(module, function).map(|x| x.actor.as_str())
+    }
+
+    /// The exchange entry that names the actor answering `module`'s `function`.
+    #[must_use]
+    pub fn exchange_entry(&self, module: &str, function: &str) -> Option<&ActorCall> {
+        self.exchange.iter().find(|x| module_is(&x.module, module) && matches(&x.function, function))
     }
 
     /// Whether `module`'s `function` runs the function it is given (Rule 6.11).
     #[must_use]
     pub fn callback(&self, module: &str, function: &str) -> bool {
-        self.callback.iter().any(|c| module_is(&c.module, module) && matches(&c.function, function))
+        self.callback_entry(module, function).is_some()
+    }
+
+    /// The callback entry for `module`'s `function`, if any.
+    #[must_use]
+    pub fn callback_entry(&self, module: &str, function: &str) -> Option<&Callback> {
+        self.callback.iter().find(|c| module_is(&c.module, module) && matches(&c.function, function))
     }
 
     /// Whether a type is a way back to an actor: some method of it is a sink, as
@@ -178,7 +213,13 @@ impl Catalog {
     /// Whether `module`'s `function` returns its receiver.
     #[must_use]
     pub fn fluent(&self, module: &str, function: &str) -> bool {
-        self.fluent.iter().any(|f| module_is(&f.module, module) && matches(&f.function, function))
+        self.fluent_entry(module, function).is_some()
+    }
+
+    /// The fluent entry for `module`'s `function`, if any.
+    #[must_use]
+    pub fn fluent_entry(&self, module: &str, function: &str) -> Option<&Fluent> {
+        self.fluent.iter().find(|f| module_is(&f.module, module) && matches(&f.function, function))
     }
 
     /// The handler entry for `module`'s `function`, if any.
@@ -190,7 +231,13 @@ impl Catalog {
     /// Whether the catalog dismisses `module`'s `function`: an `[[ignore]]` entry matches it.
     #[must_use]
     pub fn ignored(&self, module: &str, function: &str) -> bool {
-        self.ignore.iter().any(|i| module_is(&i.module, module) && matches(&i.function, function))
+        self.ignore_entry(module, function).is_some()
+    }
+
+    /// The ignore entry that dismisses `module`'s `function`, if any.
+    #[must_use]
+    pub fn ignore_entry(&self, module: &str, function: &str) -> Option<&Ignore> {
+        self.ignore.iter().find(|i| module_is(&i.module, module) && matches(&i.function, function))
     }
 
     #[must_use]

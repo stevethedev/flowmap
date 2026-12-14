@@ -4,6 +4,7 @@ import { backend } from "./backend";
 import { Canvas } from "./components/Canvas";
 import { EmptyState } from "./components/EmptyState";
 import { Outline } from "./components/Outline";
+import { CatalogPanel } from "./components/panels/CatalogPanel";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
@@ -26,13 +27,14 @@ import { boxFacts, kindOfId } from "./model/boxes";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
-import { actorsOf } from "./model/teach";
+import { callOf, formOf } from "./model/catalog";
+import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
-import type { BoxKind, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
+import type { BoxKind, CatalogList, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics" | "teach";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog";
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
@@ -341,8 +343,10 @@ function Workspace(): React.JSX.Element {
       selectedExchange: sel?.kind === "exchange" ? sel.id : null,
       since: teach.since ?? comparing.since,
       open,
+      // A preview shows what an entry would change; the marks are for the diagram as analyzed.
+      unknownOf: teach.previewing ? new Map() : unknownOf(teach.unknown, view),
     };
-  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open, teach.previewing, teach.since]);
+  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open, teach.previewing, teach.since, teach.unknown]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {
@@ -393,6 +397,32 @@ function Workspace(): React.JSX.Element {
   const backToInspector = (): void => {
     setPanel("inspector");
   };
+
+  // The catalog panel (design: Teaching Flowmap): read when it opens and after each change to it.
+  const [catalog, setCatalog] = useState<CatalogList | null | undefined>(undefined);
+  const readCatalog = useCallback((): void => {
+    setCatalog(undefined);
+    backend.catalogEntries().then(setCatalog, () => {
+      setCatalog(null);
+    });
+  }, []);
+  const showCatalog = useCallback((): void => {
+    openPanel("catalog");
+    readCatalog();
+  }, [openPanel, readCatalog]);
+  const removeEntry = useCallback(
+    async (row: CatalogRow): Promise<string | null> => {
+      try {
+        await backend.removeEntry(row.kind, row.index, { module: row.module, function: row.function });
+        say(`Removed ${row.module} ${row.function} from .flowmap/catalog.toml`);
+        readCatalog();
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [readCatalog, say],
+  );
   // Diagnostics is on screen only while the side panel is: the toolbar's pressed state says so.
   const diagnosticsShown = panel === "diagnostics" && side.panel.shown;
 
@@ -416,6 +446,7 @@ function Workspace(): React.JSX.Element {
         canExport={view !== null && !inSystem}
         onExport={(f) => void exportAs(f)}
         onFindUseCases={() => void findUseCases()}
+        onCatalog={showCatalog}
         onOpenFolder={openFolder}
         updates={updateItems}
       />
@@ -458,6 +489,17 @@ function Workspace(): React.JSX.Element {
           <SidePanel width={side.panel.width} onWidth={side.setWidth}>
             {panel === "suggest" ? (
               <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={backToInspector} />
+            ) : panel === "catalog" ? (
+              <CatalogPanel
+                list={catalog}
+                onEdit={(row) => {
+                  if (!row.teach) return;
+                  teach.start(callOf(row), row);
+                  openPanel("teach");
+                }}
+                onRemove={removeEntry}
+                onClose={backToInspector}
+              />
             ) : panel === "diagnostics" && diag ? (
               <DiagnosticsPanel
                 diag={diag}
@@ -472,8 +514,10 @@ function Workspace(): React.JSX.Element {
               />
             ) : panel === "teach" && teach.teaching ? (
               <TeachPanel
-                key={`${teach.teaching.site} ${teach.teaching.callee}`}
+                key={`${teach.teaching.site} ${teach.teaching.callee} ${teach.editing ? "edit" : "teach"}`}
                 call={teach.teaching}
+                initial={teach.editing?.teach ? formOf(teach.editing.teach) : undefined}
+                editing={teach.editing !== null}
                 actors={actorsOf(view)}
                 toToml={(e) => backend.entryToml(e, teach.teaching?.site ?? "")}
                 reach={backend.keyReach}
@@ -483,10 +527,12 @@ function Workspace(): React.JSX.Element {
                   return p;
                 }}
                 onSave={async (toml) => {
+                  const edited = teach.editing !== null;
                   const e = await teach.save(toml);
                   if (!e) {
                     say("Saved to .flowmap/catalog.toml");
-                    setPanel("diagnostics");
+                    if (edited) showCatalog();
+                    else setPanel("diagnostics");
                   }
                   return e;
                 }}
@@ -495,8 +541,9 @@ function Workspace(): React.JSX.Element {
                   say("");
                 }}
                 onClose={() => {
+                  const edited = teach.editing !== null;
                   void teach.stop();
-                  setPanel("diagnostics");
+                  setPanel(edited ? "catalog" : "diagnostics");
                 }}
               />
             ) : view ? (

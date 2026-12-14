@@ -54,8 +54,8 @@ struct App {
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The system view, until a file in the project or its use cases change.
     system: Mutex<Option<View>>,
-    /// Each use case's unknown calls, by id, kept as the system view is (design: Teaching Flowmap).
-    across: Mutex<Option<UnknownLists>>,
+    /// Each use case's unknown calls and catalog hits, kept as the system view is (design: Teaching Flowmap).
+    across: Mutex<Option<Across>>,
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
@@ -90,7 +90,12 @@ impl App {
 }
 
 /// Each use case's id and its unknown calls (design: Teaching Flowmap).
-type UnknownLists = Vec<(String, Vec<flowmap_core::unknown::UnknownCall>)>;
+/// What every use case's run says about the catalog (`teach::Facts`), and whether each ran.
+#[derive(Clone)]
+struct Across {
+    facts: Vec<teach::Facts>,
+    complete: bool,
+}
 
 /// What one analysis needs, read from the project.
 struct Job {
@@ -575,6 +580,10 @@ pub fn run() -> tauri::Result<()> {
             commands::entry_toml,
             commands::preview_entry,
             commands::key_reach,
+            commands::catalog_entries,
+            commands::remove_entry,
+            commands::replace_entry,
+            commands::provenance,
             commands::save_entry,
             commands::code_places,
             commands::open_code,
@@ -618,6 +627,11 @@ mod bindings {
             flowmap_core::catalog::Teach::decl(&cfg),
             teach::Preview::decl(&cfg),
             teach::Reach::decl(&cfg),
+            flowmap_core::catalog::Hit::decl(&cfg),
+            project::CatalogRow::decl(&cfg),
+            teach::CatalogUse::decl(&cfg),
+            teach::CatalogList::decl(&cfg),
+            teach::Provenance::decl(&cfg),
             flowmap_core::history::Commit::decl(&cfg),
             CodeTarget::decl(&cfg),
             EditorChoice::decl(&cfg),

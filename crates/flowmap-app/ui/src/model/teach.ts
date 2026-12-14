@@ -108,3 +108,38 @@ export function saveBlock(p: Preview | null): string | null {
 export function actorsOf(v: View | null): string[] {
   return [...new Set((v?.boxes ?? []).filter((b) => b.kind === "actor").map((b) => b.label))].sort();
 }
+
+/** The boxes that hold a box of the code, deepest first, as its id names them (the core's `view::chain`). */
+function holders(id: string): string[] {
+  if (id.startsWith("actor:")) return [id];
+  const path = id.startsWith("store:") ? id.slice("store:".length) : id;
+  const hash = path.indexOf("#");
+  const file = hash < 0 ? path : path.slice(0, hash);
+  const folderOnly = file.endsWith("/");
+  const dirs = file.replace(/\/+$/, "").split("/");
+  const out = ["."];
+  let folder = "";
+  for (const d of dirs.slice(0, folderOnly ? dirs.length : dirs.length - 1)) {
+    folder += `${d}/`;
+    out.push(folder);
+  }
+  if (!folderOnly && file !== "") out.push(file);
+  if (hash >= 0) out.push(id);
+  return out.reverse();
+}
+
+/** The deepest box on screen that holds `id`, or null when none does. */
+export function holderOf(id: string, shown: ReadonlySet<string>): string | null {
+  return holders(id).find((h) => shown.has(h)) ?? null;
+}
+
+/** How many calls Flowmap cannot see into each box on screen makes, itself or inside. */
+export function unknownOf(calls: readonly UnknownCall[] | null, v: View | null): Map<string, number> {
+  const shown = new Set((v?.boxes ?? []).map((b) => b.id));
+  const out = new Map<string, number>();
+  for (const c of calls ?? []) {
+    const h = holderOf(c.box_id, shown);
+    if (h !== null) out.set(h, (out.get(h) ?? 0) + 1);
+  }
+  return out;
+}

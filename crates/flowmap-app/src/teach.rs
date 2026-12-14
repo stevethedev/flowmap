@@ -2,7 +2,8 @@
 //! would change before it is written, and how many calls each key would cover.
 
 use crate::Job;
-use flowmap_core::catalog::{Catalog, Teach};
+use crate::project::CatalogRow;
+use flowmap_core::catalog::{Catalog, Hit, Teach};
 use flowmap_core::compare::Comparison;
 use flowmap_core::flow::Model;
 use flowmap_core::unknown::{Key, UnknownCall};
@@ -63,19 +64,115 @@ pub(crate) fn preview(job: &Job, teach: &Teach, open: &BTreeSet<String>, origin:
     })
 }
 
+/// What provenance is asked of: a box, or the line between two.
+pub(crate) enum Target<'a> {
+    Box(&'a str),
+    Line { asker: &'a str, answerer: &'a str },
+}
+
+/// The catalog entries behind `target` in the view with `open` boxes (design: Teaching
+/// Flowmap): for a line, those applied at its calls; for an actor, at the calls of the lines
+/// that reach it; for a box of the code, those applied inside it.
+pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: &BTreeSet<String>) -> Vec<Hit> {
+    let fold = |b: &str| Tree::fold(b, open);
+    let sites: BTreeSet<String> = match target {
+        Target::Line { asker, answerer } => model.calls_between(&fold, asker, answerer).into_iter().collect(),
+        Target::Box(id) if id.starts_with("actor:") => view::view(model, tree, open)
+            .exchanges
+            .iter()
+            .filter(|x| x.asker == *id || x.answerer == *id)
+            .flat_map(|x| model.calls_between(&fold, &x.asker, &x.answerer))
+            .collect(),
+        Target::Box(id) => {
+            return dedup(model.catalog_hits().iter().filter(|h| fold(&h.box_id) == *id));
+        }
+    };
+    dedup(model.catalog_hits().iter().filter(|h| sites.contains(&h.site)))
+}
+
+/// One hit per entry: the first site it was applied at.
+fn dedup<'h>(hits: impl Iterator<Item = &'h Hit>) -> Vec<Hit> {
+    let mut seen = BTreeSet::new();
+    hits.filter(|h| seen.insert((h.kind.clone(), h.module.clone(), h.function.clone()))).cloned().collect()
+}
+
+/// What one use case's run says about the catalog: the calls no entry covers, and the
+/// entries it applied, where. Kept across use cases as the system view is.
+#[derive(Clone, Debug)]
+pub(crate) struct Facts {
+    pub id: String,
+    pub unknown: Vec<UnknownCall>,
+    pub hits: Vec<Hit>,
+}
+
+impl Facts {
+    pub(crate) fn of(id: &str, model: &Model) -> Self {
+        Self { id: id.to_owned(), unknown: model.unknown_calls().to_vec(), hits: model.catalog_hits().to_vec() }
+    }
+}
+
+/// A catalog entry with how much the project uses it: the calls it was applied at and the
+/// use cases they are in, across every use case. `None` for a kind the walk does not record
+/// (`mutator`): such an entry is never called stale.
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
+pub(crate) struct CatalogUse {
+    pub row: CatalogRow,
+    #[ts(type = "number | null")]
+    pub calls: Option<usize>,
+    #[ts(type = "number | null")]
+    pub use_cases: Option<usize>,
+}
+
+/// The catalog panel's list: every entry with its use, and whether every use case ran.
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct CatalogList {
+    pub entries: Vec<CatalogUse>,
+    pub complete: bool,
+}
+
+/// A catalog entry behind something on screen, and whether it is Flowmap's own.
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct Provenance {
+    pub hit: Hit,
+    pub builtin: bool,
+}
+
+/// The kinds of entry whose use the walk records as hits.
+const RECORDED: [&str; 6] = ["sink", "exchange", "callback", "fluent", "handler", "ignore"];
+
+/// Each row with its use across `facts`.
+pub(crate) fn uses(rows: Vec<CatalogRow>, facts: &[Facts]) -> Vec<CatalogUse> {
+    rows.into_iter()
+        .map(|row| {
+            if !RECORDED.contains(&row.kind.as_str()) {
+                return CatalogUse { row, calls: None, use_cases: None };
+            }
+            let mut sites = BTreeSet::new();
+            let mut cases = BTreeSet::new();
+            for f in facts {
+                for h in f.hits.iter().filter(|h| h.kind == row.kind && h.module == row.module && h.function == row.function) {
+                    sites.insert(h.site.as_str());
+                    cases.insert(f.id.as_str());
+                }
+            }
+            CatalogUse { calls: Some(sites.len()), use_cases: Some(cases.len()), row }
+        })
+        .collect()
+}
+
 /// For each key, the unknown calls across `cases` (each use case's id and its calls) that an
 /// entry with it would cover, the files they are in, and the use cases that make them.
-pub(crate) fn reach(cases: &[(String, Vec<UnknownCall>)], keys: &[Key]) -> Vec<Reach> {
+pub(crate) fn reach(cases: &[Facts], keys: &[Key]) -> Vec<Reach> {
     keys.iter()
         .map(|k| {
             let probe = Teach::Ignore { module: k.module.clone(), function: k.function.clone() };
             let mut sites = BTreeSet::new();
             let mut users = BTreeSet::new();
-            for (case, calls) in cases {
-                for u in calls {
+            for case in cases {
+                for u in &case.unknown {
                     if u.keys.first().is_some_and(|e| probe.covers(&e.module, &e.function)) {
                         sites.insert(u.site.clone());
-                        users.insert(case.clone());
+                        users.insert(case.id.clone());
                     }
                 }
             }
@@ -128,6 +225,26 @@ mod tests {
     }
 
     #[test]
+    fn provenance_names_the_entries_behind_a_line_an_actor_and_a_box() {
+        let mut j = job();
+        j.catalog = Catalog::builtin()
+            .with(Catalog::parse("[[exchange]]\nmodule = \"openai\"\nfunction = \"OpenAI.*.*\"\nactor = \"OpenAI\"\n").unwrap());
+        let opts = Options { catalog: j.catalog.clone(), ..Options::new(Tier::One, Level::Function) };
+        let model = flowmap_core::analyze_model(&j.src, &j.entry, &opts).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), &j.name);
+        let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
+        let handle = "stage.ts#SummaryStage.handle";
+        let names = |t: Target<'_>| -> Vec<String> {
+            provenance(&model, &tree, &t, &open).iter().map(|h| format!("{} {} {}", h.kind, h.module, h.function)).collect()
+        };
+        let openai = ["exchange openai OpenAI.*.*".to_owned()];
+        assert_eq!(names(Target::Line { asker: handle, answerer: "actor:OpenAI" }), openai);
+        assert_eq!(names(Target::Box("actor:OpenAI")), openai);
+        assert_eq!(names(Target::Box(handle)), openai);
+        assert!(names(Target::Box("actor:Queue")).is_empty());
+    }
+
+    #[test]
     fn reach_counts_calls_files_and_use_cases_per_key() {
         let call = |site: &str, function: &str| UnknownCall {
             site: site.into(),
@@ -136,11 +253,52 @@ mod tests {
             callee: String::new(),
             args: Vec::new(),
         };
+        let facts = |id: &str, unknown: Vec<UnknownCall>| Facts { id: id.into(), unknown, hits: Vec::new() };
         let cases = vec![
-            ("a".to_owned(), vec![call("x.ts:1", "OpenAI.responses.create"), call("x.ts:5", "OpenAI.files.list")]),
-            ("b".to_owned(), vec![call("y.ts:2", "OpenAI.responses.create"), call("x.ts:1", "OpenAI.responses.create")]),
+            facts("a", vec![call("x.ts:1", "OpenAI.responses.create"), call("x.ts:5", "OpenAI.files.list")]),
+            facts("b", vec![call("y.ts:2", "OpenAI.responses.create"), call("x.ts:1", "OpenAI.responses.create")]),
         ];
         let r = reach(&cases, &[key("openai", "OpenAI.responses.create"), key("openai", "OpenAI.*.*")]);
         assert_eq!(r, [Reach { calls: 2, files: 2, use_cases: 2 }, Reach { calls: 3, files: 2, use_cases: 2 }]);
+    }
+
+    #[test]
+    fn each_entry_counts_the_calls_and_use_cases_it_was_applied_in() {
+        let hit = |site: &str, kind: &str, function: &str| Hit {
+            site: site.into(),
+            kind: kind.into(),
+            module: "openai".into(),
+            function: function.into(),
+            box_id: "b".into(),
+        };
+        let facts = [
+            Facts {
+                id: "a".into(),
+                unknown: Vec::new(),
+                hits: vec![hit("x.ts:1", "exchange", "OpenAI.*.*"), hit("x.ts:2", "exchange", "OpenAI.*.*")],
+            },
+            Facts {
+                id: "b".into(),
+                unknown: Vec::new(),
+                hits: vec![hit("x.ts:1", "exchange", "OpenAI.*.*"), hit("y.ts:1", "ignore", "OpenAI.*.*")],
+            },
+        ];
+        let row = |kind: &str, function: &str| CatalogRow {
+            kind: kind.into(),
+            index: 0,
+            module: "openai".into(),
+            function: function.into(),
+            teach: None,
+            text: String::new(),
+            builtin: false,
+        };
+        let used: Vec<(Option<usize>, Option<usize>)> =
+            uses(vec![row("exchange", "OpenAI.*.*"), row("sink", "OpenAI.*.*"), row("mutator", "OpenAI.*.*")], &facts)
+                .into_iter()
+                .map(|u| (u.calls, u.use_cases))
+                .collect();
+        // Two calls (x.ts:1 counts once), in both use cases; the sink in none, so it is stale;
+        // the walk records no use of a mutator, so its count is unknown.
+        assert_eq!(used, [(Some(2), Some(2)), (Some(0), Some(0)), (None, None)]);
     }
 }

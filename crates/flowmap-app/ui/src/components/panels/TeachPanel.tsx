@@ -9,6 +9,8 @@ import type { Key, Preview, Reach, Teach, UnknownCall } from "../../types";
  */
 export function TeachPanel({
   call,
+  initial,
+  editing = false,
   actors,
   toToml,
   reach,
@@ -18,6 +20,10 @@ export function TeachPanel({
   onClose,
 }: {
   call: UnknownCall;
+  /** The choices to start from: an entry's own, when one is edited. */
+  initial?: TeachForm;
+  /** Editing an entry of the catalog: Save replaces it, and needs no preview. */
+  editing?: boolean;
   /** Actors the view names, offered as the one the call reaches. */
   actors: readonly string[];
   toToml: (entry: Teach) => Promise<string>;
@@ -30,7 +36,7 @@ export function TeachPanel({
   onBack: () => void;
   onClose: () => void;
 }): React.JSX.Element {
-  const [form, setForm] = useState<TeachForm>(() => emptyForm(call));
+  const [form, setForm] = useState<TeachForm>(() => initial ?? emptyForm(call));
   // Not yet counted (undefined), or could not be (null).
   const [reaches, setReaches] = useState<readonly Reach[] | null | undefined>(undefined);
   const [generated, setGenerated] = useState("");
@@ -110,13 +116,17 @@ export function TeachPanel({
   };
 
   const current = shown && shown.toml === toml ? shown.preview : null;
-  const blocked = saveBlock(current);
+  const blocked = editing ? null : saveBlock(current);
   const problem = edited === null && "problem" in made ? made.problem : null;
 
   return (
-    <aside className="teach" aria-label="Teach Flowmap a call">
-      <h2>Teach Flowmap a call</h2>
-      <p className="kind">Flowmap cannot see into this call. Say what it does; nothing is written until you save.</p>
+    <aside className="teach" aria-label={editing ? "Edit a catalog entry" : "Teach Flowmap a call"}>
+      <h2>{editing ? "Edit a catalog entry" : "Teach Flowmap a call"}</h2>
+      <p className="kind">
+        {editing
+          ? "Change what the entry says; it is replaced when you save."
+          : "Flowmap cannot see into this call. Say what it does; nothing is written until you save."}
+      </p>
       <p>
         <button className="act ghost" onClick={onClose}>
           Back to the inspector
@@ -262,11 +272,13 @@ export function TeachPanel({
         <button className="act" disabled={working || toml.trim() === ""} onClick={() => void preview()}>
           Preview
         </button>
+        {(current !== null || editing) && (
+          <button className="act" disabled={working || blocked !== null || toml.trim() === ""} onClick={() => void save()}>
+            {editing ? "Save changes" : "Save to catalog"}
+          </button>
+        )}
         {current && (
           <>
-            <button className="act" disabled={working || blocked !== null} onClick={() => void save()}>
-              Save to catalog
-            </button>
             <button
               className="act ghost"
               onClick={() => {

@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Analyzed,
+  CatalogList,
   CodeTarget,
   Commit,
   Comparison,
@@ -12,6 +13,7 @@ import type {
   Opened,
   Placed,
   Preview,
+  Provenance,
   Reach,
   Renamed,
   SavedView,
@@ -59,6 +61,15 @@ export const backend = {
   keyReach: (keys: Key[]): Promise<Reach[]> => invoke<Reach[]>("key_reach", { keys }),
   /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. */
   saveEntry: (toml: string, site: string): Promise<null> => invoke<null>("save_entry", { toml, site }),
+  /** The project's catalog entries and Flowmap's own, each with its use across every use case. */
+  catalogEntries: (): Promise<CatalogList> => invoke<CatalogList>("catalog_entries"),
+  /** Removes the project's entry `kind` number `index`, if it still has the key `expect`. */
+  removeEntry: (kind: string, index: number, expect: Key): Promise<null> => invoke<null>("remove_entry", { kind, index, expect }),
+  /** Puts the entry `toml` holds in place of the project's entry `kind` number `index`. */
+  replaceEntry: (kind: string, index: number, expect: Key, toml: string, site: string): Promise<null> =>
+    invoke<null>("replace_entry", { kind, index, expect, toml, site }),
+  /** The catalog entries behind a box or a line on screen. */
+  provenance: (target: CodeTarget, open: readonly string[]): Promise<Provenance[]> => invoke<Provenance[]>("provenance", { target, open }),
   /** Boxes and data of the use case whose names hold `query`, best first. */
   search: (query: string): Promise<Hit[]> => invoke<Hit[]>("search", { query }),
   /** The view with every container of box `id` opened too, so it shows. */
