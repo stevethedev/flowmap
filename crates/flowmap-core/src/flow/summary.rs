@@ -8,7 +8,7 @@
 //! makes data at the same sites, so it shows the same lines (Rule 2.12). Such a call reuses
 //! the earlier walk instead of walking again.
 
-use super::{Chain, Closure, D, Datum, Val};
+use super::{Chain, Closure, D, Datum, Effect, Val};
 use crate::arena::Arena;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -66,7 +66,7 @@ pub(super) enum Shape {
 pub(super) const CONTEXT: usize = 3;
 
 /// Closures nested this deep in an argument are not looked into: such a call is walked.
-const MAX_SHAPE_DEPTH: usize = 4;
+pub(super) const MAX_SHAPE_DEPTH: usize = 4;
 
 /// The datum as a summary key sees it. Two data made at one place from data made alike are
 /// alike: a call given either makes the same lines. Made at one place from different data
@@ -144,12 +144,15 @@ pub(super) fn env_shape(
     Some(out)
 }
 
-/// What makes two calls of a box alike: the box, the call, the use case, the shapes of the
-/// arguments and of the function's environment, and the names the arguments were read by
-/// (design: System view).
+/// What makes two calls of a box alike: the box and the function in it, the call, the use
+/// case, the shapes of the arguments and of the function's environment, which of their data
+/// are one datum, and the names the arguments were read by (design: System view).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Key {
     pub(super) box_id: String,
+    /// The function's file and where its definition starts: the closures of one box share
+    /// its id.
+    pub(super) def: (usize, u32),
     /// The call, and the calls on the way to it, innermost last: at most [`CONTEXT`].
     pub(super) sites: Vec<(usize, u32)>,
     pub(super) case: usize,
@@ -157,6 +160,22 @@ pub(super) struct Key {
     pub(super) env: Vec<(String, Shape)>,
     pub(super) paths: Option<Vec<Option<String>>>,
     pub(super) field_paths: Vec<Option<Vec<(String, String)>>>,
+    /// [`aliases`] of the arguments and the environment.
+    pub(super) aliases: Vec<u32>,
+}
+
+/// Which of `vals`' data are one datum: for each datum, in order, where it first appears.
+/// `f(a, a)` is `[0, 0]` and `f(b, c)` is `[0, 1]`, so a walk of one is not reused for the
+/// other: its data would pair with two data at once.
+pub(super) fn aliases<'v>(vals: impl Iterator<Item = &'v Val>) -> Vec<u32> {
+    let mut first: HashMap<D, u32> = HashMap::new();
+    let mut out = Vec::new();
+    for d in vals.flat_map(Val::data) {
+        #[expect(clippy::cast_possible_truncation, reason = "a call is given far fewer than 2^32 data")]
+        let next = first.len() as u32;
+        out.push(*first.entry(d).or_insert(next));
+    }
+    out
 }
 
 /// A key as it is kept: two hashes of it, salted apart. Keys hold the shapes of every argument,
@@ -189,6 +208,19 @@ pub(super) struct Summary {
     /// Boxes running above it whose recursion cut-offs the walk met (Rule 1.12): a call
     /// reuses it only while they run too.
     pub(super) needs: BTreeSet<String>,
+    /// What the walk recorded on the run about data it was given, and the lines below it that
+    /// carry them, one per line: a later call gets them for its own data.
+    pub(super) effects: Vec<Effect>,
+    pub(super) exchanges: Vec<Line>,
+}
+
+/// A line below a summarized walk: an exchange of the run it is like (its boxes, call and
+/// condition), and the data it carried, in order.
+#[derive(Clone)]
+pub(super) struct Line {
+    pub(super) like: usize,
+    pub(super) given: Box<[D]>,
+    pub(super) got: Box<[D]>,
 }
 
 /// Pairs the data of an earlier call's value with the data of a later call's value of the
@@ -247,5 +279,38 @@ pub(super) fn pair_env(
         if let Some(y) = new.get(k) {
             pair(data, closures, x, y, out, depth, memo);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Key, Val, aliases};
+
+    fn key(def: (usize, u32), aliases: Vec<u32>) -> Key {
+        Key {
+            box_id: "a.ts#main".into(),
+            def,
+            sites: vec![(0, 10)],
+            case: 0,
+            args: vec![],
+            env: vec![],
+            paths: None,
+            field_paths: vec![],
+            aliases,
+        }
+    }
+
+    #[test]
+    fn closures_of_one_box_are_told_apart_by_their_definition() {
+        assert_ne!(key((0, 40), vec![]).digest(), key((0, 80), vec![]).digest());
+        assert_eq!(key((0, 40), vec![]).digest(), key((0, 40), vec![]).digest());
+    }
+
+    #[test]
+    fn aliases_say_which_arguments_are_one_datum() {
+        let (a, b, c) = (Val::one(1), Val::one(2), Val::one(3));
+        assert_eq!(aliases([&a, &a].into_iter()), vec![0, 0]);
+        assert_eq!(aliases([&b, &c].into_iter()), vec![0, 1]);
+        assert_ne!(key((0, 40), aliases([&a, &a].into_iter())).digest(), key((0, 40), aliases([&b, &c].into_iter())).digest());
     }
 }

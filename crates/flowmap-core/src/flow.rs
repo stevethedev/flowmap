@@ -243,7 +243,7 @@ struct Datum {
     class: Option<(usize, String)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Bind {
     Var,
     Param,
@@ -391,6 +391,32 @@ struct Exchange {
     line: Option<String>,
 }
 
+/// What a walk records on the run rather than in its frame, kept while a walk that may be
+/// reused runs so a later call like it can be given the same, for its own data (Rule 5.1).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Effect {
+    /// The box and the local name, as [`Run::sym`] numbers them.
+    Bind(D, Bind, u32, u32),
+    Read(String, D),
+    StoreWrite(String, D, BTreeSet<D>, bool),
+    Deliver(String, BTreeSet<D>),
+    SinkInputs(BTreeSet<D>),
+    SinkResult(D),
+    Called(BTreeSet<D>),
+    Update(String, D, BTreeSet<D>),
+}
+
+impl Effect {
+    fn data(&self) -> impl Iterator<Item = D> + '_ {
+        let (one, many): (Option<D>, Option<&BTreeSet<D>>) = match self {
+            Self::Bind(d, ..) | Self::Read(_, d) | Self::SinkResult(d) => (Some(*d), None),
+            Self::StoreWrite(_, d, ds, _) | Self::Update(_, d, ds) => (Some(*d), Some(ds)),
+            Self::Deliver(_, ds) | Self::SinkInputs(ds) | Self::Called(ds) => (None, Some(ds)),
+        };
+        one.into_iter().chain(many.into_iter().flatten().copied())
+    }
+}
+
 /// The Tier 2 compiler a run may ask. A copy of a run asks none: copies are made only of
 /// Tier 1 runs, for stage events that share one setup.
 struct TsgoSlot<'w>(Option<&'w mut Tsgo>);
@@ -485,6 +511,12 @@ struct Run<'w, 'a> {
     limited: bool,
     /// How each datum given to a call was made, worked out the first time it was given.
     idents: summary::Memo,
+    /// Effects recorded while a walk that may be reused runs (`recording` of them), in order.
+    journal: Vec<Effect>,
+    recording: usize,
+    /// The box ids and local names journalled binds use, numbered (`sym`).
+    syms: Vec<String>,
+    sym_of: HashMap<String, u32>,
 }
 
 /// The name an event prop's handler goes by: `openFolder` in `onClick={openFolder}` or
@@ -635,6 +667,10 @@ fn setup<'w, 'a>(
         cuts: Vec::new(),
         limited: false,
         idents: summary::Memo::new(),
+        journal: Vec::new(),
+        recording: 0,
+        syms: Vec::new(),
+        sym_of: HashMap::new(),
     };
     let mut frame = Frame::new(file, entry.entry.clone());
     let mut given = BTreeSet::new();
@@ -1023,7 +1059,7 @@ impl<'a> Run<'_, 'a> {
         }
         let conds = frame.conds.clone();
         self.exchange_when(&frame.box_id, &chain.0, BTreeSet::new(), BTreeSet::from([d]), &conds);
-        self.reads.entry(frame.box_id.clone()).or_default().insert(d);
+        self.effect(Effect::Read(frame.box_id.clone(), d));
         frame.inset.insert(d);
         Val::one(d)
     }
@@ -1053,13 +1089,41 @@ impl<'a> Run<'_, 'a> {
             .split_once('#')
             .and_then(|(_, n)| n.strip_suffix(".constructor"))
             .is_some_and(|class| store.contains(&format!("#{class}.")));
-        let key = (store.to_owned(), d);
-        if own {
-            self.inits.insert(key);
-        } else {
-            self.later.insert(key);
+        self.effect(Effect::StoreWrite(store.to_owned(), d, written, own));
+    }
+
+    /// Records an effect on the run, and keeps it while a walk that may be reused runs.
+    fn effect(&mut self, e: Effect) {
+        if self.recording > 0 {
+            self.journal.push(e.clone());
         }
-        self.store_updates.entry((store.to_owned(), d)).or_default().extend(written);
+        match e {
+            Effect::Bind(d, kind, box_id, local) => {
+                let (b, l) = (self.syms.get(box_id as usize).cloned(), self.syms.get(local as usize).cloned());
+                if let (Some(b), Some(l)) = (b, l) {
+                    self.bind_now(d, kind, &b, &l);
+                }
+            }
+            Effect::Read(box_id, d) => {
+                self.reads.entry(box_id).or_default().insert(d);
+            }
+            Effect::StoreWrite(store, d, written, own) => {
+                let key = (store, d);
+                if own {
+                    self.inits.insert(key.clone());
+                } else {
+                    self.later.insert(key.clone());
+                }
+                self.store_updates.entry(key).or_default().extend(written);
+            }
+            Effect::Deliver(box_id, ds) => self.delivers.entry(box_id).or_default().extend(ds),
+            Effect::SinkInputs(ds) => self.sink_inputs.extend(ds),
+            Effect::SinkResult(d) => {
+                self.sink_results.insert(d);
+            }
+            Effect::Called(ds) => self.called.extend(ds),
+            Effect::Update(box_id, d, from) => self.updates.entry((box_id, d)).or_default().extend(from),
+        }
     }
 
     fn exchange(&mut self, asker: &str, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>) {
@@ -1174,6 +1238,26 @@ impl<'a> Run<'_, 'a> {
     // ----- binding (Rule 2) -----
 
     fn bind(&mut self, d: D, kind: Bind, box_id: &str, local: &str) {
+        if self.recording > 0 {
+            let e = Effect::Bind(d, kind, self.sym(box_id), self.sym(local));
+            self.journal.push(e);
+        }
+        self.bind_now(d, kind, box_id, local);
+    }
+
+    /// The number of a box id or local name in journalled binds.
+    fn sym(&mut self, text: &str) -> u32 {
+        if let Some(n) = self.sym_of.get(text) {
+            return *n;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "a run binds far fewer than 2^32 names")]
+        let n = self.syms.len() as u32;
+        self.syms.push(text.to_owned());
+        self.sym_of.insert(text.to_owned(), n);
+        n
+    }
+
+    fn bind_now(&mut self, d: D, kind: Bind, box_id: &str, local: &str) {
         let datum = self.data.at_mut(d);
         match kind {
             // A key names only a new value: one nothing has named yet, made in this box (Rule 2.5).
@@ -2806,23 +2890,22 @@ impl<'a> Run<'_, 'a> {
                 x.target = target;
             }
             if !delivered.is_empty() {
-                self.delivers.entry(frame.box_id.clone()).or_default().extend(delivered);
+                self.effect(Effect::Deliver(frame.box_id.clone(), delivered));
             }
             return Val::Unknown;
         }
-        for (i, a) in args.iter().enumerate() {
-            if i != payload {
-                self.sink_inputs.extend(a.data());
-            }
+        let inputs: BTreeSet<D> = args.iter().enumerate().filter(|(i, _)| *i != payload).flat_map(|(_, a)| a.data()).collect();
+        if !inputs.is_empty() {
+            self.effect(Effect::SinkInputs(inputs));
         }
         frame.delivered.extend(&delivered);
         if !delivered.is_empty() {
-            self.delivers.entry(frame.box_id.clone()).or_default().extend(delivered);
+            self.effect(Effect::Deliver(frame.box_id.clone(), delivered));
         }
         // What the sink call itself returns (a file handle, the reply again) is not
         // what it delivers: the actor does not get it back (Rule 6.12).
         let r = self.fresh(frame, start, BTreeSet::new());
-        self.sink_results.insert(r);
+        self.effect(Effect::SinkResult(r));
         Val::one(r)
     }
 
@@ -3090,8 +3173,10 @@ impl<'a> Run<'_, 'a> {
             // A function an actor or a store gave is not data (Rule 1.2). A value a box
             // made and then calls an element of (`middleware[i][0][0]`) stays data: it is
             // more than the function in it.
-            let given: Vec<D> = v.data().into_iter().filter(|d| self.data.at(*d).created_in.is_none()).collect();
-            self.called.extend(given);
+            let given: BTreeSet<D> = v.data().into_iter().filter(|d| self.data.at(*d).created_in.is_none()).collect();
+            if !given.is_empty() {
+                self.effect(Effect::Called(given));
+            }
             let args = self.eval_args(frame, &c.arguments);
             if let Some(t) = self.resolve_tier2(frame, id.span.start).and_then(|f| self.target(f)) {
                 self.call_at = at;
@@ -3527,9 +3612,12 @@ impl<'a> Run<'_, 'a> {
             let outer_cuts = std::mem::take(&mut self.cuts);
             let outer_limited = std::mem::take(&mut self.limited);
             let handlers = self.handlers.len();
+            let (exchanges, journal) = (self.exchanges.len(), self.journal.len());
+            self.recording += usize::from(key.is_some());
             self.stack.push(t.box_id.clone());
             self.exec_body(&mut callee, t.def);
             self.stack.pop();
+            self.recording -= usize::from(key.is_some());
             // Cut-offs at boxes this walk pushed are its own; the rest it needs running.
             let mut cuts = std::mem::replace(&mut self.cuts, outer_cuts);
             cuts.retain(|(at, _)| *at < entry_len);
@@ -3545,8 +3633,13 @@ impl<'a> Run<'_, 'a> {
                     delivered: callee.delivered.clone(),
                     born: (born, self.data.len()),
                     needs: cuts.iter().map(|(_, b)| b.clone()).collect(),
+                    effects: self.kept_effects(journal, born),
+                    exchanges: self.kept_exchanges(exchanges, born),
                 };
                 fresh = Some((key, summary));
+            }
+            if self.recording == 0 {
+                self.journal.clear();
             }
             self.cuts.extend(cuts);
         }
@@ -3581,7 +3674,7 @@ impl<'a> Run<'_, 'a> {
         let mut got = result.data();
         // An update is part of the result for every caller that passed the datum in (Rule 5.4).
         for (d, from) in std::mem::take(&mut callee.updated) {
-            self.updates.entry((t.box_id.clone(), d)).or_default().extend(from.iter().copied());
+            self.effect(Effect::Update(t.box_id.clone(), d, from.clone()));
             if given.contains(&d) {
                 got.insert(d);
             }
@@ -3618,7 +3711,13 @@ impl<'a> Run<'_, 'a> {
             site.map(|(f, at)| (0..args.len()).map(|i| self.arg_field_paths.get(&(f, at, i)).cloned()).collect()).unwrap_or_default();
         let mut sites: Vec<(usize, u32)> = self.sites.iter().rev().take(summary::CONTEXT).copied().collect();
         sites.reverse();
-        Some(summary::Key { box_id: t.box_id.clone(), sites, case: self.case, args: shapes, env, paths, field_paths }.digest())
+        let mut names: Vec<&String> = t.env.keys().collect();
+        names.sort();
+        let aliases = summary::aliases(args.iter().chain(names.into_iter().filter_map(|n| t.env.get(n))));
+        let def = (t.file, t.def.span_start());
+        Some(
+            summary::Key { box_id: t.box_id.clone(), def, sites, case: self.case, args: shapes, env, paths, field_paths, aliases }.digest(),
+        )
     }
 
     /// Gives a call what an earlier walk like it gave, its data mapped from the earlier
@@ -3636,13 +3735,103 @@ impl<'a> Run<'_, 'a> {
             callee.updated.entry(d).or_default().extend(from);
         }
         callee.delivered = s.delivered.iter().map(|d| self.remap(&map, *d)).collect();
+        // What the walk recorded below the call, for this call's data: one more line where
+        // the data differ, merged with the earlier one when they are drawn alike.
+        if !map.is_empty() {
+            for e in &s.effects {
+                let r = self.remap_effect(&map, e);
+                if r != *e {
+                    self.effect(r);
+                }
+            }
+            for line in &s.exchanges {
+                let Some(x) = self.exchanges.get(line.like) else {
+                    continue;
+                };
+                let old = x.written;
+                let given: BTreeSet<D> = line.given.iter().map(|d| self.remap(&map, *d)).collect();
+                let got: BTreeSet<D> = line.got.iter().map(|d| self.remap(&map, *d)).collect();
+                let written = old.map(|d| self.remap(&map, d));
+                let moved = |was: &[D], now: &BTreeSet<D>| was.iter().ne(now.iter());
+                if moved(&line.given, &given) || moved(&line.got, &got) || written != old {
+                    let Some(x) = self.exchanges.get(line.like) else {
+                        continue;
+                    };
+                    let x = Exchange { given, got, written, ..x.clone() };
+                    self.exchanges.push(x);
+                }
+            }
+        }
         // The walk it reuses needed these boxes running: so does the walk running this call.
         for b in &s.needs {
             if let Some(at) = self.stack.iter().position(|x| x == b) {
                 self.cuts.push((at, b.clone()));
             }
         }
-        self.remap_val(&map, &s.result)
+        self.remap_val(&map, &s.result, 0)
+    }
+
+    /// Whether `d` was there before data numbered from `born` were made, or is a part of
+    /// such a datum: a later call's data stand in for it.
+    fn older(&self, d: D, born: D) -> bool {
+        d < born || self.data.at(d).part_of.is_some_and(|(p, _)| self.older(p, born))
+    }
+
+    /// The effects journalled from `from` on that touch older data, once each, in the order
+    /// the walk made them: the first binding of a datum names it (Rule 2.2).
+    fn kept_effects(&self, from: usize, born: D) -> Vec<Effect> {
+        let mut seen: HashSet<&Effect> = HashSet::new();
+        self.journal
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e.data().any(|d| self.older(d, born)) && seen.insert(*e))
+            .cloned()
+            .collect()
+    }
+
+    /// The exchanges made from `from` on that carry older data, one per line with what each
+    /// carried together (Rule 1.19).
+    fn kept_exchanges(&self, from: usize, born: D) -> Vec<summary::Line> {
+        type Line<'x> = (
+            &'x str,
+            &'x str,
+            usize,
+            &'x Option<String>,
+            Option<D>,
+            Option<(usize, u32)>,
+            &'x Option<String>,
+            &'x Option<String>,
+            Option<(usize, u32)>,
+        );
+        let mut lines: BTreeMap<Line<'_>, (usize, BTreeSet<D>, BTreeSet<D>)> = BTreeMap::new();
+        for (i, x) in self.exchanges.iter().enumerate().skip(from) {
+            if !x.given.iter().chain(&x.got).chain(&x.written).any(|d| self.older(*d, born)) {
+                continue;
+            }
+            let line = (x.asker.as_str(), x.answerer.as_str(), x.case, &x.when, x.written, x.site, &x.function, &x.target, x.at);
+            let y = lines.entry(line).or_insert_with(|| (i, BTreeSet::new(), BTreeSet::new()));
+            y.1.extend(&x.given);
+            y.2.extend(&x.got);
+        }
+        lines
+            .into_values()
+            .map(|(like, given, got)| summary::Line { like, given: given.into_iter().collect(), got: got.into_iter().collect() })
+            .collect()
+    }
+
+    fn remap_effect(&mut self, map: &HashMap<D, D>, e: &Effect) -> Effect {
+        let set = |run: &mut Self, ds: &BTreeSet<D>| -> BTreeSet<D> { ds.iter().map(|d| run.remap(map, *d)).collect() };
+        match e {
+            Effect::Bind(d, kind, b, l) => Effect::Bind(self.remap(map, *d), *kind, *b, *l),
+            Effect::Read(b, d) => Effect::Read(b.clone(), self.remap(map, *d)),
+            Effect::StoreWrite(st, d, ds, own) => Effect::StoreWrite(st.clone(), self.remap(map, *d), set(self, ds), *own),
+            Effect::Deliver(b, ds) => Effect::Deliver(b.clone(), set(self, ds)),
+            Effect::SinkInputs(ds) => Effect::SinkInputs(set(self, ds)),
+            Effect::SinkResult(d) => Effect::SinkResult(self.remap(map, *d)),
+            Effect::Called(ds) => Effect::Called(set(self, ds)),
+            Effect::Update(b, d, ds) => Effect::Update(b.clone(), self.remap(map, *d), set(self, ds)),
+        }
     }
 
     /// The datum of this call that `d` of an earlier call stands for: an argument, a part of
@@ -3662,11 +3851,20 @@ impl<'a> Run<'_, 'a> {
         d
     }
 
-    fn remap_val(&mut self, map: &HashMap<D, D>, v: &Val) -> Val {
+    /// [`Self::remap`] for a value. A function the walk returned closes over this call's data,
+    /// not the earlier call's: it is made again with its environment remapped.
+    fn remap_val(&mut self, map: &HashMap<D, D>, v: &Val, depth: usize) -> Val {
         match v {
             Val::Data(ds) => Val::Data(ds.iter().map(|d| self.remap(map, *d)).collect()),
             Val::Group(items, file, start) => {
-                Val::Group(items.iter().map(|(k, v)| (k.clone(), self.remap_val(map, v))).collect(), *file, *start)
+                Val::Group(items.iter().map(|(k, v)| (k.clone(), self.remap_val(map, v, depth))).collect(), *file, *start)
+            }
+            Val::Closure(c) if depth < summary::MAX_SHAPE_DEPTH && !map.is_empty() => {
+                let old = self.closures.at(*c);
+                let (def, file, box_id) = (old.def, old.file, old.box_id.clone());
+                let env = old.env.clone().into_iter().map(|(k, v)| (k, self.remap_val(map, &v, depth + 1))).collect();
+                self.closures.push(Closure { def, file, box_id, env });
+                Val::Closure(self.closures.len() - 1)
             }
             other => other.clone(),
         }
