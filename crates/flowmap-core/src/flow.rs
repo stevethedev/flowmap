@@ -544,6 +544,8 @@ struct Run<'w, 'a> {
     recording: usize,
     /// Where the data of each walk being recorded start, innermost last.
     recording_born: Vec<D>,
+    /// The boxes walks entered while one is recorded, by [`summary::box_hash`], in order.
+    entered: Vec<u64>,
     /// The box ids and local names journalled binds use, numbered (`sym`).
     syms: Arena<String>,
     sym_of: HashMap<String, u32>,
@@ -712,6 +714,7 @@ fn setup<'w, 'a>(
         journal: Vec::new(),
         recording: 0,
         recording_born: Vec::new(),
+        entered: Vec::new(),
         syms: Arena::new(),
         sym_of: HashMap::new(),
     };
@@ -3615,6 +3618,8 @@ impl<'a> Run<'_, 'a> {
             .as_ref()
             .and_then(|k| self.summaries.get(k))
             .filter(|s| s.needs.iter().all(|b| self.stack.contains(b)))
+            // A box its walk entered that runs now would be cut off there (Rule 1.12).
+            .filter(|s| !self.stack.iter().any(|b| s.entered.binary_search(&summary::box_hash(b)).is_ok()))
             .cloned()
             .and_then(|s| Some((self.pairing(&s, args, &env, idents.as_deref()?)?, s)));
         let mut fresh: Option<(summary::Digest, summary::Summary)> = None;
@@ -3696,10 +3701,13 @@ impl<'a> Run<'_, 'a> {
             let outer_cuts = std::mem::take(&mut self.cuts);
             let outer_limited = std::mem::take(&mut self.limited);
             let handlers = self.handlers.len();
-            let (exchanges, journal) = (self.exchanges.len(), self.journal.len());
+            let (exchanges, journal, entered) = (self.exchanges.len(), self.journal.len(), self.entered.len());
             self.recording += usize::from(key.is_some());
             if key.is_some() {
                 self.recording_born.push(born);
+            }
+            if self.recording > 0 {
+                self.entered.push(summary::box_hash(&t.box_id));
             }
             self.stack.push(t.box_id.clone());
             self.exec_body(&mut callee, t.def);
@@ -3723,6 +3731,7 @@ impl<'a> Run<'_, 'a> {
                     delivered: callee.delivered.clone(),
                     born: (born, self.data.len()),
                     needs: cuts.iter().map(|(_, b)| b.clone()).collect(),
+                    entered: summary::sorted(self.entered.get(entered..).unwrap_or_default()),
                     effects: self.kept_effects(journal, born),
                     exchanges: self.kept_exchanges(exchanges, journal, born),
                     idents: idents.unwrap_or_default(),
@@ -3732,6 +3741,7 @@ impl<'a> Run<'_, 'a> {
             }
             if self.recording == 0 {
                 self.journal.clear();
+                self.entered.clear();
             }
             self.cuts.extend(cuts);
         }
@@ -3885,6 +3895,10 @@ impl<'a> Run<'_, 'a> {
             } else if self.recording > 0 {
                 self.journal.push(r);
             }
+        }
+        // The walk running this call enters what the reused walk entered.
+        if self.recording > 0 {
+            self.entered.extend(s.entered.iter());
         }
         // The walk it reuses needed these boxes running: so does the walk running this call.
         for b in &s.needs {
@@ -4057,8 +4071,17 @@ impl<'a> Run<'_, 'a> {
             let np = self.remap(map, p);
             if np != p {
                 let key = self.data.at(d).part_key.clone().unwrap_or_default();
-                let ty = self.data.at(d).ty.clone();
-                return self.part(np, &key, elem, &ty);
+                let was = self.data.at(d);
+                let (ty, context, class) = (was.ty.clone(), was.context, was.class.clone());
+                // The part dispatches as the earlier call's did: a context draws, a class's
+                // methods resolve.
+                let np = self.part(np, &key, elem, &ty);
+                let part = self.data.at_mut(np);
+                part.context |= context;
+                if part.class.is_none() {
+                    part.class = class;
+                }
+                return np;
             }
         }
         d

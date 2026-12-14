@@ -230,12 +230,15 @@ npm run changeset                                # a changelog note for a change
    data with `fn_fields`, or return closures past `MAX_SHAPE_DEPTH`, are not reused (identity/reused-results,
    identity/reused-getters, identity/getter-arguments, identity/mutated-arguments); parts pair their wholes (`pair_wholes`),
    and parameter types (`Effect::Typed`), nested reuses' inputs (`Effect::Inputs`) and queues named by receiver
-   (`Run::receivers`) are given again (actors/reused-reply, mutation/reused-parts, identity/nested-inputs, tests/system.rs); what the walk made is one datum for every such path,
+   (`Run::receivers`) are given again (actors/reused-reply, mutation/reused-parts, identity/nested-inputs, tests/system.rs); arguments
+   must dispatch alike too (`summary::dispatch`: type, class, 2D context; actors/reused-types), and remapped parts keep their
+   context and class (mutation/reused-context); what the walk made is one datum for every such path,
    so twins made alike are no longer numbered apart (fixtures identity/made-alike, mutation/reused-summaries;
    hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
-   handlers are not reused; ones that met a recursion cut-off only while that box runs (`needs`). Copying what a
+   handlers are not reused; ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
+   (`Summary::entered`, `Run::entered`; exchanges/reused-cycles). Copying what a
    reused walk made per path was tried and is the exponential again. `FileSystem` and `Terminal` actors in the
-   built-in catalog (Rule 6.8, fixture actors/node-cli). About 58 s and 10.3 GB; memory is the next lever.
+   built-in catalog (Rule 6.8, fixture actors/node-cli). About 54 s and 9.2 GB; memory is the next lever.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

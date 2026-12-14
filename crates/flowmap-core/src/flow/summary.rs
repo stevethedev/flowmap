@@ -49,7 +49,8 @@ impl Memo {
 /// A value as a summary key sees it: the same shape and the data made at the same places.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Shape {
-    Data(Vec<Ident>),
+    /// The data's idents, each with how it dispatches as the call begins ([`dispatch`]).
+    Data(Vec<(Ident, u64)>),
     Group(Vec<(String, Self)>, usize, u32),
     Func(usize, String),
     Closure(usize, u32, Vec<(String, Self)>),
@@ -99,12 +100,38 @@ pub(super) fn ident(data: &Arena<Datum>, d: D, memo: &mut Memo) -> Ident {
 
 type Closures<'a> = Arena<Closure<'a>>;
 
+/// A box id as [`Summary::entered`] keeps it.
+pub(super) fn box_hash(box_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    box_id.hash(&mut h);
+    h.finish()
+}
+
+/// `hs` sorted, without repeats.
+pub(super) fn sorted(hs: &[u64]) -> Box<[u64]> {
+    let mut v = hs.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    v.into_boxed_slice()
+}
+
+/// What decides how calls on a datum dispatch: its learned type (catalog lookups, sinks), its
+/// class (methods) and whether it is a 2D context (drawing). Data made alike but learned apart
+/// are walked apart.
+fn dispatch(d: &Datum) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&d.ty, &d.class, d.context).hash(&mut h);
+    h.finish()
+}
+
 /// The shape of `v`; `None` when a call given it cannot reuse a summary: a promise's
 /// `resolve` belongs to one call path.
 pub(super) fn shape(data: &Arena<Datum>, closures: &Closures<'_>, v: &Val, depth: usize, memo: &mut Memo) -> Option<Shape> {
     Some(match v {
         Val::Data(ds) => {
-            let mut ids: Vec<Ident> = ds.iter().map(|d| ident(data, *d, memo)).collect();
+            let mut ids: Vec<(Ident, u64)> = ds.iter().map(|d| (ident(data, *d, memo), dispatch(data.at(*d)))).collect();
             ids.sort();
             Shape::Data(ids)
         }
@@ -279,6 +306,9 @@ pub(super) struct Summary {
     /// Boxes running above it whose recursion cut-offs the walk met (Rule 1.12): a call
     /// reuses it only while they run too.
     pub(super) needs: BTreeSet<String>,
+    /// The boxes the walk entered, itself included, sorted ([`box_hash`]): a call reuses it only
+    /// while none of them runs.
+    pub(super) entered: Box<[u64]>,
     /// What the walk recorded on the run about data it was given, and the lines below it that
     /// carry them, one per line: a later call gets them for its own data.
     pub(super) effects: Vec<Effect>,
