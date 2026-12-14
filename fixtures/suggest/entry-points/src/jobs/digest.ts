@@ -18,3 +18,11 @@ cron.schedule('*/5 * * * *', pollInbox)
 export async function pollInbox(): Promise<void> {
   await sendDigest()
 }
+
+// A handler the registering function makes.
+export function startLocal(): void {
+  const run = async () => {
+    await sendDigest()
+  }
+  registerJob('local-run', run)
+}

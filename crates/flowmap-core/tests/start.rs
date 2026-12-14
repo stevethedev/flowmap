@@ -21,18 +21,36 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
             "worker.ts:10 | 0 | worker.ts#main | worker.ts:10",
             // A function of its own is its own entry.
             "worker.ts:13 | 1 | worker.ts#shutdown | -",
+            // Two calls on one line: each key names its own function.
+            "worker.ts:14 | 1 | worker.ts#main | worker.ts:opened",
+            "worker.ts:14 | 1 | worker.ts#main | worker.ts:closed",
+            // Made elsewhere and handed by name: the box that made it, at its own line.
+            "worker.ts:16 | 1 | worker.ts#makeHandler | worker.ts:30",
+            // A key that names two functions names neither: each starts at its line.
+            "worker.ts:17 | 1 | worker.ts#main | worker.ts:19",
+            "worker.ts:17 | 2 | worker.ts#main | worker.ts:20",
+            // Two on one line, with no key to tell them apart: only the first is offered.
+            "worker.ts:22 | 1 | worker.ts#main | worker.ts:22",
             // Handed with a key before it: the key names it, and survives edits above it.
             "worker.ts:7 | 1 | worker.ts#main | worker.ts:digest",
         ],
         "{rows:#?}"
     );
 
-    // Each start runs as a use case of its own, and runs only its function.
+    // Each start runs as a use case of its own, and runs only its function: the ones that
+    // erase never save, and the rest never erase.
+    // By the call and the argument, as the person points at them.
+    let erases = [("queue.once", 1), ("queue.retry", 2)];
     for u in model.unknown_calls() {
         for s in &u.starts {
             let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
             let trace = analyze_model(&dir.join("src"), &started, &opts).unwrap().trace_at(Level::Function).to_string();
-            assert!(trace.contains("actor:Queue") && trace.contains("store.ts#save"), "{s:?}\n{trace}");
+            let (want, not) = if erases.contains(&(u.callee.as_str(), s.arg)) {
+                ("store.ts#erase", "store.ts#save")
+            } else {
+                ("store.ts#save", "store.ts#erase")
+            };
+            assert!(trace.contains("actor:Queue") && trace.contains(want) && !trace.contains(not), "{s:?}\n{trace}");
             assert!(!trace.contains("worker.ts#shutdown") || s.entry == "worker.ts#shutdown", "{s:?}\n{trace}");
         }
     }

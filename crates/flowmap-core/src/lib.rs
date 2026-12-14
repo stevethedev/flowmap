@@ -331,13 +331,7 @@ pub fn analyze_each(
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            let models = if let [(_, (entry, _))] = job.as_slice() {
-                vec![flow::run(&ws, entry, &root, None)]
-            } else {
-                let entries: Vec<Entry> = job.iter().map(|(_, (e, _))| e.clone()).collect();
-                flow::run_sites(&ws, &entries, &root)
-            };
-            for ((i, (_, names)), m) in job.iter().zip(models) {
+            let hand_on = |(i, (_, names)): &(usize, &(Entry, flow::Names)), m: Result<flow::Model, AnalyzeError>| {
                 done(
                     *i,
                     m.map(|mut m| {
@@ -345,6 +339,22 @@ pub fn analyze_each(
                         m
                     }),
                 );
+            };
+            if let [one @ (_, (entry, _))] = job.as_slice() {
+                hand_on(one, flow::run(&ws, entry, &root, None));
+            } else {
+                // Each site is handed on as it is run, so progress does not wait for the group.
+                let entries: Vec<Entry> = job.iter().map(|(_, (e, _))| e.clone()).collect();
+                flow::run_sites_each(&ws, &entries, &root, &mut |k, m| {
+                    if let Some(case) = job.get(k) {
+                        hand_on(case, m);
+                    }
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    }
+                });
             }
         }
     };

@@ -108,6 +108,15 @@ describe("SuggestionsPanel", () => {
     expect(onAdd).not.toHaveBeenCalled();
   });
 
+  it("offers Open, not Add, while trying one already added", async () => {
+    const { onOpen, onAdd } = setup({ tried: "users" });
+    const banner = screen.getByRole("region", { name: "Trying" });
+    expect(within(banner).queryByRole("button", { name: "Add GET /users" })).toBeNull();
+    await userEvent.click(within(banner).getByRole("button", { name: "Open GET /users" }));
+    expect(onOpen).toHaveBeenCalledWith("get-users");
+    expect(onAdd).not.toHaveBeenCalled();
+  });
+
   it("says it is reading, then that there is nothing", () => {
     const props = { ranks: new Map(), progress: null, tried: null, onTry: vi.fn(), onBack: vi.fn(), onAdd: vi.fn(), onOpen: vi.fn() };
     const { rerender } = render(<SuggestionsPanel found={null} {...props} onClose={() => {}} />);

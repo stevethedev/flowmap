@@ -1,6 +1,6 @@
 import * as queue from "bullish";
 import { onSignal } from "signals-lite";
-import { save } from "./store";
+import { erase, save } from "./store";
 
 // Functions handed to outside calls no catalog entry covers: each can start a use case.
 export function main(): void {
@@ -11,8 +11,21 @@ export function main(): void {
     return save(at);
   });
   onSignal("SIGTERM", shutdown);
+  queue.on("opened", async (a: string) => save(a)); queue.once("closed", async (b: string) => erase(b));
+  const cb = makeHandler();
+  queue.consume("mail", cb);
+  queue.retry(
+    "audit",
+    async (a: string) => save(a),
+    async (b: string) => erase(b),
+  );
+  queue.both("pair", async (a: string) => save(a), async (b: string) => erase(b));
 }
 
 export function shutdown(reason: string): string {
   return save(reason);
+}
+
+export function makeHandler(): (job: { id: string }) => Promise<string> {
+  return async (job: { id: string }) => save(job.id);
 }

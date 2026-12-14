@@ -49,7 +49,14 @@ export function formOf(teach: Teach): TeachForm {
   const key = { module: teach.module, function: teach.function };
   switch (teach.kind) {
     case "sink":
-      return { effect: "sends", actor: teach.actor ?? "", arg: teach.payload, key };
+      return {
+        effect: "sends",
+        actor: teach.actor ?? "",
+        ownActor: teach.actor === null,
+        arg: teach.payload,
+        key,
+        targetArg: teach.target_arg,
+      };
     case "exchange":
       return { effect: "asks", actor: teach.actor, arg: null, key };
     case "callback":
@@ -63,8 +70,10 @@ export function formOf(teach: Teach): TeachForm {
   }
 }
 
-/** Arguments offered by place when no call is at hand: at least three, and the one sent. */
+/** Arguments offered by place when no call is at hand: at least three, and the one sent or registered. */
 const ARGS = 3;
+/** At most this many, whatever index the file names: one past it fails `entryOf`'s range check. */
+const MAX_ARGS = 16;
 
 /** A call for Teach's panel to edit an entry by: its own key, its arguments by place. */
 export function callOf(row: CatalogRow): UnknownCall {
@@ -74,7 +83,7 @@ export function callOf(row: CatalogRow): UnknownCall {
     box_id: "",
     keys: [{ module: row.module, function: row.function }],
     callee: `${row.module} ${row.function}`,
-    args: Array.from({ length: Math.max(ARGS, sent) }, (_, i) => `argument ${String(i + 1)}`),
+    args: Array.from({ length: Math.max(ARGS, Math.min(sent, MAX_ARGS)) }, (_, i) => `argument ${String(i + 1)}`),
     starts: [],
   };
 }

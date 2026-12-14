@@ -87,6 +87,31 @@ describe("editing an entry", () => {
     }
   });
 
+  it("keeps a sink's target argument, and a sink with no actor stays without one", () => {
+    for (const teach of [
+      { kind: "sink", module: "*", function: "dispatch", payload: 1, actor: "Queue", target_arg: 0 },
+      { kind: "sink", module: "fastify", function: "FastifyReply.send", payload: 0, actor: null, target_arg: null },
+    ] as const) {
+      expect(entryOf(formOf(teach), callOf(row({ kind: "sink", teach })))).toEqual({ entry: teach });
+    }
+  });
+
+  it("offers at most a few arguments, whatever index an entry names", () => {
+    const teach = { kind: "sink", module: "m", function: "f", payload: 1e9, actor: "Mail", target_arg: null } as const;
+    const call = callOf(row({ kind: "sink", teach }));
+    expect(call.args.length).toBeLessThanOrEqual(16);
+    expect("problem" in entryOf(formOf(teach), call)).toBe(true);
+    expect(() => callOf(row({ kind: "sink", teach: { ...teach, payload: 4294967295 } }))).not.toThrow();
+  });
+
+  it("offers at most a few arguments for an entry point too, whatever handler it names", () => {
+    const teach = { kind: "entry_point", module: "m", function: "f", handler: 1e9, title: null, actor: "Queue" } as const;
+    const call = callOf(row({ kind: "entry_point", teach }));
+    expect(call.args.length).toBeLessThanOrEqual(16);
+    expect("problem" in entryOf(formOf(teach), call)).toBe(true);
+    expect(() => callOf(row({ kind: "entry_point", teach: { ...teach, handler: 4294967295 } }))).not.toThrow();
+  });
+
   it("offers the arguments by place, since no call is at hand", () => {
     const teach = { kind: "sink", module: "m", function: "f", payload: 4, actor: "Mail", target_arg: null } as const;
     const call = callOf(row({ kind: "sink", teach }));

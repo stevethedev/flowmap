@@ -124,7 +124,14 @@ describe("DiagnosticsPanel", () => {
     );
     expect(screen.getAllByRole("button", { name: /^Start/ })).toHaveLength(1);
     await userEvent.click(screen.getByRole("button", { name: "Start here: openai Queue.process" }));
-    expect(onStart).toHaveBeenCalledWith({ kind: "call", site: "w.ts:7", arg: 1 });
+    expect(onStart).toHaveBeenCalledWith({ kind: "call", site: "w.ts:7", key: handed.keys[0], arg: 1 });
+  });
+
+  it("offers no start while starting is off", () => {
+    const handed = { ...call("w.ts:7", "Queue.process"), starts: [{ arg: 1, entry: "w.ts#main", site: "w.ts:digest" }] };
+    render(<DiagnosticsPanel diag={diag} view={null} stale={null} unknown={[handed]} onTeach={() => {}} onClose={() => {}} />);
+    expect(screen.getByRole("button", { name: "Teach openai Queue.process" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Start/ })).toBeNull();
   });
 
   it("says when there are none", () => {

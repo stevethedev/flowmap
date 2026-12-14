@@ -17,8 +17,8 @@ export function DiagnosticsPanel({
   /** Calls out of the workspace no catalog entry covers, once read (design: Teaching Flowmap). */
   unknown: readonly UnknownCall[] | null;
   onTeach: (call: UnknownCall) => void;
-  /** Starts a use case from a function a call is handed. */
-  onStart: (from: StartFrom) => void;
+  /** Starts a use case from a function a call is handed; unset while starting is off (a preview or a try is on screen). */
+  onStart?: (from: StartFrom) => void;
   onClose: () => void;
 }): React.JSX.Element {
   const total = diag.stages.reduce((n, s) => n + s.millis, 0);
@@ -113,18 +113,19 @@ export function DiagnosticsPanel({
                 >
                   Teach
                 </button>
-                {startsOf(u).map((s) => (
-                  <button
-                    key={s.from.arg}
-                    className="act ghost small"
-                    aria-label={`${s.label}: ${name}`}
-                    onClick={() => {
-                      onStart(s.from);
-                    }}
-                  >
-                    {s.label}
-                  </button>
-                ))}
+                {onStart &&
+                  startsOf(u).map((s) => (
+                    <button
+                      key={s.from.arg}
+                      className="act ghost small"
+                      aria-label={`${s.label}: ${name}`}
+                      onClick={() => {
+                        onStart(s.from);
+                      }}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
               </li>
             );
           })}

@@ -4,6 +4,7 @@
 
 use crate::project::UseCase;
 use flowmap_core::flow::Model;
+use flowmap_core::unknown::Key;
 use flowmap_core::view::{BoxKind, Tree};
 use serde::{Deserialize, Serialize};
 
@@ -13,8 +14,9 @@ use serde::{Deserialize, Serialize};
 pub(crate) enum StartFrom {
     /// A function's box.
     Box { id: String },
-    /// The function argument `arg` of the unknown call at `site`.
-    Call { site: String, arg: usize },
+    /// The function argument `arg` of the unknown call at `site` whose narrowest key is `key`:
+    /// a line can hold more than one call.
+    Call { site: String, key: Key, arg: usize },
 }
 
 /// The use case that would start there, before the person names it and its actor.
@@ -37,8 +39,12 @@ pub(crate) fn draft(model: &Model, tree: &Tree, from: &StartFrom) -> Result<Draf
             let name = id.split_once('#').map_or(id.as_str(), |(_, n)| n);
             Ok(Draft { entry: id.clone(), site: None, title: name.to_owned() })
         }
-        StartFrom::Call { site, arg } => {
-            let call = model.unknown_calls().iter().find(|u| &u.site == site).ok_or("that call is no longer here")?;
+        StartFrom::Call { site, key, arg } => {
+            let call = model
+                .unknown_calls()
+                .iter()
+                .find(|u| &u.site == site && u.keys.first() == Some(key))
+                .ok_or("that call is no longer here")?;
             let start = call.starts.iter().find(|s| s.arg == *arg).ok_or("that argument is not a function")?;
             let callee = call.callee.rsplit('.').next().unwrap_or(&call.callee);
             // A function of its own by its name; `file:KEY` as the call and its key; `file:line` as the call alone.
@@ -94,8 +100,9 @@ mod tests {
         (m, tree)
     }
 
-    fn call(site: &str, arg: usize) -> StartFrom {
-        StartFrom::Call { site: site.into(), arg }
+    /// The call at `site` to `module`'s `function`, its argument `arg`.
+    fn call(site: &str, (module, function): (&str, &str), arg: usize) -> StartFrom {
+        StartFrom::Call { site: site.into(), key: Key { module: module.into(), function: function.into() }, arg }
     }
 
     #[test]
@@ -110,16 +117,19 @@ mod tests {
     #[test]
     fn a_function_handed_to_an_unknown_call_starts_at_its_site() {
         let (m, tree) = shown();
-        let keyed = draft(&m, &tree, &call("worker.ts:7", 1)).unwrap();
+        let keyed = draft(&m, &tree, &call("worker.ts:7", ("bullish", "process"), 1)).unwrap();
         let want = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into() };
         assert_eq!(keyed, want);
-        let lined = draft(&m, &tree, &call("worker.ts:10", 0)).unwrap();
+        let lined = draft(&m, &tree, &call("worker.ts:10", ("bullish", "later"), 0)).unwrap();
         assert_eq!(lined, Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:10".into()), title: "later".into() });
-        let named = draft(&m, &tree, &call("worker.ts:13", 1)).unwrap();
+        let named = draft(&m, &tree, &call("worker.ts:13", ("signals-lite", "onSignal"), 1)).unwrap();
         assert_eq!(named, Draft { entry: "worker.ts#shutdown".into(), site: None, title: "shutdown".into() });
         // "SIGTERM" is not a function; nor is there a call at line 3.
-        draft(&m, &tree, &call("worker.ts:13", 0)).unwrap_err();
-        draft(&m, &tree, &call("worker.ts:3", 0)).unwrap_err();
+        draft(&m, &tree, &call("worker.ts:13", ("signals-lite", "onSignal"), 0)).unwrap_err();
+        draft(&m, &tree, &call("worker.ts:3", ("bullish", "process"), 0)).unwrap_err();
+        // Two calls on one line: the key says which.
+        let second = draft(&m, &tree, &call("worker.ts:14", ("bullish", "once"), 1)).unwrap();
+        assert_eq!(second, Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:closed".into()), title: "once closed".into() });
     }
 
     #[test]
@@ -127,6 +137,8 @@ mod tests {
         assert_eq!(id_for("process digest", |_| false), "process-digest");
         assert_eq!(id_for("process digest", |id| id == "process-digest" || id == "process-digest-2"), "process-digest-3");
         assert_eq!(id_for("…", |_| false), "use-case");
+        // `version` is the file's format key, never a use case.
+        assert_eq!(id_for("Version", crate::project::is_reserved), "version-2");
     }
 
     #[test]

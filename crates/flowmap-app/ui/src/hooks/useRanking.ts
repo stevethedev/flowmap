@@ -28,7 +28,8 @@ export function useRanking(api: RankApi, found: readonly unknown[] | null, activ
     api
       .rankSuggestions((r) => {
         if (!live) return;
-        setProgress({ done: r.done, total: r.total });
+        // Results come from several threads: the count never goes back.
+        setProgress((p) => ({ done: Math.max(r.done, p?.done ?? 0), total: r.total }));
         const rank = r.rank;
         if (rank) setRanks((m) => new Map(m).set(r.id, rank));
       })

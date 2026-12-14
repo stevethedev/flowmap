@@ -78,16 +78,28 @@ export function SuggestionsPanel({
             <strong>{trying.title}</strong> <span className="kind">Preview, not saved</span>
           </p>
           <p>
-            <button
-              className="act small"
-              disabled={working}
-              aria-label={`Add ${trying.title}`}
-              onClick={() => {
-                add([trying.id]);
-              }}
-            >
-              Add
-            </button>
+            {trying.added === null ? (
+              <button
+                className="act small"
+                disabled={working}
+                aria-label={`Add ${trying.title}`}
+                onClick={() => {
+                  add([trying.id]);
+                }}
+              >
+                Add
+              </button>
+            ) : (
+              <button
+                className="act small"
+                aria-label={`Open ${trying.title}`}
+                onClick={() => {
+                  if (trying.added !== null) onOpen(trying.added);
+                }}
+              >
+                Open
+              </button>
+            )}
             <button className="act ghost small" onClick={onBack}>
               Back
             </button>
