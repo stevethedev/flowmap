@@ -59,13 +59,20 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         [
             "mutation-create-user | mutation createUser | api/router.ts#makeRouter | Client | - | api/router.ts:5",
             "query-users | query users | api/router.ts#makeRouter | Client | - | api/router.ts:6",
+            // A private `PUT` is not a route; `export { remove as DELETE }` is.
             "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
+            "delete-users-id | DELETE /users/[id] | app/users/[id]/route.ts#remove | Client | - | -",
+            "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
-            "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:6",
+            "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
+            "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
+            "register-after-digest | registerAfter digest | jobs/after.ts#startAfter | Queue | - | jobs/after.ts:digest",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
             "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
             "schedule-5 | schedule */5 * * * * | jobs/digest.ts#pollInbox | Scheduler | - | -",
+            "register-job-local-run | registerJob local-run | jobs/digest.ts#startLocal | Queue | - | jobs/digest.ts:local-run",
+            "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
         ],
         "{rows:#?}"
     );
@@ -74,10 +81,18 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(plain.iter().all(|s| !s.title.starts_with("registerJob")));
     // Every suggestion runs: its entry and site name a function the walk finds.
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let mut traces = std::collections::BTreeMap::new();
     for s in &found {
-        analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
+        let m = analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
+        traces.insert(s.id.clone(), m.trace_at(Level::Function).to_string());
     }
     // Added, a DOM event keeps its event: without it the User would not be clicking.
     let click = found.iter().find(|s| s.id == "toolbar-export-drawing-click").unwrap();
     assert!(click.to_toml(".").unwrap().contains("\nevent = \"Click\"\n"), "{}", click.to_toml(".").unwrap());
+    // The handler is the argument the entry point names (`handler = 2`), not the first function handed.
+    let after = &traces["register-after-digest"];
+    assert!(after.contains("jobs/after.ts#digest") && !after.contains("jobs/after.ts#before"), "{after}");
+    // A DOM event's actor is the entry point's own.
+    let review = &traces["review-confirm-double-click"];
+    assert!(review.contains("actor:Operator") && !review.contains("actor:User"), "{review}");
 }

@@ -55,4 +55,22 @@ describe("useRanking", () => {
     expect(hook.result.current.ranks.has("b")).toBe(false);
     expect(hook.result.current.progress).toEqual({ done: 1, total: 1 });
   });
+
+  it("never counts backwards when results arrive out of order", () => {
+    let send: (r: Ranked) => void = () => {};
+    const api: RankApi = {
+      rankSuggestions: vi.fn((on: (r: Ranked) => void) => {
+        send = on;
+        return new Promise<null>(() => {});
+      }),
+      stopRanking: vi.fn(() => Promise.resolve(null)),
+    };
+    const found = [1, 2, 3];
+    const hook = renderHook(() => useRanking(api, found, true));
+    act(() => {
+      send({ ...ranked("a", 3), total: 3 });
+      send({ ...ranked("b", 2), total: 3 });
+    });
+    expect(hook.result.current.progress).toEqual({ done: 3, total: 3 });
+  });
 });

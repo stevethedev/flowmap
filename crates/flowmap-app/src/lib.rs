@@ -22,7 +22,7 @@ use project::{Project, UseCaseSummary};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use store::{SavedView, Store};
 use tauri::{AppHandle, Emitter, Manager};
@@ -57,16 +57,18 @@ struct App {
     /// The suggestion being tried before it is added (design: Teaching Flowmap).
     trying: Mutex<Option<find::Trying>>,
     /// Set to stop the ranking under way; each ranking gets a new one.
-    ranking: Mutex<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ranking: Mutex<std::sync::Arc<AtomicBool>>,
     /// The system view, until a file in the project or its use cases change.
-    system: Mutex<Option<View>>,
+    system: Mutex<Cache<View>>,
     /// Each use case's unknown calls and catalog hits, kept as the system view is (design: Teaching Flowmap).
-    across: Mutex<Option<Across>>,
+    across: Mutex<Cache<Across>>,
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
     /// The newer release the last check found, for Install to download.
     update: Mutex<Option<tauri_plugin_updater::Update>>,
+    /// The last read of the settings failed, so reading the ones in use again is news.
+    settings_failed: AtomicBool,
 }
 
 struct Earlier {
@@ -89,14 +91,60 @@ impl App {
         lock(&self.store).as_ref().and_then(|s| f(s).ok())
     }
 
+    /// Drops the system view and the unknown calls across use cases: a file, the settings or a
+    /// name changed, so work already under way stores nothing either.
+    fn forget_caches(&self) {
+        lock(&self.system).forget();
+        lock(&self.across).forget();
+    }
+
     fn root(&self) -> Option<String> {
         let p = lock(&self.project);
         p.as_ref().map(|p| p.root.to_string_lossy().into_owned())
     }
 }
 
-/// Each use case's id and its unknown calls (design: Teaching Flowmap).
-/// What every use case's run says about the catalog (`teach::Facts`), and whether each ran.
+/// A value worked out from the project, kept until something changes it. Its epoch goes up with
+/// every `forget`, so a value whose work started before a forget is dropped, not kept stale.
+struct Cache<T> {
+    epoch: u64,
+    value: Option<T>,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self { epoch: 0, value: None }
+    }
+}
+
+impl<T: Clone> Cache<T> {
+    /// The value kept, or the epoch to `put` the one worked out now with.
+    fn get(&self) -> Result<T, u64> {
+        self.value.clone().ok_or(self.epoch)
+    }
+
+    /// The epoch now, for work that starts before reading the value.
+    const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Keeps `value` if nothing was forgotten since `epoch`; whether it was kept.
+    fn put(&mut self, epoch: u64, value: T) -> bool {
+        let current = epoch == self.epoch;
+        if current {
+            self.value = Some(value);
+        }
+        current
+    }
+
+    fn forget(&mut self) {
+        self.value = None;
+        self.epoch += 1;
+    }
+}
+
+/// What every use case's run says about the catalog (`teach::Facts`), and whether each ran
+/// (design: Teaching Flowmap).
 #[derive(Clone)]
 struct Across {
     facts: Vec<teach::Facts>,
@@ -106,6 +154,8 @@ struct Across {
 /// What one analysis needs, read from the project.
 struct Job {
     src: PathBuf,
+    /// `src` as the use case names it, relative to the project.
+    source: String,
     tsconfig: Option<PathBuf>,
     entry: flowmap_core::Entry,
     name: String,
@@ -151,13 +201,16 @@ fn tsc(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn opened(state: &App, root: &std::path::Path) -> Opened {
+    // The last project's watcher and use case go with it: a batch it collected is not this one's.
+    *lock(&state.watcher) = None;
+    *lock(&state.case) = None;
+    state.settings_failed.store(false, Ordering::SeqCst);
     *lock(&state.analysis) = None;
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
     *lock(&state.trying) = None;
     lock(&state.ranking).store(true, Ordering::SeqCst);
-    *lock(&state.system) = None;
-    *lock(&state.across) = None;
+    state.forget_caches();
     *lock(&state.earlier) = None;
     match Project::open(root) {
         Ok(p) => {
@@ -180,6 +233,17 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     }
 }
 
+/// Opens the folder at `root` and watches it, so settings made or edited by hand are read
+/// before any use case runs: a folder without them, or without use cases, too.
+fn open_watching(app: &AppHandle, state: &App, root: &std::path::Path) -> Opened {
+    let o = opened(state, root);
+    let at = lock(&state.root).clone();
+    if let Some(at) = at {
+        watch(app, state, &at);
+    }
+    o
+}
+
 fn job(state: &App, case: &str) -> Res<Job> {
     let guard = lock(&state.project);
     let p = guard.as_ref().ok_or("no project is open")?;
@@ -192,6 +256,7 @@ fn job(state: &App, case: &str) -> Res<Job> {
     let name = src.file_name().map_or_else(|| p.name.clone(), |n| n.to_string_lossy().into_owned());
     let job = Job {
         src,
+        source: c.source.clone(),
         tsconfig,
         entry: c.entry.clone(),
         name,
@@ -280,7 +345,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
     let at = root.to_path_buf();
     let handler = move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
-            && ev.paths.iter().any(|p| (watched(p) && !ignored(&kept, p)) || project::is_config(&at, p))
+            && ev.paths.iter().any(|p| wanted(&kept, &at, p))
         {
             drop(tx.send(ev));
         }
@@ -311,9 +376,8 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             let reread = settings && reread(&app, &root);
             if !changes.is_empty() || reread {
                 // Any change can change any use case: the system view is made again.
-                *lock(&app.state::<App>().system) = None;
-                *lock(&app.state::<App>().across) = None;
-                reanalyze(&app, &changes);
+                app.state::<App>().forget_caches();
+                reanalyze(&app, &root, &changes);
             }
         }
     });
@@ -322,6 +386,17 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
 /// Whether a watcher event's path matters: a source file, or a folder that may hold some.
 fn watched(p: &std::path::Path) -> bool {
     flowmap_core::tsgo::is_source(p) || p.extension().is_none()
+}
+
+/// Whether the watcher of the project at `root` passes on an event at `p`: a watched path
+/// no `.gitignore` ignores, or the project's settings and their folder, even when ignored.
+fn wanted(ignores: &[ignore::gitignore::Gitignore], root: &std::path::Path, p: &std::path::Path) -> bool {
+    (watched(p) && !ignored(ignores, p)) || project::is_config(root, p) || *p == root.join(".flowmap")
+}
+
+/// Whether a batch the watcher of `batch` collected is for the folder open now.
+fn same_root(open: Option<&std::path::Path>, batch: &std::path::Path) -> bool {
+    open == Some(batch)
 }
 
 /// `root` and the folders under it, without skipped folders, folders a `.gitignore`
@@ -420,32 +495,81 @@ fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: 
     settings
 }
 
+/// What reading the settings again found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reread {
+    /// They differ from those in use.
+    Changed,
+    /// They are those in use.
+    Same,
+    /// A file does not read.
+    Failed,
+}
+
+/// Whether the webview hears of the settings, and the use case runs again: when they changed,
+/// or when they read again after a failure, so the webview's error clears.
+const fn tell(now: Reread, failed_before: bool) -> bool {
+    match now {
+        Reread::Changed => true,
+        Reread::Same => failed_before,
+        Reread::Failed => false,
+    }
+}
+
+/// The use case on screen, unless the settings no longer have it.
+fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> Option<String> {
+    case.filter(|c| has(c))
+}
+
 /// Reads the project's settings again after a `.flowmap/*.toml` file changed. True when
-/// they differ from those in use, which are then replaced and the webview told. A file
-/// that does not read keeps the settings in use, and the webview is told why.
+/// the use case on screen should run again (`tell`); the settings are then replaced and the
+/// webview told. A file that does not read keeps the settings in use, and the webview is
+/// told why. Nothing is done when another folder was opened since the batch began.
 fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     let state = app.state::<App>();
-    let fresh = match Project::open(root) {
-        Ok(p) => p,
+    let read = Project::open(root);
+    let open = lock(&state.root);
+    if !same_root(open.as_deref(), root) {
+        return false;
+    }
+    let mut guard = lock(&state.project);
+    let now = match &read {
+        Err(_) => Reread::Failed,
+        Ok(fresh) if guard.as_ref().is_some_and(|p| p.same_settings(fresh)) => Reread::Same,
+        Ok(_) => Reread::Changed,
+    };
+    let failed_before = state.settings_failed.swap(now == Reread::Failed, Ordering::SeqCst);
+    let fresh = match read {
+        Ok(fresh) => fresh,
         Err(e) => {
             let problem = Some(format!("{e}; still using the settings read before"));
             drop(app.emit("flowmap://updated", Updated { tier: 0, millis: 0, problem, diagnostics: None, stale: false }));
             return false;
         }
     };
-    let mut guard = lock(&state.project);
-    if guard.as_ref().is_some_and(|p| p.same_settings(&fresh)) {
+    if !tell(now, failed_before) {
         return false;
     }
-    let last_case = lock(&state.case).clone().filter(|c| fresh.cases.contains_key(c));
-    let opened = Opened { name: fresh.name.clone(), cases: fresh.summaries(), problem: None, last_case };
-    *guard = Some(fresh);
+    if now == Reread::Changed {
+        *guard = Some(fresh);
+    }
+    let Some(p) = guard.as_ref() else {
+        return false;
+    };
+    // A use case removed or renamed by hand is not run again; the webview picks another.
+    let mut case = lock(&state.case);
+    *case = still_shown(case.take(), |c| p.cases.contains_key(c));
+    let opened = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case: case.clone() };
+    drop(case);
     drop(guard);
+    // The system view and the per-key reach join every use case: made again for the new ones.
+    state.forget_caches();
     drop(app.emit("flowmap://project", opened));
+    drop(open);
     true
 }
 
-fn reanalyze(app: &AppHandle, changes: &FileChanges) {
+fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
     let state = app.state::<App>();
     let Some(case) = lock(&state.case).clone() else {
         return;
@@ -461,7 +585,9 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
         }
         Err(e) => Err(e),
     };
-    if state.generation.load(Ordering::SeqCst) != generation {
+    // Another folder opened meanwhile: this run is not about what is on screen.
+    let open = lock(&state.root);
+    if state.generation.load(Ordering::SeqCst) != generation || !same_root(open.as_deref(), root) {
         return;
     }
     let updated = match result {
@@ -480,6 +606,7 @@ fn reanalyze(app: &AppHandle, changes: &FileChanges) {
         Err(e) => Updated { tier: 0, millis: millis(started), problem: Some(e), diagnostics: None, stale: false },
     };
     drop(app.emit("flowmap://updated", updated));
+    drop(open);
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -747,6 +874,71 @@ mod watch_tests {
         assert!(ignored(&ignores, &root.join("src/app/debug.log")));
         assert!(ignored(&ignores, &root.join("src/gen/a.ts")));
         assert!(!ignored(&ignores, &root.join("src/app/a.ts")));
+        drop(std::fs::remove_dir_all(&root));
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::Cache;
+
+    #[test]
+    fn a_value_worked_out_before_a_forget_is_dropped() {
+        let mut c: Cache<u8> = Cache::default();
+        let started = c.get().unwrap_err();
+        c.forget();
+        assert!(!c.put(started, 1));
+        assert_eq!(c.get(), Err(1));
+        assert!(c.put(1, 2));
+        assert_eq!(c.get(), Ok(2));
+        assert_eq!(c.epoch(), 1);
+        c.forget();
+        assert_eq!(c.get(), Err(2));
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_batch_counts_only_for_the_project_open_now() {
+        assert!(same_root(Some(Path::new("/p/a")), Path::new("/p/a")));
+        assert!(!same_root(Some(Path::new("/p/b")), Path::new("/p/a")));
+        assert!(!same_root(None, Path::new("/p/a")));
+    }
+
+    #[test]
+    fn same_settings_after_a_failed_read_are_told_once() {
+        assert!(tell(Reread::Changed, false));
+        assert!(tell(Reread::Changed, true));
+        assert!(!tell(Reread::Same, false));
+        assert!(tell(Reread::Same, true));
+        assert!(!tell(Reread::Failed, false));
+        assert!(!tell(Reread::Failed, true));
+    }
+
+    #[test]
+    fn a_use_case_gone_from_the_settings_is_no_longer_shown() {
+        let cases: BTreeSet<&str> = ["a", "b"].into_iter().collect();
+        assert_eq!(still_shown(Some("a".into()), |c| cases.contains(c)), Some("a".into()));
+        assert_eq!(still_shown(Some("gone".into()), |c| cases.contains(c)), None);
+        assert_eq!(still_shown(None, |c| cases.contains(c)), None);
+    }
+
+    #[test]
+    fn the_settings_folder_is_watched_even_when_gitignored() {
+        let root = std::env::temp_dir().join(format!("flowmap-wanted-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(root.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join(".gitignore"), ".flowmap/\n/out\n").unwrap();
+        let (_, ignores) = folders(&root);
+        assert!(wanted(&ignores, &root, &root.join(".flowmap")));
+        assert!(wanted(&ignores, &root, &root.join(".flowmap/catalog.toml")));
+        assert!(!wanted(&ignores, &root, &root.join("out")));
+        assert!(wanted(&ignores, &root, &root.join("a.ts")));
         drop(std::fs::remove_dir_all(&root));
     }
 }

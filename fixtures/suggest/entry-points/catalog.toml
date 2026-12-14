@@ -6,3 +6,27 @@ function = "registerJob"
 handler = 1
 title = 0
 actor = "Queue"
+
+# A default export, called directly: its function is `default`.
+[[entry_point]]
+form = "call"
+module = "@acme/nightly"
+function = "default"
+handler = 1
+title = 0
+actor = "Queue"
+
+# The job is argument 2; argument 1 runs before it.
+[[entry_point]]
+form = "call"
+module = "@acme/jobs"
+function = "registerAfter"
+handler = 2
+title = 0
+actor = "Queue"
+
+# A DOM event the team names its own actor for.
+[[entry_point]]
+form = "jsx"
+props = "onDoubleClick"
+actor = "Operator"

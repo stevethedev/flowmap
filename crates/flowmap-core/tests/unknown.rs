@@ -1,5 +1,7 @@
 //! Calls that leave the workspace and that no catalog entry covers (design: Teaching Flowmap).
 
+#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::catalog::Catalog;
 use flowmap_core::unknown::{Key, group};
 use flowmap_core::{Entry, Level, Options, Tier, analyze_model};
@@ -28,9 +30,14 @@ fn outside_calls_no_entry_covers_are_listed_with_their_keys() {
     assert_eq!(
         rows,
         [
-            "stage.ts:18 | stage.ts#SummaryStage.handle | openai OpenAI.responses.create, openai OpenAI.responses.*, openai OpenAI.*.*",
-            "stage.ts:19 | stage.ts#SummaryStage.handle | lodash-es kebabCase",
-            "stage.ts:20 | stage.ts#SummaryStage.handle | mime-types lookup",
+            "stage.ts:22 | stage.ts#SummaryStage.handle | openai OpenAI.responses.create, openai OpenAI.responses.*, openai OpenAI.*.*",
+            "stage.ts:23 | stage.ts#SummaryStage.handle | lodash-es kebabCase",
+            "stage.ts:24 | stage.ts#SummaryStage.handle | mime-types lookup",
+            // A method of a named import keeps the export's name; a default import is the module.
+            "stage.ts:26 | stage.ts#SummaryStage.handle | http-sdk client.fetch, http-sdk client.*",
+            "stage.ts:27 | stage.ts#SummaryStage.handle | rest-api get",
+            // A tagged template is a call (Rule 6.9).
+            "stage.ts:28 | stage.ts#SummaryStage.handle | sql-tag sql",
         ],
         "{rows:#?}"
     );
@@ -44,7 +51,7 @@ fn outside_calls_no_entry_covers_are_listed_with_their_keys() {
     // many call sites an entry with it would match.
     let groups = group(&[&model, &model]);
     let openai = groups.iter().find(|g| g.key == key("openai", "OpenAI.responses.create")).unwrap();
-    assert_eq!(openai.sites, ["stage.ts:18"]);
+    assert_eq!(openai.sites, ["stage.ts:22"]);
     assert_eq!(openai.use_cases, 2);
     let counts: Vec<(String, usize)> = openai.keys.iter().map(|(k, n)| (k.function.clone(), *n)).collect();
     assert_eq!(counts, [("OpenAI.responses.create".into(), 1), ("OpenAI.responses.*".into(), 1), ("OpenAI.*.*".into(), 1)]);
@@ -77,8 +84,8 @@ fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
     assert_eq!(
         rows,
         [
-            "exchange openai OpenAI.*.* | stage.ts:18 | stage.ts#SummaryStage.handle",
-            "ignore slugify-lite slugify | stage.ts:21 | stage.ts#SummaryStage.handle",
+            "exchange openai OpenAI.*.* | stage.ts:22 | stage.ts#SummaryStage.handle",
+            "ignore slugify-lite slugify | stage.ts:25 | stage.ts#SummaryStage.handle",
         ],
         "{rows:#?}"
     );
@@ -93,6 +100,52 @@ fn a_call_an_entry_point_names_is_known_not_listed() {
     opts.catalog = Catalog::builtin().with(Catalog::parse(point).unwrap());
     let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let sites: Vec<&str> = model.unknown_calls().iter().map(|u| u.site.as_str()).collect();
-    assert!(!sites.contains(&"stage.ts:19"), "{sites:?}");
-    assert!(sites.contains(&"stage.ts:18"), "{sites:?}");
+    assert!(!sites.contains(&"stage.ts:23"), "{sites:?}");
+    assert!(sites.contains(&"stage.ts:22"), "{sites:?}");
+}
+
+/// The unknown calls of `run` in `src/main.ts` of a project made of `files`, at Tier 1 with the
+/// built-in catalog.
+fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let root = std::env::temp_dir().join(format!("flowmap-unknown-{name}-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    for (path, text) in files {
+        let p = root.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+    }
+    let entry_file = root.join("use-case.json");
+    std::fs::write(&entry_file, r#"{ "entry": "main.ts#run", "actor": "Queue" }"#).unwrap();
+    let entry = Entry::load(&entry_file).unwrap();
+    let opts = Options { catalog: Catalog::builtin(), ..Options::new(Tier::One, Level::Function) };
+    let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
+    let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
+    drop(std::fs::remove_dir_all(&root));
+    rows
+}
+
+#[test]
+fn a_workspace_package_whose_entry_is_missing_is_not_an_outside_call() {
+    let rows = unknown_in(
+        "missing-main",
+        &[
+            ("src/package.json", r#"{ "name": "app" }"#),
+            ("src/packages/llm/package.json", r#"{ "name": "@acme/llm", "main": "./gone/index.js" }"#),
+            ("src/main.ts", "import { send } from \"@acme/llm\";\n\nexport function run(text: string) {\n  return send(text);\n}\n"),
+        ],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_catalog_callback_that_gives_nothing_back_is_covered() {
+    let rows = unknown_in(
+        "callback",
+        &[(
+            "src/main.ts",
+            "import { PrismaClient } from \"@prisma/client\";\n\n\
+             export async function run(prisma: PrismaClient) {\n  await prisma.$transaction(async () => {});\n}\n",
+        )],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
 }

@@ -15,7 +15,7 @@ use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, Started, SuggestedUseCase,
-    editor, job, lock, millis, opened, places, project, run_job, tsc, watch, write_atomic,
+    editor, job, lock, millis, open_watching, places, project, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -34,10 +34,10 @@ use tauri_plugin_updater::UpdaterExt;
 /// The folder named on the command line (`flowmap-app <folder>`), else the project
 /// open last time, if any.
 #[tauri::command]
-pub(crate) fn startup(state: State<'_, App>) -> Option<Opened> {
+pub(crate) fn startup(app: AppHandle, state: State<'_, App>) -> Option<Opened> {
     let root =
         std::env::args_os().nth(1).map(PathBuf::from).or_else(|| state.with_store(Store::last_project).flatten().map(PathBuf::from))?;
-    Some(opened(&state, &root))
+    Some(open_watching(&app, &state, &root))
 }
 
 /// Asks for a folder with the native picker and reads its use cases.
@@ -47,7 +47,7 @@ pub(crate) async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<O
         return Ok(None);
     };
     let root = picked.into_path().map_err(|e| e.to_string())?;
-    Ok(Some(opened(&state, &root)))
+    Ok(Some(open_watching(&app, &state, &root)))
 }
 
 /// Analyzes one use case of the open project and returns its top view. From then on,
@@ -191,7 +191,7 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
         names
     };
     a.model.rename(&names);
-    *lock(&state.system) = None;
+    state.forget_caches();
     *lock(&state.earlier) = None;
     let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     let label = a.model.label_of(&key);
@@ -211,10 +211,8 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let known: std::collections::BTreeMap<String, String> = lock(&state.project)
-        .as_ref()
-        .map(|p| p.cases.iter().map(|(id, c)| (format!("{}|{:?}", c.entry.entry, c.entry.site), id.clone())).collect())
-        .unwrap_or_default();
+    let known: std::collections::BTreeMap<String, String> =
+        lock(&state.project).as_ref().map(|p| p.cases.iter().map(|(id, c)| (c.root_key(), id.clone())).collect()).unwrap_or_default();
     let out = found
         .iter()
         .map(|s| SuggestedUseCase {
@@ -225,7 +223,8 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
             site: s.entry.site.clone(),
             at: s.at.clone(),
             package: s.package.clone(),
-            added: known.get(&format!("{}|{:?}", s.entry.entry, s.entry.site)).cloned(),
+            // Suggestions are written with `source = "."` (`add_use_cases`).
+            added: known.get(&project::root_key(".", &s.entry)).cloned(),
         })
         .collect();
     *lock(&state.suggestions) = found;
@@ -235,7 +234,7 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
 /// Adds suggested use cases to `.flowmap/use-cases.toml` in one write, by id, and opens the
 /// project again with them.
 #[tauri::command]
-pub(crate) fn add_use_cases(state: State<'_, App>, ids: Vec<String>) -> Res<Opened> {
+pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<String>) -> Res<Opened> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     let all = lock(&state.suggestions).clone();
     let mut tables = Vec::new();
@@ -246,7 +245,7 @@ pub(crate) fn add_use_cases(state: State<'_, App>, ids: Vec<String>) -> Res<Open
     let tables: Vec<(&str, &str)> = tables.iter().map(|(id, t)| (*id, t.as_str())).collect();
     project::append_use_cases(&root, &tables).map_err(|e| e.to_string())?;
     *lock(&state.trying) = None;
-    Ok(opened(&state, &root))
+    Ok(open_watching(&app, &state, &root))
 }
 
 /// The project read again after a change to its use cases, the analysis on screen kept.
@@ -256,8 +255,7 @@ fn reread(state: &App) -> Res<Opened> {
     let last_case = lock(&state.case).clone().filter(|c| fresh.cases.contains_key(c));
     let o = Opened { name: fresh.name.clone(), cases: fresh.summaries(), problem: None, last_case };
     *lock(&state.project) = Some(fresh);
-    *lock(&state.system) = None;
-    *lock(&state.across) = None;
+    state.forget_caches();
     Ok(o)
 }
 
@@ -327,7 +325,15 @@ fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     let catalog = lock(&state.project).as_ref().map_or_else(flowmap_core::catalog::Catalog::builtin, |p| p.catalog.clone());
     let name = root.file_name().map_or_else(|| "project".to_owned(), |n| n.to_string_lossy().into_owned());
-    Ok(Job { src: root, tsconfig: None, entry: s.entry.clone(), name, catalog, names: flowmap_core::flow::Names::default() })
+    Ok(Job {
+        src: root,
+        source: ".".into(),
+        tsconfig: None,
+        entry: s.entry.clone(),
+        name,
+        catalog,
+        names: flowmap_core::flow::Names::default(),
+    })
 }
 
 /// A suggestion's diagram before it is added, with `open` boxes open (design: Teaching Flowmap).
@@ -398,23 +404,25 @@ pub(crate) fn stop_ranking(state: State<'_, App>) {
 pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
     state.generation.fetch_add(1, Ordering::SeqCst);
     *lock(&state.case) = None;
-    let cached = lock(&state.system).clone();
-    if let Some(v) = cached {
-        return Ok(Shown { view: v, open: Vec::new() });
-    }
+    let cached = lock(&state.system).get();
+    let started = match cached {
+        Ok(v) => return Ok(Shown { view: v, open: Vec::new() }),
+        Err(epoch) => epoch,
+    };
+    let across = lock(&state.across).epoch();
     let jobs = all_jobs(&state)?;
     let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-    *lock(&state.across) = Some(facts(&models));
+    lock(&state.across).put(across, facts(&models));
     let cases: Vec<_> = models
         .iter()
-        .map(|(id, title, m)| flowmap_core::system::Case {
-            id: id.clone(),
-            title: title.clone(),
-            touches: m.as_ref().map(Model::touches).unwrap_or_default(),
+        .map(|r| flowmap_core::system::Case {
+            id: r.id.clone(),
+            title: r.title.clone(),
+            touches: r.model.as_ref().map(Model::touches).unwrap_or_default(),
         })
         .collect();
     let view = flowmap_core::system::system(&cases);
-    *lock(&state.system) = Some(view.clone());
+    lock(&state.system).put(started, view.clone());
     // Opened before any use case: watch the project, so a change makes the view again.
     if lock(&state.watcher).is_none()
         && let Some(root) = state.root()
@@ -435,7 +443,7 @@ fn all_jobs(state: &App) -> Res<Vec<(String, String, Job)>> {
 
 /// Every use case analyzed at Tier 1, those that read the same folder sharing one parse
 /// (`analyze_many`). One that fails has no model, rather than failing them all.
-fn run_all(jobs: Vec<(String, String, Job)>) -> Vec<(String, String, Option<Model>)> {
+fn run_all(jobs: Vec<(String, String, Job)>) -> Vec<Ran> {
     let mut by_src: std::collections::BTreeMap<&std::path::Path, Vec<(usize, &Job)>> = std::collections::BTreeMap::new();
     for (i, (_, _, j)) in jobs.iter().enumerate() {
         by_src.entry(j.src.as_path()).or_default().push((i, j));
@@ -452,13 +460,22 @@ fn run_all(jobs: Vec<(String, String, Job)>) -> Vec<(String, String, Option<Mode
             }
         }
     }
-    jobs.into_iter().enumerate().map(|(i, (id, title, _))| (id, title, models.remove(&i))).collect()
+    jobs.into_iter().enumerate().map(|(i, (id, title, j))| Ran { id, title, source: j.source, model: models.remove(&i) }).collect()
+}
+
+/// One use case of `run_all`, with no model when it failed.
+struct Ran {
+    id: String,
+    title: String,
+    /// Its source folder, relative to the project.
+    source: String,
+    model: Option<Model>,
 }
 
 /// What each use case that ran says about the catalog, and whether every one ran.
-fn facts(models: &[(String, String, Option<Model>)]) -> Across {
-    let facts = models.iter().filter_map(|(id, _, m)| m.as_ref().map(|m| teach::Facts::of(id, m))).collect();
-    Across { facts, complete: models.iter().all(|(_, _, m)| m.is_some()) }
+fn facts(models: &[Ran]) -> Across {
+    let facts = models.iter().filter_map(|r| r.model.as_ref().map(|m| teach::Facts::of(&r.id, &r.source, m))).collect();
+    Across { facts, complete: models.iter().all(|r| r.model.is_some()) }
 }
 
 /// Calls in the use case on screen that leave the workspace with no catalog entry
@@ -497,14 +514,15 @@ pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<
 
 /// Every use case's facts, run once and kept until a file or the settings change.
 async fn across(state: &App) -> Res<Across> {
-    let cached = lock(&state.across).clone();
-    if let Some(a) = cached {
-        return Ok(a);
-    }
+    let cached = lock(&state.across).get();
+    let started = match cached {
+        Ok(a) => return Ok(a),
+        Err(epoch) => epoch,
+    };
     let jobs = all_jobs(state)?;
     let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
     let a = facts(&models);
-    *lock(&state.across) = Some(a.clone());
+    lock(&state.across).put(started, a.clone());
     Ok(a)
 }
 
@@ -551,10 +569,12 @@ pub(crate) async fn replace_entry(
 /// After Flowmap wrote the catalog: what was kept from the old one goes, the project is read
 /// again, and the use case on screen runs with it.
 async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -> Res<()> {
-    *lock(&state.system) = None;
-    *lock(&state.across) = None;
+    state.forget_caches();
     if crate::reread(&app, root) {
-        tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &FileChanges::default())).await.map_err(|e| e.to_string())?;
+        let root = root.to_path_buf();
+        tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &root, &FileChanges::default()))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -563,24 +583,26 @@ async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -
 /// `open` open, each marked built in or the project's.
 #[tauri::command]
 pub(crate) fn provenance(state: State<'_, App>, target: CodeTarget, open: Vec<String>) -> Res<Vec<Provenance>> {
-    let root = lock(&state.root).clone();
-    let ours = root.map(|r| project::catalog_rows(&r).unwrap_or_default()).unwrap_or_default();
+    let builtins = project::builtin_rows();
     let open: BTreeSet<String> = open.into_iter().collect();
+    let case = lock(&state.case).clone().ok_or("no use case is shown")?;
+    let (actor, catalog) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let c = p.cases.get(&case).ok_or("no such use case")?;
+        let pair = (c.entry.actor.clone(), p.catalog.clone());
+        drop(guard);
+        pair
+    };
     let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
     let t = match &target {
         CodeTarget::Box { id } => teach::Target::Box(id),
         CodeTarget::Line { asker, answerer } => teach::Target::Line { asker, answerer },
     };
-    let hits = teach::provenance(&a.model, &a.tree, &t, &open);
+    let hits = teach::provenance(&a.model, &a.tree, &t, &open, &teach::Own { actor: &actor, catalog: &catalog });
     drop(guard);
-    Ok(hits
-        .into_iter()
-        .map(|hit| {
-            let builtin = !ours.iter().any(|r| r.kind == hit.kind && r.module == hit.module && r.function == hit.function);
-            Provenance { hit, builtin }
-        })
-        .collect())
+    Ok(hits.into_iter().map(|hit| Provenance { builtin: teach::is_builtin(&hit, &builtins), hit }).collect())
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,

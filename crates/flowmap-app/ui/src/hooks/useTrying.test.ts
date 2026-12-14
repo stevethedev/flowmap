@@ -9,22 +9,28 @@ import { useTrying, type TryApi, type Trying } from "./useTrying";
 const before = view({ boxes: [box("a.ts#f")] });
 const tried = (open: string[]): Shown => ({ view: view({ boxes: [box("src/")] }), open });
 
-function setup(): { api: TryApi; show: ReturnType<typeof vi.fn>; hook: RenderHookResult<Trying, unknown> } {
+function setup(initial: View | null = before): {
+  api: TryApi;
+  show: ReturnType<typeof vi.fn>;
+  clear: ReturnType<typeof vi.fn>;
+  hook: RenderHookResult<Trying, unknown>;
+} {
   const api: TryApi = {
     trySuggestion: vi.fn((_id: string, open: readonly string[]) => Promise.resolve(tried([...open]))),
     stopTrying: vi.fn(() => Promise.resolve(null)),
   };
   const show = vi.fn((_v: View, _o: readonly string[]) => Promise.resolve());
+  const clear = vi.fn();
   // As the app does: what is shown becomes the view and the open boxes the hook is given.
   const hook = renderHook(() => {
-    const [on, setOn] = useState<{ view: View; open: readonly string[] }>({ view: before, open: ["."] });
+    const [on, setOn] = useState<{ view: View | null; open: readonly string[] }>({ view: initial, open: ["."] });
     const shown = useCallback(async (v: View, o: readonly string[]): Promise<void> => {
       await show(v, o);
       setOn({ view: v, open: o });
     }, []);
-    return useTrying(api, { view: on.view, open: on.open, show: shown });
+    return useTrying(api, { view: on.view, open: on.open, show: shown, clear });
   });
-  return { api, show, hook };
+  return { api, show, clear, hook };
 }
 
 describe("useTrying", () => {
@@ -69,6 +75,68 @@ describe("useTrying", () => {
       got = await hook.result.current.start("bad");
     });
     expect(got).toBe("entry not found");
+    expect(hook.result.current.tried).toBeNull();
+  });
+
+  it("shows nothing from a try that resolves after Back", async () => {
+    const { api, show, hook } = setup();
+    let resolve: (s: Shown) => void = () => {};
+    vi.mocked(api.trySuggestion).mockReturnValueOnce(new Promise<Shown>((r) => (resolve = r)));
+    let pending: Promise<string | null> = Promise.resolve(null);
+    act(() => {
+      pending = hook.result.current.start("users");
+    });
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    await act(async () => {
+      resolve(tried([]));
+      await pending;
+    });
+    expect(show).not.toHaveBeenCalled();
+    expect(hook.result.current.tried).toBeNull();
+  });
+
+  it("ignores an older try that resolves after a newer one", async () => {
+    const { api, show, hook } = setup();
+    let resolve: (s: Shown) => void = () => {};
+    vi.mocked(api.trySuggestion).mockReturnValueOnce(new Promise<Shown>((r) => (resolve = r)));
+    let older: Promise<string | null> = Promise.resolve(null);
+    act(() => {
+      older = hook.result.current.start("users");
+    });
+    await act(async () => {
+      await hook.result.current.start("orders");
+    });
+    await act(async () => {
+      resolve(tried(["stale/"]));
+      await older;
+    });
+    expect(show).toHaveBeenCalledOnce();
+    expect(hook.result.current.tried).toBe("orders");
+  });
+
+  it("clears the canvas on Back when nothing was shown before", async () => {
+    const { show, clear, hook } = setup(null);
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    expect(clear).toHaveBeenCalledOnce();
+    expect(show).toHaveBeenCalledOnce();
+  });
+
+  it("lets the backend's copy go when the try is dropped", async () => {
+    const { api, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    act(() => {
+      hook.result.current.drop();
+    });
+    expect(api.stopTrying).toHaveBeenCalled();
     expect(hook.result.current.tried).toBeNull();
   });
 });
