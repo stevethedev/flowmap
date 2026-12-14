@@ -7,8 +7,10 @@ import { Outline } from "./components/Outline";
 import { CatalogPanel } from "./components/panels/CatalogPanel";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
+import { StartPanel } from "./components/panels/StartPanel";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
 import { TeachPanel } from "./components/panels/TeachPanel";
+import { UseCasePanel } from "./components/panels/UseCasePanel";
 import type { ExportFormat } from "./components/ExportMenu";
 import { SidePanel } from "./components/SidePanel";
 import { StatusStrip, type Status } from "./components/StatusStrip";
@@ -30,13 +32,34 @@ import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
+import { actorChoices, afterRemoving } from "./model/start";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
-import type { BoxKind, CatalogList, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
+import type {
+  BoxKind,
+  CatalogList,
+  CatalogRow,
+  Diagnostics,
+  Draft,
+  Hit,
+  Opened,
+  StartFrom,
+  SuggestedUseCase,
+  Updated,
+  UpdateSettings,
+  View,
+} from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase";
+
+/** A use case being started here: where from, and what Rust read for it (design: Teaching Flowmap). */
+interface Starting {
+  readonly from: StartFrom;
+  readonly draft: Draft | null;
+  readonly problem: string | null;
+}
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
@@ -451,6 +474,70 @@ function Workspace(): React.JSX.Element {
     },
     [readCatalog, say],
   );
+  // Starting a use case here: from a function's box (a search hit reveals one) or a function an
+  // unknown call is handed. Not from a preview, whose analysis is not the one on screen.
+  const [starting, setStarting] = useState<Starting | null>(null);
+  const canStartHere = view !== null && !inSystem && !teach.previewing && trying.tried === null;
+  const startHere = useCallback(
+    async (from: StartFrom): Promise<void> => {
+      setStarting({ from, draft: null, problem: null });
+      openPanel("start");
+      const mine = (s: Starting | null): s is Starting => s?.from === from;
+      try {
+        const draft = await backend.draftUseCase(from);
+        setStarting((s) => (mine(s) ? { ...s, draft } : s));
+      } catch (e) {
+        setStarting((s) => (mine(s) ? { ...s, problem: String(e) } : s));
+      }
+    },
+    [openPanel],
+  );
+  const addStarted = useCallback(
+    async (from: StartFrom, title: string, actor: string): Promise<string | null> => {
+      try {
+        const r = await backend.startUseCase(from, title, actor);
+        setProject(r.opened);
+        setStarting(null);
+        setPanel("inspector");
+        say(`Added ${title} to .flowmap/use-cases.toml`);
+        void runCase(r.id);
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [runCase, say],
+  );
+  const renameCase = useCallback(
+    async (title: string): Promise<string | null> => {
+      try {
+        setProject(await backend.renameUseCase(useCase, title));
+        say(`Renamed to ${title}`);
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [useCase, say],
+  );
+  const removeCase = useCallback(async (): Promise<string | null> => {
+    try {
+      const p = await backend.removeUseCase(useCase);
+      setProject(p);
+      setPanel("inspector");
+      say("Removed from .flowmap/use-cases.toml");
+      const next = afterRemoving(p.cases, useCase);
+      if (next === null) {
+        setUseCase("");
+        setView(null);
+      } else void runCase(next);
+      return null;
+    } catch (e) {
+      return String(e);
+    }
+  }, [useCase, runCase, say]);
+  const shownCase = project?.cases.find((c) => c.id === useCase);
+
   // Diagnostics is on screen only while the side panel is: the toolbar's pressed state says so.
   const diagnosticsShown = panel === "diagnostics" && side.panel.shown;
 
@@ -476,6 +563,9 @@ function Workspace(): React.JSX.Element {
         onFindUseCases={() => void findUseCases()}
         onCatalog={showCatalog}
         onOpenFolder={openFolder}
+        onUseCase={() => {
+          openPanel("usecase");
+        }}
         updates={updateItems}
       />
       <main>
@@ -559,8 +649,23 @@ function Workspace(): React.JSX.Element {
                   teach.start(c);
                   openPanel("teach");
                 }}
+                onStart={(f) => void startHere(f)}
                 onClose={backToInspector}
               />
+            ) : panel === "start" && starting ? (
+              <StartPanel
+                key={JSON.stringify(starting.from)}
+                draft={starting.draft}
+                problem={starting.problem}
+                actors={actorChoices(view)}
+                onStart={(title, actor) => addStarted(starting.from, title, actor)}
+                onClose={() => {
+                  setStarting(null);
+                  setPanel("inspector");
+                }}
+              />
+            ) : panel === "usecase" && shownCase ? (
+              <UseCasePanel key={shownCase.id} summary={shownCase} onRename={renameCase} onRemove={removeCase} onClose={backToInspector} />
             ) : panel === "teach" && teach.teaching ? (
               <TeachPanel
                 key={`${teach.teaching.site} ${teach.teaching.callee} ${teach.editing ? "edit" : "teach"}`}
@@ -596,7 +701,13 @@ function Workspace(): React.JSX.Element {
                 }}
               />
             ) : view ? (
-              <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
+              <Inspector
+                view={view}
+                sel={sel}
+                boxOf={boxOf}
+                onSelect={setSel}
+                onStart={canStartHere ? (id): void => void startHere({ kind: "box", id }) : undefined}
+              />
             ) : (
               <aside />
             )}

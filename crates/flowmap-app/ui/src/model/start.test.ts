@@ -1,0 +1,61 @@
+import { describe, expect, it } from "vitest";
+import type { UnknownCall } from "../types";
+import { actorChoices, afterRemoving, canStart, startProblem, startsOf } from "./start";
+import { box, view } from "./test-data";
+
+const call = (starts: UnknownCall["starts"]): UnknownCall => ({
+  site: "worker.ts:7",
+  box_id: "worker.ts#main",
+  keys: [{ module: "bullish", function: "process" }],
+  callee: "queue.process",
+  args: ['"digest"', "async (job) => { … }"],
+  starts,
+});
+
+describe("where a use case can start", () => {
+  it("is a function's box, not a file or an actor", () => {
+    expect(canStart(box("a.ts#f"))).toBe(true);
+    expect(canStart(box("a.ts", { kind: "file" }))).toBe(false);
+    expect(canStart(box("actor:User", { kind: "actor" }))).toBe(false);
+    expect(canStart(undefined)).toBe(false);
+  });
+
+  it("is each function an unknown call is handed, by its argument", () => {
+    expect(startsOf(call([]))).toEqual([]);
+    expect(startsOf(call([{ arg: 1, entry: "worker.ts#main", site: "worker.ts:digest" }]))).toEqual([
+      { from: { kind: "call", site: "worker.ts:7", arg: 1 }, label: "Start here" },
+    ]);
+    const two = startsOf(
+      call([
+        { arg: 0, entry: "worker.ts#main", site: "worker.ts:7" },
+        { arg: 1, entry: "worker.ts#done", site: null },
+      ]),
+    );
+    expect(two.map((s) => s.label)).toEqual(["Start from argument 1", "Start from argument 2"]);
+  });
+});
+
+describe("starting one", () => {
+  it("offers the view's actors and the usual starters, once each", () => {
+    const v = view({
+      boxes: [box("actor:Queue", { kind: "actor", label: "Queue" }), box("actor:OpenAI", { kind: "actor", label: "OpenAI" })],
+    });
+    expect(actorChoices(v)).toEqual(["Client", "Host", "OpenAI", "Queue", "Scheduler", "User"]);
+  });
+
+  it("asks for a title and a one-word actor", () => {
+    expect(startProblem(" ", "Queue")).toBe("Give it a title.");
+    expect(startProblem("digest", "")).toBe("Name who starts it, in one word: Queue, Client.");
+    expect(startProblem("digest", "Job queue")).toBe("Name who starts it, in one word: Queue, Client.");
+    expect(startProblem("digest", "Queue")).toBeNull();
+  });
+});
+
+describe("afterRemoving", () => {
+  it("keeps the use case on screen, or moves to the first left, or none", () => {
+    const cases = [{ id: "a" }, { id: "b" }];
+    expect(afterRemoving(cases, "b")).toBe("b");
+    expect(afterRemoving(cases, "gone")).toBe("a");
+    expect(afterRemoving([], "gone")).toBeNull();
+  });
+});

@@ -8,6 +8,7 @@ mod commands;
 mod editor;
 mod find;
 mod project;
+mod start;
 mod store;
 mod teach;
 mod updates;
@@ -494,6 +495,13 @@ struct Renamed {
     label: Option<String>,
 }
 
+/// A use case just started (design: Teaching Flowmap): its id, and the project as it reads now.
+#[derive(Serialize, ts_rs::TS)]
+struct Started {
+    id: String,
+    opened: Opened,
+}
+
 /// Writes through a temporary file beside `path` and a rename, so a symlink at `path`
 /// is replaced, never written through (design: Security).
 pub(crate) fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
@@ -595,6 +603,10 @@ pub fn run() -> tauri::Result<()> {
             commands::rename,
             commands::suggest_use_cases,
             commands::add_use_cases,
+            commands::draft_use_case,
+            commands::start_use_case,
+            commands::rename_use_case,
+            commands::remove_use_case,
             commands::try_suggestion,
             commands::stop_trying,
             commands::rank_suggestions,
@@ -651,6 +663,7 @@ mod bindings {
             flowmap_core::compare::ExchangeChange::decl(&cfg),
             flowmap_core::compare::Comparison::decl(&cfg),
             flowmap_core::unknown::Key::decl(&cfg),
+            flowmap_core::unknown::Start::decl(&cfg),
             flowmap_core::unknown::UnknownCall::decl(&cfg),
             flowmap_core::catalog::Teach::decl(&cfg),
             teach::Preview::decl(&cfg),
@@ -669,6 +682,9 @@ mod bindings {
             Analyzed::decl(&cfg),
             Shown::decl(&cfg),
             Renamed::decl(&cfg),
+            start::StartFrom::decl(&cfg),
+            start::Draft::decl(&cfg),
+            Started::decl(&cfg),
             SuggestedUseCase::decl(&cfg),
             find::Rank::decl(&cfg),
             Ranked::decl(&cfg),

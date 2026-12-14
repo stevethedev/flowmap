@@ -119,6 +119,18 @@ describe("TopBar's use-case picker", () => {
   });
 });
 
+describe("TopBar's use-case options", () => {
+  it("opens the use case's rename and remove, but not for the system view", async () => {
+    const onUseCase = vi.fn<() => void>();
+    renderBar({ onUseCase });
+    await userEvent.click(screen.getByRole("button", { name: "Rename or remove this use case" }));
+    expect(onUseCase).toHaveBeenCalledOnce();
+    cleanup();
+    renderBar({ onUseCase, useCase: SYSTEM_CASE });
+    expect(screen.queryByRole("button", { name: "Rename or remove this use case" })).toBeNull();
+  });
+});
+
 describe("TopBar's other controls", () => {
   it("opens a folder or finds use cases from the project's menu", async () => {
     const onOpenFolder = vi.fn<() => void>();

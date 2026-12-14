@@ -10,6 +10,7 @@ const call: UnknownCall = {
   keys: [openai, { module: "openai", function: "OpenAI.responses.*" }, { module: "openai", function: "OpenAI.*.*" }],
   callee: "this.#client.responses.create",
   args: ["{ input: job.title }"],
+  starts: [],
 };
 
 const preview = (over: Partial<Preview> = {}): Preview => ({

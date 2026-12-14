@@ -263,6 +263,7 @@ mod tests {
             keys: flowmap_core::unknown::widen("openai", function),
             callee: String::new(),
             args: Vec::new(),
+            starts: Vec::new(),
         };
         let facts = |id: &str, unknown: Vec<UnknownCall>| Facts { id: id.into(), unknown, hits: Vec::new() };
         let cases = vec![

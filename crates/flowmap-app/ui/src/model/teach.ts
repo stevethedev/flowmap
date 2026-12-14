@@ -46,7 +46,7 @@ export function whoLabel(effect: Effect | null): string {
 }
 
 /** One word, as the trace holds actors: letters, digits and `_`. */
-const ONE_WORD = /^[\p{L}\p{N}_]+$/u;
+export const ONE_WORD = /^[\p{L}\p{N}_]+$/u;
 
 /** The entry the form describes, or what is still missing. */
 export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | { problem: string } {

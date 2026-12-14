@@ -53,6 +53,9 @@ impl Suggestion {
             q(&self.entry.entry),
             q(&self.entry.actor)
         );
+        if let Some(event) = &self.entry.event {
+            writeln!(out, "event = {}", q(event))?;
+        }
         if let Some(site) = &self.entry.site {
             writeln!(out, "site = {}", q(site))?;
         }
@@ -216,7 +219,8 @@ fn stage(f: &workspace::File<'_>, name: &str, def: &FnDef<'_>) -> Option<Suggest
 }
 
 /// `create-enrichment-review` from `CreateEnrichmentReview`, `SUBMIT_ROUTE` or `/users/:id`.
-fn slug(s: &str) -> String {
+#[must_use]
+pub fn slug(s: &str) -> String {
     let mut out = String::new();
     let mut prev_lower = false;
     for c in s.chars() {

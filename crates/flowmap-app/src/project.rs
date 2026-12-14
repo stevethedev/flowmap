@@ -143,6 +143,41 @@ pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(
 }
 
 /// The project root, canonical, with a plain `.flowmap/` folder in it, made if missing.
+/// Gives use case `id` a new title in `use-cases.toml`; the rest keeps its comments and order.
+pub(crate) fn rename_use_case(root: &Path, id: &str, title: &str) -> Result<(), ProjectError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(ProjectError::Config("a use case needs a title".into()));
+    }
+    edit_use_cases(root, id, |doc| {
+        if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_mut) {
+            t.insert("title", toml_edit::value(title));
+        }
+    })
+}
+
+/// Removes use case `id` from `use-cases.toml`, with the comment written above it.
+pub(crate) fn remove_use_case(root: &Path, id: &str) -> Result<(), ProjectError> {
+    edit_use_cases(root, id, |doc| {
+        doc.remove(id);
+    })
+}
+
+/// Changes `use-cases.toml` where use case `id` is, in one write; nothing when `id` is not there.
+fn edit_use_cases(root: &Path, id: &str, edit: impl FnOnce(&mut toml_edit::DocumentMut)) -> Result<(), ProjectError> {
+    let path = root.join(CONFIG);
+    let gone = || ProjectError::Config(format!("{CONFIG}: no use case `{id}`; look again"));
+    let text = read_config(&path)?.ok_or_else(gone)?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+    if !doc.get(id).is_some_and(toml_edit::Item::is_table) {
+        return Err(gone());
+    }
+    edit(&mut doc);
+    let text = doc.to_string();
+    toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+    crate::write_atomic(&path, &text).map_err(|e| ProjectError::Io(format!("{CONFIG}: {e}")))
+}
+
 fn settings_root(root: &Path) -> Result<PathBuf, ProjectError> {
     let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
     let dir = root.join(".flowmap");
@@ -473,6 +508,30 @@ mod tests {
         append_use_cases(&dir, &[("c", c.as_str()), ("a", a.as_str())]).unwrap_err();
         append_use_cases(&dir, &[("c", c.as_str()), ("c", c.as_str())]).unwrap_err();
         assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), before);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_is_renamed_or_removed_with_the_rest_kept_as_written() {
+        let config = "version = 1\n\n# The save button.\n[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n\n\
+                      # Nightly.\n[digest]\ntitle = \"Digest\"\nsource = \"src\"\nentry = \"jobs.ts#main\"\nactor = \"Queue\"\nsite = \"jobs.ts:digest\"\n";
+        let (dir, _) = project(config);
+        rename_use_case(&dir, "save", "Save the drawing").unwrap();
+        rename_use_case(&dir, "digest", "Nightly \"digest\"").unwrap();
+        let p = Project::open(&dir).unwrap();
+        assert_eq!(p.cases["save"].title.as_deref(), Some("Save the drawing"));
+        assert_eq!(p.cases["digest"].title.as_deref(), Some("Nightly \"digest\""));
+        let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        assert!(text.contains("# The save button.\n[save]") && text.contains("# Nightly.\n[digest]"), "{text}");
+        // A blank title, or a use case not there, changes nothing.
+        rename_use_case(&dir, "save", "  ").unwrap_err();
+        rename_use_case(&dir, "gone", "x").unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), text);
+        remove_use_case(&dir, "save").unwrap();
+        let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        assert!(!text.contains("save") && text.contains("# Nightly.\n[digest]"), "{text}");
+        assert_eq!(Project::open(&dir).unwrap().cases.keys().collect::<Vec<_>>(), ["digest"]);
+        remove_use_case(&dir, "save").unwrap_err();
         drop(std::fs::remove_dir_all(dir));
     }
 

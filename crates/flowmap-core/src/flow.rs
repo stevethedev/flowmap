@@ -2329,7 +2329,7 @@ impl<'a> Run<'_, 'a> {
     /// Lists a call to an outside package that no catalog entry covers, unless the catalog
     /// dismisses it. Globals, workspace modules and methods of the code's own values are not
     /// listed (design: Teaching Flowmap).
-    fn note_unknown(&mut self, frame: &Frame, c: &CallExpression<'_>, receiver: &BTreeSet<D>) {
+    fn note_unknown(&mut self, frame: &Frame, c: &CallExpression<'_>, receiver: &BTreeSet<D>, handed: &[Val]) {
         let callee = &c.callee;
         let typed = || {
             let Expression::StaticMemberExpression(m) = callee else {
@@ -2369,13 +2369,36 @@ impl<'a> Run<'_, 'a> {
         let text = |span: Span| crate::unknown::one_line(file.source(span));
         let args = c.arguments.iter().map(|a| text(a.span())).collect();
         let callee = text(callee.span());
+        let starts = self.starts(frame, c, handed);
         self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
             site,
             box_id: frame.box_id.clone(),
             keys,
             callee,
             args,
+            starts,
         });
+    }
+
+    /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
+    /// a workspace function is its own entry; one made in the call is this box's, at the site
+    /// the walk would find it by (Rule 6.10): the call's key, else the function's line.
+    fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
+        let key = self.call_key(frame, c);
+        let rel = &self.ws.files.at(frame.file).rel;
+        handed
+            .iter()
+            .enumerate()
+            .filter_map(|(arg, v)| match v {
+                Val::Func(file, name) => Some(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
+                Val::Closure(i) => {
+                    let cl = self.closures.at(*i);
+                    let site = key.as_ref().map_or_else(|| self.line_of(cl.file, cl.def.span_start()), |k| format!("{rel}:{k}"));
+                    Some(crate::unknown::Start { arg, entry: cl.box_id.clone(), site: Some(site) })
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -3390,8 +3413,8 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
         }
-        self.note_unknown(frame, c, &receiver);
         let args = self.eval_args(frame, &c.arguments);
+        self.note_unknown(frame, c, &receiver, &args);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));

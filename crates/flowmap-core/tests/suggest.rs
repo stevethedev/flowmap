@@ -77,4 +77,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     for s in &found {
         analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
     }
+    // Added, a DOM event keeps its event: without it the User would not be clicking.
+    let click = found.iter().find(|s| s.id == "toolbar-export-drawing-click").unwrap();
+    assert!(click.to_toml(".").unwrap().contains("\nevent = \"Click\"\n"), "{}", click.to_toml(".").unwrap());
 }

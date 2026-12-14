@@ -93,19 +93,42 @@ describe("DiagnosticsPanel", () => {
     keys: [{ module: "openai", function: fn }],
     callee: "client.go",
     args: [],
+    starts: [],
   });
 
   it("lists the calls Flowmap cannot see into, each with a way to teach it", async () => {
     const onTeach = vi.fn();
     const unknown = [call("a.ts:3", "OpenAI.responses.create"), call("a.ts:9", "OpenAI.files.list")];
-    render(<DiagnosticsPanel diag={diag} view={null} stale={null} unknown={unknown} onTeach={onTeach} onClose={() => {}} />);
+    render(
+      <DiagnosticsPanel diag={diag} view={null} stale={null} unknown={unknown} onTeach={onTeach} onStart={() => {}} onClose={() => {}} />,
+    );
     expect(screen.getByRole("heading", { name: "Calls Flowmap cannot see into 2" })).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: "Teach openai OpenAI.files.list" }));
     expect(onTeach).toHaveBeenCalledWith(unknown[1]);
   });
 
+  it("offers to start a use case from a function a call is handed", async () => {
+    const onStart = vi.fn();
+    const job = { ...call("w.ts:7", "Queue.process"), args: ['"digest"', "async (job) => {…}"] };
+    const handed = { ...job, starts: [{ arg: 1, entry: "w.ts#main", site: "w.ts:digest" }] };
+    render(
+      <DiagnosticsPanel
+        diag={diag}
+        view={null}
+        stale={null}
+        unknown={[handed, call("a.ts:3", "x")]}
+        onTeach={() => {}}
+        onStart={onStart}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getAllByRole("button", { name: /^Start/ })).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Start here: openai Queue.process" }));
+    expect(onStart).toHaveBeenCalledWith({ kind: "call", site: "w.ts:7", arg: 1 });
+  });
+
   it("says when there are none", () => {
-    render(<DiagnosticsPanel diag={diag} view={null} stale={null} unknown={[]} onTeach={() => {}} onClose={() => {}} />);
+    render(<DiagnosticsPanel diag={diag} view={null} stale={null} unknown={[]} onTeach={() => {}} onStart={() => {}} onClose={() => {}} />);
     expect(screen.getByRole("heading", { name: "Calls Flowmap cannot see into 0" })).toBeTruthy();
     expect(screen.getByText("None: every call out of the workspace is in the catalog.")).toBeTruthy();
   });

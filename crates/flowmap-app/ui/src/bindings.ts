@@ -71,6 +71,20 @@ inside: Array<string>, };
 
 export type Key = { module: string, function: string, };
 
+export type Start = { 
+/**
+ * Which argument, by index into the call's `args`.
+ */
+arg: number, 
+/**
+ * `file#function`: the function itself, or for one made in the call, the box making it.
+ */
+entry: string, 
+/**
+ * `file:KEY` or `file:line`; none for a function of its own.
+ */
+site: string | null, };
+
 export type UnknownCall = { 
 /**
  * `rel:line` of the call.
@@ -91,7 +105,11 @@ callee: string,
 /**
  * Each argument as written, in order; an entry's `payload` is an index into these.
  */
-args: Array<string>, };
+args: Array<string>, 
+/**
+ * The functions it is handed, each as a use case could start from it.
+ */
+starts: Array<Start>, };
 
 export type Teach = { "kind": "sink", module: string, function: string, payload: number, actor: string | null, target_arg: number | null, } | { "kind": "exchange", module: string, function: string, actor: string, } | { "kind": "callback", module: string, function: string, } | { "kind": "fluent", module: string, function: string, } | { "kind": "ignore", module: string, function: string, } | { "kind": "entry_point", module: string, function: string, handler: number, title: number | null, actor: string, };
 
@@ -207,6 +225,16 @@ diagnostics: Diagnostics, };
 export type Shown = { open: Array<string>, view: View, };
 
 export type Renamed = { shown: Shown, label: string | null, };
+
+export type StartFrom = { "kind": "box", id: string, } | { "kind": "call", site: string, arg: number, };
+
+export type Draft = { entry: string, site: string | null, 
+/**
+ * The function's name, or the call's and its key: what the person sees first.
+ */
+title: string, };
+
+export type Started = { id: string, opened: Opened, };
 
 export type SuggestedUseCase = { id: string, title: string, entry: string, actor: string, site: string | null, 
 /**

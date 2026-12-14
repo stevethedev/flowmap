@@ -75,6 +75,7 @@ export function callOf(row: CatalogRow): UnknownCall {
     keys: [{ module: row.module, function: row.function }],
     callee: `${row.module} ${row.function}`,
     args: Array.from({ length: Math.max(ARGS, sent) }, (_, i) => `argument ${String(i + 1)}`),
+    starts: [],
   };
 }
 

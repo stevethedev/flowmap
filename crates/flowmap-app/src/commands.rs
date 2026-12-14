@@ -9,12 +9,13 @@
 
 use crate::Across;
 use crate::find;
+use crate::start::{self, Draft, StartFrom};
 use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, SuggestedUseCase, editor, job,
-    lock, millis, opened, places, project, run_job, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, Started, SuggestedUseCase,
+    editor, job, lock, millis, opened, places, project, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -246,6 +247,79 @@ pub(crate) fn add_use_cases(state: State<'_, App>, ids: Vec<String>) -> Res<Open
     project::append_use_cases(&root, &tables).map_err(|e| e.to_string())?;
     *lock(&state.trying) = None;
     Ok(opened(&state, &root))
+}
+
+/// The project read again after a change to its use cases, the analysis on screen kept.
+fn reread(state: &App) -> Res<Opened> {
+    let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
+    let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
+    let last_case = lock(&state.case).clone().filter(|c| fresh.cases.contains_key(c));
+    let o = Opened { name: fresh.name.clone(), cases: fresh.summaries(), problem: None, last_case };
+    *lock(&state.project) = Some(fresh);
+    *lock(&state.system) = None;
+    *lock(&state.across) = None;
+    Ok(o)
+}
+
+/// The use case that would start at a function's box or at a function an unknown call is
+/// handed, in the analysis on screen (design: Teaching Flowmap).
+#[tauri::command]
+pub(crate) fn draft_use_case(state: State<'_, App>, from: StartFrom) -> Res<Draft> {
+    let guard = lock(&state.analysis);
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    let d = start::draft(&a.model, &a.tree, &from);
+    drop(guard);
+    d
+}
+
+/// Adds the use case that starts at `from`, beside the one on screen (same folder and
+/// tsconfig), titled `title` and started by `actor`. Rust reads the entry again from the
+/// analysis; the webview sends no path.
+#[tauri::command]
+pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: String, actor: String) -> Res<Started> {
+    let (title, actor) = (title.trim(), actor.trim());
+    if title.is_empty() {
+        return Err("a use case needs a title".into());
+    }
+    if actor.is_empty() || !actor.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return Err(format!("actor `{actor}` must be one word"));
+    }
+    let draft = {
+        let guard = lock(&state.analysis);
+        let a = guard.as_ref().ok_or("nothing is analyzed")?;
+        let d = start::draft(&a.model, &a.tree, &from)?;
+        drop(guard);
+        d
+    };
+    let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
+    let (root, id, table) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let like = p.cases.get(&case).ok_or("no such use case")?;
+        let id = start::id_for(title, |id| p.cases.contains_key(id));
+        let table = start::table(&id, title, actor, like, &draft).map_err(|e| e.to_string())?;
+        let root = p.root.clone();
+        drop(guard);
+        (root, id, table)
+    };
+    project::append_use_cases(&root, &[(id.as_str(), table.as_str())]).map_err(|e| e.to_string())?;
+    Ok(Started { id, opened: reread(&state)? })
+}
+
+/// Gives a use case a new title; its id, and the views saved under it, stay.
+#[tauri::command]
+pub(crate) fn rename_use_case(state: State<'_, App>, id: String, title: String) -> Res<Opened> {
+    let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
+    project::rename_use_case(&root, &id, &title).map_err(|e| e.to_string())?;
+    reread(&state)
+}
+
+/// Takes a use case out of `.flowmap/use-cases.toml`.
+#[tauri::command]
+pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
+    let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
+    project::remove_use_case(&root, &id).map_err(|e| e.to_string())?;
+    reread(&state)
 }
 
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
