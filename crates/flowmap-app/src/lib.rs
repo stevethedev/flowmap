@@ -53,9 +53,9 @@ struct App {
     /// The use cases suggested for it last, by id.
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The system view, until a file in the project or its use cases change.
-    system: Mutex<Option<View>>,
+    system: Mutex<Cache<View>>,
     /// Each use case's unknown calls, by id, kept as the system view is (design: Teaching Flowmap).
-    across: Mutex<Option<UnknownLists>>,
+    across: Mutex<Cache<UnknownLists>>,
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
@@ -83,18 +83,66 @@ impl App {
         lock(&self.store).as_ref().and_then(|s| f(s).ok())
     }
 
+    /// Drops the system view and the unknown calls across use cases: a file, the settings or a
+    /// name changed, so work already under way stores nothing either.
+    fn forget_caches(&self) {
+        lock(&self.system).forget();
+        lock(&self.across).forget();
+    }
+
     fn root(&self) -> Option<String> {
         let p = lock(&self.project);
         p.as_ref().map(|p| p.root.to_string_lossy().into_owned())
     }
 }
 
-/// Each use case's id and its unknown calls (design: Teaching Flowmap).
-type UnknownLists = Vec<(String, Vec<flowmap_core::unknown::UnknownCall>)>;
+/// A value worked out from the project, kept until something changes it. Its epoch goes up with
+/// every `forget`, so a value whose work started before a forget is dropped, not kept stale.
+struct Cache<T> {
+    epoch: u64,
+    value: Option<T>,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self { epoch: 0, value: None }
+    }
+}
+
+impl<T: Clone> Cache<T> {
+    /// The value kept, or the epoch to `put` the one worked out now with.
+    fn get(&self) -> Result<T, u64> {
+        self.value.clone().ok_or(self.epoch)
+    }
+
+    /// The epoch now, for work that starts before reading the value.
+    const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Keeps `value` if nothing was forgotten since `epoch`; whether it was kept.
+    fn put(&mut self, epoch: u64, value: T) -> bool {
+        let current = epoch == self.epoch;
+        if current {
+            self.value = Some(value);
+        }
+        current
+    }
+
+    fn forget(&mut self) {
+        self.value = None;
+        self.epoch += 1;
+    }
+}
+
+/// Each use case's unknown calls (design: Teaching Flowmap).
+type UnknownLists = Vec<teach::CaseCalls>;
 
 /// What one analysis needs, read from the project.
 struct Job {
     src: PathBuf,
+    /// `src` as the use case names it, relative to the project.
+    source: String,
     tsconfig: Option<PathBuf>,
     entry: flowmap_core::Entry,
     name: String,
@@ -143,8 +191,7 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *lock(&state.analysis) = None;
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
-    *lock(&state.system) = None;
-    *lock(&state.across) = None;
+    state.forget_caches();
     *lock(&state.earlier) = None;
     match Project::open(root) {
         Ok(p) => {
@@ -179,6 +226,7 @@ fn job(state: &App, case: &str) -> Res<Job> {
     let name = src.file_name().map_or_else(|| p.name.clone(), |n| n.to_string_lossy().into_owned());
     let job = Job {
         src,
+        source: c.source.clone(),
         tsconfig,
         entry: c.entry.clone(),
         name,
@@ -298,8 +346,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             let reread = settings && reread(&app, &root);
             if !changes.is_empty() || reread {
                 // Any change can change any use case: the system view is made again.
-                *lock(&app.state::<App>().system) = None;
-                *lock(&app.state::<App>().across) = None;
+                app.state::<App>().forget_caches();
                 reanalyze(&app, &changes);
             }
         }
@@ -688,5 +735,24 @@ mod watch_tests {
         assert!(ignored(&ignores, &root.join("src/gen/a.ts")));
         assert!(!ignored(&ignores, &root.join("src/app/a.ts")));
         drop(std::fs::remove_dir_all(&root));
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::Cache;
+
+    #[test]
+    fn a_value_worked_out_before_a_forget_is_dropped() {
+        let mut c: Cache<u8> = Cache::default();
+        let started = c.get().unwrap_err();
+        c.forget();
+        assert!(!c.put(started, 1));
+        assert_eq!(c.get(), Err(1));
+        assert!(c.put(1, 2));
+        assert_eq!(c.get(), Ok(2));
+        assert_eq!(c.epoch(), 1);
+        c.forget();
+        assert_eq!(c.get(), Err(2));
     }
 }

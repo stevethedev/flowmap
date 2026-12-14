@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { comparison, view } from "../../model/test-data";
@@ -31,25 +31,39 @@ const preview = (over: Partial<Preview> = {}): Preview => ({
 
 type Fake = ReturnType<typeof vi.fn>;
 
-function setup(over: { onPreview?: (toml: string) => Promise<Preview | string> } = {}): Record<"onPreview" | "onSave" | "onBack", Fake> {
-  const toToml = vi.fn((e: Teach) => Promise.resolve(`[[${e.kind}]]\nfunction = "${e.function}"\n`));
+interface Setup {
+  onPreview?: (toml: string) => Promise<Preview | string>;
+  toToml?: (e: Teach) => Promise<string>;
+}
+
+function setup(over: Setup = {}): Record<"onPreview" | "onSave" | "onBack", Fake> & { rerender: (previewing: boolean) => void } {
+  const toToml = vi.fn(over.toToml ?? ((e: Teach): Promise<string> => Promise.resolve(`[[${e.kind}]]\nfunction = "${e.function}"\n`)));
   const reach = vi.fn((keys: Key[]) => Promise.resolve(keys.map((_, i): Reach => ({ calls: i + 1, files: 1, use_cases: 1 }))));
   const onPreview = vi.fn(over.onPreview ?? ((): Promise<Preview> => Promise.resolve(preview())));
   const onSave = vi.fn(() => Promise.resolve(null));
   const onBack = vi.fn();
-  render(
+  const panel = (previewing: boolean): React.JSX.Element => (
     <TeachPanel
       call={call}
       actors={["Database", "Queue"]}
+      previewing={previewing}
       toToml={toToml}
       reach={reach}
       onPreview={onPreview}
       onSave={onSave}
       onBack={onBack}
       onClose={() => {}}
-    />,
+    />
   );
-  return { onPreview, onSave, onBack };
+  const { rerender } = render(panel(true));
+  return {
+    onPreview,
+    onSave,
+    onBack,
+    rerender: (previewing): void => {
+      rerender(panel(previewing));
+    },
+  };
 }
 
 describe("TeachPanel", () => {
@@ -109,6 +123,7 @@ describe("TeachPanel", () => {
       <TeachPanel
         call={call}
         actors={[]}
+        previewing={false}
         toToml={() => Promise.resolve("")}
         reach={() => Promise.reject(new Error("no project is open"))}
         onPreview={() => Promise.resolve("")}
@@ -119,6 +134,42 @@ describe("TeachPanel", () => {
     );
     expect(await screen.findByText("Calls in other use cases could not be counted.")).toBeTruthy();
     expect(screen.queryByText("Counting calls across use cases…")).toBeNull();
+  });
+
+  it("shows only the TOML made from the choices on screen", async () => {
+    const pending: ((t: string) => void)[] = [];
+    setup({
+      toToml: () =>
+        new Promise<string>((resolve) => {
+          pending.push(resolve);
+        }),
+    });
+    await userEvent.click(screen.getByRole("radio", { name: "Nothing that matters" }));
+    await userEvent.click(screen.getByText("Advanced: TOML"));
+    const text = screen.getByLabelText<HTMLTextAreaElement>("Catalog entry");
+    await act(async () => {
+      pending[0]?.("[[ignore]]\n");
+      await Promise.resolve();
+    });
+    expect(text.value).toBe("[[ignore]]\n");
+    await userEvent.click(screen.getByRole("radio", { name: "Returns the same object, for chaining" }));
+    expect(text.value).toBe("");
+    expect(screen.getByRole("button", { name: "Preview" })).toHaveProperty("disabled", true);
+    await act(async () => {
+      pending[1]?.("[[fluent]]\n");
+      await Promise.resolve();
+    });
+    expect(text.value).toBe("[[fluent]]\n");
+  });
+
+  it("offers Save only while the preview is on the canvas", async () => {
+    const { rerender } = setup();
+    await userEvent.click(screen.getByRole("radio", { name: "Nothing that matters" }));
+    await userEvent.click(screen.getByRole("button", { name: "Preview" }));
+    expect(await screen.findByRole("button", { name: "Save to catalog" })).toBeTruthy();
+    rerender(false);
+    expect(screen.queryByRole("button", { name: "Save to catalog" })).toBeNull();
+    expect(screen.queryByText("Preview, not saved")).toBeNull();
   });
 
   it("shows why a preview failed", async () => {

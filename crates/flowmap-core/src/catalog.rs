@@ -129,9 +129,11 @@ impl Catalog {
             }
             Some(v) => return Err(format!("version must be 1, not {v}")),
         }
-        for x in &c.exchange {
-            if x.actor.is_empty() || !x.actor.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
-                return Err(format!("actor `{}` must be one word", x.actor));
+        // An actor is one word: the trace format reads it as one (`Trace::parse`).
+        let actors = c.exchange.iter().map(|x| x.actor.as_str()).chain(c.sink.iter().filter_map(|s| s.actor.as_deref()));
+        for actor in actors {
+            if actor.is_empty() || !actor.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+                return Err(format!("actor `{actor}` must be one word"));
             }
         }
         Ok(c)
@@ -383,6 +385,7 @@ mod tests {
         Teach::parse("[[fluent]]\nmodule = \"m\"\nfunction = \"A.b\"\n[[fluent]]\nmodule = \"m\"\nfunction = \"A.c\"\n").unwrap_err();
         Teach::parse("[[mutator]]\nmethods = [\"draw\"]\n").unwrap_err();
         Teach::parse("[[exchange]]\nmodule = \"m\"\nfunction = \"f\"\nactor = \"two words\"\n").unwrap_err();
+        Teach::parse("[[sink]]\nmodule=\"m\"\nfunction=\"f\"\npayload=0\nactor=\"two words\"\n").unwrap_err();
         let c = Teach::parse("[[callback]]\nmodule = \"m\"\nfunction = \"A.run\"\n").unwrap();
         assert_eq!(c, Teach::Callback { module: "m".into(), function: "A.run".into() });
     }
@@ -403,6 +406,7 @@ mod tests {
         assert!(c.mutates("push") && !c.mutates("map"));
         assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
         Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n").unwrap_err();
+        Catalog::parse("[[sink]]\nmodule=\"m\"\nfunction=\"f\"\npayload=0\nactor=\"two words\"\n").unwrap_err();
         let more =
             Catalog::parse("[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n")
                 .unwrap();

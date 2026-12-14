@@ -10,6 +10,7 @@ import type { Key, Preview, Reach, Teach, UnknownCall } from "../../types";
 export function TeachPanel({
   call,
   actors,
+  previewing,
   toToml,
   reach,
   onPreview,
@@ -20,6 +21,8 @@ export function TeachPanel({
   call: UnknownCall;
   /** Actors the view names, offered as the one the call reaches. */
   actors: readonly string[];
+  /** Whether a preview is on the canvas; one let go elsewhere (an update, another use case) is not. */
+  previewing: boolean;
   toToml: (entry: Teach) => Promise<string>;
   reach: (keys: Key[]) => Promise<Reach[]>;
   /** Shows the entry's effect on the canvas; a preview, or why there is none. */
@@ -33,7 +36,8 @@ export function TeachPanel({
   const [form, setForm] = useState<TeachForm>(() => emptyForm(call));
   // Not yet counted (undefined), or could not be (null).
   const [reaches, setReaches] = useState<readonly Reach[] | null | undefined>(undefined);
-  const [generated, setGenerated] = useState("");
+  // The TOML for an entry, kept with the entry it was made from.
+  const [generated, setGenerated] = useState<{ entry: Teach; text: string } | null>(null);
   const [edited, setEdited] = useState<string | null>(null);
   const [shown, setShown] = useState<{ toml: string; preview: Preview } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -41,7 +45,7 @@ export function TeachPanel({
 
   const made = useMemo(() => entryOf(form, call), [form, call]);
   const choice = EFFECTS.find((e) => e.id === form.effect);
-  const toml = edited ?? ("entry" in made ? generated : "");
+  const toml = edited ?? ("entry" in made && generated?.entry === made.entry ? generated.text : "");
 
   useEffect(() => {
     let live = true;
@@ -60,10 +64,11 @@ export function TeachPanel({
 
   useEffect(() => {
     if (!("entry" in made)) return;
+    const { entry } = made;
     let live = true;
-    toToml(made.entry).then(
-      (t) => {
-        if (live) setGenerated(t);
+    toToml(entry).then(
+      (text) => {
+        if (live) setGenerated({ entry, text });
       },
       (e: unknown) => {
         if (live) setError(String(e));
@@ -109,7 +114,7 @@ export function TeachPanel({
     }
   };
 
-  const current = shown && shown.toml === toml ? shown.preview : null;
+  const current = previewing && shown && shown.toml === toml ? shown.preview : null;
   const blocked = saveBlock(current);
   const problem = edited === null && "problem" in made ? made.problem : null;
 

@@ -34,12 +34,15 @@ function api(over: Partial<TeachApi> = {}): TeachApi {
 
 function setup(a: TeachApi): {
   show: ReturnType<typeof vi.fn>;
-  hook: RenderHookResult<Teaching, { v: View; scope: string }>;
+  hook: RenderHookResult<Teaching, { v: View | null; scope: string }>;
 } {
   const show = vi.fn((_v: View, _o: readonly string[]) => Promise.resolve());
-  const hook = renderHook(({ v, scope }) => useTeaching(a, { view: v, open: ["f"], show, enabled: true, scope }), {
-    initialProps: { v: before, scope: "case-a" },
-  });
+  const hook = renderHook<Teaching, { v: View | null; scope: string }>(
+    ({ v, scope }) => useTeaching(a, { view: v, open: ["f"], show, enabled: true, scope }),
+    {
+      initialProps: { v: before, scope: "case-a" },
+    },
+  );
   return { show, hook };
 }
 
@@ -144,6 +147,88 @@ describe("useTeaching", () => {
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBe(call);
     expect(show).not.toHaveBeenCalled();
+  });
+
+  it("lets go of the call and the preview when the analysis goes away", async () => {
+    const a = api();
+    const { hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    hook.rerender({ v: null, scope: "case-a" });
+    expect(hook.result.current.teaching).toBeNull();
+    expect(hook.result.current.previewing).toBe(false);
+  });
+
+  it("shows only the latest preview when the use case changed while one was pending", async () => {
+    const first = view({ boxes: [box("first")] });
+    const second = view({ boxes: [box("second")] });
+    const pending: ((p: Preview) => void)[] = [];
+    const a = api({
+      previewEntry: vi.fn(
+        () =>
+          new Promise<Preview>((resolve) => {
+            pending.push(resolve);
+          }),
+      ),
+    });
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    hook.rerender({ v: before, scope: "case-b" });
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let two: Promise<Preview | string> = Promise.resolve("");
+    act(() => {
+      two = hook.result.current.preview("[[ignore]]");
+    });
+    await act(async () => {
+      pending[1]?.({ ...preview, view: second });
+      await two;
+      pending[0]?.({ ...preview, view: first });
+      await one;
+    });
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenLastCalledWith(second, ["f"]);
+    expect(hook.result.current.previewing).toBe(true);
+  });
+
+  it("shows nothing when teaching stopped while a preview was pending", async () => {
+    let resolve: (p: Preview) => void = () => {};
+    const a = api({
+      previewEntry: vi.fn(
+        () =>
+          new Promise<Preview>((r) => {
+            resolve = r;
+          }),
+      ),
+    });
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await act(async () => {
+      await hook.result.current.stop();
+    });
+    await act(async () => {
+      resolve(preview);
+      await one;
+    });
+    expect(show).not.toHaveBeenCalled();
+    expect(hook.result.current.previewing).toBe(false);
   });
 
   it("gives back why a preview or a save failed", async () => {

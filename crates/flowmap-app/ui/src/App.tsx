@@ -243,8 +243,11 @@ function Workspace(): React.JSX.Element {
     };
   }, []);
 
-  const toggle = useCallback(
+  /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
+  const toggleBox = useCallback(
     async (id: string, opening: boolean) => {
+      // A preview is a picture of what an entry would do: its boxes do not open.
+      if (teach.previewing) return;
       // In the system view a use case opens as its own diagram.
       if (id.startsWith(CASE_PREFIX)) {
         if (opening) void runCase(id.slice(CASE_PREFIX.length));
@@ -258,7 +261,7 @@ function Workspace(): React.JSX.Element {
         fail(e);
       }
     },
-    [open, show, runCase, fail],
+    [open, show, runCase, fail, teach.previewing],
   );
 
   const pickDatum = useCallback(
@@ -332,8 +335,7 @@ function Workspace(): React.JSX.Element {
       canTrace: !inSystem && !teach.previewing,
       mark: (d) => markOf(trace, d),
       pickDatum,
-      // A preview is a picture of what an entry would do: its boxes do not open.
-      toggle: teach.previewing ? (): void => {} : toggle,
+      toggle: toggleBox,
       madeAt: (d) => at.get(d) ?? null,
       changed,
       rename,
@@ -342,7 +344,7 @@ function Workspace(): React.JSX.Element {
       since: teach.since ?? comparing.since,
       open,
     };
-  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open, teach.previewing, teach.since]);
+  }, [view, trace, inSystem, pickDatum, toggleBox, changed, rename, sel, comparing.since, open, teach.previewing, teach.since]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {
@@ -413,7 +415,7 @@ function Workspace(): React.JSX.Element {
         }}
         sideShown={side.panel.shown}
         onSide={side.toggleShown}
-        canExport={view !== null && !inSystem}
+        canExport={view !== null && !inSystem && !teach.previewing}
         onExport={(f) => void exportAs(f)}
         onFindUseCases={() => void findUseCases()}
         onOpenFolder={openFolder}
@@ -427,13 +429,13 @@ function Workspace(): React.JSX.Element {
           onKeyDown={(e) => {
             if (e.key === "Enter" && sel?.kind === "box" && !keepsItsKeys(e.target)) {
               const b = boxOf.get(sel.id);
-              if (b && b.children > 0) void toggle(b.id, !b.open);
+              if (b && b.children > 0) void toggleBox(b.id, !b.open);
             }
             if (e.key === "Escape") setTrace(null);
           }}
         >
           {view && mode === "outline" ? (
-            <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggle(id, o)} />
+            <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggleBox(id, o)} />
           ) : view ? (
             <Canvas view={view} scope={useCase} placed={placed} routes={routes} onSelect={setSel} onMoveEnd={saveSoon} />
           ) : (
@@ -475,6 +477,7 @@ function Workspace(): React.JSX.Element {
                 key={`${teach.teaching.site} ${teach.teaching.callee}`}
                 call={teach.teaching}
                 actors={actorsOf(view)}
+                previewing={teach.previewing}
                 toToml={(e) => backend.entryToml(e, teach.teaching?.site ?? "")}
                 reach={backend.keyReach}
                 onPreview={async (toml) => {

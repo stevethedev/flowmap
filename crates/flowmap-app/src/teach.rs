@@ -63,19 +63,34 @@ pub(crate) fn preview(job: &Job, teach: &Teach, open: &BTreeSet<String>, origin:
     })
 }
 
-/// For each key, the unknown calls across `cases` (each use case's id and its calls) that an
-/// entry with it would cover, the files they are in, and the use cases that make them.
-pub(crate) fn reach(cases: &[(String, Vec<UnknownCall>)], keys: &[Key]) -> Vec<Reach> {
+/// One use case's unknown calls, with the folder its sites are relative to.
+#[derive(Clone)]
+pub(crate) struct CaseCalls {
+    pub id: String,
+    /// The use case's source folder, relative to the project.
+    pub source: String,
+    pub calls: Vec<UnknownCall>,
+}
+
+/// `site` (`file:line` within `source`) relative to the project, so use cases reading
+/// different folders do not mix their files up, and two reading one file agree on it.
+fn project_site(source: &str, site: &str) -> String {
+    source.split(['/', '\\']).chain(site.split(['/', '\\'])).filter(|p| !p.is_empty() && *p != ".").collect::<Vec<_>>().join("/")
+}
+
+/// For each key, the unknown calls across `cases` that an entry with it would cover, the
+/// files they are in, and the use cases that make them.
+pub(crate) fn reach(cases: &[CaseCalls], keys: &[Key]) -> Vec<Reach> {
     keys.iter()
         .map(|k| {
             let probe = Teach::Ignore { module: k.module.clone(), function: k.function.clone() };
             let mut sites = BTreeSet::new();
             let mut users = BTreeSet::new();
-            for (case, calls) in cases {
-                for u in calls {
+            for case in cases {
+                for u in &case.calls {
                     if u.keys.first().is_some_and(|e| probe.covers(&e.module, &e.function)) {
-                        sites.insert(u.site.clone());
-                        users.insert(case.clone());
+                        sites.insert(project_site(&case.source, &u.site));
+                        users.insert(case.id.as_str());
                     }
                 }
             }
@@ -94,6 +109,7 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
         Job {
             src: dir.join("src"),
+            source: "src".into(),
             tsconfig: None,
             entry: flowmap_core::Entry::load(&dir.join("use-case.json")).unwrap(),
             name: "src".into(),
@@ -136,11 +152,20 @@ mod tests {
             callee: String::new(),
             args: Vec::new(),
         };
+        let case = |id: &str, source: &str, calls| CaseCalls { id: id.into(), source: source.into(), calls };
         let cases = vec![
-            ("a".to_owned(), vec![call("x.ts:1", "OpenAI.responses.create"), call("x.ts:5", "OpenAI.files.list")]),
-            ("b".to_owned(), vec![call("y.ts:2", "OpenAI.responses.create"), call("x.ts:1", "OpenAI.responses.create")]),
+            case("a", ".", vec![call("x.ts:1", "OpenAI.responses.create"), call("x.ts:5", "OpenAI.files.list")]),
+            case("b", ".", vec![call("y.ts:2", "OpenAI.responses.create"), call("x.ts:1", "OpenAI.responses.create")]),
         ];
         let r = reach(&cases, &[key("openai", "OpenAI.responses.create"), key("openai", "OpenAI.*.*")]);
         assert_eq!(r, [Reach { calls: 2, files: 2, use_cases: 2 }, Reach { calls: 3, files: 2, use_cases: 2 }]);
+
+        // The same file name in two source folders is two files.
+        let create = || vec![call("x.ts:1", "OpenAI.responses.create")];
+        let apart = [case("a", "a", create()), case("b", "b", create())];
+        assert_eq!(reach(&apart, &[key("openai", "OpenAI.*.*")]), [Reach { calls: 2, files: 2, use_cases: 2 }]);
+        // One file read from the project root and from its own folder is one call.
+        let same = [case("a", ".", vec![call("pkg/x.ts:1", "OpenAI.responses.create")]), case("b", "./pkg/", create())];
+        assert_eq!(reach(&same, &[key("openai", "OpenAI.*.*")]), [Reach { calls: 1, files: 1, use_cases: 2 }]);
     }
 }
