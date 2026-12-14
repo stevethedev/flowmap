@@ -164,13 +164,33 @@ pub(super) struct Key {
     pub(super) aliases: Vec<u32>,
 }
 
-/// Which of `vals`' data are one datum: for each datum, in order, where it first appears.
-/// `f(a, a)` is `[0, 0]` and `f(b, c)` is `[0, 1]`, so a walk of one is not reused for the
-/// other: its data would pair with two data at once.
-pub(super) fn aliases<'v>(vals: impl Iterator<Item = &'v Val>) -> Vec<u32> {
+/// Which of `vals`' data are one datum, the values functions among them close over too: for
+/// each datum, in order, where it first appears. `f(a, a)` is `[0, 0]` and `f(b, c)` is
+/// `[0, 1]`, so a walk of one is not reused for the other: its data would pair with two data
+/// at once.
+pub(super) fn aliases<'v>(closures: &Closures<'_>, vals: impl Iterator<Item = &'v Val>) -> Vec<u32> {
+    fn collect(closures: &Closures<'_>, v: &Val, depth: usize, out: &mut Vec<D>) {
+        match v {
+            Val::Data(ds) => out.extend(ds),
+            Val::Group(items, ..) => items.iter().for_each(|(_, v)| collect(closures, v, depth, out)),
+            Val::Closure(c) if depth < MAX_SHAPE_DEPTH => {
+                let env = &closures.at(*c).env;
+                let mut names: Vec<&String> = env.keys().collect();
+                names.sort();
+                for v in names.into_iter().filter_map(|n| env.get(n)) {
+                    collect(closures, v, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut data = Vec::new();
+    for v in vals {
+        collect(closures, v, 0, &mut data);
+    }
     let mut first: HashMap<D, u32> = HashMap::new();
     let mut out = Vec::new();
-    for d in vals.flat_map(Val::data) {
+    for d in data {
         #[expect(clippy::cast_possible_truncation, reason = "a call is given far fewer than 2^32 data")]
         let next = first.len() as u32;
         out.push(*first.entry(d).or_insert(next));
@@ -284,7 +304,7 @@ pub(super) fn pair_env(
 
 #[cfg(test)]
 mod tests {
-    use super::{Key, Val, aliases};
+    use super::{Arena, Key, Val, aliases};
 
     fn key(def: (usize, u32), aliases: Vec<u32>) -> Key {
         Key {
@@ -308,9 +328,11 @@ mod tests {
 
     #[test]
     fn aliases_say_which_arguments_are_one_datum() {
+        let closures = Arena::new();
         let (a, b, c) = (Val::one(1), Val::one(2), Val::one(3));
-        assert_eq!(aliases([&a, &a].into_iter()), vec![0, 0]);
-        assert_eq!(aliases([&b, &c].into_iter()), vec![0, 1]);
-        assert_ne!(key((0, 40), aliases([&a, &a].into_iter())).digest(), key((0, 40), aliases([&b, &c].into_iter())).digest());
+        assert_eq!(aliases(&closures, [&a, &a].into_iter()), vec![0, 0]);
+        assert_eq!(aliases(&closures, [&b, &c].into_iter()), vec![0, 1]);
+        let (same, apart) = (aliases(&closures, [&a, &a].into_iter()), aliases(&closures, [&b, &c].into_iter()));
+        assert_ne!(key((0, 40), same).digest(), key((0, 40), apart).digest());
     }
 }

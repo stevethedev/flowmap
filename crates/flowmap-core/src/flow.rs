@@ -391,6 +391,20 @@ struct Exchange {
     line: Option<String>,
 }
 
+/// What makes two exchanges one line (Rule 1.19): asker, answerer, use case, condition, store
+/// datum written, call, catalog function, target, and the call it was made in.
+type LineKey<'x> = (
+    &'x str,
+    &'x str,
+    usize,
+    &'x Option<String>,
+    Option<D>,
+    Option<(usize, u32)>,
+    &'x Option<String>,
+    &'x Option<String>,
+    Option<(usize, u32)>,
+);
+
 /// What a walk records on the run rather than in its frame, kept while a walk that may be
 /// reused runs so a later call like it can be given the same, for its own data (Rule 5.1).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -404,16 +418,19 @@ enum Effect {
     SinkResult(D),
     Called(BTreeSet<D>),
     Update(String, D, BTreeSet<D>),
+    /// A line like the run's exchange `like` (its boxes, call and condition), carrying these.
+    Line(usize, Box<[D]>, Box<[D]>, Option<D>),
 }
 
 impl Effect {
-    fn data(&self) -> impl Iterator<Item = D> + '_ {
+    fn data(&self) -> Box<dyn Iterator<Item = D> + '_> {
         let (one, many): (Option<D>, Option<&BTreeSet<D>>) = match self {
             Self::Bind(d, ..) | Self::Read(_, d) | Self::SinkResult(d) => (Some(*d), None),
             Self::StoreWrite(_, d, ds, _) | Self::Update(_, d, ds) => (Some(*d), Some(ds)),
             Self::Deliver(_, ds) | Self::SinkInputs(ds) | Self::Called(ds) => (None, Some(ds)),
+            Self::Line(_, given, got, written) => return Box::new(given.iter().chain(got.iter()).chain(written).copied()),
         };
-        one.into_iter().chain(many.into_iter().flatten().copied())
+        Box::new(one.into_iter().chain(many.into_iter().flatten().copied()))
     }
 }
 
@@ -515,7 +532,7 @@ struct Run<'w, 'a> {
     journal: Vec<Effect>,
     recording: usize,
     /// The box ids and local names journalled binds use, numbered (`sym`).
-    syms: Vec<String>,
+    syms: Arena<String>,
     sym_of: HashMap<String, u32>,
 }
 
@@ -538,6 +555,17 @@ fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
         Expression::Identifier(id) => Some(id.name.as_str()),
         Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
         _ => None,
+    }
+}
+
+/// Whether `b`, `a` remapped, holds the same data and functions: remapping makes a function
+/// again only when what it closes over moved.
+fn same_val(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Data(x), Val::Data(y)) => x == y,
+        (Val::Group(x, ..), Val::Group(y, ..)) => x.len() == y.len() && x.iter().zip(y).all(|((_, v), (_, w))| same_val(v, w)),
+        (Val::Closure(x), Val::Closure(y)) => x == y,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
 
@@ -669,7 +697,7 @@ fn setup<'w, 'a>(
         idents: summary::Memo::new(),
         journal: Vec::new(),
         recording: 0,
-        syms: Vec::new(),
+        syms: Arena::new(),
         sym_of: HashMap::new(),
     };
     let mut frame = Frame::new(file, entry.entry.clone());
@@ -1099,10 +1127,8 @@ impl<'a> Run<'_, 'a> {
         }
         match e {
             Effect::Bind(d, kind, box_id, local) => {
-                let (b, l) = (self.syms.get(box_id as usize).cloned(), self.syms.get(local as usize).cloned());
-                if let (Some(b), Some(l)) = (b, l) {
-                    self.bind_now(d, kind, &b, &l);
-                }
+                let (b, l) = (self.syms.at(box_id as usize).clone(), self.syms.at(local as usize).clone());
+                self.bind_now(d, kind, &b, &l);
             }
             Effect::Read(box_id, d) => {
                 self.reads.entry(box_id).or_default().insert(d);
@@ -1123,6 +1149,15 @@ impl<'a> Run<'_, 'a> {
             }
             Effect::Called(ds) => self.called.extend(ds),
             Effect::Update(box_id, d, from) => self.updates.entry((box_id, d)).or_default().extend(from),
+            Effect::Line(like, given, got, written) => {
+                let x = Exchange {
+                    given: given.iter().copied().collect(),
+                    got: got.iter().copied().collect(),
+                    written,
+                    ..self.like(like).clone()
+                };
+                self.exchanges.push(x);
+            }
         }
     }
 
@@ -3574,9 +3609,7 @@ impl<'a> Run<'_, 'a> {
         }
         // `constructor(private prismaClient: PrismaClient)`: the argument is written to the
         // field (Rule 1.15).
-        if reuse.is_none()
-            && let Some(class) = t.box_id.split_once('#').and_then(|(_, n)| n.strip_suffix(".constructor"))
-        {
+        if let Some(class) = t.box_id.split_once('#').and_then(|(_, n)| n.strip_suffix(".constructor")) {
             for (i, p) in t.def.params().items.iter().enumerate() {
                 if (p.accessibility.is_some() || p.readonly)
                     && let BindingPattern::BindingIdentifier(id) = &p.pattern
@@ -3634,7 +3667,7 @@ impl<'a> Run<'_, 'a> {
                     born: (born, self.data.len()),
                     needs: cuts.iter().map(|(_, b)| b.clone()).collect(),
                     effects: self.kept_effects(journal, born),
-                    exchanges: self.kept_exchanges(exchanges, born),
+                    exchanges: self.kept_exchanges(exchanges, journal, born),
                 };
                 fresh = Some((key, summary));
             }
@@ -3713,7 +3746,7 @@ impl<'a> Run<'_, 'a> {
         sites.reverse();
         let mut names: Vec<&String> = t.env.keys().collect();
         names.sort();
-        let aliases = summary::aliases(args.iter().chain(names.into_iter().filter_map(|n| t.env.get(n))));
+        let aliases = summary::aliases(&self.closures, args.iter().chain(names.into_iter().filter_map(|n| t.env.get(n))));
         let def = (t.file, t.def.span_start());
         Some(
             summary::Key { box_id: t.box_id.clone(), def, sites, case: self.case, args: shapes, env, paths, field_paths, aliases }.digest(),
@@ -3731,35 +3764,22 @@ impl<'a> Run<'_, 'a> {
         summary::pair_env(&self.data, &self.closures, &s.env, env, &mut map, 0, memo);
         for (d, from) in &s.updated {
             let d = self.remap(&map, *d);
-            let from: BTreeSet<D> = from.iter().map(|f| self.remap(&map, *f)).collect();
+            let from: BTreeSet<D> = self.remap_all(&map, from);
             callee.updated.entry(d).or_default().extend(from);
         }
-        callee.delivered = s.delivered.iter().map(|d| self.remap(&map, *d)).collect();
+        callee.delivered = self.remap_all(&map, &s.delivered);
         // What the walk recorded below the call, for this call's data: one more line where
-        // the data differ, merged with the earlier one when they are drawn alike.
-        if !map.is_empty() {
-            for e in &s.effects {
-                let r = self.remap_effect(&map, e);
-                if r != *e {
-                    self.effect(r);
-                }
-            }
-            for line in &s.exchanges {
-                let Some(x) = self.exchanges.get(line.like) else {
-                    continue;
-                };
-                let old = x.written;
-                let given: BTreeSet<D> = line.given.iter().map(|d| self.remap(&map, *d)).collect();
-                let got: BTreeSet<D> = line.got.iter().map(|d| self.remap(&map, *d)).collect();
-                let written = old.map(|d| self.remap(&map, d));
-                let moved = |was: &[D], now: &BTreeSet<D>| was.iter().ne(now.iter());
-                if moved(&line.given, &given) || moved(&line.got, &got) || written != old {
-                    let Some(x) = self.exchanges.get(line.like) else {
-                        continue;
-                    };
-                    let x = Exchange { given, got, written, ..x.clone() };
-                    self.exchanges.push(x);
-                }
+        // the data differ, merged with the earlier one when they are drawn alike. A walk
+        // running above keeps all of it, changed or not, for calls like its own.
+        let lines =
+            s.exchanges.iter().map(|line| Effect::Line(line.like, line.given.clone(), line.got.clone(), self.like(line.like).written));
+        let all: Vec<Effect> = s.effects.iter().cloned().chain(lines).collect();
+        for e in all {
+            let r = self.remap_effect(&map, &e);
+            if r != e {
+                self.effect(r);
+            } else if self.recording > 0 {
+                self.journal.push(r);
             }
         }
         // The walk it reuses needed these boxes running: so does the walk running this call.
@@ -3785,34 +3805,37 @@ impl<'a> Run<'_, 'a> {
             .get(from..)
             .unwrap_or_default()
             .iter()
-            .filter(|e| e.data().any(|d| self.older(d, born)) && seen.insert(*e))
+            .filter(|e| !matches!(e, Effect::Line(..)) && e.data().any(|d| self.older(d, born)) && seen.insert(*e))
             .cloned()
             .collect()
     }
 
-    /// The exchanges made from `from` on that carry older data, one per line with what each
+    /// The exchanges made from `from` on, and the lines journalled from `journal` on (those
+    /// reused walks gave unchanged), that carry older data: one per line with what each
     /// carried together (Rule 1.19).
-    fn kept_exchanges(&self, from: usize, born: D) -> Vec<summary::Line> {
-        type Line<'x> = (
-            &'x str,
-            &'x str,
-            usize,
-            &'x Option<String>,
-            Option<D>,
-            Option<(usize, u32)>,
-            &'x Option<String>,
-            &'x Option<String>,
-            Option<(usize, u32)>,
-        );
-        let mut lines: BTreeMap<Line<'_>, (usize, BTreeSet<D>, BTreeSet<D>)> = BTreeMap::new();
-        for (i, x) in self.exchanges.iter().enumerate().skip(from) {
-            if !x.given.iter().chain(&x.got).chain(&x.written).any(|d| self.older(*d, born)) {
-                continue;
+    fn kept_exchanges(&self, from: usize, journal: usize, born: D) -> Vec<summary::Line> {
+        let mut lines: BTreeMap<LineKey<'_>, (usize, BTreeSet<D>, BTreeSet<D>)> = BTreeMap::new();
+        let mut keep = |like: usize, given: &[D], got: &[D], written: Option<D>| {
+            if !given.iter().chain(got).chain(&written).any(|d| self.older(*d, born)) {
+                return;
             }
-            let line = (x.asker.as_str(), x.answerer.as_str(), x.case, &x.when, x.written, x.site, &x.function, &x.target, x.at);
-            let y = lines.entry(line).or_insert_with(|| (i, BTreeSet::new(), BTreeSet::new()));
-            y.1.extend(&x.given);
-            y.2.extend(&x.got);
+            let x = self.like(like);
+            let key = (x.asker.as_str(), x.answerer.as_str(), x.case, &x.when, written, x.site, &x.function, &x.target, x.at);
+            let y = lines.entry(key).or_insert_with(|| (like, BTreeSet::new(), BTreeSet::new()));
+            y.1.extend(given);
+            y.2.extend(got);
+        };
+        for (i, x) in self.exchanges.iter().enumerate().skip(from) {
+            // Most lines below a walk carry only what it made: test before copying any.
+            if x.given.iter().chain(&x.got).chain(&x.written).any(|d| self.older(*d, born)) {
+                let (given, got): (Vec<D>, Vec<D>) = (x.given.iter().copied().collect(), x.got.iter().copied().collect());
+                keep(i, &given, &got, x.written);
+            }
+        }
+        for e in self.journal.get(journal..).unwrap_or_default() {
+            if let Effect::Line(like, given, got, written) = e {
+                keep(*like, given, got, *written);
+            }
         }
         lines
             .into_values()
@@ -3820,17 +3843,31 @@ impl<'a> Run<'_, 'a> {
             .collect()
     }
 
+    /// The run's exchange a line is like.
+    #[expect(clippy::indexing_slicing, reason = "exchanges only grow while the walk runs, and `like` was taken from their length")]
+    fn like(&self, like: usize) -> &Exchange {
+        &self.exchanges[like]
+    }
+
+    /// [`Self::remap`] for each of `ds`, in order and once each.
+    fn remap_all<'d, T: FromIterator<D>>(&mut self, map: &HashMap<D, D>, ds: impl IntoIterator<Item = &'d D>) -> T {
+        let set: BTreeSet<D> = ds.into_iter().map(|d| self.remap(map, *d)).collect();
+        set.into_iter().collect()
+    }
+
     fn remap_effect(&mut self, map: &HashMap<D, D>, e: &Effect) -> Effect {
-        let set = |run: &mut Self, ds: &BTreeSet<D>| -> BTreeSet<D> { ds.iter().map(|d| run.remap(map, *d)).collect() };
         match e {
             Effect::Bind(d, kind, b, l) => Effect::Bind(self.remap(map, *d), *kind, *b, *l),
             Effect::Read(b, d) => Effect::Read(b.clone(), self.remap(map, *d)),
-            Effect::StoreWrite(st, d, ds, own) => Effect::StoreWrite(st.clone(), self.remap(map, *d), set(self, ds), *own),
-            Effect::Deliver(b, ds) => Effect::Deliver(b.clone(), set(self, ds)),
-            Effect::SinkInputs(ds) => Effect::SinkInputs(set(self, ds)),
+            Effect::StoreWrite(st, d, ds, own) => Effect::StoreWrite(st.clone(), self.remap(map, *d), self.remap_all(map, ds), *own),
+            Effect::Deliver(b, ds) => Effect::Deliver(b.clone(), self.remap_all(map, ds)),
+            Effect::SinkInputs(ds) => Effect::SinkInputs(self.remap_all(map, ds)),
             Effect::SinkResult(d) => Effect::SinkResult(self.remap(map, *d)),
-            Effect::Called(ds) => Effect::Called(set(self, ds)),
-            Effect::Update(b, d, ds) => Effect::Update(b.clone(), self.remap(map, *d), set(self, ds)),
+            Effect::Called(ds) => Effect::Called(self.remap_all(map, ds)),
+            Effect::Update(b, d, ds) => Effect::Update(b.clone(), self.remap(map, *d), self.remap_all(map, ds)),
+            Effect::Line(like, given, got, written) => {
+                Effect::Line(*like, self.remap_all(map, given.iter()), self.remap_all(map, got.iter()), written.map(|d| self.remap(map, d)))
+            }
         }
     }
 
@@ -3862,7 +3899,12 @@ impl<'a> Run<'_, 'a> {
             Val::Closure(c) if depth < summary::MAX_SHAPE_DEPTH && !map.is_empty() => {
                 let old = self.closures.at(*c);
                 let (def, file, box_id) = (old.def, old.file, old.box_id.clone());
-                let env = old.env.clone().into_iter().map(|(k, v)| (k, self.remap_val(map, &v, depth + 1))).collect();
+                let was = old.env.clone();
+                let env: HashMap<String, Val> = was.iter().map(|(k, v)| (k.clone(), self.remap_val(map, v, depth + 1))).collect();
+                // Nothing it closes over moved: it is the same function.
+                if env.iter().all(|(k, v)| was.get(k).is_some_and(|w| same_val(w, v))) {
+                    return Val::Closure(*c);
+                }
                 self.closures.push(Closure { def, file, box_id, env });
                 Val::Closure(self.closures.len() - 1)
             }
