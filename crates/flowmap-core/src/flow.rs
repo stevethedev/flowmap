@@ -3995,9 +3995,10 @@ impl<'a> Run<'_, 'a> {
         if self.recording > 0 {
             self.entered.extend(s.entered.iter());
             self.read_stores.extend(s.reads.iter());
+            // As the walk running this call finds them: this call's parts as they are now.
             for r in &s.parts_read {
                 if let Some(x) = self.counterpart(pairs, r.part) {
-                    self.read_parts.push((x, r.then));
+                    self.read_parts.push((x, Some(summary::dispatch(self.data.at(x)))));
                 }
             }
         }
@@ -4103,12 +4104,15 @@ impl<'a> Run<'_, 'a> {
         }
         carried.extend(s.updated.iter().flat_map(|(d, from)| std::iter::once(d).chain(from)));
         carried.extend(&s.delivered);
-        let mut todo = vec![&s.result];
-        while let Some(v) = todo.pop() {
+        // As deep as `remap_val` remakes functions.
+        let mut todo = vec![(&s.result, 0)];
+        while let Some((v, depth)) = todo.pop() {
             match v {
                 Val::Data(ds) => carried.extend(ds),
-                Val::Group(items, ..) => todo.extend(items.iter().map(|(_, v)| v)),
-                Val::Closure(c) => todo.extend(self.closures.at(*c).env.values()),
+                Val::Group(items, ..) => todo.extend(items.iter().map(|(_, v)| (v, depth))),
+                Val::Closure(c) if depth < summary::MAX_SHAPE_DEPTH => {
+                    todo.extend(self.closures.at(*c).env.values().map(|v| (v, depth + 1)));
+                }
                 _ => {}
             }
         }
