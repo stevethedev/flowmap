@@ -246,7 +246,8 @@ npm run changeset                                # a changelog note for a change
    (system/queue-rewritten, system/queue-switched; one line per receiver, system/queue-receivers). Node modules' default imports are the module
    (`is_node_module`, actors/node-default-imports). Copying what a
    reused walk made per path was tried and is the exponential again. `FileSystem` and `Terminal` actors in the
-   built-in catalog (Rule 6.8, fixture actors/node-cli). About 58 s and 11.8 GB; memory is the next lever.
+   built-in catalog (Rule 6.8, fixture actors/node-cli). Effects, lines and inputs are kept once
+   each (`summary::Table`; journals and summaries hold numbers). About 60 s and 7.4 GB.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

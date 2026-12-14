@@ -559,8 +559,11 @@ struct Run<'w, 'a> {
     limited: bool,
     /// How each datum given to a call was made, worked out the first time it was given.
     idents: summary::Memo,
-    /// Effects recorded while a walk that may be reused runs (`recording` of them), in order.
-    journal: Vec<Effect>,
+    /// Effects recorded while a walk that may be reused runs (`recording` of them), in order,
+    /// by their numbers in `effects`.
+    journal: Vec<u32>,
+    /// The effects journals and summaries name, each kept once.
+    effects: summary::Table<Effect>,
     recording: usize,
     /// Where the data of each walk being recorded start, innermost last.
     recording_born: Vec<D>,
@@ -772,6 +775,7 @@ fn setup<'w, 'a>(
         limited: false,
         idents: summary::Memo::new(),
         journal: Vec::new(),
+        effects: summary::Table::new(),
         recording: 0,
         recording_born: Vec::new(),
         entered: Vec::new(),
@@ -871,6 +875,7 @@ fn setup<'w, 'a>(
         // The setup's walks are not the handlers' (each runs as its own use case, Rule 6.2),
         // and what they recorded was just dropped: no call reuses them.
         r.summaries.clear();
+        r.effects = summary::Table::new();
         r.receivers.clear();
     } else {
         r.exchanges.push(Exchange {
@@ -1248,7 +1253,7 @@ impl<'a> Run<'_, 'a> {
     /// Records an effect on the run, and keeps it while a walk that may be reused runs.
     fn effect(&mut self, e: Effect) {
         if self.recording > 0 {
-            self.journal.push(e.clone());
+            self.journal(&e);
         }
         match e {
             Effect::Bind(d, kind, box_id, local) => {
@@ -1314,7 +1319,7 @@ impl<'a> Run<'_, 'a> {
     fn give_ty(&mut self, d: D, ty: &Ty) {
         // Only what it changes: a datum that had its type has nothing to give again.
         if self.fill_ty(d, ty) && self.recording > 0 {
-            self.journal.push(Effect::Typed(d, Box::new(ty.clone())));
+            self.journal(&Effect::Typed(d, Box::new(ty.clone())));
         }
     }
 
@@ -1450,9 +1455,15 @@ impl<'a> Run<'_, 'a> {
     fn bind(&mut self, d: D, kind: Bind, box_id: &str, local: &str) {
         if self.recording > 0 {
             let e = Effect::Bind(d, kind, self.sym(box_id), self.sym(local));
-            self.journal.push(e);
+            self.journal(&e);
         }
         self.bind_now(d, kind, box_id, local);
+    }
+
+    /// Keeps an effect in the journal, for the walks being recorded.
+    fn journal(&mut self, e: &Effect) {
+        let id = self.effects.id(e);
+        self.journal.push(id);
     }
 
     /// The number of a box id or local name in journalled binds.
@@ -4029,15 +4040,16 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The data made from `born` on that were made from older data, and those older data.
-    fn inputs(&self, born: D) -> Vec<summary::Input> {
+    fn inputs(&mut self, born: D) -> Box<[u32]> {
         let older = |ds: &BTreeSet<D>| -> Box<[D]> { ds.iter().copied().filter(|x| self.older(*x, born)).collect() };
-        (born..self.data.len())
+        let inputs: Vec<Effect> = (born..self.data.len())
             .filter_map(|d| {
                 let x = self.data.at(d);
                 let (deps, members) = (older(&x.deps), older(&x.members));
-                (!deps.is_empty() || !members.is_empty()).then_some(summary::Input { made: d, deps, members })
+                (!deps.is_empty() || !members.is_empty()).then_some(Effect::Inputs(d, deps, members))
             })
-            .collect()
+            .collect();
+        inputs.iter().map(|e| self.effects.id(e)).collect()
     }
 
     /// Gives a call what an earlier walk like it gave, its data mapped from the earlier
@@ -4050,8 +4062,10 @@ impl<'a> Run<'_, 'a> {
         // Only a datum drawn apart from the one it stands for is added: a twin of the same
         // name, made at the same place, shares its label (Rule 2.12), and would only be
         // numbered apart from it.
-        for input in &s.inputs {
-            self.add_inputs(map, input.made, &input.deps, &input.members);
+        for id in &s.inputs {
+            if let Effect::Inputs(made, deps, members) = self.effects.get(*id).clone() {
+                self.add_inputs(map, made, &deps, &members);
+            }
         }
         for (d, from) in &s.updated {
             let d = self.remap(map, *d);
@@ -4062,12 +4076,8 @@ impl<'a> Run<'_, 'a> {
         // What the walk recorded below the call, for this call's data: one more line where
         // the data differ, merged with the earlier one when they are drawn alike. A walk
         // running above keeps all of it, changed or not, for calls like its own.
-        let lines = s
-            .exchanges
-            .iter()
-            .map(|line| Effect::Line(line.like, line.given.clone(), line.got.clone(), line.written, line.receiver.clone()));
-        let all: Vec<Effect> = s.effects.iter().cloned().chain(lines).collect();
-        for e in all {
+        for &id in s.effects.iter().chain(s.exchanges.iter()) {
+            let e = self.effects.get(id).clone();
             if let Effect::Inputs(made, deps, members) = &e {
                 self.add_inputs(map, *made, deps, members);
                 continue;
@@ -4081,7 +4091,7 @@ impl<'a> Run<'_, 'a> {
             if r != e {
                 self.effect(r);
             } else if self.recording > 0 {
-                self.journal.push(r);
+                self.journal.push(id);
             }
         }
         // The walk running this call enters what the reused walk entered.
@@ -4113,7 +4123,7 @@ impl<'a> Run<'_, 'a> {
         if self.recording_born.last().is_some_and(|b| made < *b) {
             let (all_deps, all_members) =
                 (deps.iter().map(|d| self.remap(map, *d)).collect(), members.iter().map(|d| self.remap(map, *d)).collect());
-            self.journal.push(Effect::Inputs(made, all_deps, all_members));
+            self.journal(&Effect::Inputs(made, all_deps, all_members));
         }
         let deps = self.apart(map, deps);
         let members = self.apart(map, members);
@@ -4182,17 +4192,11 @@ impl<'a> Run<'_, 'a> {
     /// parts that dispatch otherwise than a new one are kept.
     fn part_states(&self, s: &summary::Summary) -> HashMap<D, summary::Dispatch> {
         let mut carried: BTreeSet<D> = BTreeSet::new();
-        for e in &s.effects {
-            e.any(|d| {
+        for id in s.effects.iter().chain(s.exchanges.iter()).chain(s.inputs.iter()) {
+            self.effects.get(*id).any(|d| {
                 carried.insert(d);
                 false
             });
-        }
-        for line in &s.exchanges {
-            carried.extend(line.given.iter().chain(line.got.iter()).chain(&line.written).chain(line.receiver.iter()));
-        }
-        for input in &s.inputs {
-            carried.extend(std::iter::once(&input.made).chain(input.deps.iter()).chain(input.members.iter()));
         }
         carried.extend(s.updated.iter().flat_map(|(d, from)| std::iter::once(d).chain(from)));
         carried.extend(&s.delivered);
@@ -4231,29 +4235,33 @@ impl<'a> Run<'_, 'a> {
 
     /// The effects journalled from `from` on that touch older data, once each, in the order
     /// the walk made them: the first binding of a datum names it (Rule 2.2).
-    fn kept_effects(&self, from: usize, born: D) -> Vec<Effect> {
+    fn kept_effects(&mut self, from: usize, born: D) -> Box<[u32]> {
         let journal = self.journal.get(from..).unwrap_or_default();
-        let mut seen: HashSet<&Effect> = HashSet::new();
-        let mut kept: Vec<Effect> = journal
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut kept: Vec<u32> = journal
             .iter()
-            .filter(|e| !matches!(e, Effect::Line(..)) && e.any(|d| self.older(d, born)) && seen.insert(*e))
-            .cloned()
+            .copied()
+            .filter(|id| {
+                let e = self.effects.get(*id);
+                !matches!(e, Effect::Line(..)) && e.any(|d| self.older(d, born)) && seen.insert(*id)
+            })
             .collect();
         // Each store's last field path is the one it holds once the walk is done.
         let mut paths: BTreeMap<&str, &str> = BTreeMap::new();
-        for e in journal {
-            if let Effect::FieldPath(store, path) = e {
+        for id in journal {
+            if let Effect::FieldPath(store, path) = self.effects.get(*id) {
                 paths.insert(store, path);
             }
         }
-        kept.extend(paths.into_iter().map(|(store, path)| Effect::FieldPath(store.to_owned(), path.to_owned())));
-        kept
+        let paths: Vec<Effect> = paths.into_iter().map(|(store, path)| Effect::FieldPath(store.to_owned(), path.to_owned())).collect();
+        kept.extend(paths.iter().map(|e| self.effects.id(e)));
+        kept.into()
     }
 
     /// The exchanges made from `from` on, and the lines journalled from `journal` on (those
     /// reused walks gave unchanged), that carry older data: one per line with what each
     /// carried together (Rule 1.19).
-    fn kept_exchanges(&self, from: usize, journal: usize, born: D) -> Vec<summary::Line> {
+    fn kept_exchanges(&mut self, from: usize, journal: usize, born: D) -> Box<[u32]> {
         /// One line as it is gathered: the first exchange like it, and what all of them carried.
         struct Gathered {
             like: usize,
@@ -4289,21 +4297,16 @@ impl<'a> Run<'_, 'a> {
                 keep(i, &given, &got, x.written, receiver);
             }
         }
-        for e in self.journal.get(journal..).unwrap_or_default() {
-            if let Effect::Line(like, given, got, written, receiver) = e {
+        for id in self.journal.get(journal..).unwrap_or_default() {
+            if let Effect::Line(like, given, got, written, receiver) = self.effects.get(*id) {
                 keep(*like, given, got, *written, receiver);
             }
         }
-        lines
+        let lines: Vec<Effect> = lines
             .into_values()
-            .map(|g| summary::Line {
-                like: g.like,
-                written: g.written,
-                given: g.given.into_iter().collect(),
-                got: g.got.into_iter().collect(),
-                receiver: g.receiver,
-            })
-            .collect()
+            .map(|g| Effect::Line(g.like, g.given.into_iter().collect(), g.got.into_iter().collect(), g.written, g.receiver))
+            .collect();
+        lines.iter().map(|e| self.effects.id(e)).collect()
     }
 
     /// The run's exchange a line is like.

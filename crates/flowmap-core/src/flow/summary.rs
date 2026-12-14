@@ -8,7 +8,7 @@
 //! makes data at the same sites, so it shows the same lines (Rule 2.12). Such a call reuses
 //! the earlier walk instead of walking again.
 
-use super::{Chain, Closure, D, Datum, Effect, Ty, Val};
+use super::{Chain, Closure, D, Datum, Ty, Val};
 use crate::arena::Arena;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -105,6 +105,43 @@ pub(super) fn hash_of<T: std::hash::Hash + ?Sized>(x: &T) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     x.hash(&mut h);
     h.finish()
+}
+
+/// Items kept once each and named by number. Summaries hold the numbers: a walk that gives
+/// again what a walk below it gave keeps the same items, not copies of them.
+#[derive(Clone)]
+pub(super) struct Table<T> {
+    items: Arena<T>,
+    /// Each item's number by its hash, or by the next free one after it when hashes collide.
+    ids: HashMap<u64, u32>,
+}
+
+impl<T: std::hash::Hash + Eq + Clone> Table<T> {
+    pub(super) fn new() -> Self {
+        Self { items: Arena::new(), ids: HashMap::new() }
+    }
+
+    /// The number of `item`, kept now if it was not yet.
+    pub(super) fn id(&mut self, item: &T) -> u32 {
+        let mut h = hash_of(item);
+        loop {
+            match self.ids.get(&h) {
+                Some(id) if self.get(*id) == item => return *id,
+                Some(_) => h = h.wrapping_add(1),
+                None => break,
+            }
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "a run keeps far fewer than 2^32 effects")]
+        let id = self.items.len() as u32;
+        self.items.push(item.clone());
+        self.ids.insert(h, id);
+        id
+    }
+
+    /// The item a number this table gave out names.
+    pub(super) fn get(&self, id: u32) -> &T {
+        self.items.at(id as usize)
+    }
 }
 
 /// A box id as [`Summary::entered`] keeps it.
@@ -324,9 +361,10 @@ pub(super) struct Summary {
     /// when first read (`Run::store_state`): a call reuses it only while they are so.
     pub(super) reads: Box<[(D, u64)]>,
     /// What the walk recorded on the run about data it was given, and the lines below it that
-    /// carry them, one per line: a later call gets them for its own data.
-    pub(super) effects: Vec<Effect>,
-    pub(super) exchanges: Vec<Line>,
+    /// carry them, one per line (`Effect::Line`), by their numbers in `Run::effects`: a later
+    /// call gets them for its own data.
+    pub(super) effects: Box<[u32]>,
+    pub(super) exchanges: Box<[u32]>,
     /// The idents of its arguments' data as the call began.
     pub(super) idents: Idents,
     /// The stores sinks below it named a queue by, each with the queue it named first: a call
@@ -338,9 +376,10 @@ pub(super) struct Summary {
     /// How the parts a reuse may make again dispatched once the walk was done, for those that
     /// dispatch otherwise than a new part: a remade part dispatches so.
     pub(super) parts: HashMap<D, Dispatch>,
-    /// Data the walk made from data it was given, and what of those each was made from: a
-    /// later call's data are added, so the one datum both calls share is made from both.
-    pub(super) inputs: Vec<Input>,
+    /// Data the walk made from data it was given, and what of those each was made from
+    /// (`Effect::Inputs`, by number): a later call's data are added, so the one datum both
+    /// calls share is made from both.
+    pub(super) inputs: Box<[u32]>,
     /// How deep below the call the walk went: a call reuses it only where a walk would not
     /// meet a limit there.
     pub(super) reach: Reach,
@@ -383,26 +422,6 @@ pub(super) struct Dispatch {
     pub(super) ty: Ty,
     pub(super) context: bool,
     pub(super) class: Option<(usize, String)>,
-}
-
-/// A datum a walk made from data it was given, and those data.
-#[derive(Clone)]
-pub(super) struct Input {
-    pub(super) made: D,
-    pub(super) deps: Box<[D]>,
-    pub(super) members: Box<[D]>,
-}
-
-/// A line below a summarized walk: an exchange of the run it is like (its boxes, call and
-/// condition), the store datum it wrote, and the data it carried, in order.
-#[derive(Clone)]
-pub(super) struct Line {
-    pub(super) like: usize,
-    pub(super) written: Option<D>,
-    pub(super) given: Box<[D]>,
-    pub(super) got: Box<[D]>,
-    /// The receiver its queue was named by, when it was (Rule 6.14): a reuse names it again.
-    pub(super) receiver: Box<[D]>,
 }
 
 /// Pairs the data of an earlier call's value with the data of a later call's value of the
@@ -478,7 +497,7 @@ pub(super) fn pair_env(
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, Key, MAX_SHAPE_DEPTH, Reach, Val, aliases, too_deep};
+    use super::{HashMap, Key, MAX_SHAPE_DEPTH, Reach, Table, Val, aliases, hash_of, too_deep};
 
     fn key(def: (usize, u32), aliases: Vec<u32>) -> Key {
         Key {
@@ -518,6 +537,23 @@ mod tests {
         assert!(too_deep(&env, &Val::Closure(0), 0));
         assert!(!too_deep(&env, &Val::Closure(1), 0));
         assert!(!too_deep(&env, &Val::one(7), 0));
+    }
+
+    #[test]
+    fn a_table_keeps_each_item_once_and_finds_it_again_past_a_collision() {
+        let mut t: Table<String> = Table::new();
+        let (a, b) = (t.id(&"a".to_owned()), t.id(&"b".to_owned()));
+        assert_ne!(a, b);
+        assert_eq!(t.id(&"a".to_owned()), a);
+        assert_eq!(t.get(b), "b");
+        // Another item already holding the hash `c` would take: `c` goes past it, and is found there.
+        let c = "c".to_owned();
+        t.ids.insert(hash_of(&c), a);
+        let id = t.id(&c);
+        assert_ne!(id, a);
+        assert_eq!(t.id(&c), id);
+        assert_eq!(t.get(id), "c");
+        assert_eq!(t.id(&"a".to_owned()), a);
     }
 
     #[test]
