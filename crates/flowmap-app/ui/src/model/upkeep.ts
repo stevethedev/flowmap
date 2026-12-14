@@ -55,3 +55,31 @@ export function ofRepairKey(id: string): { useCase: string; nth: number } | null
   if (cut <= 0 || !Number.isInteger(nth) || rest.slice(cut + 1) === "") return null;
   return { useCase: rest.slice(0, cut), nth };
 }
+
+/** Asks again and again, taking only the newest answer: a check that ends after a newer one began is dropped. */
+export interface NewestOnly<T> {
+  readonly ask: (ask: () => Promise<T>, take: (t: T) => void, fail: () => void) => void;
+  /** Drops every answer still to come. */
+  readonly drop: () => void;
+}
+
+export function newestOnly<T>(): NewestOnly<T> {
+  let asked = 0;
+  return {
+    ask: (ask, take, fail): void => {
+      asked += 1;
+      const mine = asked;
+      ask().then(
+        (t) => {
+          if (mine === asked) take(t);
+        },
+        () => {
+          if (mine === asked) fail();
+        },
+      );
+    },
+    drop: (): void => {
+      asked += 1;
+    },
+  };
+}

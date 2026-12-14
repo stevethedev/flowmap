@@ -329,6 +329,7 @@ pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> 
 /// person turned down is not offered again.
 #[tauri::command]
 pub(crate) async fn check_use_cases(state: State<'_, App>) -> Res<Vec<Health>> {
+    let seq = lock(&state.health).begin();
     let (root, groups, catalog) = {
         let guard = lock(&state.project);
         let p = guard.as_ref().ok_or("no project is open")?;
@@ -356,7 +357,9 @@ pub(crate) async fn check_use_cases(state: State<'_, App>) -> Res<Vec<Health>> {
         }
     }
     found.sort_by(|a, b| a.id.cmp(&b.id));
-    lock(&state.health).clone_from(&found);
+    // A newer check, or another project, may have come since: then this one is not kept.
+    let now = state.root();
+    lock(&state.health).finish(seq, &root, now.as_deref(), found.clone());
     Ok(found)
 }
 
@@ -367,8 +370,14 @@ fn repair_job(state: &App, case: &str, entry: String, site: Option<String>) -> R
     Ok(j)
 }
 
+/// The check's word on `case`, of the project open now, while the use case still says what was checked.
 fn health_of(state: &App, case: &str) -> Res<Health> {
-    lock(&state.health).iter().find(|h| h.id == case).cloned().ok_or_else(|| "check the use cases again".to_owned())
+    let root = state.root();
+    let h = lock(&state.health).of(root.as_deref(), case).cloned().ok_or_else(|| "check the use cases again".to_owned())?;
+    let now = lock(&state.project).as_ref().and_then(|p| p.cases.get(case).map(|c| (c.entry.entry.clone(), c.entry.site.clone())));
+    let (entry, site) = now.ok_or("no such use case")?;
+    upkeep::still(&h, &entry, site.as_deref())?;
+    Ok(h)
 }
 
 /// A broken use case's diagram at the check's `nth` candidate, before it is re-pointed: a
@@ -421,7 +430,7 @@ pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint)
 pub(crate) fn decline_key_site(state: State<'_, App>, case: String) -> Res<()> {
     let root = state.root().ok_or("no project is open")?;
     state.with_store(|s| s.set_setting(&upkeep::declined(&root, &case), "1")).ok_or("the choice could not be saved")?;
-    if let Some(h) = lock(&state.health).iter_mut().find(|h| h.id == case) {
+    if let Some(h) = lock(&state.health).of_mut(Some(&root), &case) {
         h.key_site = None;
     }
     Ok(())

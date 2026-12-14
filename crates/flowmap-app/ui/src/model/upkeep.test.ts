@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Health } from "../types";
-import { attention, attentionLabel, broken, isRepairKey, keyOffers, ofRepairKey, repairKey, siteDiff } from "./upkeep";
+import { attention, attentionLabel, broken, isRepairKey, keyOffers, newestOnly, ofRepairKey, repairKey, siteDiff } from "./upkeep";
 
 const health = (id: string, over: Partial<Health> = {}): Health => ({
   id,
@@ -51,5 +51,61 @@ describe("repair keys", () => {
     expect(ofRepairKey(k)).toEqual({ useCase: "nightly-digest", nth: 2 });
     expect(ofRepairKey("repair:x")).toBeNull();
     expect(ofRepairKey("repair:x:y")).toBeNull();
+  });
+});
+
+describe("checking again", () => {
+  const deferred = <T>(): { promise: Promise<T>; resolve: (t: T) => void; reject: (e: unknown) => void } => {
+    let resolve: (t: T) => void = () => {};
+    let reject: (e: unknown) => void = () => {};
+    const promise = new Promise<T>((ok, no) => {
+      resolve = ok;
+      reject = no;
+    });
+    return { promise, resolve, reject };
+  };
+
+  it("takes only the newest answer: an older check that ends late is dropped", async () => {
+    const ask = newestOnly<string>();
+    const older = deferred<string>();
+    const newer = deferred<string>();
+    const got: string[] = [];
+    const take = (s: string): void => {
+      got.push(s);
+    };
+    const fail = (): void => {
+      got.push("failed");
+    };
+    ask.ask(() => older.promise, take, fail);
+    ask.ask(() => newer.promise, take, fail);
+    newer.resolve("new");
+    older.resolve("old");
+    await Promise.all([older.promise, newer.promise]);
+    await Promise.resolve();
+    expect(got).toEqual(["new"]);
+  });
+
+  it("drops a failure that is not the newest, and every answer once dropped", async () => {
+    const ask = newestOnly<string>();
+    const older = deferred<string>();
+    const newer = deferred<string>();
+    const got: string[] = [];
+    const take = (s: string): void => {
+      got.push(s);
+    };
+    const fail = (): void => {
+      got.push("failed");
+    };
+    ask.ask(() => older.promise, take, fail);
+    ask.ask(() => newer.promise, take, fail);
+    older.reject(new Error("gone"));
+    await older.promise.catch(() => {});
+    await Promise.resolve();
+    expect(got).toEqual([]);
+    ask.drop();
+    newer.resolve("new");
+    await newer.promise;
+    await Promise.resolve();
+    expect(got).toEqual([]);
   });
 });

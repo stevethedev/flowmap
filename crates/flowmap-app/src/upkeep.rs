@@ -43,6 +43,69 @@ pub(crate) fn target(h: &Health, entry: &str, to: &Repoint, shown: Option<&Tree>
     }
 }
 
+/// What the last upkeep check found, and for which project. Each check takes a number when it
+/// begins; only the newest one begun, of the project open when it ends, is kept, so a repair
+/// never names a candidate from a check that another one, or another project, replaced.
+#[derive(Debug, Default)]
+pub(crate) struct Checks {
+    begun: u64,
+    root: Option<String>,
+    found: Vec<Health>,
+}
+
+impl Checks {
+    /// A check begins: its number.
+    pub(crate) const fn begin(&mut self) -> u64 {
+        self.begun += 1;
+        self.begun
+    }
+
+    /// Another project opened: what was found is forgotten, and a check under way is not kept.
+    pub(crate) fn clear(&mut self) {
+        self.begun += 1;
+        self.root = None;
+        self.found.clear();
+    }
+
+    /// Keeps what check `seq` of project `of` found, when it is the newest begun and `of` is the
+    /// project open now (`now`).
+    pub(crate) fn finish(&mut self, seq: u64, of: &str, now: Option<&str>, found: Vec<Health>) -> bool {
+        if seq != self.begun || now != Some(of) {
+            return false;
+        }
+        self.root = Some(of.to_owned());
+        self.found = found;
+        true
+    }
+
+    /// The check's word on `case` in the project open now (`root`).
+    pub(crate) fn of(&self, root: Option<&str>, case: &str) -> Option<&Health> {
+        self.holds(root).then(|| self.found.iter().find(|h| h.id == case)).flatten()
+    }
+
+    pub(crate) fn of_mut(&mut self, root: Option<&str>, case: &str) -> Option<&mut Health> {
+        if !self.holds(root) {
+            return None;
+        }
+        self.found.iter_mut().find(|h| h.id == case)
+    }
+
+    /// Whether what was found is of project `root`.
+    fn holds(&self, root: Option<&str>) -> bool {
+        root.is_some() && self.root.as_deref() == root
+    }
+}
+
+/// A repair stands on what was checked: refused once the use case's entry or site is no longer
+/// the one the check read, since its candidates were found for that one.
+pub(crate) fn still(h: &Health, entry: &str, site: Option<&str>) -> Result<(), String> {
+    if h.entry == entry && h.site.as_deref() == site {
+        Ok(())
+    } else {
+        Err("the use case changed since it was checked; check again".into())
+    }
+}
+
 /// The settings key that says the person turned down a use case's key site, once and for all.
 pub(crate) fn declined(root: &str, id: &str) -> String {
     format!("key-site-declined\u{1f}{root}\u{1f}{id}")
@@ -92,6 +155,36 @@ mod tests {
         );
         target(&health(), "old.ts#handle", &Repoint::Box { id: "a.ts".into() }, Some(&t)).unwrap_err();
         target(&health(), "old.ts#handle", &Repoint::Box { id: "a.ts#main".into() }, None).unwrap_err();
+    }
+
+    #[test]
+    fn only_the_newest_check_of_the_project_open_now_is_kept() {
+        let mut c = Checks::default();
+        let older = c.begin();
+        let newer = c.begin();
+        assert!(c.finish(newer, "/p", Some("/p"), vec![health()]));
+        // The older check ends late: what the newer one found stays.
+        let mut stale = health();
+        stale.candidates.clear();
+        assert!(!c.finish(older, "/p", Some("/p"), vec![stale]));
+        assert_eq!(c.of(Some("/p"), "moved").unwrap().candidates.len(), 2);
+        // Another project is open: its use cases are not this check's.
+        assert!(c.of(Some("/q"), "moved").is_none());
+        let late = c.begin();
+        assert!(!c.finish(late, "/p", Some("/q"), vec![health()]));
+        // Opening a project forgets the check, and one under way then is not kept.
+        let under_way = c.begin();
+        c.clear();
+        assert!(c.of(Some("/p"), "moved").is_none());
+        assert!(!c.finish(under_way, "/p", Some("/p"), vec![health()]));
+    }
+
+    #[test]
+    fn a_repair_is_refused_when_the_use_case_changed_since_the_check() {
+        let h = health();
+        still(&h, "old.ts#handle", None).unwrap();
+        still(&h, "now/a.ts#handle", None).unwrap_err();
+        still(&h, "old.ts#handle", Some("old.ts:digest")).unwrap_err();
     }
 
     #[test]

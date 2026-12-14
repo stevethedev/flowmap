@@ -67,7 +67,7 @@ struct App {
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
     /// What the last upkeep check found, by use case, for a repair to name a candidate by its place.
-    health: Mutex<Vec<flowmap_core::check::Health>>,
+    health: Mutex<upkeep::Checks>,
     /// The newer release the last check found, for Install to download.
     update: Mutex<Option<tauri_plugin_updater::Update>>,
 }

@@ -120,5 +120,10 @@ fn every_suggestion_is_healthy() {
         for h in check(&dir.join("src"), &cases, &catalog).unwrap() {
             assert_eq!(h.problem, None, "{name} {}", h.id);
         }
+        // And the walk agrees: each runs.
+        let opts = Options { catalog: catalog.clone(), ..Options::new(Tier::One, Level::Function) };
+        for (id, e) in &cases {
+            analyze_model(&dir.join("src"), e, &opts).unwrap_or_else(|err| panic!("{name} {id}: {err}"));
+        }
     }
 }

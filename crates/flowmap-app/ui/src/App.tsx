@@ -34,7 +34,7 @@ import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorChoices, afterRemoving } from "./model/start";
-import { attention, broken, isRepairKey, keyOffers, ofRepairKey, repairKey } from "./model/upkeep";
+import { attention, broken, isRepairKey, keyOffers, newestOnly, ofRepairKey, repairKey } from "./model/upkeep";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
 import type {
@@ -252,6 +252,8 @@ function Workspace(): React.JSX.Element {
       }
       if (u.problem) {
         setStatus({ text: `Not updated: ${u.problem}`, tone: "error" });
+        // The use case's function may have moved: the check marks it in the picker.
+        recheckSoon.current();
         return;
       }
       setStale(null);
@@ -538,6 +540,8 @@ function Workspace(): React.JSX.Element {
   const removeCase = useCallback(
     async (id: string): Promise<string | null> => {
       try {
+        // A repair tried on screen goes first: it may be of the use case removed.
+        await trying.back();
         const p = await backend.removeUseCase(id);
         setProject(p);
         setPanel("inspector");
@@ -552,20 +556,29 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [useCase, runCase, say],
+    [useCase, runCase, say, trying.back],
   );
 
   // Upkeep (design: Teaching Flowmap): every use case is checked when the project is read and after
   // each save, a lookup in Rust; broken ones are marked and repaired with a preview.
   const [health, setHealth] = useState<readonly Health[]>([]);
+  // Only the newest check's answer is taken: an older one may end after another project opened.
+  const checks = useRef(newestOnly<readonly Health[]>());
   const recheck = useCallback((): void => {
-    backend.checkUseCases().then(setHealth, () => {
-      setHealth([]);
-    });
+    checks.current.ask(
+      () => backend.checkUseCases(),
+      setHealth,
+      () => {
+        setHealth([]);
+      },
+    );
   }, []);
   useEffect(() => {
     if (project && project.cases.length > 0) recheck();
-    else setHealth([]);
+    else {
+      checks.current.drop();
+      setHealth([]);
+    }
   }, [project, recheck]);
   const recheckSoon = useRef(recheck);
   recheckSoon.current = recheck;
