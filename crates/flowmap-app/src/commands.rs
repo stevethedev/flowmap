@@ -208,10 +208,8 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let known: std::collections::BTreeMap<String, String> = lock(&state.project)
-        .as_ref()
-        .map(|p| p.cases.iter().map(|(id, c)| (format!("{}|{:?}", c.entry.entry, c.entry.site), id.clone())).collect())
-        .unwrap_or_default();
+    let known: std::collections::BTreeMap<String, String> =
+        lock(&state.project).as_ref().map(|p| p.cases.iter().map(|(id, c)| (c.root_key(), id.clone())).collect()).unwrap_or_default();
     let out = found
         .iter()
         .map(|s| SuggestedUseCase {
@@ -222,7 +220,8 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
             site: s.entry.site.clone(),
             at: s.at.clone(),
             package: s.package.clone(),
-            added: known.get(&format!("{}|{:?}", s.entry.entry, s.entry.site)).cloned(),
+            // Suggestions are written with `source = "."` (`add_use_cases`).
+            added: known.get(&project::root_key(".", &s.entry)).cloned(),
         })
         .collect();
     *lock(&state.suggestions) = found;

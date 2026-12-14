@@ -84,7 +84,6 @@ function Workspace(): React.JSX.Element {
     setStatus({ text: `Error: ${String(e)}`, tone: "error" });
   }, []);
   const comparing = useComparison(project, view, open, useCase !== "" && !inSystem, fail);
-  const saveSoon = useSaveView(view, open, sel);
 
   /** Lays out a view and shows it; after a source change (`keep`) the camera, selection and trace stay. */
   const show = useCallback(
@@ -106,11 +105,22 @@ function Workspace(): React.JSX.Element {
   const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
   const teach = useTeaching(backend, { view, open, show: showKept, enabled: useCase !== "" && !inSystem, scope: useCase });
   // A suggested use case tried before it is added takes the canvas (design: Teaching Flowmap).
-  const trying = useTrying(backend, { view, open, show });
+  // Back with nothing shown before the try leaves the canvas empty.
+  const clearCanvas = useCallback((): void => {
+    setView(null);
+    setOpen([]);
+    setSel(null);
+    setTrace(null);
+  }, []);
+  const trying = useTrying(backend, { view, open, show, clear: clearCanvas });
   const dropTry = trying.drop;
+  // What is saved is the use case's own view, never a try or a preview on top of it.
+  const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing);
 
   const runCase = useCallback(
     async (id: string) => {
+      // Another use case takes the canvas: a try on it goes.
+      dropTry();
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -140,19 +150,20 @@ function Workspace(): React.JSX.Element {
         setBusy(false);
       }
     },
-    [show, restoreNext, say, fail],
+    [show, restoreNext, say, fail, dropTry],
   );
 
   const opened = useCallback(
     (p: Opened | null) => {
       if (!p) return;
+      dropTry();
       setProject(p);
       setView(null);
       say(p.problem ?? "");
       const first = p.cases.at(0);
       if (first) void runCase(p.last_case ?? first.id);
     },
-    [runCase, say],
+    [runCase, say, dropTry],
   );
 
   const started = useRef(false);
@@ -317,6 +328,8 @@ function Workspace(): React.JSX.Element {
   const kindOf = useCallback((id: string) => kindOfId(id, kinds.current), []);
   const jump = useCallback(
     async (h: Hit) => {
+      // A tried suggestion is not the analysis Rust searches and reveals in.
+      if (trying.tried !== null) return;
       try {
         if (inSystem) {
           setSel({ kind: "box", id: h.box });
@@ -331,7 +344,7 @@ function Workspace(): React.JSX.Element {
         fail(e);
       }
     },
-    [inSystem, open, show, frameNow, fail],
+    [inSystem, open, show, frameNow, fail, trying.tried],
   );
 
   const ui: Ui = useMemo(() => {
@@ -374,7 +387,7 @@ function Workspace(): React.JSX.Element {
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {
-    if (!view) return;
+    if (!view || trying.tried !== null) return;
     const boxes = [...absolute(view, placed).values()];
     const lines = linksOf(view).map((l) => {
       const r = routes.get(l.key);
@@ -422,7 +435,8 @@ function Workspace(): React.JSX.Element {
   );
   const ranking = useRanking(backend, suggested, panel === "suggest" && side.panel.shown);
   const backToInspector = (): void => {
-    if (trying.tried !== null) void trying.back();
+    // Unconditionally: a try still on its way must not land after the panel closed.
+    void trying.back();
     setPanel("inspector");
   };
 
@@ -461,7 +475,7 @@ function Workspace(): React.JSX.Element {
         useCase={useCase}
         busy={busy}
         onPickCase={(id) => void runCase(id)}
-        search={view ? { find, kindOf, onJump: (h) => void jump(h) } : null}
+        search={view && trying.tried === null ? { find, kindOf, onJump: (h) => void jump(h) } : null}
         mode={view ? mode : null}
         onMode={setMode}
         comparing={view && !inSystem ? comparing : null}
@@ -471,7 +485,7 @@ function Workspace(): React.JSX.Element {
         }}
         sideShown={side.panel.shown}
         onSide={side.toggleShown}
-        canExport={view !== null && !inSystem}
+        canExport={view !== null && !inSystem && trying.tried === null}
         onExport={(f) => void exportAs(f)}
         onFindUseCases={() => void findUseCases()}
         onCatalog={showCatalog}

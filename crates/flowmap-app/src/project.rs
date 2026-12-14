@@ -53,6 +53,36 @@ fn here() -> String {
     ".".into()
 }
 
+impl UseCase {
+    /// The use case's entry and site from the project's root, so two use cases match only when
+    /// they name the same function and handler, whatever their `source`.
+    pub(crate) fn root_key(&self) -> String {
+        root_key(&self.source, &self.entry)
+    }
+}
+
+/// `entry`'s `file#function` and site `file:…`, their files joined to `source` and written from
+/// the project's root (no `.` parts, `/` between parts).
+pub(crate) fn root_key(source: &str, entry: &Entry) -> String {
+    let rooted = |file: &str| {
+        Path::new(source)
+            .join(file)
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p.to_string_lossy()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let joined = |text: &str, sep: char| match text.split_once(sep) {
+        Some((file, rest)) => format!("{}{sep}{rest}", rooted(file)),
+        None => rooted(text),
+    };
+    let site = entry.site.as_deref().map(|s| joined(s, ':'));
+    format!("{}|{site:?}", joined(&entry.entry, '#'))
+}
+
 #[derive(Clone, Debug, Serialize, ts_rs::TS)]
 pub(crate) struct UseCaseSummary {
     pub id: String,
@@ -413,6 +443,23 @@ mod tests {
         std::fs::write(dir.join(CONFIG), config).unwrap();
         let p = Project::open(&dir);
         (dir, p)
+    }
+
+    #[test]
+    fn a_use_case_is_keyed_from_the_project_root() {
+        let case = |source: &str, entry: &str, site: Option<&str>| UseCase {
+            title: None,
+            source: source.into(),
+            tsconfig: None,
+            entry: Entry { entry: entry.into(), actor: "Client".into(), event: None, site: site.map(Into::into) },
+        };
+        let a = case("apps/a", "routes.ts#handler", Some("routes.ts:12"));
+        let b = case("apps/b", "routes.ts#handler", Some("routes.ts:12"));
+        assert_ne!(a.root_key(), b.root_key());
+        let here = case(".", "apps/a/routes.ts#handler", Some("apps/a/routes.ts:12"));
+        let dot = case("./apps/a", "./routes.ts#handler", Some("./routes.ts:12"));
+        assert_eq!(here.root_key(), a.root_key());
+        assert_eq!(dot.root_key(), a.root_key());
     }
 
     #[test]

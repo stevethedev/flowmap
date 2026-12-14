@@ -555,15 +555,37 @@ pub fn run<'w>(ws: &'w Workspace<'_>, entry: &Entry, root: &'w Path, tsgo: Optio
 /// of it (Rule 6.10). Tier 1 only.
 #[must_use]
 pub fn run_sites<'w>(ws: &'w Workspace<'_>, entries: &[Entry], root: &'w Path) -> Vec<Result<Model, AnalyzeError>> {
+    let mut out = Vec::with_capacity(entries.len());
+    run_sites_each(ws, entries, root, &mut |_, m| {
+        out.push(m);
+        std::ops::ControlFlow::Continue(())
+    });
+    out
+}
+
+/// As `run_sites`, each site's result handed to `each` (with its index in `entries`) as soon as it
+/// is run, in order. When `each` breaks, the sites after it are not run.
+pub fn run_sites_each<'w>(
+    ws: &'w Workspace<'_>,
+    entries: &[Entry],
+    root: &'w Path,
+    each: &mut dyn FnMut(usize, Result<Model, AnalyzeError>) -> std::ops::ControlFlow<()>,
+) {
     let Some(first) = entries.first() else {
-        return Vec::new();
+        return;
     };
     let wanted: HashSet<String> = entries.iter().filter_map(|e| e.site.clone()).collect();
     let base = Entry { site: None, ..first.clone() };
-    match setup(ws, &base, root, None, wanted) {
-        Ok((r, file)) => entries.iter().map(|e| finish(r.clone(), e, file)).collect(),
-        // The error is each use case's own: run them one by one for it.
-        Err(_) => entries.iter().map(|e| run(ws, e, root, None)).collect(),
+    let shared = setup(ws, &base, root, None, wanted);
+    for (i, e) in entries.iter().enumerate() {
+        let m = match &shared {
+            Ok((r, file)) => finish(r.clone(), e, *file),
+            // The error is each use case's own: run them one by one for it.
+            Err(_) => run(ws, e, root, None),
+        };
+        if each(i, m).is_break() {
+            return;
+        }
     }
 }
 

@@ -123,3 +123,45 @@ fn stage_events_with_one_setup_read_as_each_alone() {
         );
     }
 }
+
+#[test]
+fn each_site_of_a_shared_setup_is_handed_on_as_it_finishes() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/stage-events");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let src = dir.join("src");
+    let cases: Vec<_> = ["social-ingestion-score:completed", "social-ingestion-filter:completed", "social-ingestion-deduplicate:failed"]
+        .into_iter()
+        .map(|ev| {
+            (
+                Entry { entry: "main.ts#main".into(), actor: "Queue".into(), event: None, site: Some(format!("main.ts:{ev}")) },
+                flowmap_core::flow::Names::default(),
+            )
+        })
+        .collect();
+    let many: Vec<String> = flowmap_core::analyze_many(&src, &cases, &catalog)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.unwrap().trace_at(Level::Function).to_string())
+        .collect();
+    let seen = Mutex::new(Vec::new());
+    let go = AtomicBool::new(false);
+    flowmap_core::analyze_each(&src, &cases, &catalog, &go, &|i, m| {
+        seen.lock().unwrap().push((i, m.unwrap().trace_at(Level::Function).to_string()));
+    })
+    .unwrap();
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort_by_key(|(i, _)| *i);
+    assert_eq!(seen.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2], "once per site");
+    assert_eq!(seen.into_iter().map(|(_, t)| t).collect::<Vec<_>>(), many);
+    // A site is handed on before the next runs: a stop at the first ends the group there.
+    let stop = AtomicBool::new(false);
+    let count = Mutex::new(0);
+    flowmap_core::analyze_each(&src, &cases, &catalog, &stop, &|_, _| {
+        *count.lock().unwrap() += 1;
+        stop.store(true, Ordering::SeqCst);
+    })
+    .unwrap();
+    assert_eq!(count.into_inner().unwrap(), 1);
+}

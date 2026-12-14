@@ -14,7 +14,7 @@ export interface Trying {
   /** Shows a suggestion's diagram; null, or why it could not run. */
   readonly start: (id: string) => Promise<string | null>;
   readonly toggle: (id: string, opening: boolean) => Promise<void>;
-  /** Puts back the diagram from before the first try. */
+  /** Puts back the diagram from before the first try, or an empty canvas when there was none. */
   readonly back: () => Promise<void>;
   /** Lets the try go without redrawing: something else has taken the canvas. */
   readonly drop: () => void;
@@ -23,28 +23,47 @@ export interface Trying {
 /**
  * Trying a suggested use case before adding it (design: Teaching Flowmap): its diagram takes
  * the canvas, a throwaway Tier 1 run the backend keeps while it is tried, and Back puts the
- * diagram from before back.
+ * diagram from before back (`clear` empties the canvas when there was none).
+ *
+ * Every try, toggle, Back and drop takes a number; an answer that comes back after a newer one
+ * was asked for is not shown.
  */
 export function useTrying(
   api: TryApi,
-  { view, open, show }: { view: View | null; open: readonly string[]; show: (v: View, o: readonly string[]) => Promise<void> },
+  {
+    view,
+    open,
+    show,
+    clear,
+  }: { view: View | null; open: readonly string[]; show: (v: View, o: readonly string[]) => Promise<void>; clear: () => void },
 ): Trying {
   const [tried, setTried] = useState<string | null>(null);
   const latest = useRef({ view, open, tried });
   latest.current = { view, open, tried };
   const before = useRef<{ view: View; open: readonly string[] } | null>(null);
+  const seq = useRef(0);
+  // The number of the last try started, and of the last Back or drop.
+  const lastStart = useRef(0);
+  const lastStop = useRef(0);
 
   const start = useCallback(
     async (id: string): Promise<string | null> => {
-      const { view: v, open: o, tried: t } = latest.current;
+      const n = ++seq.current;
+      lastStart.current = n;
       try {
         const s = await api.trySuggestion(id, []);
+        if (n !== seq.current) {
+          // Let go after it was asked for, with no try since: the backend's copy goes too.
+          if (lastStop.current > n && lastStart.current === n) void api.stopTrying();
+          return null;
+        }
+        const { view: v, open: o, tried: t } = latest.current;
         if (t === null) before.current = v ? { view: v, open: o } : null;
         await show(s.view, s.open);
         setTried(id);
         return null;
       } catch (e) {
-        return String(e);
+        return n === seq.current ? String(e) : null;
       }
     },
     [api, show],
@@ -54,25 +73,33 @@ export function useTrying(
     async (id: string, opening: boolean): Promise<void> => {
       const { open: o, tried: t } = latest.current;
       if (t === null) return;
+      const n = ++seq.current;
       const s = await api.trySuggestion(t, toggled(o, id, opening));
-      await show(s.view, s.open);
+      if (n === seq.current) await show(s.view, s.open);
     },
     [api, show],
   );
 
   const back = useCallback(async (): Promise<void> => {
+    const n = ++seq.current;
+    lastStop.current = n;
     if (latest.current.tried === null) return;
     setTried(null);
     await api.stopTrying();
     const b = before.current;
     before.current = null;
     if (b) await show(b.view, b.open);
-  }, [api, show]);
+    else clear();
+  }, [api, show, clear]);
 
   const drop = useCallback((): void => {
-    setTried(null);
+    const n = ++seq.current;
+    lastStop.current = n;
     before.current = null;
-  }, []);
+    if (latest.current.tried === null) return;
+    setTried(null);
+    void api.stopTrying();
+  }, [api]);
 
   return { tried, start, toggle, back, drop };
 }
