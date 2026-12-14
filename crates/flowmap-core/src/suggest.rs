@@ -16,11 +16,11 @@ use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     ArrowFunctionBody, BindingPattern, CallExpression, Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement,
+    JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -99,10 +99,11 @@ fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Sugge
         for (start, s) in top_level(f, program, points).into_iter().chain(files(f, points)) {
             found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
         }
+        let made = made_fns(f, program);
         for (name, def) in &f.fns {
             let span = def_span(def);
             let size = span.1 - span.0;
-            let mut entries = Entries { file: f, points, inside: Some(name.as_str()), prop: None, out: Vec::new() };
+            let mut entries = Entries { file: f, points, inside: Some(name.as_str()), made: &made, prop: None, out: Vec::new() };
             match def {
                 FnDef::Func(func) => {
                     if let Some(b) = &func.body {
@@ -311,9 +312,58 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
     }
 }
 
+/// The names a file makes functions under, by which a DOM event's handler is named (Rule 6.15):
+/// its indexed functions (a method by its own name), and any `const x = () => …`,
+/// `const x = useCallback(() => …)`, `function x() {}` or `{ x: () => … }` in it.
+pub(crate) fn made_fns(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+    struct Made(BTreeSet<String>);
+    fn is_fn(e: &Expression<'_>) -> bool {
+        match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+            Expression::CallExpression(c) => {
+                matches!(&c.callee, Expression::Identifier(id) if id.name == "useCallback")
+                    && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(is_fn)
+            }
+            _ => false,
+        }
+    }
+    impl<'a> Visit<'a> for Made {
+        fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+            if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
+                && is_fn(init)
+            {
+                self.0.insert(id.name.to_string());
+            }
+            walk::walk_variable_declarator(self, it);
+        }
+
+        fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+            if is_fn(&it.value)
+                && let Some(k) = crate::flow::key_text(&it.key)
+            {
+                self.0.insert(k);
+            }
+            walk::walk_object_property(self, it);
+        }
+
+        fn visit_statement(&mut self, it: &Statement<'a>) {
+            if let Statement::FunctionDeclaration(func) = it
+                && let Some(id) = &func.id
+            {
+                self.0.insert(id.name.to_string());
+            }
+            walk::walk_statement(self, it);
+        }
+    }
+    let mut made = Made(f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect());
+    made.visit_program(program);
+    made.0
+}
+
 /// Registrations at the top level (Rule 6.15): only a named handler, its own entry.
 fn top_level(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
-    let mut top = Entries { file: f, points, inside: None, prop: None, out: Vec::new() };
+    let made = BTreeSet::new();
+    let mut top = Entries { file: f, points, inside: None, made: &made, prop: None, out: Vec::new() };
     for st in &program.body {
         if let Statement::ExpressionStatement(x) = st
             && let Expression::CallExpression(c) = x.expression.without_parentheses()
@@ -355,6 +405,8 @@ struct Entries<'f, 'a> {
     file: &'f workspace::File<'a>,
     points: &'f [EntryPoint],
     inside: Option<&'f str>,
+    /// The names functions are made under in the file (`made_fns`).
+    made: &'f BTreeSet<String>,
     /// Where the value of the object property being visited starts, and its key.
     prop: Option<(u32, String)>,
     /// Where each starts, and the suggestion, its id not yet made unique.
@@ -457,9 +509,18 @@ impl Entries<'_, '_> {
             let Some(e) = value.expression.as_expression() else { continue };
             let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
             let rel = &self.file.rel;
+            // A name the file makes no function under is a prop or a value the component was
+            // handed: whoever renders it makes the function, so the walk has nothing to run.
+            let named = |n: &str| self.made.contains(n).then(|| (format!("{rel}:{n}"), n.to_owned()));
             let (site, what) = match e.without_parentheses() {
-                Expression::Identifier(id) => (format!("{rel}:{}", id.name), id.name.to_string()),
-                Expression::StaticMemberExpression(m) => (format!("{rel}:{}", m.property.name), m.property.name.to_string()),
+                Expression::Identifier(id) => {
+                    let Some(n) = named(id.name.as_str()) else { continue };
+                    n
+                }
+                Expression::StaticMemberExpression(m) => {
+                    let Some(n) = named(m.property.name.as_str()) else { continue };
+                    n
+                }
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
                     (format!("{rel}:{}", line(self.file.text, attr.span.start)), tag.name.to_string())
                 }

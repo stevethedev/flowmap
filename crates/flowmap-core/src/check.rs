@@ -84,6 +84,9 @@ impl Places {
         spans.sort_by_key(|(a, b, _)| b - a);
         let mut v = Visitor { text: f.text, spans, out: Self::default() };
         v.visit_program(program);
+        // A DOM event is named by a function the file makes, not by a prop it was handed.
+        let made = crate::suggest::made_fns(f, program);
+        v.out.jsx.retain(|n| made.contains(n));
         v.out
     }
 }
@@ -149,10 +152,9 @@ impl<'a> Visit<'a> for Visitor<'_> {
                 JSXExpression::Identifier(id) => {
                     self.out.jsx.insert(id.name.to_string());
                 }
+                // `handlers.remove` is named `remove`, as the walk names it.
                 JSXExpression::StaticMemberExpression(m) => {
-                    if let Some(t) = self.text.get(m.span.start as usize..m.span.end as usize) {
-                        self.out.jsx.insert(t.to_owned());
-                    }
+                    self.out.jsx.insert(m.property.name.to_string());
                 }
                 // A DOM event's inline handler is found by the line of its attribute.
                 JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_) => self.made(it.span.start, None),

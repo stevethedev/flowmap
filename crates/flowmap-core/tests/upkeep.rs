@@ -52,6 +52,31 @@ fn broken_use_cases_are_found_and_offered_repairs_from_names_in_the_code() {
     }
 }
 
+/// A DOM event named by a prop the component was handed finds no function: whoever renders
+/// it makes the function, so the walk has nothing to run.
+#[test]
+fn a_dom_event_named_by_a_prop_is_broken() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points/src");
+    let click = |site: &str| Entry {
+        entry: "components/Row.tsx#Row".into(),
+        actor: "User".into(),
+        event: Some("Click".into()),
+        site: Some(format!("components/Row.tsx:{site}")),
+    };
+    let cases =
+        vec![("prop".to_owned(), click("onActivate")), ("prop-member".to_owned(), click("open")), ("made".to_owned(), click("remove"))];
+    let rows: Vec<String> = check(&src, &cases, &Catalog::builtin()).unwrap().iter().map(brief).collect();
+    assert_eq!(
+        rows,
+        [
+            "prop | nothing in components/Row.tsx is handed by onActivate |  | -",
+            "prop-member | nothing in components/Row.tsx is handed by open |  | -",
+            "made | ok |  | -",
+        ],
+        "{rows:#?}"
+    );
+}
+
 /// Every fixture's own entry checks healthy: the lookup does not cry wolf.
 #[test]
 fn every_fixture_entry_is_healthy() {

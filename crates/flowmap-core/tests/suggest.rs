@@ -61,6 +61,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "query-users | query users | api/router.ts#makeRouter | Client | - | api/router.ts:6",
             "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
+            "row-remove-click | Row remove Click | components/Row.tsx#Row | User | Click | components/Row.tsx:remove",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:6",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
