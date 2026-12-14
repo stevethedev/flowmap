@@ -15,12 +15,12 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionBody, BindingPattern, CallExpression, Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement,
+    ArrowFunctionBody, BindingPattern, CallExpression, Declaration, Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
+    JSXElementName, JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -93,13 +93,14 @@ fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Sugge
     for (f, program) in ws.files.iter().zip(programs).filter(|(f, _)| !is_test(&f.rel)) {
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
-        for (start, s) in top_level(f, program, points).into_iter().chain(files(f, points)) {
+        for (start, s) in top_level(f, program, points).into_iter().chain(files(f, program, points)) {
             found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
         }
+        let made = made_fns(f, program);
         for (name, def) in &f.fns {
             let span = def_span(def);
             let size = span.1 - span.0;
-            let mut entries = Entries { file: f, points, inside: Some(name.as_str()), prop: None, out: Vec::new() };
+            let mut entries = Entries { file: f, points, inside: Some(name.as_str()), made: &made, prop: None, out: Vec::new() };
             match def {
                 FnDef::Func(func) => {
                     if let Some(b) = &func.body {
@@ -307,9 +308,58 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
     }
 }
 
+/// The names a file makes functions under, by which a DOM event's handler is named (Rule 6.15):
+/// its indexed functions (a method by its own name), and any `const x = () => …`,
+/// `const x = useCallback(() => …)`, `function x() {}` or `{ x: () => … }` in it.
+pub(crate) fn made_fns(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+    struct Made(BTreeSet<String>);
+    fn is_fn(e: &Expression<'_>) -> bool {
+        match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+            Expression::CallExpression(c) => {
+                matches!(&c.callee, Expression::Identifier(id) if id.name == "useCallback")
+                    && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(is_fn)
+            }
+            _ => false,
+        }
+    }
+    impl<'a> Visit<'a> for Made {
+        fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+            if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
+                && is_fn(init)
+            {
+                self.0.insert(id.name.to_string());
+            }
+            walk::walk_variable_declarator(self, it);
+        }
+
+        fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+            if is_fn(&it.value)
+                && let Some(k) = crate::flow::key_text(&it.key)
+            {
+                self.0.insert(k);
+            }
+            walk::walk_object_property(self, it);
+        }
+
+        fn visit_statement(&mut self, it: &Statement<'a>) {
+            if let Statement::FunctionDeclaration(func) = it
+                && let Some(id) = &func.id
+            {
+                self.0.insert(id.name.to_string());
+            }
+            walk::walk_statement(self, it);
+        }
+    }
+    let mut made = Made(f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect());
+    made.visit_program(program);
+    made.0
+}
+
 /// Registrations at the top level (Rule 6.15): only a named handler, its own entry.
 fn top_level(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
-    let mut top = Entries { file: f, points, inside: None, prop: None, out: Vec::new() };
+    let made = BTreeSet::new();
+    let mut top = Entries { file: f, points, inside: None, made: &made, prop: None, out: Vec::new() };
     for st in &program.body {
         if let Statement::ExpressionStatement(x) = st
             && let Expression::CallExpression(c) = x.expression.without_parentheses()
@@ -320,22 +370,42 @@ fn top_level(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, point
     top.out
 }
 
+/// The names a file exports declarations under: `export function f`, `export const f = …`.
+fn declared_exports(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for st in &program.body {
+        let Statement::ExportDeclaration(e) = st else { continue };
+        match &e.declaration {
+            Declaration::FunctionDeclaration(func) => out.extend(func.id.as_ref().map(|id| id.name.to_string())),
+            Declaration::VariableDeclaration(v) => out.extend(v.declarations.iter().filter_map(|d| match &d.id {
+                BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+                _ => None,
+            })),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A file entry point (Rule 6.15): each export it names that the file makes, titled by the
-/// folders the pattern's last `**` stood for: `GET /users/[id]`.
-fn files(f: &workspace::File<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
+/// folders the pattern's last `**` stood for: `GET /users/[id]`. Only exports count, through
+/// `export { handler as GET }` to the function the file makes.
+fn files(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
+    let declared = declared_exports(program);
     let mut out = Vec::new();
     for p in points {
         let EntryPoint::File { files, exports, actor } = p else { continue };
         let Some(route) = crate::catalog::glob(files, &f.rel) else { continue };
         for e in exports {
-            let Some(def) = f.fns.get(e) else { continue };
+            let local = f.exports.get(e).or_else(|| declared.get(e));
+            let Some((name, def)) = local.and_then(|n| f.fns.get(n).map(|d| (n, d))) else { continue };
             let start = def_span(def).0;
             out.push((
                 start,
                 Suggestion {
                     id: slug(&format!("{e} {route}")),
                     title: format!("{e} /{route}"),
-                    entry: Entry { entry: format!("{}#{e}", f.rel), actor: actor.clone(), event: None, site: None },
+                    entry: Entry { entry: format!("{}#{name}", f.rel), actor: actor.clone(), event: None, site: None },
                     at: format!("{}:{}", f.rel, line(f.text, start)),
                     package: None,
                 },
@@ -351,6 +421,8 @@ struct Entries<'f, 'a> {
     file: &'f workspace::File<'a>,
     points: &'f [EntryPoint],
     inside: Option<&'f str>,
+    /// The names functions are made under in the file (`made_fns`).
+    made: &'f BTreeSet<String>,
     /// Where the value of the object property being visited starts, and its key.
     prop: Option<(u32, String)>,
     /// Where each starts, and the suggestion, its id not yet made unique.
@@ -389,7 +461,10 @@ impl Entries<'_, '_> {
 
     fn call(&mut self, it: &CallExpression<'_>) {
         let Some((root, rest)) = callee_path(&it.callee) else { return };
+        let root_name = root.clone();
         let (module, names): (Option<&str>, Vec<String>) = match self.file.imports.get(&root) {
+            // `import registerJob from "@acme/jobs"; registerJob(…)`: the module's `default`.
+            Some(imp) if imp.name == "default" && rest.is_empty() => (Some(&imp.module), vec!["default".to_owned()]),
             Some(imp) if imp.name == "*" || imp.name == "default" => (Some(&imp.module), rest),
             Some(imp) => (Some(&imp.module), std::iter::once(imp.name.clone()).chain(rest).collect()),
             None => (None, std::iter::once(root).chain(rest).collect()),
@@ -400,7 +475,8 @@ impl Entries<'_, '_> {
         };
         let args: Vec<&Expression<'_>> = it.arguments.iter().filter_map(|a| a.as_expression()).collect();
         let Some(h) = args.get(*handler).map(|h| h.without_parentheses()) else { return };
-        let last = path.last().copied().unwrap_or_default();
+        // A default import is titled by the name the file gives it.
+        let last = if path == ["default"] { root_name.as_str() } else { path.last().copied().unwrap_or_default() };
         let by_arg = title.and_then(|i| args.get(i)).and_then(|a| self.text(a));
         let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
         let title = by_arg.or(by_key).map_or_else(|| last.to_owned(), |t| format!("{last} {t}"));
@@ -410,6 +486,9 @@ impl Entries<'_, '_> {
             Expression::Identifier(id) => own(id.name.as_str()),
             _ => None,
         };
+        // A keyed site names its handler by the call, so a function the registering function
+        // makes (`const run = async () => …`) is found too.
+        let made_fn = matches!(h, Expression::Identifier(id) if self.made.contains(id.name.as_str()));
         let entry = |entry: String, site: Option<String>| Entry { entry, actor: actor.clone(), event: None, site };
         let rel = &self.file.rel;
         match self.inside {
@@ -420,7 +499,7 @@ impl Entries<'_, '_> {
                     .then(|| args.first().and_then(|a| self.text(a)))
                     .flatten()
                     .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace));
-                if let Some(k) = key.filter(|_| inline.is_some() || named_fn.is_some()) {
+                if let Some(k) = key.filter(|_| inline.is_some() || named_fn.is_some() || made_fn) {
                     self.push(inline.unwrap_or(it.span.start), title, entry(format!("{rel}#{f}"), Some(format!("{rel}:{k}"))));
                 } else if let Some(start) = inline {
                     let site = format!("{rel}:{}", line(self.file.text, start));
@@ -443,7 +522,8 @@ impl Entries<'_, '_> {
             let JSXAttributeItem::Attribute(attr) = item else { continue };
             let JSXAttributeName::Identifier(name) = &attr.name else { continue };
             let prop = name.name.as_str();
-            let Some(actor) = self.points.iter().find_map(|p| match p {
+            // The catalog lists built-ins first: a project's own entry for the prop wins.
+            let Some(actor) = self.points.iter().rev().find_map(|p| match p {
                 EntryPoint::Jsx { props, actor } if crate::catalog::prop_matches(props, prop) => Some(actor.clone()),
                 _ => None,
             }) else {

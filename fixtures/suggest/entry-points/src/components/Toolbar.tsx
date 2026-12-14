@@ -1,9 +1,16 @@
-export function Toolbar({ save }: { save: (what: string) => void }) {
-  const exportDrawing = () => save('drawing')
+function save(): void {}
+
+export function Toolbar({ save: saveAs }: { save: (what: string) => void }) {
+  const exportDrawing = () => saveAs('drawing')
   return (
     <div>
       <button onClick={exportDrawing}>Export</button>
-      <input onChange={(e) => save(e.target.value)} />
+      <input onChange={(e) => saveAs(e.target.value)} />
     </div>
   )
+}
+
+// A handler made at the module's top level.
+export function SaveButton() {
+  return <button onClick={save}>Save</button>
 }

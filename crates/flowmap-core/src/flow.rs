@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::arena::Arena;
-use crate::catalog::Sink;
+use crate::catalog::{EntryPoint, Sink};
 use crate::trace::{EMPTY_SET, Trace};
 use crate::tsgo::{self, Tsgo, utf16_offset};
 use crate::workspace::{FieldValue, FnDef, WRAPPERS, Workspace};
@@ -2110,17 +2110,17 @@ impl<'a> Run<'_, 'a> {
                         Some(JSXAttributeValue::Fragment(fr)) => Val::Data(self.eval_children(frame, &fr.children)),
                         None => Val::Unknown,
                     };
-                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2).
-                    if is_event_prop(&name)
-                        && let Val::Closure(c) = v
-                    {
+                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2). An entry with
+                    // a site may name a function made at the module's top level (`onClick={save}`).
+                    let wants_site = self.site.is_some() || !self.wanted.is_empty();
+                    if is_event_prop(&name) && (matches!(v, Val::Closure(_)) || (wants_site && matches!(v, Val::Func(..)))) {
                         let site = self.line_of(frame.file, a.span.start);
                         // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
                         // not move when lines above it change (Rule 6.2).
                         let by_name = handler_name(a).map(|h| format!("{}:{h}", self.ws.files.at(frame.file).rel));
                         // An entry with a site runs only that handler, on any element;
                         // otherwise DOM events on elements are User entries.
-                        let (wanted, named) = if self.site.is_some() || !self.wanted.is_empty() {
+                        let (wanted, named) = if wants_site {
                             if self.site_match(&site).is_some() {
                                 (true, None)
                             } else {
@@ -2130,7 +2130,17 @@ impl<'a> Run<'_, 'a> {
                         } else {
                             (component.is_none(), None)
                         };
-                        if wanted && self.handler_sites.insert(site.clone()) {
+                        let closure = match &v {
+                            Val::Closure(c) => Some(*c),
+                            _ if wanted => self.target(v.clone()).map(|t| {
+                                self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
+                                self.closures.len() - 1
+                            }),
+                            _ => None,
+                        };
+                        if let Some(c) = closure.filter(|_| wanted)
+                            && self.handler_sites.insert(site.clone())
+                        {
                             self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
                         }
                     }
@@ -2302,6 +2312,16 @@ impl<'a> Run<'_, 'a> {
             }
             _ => None,
         }
+    }
+
+    /// The argument a call entry point says `callee` registers as its handler (Rule 6.15).
+    fn entry_point_handler(&self, frame: &Frame, callee: &Expression<'_>) -> Option<usize> {
+        let (module, function) = self.boundary_name(frame, callee)?;
+        let path: Vec<&str> = function.split('.').collect();
+        self.ws.catalog.entry_point.iter().find_map(|p| match p {
+            EntryPoint::Call { handler, .. } if p.calls(Some(&module), &path) => Some(*handler),
+            _ => None,
+        })
     }
 
     /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.
@@ -3045,7 +3065,12 @@ impl<'a> Run<'_, 'a> {
         {
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
-            let handed = c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e));
+            // A call entry point names the argument that is its handler (Rule 6.15): only that one.
+            let mut args = c.arguments.iter().filter_map(|a| a.as_expression());
+            let handed = match self.entry_point_handler(frame, &c.callee) {
+                Some(i) => args.nth(i).and_then(|e| self.peek_fn(frame, e)),
+                None => args.find_map(|e| self.peek_fn(frame, e)),
+            };
             if let Some(f) = handed
                 && let Some(t) = self.target(f)
             {
@@ -3631,7 +3656,9 @@ impl<'a> Run<'_, 'a> {
         // An event prop: `on` and the event (`onClick`).
         let event = h.prop.strip_prefix("on").unwrap_or(&h.prop);
         let ev = self.event_datum(&h.site, event);
-        self.actors.push(format!("actor User : dom-event {} {}", h.prop, h.site));
+        // An entry with a site names its actor (a jsx entry point's, Rule 6.15); otherwise the User.
+        let actor = if self.site.is_some() { self.entry_actor.clone() } else { "User".to_owned() };
+        self.actors.push(format!("actor {actor} : dom-event {} {}", h.prop, h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
         frame.locals = t.env;
         if let Some(p) = t.def.params().items.first() {
@@ -3644,7 +3671,7 @@ impl<'a> Run<'_, 'a> {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }
         let got = frame.delivered.clone();
-        self.exchange("actor:User", &t.box_id, BTreeSet::from([ev]), got);
+        self.exchange(&format!("actor:{actor}"), &t.box_id, BTreeSet::from([ev]), got);
     }
 }
 
