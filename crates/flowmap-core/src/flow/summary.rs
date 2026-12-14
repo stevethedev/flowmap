@@ -354,14 +354,12 @@ pub(super) fn pair(
 /// with another datum already.
 fn pair_wholes(data: &Arena<Datum>, mut old: D, mut new: D, out: &mut HashMap<D, D>) -> bool {
     loop {
-        if old != new {
-            match out.get(&old) {
-                Some(x) if *x != new => return false,
-                Some(_) => {}
-                None => {
-                    out.insert(old, new);
-                }
+        match out.get(&old) {
+            Some(x) if *x != new => return false,
+            None if old != new => {
+                out.insert(old, new);
             }
+            Some(_) | None => {}
         }
         match (data.at(old).part_of, data.at(new).part_of) {
             (Some((a, _)), Some((b, _))) => (old, new) = (a, b),

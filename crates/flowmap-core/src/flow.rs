@@ -1195,9 +1195,6 @@ impl<'a> Run<'_, 'a> {
 
     /// Gives `d` what of `ty` it lacks, and keeps that for a later call like this one.
     fn give_ty(&mut self, d: D, ty: &Ty) {
-        if ty == &Ty::default() {
-            return;
-        }
         // Only what it changes: a datum that had its type has nothing to give again.
         if self.fill_ty(d, ty) && self.recording > 0 {
             self.journal.push(Effect::Typed(d, Box::new(ty.clone())));
