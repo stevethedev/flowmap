@@ -111,3 +111,15 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     let review = &traces["review-confirm-double-click"];
     assert!(review.contains("actor:Operator") && !review.contains("actor:User"), "{review}");
 }
+
+#[test]
+fn an_inline_dom_handler_a_site_names_without_an_event_is_one_handler() {
+    let root = PathBuf::from("/project/src");
+    let text = "export function App() {\n  return <button onClick={() => fetch(\"/api/save\")}>Save</button>;\n}\n";
+    let sources = flowmap_core::Sources::from_files(&root, vec![("App.tsx".into(), text.into())]);
+    let entry = flowmap_core::Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: None, site: Some("App.tsx:2".into()) };
+    let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    // Collected once as it is made (Rule 6.10), not again as the element's onClick.
+    assert!(trace.contains("actor User : handler App.tsx:2") && !trace.contains("dom-event"), "{trace}");
+}

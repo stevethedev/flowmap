@@ -2175,9 +2175,10 @@ impl<'a> Run<'_, 'a> {
                             (component.is_none(), None)
                         };
                         // A site already collected (a component rendered again) makes no new closure;
-                        // another event on the same line is another handler.
+                        // another event on the same line is another handler. An inline function a site
+                        // entry already collected as it was made (`closure`, by its bare site) is not.
                         let collected = format!("{site} {name}");
-                        if wanted && !self.handler_sites.contains(&collected) {
+                        if wanted && !self.handler_sites.contains(&collected) && !self.handler_sites.contains(&site) {
                             let closure = match &v {
                                 Val::Closure(c) => Some(*c),
                                 _ => self.target(v.clone()).map(|t| {
@@ -3115,6 +3116,7 @@ impl<'a> Run<'_, 'a> {
         let key = if self.site_handler { self.call_key(frame, c) } else { None };
         // A call entry point names the argument that is its handler (Rule 6.15): only that one.
         let handler_arg = key.as_ref().and_then(|_| self.entry_point_handler(frame, &c.callee));
+        let handler_expr = handler_arg.and_then(|i| c.arguments.iter().filter_map(|a| a.as_expression()).nth(i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         if let Some(k) = &key
@@ -3123,10 +3125,9 @@ impl<'a> Run<'_, 'a> {
         {
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
-            let mut args = c.arguments.iter().filter_map(|a| a.as_expression());
-            let handed = match handler_arg {
-                Some(i) => args.nth(i).and_then(|e| self.peek_fn(frame, e)),
-                None => args.find_map(|e| self.peek_fn(frame, e)),
+            let handed = match (handler_arg, handler_expr) {
+                (Some(_), e) => e.and_then(|e| self.peek_fn(frame, e)),
+                (None, _) => c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e)),
             };
             if let Some(f) = handed
                 && let Some(t) = self.target(f)
@@ -3136,9 +3137,7 @@ impl<'a> Run<'_, 'a> {
                 self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
             }
         }
-        let handler_start = handler_arg
-            .and_then(|i| c.arguments.iter().filter_map(|a| a.as_expression()).nth(i))
-            .map(|e| e.without_parentheses().span().start);
+        let handler_start = handler_expr.map(|e| e.without_parentheses().span().start);
         self.call_keys.push((key, handler_start));
         self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
