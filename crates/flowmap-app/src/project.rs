@@ -421,9 +421,10 @@ impl Project {
 
     /// Names the datum known by `key` in `case` (`None` gives it back its code's name),
     /// drops older keys for the same datum (`others`), and saves `names.toml` through a
-    /// temporary file and a rename.
+    /// temporary file and a rename. The names change only once the file is written.
     pub(crate) fn set_name(&mut self, case: &str, key: &str, others: &[String], name: Option<&str>) -> Result<(), ProjectError> {
-        let entry = self.names.entry(case.to_owned()).or_default();
+        let mut names = self.names.clone();
+        let entry = names.entry(case.to_owned()).or_default();
         for k in others {
             entry.0.remove(k);
         }
@@ -432,7 +433,9 @@ impl Project {
         }
         // The folder must be the project's own: `.flowmap` itself may not lead elsewhere.
         let dir = self.inside(".flowmap")?;
-        write_config(&dir.join("names.toml"), NAMES, &write_names(&self.names)?)
+        write_config(&dir.join("names.toml"), NAMES, &write_names(&names)?)?;
+        self.names = names;
+        Ok(())
     }
 
     pub(crate) fn summaries(&self) -> Vec<UseCaseSummary> {
@@ -555,6 +558,19 @@ mod tests {
         // A name the trace cannot hold is refused when read.
         std::fs::write(dir.join(NAMES), "[save]\n\"a#f=x\" = \"two words\"\n").unwrap();
         assert!(matches!(Project::open(&dir), Err(ProjectError::Config(_))));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_saved_is_not_kept() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, p) = project(case);
+        let mut p = p.unwrap();
+        p.set_name("save", "app.ts#onSave=r", &[], Some("receipt")).unwrap();
+        let huge = "x".repeat(usize::try_from(MAX_CONFIG).unwrap());
+        p.set_name("save", "app.ts#onSave=d", &["app.ts#onSave=r".into()], Some(&huge)).unwrap_err();
+        assert_eq!(p.names["save"].0.len(), 1);
+        assert_eq!(p.names["save"].0["app.ts#onSave=r"], "receipt");
         drop(std::fs::remove_dir_all(dir));
     }
 

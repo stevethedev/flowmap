@@ -93,10 +93,12 @@ describe("editing an entry", () => {
     }
   });
 
-  it("offers at most a few arguments, whatever index an entry names", () => {
+  it("offers no more arguments than the catalog allows, whatever index an entry names", () => {
     const teach = { kind: "sink", module: "m", function: "f", payload: 1e9, actor: "Mail", target_arg: null } as const;
     const call = callOf(row({ kind: "sink", teach }));
-    expect(call.args.length).toBeLessThanOrEqual(16);
+    expect(call.args.length).toBe(65);
+    const last = { ...teach, payload: 64 };
+    expect(entryOf(formOf(last), callOf(row({ kind: "sink", teach: last })))).toEqual({ entry: last });
     expect("problem" in entryOf(formOf(teach), call)).toBe(true);
     expect(() => callOf(row({ kind: "sink", teach: { ...teach, payload: 4294967295 } }))).not.toThrow();
   });
