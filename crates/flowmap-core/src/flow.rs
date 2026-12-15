@@ -1201,8 +1201,9 @@ impl<'a> Run<'_, 'a> {
 
     /// How calls on `d`, which a reused walk made, would dispatch differently were it made
     /// anew: its class, the workspace class a written type names (Rule 1.15), 2D context, and a
-    /// learned type that is a way back to an actor (a sink's, Rule 6.12). Other learned types
-    /// dispatch the same whichever datum holds them.
+    /// learned type that is a way back to an actor (a sink's, Rule 6.12). Other named types are
+    /// not checked: a catalog type that is no sink's still reaches its actor, but checking every
+    /// named type costs a third more on `hedge build`.
     fn made_state(&self, d: D) -> u64 {
         let datum = self.data.at(d);
         let named = datum.ty.named.as_ref().filter(|(m, t)| self.ws.catalog.sink_type(m, t));
