@@ -1,5 +1,6 @@
-// run sends to alpha, then to beta. The second call reuses the first's walk (Rule 5.1) with
-// the same job, and still sends to alpha first (Rule 6.14).
+// run sends to alpha, then to beta, and leaves its field holding alpha, as it first read it. The
+// second call reuses the first's walk (Rule 5.1) with the same job, and still sends to alpha first,
+// then beta (Rule 6.14).
 import type { QueueClient } from './queues'
 class Twice {
   #queue: QueueClient
@@ -9,6 +10,7 @@ class Twice {
     await this.#queue.add('job', job)
     this.#queue = second
     await this.#queue.add('job', job)
+    this.#queue = first
   }
 }
 type Q = QueueClient
