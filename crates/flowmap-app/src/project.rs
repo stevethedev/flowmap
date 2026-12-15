@@ -303,8 +303,9 @@ fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, en
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
     let tables = doc.get_mut(kind).and_then(toml_edit::Item::as_array_of_tables_mut).ok_or_else(changed)?;
     let table = tables.get(index).ok_or_else(changed)?;
-    let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str);
-    if field("module") != Some(expect.module.as_str()) || field("function") != Some(expect.function.as_str()) {
+    // A missing key reads as empty, as `rows_of` lists it: a `[[mutator]]` has neither.
+    let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str).unwrap_or_default();
+    if field("module") != expect.module || field("function") != expect.function {
         return Err(changed());
     }
     tables.remove(index);
@@ -656,6 +657,19 @@ mod tests {
         assert!(text.contains("# Our own: the email client.\n[[sink]]"), "{text}");
         assert!(text.contains("[[handler]]"), "{text}");
         assert!(!Project::open(&dir).unwrap().catalog.ignored("clsx", "default"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_entry_without_a_module_or_function_is_removed_by_its_empty_key() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), "[[mutator]]\nmethods = [\"draw\"]\n").unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let empty = Key { module: rows[0].module.clone(), function: rows[0].function.clone() };
+        assert_eq!((empty.module.as_str(), empty.function.as_str()), ("", ""));
+        remove_catalog_entry(&dir, "mutator", 0, &empty).unwrap();
+        assert!(catalog_rows(&dir).unwrap().is_empty());
         drop(std::fs::remove_dir_all(dir));
     }
 

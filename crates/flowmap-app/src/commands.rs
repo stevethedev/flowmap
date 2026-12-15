@@ -13,8 +13,8 @@ use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, SuggestedUseCase, editor, job,
-    lock, millis, open_watching, places, project, run_job, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, SuggestedUseCase, editor,
+    forget_derived, job, lock, millis, open_watching, places, project, rerun_needed, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -49,22 +49,36 @@ pub(crate) async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<O
     Ok(Some(open_watching(&app, &state, &root)))
 }
 
+/// How many times `analyze` runs a use case whose settings keep changing while it runs.
+const SETTINGS_RETRIES: u32 = 3;
+
 /// Analyzes one use case of the open project and returns its top view. From then on,
 /// a change to its sources re-analyzes it (see `watch`).
 #[tauri::command]
 pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
-    let job = job(&state, &case)?;
     let tsc = tsc(&app);
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
-    // Opening a use case starts the compiler afresh: files outside the watched folder
-    // may have changed since the last one.
-    *lock(&state.compiler) = None;
-    let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
-        .await
-        .map_err(|e| e.to_string())?;
-    *lock(&state.compiler) = compiler;
-    let (analysis, tier) = result?;
+    // Settings replaced while it ran (the watcher only re-runs a use case already on screen):
+    // run again with the new ones, a few times at most, rather than show the old ones' result.
+    let mut tries = 0;
+    let (analysis, tier) = loop {
+        let epoch = state.settings_epoch.load(Ordering::SeqCst);
+        let job = job(&state, &case)?;
+        let tsc = tsc.clone();
+        // Opening a use case starts the compiler afresh: files outside the watched folder
+        // may have changed since the last one.
+        *lock(&state.compiler) = None;
+        let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
+            .await
+            .map_err(|e| e.to_string())?;
+        *lock(&state.compiler) = compiler;
+        let done = result?;
+        tries += 1;
+        if !rerun_needed(epoch, state.settings_epoch.load(Ordering::SeqCst)) || tries >= SETTINGS_RETRIES {
+            break done;
+        }
+    };
     if state.generation.load(Ordering::SeqCst) != generation {
         return Err("superseded by a newer analysis".into());
     }
@@ -190,8 +204,7 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
         names
     };
     a.model.rename(&names);
-    state.forget_caches();
-    *lock(&state.earlier) = None;
+    forget_derived(&state);
     let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     let label = a.model.label_of(&key);
     let view = view::view(&a.model, &a.tree, &set);
@@ -402,10 +415,11 @@ struct Ran {
     model: Option<Model>,
 }
 
-/// What each use case that ran says about the catalog, and whether every one ran.
+/// What each use case that ran says about the catalog, and whether every one ran over code
+/// that all parsed: a file that does not parse hides its calls, so a count of 0 proves nothing.
 fn facts(models: &[Ran]) -> Across {
     let facts = models.iter().filter_map(|r| r.model.as_ref().map(|m| teach::Facts::of(&r.id, &r.source, m))).collect();
-    Across { facts, complete: models.iter().all(|r| r.model.is_some()) }
+    Across { facts, complete: models.iter().all(|r| r.model.as_ref().is_some_and(|m| m.diagnostics.broken.is_empty())) }
 }
 
 /// Calls in the use case on screen that leave the workspace with no catalog entry
@@ -458,7 +472,7 @@ async fn across(state: &App) -> Res<Across> {
 
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
 /// Flowmap's own, each with the calls and use cases it was applied in across every use case.
-/// `complete` is false when a use case did not run, so a count of 0 does not prove an entry stale.
+/// `complete` is false when a use case did not run or read a file that does not parse, so a count of 0 does not prove an entry stale.
 #[tauri::command]
 pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -748,4 +762,27 @@ pub(crate) async fn install_update(app: AppHandle, state: State<'_, App>, versio
         .await
         .map_err(|e| e.to_string())?;
     app.restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_with_a_broken_file_leaves_the_facts_incomplete() {
+        let tmp = std::env::temp_dir().join(format!("flowmap-facts-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&tmp));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("app.ts"), "export function onSubmit(name: string) {\n  return name;\n}\n").unwrap();
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap();
+        let opts = Options::new(Tier::One, Level::Function);
+        let ran = |model| Ran { id: "a".into(), title: "a".into(), source: ".".into(), model: Some(model) };
+        let clean = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
+        assert!(facts(&[ran(clean)]).complete);
+        std::fs::write(tmp.join("draft.ts"), "export const x = {\n  a: (\n}\n").unwrap();
+        let broken = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
+        drop(std::fs::remove_dir_all(&tmp));
+        assert_eq!(broken.diagnostics.broken.len(), 1);
+        assert!(!facts(&[ran(broken)]).complete);
+    }
 }

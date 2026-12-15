@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { afterRemoving } from "./cases";
+import { afterRemoving, systemStatus } from "./cases";
 
 const list = (...ids: string[]): { id: string }[] => ids.map((id) => ({ id }));
 
@@ -13,6 +13,11 @@ describe("afterRemoving", () => {
     expect(afterRemoving(list("a", "b", "c"), list("a", "b"), "c")).toBe("b");
   });
 
+  it("falls back to the first case left when none of the old ones is", () => {
+    expect(afterRemoving(list("a"), list("b"), "a")).toBe("b");
+    expect(afterRemoving(list("a", "b"), list("x"), "a")).toBe("x");
+  });
+
   it("is null when no case is left", () => {
     expect(afterRemoving(list("a"), [], "a")).toBeNull();
   });
@@ -24,5 +29,13 @@ describe("afterRemoving", () => {
   it("starts on the first case when none was shown", () => {
     expect(afterRemoving([], list("x", "y"), "")).toBe("x");
     expect(afterRemoving([], [], "")).toBeNull();
+  });
+});
+
+describe("systemStatus", () => {
+  it("counts the use case boxes", () => {
+    const boxes = [{ kind: "usecase" }, { kind: "actor" }, { kind: "usecase" }] as const;
+    expect(systemStatus({ boxes })).toBe("System · 2 use cases · open one to see its own diagram");
+    expect(systemStatus({ boxes: [] })).toBe("System · 0 use cases · open one to see its own diagram");
   });
 });
