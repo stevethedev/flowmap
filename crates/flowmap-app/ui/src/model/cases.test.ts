@@ -20,4 +20,9 @@ describe("afterRemoving", () => {
   it("takes the first case left when the shown one was not in the old list", () => {
     expect(afterRemoving([], list("x", "y"), "gone")).toBe("x");
   });
+
+  it("starts on the first case when none was shown", () => {
+    expect(afterRemoving([], list("x", "y"), "")).toBe("x");
+    expect(afterRemoving([], [], "")).toBeNull();
+  });
 });

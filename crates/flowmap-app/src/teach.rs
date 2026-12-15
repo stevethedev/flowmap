@@ -188,12 +188,11 @@ pub(crate) fn uses(rows: Vec<CatalogRow>, facts: &[Facts]) -> Vec<CatalogUse> {
             }
         }
     }
-    let counts: Vec<(usize, usize)> =
-        (0..rows.len()).map(|i| used.get(&i).map_or((0, 0), |(sites, cases)| (sites.len(), cases.len()))).collect();
     rows.into_iter()
-        .zip(counts)
-        .map(|(row, (calls, use_cases))| {
+        .enumerate()
+        .map(|(i, row)| {
             if RECORDED.contains(&row.kind.as_str()) {
+                let (calls, use_cases) = used.get(&i).map_or((0, 0), |(sites, cases)| (sites.len(), cases.len()));
                 CatalogUse { calls: Some(calls), use_cases: Some(use_cases), row }
             } else {
                 CatalogUse { row, calls: None, use_cases: None }
