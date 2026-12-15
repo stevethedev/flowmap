@@ -34,6 +34,7 @@ import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
+import { comparable } from "./model/since";
 import type { BoxKind, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
@@ -85,12 +86,14 @@ function Workspace(): React.JSX.Element {
   const fail = useCallback((e: unknown): void => {
     setStatus({ text: `Error: ${String(e)}`, tone: "error" });
   }, []);
-  const comparing = useComparison(project, view, open, useCase !== "" && !inSystem, fail);
-
-  /** Lays out a view and shows it; after a source change (`keep`) the camera, selection and trace stay. */
+  /**
+   * Lays out a view and shows it; after a source change (`keep`) the camera, selection and trace stay.
+   * Nothing is set when `isCurrent` says the view was let go while it was laid out.
+   */
   const show = useCallback(
-    async (v: View, o: readonly string[], focus?: string, keep = false) => {
+    async (v: View, o: readonly string[], focus?: string, keep = false, isCurrent: () => boolean = () => true) => {
       const l = await layout(v);
+      if (!isCurrent()) return;
       setView(v);
       setOpen(o);
       setPlaced(l.boxes);
@@ -114,8 +117,14 @@ function Workspace(): React.JSX.Element {
     setSel(null);
     setTrace(null);
   }, []);
-  const trying = useTrying(backend, { view, open, show, clear: clearCanvas });
+  const showTried = useCallback(
+    (v: View, o: readonly string[], isCurrent: () => boolean) => show(v, o, undefined, false, isCurrent),
+    [show],
+  );
+  const trying = useTrying(backend, { view, open, show: showTried, clear: clearCanvas });
   const dropTry = trying.drop;
+  // A tried suggestion is not the saved use case: nothing compares it, and its boxes get no marks.
+  const comparing = useComparison(project, view, open, comparable({ useCase, inSystem, tried: trying.tried }), fail);
   // What is saved is the use case's own view, never a try or a preview on top of it, nor what is
   // still on screen while another use case is analyzed (a dropped try stays there until then).
   const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing || busy);
@@ -123,7 +132,7 @@ function Workspace(): React.JSX.Element {
   const runCase = useCallback(
     async (id: string) => {
       // Another use case takes the canvas: a try on it goes.
-      dropTry();
+      const dropped = dropTry();
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -148,12 +157,14 @@ function Workspace(): React.JSX.Element {
         const b = a.diagnostics.broken.at(0);
         setStale(b ? `${b.file}:${b.line} does not parse (${b.message}); the diagram may be incomplete` : null);
       } catch (e) {
+        // The try's diagram is still on screen: clear it, so nothing of it is saved to the use case before.
+        if (dropped) clearCanvas();
         fail(e);
       } finally {
         setBusy(false);
       }
     },
-    [show, restoreNext, say, fail, dropTry],
+    [show, restoreNext, say, fail, dropTry, clearCanvas],
   );
 
   // Bumped each time a project opens: the catalog panel drops what it read for the one before.
@@ -312,8 +323,6 @@ function Workspace(): React.JSX.Element {
   const { tried, toggle: toggleTried } = trying;
   const toggleBox = useCallback(
     async (id: string, opening: boolean) => {
-      // A preview is a picture of what an entry would do: its boxes do not open.
-      if (teach.previewing) return;
       // A suggestion being tried opens its boxes in its own diagram, not the use case's.
       if (tried !== null) {
         try {
@@ -323,6 +332,8 @@ function Workspace(): React.JSX.Element {
         }
         return;
       }
+      // A preview is a picture of what an entry would do: its boxes do not open.
+      if (teach.previewing) return;
       // In the system view a use case opens as its own diagram.
       if (id.startsWith(CASE_PREFIX)) {
         if (opening) void runCase(id.slice(CASE_PREFIX.length));
@@ -461,7 +472,10 @@ function Workspace(): React.JSX.Element {
     backend.openProject().then(opened, fail);
   };
 
+  const { previewing, back: backFromPreview } = teach;
   const findUseCases = useCallback(async () => {
+    // A preview gives way first: a tried suggestion's boxes must open.
+    if (previewing) await backFromPreview();
     openPanel("suggest");
     setSuggested(null);
     try {
@@ -470,7 +484,7 @@ function Workspace(): React.JSX.Element {
       setPanel("inspector");
       fail(e);
     }
-  }, [fail, openPanel]);
+  }, [fail, openPanel, previewing, backFromPreview]);
   const addUseCases = useCallback(
     async (ids: string[]) => {
       try {
@@ -529,7 +543,7 @@ function Workspace(): React.JSX.Element {
         search={view && trying.tried === null ? { find, kindOf, onJump: (h) => void jump(h) } : null}
         mode={view ? mode : null}
         onMode={setMode}
-        comparing={view && !inSystem ? comparing : null}
+        comparing={view && !inSystem && trying.tried === null ? comparing : null}
         diagnostics={diag ? { shown: diagnosticsShown, gaps: view?.gaps.length ?? 0 } : null}
         onDiagnostics={() => {
           openPanel(diagnosticsShown ? "inspector" : "diagnostics");

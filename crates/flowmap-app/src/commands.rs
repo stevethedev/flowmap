@@ -241,7 +241,7 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
     }
     let tables: Vec<(&str, &str)> = tables.iter().map(|(id, t)| (*id, t.as_str())).collect();
     project::append_use_cases(&root, &tables).map_err(|e| e.to_string())?;
-    *lock(&state.trying) = None;
+    find::stop(&state.trying, &state.try_generation);
     Ok(open_watching(&app, &state, &root))
 }
 
@@ -262,25 +262,30 @@ fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job
 }
 
 /// A suggestion's diagram before it is added, with `open` boxes open (design: Teaching Flowmap).
-/// It runs once at Tier 1 and is kept while it is tried; nothing is watched or written.
+/// It runs once at Tier 1 and is kept while it is tried; nothing is watched or written. With a
+/// `toggle`, that box opens or closes in the try's own tree. A run that a newer try, `stop_trying`
+/// or another folder overtook is not kept (ids are slugs, so an old one could pass for a new one).
 #[tauri::command]
-pub(crate) async fn try_suggestion(state: State<'_, App>, id: String, open: Vec<String>) -> Res<Shown> {
-    let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open));
+pub(crate) async fn try_suggestion(state: State<'_, App>, id: String, open: Vec<String>, toggle: Option<find::Toggle>) -> Res<Shown> {
+    let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open, toggle.as_ref()));
     if let Some((view, open)) = kept {
         return Ok(Shown { open, view });
     }
     let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
     let j = suggestion_job(&state, &s)?;
+    let at = find::begin(&state.try_generation);
     let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
-    let (view, open) = t.view(&open);
-    *lock(&state.trying) = Some(t);
+    let (view, open) = t.view(&open, toggle.as_ref());
+    if !find::install_if_current(&state.trying, &state.try_generation, at, t) {
+        return Err("the try was let go".into());
+    }
     Ok(Shown { open, view })
 }
 
-/// Lets go of the suggestion being tried.
+/// Lets go of the suggestion being tried, and of one still running.
 #[tauri::command]
 pub(crate) fn stop_trying(state: State<'_, App>) {
-    *lock(&state.trying) = None;
+    find::stop(&state.trying, &state.try_generation);
 }
 
 /// Runs every suggestion at Tier 1 in the background, sending each one's reach as it is done

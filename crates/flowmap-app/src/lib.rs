@@ -55,6 +55,8 @@ struct App {
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The suggestion being tried before it is added (design: Teaching Flowmap).
     trying: Mutex<Option<find::Trying>>,
+    /// Bumped by each fresh try, `stop_trying` and opening a folder: a try that finishes after is not kept.
+    try_generation: AtomicU64,
     /// Set to stop the ranking under way; each ranking gets a new one.
     ranking: Mutex<std::sync::Arc<AtomicBool>>,
     /// The system view, until a file in the project or its use cases change.
@@ -207,7 +209,7 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *lock(&state.analysis) = None;
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
-    *lock(&state.trying) = None;
+    find::stop(&state.trying, &state.try_generation);
     lock(&state.ranking).store(true, Ordering::SeqCst);
     state.forget_caches();
     *lock(&state.earlier) = None;
@@ -798,6 +800,7 @@ mod bindings {
             Renamed::decl(&cfg),
             SuggestedUseCase::decl(&cfg),
             find::Rank::decl(&cfg),
+            find::Toggle::decl(&cfg),
             Ranked::decl(&cfg),
             Updated::decl(&cfg),
             Diagnostics::decl(&cfg),
