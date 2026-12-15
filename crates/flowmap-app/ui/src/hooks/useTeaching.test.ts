@@ -295,6 +295,36 @@ describe("useTeaching", () => {
     expect(hook.result.current.previewing).toBe(false);
   });
 
+  it("shows nothing when Back was pressed while a preview was pending", async () => {
+    let resolve: (p: Preview) => void = () => {};
+    const a = api({
+      previewEntry: vi.fn(
+        () =>
+          new Promise<Preview>((r) => {
+            resolve = r;
+          }),
+      ),
+    });
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    await act(async () => {
+      resolve(preview);
+      await one;
+    });
+    expect(show).not.toHaveBeenCalled();
+    expect(hook.result.current.previewing).toBe(false);
+    expect(hook.result.current.teaching).toBe(call);
+  });
+
   it("gives back why a preview or a save failed", async () => {
     const a = api({
       previewEntry: vi.fn(() => Promise.reject(new Error("write exactly one entry, not 0"))),

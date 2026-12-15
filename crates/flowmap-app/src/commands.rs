@@ -12,8 +12,8 @@ use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, job, lock,
-    millis, open_watching, places, project, run_job, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, forget_derived,
+    job, lock, millis, open_watching, places, project, rerun_needed, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -48,22 +48,36 @@ pub(crate) async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<O
     Ok(Some(open_watching(&app, &state, &root)))
 }
 
+/// How many times `analyze` runs a use case whose settings keep changing while it runs.
+const SETTINGS_RETRIES: u32 = 3;
+
 /// Analyzes one use case of the open project and returns its top view. From then on,
 /// a change to its sources re-analyzes it (see `watch`).
 #[tauri::command]
 pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
-    let job = job(&state, &case)?;
     let tsc = tsc(&app);
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
-    // Opening a use case starts the compiler afresh: files outside the watched folder
-    // may have changed since the last one.
-    *lock(&state.compiler) = None;
-    let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
-        .await
-        .map_err(|e| e.to_string())?;
-    *lock(&state.compiler) = compiler;
-    let (analysis, tier) = result?;
+    // Settings replaced while it ran (the watcher only re-runs a use case already on screen):
+    // run again with the new ones, a few times at most, rather than show the old ones' result.
+    let mut tries = 0;
+    let (analysis, tier) = loop {
+        let epoch = state.settings_epoch.load(Ordering::SeqCst);
+        let job = job(&state, &case)?;
+        let tsc = tsc.clone();
+        // Opening a use case starts the compiler afresh: files outside the watched folder
+        // may have changed since the last one.
+        *lock(&state.compiler) = None;
+        let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
+            .await
+            .map_err(|e| e.to_string())?;
+        *lock(&state.compiler) = compiler;
+        let done = result?;
+        tries += 1;
+        if !rerun_needed(epoch, state.settings_epoch.load(Ordering::SeqCst)) || tries >= SETTINGS_RETRIES {
+            break done;
+        }
+    };
     if state.generation.load(Ordering::SeqCst) != generation {
         return Err("superseded by a newer analysis".into());
     }
@@ -189,8 +203,7 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
         names
     };
     a.model.rename(&names);
-    state.forget_caches();
-    *lock(&state.earlier) = None;
+    forget_derived(&state);
     let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     let label = a.model.label_of(&key);
     let view = view::view(&a.model, &a.tree, &set);
