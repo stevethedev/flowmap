@@ -243,9 +243,6 @@ function Workspace(): React.JSX.Element {
     };
   }, [show, pulse, say, fail]);
 
-  // Settings edited on disk: the use cases may differ. A use case still there follows in the
-  // re-run's update; one removed or renamed gives way to its neighbour; the system view is made
-  // again (design: Teaching Flowmap).
   // The system view made again, where the camera is: Rust forgets it whenever the settings change.
   const redrawSystem = useCallback(async (): Promise<void> => {
     try {
@@ -255,6 +252,9 @@ function Workspace(): React.JSX.Element {
       fail(e);
     }
   }, [show, fail]);
+  // Settings edited on disk: the use cases may differ. A use case still there follows in the
+  // re-run's update; one removed or renamed gives way to its neighbour; the system view is made
+  // again (design: Teaching Flowmap).
   const shown = useRef({ project, useCase });
   shown.current = { project, useCase };
   useEffect(() => {

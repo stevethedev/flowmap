@@ -41,6 +41,11 @@ export function emptyForm(call: UnknownCall): TeachForm {
   return { effect: null, actor: "", arg: null, key: call.keys[0] ?? { module: "", function: "" } };
 }
 
+/** Whether the form is a sink sending back to the use case's own actor, so it names none. */
+export function sendsBack(form: TeachForm): boolean {
+  return form.effect === "sends" && form.ownActor === true;
+}
+
 /** One word, as the trace holds actors: letters, digits and `_`. */
 const ONE_WORD = /^[\p{L}\p{N}_]+$/u;
 
@@ -49,7 +54,7 @@ export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | 
   const choice = EFFECTS.find((e) => e.id === form.effect);
   if (!choice) return { problem: "Pick what the call does." };
   const actor = form.actor.trim();
-  const ownActor = choice.id === "sends" && form.ownActor === true;
+  const ownActor = sendsBack(form);
   if (choice.actor && !ownActor && !ONE_WORD.test(actor)) return { problem: "Name who it reaches, in one word: OpenAI, Database." };
   const { module, function: fn } = form.key;
   switch (choice.id) {

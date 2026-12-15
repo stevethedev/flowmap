@@ -70,8 +70,8 @@ export function formOf(teach: Teach): TeachForm {
 
 /** Arguments offered by place when no call is at hand: at least three, and the one sent. */
 const ARGS = 3;
-/** At most this many, whatever index the file names: one past it fails `entryOf`'s range check. */
-const MAX_ARGS = 16;
+/** At most one per index the core's catalog accepts (`MAX_ARG`, 64): a larger index fails `entryOf`'s range check. */
+const MAX_ARGS = 65;
 
 /** A call for Teach's panel to edit an entry by: its own key, its arguments by place. */
 export function callOf(row: CatalogRow): UnknownCall {

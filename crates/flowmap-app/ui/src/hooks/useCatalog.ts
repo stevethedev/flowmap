@@ -3,28 +3,29 @@ import type { CatalogList } from "../types";
 
 /**
  * The catalog panel's list (design: Teaching Flowmap): undefined while it is read, null when
- * it could not be. `projectKey` changes when another project opens: the old list goes, and a
- * read started for the old project is dropped when it lands.
+ * it could not be. Only the latest read lands: one overtaken by a newer read, or started for
+ * the project before `projectKey` changed (another project opened, and the old list goes), is dropped.
  */
 export function useCatalog(
   read: () => Promise<CatalogList>,
   projectKey: number,
 ): { list: CatalogList | null | undefined; refresh: () => void } {
   const [list, setList] = useState<CatalogList | null | undefined>(undefined);
-  const current = useRef(projectKey);
+  const latest = useRef(0);
   useEffect(() => {
-    current.current = projectKey;
+    latest.current += 1;
     setList(undefined);
   }, [projectKey]);
   const refresh = useCallback((): void => {
-    const asked = current.current;
+    latest.current += 1;
+    const asked = latest.current;
     setList(undefined);
     read().then(
       (l) => {
-        if (current.current === asked) setList(l);
+        if (latest.current === asked) setList(l);
       },
       () => {
-        if (current.current === asked) setList(null);
+        if (latest.current === asked) setList(null);
       },
     );
   }, [read]);
