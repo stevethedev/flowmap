@@ -1,6 +1,6 @@
 //! Calls that leave the workspace and that no catalog entry covers (design: Teaching Flowmap).
 
-#![expect(clippy::unwrap_used, reason = "test helpers fail the test the same way the tests do")]
+#![expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "test helpers fail the test the same way the tests do")]
 
 use flowmap_core::catalog::Catalog;
 use flowmap_core::unknown::{Key, group};
