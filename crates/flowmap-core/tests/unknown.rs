@@ -62,7 +62,7 @@ fn a_dismissed_call_is_listed_without_its_entry() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
     let entry = Entry::load(&dir.join("use-case.json")).unwrap();
     let model = analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
-    let keys: Vec<Key> = model.unknown_calls().iter().map(|u| u.keys[0].clone()).collect();
+    let keys: Vec<Key> = model.unknown_calls().iter().filter_map(|u| u.keys.first().cloned()).collect();
     assert!(keys.contains(&key("slugify-lite", "slugify")), "{keys:?}");
 }
 

@@ -2260,18 +2260,19 @@ impl<'a> Run<'_, 'a> {
                         } else {
                             (component.is_none(), None)
                         };
-                        let closure = match &v {
-                            Val::Closure(c) => Some(*c),
-                            _ if wanted => self.target(v.clone()).map(|t| {
-                                self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
-                                self.closures.len() - 1
-                            }),
-                            _ => None,
-                        };
-                        if let Some(c) = closure.filter(|_| wanted)
-                            && self.handler_sites.insert(site.clone())
-                        {
-                            self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
+                        // A site already collected (a component rendered again) makes no new closure.
+                        if wanted && !self.handler_sites.contains(&site) {
+                            let closure = match &v {
+                                Val::Closure(c) => Some(*c),
+                                _ => self.target(v.clone()).map(|t| {
+                                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
+                                    self.closures.len() - 1
+                                }),
+                            };
+                            if let Some(c) = closure {
+                                self.handler_sites.insert(site.clone());
+                                self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
+                            }
                         }
                     }
                     items.push((name, v));
@@ -2387,8 +2388,9 @@ impl<'a> Run<'_, 'a> {
             Some(imp) if (imp.name == "*" || imp.name == "default") && imp.file.is_none() => {
                 path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join(".")))
             }
-            // `http.fetch(v)`, `import { client as http } from "sdk"`: the export's own name.
-            Some(imp) if imp.file.is_none() => {
+            // `http.fetch(v)`, `import { client as http } from "sdk"`: the export's own name. A
+            // relative import that does not resolve is not a package.
+            Some(imp) if imp.file.is_none() && !imp.module.starts_with(['.', '/']) => {
                 path.split_first().map(|(_, rest)| (imp.module.clone(), format!("{}.{}", imp.name, rest.join("."))))
             }
             Some(_) => None,
@@ -2597,7 +2599,10 @@ impl<'a> Run<'_, 'a> {
                     let cl = self.closures.at(*i);
                     let site = match &key {
                         Some(k) if made_here(cl) => format!("{rel}:{k}"),
-                        _ => Some(self.line_of(cl.file, cl.def.span_start())).filter(|l| lines.insert(l.clone()))?,
+                        _ => {
+                            let line = self.line_of(cl.file, cl.def.span_start());
+                            lines.insert(line.clone()).then_some(line)?
+                        }
                     };
                     Some(crate::unknown::Start { arg, entry: cl.box_id.clone(), site: Some(site) })
                 }

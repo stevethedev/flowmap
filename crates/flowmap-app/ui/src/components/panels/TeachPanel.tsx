@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { EFFECTS, emptyForm, entryOf, previewLines, saveBlock, scopeLabel, whoLabel, type TeachForm } from "../../model/teach";
+import { EFFECTS, emptyForm, entryOf, previewLines, saveBlock, scopeLabel, sendsBack, whoLabel, type TeachForm } from "../../model/teach";
 import type { Key, Preview, Reach, Teach, UnknownCall } from "../../types";
 
 /**
@@ -192,7 +192,7 @@ export function TeachPanel({
         </label>
       )}
 
-      {choice?.actor && !(choice.id === "sends" && form.ownActor === true) && (
+      {choice?.actor && !sendsBack(form) && (
         <p>
           <label htmlFor="teach-actor">{whoLabel(form.effect)}</label>
           <input

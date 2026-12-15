@@ -47,4 +47,23 @@ describe("useCatalog", () => {
     });
     expect(hook.result.current.list).toBeUndefined();
   });
+
+  it("keeps the newest read when an older one lands after it", async () => {
+    const older = deferred();
+    const newer = deferred();
+    const reads = [older.promise, newer.promise];
+    const hook = renderHook(() => useCatalog(() => reads.shift() ?? Promise.reject(new Error("no more")), 1));
+    act(() => {
+      hook.result.current.refresh();
+      hook.result.current.refresh();
+    });
+    const fresh: CatalogList = { entries: [], complete: false };
+    await act(async () => {
+      newer.resolve(fresh);
+      await newer.promise;
+      older.resolve(list);
+      await older.promise;
+    });
+    expect(hook.result.current.list).toEqual(fresh);
+  });
 });
