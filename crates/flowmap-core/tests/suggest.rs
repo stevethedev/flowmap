@@ -123,3 +123,32 @@ fn an_inline_dom_handler_a_site_names_without_an_event_is_one_handler() {
     // Collected once as it is made (Rule 6.10), not again as the element's onClick.
     assert!(trace.contains("actor User : handler App.tsx:2") && !trace.contains("dom-event"), "{trace}");
 }
+
+#[test]
+fn an_entry_points_handler_is_found_on_a_typed_receiver() {
+    let root = PathBuf::from("/project/src");
+    let text = "import type { Jobs } from '@acme/jobs'\n\
+                \n\
+                function before(): Promise<Response> {\n  return fetch('/before')\n}\n\
+                \n\
+                function digest(): Promise<Response> {\n  return fetch('/digest')\n}\n\
+                \n\
+                export class Worker {\n  private jobs: Jobs\n\
+                \x20 start(): void {\n    this.jobs.registerAfter('typed', before, digest)\n  }\n}\n";
+    let sources = flowmap_core::Sources::from_files(&root, vec![("worker.ts".into(), text.into())]);
+    let catalog = Catalog::parse(
+        "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n",
+    )
+    .unwrap();
+    let entry = flowmap_core::Entry {
+        entry: "worker.ts#Worker.start".into(),
+        actor: "Queue".into(),
+        event: None,
+        site: Some("worker.ts:typed".into()),
+    };
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    // `this.jobs` is a `Jobs` from `@acme/jobs`: argument 2 is the job, not the first function handed.
+    assert!(trace.contains("worker.ts#digest") && !trace.contains("worker.ts#before"), "{trace}");
+}

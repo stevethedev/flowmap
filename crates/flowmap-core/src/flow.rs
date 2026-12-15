@@ -2371,13 +2371,20 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The argument a call entry point says `callee` registers as its handler (Rule 6.15), read
-    /// as discovery reads it (`suggest::entry_point_of`), so a `module = "*"` entry on a
-    /// parameter's method names the same argument here.
+    /// first as discovery reads it (`suggest::entry_point_of`), so a `module = "*"` entry on a
+    /// parameter's method names the same argument here; then by the catalog's name for the
+    /// call (`boundary_name`), for a receiver known by its type (`this.jobs`, a typed local).
     fn entry_point_handler(&self, frame: &Frame, callee: &Expression<'_>) -> Option<usize> {
-        match crate::suggest::entry_point_of(self.ws.files.at(frame.file), &self.ws.catalog.entry_point, callee)? {
-            (EntryPoint::Call { handler, .. }, _) => Some(*handler),
+        let handler = |p: &EntryPoint| match p {
+            EntryPoint::Call { handler, .. } => Some(*handler),
             _ => None,
+        };
+        if let Some((p, _)) = crate::suggest::entry_point_of(self.ws.files.at(frame.file), &self.ws.catalog.entry_point, callee) {
+            return handler(p);
         }
+        let (module, function) = self.boundary_name(frame, callee)?;
+        let path: Vec<&str> = function.split('.').collect();
+        self.ws.catalog.entry_point.iter().filter(|p| p.calls(Some(&module), &path)).find_map(handler)
     }
 
     /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.
