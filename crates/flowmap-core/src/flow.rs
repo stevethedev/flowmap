@@ -343,6 +343,8 @@ struct Frame {
     updated: BTreeMap<D, BTreeSet<D>>,
     /// Data this box (or a callee) delivered to an actor (Rule 6.3).
     delivered: BTreeSet<D>,
+    /// The data reused walks below it made: made below its call (Rule 5.6).
+    made_below: summary::Spans,
     /// Depth of branches and loops constants did not decide.
     uncertain: usize,
     /// A `return` or `throw` on a certain path ran: the rest of the body does not.
@@ -364,6 +366,7 @@ impl Frame {
             inset: BTreeSet::new(),
             updated: BTreeMap::new(),
             delivered: BTreeSet::new(),
+            made_below: summary::Spans::default(),
             uncertain: 0,
             done: false,
             conds: Vec::new(),
@@ -3879,6 +3882,8 @@ impl<'a> Run<'_, 'a> {
             }
             let result = self.replay(s, map, &mut callee);
             callee.ret = vec![result];
+            callee.made_below = s.made_below.clone();
+            callee.made_below.insert(s.born);
             // As deep as the reused walk went, for a walk running above that may be reused.
             self.deepest = self.deepest.max(self.stack.len().saturating_add(s.reach.calls));
             if let Some(n) = s.reach.inlined {
@@ -3934,6 +3939,7 @@ impl<'a> Run<'_, 'a> {
                     updated: callee.updated.clone(),
                     delivered: callee.delivered.clone(),
                     born: (born, self.data.len()),
+                    made_below: callee.made_below.clone(),
                     needs: cuts.iter().map(|(_, b)| b.clone()).collect(),
                     entered: summary::sorted(self.entered.get(entered..).unwrap_or_default()),
                     reads: summary::first_seen(self.read_stores.get(read..).unwrap_or_default()),
@@ -3985,6 +3991,7 @@ impl<'a> Run<'_, 'a> {
             }
             frame.inset.extend(callee.inset);
             frame.delivered.extend(callee.delivered);
+            frame.made_below.absorb(callee.made_below);
             return result;
         }
         let fn_name = t.box_id.rsplit_once(['#', '.']).map_or(t.box_id.as_str(), |(_, n)| n);
@@ -4001,9 +4008,10 @@ impl<'a> Run<'_, 'a> {
                 got.insert(d);
             }
             // The caller updates only what it had before the call: a datum made and changed
-            // below it is part of what the call made (Rule 5.6).
-            let reused_made = reuse.as_ref().is_some_and(|(_, s)| (s.born.0..s.born.1).contains(&d));
-            if d < born && !reused_made && self.data.at(d).created_in.as_deref() != Some(frame.box_id.as_str()) {
+            // below it is part of what the call made (Rule 5.6), also when a reused walk made it
+            // earlier, unless the caller passed it in.
+            let made_below = d >= born || (callee.made_below.contains(d) && !given.contains(&d));
+            if !made_below && self.data.at(d).created_in.as_deref() != Some(frame.box_id.as_str()) {
                 let r = self.resolve_in(frame, &from);
                 frame.updated.entry(d).or_default().extend(r);
             }
@@ -4011,6 +4019,7 @@ impl<'a> Run<'_, 'a> {
         // Delivered data are got back all the way up to the use case's actor (Rule 6.3).
         got.extend(&callee.delivered);
         frame.delivered.extend(&callee.delivered);
+        frame.made_below.absorb(std::mem::take(&mut callee.made_below));
         if !quiet || !shown.is_empty() || !got.is_empty() {
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &t.box_id, shown, got.clone(), &conds);

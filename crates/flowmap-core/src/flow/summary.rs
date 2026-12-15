@@ -339,6 +339,45 @@ impl Key {
     }
 }
 
+/// Spans of data, `start..end`, kept merged: the data some walks made.
+#[derive(Clone, Default)]
+pub(super) struct Spans(BTreeMap<D, D>);
+
+impl Spans {
+    /// Adds `start..end`, merged with the spans it touches.
+    pub(super) fn insert(&mut self, (mut start, mut end): (D, D)) {
+        if start >= end {
+            return;
+        }
+        if let Some((&s, &e)) = self.0.range(..=start).next_back()
+            && e >= start
+        {
+            start = s;
+            end = end.max(e);
+        }
+        let touched: Vec<(D, D)> = self.0.range(start..=end).map(|(s, e)| (*s, *e)).collect();
+        for (s, e) in touched {
+            self.0.remove(&s);
+            end = end.max(e);
+        }
+        self.0.insert(start, end);
+    }
+
+    pub(super) fn contains(&self, d: D) -> bool {
+        self.0.range(..=d).next_back().is_some_and(|(_, e)| d < *e)
+    }
+
+    /// Adds every span of `other`, keeping the larger set and adding the smaller one to it.
+    pub(super) fn absorb(&mut self, mut other: Self) {
+        if other.0.len() > self.0.len() {
+            std::mem::swap(self, &mut other);
+        }
+        for (s, e) in other.0 {
+            self.insert((s, e));
+        }
+    }
+}
+
 /// What one walk of a box gave its caller.
 #[derive(Clone)]
 pub(super) struct Summary {
@@ -350,6 +389,9 @@ pub(super) struct Summary {
     pub(super) delivered: BTreeSet<D>,
     /// The data the walk made: `born.0..born.1`.
     pub(super) born: (D, D),
+    /// The data reused walks below it made (`born` of each), which a reuse of this walk gives
+    /// again too: they are made below the call (Rule 5.6).
+    pub(super) made_below: Spans,
     /// Boxes running above it whose recursion cut-offs the walk met (Rule 1.12): a call
     /// reuses it only while they run too.
     pub(super) needs: BTreeSet<String>,
@@ -496,7 +538,7 @@ pub(super) fn pair_env(
 
 #[cfg(test)]
 mod tests {
-    use super::{Arena, Datum, HashMap, Key, MAX_SHAPE_DEPTH, Memo, Reach, Table, Val, aliases, hash_of, ident, too_deep};
+    use super::{Arena, Datum, HashMap, Key, MAX_SHAPE_DEPTH, Memo, Reach, Spans, Table, Val, aliases, hash_of, ident, too_deep};
 
     fn key(def: (usize, u32), aliases: Vec<u32>) -> Key {
         Key {
@@ -545,6 +587,23 @@ mod tests {
         assert!(too_deep(&env, &Val::Closure(0), 0));
         assert!(!too_deep(&env, &Val::Closure(1), 0));
         assert!(!too_deep(&env, &Val::one(7), 0));
+    }
+
+    #[test]
+    fn spans_merge_what_they_touch_and_hold_only_their_data() {
+        let mut s = Spans::default();
+        s.insert((10, 20));
+        s.insert((30, 40));
+        s.insert((5, 5));
+        assert!(s.contains(10) && s.contains(19) && !s.contains(20) && !s.contains(5) && !s.contains(25));
+        s.insert((15, 32));
+        assert_eq!(s.0.into_iter().collect::<Vec<_>>(), vec![(10, 40)]);
+        let (mut a, mut b) = (Spans::default(), Spans::default());
+        a.insert((1, 2));
+        b.insert((3, 4));
+        b.insert((6, 8));
+        a.absorb(b);
+        assert!(a.contains(1) && a.contains(3) && a.contains(7) && !a.contains(5));
     }
 
     #[test]

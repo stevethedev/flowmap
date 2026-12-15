@@ -322,7 +322,7 @@ part items of order
 3. **Not mutation.** `toBlob`, `toDataURL`, `getImageData`; `map`, `filter`, `slice`, `toSorted`; sorting a copy (`[...x].sort()`) creates the copy.
 4. **Effect on exchanges.** An update adds `updates {x} from {y}`, `y` being the data written in. `x` joins the got-back set of every exchange that carried it to the updating box, back to the box that created it.
 5. **Aliases.** A local bound to a parameter or a part of one is that datum; updating the alias updates it.
-6. **Made below.** A caller updates only data it had before the call. A datum made and changed inside a call (`frameRendering`, made by `getFrameRenderingConfig` and changed by `configExportDimension`) is part of what that call made, so no box above the changing box shows the update. Fixture `mutation/made-below`: `configure` shows `updates {config} from ∅`, and `render` and `onExport` show nothing for `config`.
+6. **Made below.** A caller updates only data it had before the call. A datum made and changed inside a call (`frameRendering`, made by `getFrameRenderingConfig` and changed by `configExportDimension`) is part of what that call made, so no box above the changing box shows the update. Fixture `mutation/made-below`: `configure` shows `updates {config} from ∅`, and `render` and `onExport` show nothing for `config`. A datum a reused walk below the call gives again (Rule 5.1) was made below it too, though an earlier walk made it, unless the caller passed it in (fixture `mutation/reused-made-updated`).
 
 ### Fixture `mutation/through-callees`
 
