@@ -147,6 +147,7 @@ export function useTeaching(
   }, []);
 
   const start = useCallback((call: UnknownCall): void => {
+    request.current += 1;
     setTeaching(call);
   }, []);
   const stop = useCallback(async (): Promise<void> => {
