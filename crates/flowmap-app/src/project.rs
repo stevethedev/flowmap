@@ -567,14 +567,8 @@ mod tests {
 
     #[test]
     fn version_is_never_a_use_case_id() {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("flowmap-app-version-id-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
         // No `version = 1` line: `[version]` would be written, and the project would no longer open.
-        std::fs::write(dir.join(CONFIG), "[a]\nsource = \"src\"\nentry = \"a.ts#a\"\nactor = \"Host\"\n").unwrap();
+        let (dir, _) = project("[a]\nsource = \"src\"\nentry = \"a.ts#a\"\nactor = \"Host\"\n");
         let table = "[version]\nsource = \"src\"\nentry = \"a.ts#v\"\nactor = \"Host\"\n";
         append_use_cases(&dir, &[("version", table)]).unwrap_err();
         assert_eq!(Project::open(&dir).unwrap().cases.len(), 1);

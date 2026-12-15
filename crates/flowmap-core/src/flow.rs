@@ -2462,7 +2462,10 @@ impl<'a> Run<'_, 'a> {
                     let cl = self.closures.at(*i);
                     let site = match &key {
                         Some(k) if made_here(cl) => format!("{rel}:{k}"),
-                        _ => Some(self.line_of(cl.file, cl.def.span_start())).filter(|l| lines.insert(l.clone()))?,
+                        _ => {
+                            let line = self.line_of(cl.file, cl.def.span_start());
+                            lines.insert(line.clone()).then_some(line)?
+                        }
                     };
                     Some(crate::unknown::Start { arg, entry: cl.box_id.clone(), site: Some(site) })
                 }
