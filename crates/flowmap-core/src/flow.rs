@@ -3063,6 +3063,7 @@ impl<'a> Run<'_, 'a> {
         if let Some((module, function)) = self.boundary_name(frame, &c.callee)
             && self.ws.catalog.callback(&module, &function)
         {
+            let receiver = self.receiver_data(frame, &c.callee);
             let args = self.eval_args(frame, &c.arguments);
             let ty = function.split('.').next().unwrap_or(&function).to_owned();
             let mut out = BTreeSet::new();
@@ -3081,7 +3082,7 @@ impl<'a> Run<'_, 'a> {
             }
             // Given no function (`$transaction([a, b])`): the catalog still covers the call, and
             // the asker creates its result from what it was given (Rule 1.6).
-            let mut deps = self.receiver_data(frame, &c.callee);
+            let mut deps = receiver;
             deps.extend(args.iter().flat_map(Val::data));
             let result = self.fresh(frame, c.span.start, deps);
             let name = function.rsplit('.').next().unwrap_or(&function);
