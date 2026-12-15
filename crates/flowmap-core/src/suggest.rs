@@ -394,7 +394,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
     fn made_for(&self, e: &Expression<'_>) -> Option<Client> {
         let (args, made_by) = match e.without_parentheses() {
             Expression::AwaitExpression(a) => return self.made_for(&a.argument),
-            Expression::NewExpression(n) => (&n.arguments, self.class_of(&n.callee)),
+            // `new X(…)` of a class the file does not import is no queue client.
+            Expression::NewExpression(n) => (&n.arguments, Some(self.class_of(&n.callee)?)),
             Expression::CallExpression(c) => (&c.arguments, None),
             _ => return None,
         };
@@ -406,10 +407,6 @@ impl<'w, 'a> Schedules<'w, 'a> {
             }
             _ => None,
         }?;
-        // `new X(…)` of a class the file does not import is no queue client.
-        if matches!(e.without_parentheses(), Expression::NewExpression(_)) && made_by.is_none() {
-            return None;
-        }
         Some(Client { queue, made_by })
     }
 
@@ -511,7 +508,9 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let Expression::StaticMemberExpression(m) = &it.callee {
+        if let Expression::StaticMemberExpression(m) = &it.callee
+            && self.sinks.iter().any(|s| s.method == m.property.name.as_str())
+        {
             let client = match m.object.without_parentheses() {
                 Expression::Identifier(id) => self.clients.get(id.name.as_str()).cloned(),
                 o => self.made_for(o),
