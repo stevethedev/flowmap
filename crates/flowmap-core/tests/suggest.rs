@@ -116,6 +116,7 @@ fn repeatable_jobs_are_suggested_as_scheduler_use_cases() {
     assert_eq!(
         rows,
         [
+            "archive-schedule | archive schedule | worker/bulk.ts#startBulk | Scheduler | worker/bulk.ts:archive:schedule",
             "digest-schedule | digest schedule | worker/local.ts#startLocal | Scheduler | worker/local.ts:digest:schedule",
             "coverage-export-schedule | coverage-export schedule | worker/main.ts#main | Scheduler | worker/main.ts:coverage-export:schedule",
             "digest-schedule-2 | digest schedule | worker/main.ts#main | Scheduler | worker/main.ts:digest:schedule",

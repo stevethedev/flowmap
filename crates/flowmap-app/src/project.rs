@@ -199,7 +199,7 @@ pub(crate) fn rename_use_case(root: &Path, id: &str, title: &str) -> Result<(), 
         return Err(ProjectError::Config("a use case needs a title".into()));
     }
     edit_use_cases(root, id, |doc| {
-        if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_mut) {
+        if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) {
             t.insert("title", toml_edit::value(title));
         }
     })
@@ -208,7 +208,7 @@ pub(crate) fn rename_use_case(root: &Path, id: &str, title: &str) -> Result<(), 
 /// Points use case `id` at `entry` and `site` (none: no site), the rest as written.
 pub(crate) fn repoint_use_case(root: &Path, id: &str, entry: &str, site: Option<&str>) -> Result<(), ProjectError> {
     edit_use_cases(root, id, |doc| {
-        if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_mut) {
+        if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) {
             t.insert("entry", toml_edit::value(entry));
             match site {
                 Some(s) => {
@@ -236,7 +236,7 @@ fn edit_use_cases(root: &Path, id: &str, edit: impl FnOnce(&mut toml_edit::Docum
     let gone = || ProjectError::Config(format!("{CONFIG}: no use case `{id}`; look again"));
     let text = read_config(&path)?.ok_or_else(gone)?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
-    if !doc.get(id).is_some_and(toml_edit::Item::is_table) {
+    if !doc.get(id).is_some_and(toml_edit::Item::is_table_like) {
         return Err(gone());
     }
     edit(&mut doc);
@@ -656,6 +656,20 @@ mod tests {
         let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
         assert!(text.starts_with("# Nightly.\n[digest]\ntitle = \"Digest\""), "{text}");
         repoint_use_case(&dir, "gone", "a.ts#x", None).unwrap_err();
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_inline_table_use_case_is_re_pointed_too() {
+        let config =
+            "digest = { title = \"Digest\", source = \"src\", entry = \"jobs.ts#main\", actor = \"Queue\", site = \"jobs.ts:12\" }\n";
+        let (dir, _) = project(config);
+        repoint_use_case(&dir, "digest", "jobs.ts#main", Some("jobs.ts:digest")).unwrap();
+        let c = &Project::open(&dir).unwrap().cases["digest"];
+        assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("jobs.ts#main", Some("jobs.ts:digest")));
+        repoint_use_case(&dir, "digest", "now/jobs.ts#run", None).unwrap();
+        let c = &Project::open(&dir).unwrap().cases["digest"];
+        assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("now/jobs.ts#run", None));
         drop(std::fs::remove_dir_all(dir));
     }
 

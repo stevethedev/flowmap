@@ -54,7 +54,7 @@ pub fn check(src: &Path, cases: &[(String, Entry)], catalog: &Catalog) -> Result
     Ok(check_sources(&workspace::Sources::load(src)?, cases, catalog))
 }
 
-fn check_sources(sources: &workspace::Sources, cases: &[(String, Entry)], catalog: &Catalog) -> Vec<Health> {
+pub(crate) fn check_sources(sources: &workspace::Sources, cases: &[(String, Entry)], catalog: &Catalog) -> Vec<Health> {
     let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
     let mut broken = Vec::new();
     let programs = workspace::parse(sources, &allocs, &mut broken);
@@ -82,8 +82,9 @@ struct Places {
     made: BTreeMap<usize, (Option<String>, Option<String>)>,
     /// By key: the indexed functions a call with that key is made in.
     keys: BTreeMap<String, BTreeSet<String>>,
-    /// Names and members a JSX attribute is given: `onClick={exportDrawing}`.
-    jsx: BTreeSet<String>,
+    /// Names and members a JSX attribute is given (`onClick={exportDrawing}`), each with the
+    /// indexed function the attribute is in (empty at the top level).
+    jsx: BTreeSet<(String, String)>,
 }
 
 /// The names a file's calls may hand a function by, for a lookup without a walk.
@@ -156,6 +157,11 @@ impl Names<'_, '_> {
 }
 
 impl Places {
+    /// Whether a JSX attribute in function `inside` is given a function named `name`.
+    fn jsx_in(&self, inside: &str, name: &str) -> bool {
+        self.jsx.contains(&(inside.to_owned(), name.to_owned()))
+    }
+
     fn of(names: &Names<'_, '_>, f: &File<'_>, program: &oxc_ast::ast::Program<'_>) -> Self {
         let mut spans: Vec<(u32, u32, &str)> = f
             .fns
@@ -169,8 +175,16 @@ impl Places {
         spans.sort_by_key(|(a, b, _)| b - a);
         let mut v = Visitor { text: f.text, spans, names, out: Self::default() };
         v.visit_program(program);
-        // A DOM event is named by a function the file makes, not by a prop it was handed.
-        v.out.jsx.retain(|n| names.made.contains(n));
+        // A DOM event is named by a function its component makes, or the file's top level does,
+        // not by a prop it was handed nor by what another component makes (`suggest::made_near`).
+        let top = crate::suggest::made_at_top(f, program);
+        let mut near: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        v.out.jsx.retain(|(inside, n)| {
+            let made = near
+                .entry(inside.clone())
+                .or_insert_with(|| f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(f, def, &top)));
+            made.contains(n)
+        });
         // A repeatable job is found by `<queue>:schedule` in the function that adds it.
         for (start, queue) in crate::suggest::Schedules::of(names.ws, names.file, program) {
             let inside = v.inside(start).unwrap_or_default();
@@ -214,14 +228,17 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         // A keyed call handed a function: the walk finds a site by key in any function made in
         // the call, `route({ url, handler })` included, and one a call is handed by name. A call
         // handed none, `console.log("digest")`, gives the walk nothing to run.
-        let handed = it.arguments.iter().filter_map(|a| a.as_expression()).any(|e| self.names.hands_fn(e));
-        if let Some(k) = key.as_ref().filter(|_| handed) {
+        let handed = it.arguments.iter().filter_map(|a| a.as_expression()).filter(|e| self.names.hands_fn(e)).count();
+        if let Some(k) = key.as_ref().filter(|_| handed > 0) {
             let inside = self.inside(it.span.start).unwrap_or_default();
             self.out.keys.entry(k.clone()).or_default().insert(inside);
         }
+        // The key names a function made here only when the call is handed no other: the walk
+        // runs every function `queue.retry("audit", a, b)` is handed, so its key is neither's.
+        let own = key.filter(|_| handed == 1);
         for a in &it.arguments {
             if let Some(e) = a.as_expression().filter(|e| is_fn(e)) {
-                self.made(e.span().start, key.clone());
+                self.made(e.span().start, own.clone());
             }
         }
         walk::walk_call_expression(self, it);
@@ -243,11 +260,13 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         if let Some(JSXAttributeValue::ExpressionContainer(c)) = &it.value {
             match &c.expression {
                 JSXExpression::Identifier(id) => {
-                    self.out.jsx.insert(id.name.to_string());
+                    let inside = self.inside(it.span.start).unwrap_or_default();
+                    self.out.jsx.insert((inside, id.name.to_string()));
                 }
                 // `handlers.remove` is named `remove`, as the walk names it.
                 JSXExpression::StaticMemberExpression(m) => {
-                    self.out.jsx.insert(m.property.name.to_string());
+                    let inside = self.inside(it.span.start).unwrap_or_default();
+                    self.out.jsx.insert((inside, m.property.name.to_string()));
                 }
                 // A DOM event's inline handler is found by the line of its attribute.
                 JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_) => self.made(it.span.start, None),
@@ -316,7 +335,7 @@ impl Lookup<'_, '_> {
             }
             return h;
         }
-        let found = p.is_some_and(|p| p.keys.contains_key(at) || p.jsx.contains(at)) || self.ws.files.at(sf).fns.contains_key(at);
+        let found = p.is_some_and(|p| p.keys.contains_key(at) || p.jsx_in(name, at)) || self.ws.files.at(sf).fns.contains_key(at);
         if !found {
             h.problem = Some(format!("nothing in {srel} is handed by {at}"));
             h.candidates = self.same_key(sf, at);
@@ -335,7 +354,7 @@ impl Lookup<'_, '_> {
             .filter(|(f, _)| f.rel != rel && f.fns.contains_key(name))
             .map(|(f, p)| Candidate {
                 entry: format!("{}#{name}", f.rel),
-                site: key.filter(|k| p.keys.contains_key(*k) || p.jsx.contains(*k)).map(|k| format!("{}:{k}", f.rel)),
+                site: key.filter(|k| p.keys.contains_key(*k) || p.jsx_in(name, k)).map(|k| format!("{}:{k}", f.rel)),
                 why: format!("{name} is in {}", f.rel),
             })
             .collect();

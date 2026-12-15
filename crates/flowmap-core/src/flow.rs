@@ -1919,16 +1919,12 @@ impl<'a> Run<'_, 'a> {
                     self.invoke(frame, t, &args);
                 }
                 let d = self.fresh(frame, n.span.start, deps);
-                // `new Queue("reports")`, Queue from an outside package: a value of that type.
+                // `new Queue("reports")`, Queue from an outside package: a value of that type; so
+                // is `new bull.Queue("reports")` through a `*` or default import.
                 if class.is_none()
-                    && let Expression::Identifier(id) = &n.callee
-                    && !frame.locals.contains_key(id.name.as_str())
-                    && let Some(imp) = self.ws.files.at(frame.file).imports.get(id.name.as_str())
-                    && imp.file.is_none()
-                    && imp.name != "*"
+                    && let Some(named) = self.outside_class(frame, &n.callee)
                 {
-                    let named = Some((imp.module.clone(), imp.name.clone()));
-                    self.data.at_mut(d).ty.named = named;
+                    self.data.at_mut(d).ty.named = Some(named);
                 }
                 // Made for the name it was given, which names the queue a sink on it goes to
                 // (Rule 6.18): `new Queue("reports")`, `new BullMQQueueClient(name, …)`.
@@ -3218,6 +3214,30 @@ impl<'a> Run<'_, 'a> {
     /// A queue's name from what it was read by: an enum member's value
     /// (`QueueName.SocialIngestionFilter` is `social-ingestion-filter`), else the last name,
     /// in kebab case.
+    /// The module and exported name of a class from an outside package that `new` is given:
+    /// `Queue` imported by name, or `bull.Queue` of a `*` or default import.
+    fn outside_class(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
+        let imports = &self.ws.files.at(frame.file).imports;
+        let (local, property) = match callee.without_parentheses() {
+            Expression::Identifier(id) => (id.name.as_str(), None),
+            Expression::StaticMemberExpression(m) => match &m.object {
+                Expression::Identifier(o) => (o.name.as_str(), Some(m.property.name.as_str())),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if frame.locals.contains_key(local) {
+            return None;
+        }
+        let imp = imports.get(local).filter(|i| i.file.is_none())?;
+        // By name, `Queue`; through a `*` or default import, `bull.Queue`.
+        let named = property.map_or_else(
+            || (imp.name != "*").then(|| imp.name.clone()),
+            |p| (imp.name == "*" || imp.name == "default").then(|| p.to_owned()),
+        )?;
+        Some((imp.module.clone(), named))
+    }
+
     fn queue_name(&self, path: &str) -> String {
         queue_name(self.ws, path)
     }

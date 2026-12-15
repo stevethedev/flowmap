@@ -43,6 +43,17 @@ pub(crate) fn target(h: &Health, entry: &str, to: &Repoint, shown: Option<&Tree>
     }
 }
 
+/// The id a repair is tried by: the use case and the entry and site it would be pointed at, so a
+/// check that reorders the candidates never shows one place and re-points to another.
+pub(crate) fn repair_id(case: &str, entry: &str, site: Option<&str>) -> String {
+    format!("repair:{case}:{entry}@{}", site.unwrap_or_default())
+}
+
+/// Whether the repair tried as `id` is no longer one the check `found` offers: then it goes.
+pub(crate) fn stale_repair(id: &str, found: &[Health]) -> bool {
+    id.starts_with("repair:") && !found.iter().any(|h| h.candidates.iter().any(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id))
+}
+
 /// What the last upkeep check found, and for which project. Each check takes a number when it
 /// begins; only the newest one begun, of the project open when it ends, is kept, so a repair
 /// never names a candidate from a check that another one, or another project, replaced.
@@ -185,6 +196,24 @@ mod tests {
         still(&h, "old.ts#handle", None).unwrap();
         still(&h, "now/a.ts#handle", None).unwrap_err();
         still(&h, "old.ts#handle", Some("old.ts:digest")).unwrap_err();
+    }
+
+    #[test]
+    fn a_repair_try_is_named_by_its_target_not_its_place() {
+        let h = health();
+        let first = repair_id("moved", "now/b.ts#main", Some("now/b.ts:digest"));
+        assert_eq!(first, "repair:moved:now/b.ts#main@now/b.ts:digest");
+        assert_ne!(repair_id("moved", "now/a.ts#handle", None), first);
+        assert_eq!(repair_id("moved", "now/a.ts#handle", None), "repair:moved:now/a.ts#handle@");
+        // A recheck that reorders the candidates keeps the try; one that no longer offers it drops it.
+        let mut reordered = h.clone();
+        reordered.candidates.reverse();
+        assert!(!stale_repair(&first, &[reordered]));
+        let mut gone = h;
+        gone.candidates.truncate(1);
+        assert!(stale_repair(&first, &[gone.clone()]));
+        // A try that is no repair is not this check's to drop.
+        assert!(!stale_repair("suggestion:1", &[gone]));
     }
 
     #[test]

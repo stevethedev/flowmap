@@ -1,6 +1,7 @@
 // Upkeep (design: Teaching Flowmap): use cases that no longer find their code, and line sites
 // that would survive edits above them as key sites.
-import type { Health } from "../types";
+import type { Health, Repoint } from "../types";
+import { afterRemoving } from "./cases";
 import { plural } from "./since";
 
 /** The use cases whose entry or site finds nothing. */
@@ -33,6 +34,28 @@ const quoted = (s: string): string => JSON.stringify(s);
 /** The `site` lines of use-cases.toml before and after, as a diff. */
 export function siteDiff(before: string | null, after: string | null): string[] {
   return [...(before === null ? [] : [`- site = ${quoted(before)}`]), ...(after === null ? [] : [`+ site = ${quoted(after)}`])];
+}
+
+/** What the canvas does once a use case is removed: the system view is drawn again, the removed one gives way to its
+ * neighbour, another one stays, and with none left nothing is shown. */
+export type AfterRemove =
+  { readonly kind: "system" } | { readonly kind: "run"; readonly id: string } | { readonly kind: "stay" } | { readonly kind: "none" };
+
+export function afterRemove(
+  before: readonly { id: string }[],
+  now: readonly { id: string }[],
+  shown: string,
+  inSystem: boolean,
+): AfterRemove {
+  if (inSystem) return { kind: "system" };
+  const next = afterRemoving(before, now, shown);
+  if (next === null) return { kind: "none" };
+  return next === shown ? { kind: "stay" } : { kind: "run", id: next };
+}
+
+/** Whether a re-pointed use case is run again: a key site changes nothing on screen unless it is the one shown. */
+export function rerunsAfterRepoint(to: Repoint, id: string, shown: string): boolean {
+  return to.kind !== "key" || id === shown;
 }
 
 const PREFIX = "repair:";

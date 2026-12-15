@@ -141,6 +141,7 @@ fn a_schedule_gives_its_job_to_the_queue_its_stage_runs_from() {
         case("digest", "worker/main.ts#main", "Scheduler", Some("worker/main.ts:digest:schedule")),
         case("reports", "worker/main.ts#main", "Scheduler", Some("worker/main.ts:reports:schedule")),
         case("local", "worker/local.ts#startLocal", "Scheduler", Some("worker/local.ts:digest:schedule")),
+        case("archive", "worker/bulk.ts#startBulk", "Scheduler", Some("worker/bulk.ts:archive:schedule")),
         case("stage", "worker/stages/coverage-export.ts#CoverageExportStage.handle", "Queue", None),
     ]);
     let lines: Vec<String> = v.exchanges.iter().map(|x| format!("{} -> {}", x.asker, x.answerer)).collect();
@@ -148,10 +149,12 @@ fn a_schedule_gives_its_job_to_the_queue_its_stage_runs_from() {
         lines,
         [
             "actor:Queue.coverage-export -> case:stage",
+            "actor:Scheduler -> case:archive",
             "actor:Scheduler -> case:digest",
             "actor:Scheduler -> case:export",
             "actor:Scheduler -> case:local",
             "actor:Scheduler -> case:reports",
+            "case:archive -> actor:Queue.archive",
             "case:digest -> actor:Queue.digest",
             "case:export -> actor:Queue.coverage-export",
             "case:local -> actor:Queue.digest",

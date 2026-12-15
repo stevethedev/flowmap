@@ -26,6 +26,8 @@ fn broken_use_cases_are_found_and_offered_repairs_from_names_in_the_code() {
         ("renamed".to_owned(), entry("moved/stage.ts#Stage.handle", None)),
         ("key-moved".to_owned(), entry("jobs/digest.ts#main", Some("jobs/digest.ts:rebuild"))),
         ("line-gone".to_owned(), entry("jobs/digest.ts#main", Some("jobs/digest.ts:40"))),
+        ("opener".to_owned(), entry("components/Pair.tsx#Opener", Some("components/Pair.tsx:open"))),
+        ("closer".to_owned(), entry("components/Pair.tsx#Closer", Some("components/Pair.tsx:open"))),
     ];
     let health = check(&src, &cases, &Catalog::builtin()).unwrap();
     let rows: Vec<String> = health.iter().map(brief).collect();
@@ -40,6 +42,9 @@ fn broken_use_cases_are_found_and_offered_repairs_from_names_in_the_code() {
             "renamed | moved/stage.ts has no function Stage.handle | moved/stage.ts#Stage.run - | -",
             "key-moved | nothing in jobs/digest.ts is handed by rebuild | other/rebuild.ts#start other/rebuild.ts:rebuild | -",
             "line-gone | no function is made at jobs/digest.ts:40 | jobs/digest.ts#main jobs/digest.ts:7, jobs/digest.ts#main jobs/digest.ts:digest | -",
+            // A DOM event's handler is named in its own component: Closer's `open` is a prop.
+            "opener | ok |  | -",
+            "closer | nothing in components/Pair.tsx is handed by open |  | -",
         ],
         "{rows:#?}"
     );
@@ -50,6 +55,24 @@ fn broken_use_cases_are_found_and_offered_repairs_from_names_in_the_code() {
             analyze_model(&src, &entry(&c.entry, c.site.as_deref()), &opts).unwrap_or_else(|e| panic!("{}: {c:?}: {e}", h.id));
         }
     }
+}
+
+/// A key names one function only when its call is handed one: `queue.retry("audit", a, b)`
+/// runs both, so neither line is offered the key, nor is the key a repair candidate.
+#[test]
+fn a_key_shared_by_several_functions_is_not_offered() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/start/project/src");
+    let cases = vec![
+        ("single".to_owned(), entry("worker.ts#main", Some("worker.ts:7"))),
+        ("shared".to_owned(), entry("worker.ts#main", Some("worker.ts:20"))),
+        ("lost".to_owned(), entry("worker.ts#main", Some("worker.ts:99"))),
+    ];
+    let health = check(&src, &cases, &Catalog::builtin()).unwrap();
+    assert_eq!(health[0].key_site.as_deref(), Some("worker.ts:digest"), "{:?}", health[0]);
+    assert_eq!(health[1].key_site, None, "{:?}", health[1]);
+    let sites: Vec<&str> = health[2].candidates.iter().filter_map(|c| c.site.as_deref()).collect();
+    assert!(sites.contains(&"worker.ts:19") && sites.contains(&"worker.ts:20"), "{sites:?}");
+    assert!(!sites.iter().any(|s| s.ends_with(":audit") || s.ends_with(":pair")), "{sites:?}");
 }
 
 /// A DOM event named by a prop the component was handed finds no function: whoever renders

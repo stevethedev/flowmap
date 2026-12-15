@@ -357,7 +357,13 @@ pub(crate) async fn check_use_cases(state: State<'_, App>) -> Res<Vec<Health>> {
     found.sort_by(|a, b| a.id.cmp(&b.id));
     // A newer check, or another project, may have come since: then this one is not kept.
     let now = state.root();
-    lock(&state.health).finish(seq, &root, now.as_deref(), found.clone());
+    if lock(&state.health).finish(seq, &root, now.as_deref(), found.clone()) {
+        // A repair tried at a place this check no longer offers goes with it.
+        let mut trying = lock(&state.trying);
+        if trying.as_ref().is_some_and(|t| upkeep::stale_repair(&t.id, &found)) {
+            *trying = None;
+        }
+    }
     Ok(found)
 }
 
@@ -382,14 +388,15 @@ fn health_of(state: &App, case: &str) -> Res<Health> {
 /// Tier 1 run kept while it is tried, as a suggestion is (design: Teaching Flowmap).
 #[tauri::command]
 pub(crate) async fn try_repair(state: State<'_, App>, case: String, nth: usize, open: Vec<String>) -> Res<Shown> {
-    let id = format!("repair:{case}:{nth}");
+    // The place first: the try is kept by where it points, not by its place in the check.
+    let h = health_of(&state, &case)?;
+    let entry = lock(&state.project).as_ref().and_then(|p| p.cases.get(&case).map(|c| c.entry.entry.clone())).ok_or("no such use case")?;
+    let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { nth }, None)?;
+    let id = upkeep::repair_id(&case, &to, site.as_deref());
     let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open));
     if let Some((view, open)) = kept {
         return Ok(Shown { open, view });
     }
-    let h = health_of(&state, &case)?;
-    let entry = lock(&state.project).as_ref().and_then(|p| p.cases.get(&case).map(|c| c.entry.entry.clone())).ok_or("no such use case")?;
-    let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { nth }, None)?;
     let j = repair_job(&state, &case, to, site)?;
     let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
     let (view, open) = t.view(&open);

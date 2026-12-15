@@ -36,7 +36,17 @@ import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorChoices } from "./model/start";
-import { attention, broken, isRepairKey, keyOffers, newestOnly, ofRepairKey, repairKey } from "./model/upkeep";
+import {
+  afterRemove,
+  attention,
+  broken,
+  isRepairKey,
+  keyOffers,
+  newestOnly,
+  ofRepairKey,
+  repairKey,
+  rerunsAfterRepoint,
+} from "./model/upkeep";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
 import type {
@@ -611,17 +621,19 @@ function Workspace(): React.JSX.Element {
         setProject(p);
         setPanel("inspector");
         say("Removed from .flowmap/use-cases.toml");
-        const next = afterRemoving(before, p.cases, useCase);
-        if (next === null) {
+        const next = afterRemove(before, p.cases, useCase, inSystem);
+        if (next.kind === "system") void redrawSystem();
+        else if (next.kind === "run") void runCase(next.id);
+        else if (next.kind === "none") {
           setUseCase("");
           setView(null);
-        } else if (next !== useCase) void runCase(next);
+        }
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [project, useCase, runCase, say, trying.back],
+    [project, useCase, inSystem, runCase, redrawSystem, say, trying.back],
   );
 
   // Upkeep (design: Teaching Flowmap): every use case is checked when the project is read and after
@@ -653,12 +665,13 @@ function Workspace(): React.JSX.Element {
     async (id: string, to: Repoint): Promise<string | null> => {
       try {
         const p = await backend.repointUseCase(id, to);
-        dropTry();
+        // The diagram from before a repair's preview comes back first: a key site of another use
+        // case runs nothing, and the preview must not stay on screen.
+        await trying.back();
         setPointing(null);
         setProject(p);
         say(to.kind === "key" ? `${titleOf(id)} now starts by its key` : `Re-pointed ${titleOf(id)}`);
-        // A repaired use case is shown; a key site changes nothing on screen unless it is this one.
-        if (to.kind !== "key" || id === useCase) {
+        if (rerunsAfterRepoint(to, id, useCase)) {
           setPanel("inspector");
           void runCase(id);
         }
@@ -667,7 +680,7 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [dropTry, say, titleOf, useCase, runCase],
+    [trying.back, say, titleOf, useCase, runCase],
   );
   const healthBar = useMemo(() => {
     const label = attention(health);
@@ -836,9 +849,12 @@ function Workspace(): React.JSX.Element {
                 onRepoint={repoint}
                 onRemove={removeCase}
                 onPick={(id) => {
-                  setPointing(id);
-                  setPanel("inspector");
-                  say(`Find the function with search, then choose Point ${titleOf(id)} here`);
+                  // The diagram from before a preview comes back first, so search and "Point … here" show.
+                  void trying.back().then(() => {
+                    setPointing(id);
+                    setPanel("inspector");
+                    say(`Find the function with search, then choose Point ${titleOf(id)} here`);
+                  });
                 }}
                 onDecline={async (id) => {
                   try {
@@ -896,7 +912,14 @@ function Workspace(): React.JSX.Element {
                 onStart={canStartHere ? (id): void => void startHere({ kind: "box", id }) : undefined}
                 pointing={
                   pointing !== null && canStartHere
-                    ? { title: titleOf(pointing), point: (id): void => void repoint(pointing, { kind: "box", id }) }
+                    ? {
+                        title: titleOf(pointing),
+                        point: (id): void => {
+                          void repoint(pointing, { kind: "box", id }).then((e) => {
+                            if (e !== null) setStatus({ text: e, tone: "error" });
+                          });
+                        },
+                      }
                     : undefined
                 }
               />

@@ -361,11 +361,16 @@ struct ScheduleSink<'w> {
     class: &'w str,
     method: &'w str,
     repeat_arg: usize,
+    /// The argument that names the queue, when the sink names one (`target_arg`); else the
+    /// queue is the one its client was made for.
+    target_arg: Option<usize>,
 }
 
 #[derive(Clone)]
 struct Client {
-    queue: String,
+    /// None for a client made by `new` with no name a queue is read from: a sink naming its
+    /// queue by an argument may still be called on it.
+    queue: Option<String>,
     /// The module and exported name of the class it was made by with `new`; none for a client a
     /// call made (`provider.createQueue(…)`), whose type a lookup cannot know.
     made_by: Option<(String, String)>,
@@ -379,7 +384,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             .iter()
             .filter_map(|s| {
                 let (class, method) = s.function.rsplit_once('.').unwrap_or(("", s.function.as_str()));
-                Some(ScheduleSink { module: &s.module, class, method, repeat_arg: s.repeat_arg? })
+                Some(ScheduleSink { module: &s.module, class, method, repeat_arg: s.repeat_arg?, target_arg: s.target_arg })
             })
             .collect();
         if sinks.is_empty() {
@@ -399,15 +404,25 @@ impl<'w, 'a> Schedules<'w, 'a> {
             Expression::CallExpression(c) => (&c.arguments, None),
             _ => return None,
         };
+        let queue = args.first().and_then(|a| a.as_expression()).and_then(|e| self.queue_of(e));
+        // A client a call made is known only by the name it was made for.
+        if queue.is_none() && made_by.is_none() {
+            return None;
+        }
+        Some(Client { queue, made_by })
+    }
+
+    /// The queue an argument names: a string, or an enum member read as its value, as the walk
+    /// names it (`flow::queue_name`).
+    fn queue_of(&self, e: &Expression<'_>) -> Option<String> {
         let text = self.ws.files.at(self.file).text;
-        let queue = match args.first()?.as_expression()?.without_parentheses() {
-            Expression::StringLiteral(sl) => sl.value.as_str().filter(|v| !v.is_empty()).map(crate::flow::kebab_name),
+        match e.without_parentheses() {
+            Expression::StringLiteral(sl) => sl.value.as_str().filter(|v| !v.is_empty()).map(|v| crate::flow::queue_name(self.ws, v)),
             Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Identifier(_)) => {
                 text.get(m.span.start as usize..m.span.end as usize).map(|p| crate::flow::queue_name(self.ws, p))
             }
             _ => None,
-        }?;
-        Some(Client { queue, made_by })
+        }
     }
 
     /// The module and exported name of an imported class: `Queue` from `bullmq`, or `bull.Queue`.
@@ -516,15 +531,21 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                 o => self.made_for(o),
             };
             let method = m.property.name.as_str();
-            let queue = client.filter(|c| {
-                self.sinks.iter().any(|s| {
-                    s.method == method
+            let queue = client.and_then(|c| {
+                self.sinks.iter().find_map(|s| {
+                    let fits = s.method == method
                         && c.made_by.as_ref().is_none_or(|(module, class)| crate::catalog::module_is(s.module, module) && class == s.class)
-                        && it.arguments.get(s.repeat_arg).and_then(|a| a.as_expression()).is_some_and(|e| self.repeats(e))
+                        && it.arguments.get(s.repeat_arg).and_then(|a| a.as_expression()).is_some_and(|e| self.repeats(e));
+                    // The queue a sink names by an argument, else the one the client was made for.
+                    let named = match s.target_arg {
+                        Some(t) => it.arguments.get(t).and_then(|a| a.as_expression()).and_then(|e| self.queue_of(e)),
+                        None => c.queue.clone(),
+                    };
+                    named.filter(|_| fits)
                 })
             });
-            if let Some(c) = queue {
-                self.out.push((it.span.start, c.queue));
+            if let Some(q) = queue {
+                self.out.push((it.span.start, q));
             }
         }
         walk::walk_call_expression(self, it);
@@ -542,14 +563,14 @@ pub(crate) fn made_fns(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<
 }
 
 /// The names made at a file's top level, not inside a function: its indexed functions too.
-fn made_at_top(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+pub(crate) fn made_at_top(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
     let mut made = Made { file: f, names: indexed(f), deep: false };
     made.visit_program(program);
     made.names
 }
 
 /// The names a DOM event's handler may have in the component `def`: made in it or at the top level.
-fn made_near(f: &workspace::File<'_>, def: &FnDef<'_>, top: &BTreeSet<String>) -> BTreeSet<String> {
+pub(crate) fn made_near(f: &workspace::File<'_>, def: &FnDef<'_>, top: &BTreeSet<String>) -> BTreeSet<String> {
     let mut made = made_in(f, def);
     made.extend(top.iter().cloned());
     made
@@ -926,6 +947,32 @@ mod tests {
                     export function main() { const j = new Jobs(\"mail\"); j.add({}, { repeat: 1 }); }\n\
                     export function other() { const set = new Set(\"ab\"); set.add(\"x\", {}, { repeat: 1 }); }\n";
         assert_eq!(schedules(&[("main.ts", main)], catalog), ["mail schedule | main.ts:mail:schedule"]);
+    }
+
+    /// A sink that names its queue by an argument (`target_arg`) schedules to that queue, not to
+    /// the one its client was made for, as the walk names it: the site checks healthy and runs.
+    #[test]
+    fn a_schedule_names_its_queue_by_the_target_argument() {
+        let catalog = "[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.add\"\npayload = 1\nactor = \"Queue\"\n\
+                       target_arg = 0\nrepeat_arg = 2\n";
+        let main = "import { Jobs } from \"@acme/jobs\";\n\
+                    export function main() {\n  const j = new Jobs(\"all\");\n  j.add(\"digest\", {}, { repeat: 1 });\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
+        let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
+        let e = crate::Entry {
+            entry: "main.ts#main".into(),
+            actor: "Scheduler".into(),
+            event: None,
+            site: Some("main.ts:digest:schedule".into()),
+        };
+        let h = crate::check::check_sources(&sources, &[("digest".to_owned(), e.clone())], &catalog);
+        assert_eq!(h[0].problem, None, "{h:?}");
+        let opts = crate::Options { catalog, ..crate::Options::new(crate::Tier::One, crate::Level::Function) };
+        let m = crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
+        let touches = m.touches();
+        let to: Vec<Option<&str>> = touches.iter().filter(|t| !t.from_actor).map(|t| t.target.as_deref()).collect();
+        assert_eq!(to, [Some("digest")]);
     }
 
     #[test]

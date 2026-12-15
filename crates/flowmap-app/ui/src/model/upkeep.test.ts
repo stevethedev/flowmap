@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { Health } from "../types";
-import { attention, attentionLabel, broken, isRepairKey, keyOffers, newestOnly, ofRepairKey, repairKey, siteDiff } from "./upkeep";
+import {
+  afterRemove,
+  attention,
+  attentionLabel,
+  broken,
+  isRepairKey,
+  keyOffers,
+  newestOnly,
+  ofRepairKey,
+  repairKey,
+  rerunsAfterRepoint,
+  siteDiff,
+} from "./upkeep";
 
 const health = (id: string, over: Partial<Health> = {}): Health => ({
   id,
@@ -107,5 +119,28 @@ describe("checking again", () => {
     await newer.promise;
     await Promise.resolve();
     expect(got).toEqual([]);
+  });
+});
+
+describe("after a use case is removed", () => {
+  const cases = (...ids: string[]): { id: string }[] => ids.map((id) => ({ id }));
+
+  it("keeps the system view on screen, to be drawn again", () => {
+    expect(afterRemove(cases("a", "b"), cases("b"), "__system__", true)).toEqual({ kind: "system" });
+  });
+
+  it("shows its neighbour when it was on screen, and stays on another", () => {
+    expect(afterRemove(cases("a", "b"), cases("b"), "a", false)).toEqual({ kind: "run", id: "b" });
+    expect(afterRemove(cases("a", "b"), cases("a"), "a", false)).toEqual({ kind: "stay" });
+    expect(afterRemove(cases("a"), cases(), "a", false)).toEqual({ kind: "none" });
+  });
+});
+
+describe("after a use case is re-pointed", () => {
+  it("runs it again unless only another use case's key changed", () => {
+    expect(rerunsAfterRepoint({ kind: "candidate", nth: 0 }, "a", "b")).toBe(true);
+    expect(rerunsAfterRepoint({ kind: "box", id: "x.ts#f" }, "a", "b")).toBe(true);
+    expect(rerunsAfterRepoint({ kind: "key" }, "a", "a")).toBe(true);
+    expect(rerunsAfterRepoint({ kind: "key" }, "a", "b")).toBe(false);
   });
 });
