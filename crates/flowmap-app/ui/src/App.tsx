@@ -116,8 +116,9 @@ function Workspace(): React.JSX.Element {
   }, []);
   const trying = useTrying(backend, { view, open, show, clear: clearCanvas });
   const dropTry = trying.drop;
-  // What is saved is the use case's own view, never a try or a preview on top of it.
-  const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing);
+  // What is saved is the use case's own view, never a try or a preview on top of it, nor what is
+  // still on screen while another use case is analyzed (a dropped try stays there until then).
+  const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing || busy);
 
   const runCase = useCallback(
     async (id: string) => {

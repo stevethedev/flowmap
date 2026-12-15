@@ -76,6 +76,8 @@ export function useTrying(
       const n = ++seq.current;
       const s = await api.trySuggestion(t, toggled(o, id, opening));
       if (n === seq.current) await show(s.view, s.open);
+      // Let go after it was asked for, with no try since: the backend's copy goes too.
+      else if (lastStop.current > n && lastStart.current < n) void api.stopTrying();
     },
     [api, show],
   );
@@ -84,12 +86,22 @@ export function useTrying(
     const n = ++seq.current;
     lastStop.current = n;
     if (latest.current.tried === null) return;
-    setTried(null);
-    await api.stopTrying();
+    try {
+      await api.stopTrying();
+    } catch {
+      // The tried copy is throwaway: the diagram goes back whether or not the backend let it go.
+    }
+    // A try started meanwhile takes the canvas, and keeps the diagram from before for its own Back.
+    if (lastStart.current > n) return;
     const b = before.current;
     before.current = null;
-    if (b) await show(b.view, b.open);
-    else clear();
+    // Still tried until the diagram from before is back, so the try on screen is never saved.
+    try {
+      if (b) await show(b.view, b.open);
+      else clear();
+    } finally {
+      setTried(null);
+    }
   }, [api, show, clear]);
 
   const drop = useCallback((): void => {

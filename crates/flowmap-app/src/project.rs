@@ -62,18 +62,20 @@ impl UseCase {
 }
 
 /// `entry`'s `file#function` and site `file:…`, their files joined to `source` and written from
-/// the project's root (no `.` parts, `/` between parts).
+/// the project's root (no `.` or `..` parts, `/` between parts).
 pub(crate) fn root_key(source: &str, entry: &Entry) -> String {
     let rooted = |file: &str| {
-        Path::new(source)
-            .join(file)
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(p) => Some(p.to_string_lossy()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/")
+        let mut parts = Vec::new();
+        for c in Path::new(source).join(file).components() {
+            match c {
+                Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        parts.join("/")
     };
     let joined = |text: &str, sep: char| match text.split_once(sep) {
         Some((file, rest)) => format!("{}{sep}{rest}", rooted(file)),
@@ -478,6 +480,8 @@ mod tests {
         let dot = case("./apps/a", "./routes.ts#handler", Some("./routes.ts:12"));
         assert_eq!(here.root_key(), a.root_key());
         assert_eq!(dot.root_key(), a.root_key());
+        let up = case("apps/b/../a", "routes.ts#handler", Some("routes.ts:12"));
+        assert_eq!(up.root_key(), a.root_key());
     }
 
     #[test]

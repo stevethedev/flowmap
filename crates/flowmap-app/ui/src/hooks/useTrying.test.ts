@@ -139,4 +139,85 @@ describe("useTrying", () => {
     expect(api.stopTrying).toHaveBeenCalled();
     expect(hook.result.current.tried).toBeNull();
   });
+
+  it("stays tried until the diagram from before is back, so nothing saves the try", async () => {
+    const { api, show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let release: (v: null) => void = () => {};
+    vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
+    let pending: Promise<void> = Promise.resolve();
+    act(() => {
+      pending = hook.result.current.back();
+    });
+    expect(hook.result.current.tried).toBe("users");
+    await act(async () => {
+      release(null);
+      await pending;
+    });
+    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(hook.result.current.tried).toBeNull();
+  });
+
+  it("puts the diagram back even when the backend fails to let the try go", async () => {
+    const { api, show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    vi.mocked(api.stopTrying).mockRejectedValueOnce("gone");
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(hook.result.current.tried).toBeNull();
+  });
+
+  it("lets the backend's copy go when a toggle answers after Back", async () => {
+    const { api, show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let resolve: (s: Shown) => void = () => {};
+    vi.mocked(api.trySuggestion).mockReturnValueOnce(new Promise<Shown>((r) => (resolve = r)));
+    let pending: Promise<void> = Promise.resolve();
+    act(() => {
+      pending = hook.result.current.toggle("src/", true);
+    });
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    vi.mocked(api.stopTrying).mockClear();
+    await act(async () => {
+      resolve(tried(["src/"]));
+      await pending;
+    });
+    expect(api.stopTrying).toHaveBeenCalledOnce();
+    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+  });
+
+  it("keeps the diagram from before for a try started while Back is on its way", async () => {
+    const { api, show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let release: (v: null) => void = () => {};
+    vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
+    let pending: Promise<void> = Promise.resolve();
+    act(() => {
+      pending = hook.result.current.back();
+    });
+    await act(async () => {
+      await hook.result.current.start("orders");
+    });
+    await act(async () => {
+      release(null);
+      await pending;
+    });
+    expect(hook.result.current.tried).toBe("orders");
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+  });
 });
