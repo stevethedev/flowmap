@@ -71,7 +71,7 @@ struct App {
     /// The last read of the settings failed, so reading the ones in use again is news.
     settings_failed: AtomicBool,
     /// Bumped each time the settings in use are replaced, so an analysis that read the old
-    /// ones runs again (`rerun_needed`).
+    /// ones runs again (`analyze`).
     settings_epoch: AtomicU64,
 }
 
@@ -524,12 +524,6 @@ fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> Option<Strin
     case.filter(|c| has(c))
 }
 
-/// Whether an analysis that started with the settings at `start` must run again: they
-/// changed while it ran (`now`), so its result was made with old ones.
-const fn rerun_needed(start: u64, now: u64) -> bool {
-    start != now
-}
-
 /// Forgets what was made from the settings in use: the caches across use cases (`forget_caches`)
 /// and the use case at an earlier commit (reused by commit and use case alone).
 fn forget_derived(state: &App) {
@@ -579,7 +573,7 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     let opened = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case: case.clone() };
     drop(case);
     drop(guard);
-    // The system view and the per-key reach join every use case: made again for the new ones.
+    // The system view, the per-key reach and the earlier commit were made with the old settings.
     forget_derived(&state);
     drop(app.emit("flowmap://project", opened));
     drop(open);
@@ -928,12 +922,6 @@ mod settings_tests {
         assert_eq!(still_shown(Some("a".into()), |c| cases.contains(c)), Some("a".into()));
         assert_eq!(still_shown(Some("gone".into()), |c| cases.contains(c)), None);
         assert_eq!(still_shown(None, |c| cases.contains(c)), None);
-    }
-
-    #[test]
-    fn a_settings_change_during_a_run_runs_it_again() {
-        assert!(!rerun_needed(3, 3));
-        assert!(rerun_needed(3, 4));
     }
 
     #[test]
