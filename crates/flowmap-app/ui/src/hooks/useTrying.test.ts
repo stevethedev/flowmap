@@ -211,15 +211,16 @@ describe("useTrying", () => {
     let release: (v: null) => void = () => {};
     vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
     let pending: Promise<void> = Promise.resolve();
+    let started: Promise<string | null> = Promise.resolve(null);
     act(() => {
       pending = hook.result.current.back();
+      started = hook.result.current.start("orders");
     });
-    await act(async () => {
-      await hook.result.current.start("orders");
-    });
+    // The try waits for Back's let-go to reach the backend, then takes the canvas.
     await act(async () => {
       release(null);
       await pending;
+      await started;
     });
     expect(hook.result.current.tried).toBe("orders");
     await act(async () => {
@@ -314,5 +315,36 @@ describe("useTrying", () => {
     });
     expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
     expect(hook.result.current.tried).toBeNull();
+  });
+
+  it("starts a try only once the backend has let the dropped one go", async () => {
+    const { api, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let letGo = (): void => {};
+    vi.mocked(api.stopTrying).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          letGo = (): void => {
+            resolve(null);
+          };
+        }),
+    );
+    vi.mocked(api.trySuggestion).mockClear();
+    let started: Promise<string | null> = Promise.resolve(null);
+    act(() => {
+      hook.result.current.drop();
+      started = hook.result.current.start("orders");
+    });
+    await ticks();
+    // A stop that reached the backend after the new try began would let the new try go.
+    expect(api.trySuggestion).not.toHaveBeenCalled();
+    await act(async () => {
+      letGo();
+      expect(await started).toBeNull();
+    });
+    expect(api.trySuggestion).toHaveBeenCalledWith("orders", [], null);
+    expect(hook.result.current.tried).toBe("orders");
   });
 });
