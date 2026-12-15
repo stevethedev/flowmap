@@ -96,6 +96,8 @@ export function useTeaching(
   }, [api, view, enabled]);
 
   const back = useCallback(async (): Promise<void> => {
+    // A preview still pending is let go too: it would show what Back took away.
+    request.current += 1;
     const s = latest.current.shown;
     if (!s) return;
     setShown(null);

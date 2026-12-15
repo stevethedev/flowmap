@@ -341,6 +341,8 @@ function Workspace(): React.JSX.Element {
   const kindOf = useCallback((id: string) => kindOfId(id, kinds.current), []);
   const jump = useCallback(
     async (h: Hit) => {
+      // A preview is not the analysis: a hit would reveal the real diagram under it.
+      if (teach.previewing) return;
       try {
         if (inSystem) {
           setSel({ kind: "box", id: h.box });
@@ -355,7 +357,7 @@ function Workspace(): React.JSX.Element {
         fail(e);
       }
     },
-    [inSystem, open, show, frameNow, fail],
+    [inSystem, open, show, frameNow, fail, teach.previewing],
   );
 
   const ui: Ui = useMemo(() => {
@@ -436,7 +438,7 @@ function Workspace(): React.JSX.Element {
         useCase={useCase}
         busy={busy}
         onPickCase={(id) => void runCase(id)}
-        search={view ? { find, kindOf, onJump: (h) => void jump(h) } : null}
+        search={view && !teach.previewing ? { find, kindOf, onJump: (h) => void jump(h) } : null}
         mode={view ? mode : null}
         onMode={setMode}
         comparing={view && !inSystem ? comparing : null}

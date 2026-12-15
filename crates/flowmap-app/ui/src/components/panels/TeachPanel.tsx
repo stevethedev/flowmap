@@ -79,11 +79,11 @@ export function TeachPanel({
     };
   }, [made, toToml]);
 
-  // Any change to what would be written takes the preview away: it showed something else.
+  // Any change to what would be written takes the preview away, or the one still pending: it showed something else.
   const change = (f: () => void): void => {
     f();
     setError(null);
-    if (shown) {
+    if (shown || working) {
       setShown(null);
       onBack();
     }
