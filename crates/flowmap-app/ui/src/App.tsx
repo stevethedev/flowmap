@@ -34,34 +34,16 @@ import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
-import { actorChoices } from "./model/start";
+import { actorChoices, draftFor, type Starting } from "./model/start";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
-import type {
-  BoxKind,
-  CatalogRow,
-  Diagnostics,
-  Draft,
-  Hit,
-  Opened,
-  StartFrom,
-  SuggestedUseCase,
-  Updated,
-  UpdateSettings,
-  View,
-} from "./types";
+import type { BoxKind, CatalogRow, Diagnostics, Hit, Opened, StartFrom, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
 type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase";
 
 /** A use case being started here: where from, and what Rust read for it (design: Teaching Flowmap). */
-interface Starting {
-  readonly from: StartFrom;
-  readonly draft: Draft | null;
-  readonly problem: string | null;
-}
-
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
 
@@ -142,10 +124,15 @@ function Workspace(): React.JSX.Element {
   // still on screen while another use case is analyzed (a dropped try stays there until then).
   const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing || busy);
 
+  // Starting a use case here: from a function's box (a search hit reveals one) or a function an
+  // unknown call is handed. Not from a preview, whose analysis is not the one on screen.
+  const [starting, setStarting] = useState<Starting | null>(null);
   const runCase = useCallback(
     async (id: string) => {
-      // Another use case takes the canvas: a try on it goes.
+      // Another use case takes the canvas: a try on it goes, and so does a start begun on the one before.
       dropTry();
+      setStarting(null);
+      setPanel((p) => (p === "start" ? "inspector" : p));
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -187,8 +174,9 @@ function Workspace(): React.JSX.Element {
       dropTry();
       setProject(p);
       setProjectKey((k) => k + 1);
-      // The catalog and a teaching in progress were the old project's.
+      // The catalog, a teaching and a start in progress were the old project's.
       setPanel("inspector");
+      setStarting(null);
       void stopTeaching();
       setView(null);
       say(p.problem ?? "");
@@ -538,13 +526,11 @@ function Workspace(): React.JSX.Element {
     },
     [readCatalog, say, inSystem, redrawSystem],
   );
-  // Starting a use case here: from a function's box (a search hit reveals one) or a function an
-  // unknown call is handed. Not from a preview, whose analysis is not the one on screen.
-  const [starting, setStarting] = useState<Starting | null>(null);
+  const shownStart = draftFor(starting, useCase);
   const canStartHere = view !== null && !inSystem && !teach.previewing && trying.tried === null;
   const startHere = useCallback(
     async (from: StartFrom): Promise<void> => {
-      setStarting({ from, draft: null, problem: null });
+      setStarting({ from, useCase, draft: null, problem: null });
       openPanel("start");
       const mine = (s: Starting | null): s is Starting => s?.from === from;
       try {
@@ -554,7 +540,7 @@ function Workspace(): React.JSX.Element {
         setStarting((s) => (mine(s) ? { ...s, problem: String(e) } : s));
       }
     },
-    [openPanel],
+    [openPanel, useCase],
   );
   const addStarted = useCallback(
     async (from: StartFrom, title: string, actor: string): Promise<string | null> => {
@@ -717,13 +703,13 @@ function Workspace(): React.JSX.Element {
                 onStart={canStartHere ? (f): void => void startHere(f) : undefined}
                 onClose={backToInspector}
               />
-            ) : panel === "start" && starting ? (
+            ) : panel === "start" && shownStart ? (
               <StartPanel
-                key={JSON.stringify(starting.from)}
-                draft={starting.draft}
-                problem={starting.problem}
+                key={JSON.stringify(shownStart.from)}
+                draft={shownStart.draft}
+                problem={shownStart.problem}
                 actors={actorChoices(view)}
-                onStart={(title, actor) => addStarted(starting.from, title, actor)}
+                onStart={(title, actor) => addStarted(shownStart.from, title, actor)}
                 onClose={() => {
                   setStarting(null);
                   setPanel("inspector");

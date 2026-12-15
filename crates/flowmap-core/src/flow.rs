@@ -411,6 +411,9 @@ struct Run<'w, 'a> {
     gaps: BTreeSet<(String, String)>,
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
+    /// Each site a start offers, and the function (its file and where it starts) the walk
+    /// would find there: the first it meets, as the site walk does (Rule 6.16).
+    start_sites: HashMap<String, (usize, u32)>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
     hits: BTreeSet<crate::catalog::Hit>,
     data: Arena<Datum>,
@@ -609,6 +612,7 @@ fn setup<'w, 'a>(
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
         unknown: BTreeMap::new(),
+        start_sites: HashMap::new(),
         hits: BTreeSet::new(),
         data: Arena::new(),
         intern: HashMap::new(),
@@ -2447,33 +2451,33 @@ impl<'a> Run<'_, 'a> {
     /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
     /// a workspace function is its own entry; any other is the box that made it, at the site
     /// the walk would find it by (Rule 6.10): the call's key when the call is handed that one
-    /// function and makes it, else the function's line. Of two functions on one line, only
-    /// the first can be found by it, so only the first is offered.
-    fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
-        let made_here = |cl: &Closure<'_>| cl.file == frame.file && c.span.start <= cl.def.span_start() && cl.def.span_start() < c.span.end;
+    /// function and makes it, else the function's line. A site finds the first function the
+    /// walk meets there, in any call: a key another function has is left for its line, and of
+    /// two functions on one line only the first is offered.
+    fn starts(&mut self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
         let functions = handed.iter().filter(|v| matches!(v, Val::Func(..) | Val::Closure(_))).count();
         let key = if functions == 1 { self.call_key(frame, c) } else { None };
-        let rel = &self.ws.files.at(frame.file).rel;
-        let mut lines = HashSet::new();
-        handed
-            .iter()
-            .enumerate()
-            .filter_map(|(arg, v)| match v {
-                Val::Func(file, name) => Some(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
+        let keyed = key.map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        let mut out = Vec::new();
+        for (arg, v) in handed.iter().enumerate() {
+            match v {
+                Val::Func(file, name) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
                 Val::Closure(i) => {
                     let cl = self.closures.at(*i);
-                    let site = match &key {
-                        Some(k) if made_here(cl) => format!("{rel}:{k}"),
-                        _ => {
-                            let line = self.line_of(cl.file, cl.def.span_start());
-                            lines.insert(line.clone()).then_some(line)?
-                        }
-                    };
-                    Some(crate::unknown::Start { arg, entry: cl.box_id.clone(), site: Some(site) })
+                    let at = (cl.file, cl.def.span_start());
+                    let made_here = cl.file == frame.file && c.span.start <= at.1 && at.1 < c.span.end;
+                    let entry = cl.box_id.clone();
+                    let line = self.line_of(at.0, at.1);
+                    let mut claim = |site: &String| *self.start_sites.entry(site.clone()).or_insert(at) == at;
+                    let site = keyed.as_ref().filter(|k| made_here && claim(k)).cloned().or_else(|| claim(&line).then_some(line));
+                    if let Some(site) = site {
+                        out.push(crate::unknown::Start { arg, entry, site: Some(site) });
+                    }
                 }
-                _ => None,
-            })
-            .collect()
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).

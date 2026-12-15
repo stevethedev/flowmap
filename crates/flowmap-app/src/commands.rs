@@ -252,7 +252,12 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
 fn reread(state: &App) -> Res<Opened> {
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
-    let last_case = lock(&state.case).clone().filter(|c| fresh.cases.contains_key(c));
+    // A use case removed is no longer the one on screen: a later save would analyze it again.
+    let last_case = {
+        let mut case = lock(&state.case);
+        *case = crate::still_shown(case.take(), |c| fresh.cases.contains_key(c));
+        case.clone()
+    };
     let o = Opened { name: fresh.name.clone(), cases: fresh.summaries(), problem: None, last_case };
     *lock(&state.project) = Some(fresh);
     state.forget_caches();
@@ -818,4 +823,28 @@ pub(crate) async fn install_update(app: AppHandle, state: State<'_, App>, versio
         .await
         .map_err(|e| e.to_string())?;
     app.restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_use_case_is_no_longer_shown() {
+        let dir = std::env::temp_dir().join(format!("flowmap-app-remove-shown-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config =
+            "[a]\nsource = \"src\"\nentry = \"a.ts#f\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        let state = App::default();
+        *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        *lock(&state.case) = Some("b".into());
+        project::remove_use_case(&dir, "b").unwrap();
+        let opened = reread(&state).unwrap();
+        assert_eq!(opened.last_case, None);
+        assert_eq!(*lock(&state.case), None);
+        drop(std::fs::remove_dir_all(dir));
+    }
 }

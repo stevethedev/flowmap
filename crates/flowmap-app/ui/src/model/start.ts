@@ -1,7 +1,20 @@
 // Starting a use case here (design: Teaching Flowmap): from a function's box, or a function an
 // unknown call is handed; the entry itself is read in Rust from the analysis on screen.
-import type { StartFrom, UnknownCall, View, VisibleBox } from "../types";
+import type { Draft, StartFrom, UnknownCall, View, VisibleBox } from "../types";
 import { ONE_WORD, actorsOf } from "./teach";
+
+/** A use case being started, from the analysis of the use case on screen when it began. */
+export interface Starting {
+  readonly from: StartFrom;
+  readonly useCase: string;
+  readonly draft: Draft | null;
+  readonly problem: string | null;
+}
+
+/** The start in progress while its own use case is on screen; another use case or project leaves it behind. */
+export function draftFor(starting: Starting | null, useCase: string): Starting | null {
+  return starting?.useCase === useCase ? starting : null;
+}
 
 /** Who usually starts a use case, offered beside the actors the view already names. */
 const USUAL = ["Client", "Host", "Queue", "Scheduler", "User"];

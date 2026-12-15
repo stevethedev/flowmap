@@ -20,6 +20,8 @@ export function main(): void {
     async (b: string) => erase(b),
   );
   queue.both("pair", async (a: string) => save(a), async (b: string) => erase(b));
+  queue.process("digest", async (job: { id: string }) => erase(job.id));
+  queue.later(async (a: string) => save(a)); queue.after(async (b: string) => erase(b));
 }
 
 export function shutdown(reason: string): string {

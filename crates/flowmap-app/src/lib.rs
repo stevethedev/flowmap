@@ -517,7 +517,7 @@ const fn tell(now: Reread, failed_before: bool) -> bool {
 }
 
 /// The use case on screen, unless the settings no longer have it.
-fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> Option<String> {
+pub(crate) fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> Option<String> {
     case.filter(|c| has(c))
 }
 
