@@ -223,15 +223,14 @@ function Workspace(): React.JSX.Element {
   }, [show, pulse, say, fail]);
 
   // Settings edited on disk: the use cases may differ. A use case still there follows in the
-  // re-run's update; one removed or renamed gives way to its neighbour; the system view is made
-  // again (design: Teaching Flowmap).
+  // re-run's update; one removed or renamed gives way to its neighbour; with none shown, the first
+  // one added runs; the system view is made again (design: Teaching Flowmap).
   const shown = useRef({ project, useCase });
   shown.current = { project, useCase };
   useEffect(() => {
     const onProject = async (p: Opened): Promise<void> => {
       const { project: before, useCase: id } = shown.current;
       setProject(p);
-      if (id === "") return;
       if (id === SYSTEM_CASE) {
         try {
           const s = await backend.systemView();
@@ -247,6 +246,7 @@ function Workspace(): React.JSX.Element {
         void runCase(next);
         return;
       }
+      if (id === "") return;
       setUseCase("");
       setView(null);
       say("No use cases are left in .flowmap/use-cases.toml");
