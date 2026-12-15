@@ -252,6 +252,8 @@ added: string | null, };
 
 export type Rank = { actors: Array<string>, queues: number, lines: number, };
 
+export type Toggle = { id: string, opening: boolean, };
+
 export type Ranked = { id: string, rank: Rank | null, error: string | null, done: number, total: number, };
 
 export type Updated = { tier: number, millis: number, 

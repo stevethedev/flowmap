@@ -24,6 +24,7 @@ import type {
   Started,
   SuggestedUseCase,
   Teach,
+  Toggle,
   UnknownCall,
   Updated,
   UpdateOffer,
@@ -85,14 +86,16 @@ export const backend = {
   suggestUseCases: (): Promise<SuggestedUseCase[]> => invoke<SuggestedUseCase[]>("suggest_use_cases"),
   /** Appends several suggested use cases in one write and reopens the project. */
   addUseCases: (ids: readonly string[]): Promise<Opened> => invoke<Opened>("add_use_cases", { ids }),
-  /** A suggestion's diagram before it is added, a throwaway Tier 1 run kept while it is tried. */
   /** The use case that would start there (design: Teaching Flowmap); `from` names a box or a call, never a path. */
   draftUseCase: (from: StartFrom): Promise<Draft> => invoke<Draft>("draft_use_case", { from }),
   startUseCase: (from: StartFrom, title: string, actor: string): Promise<Started> =>
     invoke<Started>("start_use_case", { from, title, actor }),
   renameUseCase: (id: string, title: string): Promise<Opened> => invoke<Opened>("rename_use_case", { id, title }),
   removeUseCase: (id: string): Promise<Opened> => invoke<Opened>("remove_use_case", { id }),
-  trySuggestion: (id: string, open: readonly string[]): Promise<Shown> => invoke<Shown>("try_suggestion", { id, open }),
+  /** A suggestion's diagram before it is added, a throwaway Tier 1 run kept while it is tried. */
+  /** With a `toggle`, Rust opens or closes that box in the try's own tree, as `toggle` does for a use case. */
+  trySuggestion: (id: string, open: readonly string[], toggle: Toggle | null): Promise<Shown> =>
+    invoke<Shown>("try_suggestion", { id, open, toggle }),
   stopTrying: (): Promise<null> => invoke<null>("stop_trying"),
   /** Runs every suggestion in the background, each one's reach sent as it is done. */
   rankSuggestions: (onRank: (r: Ranked) => void): Promise<null> => {

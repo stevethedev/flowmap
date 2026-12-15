@@ -56,6 +56,8 @@ struct App {
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The suggestion being tried before it is added (design: Teaching Flowmap).
     trying: Mutex<Option<find::Trying>>,
+    /// Bumped by each fresh try, `stop_trying` and opening a folder: a try that finishes after is not kept.
+    try_generation: AtomicU64,
     /// Set to stop the ranking under way; each ranking gets a new one.
     ranking: Mutex<std::sync::Arc<AtomicBool>>,
     /// The system view, until a file in the project or its use cases change.
@@ -69,6 +71,9 @@ struct App {
     update: Mutex<Option<tauri_plugin_updater::Update>>,
     /// The last read of the settings failed, so reading the ones in use again is news.
     settings_failed: AtomicBool,
+    /// Bumped each time the settings in use are replaced, so an analysis that read the old
+    /// ones runs again (`rerun_needed`).
+    settings_epoch: AtomicU64,
 }
 
 struct Earlier {
@@ -208,10 +213,9 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *lock(&state.analysis) = None;
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
-    *lock(&state.trying) = None;
+    find::stop(&state.trying, &state.try_generation);
     lock(&state.ranking).store(true, Ordering::SeqCst);
-    state.forget_caches();
-    *lock(&state.earlier) = None;
+    forget_derived(state);
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
@@ -521,6 +525,19 @@ pub(crate) fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> O
     case.filter(|c| has(c))
 }
 
+/// Whether an analysis that started with the settings at `start` must run again: they
+/// changed while it ran (`now`), so its result was made with old ones.
+const fn rerun_needed(start: u64, now: u64) -> bool {
+    start != now
+}
+
+/// Forgets what was made from the settings in use: the caches across use cases (`forget_caches`)
+/// and the use case at an earlier commit (reused by commit and use case alone).
+fn forget_derived(state: &App) {
+    state.forget_caches();
+    *lock(&state.earlier) = None;
+}
+
 /// Reads the project's settings again after a `.flowmap/*.toml` file changed. True when
 /// the use case on screen should run again (`tell`); the settings are then replaced and the
 /// webview told. A file that does not read keeps the settings in use, and the webview is
@@ -552,6 +569,7 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     }
     if now == Reread::Changed {
         *guard = Some(fresh);
+        state.settings_epoch.fetch_add(1, Ordering::SeqCst);
     }
     let Some(p) = guard.as_ref() else {
         return false;
@@ -563,7 +581,7 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     drop(case);
     drop(guard);
     // The system view and the per-key reach join every use case: made again for the new ones.
-    state.forget_caches();
+    forget_derived(&state);
     drop(app.emit("flowmap://project", opened));
     drop(open);
     true
@@ -814,6 +832,7 @@ mod bindings {
             Started::decl(&cfg),
             SuggestedUseCase::decl(&cfg),
             find::Rank::decl(&cfg),
+            find::Toggle::decl(&cfg),
             Ranked::decl(&cfg),
             Updated::decl(&cfg),
             Diagnostics::decl(&cfg),
@@ -925,6 +944,28 @@ mod settings_tests {
         assert_eq!(still_shown(Some("a".into()), |c| cases.contains(c)), Some("a".into()));
         assert_eq!(still_shown(Some("gone".into()), |c| cases.contains(c)), None);
         assert_eq!(still_shown(None, |c| cases.contains(c)), None);
+    }
+
+    #[test]
+    fn a_settings_change_during_a_run_runs_it_again() {
+        assert!(!rerun_needed(3, 3));
+        assert!(rerun_needed(3, 4));
+    }
+
+    #[test]
+    fn new_settings_forget_the_caches_and_the_earlier_commit() {
+        let state = App::default();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
+        assert!(lock(&state.across).put(0, Across { facts: Vec::new(), complete: true }));
+        *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1 }, now: None });
+        forget_derived(&state);
+        assert_eq!(lock(&state.system).get().map(drop), Err(1));
+        assert_eq!(lock(&state.across).get().map(drop), Err(1));
+        assert!(lock(&state.earlier).is_none());
     }
 
     #[test]

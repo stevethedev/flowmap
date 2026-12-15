@@ -19,6 +19,8 @@ export interface Teaching {
   readonly editing: CatalogRow | null;
   readonly start: (call: UnknownCall, editing?: CatalogRow) => void;
   readonly stop: () => Promise<void>;
+  /** Lets go of the call and its preview without redrawing: the diagram under it is going away. */
+  readonly reset: () => void;
   /** Whether the canvas shows a preview rather than the analysis. */
   readonly previewing: boolean;
   /** The preview's marks against the diagram without the entry. */
@@ -101,6 +103,8 @@ export function useTeaching(
   }, [api, view, enabled]);
 
   const back = useCallback(async (): Promise<void> => {
+    // A preview still pending is let go too: it would show what Back took away.
+    request.current += 1;
     const s = latest.current.shown;
     if (!s) return;
     setShown(null);
@@ -168,5 +172,5 @@ export function useTeaching(
     await back();
   }, [back]);
 
-  return { unknown, teaching, editing, start, stop, previewing, since: shown?.since ?? null, preview, back, drop, save };
+  return { unknown, teaching, editing, start, stop, reset: forget, previewing, since: shown?.since ?? null, preview, back, drop, save };
 }

@@ -50,8 +50,10 @@ pub(crate) fn preview(job: &Job, teach: &Teach, open: &BTreeSet<String>, origin:
     let open: BTreeSet<String> = open.iter().filter(|o| after_tree.nodes.contains_key(*o)).cloned().collect();
     let is_origin = |u: &UnknownCall| u.site == origin.0 && u.keys.first() == Some(origin.1);
     let covers_origin = before.unknown_calls().iter().any(is_origin) && !after.unknown_calls().iter().any(is_origin);
-    let matched_here =
-        before.unknown_calls().iter().filter(|u| u.keys.first().is_some_and(|k| teach.covers(&k.module, &k.function))).count();
+    // What the preview handled, as the walk matched it: a `module = "*"` entry handles calls
+    // listed by a package `Teach::covers` would not match (Rule 6.14).
+    let left: BTreeSet<(&str, Option<&Key>)> = after.unknown_calls().iter().map(|u| (u.site.as_str(), u.keys.first())).collect();
+    let matched_here = before.unknown_calls().iter().filter(|u| !left.contains(&(u.site.as_str(), u.keys.first()))).count();
     let gaps_before = view::view(&before, &before_tree, &open).gaps.len();
     let shown = view::view(&after, &after_tree, &open);
     Ok(Preview {
@@ -145,7 +147,7 @@ pub(crate) struct CatalogUse {
     pub use_cases: Option<usize>,
 }
 
-/// The catalog panel's list: every entry with its use, and whether every use case ran.
+/// The catalog panel's list: every entry with its use, and whether every use case ran over code that all parsed.
 #[derive(Serialize, ts_rs::TS)]
 pub(crate) struct CatalogList {
     pub entries: Vec<CatalogUse>,
@@ -178,12 +180,12 @@ const RECORDED: [&str; 6] = ["sink", "exchange", "callback", "fluent", "handler"
 pub(crate) fn uses(rows: Vec<CatalogRow>, facts: &[Facts]) -> Vec<CatalogUse> {
     let mut lookup: Vec<(usize, &CatalogRow)> = rows.iter().enumerate().collect();
     lookup.sort_by_key(|(_, r)| !r.builtin);
-    let mut used: BTreeMap<usize, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+    let mut used: BTreeMap<usize, (BTreeSet<String>, BTreeSet<&str>)> = BTreeMap::new();
     for f in facts {
         for h in &f.hits {
             if let Some((i, _)) = lookup.iter().find(|(_, r)| same_key(r, h)) {
                 let (sites, cases) = used.entry(*i).or_default();
-                sites.insert(h.site.as_str());
+                sites.insert(project_site(&f.source, &h.site));
                 cases.insert(f.id.as_str());
             }
         }
@@ -213,18 +215,22 @@ pub(crate) fn reach(cases: &[Facts], keys: &[Key]) -> Vec<Reach> {
     keys.iter()
         .map(|k| {
             let probe = Teach::Ignore { module: k.module.clone(), function: k.function.clone() };
-            let mut sites = BTreeSet::new();
+            // A call is its site and its exact key: two calls on one line are two, one call reached
+            // by two use cases is one.
+            let mut calls = BTreeSet::new();
             let mut users = BTreeSet::new();
             for case in cases {
                 for u in &case.unknown {
-                    if u.keys.first().is_some_and(|e| probe.covers(&e.module, &e.function)) {
-                        sites.insert(project_site(&case.source, &u.site));
+                    if let Some(exact) = u.keys.first()
+                        && probe.covers(&exact.module, &exact.function)
+                    {
+                        calls.insert((project_site(&case.source, &u.site), exact));
                         users.insert(case.id.as_str());
                     }
                 }
             }
-            let files: BTreeSet<&str> = sites.iter().map(|s| s.rsplit_once(':').map_or(s.as_str(), |(f, _)| f)).collect();
-            Reach { calls: sites.len(), files: files.len(), use_cases: users.len() }
+            let files: BTreeSet<&str> = calls.iter().map(|(s, _)| s.rsplit_once(':').map_or(s.as_str(), |(f, _)| f)).collect();
+            Reach { calls: calls.len(), files: files.len(), use_cases: users.len() }
         })
         .collect()
 }
@@ -327,6 +333,51 @@ mod tests {
     }
 
     #[test]
+    fn a_fluent_entry_covers_a_method_of_a_default_import() {
+        let teach = Teach::Fluent { module: "rest-api".into(), function: "get".into() };
+        let origin = key("rest-api", "get");
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:27", &origin)).unwrap();
+        assert!(p.covers_origin);
+        assert_eq!(p.matched_here, 1);
+    }
+
+    #[test]
+    fn a_sink_entry_covers_a_template_tag() {
+        let teach =
+            Teach::Sink { module: "sql-tag".into(), function: "sql".into(), payload: 0, actor: Some("Database".into()), target_arg: None };
+        let origin = key("sql-tag", "sql");
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:28", &origin)).unwrap();
+        assert!(p.covers_origin);
+        assert_eq!(p.matched_here, 1);
+        assert!(p.view.boxes.iter().any(|b| b.id == "actor:Database"), "{:?}", p.view.boxes);
+    }
+
+    #[test]
+    fn matched_here_counts_the_calls_the_preview_handled_even_by_a_method_alone() {
+        // `context.dispatch(…)` is listed by its written type, `queue-sdk` `Queue.dispatch`; a
+        // `module = "*"` sink handles it by its method alone, which `Teach::covers` cannot see.
+        let dir = std::env::temp_dir().join(format!("flowmap-teach-star-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/stage.ts"),
+            "import type { Queue } from \"queue-sdk\";\n\
+             export function handle(context: Queue, job: { id: string }): void {\n\
+             \x20 context.dispatch(\"next\", job);\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("use-case.json"), r#"{ "entry": "stage.ts#handle", "actor": "Queue" }"#).unwrap();
+        let job = Job { src: dir.join("src"), entry: flowmap_core::Entry::load(&dir.join("use-case.json")).unwrap(), ..job() };
+        let teach = Teach::Sink { module: "*".into(), function: "dispatch".into(), payload: 1, actor: None, target_arg: Some(0) };
+        let origin = key("queue-sdk", "Queue.dispatch");
+        let p = preview(&job, &teach, &BTreeSet::new(), ("stage.ts:3", &origin));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let p = p.unwrap();
+        assert!(p.covers_origin);
+        assert_eq!(p.matched_here, 1);
+    }
+
+    #[test]
     fn reach_counts_calls_files_and_use_cases_per_key() {
         let call = |site: &str, function: &str| UnknownCall {
             site: site.into(),
@@ -351,6 +402,10 @@ mod tests {
         // One file read from the project root and from its own folder is one call.
         let same = [case("a", ".", vec![call("pkg/x.ts:1", "OpenAI.responses.create")]), case("b", "./pkg/", create())];
         assert_eq!(reach(&same, &[key("openai", "OpenAI.*.*")]), [Reach { calls: 1, files: 1, use_cases: 2 }]);
+        // Two different calls on one line are two calls for a key that covers both; the same call in two use cases is one.
+        let line = || vec![call("x.ts:1", "OpenAI.responses.create"), call("x.ts:1", "OpenAI.files.list")];
+        let both = [case("a", ".", line()), case("b", ".", line())];
+        assert_eq!(reach(&both, &[key("openai", "OpenAI.*.*")]), [Reach { calls: 2, files: 1, use_cases: 2 }]);
     }
 
     #[test]
@@ -419,6 +474,23 @@ mod tests {
         assert_eq!(calls(vec![row("sink", "OpenAI.send", false), row("sink", "OpenAI.send", true)]), [Some(0), Some(1)]);
         // Of two project entries with one key, the first in the file wins.
         assert_eq!(calls(vec![row("sink", "OpenAI.send", false), row("sink", "OpenAI.send", false)]), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn a_hits_site_is_read_within_its_use_cases_source_folder() {
+        let facts = |a: (&str, &str), b: (&str, &str)| {
+            [a, b].map(|(source, site)| Facts {
+                id: source.into(),
+                source: source.into(),
+                unknown: Vec::new(),
+                hits: vec![hit(site, "sink", "OpenAI.send")],
+            })
+        };
+        let calls = |f: &[Facts]| uses(vec![row("sink", "OpenAI.send", false)], f).into_iter().map(|u| u.calls).collect::<Vec<_>>();
+        // The same file name in two source folders is two calls.
+        assert_eq!(calls(&facts(("packages/a/src", "x.ts:1"), ("packages/b/src", "x.ts:1"))), [Some(2)]);
+        // One file read from the project root and from its own folder is one call.
+        assert_eq!(calls(&facts((".", "src/x.ts:1"), ("src", "x.ts:1"))), [Some(1)]);
     }
 
     #[test]

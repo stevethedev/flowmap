@@ -1,3 +1,5 @@
+import type { VisibleBox } from "../bindings";
+
 /** Anything with a use case's id, such as a `UseCaseSummary`. */
 interface HasId {
   readonly id: string;
@@ -6,7 +8,7 @@ interface HasId {
 /**
  * The use case to show after the list changed from `before` to `now`, `id` being the one shown:
  * `id` while it is still there; else the nearest case after it in `before` that is still there,
- * else the nearest before it; `null` when none is left.
+ * else the nearest before it, else the first case in `now`; `null` only when `now` is empty.
  */
 export function afterRemoving(before: readonly HasId[], now: readonly HasId[], id: string): string | null {
   const left = new Set(now.map((c) => c.id));
@@ -18,5 +20,11 @@ export function afterRemoving(before: readonly HasId[], now: readonly HasId[], i
     .slice(0, at)
     .reverse()
     .find((c) => left.has(c.id));
-  return (after ?? prior)?.id ?? null;
+  return (after ?? prior ?? now.at(0))?.id ?? null;
+}
+
+/** The status line for the system view `view`: how many use cases it joins. */
+export function systemStatus(view: { readonly boxes: readonly Pick<VisibleBox, "kind">[] }): string {
+  const n = view.boxes.filter((b) => b.kind === "usecase").length;
+  return `System · ${n} use cases · open one to see its own diagram`;
 }

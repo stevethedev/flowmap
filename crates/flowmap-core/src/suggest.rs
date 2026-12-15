@@ -15,8 +15,9 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionBody, BindingPattern, CallExpression, Declaration, Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
-    JSXElementName, JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement, VariableDeclarator,
+    ArrowFunctionBody, BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression, JSXAttributeItem,
+    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -90,14 +91,17 @@ pub fn suggest_with(src: &Path, catalog: &Catalog) -> Result<Vec<Suggestion>, An
 }
 
 fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Suggestion> {
-    // By site: the innermost function that registers a route is its entry.
-    let mut found: BTreeMap<(String, u32), (u32, Suggestion)> = BTreeMap::new();
+    // By site: the innermost function that registers a route is its entry. A file entry point's
+    // export name is part of its identity, since one function may be exported under two
+    // (`export { handle as GET, handle as POST }`); every other suggestion has "".
+    let mut found: BTreeMap<(String, u32, String), (u32, Suggestion)> = BTreeMap::new();
     let points = &ws.catalog.entry_point;
     for (f, program) in ws.files.iter().zip(programs).filter(|(f, _)| !is_test(&f.rel)) {
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
-        for (start, s) in top_level(f, program, points).into_iter().chain(files(f, program, points)) {
-            found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
+        let top = top_level(f, program, points).into_iter().map(|(start, s)| (start, String::new(), s));
+        for (start, export, s) in top.chain(files(f, program, points)) {
+            found.entry((f.rel.clone(), start, export)).or_insert_with(|| (u32::MAX, s));
         }
         let made = made_fns(f, program);
         for (name, def) in &f.fns {
@@ -113,13 +117,13 @@ fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Sugge
                 FnDef::Arrow(a) => entries.visit_arrow_function_expression(a),
             }
             for (start, s) in entries.out {
-                let keep = found.get(&(f.rel.clone(), start)).is_none_or(|(s, _)| size < *s);
-                if keep {
-                    found.insert((f.rel.clone(), start), (size, s));
+                let at = (f.rel.clone(), start, String::new());
+                if found.get(&at).is_none_or(|(s, _)| size < *s) {
+                    found.insert(at, (size, s));
                 }
             }
             if let Some(s) = stage(f, name, def) {
-                found.insert((f.rel.clone(), span.0), (span.1 - span.0, s));
+                found.insert((f.rel.clone(), span.0, String::new()), (span.1 - span.0, s));
             }
             let mut routes = Routes { file: f, out: Vec::new() };
             match def {
@@ -139,8 +143,8 @@ fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Sugge
             }
             for (start, title, key, actor) in routes.out {
                 let size = span.1 - span.0;
-                let keep = found.get(&(f.rel.clone(), start)).is_none_or(|(s, _)| size < *s);
-                if keep {
+                let at = (f.rel.clone(), start, String::new());
+                if found.get(&at).is_none_or(|(s, _)| size < *s) {
                     let s = Suggestion {
                         id: slug(&key),
                         title,
@@ -153,7 +157,7 @@ fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Sugge
                         at: format!("{}:{}", f.rel, line(f.text, start)),
                         package: None,
                     };
-                    found.insert((f.rel.clone(), start), (size, s));
+                    found.insert(at, (size, s));
                 }
             }
         }
@@ -374,7 +378,8 @@ fn top_level(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, point
     top.out
 }
 
-/// The names a file exports declarations under: `export function f`, `export const f = …`.
+/// The names a file exports declarations under: `export function f`, `export const f = …`, and
+/// `default` for an anonymous `export default function () {}`, which is indexed as `default`.
 fn declared_exports(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for st in &program.body {
@@ -388,13 +393,20 @@ fn declared_exports(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
             _ => {}
         }
     }
+    let anonymous_default = program.body.iter().any(|st| {
+        matches!(st, Statement::ExportDefaultDeclaration(e)
+            if matches!(&e.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(func) if func.id.is_none()))
+    });
+    if anonymous_default {
+        out.insert("default".to_owned());
+    }
     out
 }
 
 /// A file entry point (Rule 6.15): each export it names that the file makes, titled by the
 /// folders the pattern's last `**` stood for: `GET /users/[id]`. Only exports count, through
-/// `export { handler as GET }` to the function the file makes.
-fn files(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
+/// `export { handler as GET }` to the function the file makes. Each comes with its export name.
+fn files(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &[EntryPoint]) -> Vec<(u32, String, Suggestion)> {
     let declared = declared_exports(program);
     let mut out = Vec::new();
     for p in points {
@@ -406,6 +418,7 @@ fn files(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &
             let start = def_span(def).0;
             out.push((
                 start,
+                e.clone(),
                 Suggestion {
                     id: slug(&format!("{e} {route}")),
                     title: format!("{e} /{route}"),
@@ -448,6 +461,31 @@ fn callee_path(e: &Expression<'_>) -> Option<(String, Vec<String>)> {
     }
 }
 
+/// The call entry point `callee` names (Rule 6.15), and the name that titles it: its last
+/// dotted name, or for a default import called directly the name the file gives it. Discovery
+/// and the walk both read a call by this, so the walk runs the handler discovery found: the
+/// root is what it was imported from, or for a root that is no import (a local, a parameter,
+/// a chain's first call) only a `module = "*"` entry matches.
+pub(crate) fn entry_point_of<'c>(
+    file: &workspace::File<'_>,
+    points: &'c [EntryPoint],
+    callee: &Expression<'_>,
+) -> Option<(&'c EntryPoint, String)> {
+    let (root, rest) = callee_path(callee)?;
+    let (module, names): (Option<&str>, Vec<String>) = match file.imports.get(&root) {
+        // `import registerJob from "@acme/jobs"; registerJob(…)`: the module's `default`.
+        Some(imp) if imp.name == "default" && rest.is_empty() => (Some(&imp.module), vec!["default".to_owned()]),
+        Some(imp) if imp.name == "*" || imp.name == "default" => (Some(&imp.module), rest),
+        Some(imp) => (Some(&imp.module), std::iter::once(imp.name.clone()).chain(rest).collect()),
+        None => (None, std::iter::once(root.clone()).chain(rest).collect()),
+    };
+    let path: Vec<&str> = names.iter().map(String::as_str).collect();
+    let point = points.iter().find(|p| p.calls(module, &path))?;
+    // A default import is titled by the name the file gives it.
+    let last = if path == ["default"] { root } else { path.last().copied().unwrap_or_default().to_owned() };
+    Some((point, last))
+}
+
 impl Entries<'_, '_> {
     fn text(&self, e: &Expression<'_>) -> Option<String> {
         match e.without_parentheses() {
@@ -464,26 +502,14 @@ impl Entries<'_, '_> {
     }
 
     fn call(&mut self, it: &CallExpression<'_>) {
-        let Some((root, rest)) = callee_path(&it.callee) else { return };
-        let root_name = root.clone();
-        let (module, names): (Option<&str>, Vec<String>) = match self.file.imports.get(&root) {
-            // `import registerJob from "@acme/jobs"; registerJob(…)`: the module's `default`.
-            Some(imp) if imp.name == "default" && rest.is_empty() => (Some(&imp.module), vec!["default".to_owned()]),
-            Some(imp) if imp.name == "*" || imp.name == "default" => (Some(&imp.module), rest),
-            Some(imp) => (Some(&imp.module), std::iter::once(imp.name.clone()).chain(rest).collect()),
-            None => (None, std::iter::once(root).chain(rest).collect()),
-        };
-        let path: Vec<&str> = names.iter().map(String::as_str).collect();
-        let Some(EntryPoint::Call { handler, title, actor, .. }) = self.points.iter().find(|p| p.calls(module, &path)) else {
+        let Some((EntryPoint::Call { handler, title, actor, .. }, last)) = entry_point_of(self.file, self.points, &it.callee) else {
             return;
         };
         let args: Vec<&Expression<'_>> = it.arguments.iter().filter_map(|a| a.as_expression()).collect();
         let Some(h) = args.get(*handler).map(|h| h.without_parentheses()) else { return };
-        // A default import is titled by the name the file gives it.
-        let last = if path == ["default"] { root_name.as_str() } else { path.last().copied().unwrap_or_default() };
         let by_arg = title.and_then(|i| args.get(i)).and_then(|a| self.text(a));
         let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
-        let title = by_arg.or(by_key).map_or_else(|| last.to_owned(), |t| format!("{last} {t}"));
+        let title = by_arg.or(by_key).map_or_else(|| last.clone(), |t| format!("{last} {t}"));
         let inline = function_start(h);
         let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
         let named_fn = match h {
