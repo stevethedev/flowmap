@@ -220,4 +220,27 @@ describe("useTrying", () => {
     });
     expect(show).toHaveBeenLastCalledWith(before, ["."]);
   });
+
+  it("opens no box in a try while Back is on its way", async () => {
+    const { api, show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let release: (v: null) => void = () => {};
+    vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
+    let pending: Promise<void> = Promise.resolve();
+    act(() => {
+      pending = hook.result.current.back();
+    });
+    vi.mocked(api.trySuggestion).mockClear();
+    await act(async () => {
+      await hook.result.current.toggle("src/", true);
+    });
+    await act(async () => {
+      release(null);
+      await pending;
+    });
+    expect(api.trySuggestion).not.toHaveBeenCalled();
+    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+  });
 });

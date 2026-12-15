@@ -72,7 +72,8 @@ export function useTrying(
   const toggle = useCallback(
     async (id: string, opening: boolean): Promise<void> => {
       const { open: o, tried: t } = latest.current;
-      if (t === null) return;
+      // Nothing tried, or Back on its way: no box opens in the try.
+      if (t === null || lastStop.current > lastStart.current) return;
       const n = ++seq.current;
       const s = await api.trySuggestion(t, toggled(o, id, opening));
       if (n === seq.current) await show(s.view, s.open);
