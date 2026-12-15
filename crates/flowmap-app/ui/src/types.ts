@@ -19,6 +19,7 @@ export type {
   Ranked,
   Reach,
   Teach,
+  Toggle,
   UnknownCall,
   Line,
   Note,

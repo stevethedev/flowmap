@@ -1,5 +1,5 @@
 // Find use cases (design: Teaching Flowmap): suggestions grouped by package or folder, ranked
-// by what they reach once each has run, and the boxes a tried suggestion has open.
+// by what they reach once each has run.
 import type { Rank, SuggestedUseCase } from "../types";
 import { plural } from "./since";
 
@@ -62,15 +62,4 @@ export function rankLabel(r: Rank): string {
 export function progressLabel(p: { readonly done: number; readonly total: number } | null): string | null {
   if (!p || p.done >= p.total) return null;
   return `Analyzing ${String(p.done)}/${String(p.total)}`;
-}
-
-/** Whether box `inner` is inside box `outer`, as box ids nest: folders end in `/`, members follow `#`. */
-function inside(inner: string, outer: string): boolean {
-  return outer.endsWith("/") ? inner.startsWith(outer) : inner.startsWith(`${outer}#`);
-}
-
-/** The open boxes after opening or closing `id`; closing a box closes what is inside it. */
-export function toggled(open: readonly string[], id: string, opening: boolean): string[] {
-  if (opening) return open.includes(id) ? [...open] : [...open, id];
-  return open.filter((o) => o !== id && !inside(o, id));
 }

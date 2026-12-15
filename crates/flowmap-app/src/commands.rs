@@ -13,8 +13,8 @@ use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, SuggestedUseCase, editor, job,
-    lock, millis, open_watching, places, project, run_job, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, SuggestedUseCase, editor,
+    forget_derived, job, lock, millis, open_watching, places, project, rerun_needed, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -49,22 +49,36 @@ pub(crate) async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<O
     Ok(Some(open_watching(&app, &state, &root)))
 }
 
+/// How many times `analyze` runs a use case whose settings keep changing while it runs.
+const SETTINGS_RETRIES: u32 = 3;
+
 /// Analyzes one use case of the open project and returns its top view. From then on,
 /// a change to its sources re-analyzes it (see `watch`).
 #[tauri::command]
 pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
-    let job = job(&state, &case)?;
     let tsc = tsc(&app);
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
-    // Opening a use case starts the compiler afresh: files outside the watched folder
-    // may have changed since the last one.
-    *lock(&state.compiler) = None;
-    let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
-        .await
-        .map_err(|e| e.to_string())?;
-    *lock(&state.compiler) = compiler;
-    let (analysis, tier) = result?;
+    // Settings replaced while it ran (the watcher only re-runs a use case already on screen):
+    // run again with the new ones, a few times at most, rather than show the old ones' result.
+    let mut tries = 0;
+    let (analysis, tier) = loop {
+        let epoch = state.settings_epoch.load(Ordering::SeqCst);
+        let job = job(&state, &case)?;
+        let tsc = tsc.clone();
+        // Opening a use case starts the compiler afresh: files outside the watched folder
+        // may have changed since the last one.
+        *lock(&state.compiler) = None;
+        let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
+            .await
+            .map_err(|e| e.to_string())?;
+        *lock(&state.compiler) = compiler;
+        let done = result?;
+        tries += 1;
+        if !rerun_needed(epoch, state.settings_epoch.load(Ordering::SeqCst)) || tries >= SETTINGS_RETRIES {
+            break done;
+        }
+    };
     if state.generation.load(Ordering::SeqCst) != generation {
         return Err("superseded by a newer analysis".into());
     }
@@ -190,8 +204,7 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
         names
     };
     a.model.rename(&names);
-    state.forget_caches();
-    *lock(&state.earlier) = None;
+    forget_derived(&state);
     let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     let label = a.model.label_of(&key);
     let view = view::view(&a.model, &a.tree, &set);
@@ -243,7 +256,7 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
     }
     let tables: Vec<(&str, &str)> = tables.iter().map(|(id, t)| (*id, t.as_str())).collect();
     project::append_use_cases(&root, &tables).map_err(|e| e.to_string())?;
-    *lock(&state.trying) = None;
+    find::stop(&state.trying, &state.try_generation);
     Ok(open_watching(&app, &state, &root))
 }
 
@@ -264,25 +277,30 @@ fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job
 }
 
 /// A suggestion's diagram before it is added, with `open` boxes open (design: Teaching Flowmap).
-/// It runs once at Tier 1 and is kept while it is tried; nothing is watched or written.
+/// It runs once at Tier 1 and is kept while it is tried; nothing is watched or written. With a
+/// `toggle`, that box opens or closes in the try's own tree. A run that a newer try, `stop_trying`
+/// or another folder overtook is not kept (ids are slugs, so an old one could pass for a new one).
 #[tauri::command]
-pub(crate) async fn try_suggestion(state: State<'_, App>, id: String, open: Vec<String>) -> Res<Shown> {
-    let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open));
+pub(crate) async fn try_suggestion(state: State<'_, App>, id: String, open: Vec<String>, toggle: Option<find::Toggle>) -> Res<Shown> {
+    let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open, toggle.as_ref()));
     if let Some((view, open)) = kept {
         return Ok(Shown { open, view });
     }
     let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
     let j = suggestion_job(&state, &s)?;
+    let at = find::begin(&state.try_generation);
     let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
-    let (view, open) = t.view(&open);
-    *lock(&state.trying) = Some(t);
+    let (view, open) = t.view(&open, toggle.as_ref());
+    if !find::install_if_current(&state.trying, &state.try_generation, at, t) {
+        return Err("the try was let go".into());
+    }
     Ok(Shown { open, view })
 }
 
-/// Lets go of the suggestion being tried.
+/// Lets go of the suggestion being tried, and of one still running.
 #[tauri::command]
 pub(crate) fn stop_trying(state: State<'_, App>) {
-    *lock(&state.trying) = None;
+    find::stop(&state.trying, &state.try_generation);
 }
 
 /// Runs every suggestion at Tier 1 in the background, sending each one's reach as it is done
@@ -399,10 +417,11 @@ struct Ran {
     model: Option<Model>,
 }
 
-/// What each use case that ran says about the catalog, and whether every one ran.
+/// What each use case that ran says about the catalog, and whether every one ran over code
+/// that all parsed: a file that does not parse hides its calls, so a count of 0 proves nothing.
 fn facts(models: &[Ran]) -> Across {
     let facts = models.iter().filter_map(|r| r.model.as_ref().map(|m| teach::Facts::of(&r.id, &r.source, m))).collect();
-    Across { facts, complete: models.iter().all(|r| r.model.is_some()) }
+    Across { facts, complete: models.iter().all(|r| r.model.as_ref().is_some_and(|m| m.diagnostics.broken.is_empty())) }
 }
 
 /// Calls in the use case on screen that leave the workspace with no catalog entry
@@ -455,7 +474,7 @@ async fn across(state: &App) -> Res<Across> {
 
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
 /// Flowmap's own, each with the calls and use cases it was applied in across every use case.
-/// `complete` is false when a use case did not run, so a count of 0 does not prove an entry stale.
+/// `complete` is false when a use case did not run or read a file that does not parse, so a count of 0 does not prove an entry stale.
 #[tauri::command]
 pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -745,4 +764,27 @@ pub(crate) async fn install_update(app: AppHandle, state: State<'_, App>, versio
         .await
         .map_err(|e| e.to_string())?;
     app.restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_with_a_broken_file_leaves_the_facts_incomplete() {
+        let tmp = std::env::temp_dir().join(format!("flowmap-facts-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&tmp));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("app.ts"), "export function onSubmit(name: string) {\n  return name;\n}\n").unwrap();
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap();
+        let opts = Options::new(Tier::One, Level::Function);
+        let ran = |model| Ran { id: "a".into(), title: "a".into(), source: ".".into(), model: Some(model) };
+        let clean = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
+        assert!(facts(&[ran(clean)]).complete);
+        std::fs::write(tmp.join("draft.ts"), "export const x = {\n  a: (\n}\n").unwrap();
+        let broken = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
+        drop(std::fs::remove_dir_all(&tmp));
+        assert_eq!(broken.diagnostics.broken.len(), 1);
+        assert!(!facts(&[ran(broken)]).complete);
+    }
 }
