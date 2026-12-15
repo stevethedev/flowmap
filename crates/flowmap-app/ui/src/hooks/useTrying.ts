@@ -49,6 +49,20 @@ export function useTrying(
   // The number of the last try started, and of the last Back or drop.
   const lastStart = useRef(0);
   const lastStop = useRef(0);
+  // The last let-go sent to the backend: a try waits for it, or it would let the new try go.
+  const stopping = useRef<Promise<unknown> | null>(null);
+  const stop = useCallback((): Promise<null> => {
+    const s = api.stopTrying();
+    const settled = s.then(
+      () => null,
+      () => null,
+    );
+    stopping.current = settled;
+    void settled.then(() => {
+      if (stopping.current === settled) stopping.current = null;
+    });
+    return s;
+  }, [api]);
 
   const start = useCallback(
     async (id: string): Promise<string | null> => {
@@ -57,25 +71,31 @@ export function useTrying(
       const current = (): boolean => n === seq.current;
       // Let go after it was asked for, with no try since: the backend's copy goes too.
       const superseded = (): null => {
-        if (lastStop.current > n && lastStart.current === n) void api.stopTrying();
+        if (lastStop.current > n && lastStart.current === n) void stop();
         return null;
       };
       try {
+        const pending = stopping.current;
+        if (pending) {
+          await pending;
+          if (!current()) return null;
+        }
         const s = await api.trySuggestion(id, [], null);
         if (!current()) return superseded();
         const { view: v, open: o, tried: t } = latest.current;
         // The diagram from before the first try, kept only once this try is on screen.
-        const kept = t === null ? (v ? { view: v, open: o } : null) : before.current;
+        const first = t === null;
+        const kept = v ? { view: v, open: o } : null;
         await show(s.view, s.open, current);
         if (!current()) return superseded();
-        before.current = kept;
+        if (first) before.current = kept;
         setTried(id);
         return null;
       } catch (e) {
         return current() ? String(e) : null;
       }
     },
-    [api, show],
+    [api, show, stop],
   );
 
   const toggle = useCallback(
@@ -88,9 +108,9 @@ export function useTrying(
       const s = await api.trySuggestion(t, o, { id, opening });
       if (current()) await show(s.view, s.open, current);
       // Let go after it was asked for, with no try since: the backend's copy goes too.
-      else if (lastStop.current > n && lastStart.current < n) void api.stopTrying();
+      else if (lastStop.current > n && lastStart.current < n) void stop();
     },
-    [api, show],
+    [api, show, stop],
   );
 
   const back = useCallback(async (): Promise<void> => {
@@ -98,7 +118,7 @@ export function useTrying(
     lastStop.current = n;
     if (latest.current.tried === null) return;
     try {
-      await api.stopTrying();
+      await stop();
     } catch {
       // The tried copy is throwaway: the diagram goes back whether or not the backend let it go.
     }
@@ -106,8 +126,7 @@ export function useTrying(
     if (lastStart.current > n) return;
     const b = before.current;
     const current = (): boolean => n === seq.current;
-    // Still tried until the diagram from before is back, so the try on screen is never saved. A try
-    // started meanwhile keeps the diagram from before for its own Back.
+    // Still tried until the diagram from before is back, so the try on screen is never saved.
     try {
       if (b) await show(b.view, b.open, current);
       else clear();
@@ -117,7 +136,7 @@ export function useTrying(
         setTried(null);
       }
     }
-  }, [api, show, clear]);
+  }, [stop, show, clear]);
 
   const drop = useCallback((): boolean => {
     const n = ++seq.current;
@@ -125,9 +144,9 @@ export function useTrying(
     before.current = null;
     if (latest.current.tried === null) return false;
     setTried(null);
-    void api.stopTrying();
+    void stop().catch(() => null);
     return true;
-  }, [api]);
+  }, [stop]);
 
   return { tried, start, toggle, back, drop };
 }

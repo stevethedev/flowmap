@@ -895,7 +895,7 @@ function Workspace(): React.JSX.Element {
                 reach={backend.keyReach}
                 onPreview={async (toml) => {
                   const p = await teach.preview(toml);
-                  if (typeof p !== "string") say("Preview, not saved");
+                  if (p && typeof p !== "string") say("Preview, not saved");
                   return p;
                 }}
                 onSave={async (toml) => {

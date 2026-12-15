@@ -34,7 +34,7 @@ const preview = (over: Partial<Preview> = {}): Preview => ({
 type Fake = ReturnType<typeof vi.fn>;
 
 interface Setup {
-  onPreview?: (toml: string) => Promise<Preview | string>;
+  onPreview?: (toml: string) => Promise<Preview | string | null>;
   toToml?: (e: Teach) => Promise<string>;
 }
 
@@ -127,6 +127,27 @@ describe("TeachPanel", () => {
     expect(onBack).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("radio", { name: "Returns the same object, for chaining" }));
     expect(onBack).toHaveBeenCalled();
+  });
+
+  it("shows nothing, not even an error, for a preview that was let go", async () => {
+    let land: (p: Preview | string | null) => void = () => {};
+    const { onBack } = setup({
+      onPreview: () =>
+        new Promise((r) => {
+          land = r;
+        }),
+    });
+    await userEvent.click(screen.getByRole("radio", { name: "Nothing that matters" }));
+    await userEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Returns the same object, for chaining" }));
+    await act(async () => {
+      land(null);
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Nothing was shown, so the next change has no preview to take away.
+    await userEvent.click(screen.getByRole("radio", { name: "Nothing that matters" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
   });
 
   it("says when the calls across use cases cannot be counted", async () => {

@@ -237,13 +237,17 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         // the call, `route({ url, handler })` included, and one a call is handed by name. A call
         // handed none, `console.log("digest")`, gives the walk nothing to run.
         let handed = it.arguments.iter().filter_map(|a| a.as_expression()).filter(|e| self.names.hands_fn(e)).count();
+        // A key belongs to the first call with it that is handed a function, made there or not
+        // (`queue.consume("mail", cb)`): a later call's function keeps its line (Rule 6.16).
+        let first = key.as_ref().is_some_and(|k| !self.out.keys.contains_key(k));
         if let Some(k) = key.as_ref().filter(|_| handed > 0) {
             let inside = self.inside(it.span.start).unwrap_or_default();
             self.out.keys.entry(k.clone()).or_default().insert(inside);
         }
         // The key names a function made here only when the call is handed no other: the walk
-        // runs every function `queue.retry("audit", a, b)` is handed, so its key is neither's.
-        let own = key.filter(|_| handed == 1);
+        // runs every function `queue.retry("audit", a, b)` is handed, so its key is neither's,
+        // and a later `queue.process("audit", …)` does not get it either.
+        let own = key.filter(|_| handed == 1 && first);
         for a in &it.arguments {
             if let Some(e) = a.as_expression().filter(|e| is_fn(e)) {
                 self.made(e.span().start, own.clone());

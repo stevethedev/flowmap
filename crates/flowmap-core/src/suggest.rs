@@ -699,22 +699,21 @@ fn top_level(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, point
 fn declared_exports(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for st in &program.body {
-        let Statement::ExportDeclaration(e) = st else { continue };
-        match &e.declaration {
-            Declaration::FunctionDeclaration(func) => out.extend(func.id.as_ref().map(|id| id.name.to_string())),
-            Declaration::VariableDeclaration(v) => out.extend(v.declarations.iter().filter_map(|d| match &d.id {
-                BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
-                _ => None,
-            })),
+        match st {
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::FunctionDeclaration(func) => out.extend(func.id.as_ref().map(|id| id.name.to_string())),
+                Declaration::VariableDeclaration(v) => out.extend(v.declarations.iter().filter_map(|d| match &d.id {
+                    BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+                    _ => None,
+                })),
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(e) if matches!(&e.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(func) if func.id.is_none()) =>
+            {
+                out.insert("default".to_owned());
+            }
             _ => {}
         }
-    }
-    let anonymous_default = program.body.iter().any(|st| {
-        matches!(st, Statement::ExportDefaultDeclaration(e)
-            if matches!(&e.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(func) if func.id.is_none()))
-    });
-    if anonymous_default {
-        out.insert("default".to_owned());
     }
     out
 }
