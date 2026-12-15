@@ -4207,19 +4207,18 @@ impl<'a> Run<'_, 'a> {
         })
     }
 
-    /// Whether what `s`'s walk made with a class, in the result, still comes after the given data
-    /// the result holds. A walk made it after them; a reuse gives the same datum, which a datum
-    /// given now, made since, would come after, and a union picks the first datum with a class
-    /// (Rule 2.14).
+    /// Whether what `s`'s walk gives back and did not get, with a class, still comes after the
+    /// given data its result holds, closures' captures included. A walk made it after them, or a
+    /// reuse inside it gave it then; a reuse gives the same datum, which a datum given now, made
+    /// since, would come after, and a union picks the first datum with a class (Rule 2.14).
     fn made_after_given(&self, s: &summary::Summary, pairs: &HashMap<D, D>) -> bool {
-        let result = s.result.data();
-        let made = |d: &D| (s.born.0..s.born.1).contains(d);
+        let made = |d: &D| s.made.iter().any(|(m, _)| m == d);
         let classed = |d: &D| {
             let datum = self.data.at(*d);
             datum.class.is_some() || datum.ty.class.is_some()
         };
-        let Some(first) = result.iter().filter(|d| made(d) && classed(d)).min() else { return true };
-        result.iter().filter(|d| !made(d)).all(|d| pairs.get(d).is_none_or(|now| now < first))
+        let Some(first) = s.made.iter().map(|(d, _)| d).filter(|d| classed(d)).min() else { return true };
+        self.carried([&s.result]).iter().filter(|d| !made(d)).all(|d| pairs.get(d).is_none_or(|now| now < first))
     }
 
     /// The datum of this call that `d` of an earlier call stands for, without making one: an
