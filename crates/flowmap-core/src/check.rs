@@ -10,7 +10,8 @@ use crate::suggest::def_span;
 use crate::workspace::{File, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionExpression, CallExpression, Expression, JSXAttribute, JSXAttributeValue, JSXExpression, ObjectPropertyKind,
+    ArrowFunctionExpression, BindingPattern, CallExpression, Expression, JSXAttribute, JSXAttributeValue, JSXExpression,
+    ObjectPropertyKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -67,7 +68,7 @@ fn check_sources(sources: &workspace::Sources, cases: &[(String, Entry)], catalo
         .zip(&programs)
         .zip(&made)
         .enumerate()
-        .map(|(i, ((f, p), m))| Places::of(&Names { ws: &ws, file: i, made: m, all: &all }, f, p))
+        .map(|(i, ((f, p), m))| Places::of(&Names { ws: &ws, file: i, made: m, all: &all, results: &results_of(p) }, f, p))
         .collect();
     let lookup = Lookup { ws: &ws, places: &places };
     cases.iter().map(|(id, e)| lookup.health(id, e)).collect()
@@ -93,22 +94,58 @@ struct Names<'n, 'a> {
     made: &'n BTreeSet<String>,
     /// The names any file makes functions under.
     all: &'n BTreeSet<&'n str>,
+    /// The names the file binds to what a call returns, which may be a function: `const h = make()`.
+    results: &'n BTreeSet<String>,
+}
+
+/// The names `program` binds to a call's result (`const h = make()`, `await` too).
+fn results_of(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+    struct Results(BTreeSet<String>);
+    impl<'a> Visit<'a> for Results {
+        fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+            let call = it.init.as_ref().map(|e| match e.without_parentheses() {
+                Expression::AwaitExpression(a) => a.argument.without_parentheses(),
+                e => e,
+            });
+            if let (BindingPattern::BindingIdentifier(id), Some(Expression::CallExpression(_))) = (&it.id, call) {
+                self.0.insert(id.name.to_string());
+            }
+            walk::walk_variable_declarator(self, it);
+        }
+    }
+    let mut r = Results(BTreeSet::new());
+    r.visit_program(program);
+    r.0
 }
 
 impl Names<'_, '_> {
     /// Whether `e`, given to a call, is a function the walk can find without running anything:
     /// one made there (in an object too, `route({ url, handler })`), a name the file makes or a
-    /// workspace function it imports, or a member some file makes a function under.
+    /// workspace function it imports, a local a call returned (`const h = make()`), a method of
+    /// the file's own (`this.handle`, `.bind` too), or a member some file makes a function under,
+    /// at any depth (`routes.jobs.handler`).
     fn hands_fn(&self, e: &Expression<'_>) -> bool {
         match e.without_parentheses() {
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
             Expression::Identifier(id) => {
                 let n = id.name.as_str();
-                self.made.contains(n) || self.ws.resolve(self.file, n).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name))
+                self.made.contains(n)
+                    || self.results.contains(n)
+                    || self.ws.resolve(self.file, n).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name))
             }
             Expression::StaticMemberExpression(m) => {
-                matches!(m.object, Expression::Identifier(_)) && self.all.contains(m.property.name.as_str())
+                let name = m.property.name.as_str();
+                match m.object.without_parentheses() {
+                    Expression::ThisExpression(_) => self.made.contains(name),
+                    Expression::Identifier(_) | Expression::StaticMemberExpression(_) => self.all.contains(name),
+                    _ => false,
+                }
             }
+            // `this.handle.bind(this)`: the function bound.
+            Expression::CallExpression(c) => match c.callee.without_parentheses() {
+                Expression::StaticMemberExpression(m) if m.property.name == "bind" => self.hands_fn(&m.object),
+                _ => false,
+            },
             Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
                 ObjectPropertyKind::ObjectProperty(p) => self.hands_fn(&p.value),
                 ObjectPropertyKind::SpreadProperty(_) => false,
@@ -398,5 +435,26 @@ mod tests {
         assert_eq!(given("\"digest\", fromThere"), None);
         assert_eq!(given("\"digest\", h.run"), None);
         assert_eq!(given("{ path: \"digest\", handler: named }"), None);
+    }
+
+    /// The walk also finds a method handed through `this`, a member of a member, and a local a
+    /// call made: a working site handed one of these is not broken.
+    #[test]
+    fn a_keyed_call_handed_a_method_a_member_path_or_a_made_local_is_kept() {
+        let site = "jobs/digest.ts:digest";
+        let given = |args: &str| {
+            let text = format!(
+                "import * as queue from \"bullish\";\nimport {{ make }} from \"./make\";\n\
+                 const routes = {{ jobs: {{ handler: (job: string) => job }} }};\nexport class Stage {{\n  \
+                 handle(job: string) {{ return job; }}\n  main(): void {{\n    const h = make();\n    queue.process({args});\n  }}\n}}\n"
+            );
+            let make = "export function make() { return (job: string) => job; }\n";
+            health(&[("jobs/digest.ts", &text), ("jobs/make.ts", make)], "jobs/digest.ts#Stage.main", site).problem
+        };
+        assert_eq!(given("\"digest\", this.handle"), None);
+        assert_eq!(given("\"digest\", this.handle.bind(this)"), None);
+        assert_eq!(given("\"digest\", routes.jobs.handler"), None);
+        assert_eq!(given("\"digest\", h"), None);
+        assert_eq!(given("\"digest\", this.missing"), Some("nothing in jobs/digest.ts is handed by digest".into()));
     }
 }
