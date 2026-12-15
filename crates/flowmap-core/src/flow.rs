@@ -1200,13 +1200,13 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// How calls on `d`, which a reused walk made, would dispatch differently were it made
-    /// anew: its class, 2D context, and a learned type that is a way back to an actor (a sink's,
-    /// Rule 6.12). Types learned from the code's own declarations dispatch the same whichever
-    /// datum holds them.
+    /// anew: its class, the workspace class a written type names (Rule 1.15), 2D context, and a
+    /// learned type that is a way back to an actor (a sink's, Rule 6.12). Other learned types
+    /// dispatch the same whichever datum holds them.
     fn made_state(&self, d: D) -> u64 {
         let datum = self.data.at(d);
         let named = datum.ty.named.as_ref().filter(|(m, t)| self.ws.catalog.sink_type(m, t));
-        summary::hash_of(&(named, &datum.class, datum.context))
+        summary::hash_of(&(named, &datum.ty.class, &datum.class, datum.context))
     }
 
     /// What a walk that read store `d` depended on: how calls on it dispatch, and the key the
@@ -2349,13 +2349,13 @@ impl<'a> Run<'_, 'a> {
                     self.bind(d, Bind::Var, &frame.box_id.clone(), name);
                 }
                 frame.locals.insert(name.to_owned(), right.clone());
-            } else if let Some(cur) = frame.locals.get(name) {
-                // An accumulator stays one creation (Rule 4.3).
-                for d in cur.data() {
+            } else if let Some(cur) = frame.locals.get(name).map(Val::data) {
+                // An accumulator stays one creation (Rule 4.3). An effect: a reused walk adds
+                // to this call's accumulator so too.
+                for d in cur {
                     if self.data.at(d).created_in.as_deref() == Some(frame.box_id.as_str()) {
-                        let add: Vec<D> = right.data().into_iter().filter(|x| *x != d).collect();
-                        self.data.at_mut(d).deps.extend(add);
-                        self.idents.forget(d);
+                        let add: Box<[D]> = right.data().into_iter().filter(|x| *x != d).collect();
+                        self.effect(Effect::Deps(d, add));
                     }
                 }
             }
@@ -3952,7 +3952,7 @@ impl<'a> Run<'_, 'a> {
         {
             s.result = result.clone();
             s.parts = self.part_states(&s);
-            s.made = result.data().into_iter().filter(|d| (s.born.0..s.born.1).contains(d)).map(|d| (d, self.made_state(d))).collect();
+            s.made = self.made_carried(&s, &result).into_iter().map(|d| (d, self.made_state(d))).collect();
             self.summaries.insert(key, std::sync::Arc::new(s));
         }
         if inline {
@@ -4200,18 +4200,7 @@ impl<'a> Run<'_, 'a> {
         }
         carried.extend(s.updated.iter().flat_map(|(d, from)| std::iter::once(d).chain(from)));
         carried.extend(&s.delivered);
-        // As deep as `remap_val` remakes functions.
-        let mut todo = vec![(&s.result, 0)];
-        while let Some((v, depth)) = todo.pop() {
-            match v {
-                Val::Data(ds) => carried.extend(ds),
-                Val::Group(items, ..) => todo.extend(items.iter().map(|(_, v)| (v, depth))),
-                Val::Closure(c) if depth < summary::MAX_SHAPE_DEPTH => {
-                    todo.extend(self.closures.at(*c).env.values().map(|v| (v, depth + 1)));
-                }
-                _ => {}
-            }
-        }
+        carried.extend(self.carried([&s.result]));
         let mut out = HashMap::new();
         for d in carried {
             let mut cur = Some(d);
@@ -4222,6 +4211,41 @@ impl<'a> Run<'_, 'a> {
                     out.insert(x, summary::Dispatch { ty: datum.ty.clone(), context: datum.context, class: datum.class.clone() });
                 }
                 cur = Some(parent);
+            }
+        }
+        out
+    }
+
+    /// The data a reuse of `s` would give back as they are: what its result carries, closures'
+    /// captures included, that is not of what the walk was given (those are remapped). The
+    /// walk made them, or a reuse inside it gave them.
+    fn made_carried(&self, s: &summary::Summary, result: &Val) -> BTreeSet<D> {
+        let given = self.carried(s.args.iter().chain(s.env.values()));
+        let of_given = |d: D| {
+            let mut cur = Some(d);
+            while let Some(x) = cur {
+                if given.contains(&x) {
+                    return true;
+                }
+                cur = self.data.at(x).part_of.map(|(p, _)| p);
+            }
+            false
+        };
+        self.carried([result]).into_iter().filter(|d| !of_given(*d)).collect()
+    }
+
+    /// The data `vals` carry, through groups and as deep as `remap_val` remakes functions.
+    fn carried<'v>(&'v self, vals: impl IntoIterator<Item = &'v Val>) -> BTreeSet<D> {
+        let mut out = BTreeSet::new();
+        let mut todo: Vec<(&Val, usize)> = vals.into_iter().map(|v| (v, 0)).collect();
+        while let Some((v, depth)) = todo.pop() {
+            match v {
+                Val::Data(ds) => out.extend(ds),
+                Val::Group(items, ..) => todo.extend(items.iter().map(|(_, v)| (v, depth))),
+                Val::Closure(c) if depth < summary::MAX_SHAPE_DEPTH => {
+                    todo.extend(self.closures.at(*c).env.values().map(|v| (v, depth + 1)));
+                }
+                _ => {}
             }
         }
         out
