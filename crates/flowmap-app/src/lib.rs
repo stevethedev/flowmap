@@ -565,7 +565,7 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     let opened = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case: case.clone() };
     drop(case);
     drop(guard);
-    // The system view and the per-key reach join every use case: made again for the new ones.
+    // The system view, the per-key reach and the earlier commit were made with the old settings.
     forget_derived(&state);
     drop(app.emit("flowmap://project", opened));
     drop(open);

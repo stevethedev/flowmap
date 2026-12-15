@@ -61,6 +61,8 @@ export function useTeaching(
   latest.current = { view, open, shown };
   // Bumped whenever what a pending preview was asked for is let go: one that lands after shows nothing.
   const request = useRef(0);
+  // A preview being drawn, and the diagram it covers: Back pressed meanwhile puts that back once it is drawn.
+  const drawing = useRef<{ drawn: Promise<void>; before: { view: View; open: readonly string[] } } | null>(null);
 
   const forget = useCallback((): void => {
     request.current += 1;
@@ -100,9 +102,19 @@ export function useTeaching(
     // A preview still pending is let go too: it would show what Back took away.
     request.current += 1;
     const s = latest.current.shown;
-    if (!s) return;
-    setShown(null);
-    await show(s.before.view, s.before.open);
+    if (s) {
+      setShown(null);
+      await show(s.before.view, s.before.open);
+      return;
+    }
+    const d = drawing.current;
+    if (!d) return;
+    drawing.current = null;
+    try {
+      await d.drawn;
+    } finally {
+      await show(d.before.view, d.before.open);
+    }
   }, [show]);
 
   const preview = useCallback(
@@ -118,7 +130,13 @@ export function useTeaching(
       try {
         const p = await api.previewEntry(toml, teaching.site, origin, before.open);
         if (asked !== request.current) return null;
-        await show(p.view, before.open);
+        const mine = { drawn: show(p.view, before.open), before };
+        drawing.current = mine;
+        try {
+          await mine.drawn;
+        } finally {
+          if (drawing.current === mine) drawing.current = null;
+        }
         if (asked !== request.current) return null;
         setShown({ since: sinceOf(WITHOUT, p.comparison), before });
         return p;

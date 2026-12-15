@@ -32,11 +32,14 @@ function api(over: Partial<TeachApi> = {}): TeachApi {
   };
 }
 
-function setup(a: TeachApi): {
+function setup(
+  a: TeachApi,
+  draw: (v: View, o: readonly string[]) => Promise<void> = () => Promise.resolve(),
+): {
   show: ReturnType<typeof vi.fn>;
   hook: RenderHookResult<Teaching, { v: View | null; scope: string }>;
 } {
-  const show = vi.fn((_v: View, _o: readonly string[]) => Promise.resolve());
+  const show = vi.fn(draw);
   const hook = renderHook<Teaching, { v: View | null; scope: string }>(
     ({ v, scope }) => useTeaching(a, { view: v, open: ["f"], show, enabled: true, scope }),
     {
@@ -290,6 +293,40 @@ describe("useTeaching", () => {
     expect(show).not.toHaveBeenCalled();
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBe(call);
+  });
+
+  it("puts the diagram back when Back is pressed while the preview is being drawn", async () => {
+    let drawn: () => void = () => {};
+    const { show, hook } = setup(api(), (v) =>
+      v === after
+        ? new Promise<void>((r) => {
+            drawn = r;
+          })
+        : Promise.resolve(),
+    );
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string | null> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(after, ["f"]);
+    });
+    let back: Promise<void> = Promise.resolve();
+    act(() => {
+      back = hook.result.current.back();
+    });
+    let got: Preview | string | null = "";
+    await act(async () => {
+      drawn();
+      got = await one;
+      await back;
+    });
+    expect(got).toBeNull();
+    expect(show).toHaveBeenLastCalledWith(before, ["f"]);
+    expect(hook.result.current.previewing).toBe(false);
   });
 
   it("gives back why a preview or a save failed", async () => {
