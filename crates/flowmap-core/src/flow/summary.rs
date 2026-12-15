@@ -26,7 +26,7 @@ pub(super) enum Ident {
 pub(super) struct Memo {
     known: HashMap<D, Ident>,
     /// For each datum, the data whose idents were worked out from it.
-    users: HashMap<D, Vec<D>>,
+    users: HashMap<D, BTreeSet<D>>,
 }
 
 impl Memo {
@@ -86,7 +86,7 @@ pub(super) fn ident(data: &Arena<Datum>, d: D, memo: &mut Memo) -> Ident {
     memo.known.insert(d, Ident::Fixed(d));
     let inputs: Vec<D> = datum.deps.iter().chain(&datum.members).copied().chain(datum.part_of.map(|(p, _)| p)).collect();
     for x in &inputs {
-        memo.users.entry(*x).or_default().push(d);
+        memo.users.entry(*x).or_default().insert(d);
     }
     let mut from: Vec<Ident> = datum.deps.iter().chain(&datum.members).map(|x| ident(data, *x, memo)).collect();
     from.sort();
@@ -496,7 +496,7 @@ pub(super) fn pair_env(
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, Key, MAX_SHAPE_DEPTH, Reach, Table, Val, aliases, hash_of, too_deep};
+    use super::{Arena, Datum, HashMap, Key, MAX_SHAPE_DEPTH, Memo, Reach, Table, Val, aliases, hash_of, ident, too_deep};
 
     fn key(def: (usize, u32), aliases: Vec<u32>) -> Key {
         Key {
@@ -545,6 +545,20 @@ mod tests {
         assert!(too_deep(&env, &Val::Closure(0), 0));
         assert!(!too_deep(&env, &Val::Closure(1), 0));
         assert!(!too_deep(&env, &Val::one(7), 0));
+    }
+
+    #[test]
+    fn an_ident_worked_out_again_is_one_user_of_its_inputs() {
+        let (input, made) = (0, 1);
+        let mut data = Arena::new();
+        data.push(Datum::default());
+        data.push(Datum { site: Some("a.ts:1".into()), deps: [input].into(), ..Datum::default() });
+        let mut memo = Memo::new();
+        for _ in 0..3 {
+            ident(&data, made, &mut memo);
+            memo.forget(made);
+        }
+        assert_eq!(memo.users[&input], [made].into());
     }
 
     #[test]

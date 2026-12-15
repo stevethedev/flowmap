@@ -46,6 +46,10 @@ struct Ty {
     class: Option<(usize, String)>,
 }
 
+/// A type that picks what a call runs, by the members that lead to it: a sink's type, a
+/// workspace class, or both (`Run::dispatching_types`).
+type DispatchingType<'t> = (Vec<&'t str>, Option<&'t (String, String)>, Option<&'t (usize, String)>);
+
 /// The queue a stage runs from, read from its file: a class's `name = X`, where X is a
 /// string, a constant the file declares, or an enum member such as `QueueName.PetitionEnrichment`
 /// (design: System view). Read as text; nothing runs.
@@ -1200,23 +1204,24 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// How calls on `d`, which a reused walk made, would dispatch differently were it made
-    /// anew: its class, the workspace class a written type names (Rule 1.15), 2D context, and the
-    /// learned types, its members' included, that are a way back to an actor (a sink's, Rule
-    /// 6.12). Other named types are not checked: a catalog type that is no sink's still reaches
-    /// its actor, but checking every named type costs a third more on `hedge build`.
+    /// anew: its class, 2D context, and the learned types, its members' included, that pick
+    /// what a call runs: a workspace class's methods (Rule 1.15), or a way back to an actor (a
+    /// sink's, Rule 6.12). Other named types are not checked: a catalog type that is no sink's
+    /// still reaches its actor, but checking every named type costs a third more on `hedge build`.
     fn made_state(&self, d: D) -> u64 {
         let datum = self.data.at(d);
-        summary::hash_of(&(self.sink_types(&datum.ty), &datum.ty.class, &datum.class, datum.context))
+        summary::hash_of(&(self.dispatching_types(&datum.ty), &datum.class, datum.context))
     }
 
-    /// The types in `ty` that are a way back to an actor (Rule 6.12), its members' included, each
-    /// with the members that lead to it: a part read by one of them is a sink's.
-    fn sink_types<'t>(&self, ty: &'t Ty) -> Vec<(Vec<&'t str>, &'t (String, String))> {
+    /// The types in `ty` and its members that pick what a call runs, each with the members that
+    /// lead to it: a workspace class, or a sink's type (Rule 6.12).
+    fn dispatching_types<'t>(&self, ty: &'t Ty) -> Vec<DispatchingType<'t>> {
         let mut out = Vec::new();
         let mut todo = vec![(Vec::new(), ty)];
         while let Some((path, t)) = todo.pop() {
-            if let Some(named) = t.named.as_ref().filter(|(m, n)| self.ws.catalog.sink_type(m, n)) {
-                out.push((path.clone(), named));
+            let sink = t.named.as_ref().filter(|(m, n)| self.ws.catalog.sink_type(m, n));
+            if sink.is_some() || t.class.is_some() {
+                out.push((path.clone(), sink, t.class.as_ref()));
             }
             for (k, m) in &t.members {
                 let mut p = path.clone();
