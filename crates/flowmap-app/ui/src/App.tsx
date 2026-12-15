@@ -23,7 +23,7 @@ import { useTeaching } from "./hooks/useTeaching";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
-import { afterRemoving } from "./model/cases";
+import { afterRemoving, systemStatus } from "./model/cases";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -115,8 +115,7 @@ function Workspace(): React.JSX.Element {
           setSel(null);
           setDiag(null);
           setStale(null);
-          const n = s.view.boxes.filter((b) => b.kind === "usecase").length;
-          say(`System · ${n} use cases · open one to see its own diagram`);
+          say(systemStatus(s.view));
           return;
         }
         const a = await backend.analyze(id);
@@ -249,6 +248,8 @@ function Workspace(): React.JSX.Element {
         try {
           const s = await backend.systemView();
           await show(s.view, s.open, undefined, true);
+          // A reload after a settings error clears it.
+          say(systemStatus(s.view));
         } catch (e) {
           fail(e);
         }
