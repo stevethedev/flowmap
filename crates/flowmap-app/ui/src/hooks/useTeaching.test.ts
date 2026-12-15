@@ -329,6 +329,70 @@ describe("useTeaching", () => {
     expect(hook.result.current.previewing).toBe(false);
   });
 
+  it("does not draw the old diagram on Back after an update let a drawing preview go", async () => {
+    let drawn: () => void = () => {};
+    const { show, hook } = setup(api(), (v) =>
+      v === after
+        ? new Promise<void>((r) => {
+            drawn = r;
+          })
+        : Promise.resolve(),
+    );
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string | null> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(after, ["f"]);
+    });
+    act(() => {
+      hook.result.current.drop();
+    });
+    let back: Promise<void> = Promise.resolve();
+    act(() => {
+      back = hook.result.current.back();
+    });
+    await act(async () => {
+      drawn();
+      await one;
+      await back;
+    });
+    expect(show).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives back no error for a preview let go before its drawing failed", async () => {
+    let fail: (e: Error) => void = () => {};
+    const { show, hook } = setup(api(), (v) =>
+      v === after
+        ? new Promise<void>((_, r) => {
+            fail = r;
+          })
+        : Promise.resolve(),
+    );
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string | null> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(after, ["f"]);
+    });
+    act(() => {
+      hook.result.current.drop();
+    });
+    let got: Preview | string | null = "";
+    await act(async () => {
+      fail(new Error("layout failed"));
+      got = await one;
+    });
+    expect(got).toBeNull();
+  });
+
   it("gives back why a preview or a save failed", async () => {
     const a = api({
       previewEntry: vi.fn(() => Promise.reject(new Error("write exactly one entry, not 0"))),

@@ -62,10 +62,12 @@ export function useTeaching(
   // Bumped whenever what a pending preview was asked for is let go: one that lands after shows nothing.
   const request = useRef(0);
   // A preview being drawn, and the diagram it covers: Back pressed meanwhile puts that back once it is drawn.
+  // Whatever else lets it go (an update, another use case) has drawn the diagram already.
   const drawing = useRef<{ drawn: Promise<void>; before: { view: View; open: readonly string[] } } | null>(null);
 
   const forget = useCallback((): void => {
     request.current += 1;
+    drawing.current = null;
     setTeaching(null);
     setShown(null);
   }, []);
@@ -141,7 +143,7 @@ export function useTeaching(
         setShown({ since: sinceOf(WITHOUT, p.comparison), before });
         return p;
       } catch (e) {
-        return String(e);
+        return asked === request.current ? String(e) : null;
       }
     },
     [api, show, teaching],
@@ -163,6 +165,7 @@ export function useTeaching(
 
   const drop = useCallback((): void => {
     request.current += 1;
+    drawing.current = null;
     setShown(null);
   }, []);
 
