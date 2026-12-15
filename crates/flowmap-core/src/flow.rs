@@ -412,8 +412,9 @@ struct Run<'w, 'a> {
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
     /// Each site a start offers, and the function (its file and where it starts) the walk
-    /// would find there: the first it meets, as the site walk does (Rule 6.16).
-    start_sites: HashMap<String, (usize, u32)>,
+    /// would find there: the first it meets, as the site walk does (Rule 6.16). `None`: a key
+    /// whose function no start is offered by (made elsewhere, or named), so none is.
+    start_sites: HashMap<String, Option<(usize, u32)>>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
     hits: BTreeSet<crate::catalog::Hit>,
     data: Arena<Datum>,
@@ -2473,24 +2474,44 @@ impl<'a> Run<'_, 'a> {
     /// a workspace function is its own entry; any other is the box that made it, at the site
     /// the walk would find it by (Rule 6.10): the call's key when the call is handed that one
     /// function and makes it, else the function's line. A site finds the first function the
-    /// walk meets there, in any call: a key another function has is left for its line, and of
-    /// two functions on one line only the first is offered.
+    /// walk meets there, in any call: a key finds the first function its call is handed, made
+    /// there or not, so a key another function has is left for its line, and of two functions
+    /// on one line only the first is offered.
     fn starts(&mut self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
-        let functions = handed.iter().filter(|v| matches!(v, Val::Func(..) | Val::Closure(_))).count();
-        let key = if functions == 1 { self.call_key(frame, c) } else { None };
-        let keyed = key.map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        let is_fn = |v: &Val| matches!(v, Val::Func(..) | Val::Closure(_));
+        let Some(first) = handed.iter().position(is_fn) else {
+            return Vec::new();
+        };
+        let alone = handed.iter().filter(|v| is_fn(v)).count() == 1;
+        // Where a closure is made, and whether it is made in this call.
+        let place = |cl: &Closure<'_>| {
+            let at = (cl.file, cl.def.span_start());
+            (at, cl.file == frame.file && c.span.start <= at.1 && at.1 < c.span.end)
+        };
+        // The key goes to the first function handed, whether or not it is offered by it: only a
+        // closure made here is (`None` stands for any other).
+        let owner = match handed.get(first) {
+            Some(Val::Closure(i)) => Some(place(self.closures.at(*i))).filter(|(_, here)| *here).map(|(at, _)| at),
+            _ => None,
+        };
+        let keyed = self.call_key(frame, c).map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        // Claimed even when it is not offered, since the walk finds that function by it.
+        let claimed = keyed.as_ref().map(|k| *self.start_sites.entry(k.clone()).or_insert(owner));
+        let keyed = keyed.filter(|_| alone && owner.is_some() && claimed == Some(owner));
         let mut out = Vec::new();
         for (arg, v) in handed.iter().enumerate() {
             match v {
                 Val::Func(file, name) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
                 Val::Closure(i) => {
                     let cl = self.closures.at(*i);
-                    let at = (cl.file, cl.def.span_start());
-                    let made_here = cl.file == frame.file && c.span.start <= at.1 && at.1 < c.span.end;
+                    let (at, _) = place(cl);
                     let entry = cl.box_id.clone();
-                    let line = self.line_of(at.0, at.1);
-                    let mut claim = |site: &String| *self.start_sites.entry(site.clone()).or_insert(at) == at;
-                    let site = keyed.as_ref().filter(|k| made_here && claim(k)).cloned().or_else(|| claim(&line).then_some(line));
+                    let site = if arg == first && keyed.is_some() {
+                        keyed.clone()
+                    } else {
+                        let line = self.line_of(at.0, at.1);
+                        (*self.start_sites.entry(line.clone()).or_insert(Some(at)) == Some(at)).then_some(line)
+                    };
                     if let Some(site) = site {
                         out.push(crate::unknown::Start { arg, entry, site: Some(site) });
                     }
