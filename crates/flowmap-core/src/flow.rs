@@ -2155,18 +2155,19 @@ impl<'a> Run<'_, 'a> {
                         } else {
                             (component.is_none(), None)
                         };
-                        let closure = match &v {
-                            Val::Closure(c) => Some(*c),
-                            _ if wanted => self.target(v.clone()).map(|t| {
-                                self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
-                                self.closures.len() - 1
-                            }),
-                            _ => None,
-                        };
-                        if let Some(c) = closure.filter(|_| wanted)
-                            && self.handler_sites.insert(site.clone())
-                        {
-                            self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
+                        // A site already collected (a component rendered again) makes no new closure.
+                        if wanted && !self.handler_sites.contains(&site) {
+                            let closure = match &v {
+                                Val::Closure(c) => Some(*c),
+                                _ => self.target(v.clone()).map(|t| {
+                                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
+                                    self.closures.len() - 1
+                                }),
+                            };
+                            if let Some(c) = closure {
+                                self.handler_sites.insert(site.clone());
+                                self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
+                            }
                         }
                     }
                     items.push((name, v));
