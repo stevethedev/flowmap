@@ -142,21 +142,31 @@ function Workspace(): React.JSX.Element {
 
   // Bumped each time a project opens: the catalog panel drops what it read for the one before.
   const [projectKey, setProjectKey] = useState(0);
-  const { stop: stopTeaching } = teach;
+  const { reset: resetTeaching } = teach;
+  // The catalog panel (design: Teaching Flowmap): read when it opens, after each change to it,
+  // and, while it is on screen, after each re-analysis or settings change (the counts move).
+  const { list: catalog, refresh: readCatalog } = useCatalog(backend.catalogEntries, projectKey);
+  // Read by the backend's listeners, so they need not subscribe again when the panel changes.
+  const panelNow = useRef(panel);
+  panelNow.current = panel;
+  const rereadCatalog = useCallback((): void => {
+    if (panelNow.current === "catalog") readCatalog();
+  }, [readCatalog]);
   const opened = useCallback(
     (p: Opened | null) => {
       if (!p) return;
       setProject(p);
       setProjectKey((k) => k + 1);
-      // The catalog and a teaching in progress were the old project's.
+      // The catalog and a teaching in progress were the old project's. Nothing is redrawn: the
+      // old project's diagram goes.
       setPanel("inspector");
-      void stopTeaching();
+      resetTeaching();
       setView(null);
       say(p.problem ?? "");
       const first = p.cases.at(0);
       if (first) void runCase(p.last_case ?? first.id);
     },
-    [runCase, say, stopTeaching],
+    [runCase, say, resetTeaching],
   );
 
   const started = useRef(false);
@@ -208,6 +218,7 @@ function Workspace(): React.JSX.Element {
   useEffect(() => {
     const onUpdate = async (u: Updated): Promise<void> => {
       if (u.diagnostics) setDiag(u.diagnostics);
+      rereadCatalog();
       // A file mid-edit: the last good diagram stays, marked stale (design: Edge cases).
       if (u.stale && u.problem) {
         setStale(u.problem);
@@ -241,7 +252,7 @@ function Workspace(): React.JSX.Element {
         f();
       });
     };
-  }, [show, pulse, say, fail]);
+  }, [show, pulse, say, fail, rereadCatalog]);
 
   // The system view made again, where the camera is: Rust forgets it whenever the settings change.
   const redrawSystem = useCallback(async (): Promise<void> => {
@@ -264,6 +275,7 @@ function Workspace(): React.JSX.Element {
       // Kept now, not at the next render: another event may come first.
       shown.current = { project: p, useCase: next };
       setProject(p);
+      rereadCatalog();
       if (id === SYSTEM_CASE) {
         await redrawSystem();
         return;
@@ -286,7 +298,7 @@ function Workspace(): React.JSX.Element {
         f();
       });
     };
-  }, [runCase, say, redrawSystem]);
+  }, [runCase, say, redrawSystem, rereadCatalog]);
 
   /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
   const toggleBox = useCallback(
@@ -457,8 +469,6 @@ function Workspace(): React.JSX.Element {
     setPanel("inspector");
   };
 
-  // The catalog panel (design: Teaching Flowmap): read when it opens and after each change to it.
-  const { list: catalog, refresh: readCatalog } = useCatalog(backend.catalogEntries, projectKey);
   const showCatalog = useCallback((): void => {
     openPanel("catalog");
     readCatalog();

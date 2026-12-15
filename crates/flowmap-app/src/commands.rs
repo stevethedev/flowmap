@@ -311,10 +311,11 @@ struct Ran {
     model: Option<Model>,
 }
 
-/// What each use case that ran says about the catalog, and whether every one ran.
+/// What each use case that ran says about the catalog, and whether every one ran over code
+/// that all parsed: a file that does not parse hides its calls, so a count of 0 proves nothing.
 fn facts(models: &[Ran]) -> Across {
     let facts = models.iter().filter_map(|r| r.model.as_ref().map(|m| teach::Facts::of(&r.id, &r.source, m))).collect();
-    Across { facts, complete: models.iter().all(|r| r.model.is_some()) }
+    Across { facts, complete: models.iter().all(|r| r.model.as_ref().is_some_and(|m| m.diagnostics.broken.is_empty())) }
 }
 
 /// Calls in the use case on screen that leave the workspace with no catalog entry
@@ -367,7 +368,7 @@ async fn across(state: &App) -> Res<Across> {
 
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
 /// Flowmap's own, each with the calls and use cases it was applied in across every use case.
-/// `complete` is false when a use case did not run, so a count of 0 does not prove an entry stale.
+/// `complete` is false when a use case did not run or read a file that does not parse, so a count of 0 does not prove an entry stale.
 #[tauri::command]
 pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -657,4 +658,27 @@ pub(crate) async fn install_update(app: AppHandle, state: State<'_, App>, versio
         .await
         .map_err(|e| e.to_string())?;
     app.restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_with_a_broken_file_leaves_the_facts_incomplete() {
+        let tmp = std::env::temp_dir().join(format!("flowmap-facts-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&tmp));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("app.ts"), "export function onSubmit(name: string) {\n  return name;\n}\n").unwrap();
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap();
+        let opts = Options::new(Tier::One, Level::Function);
+        let ran = |model| Ran { id: "a".into(), title: "a".into(), source: ".".into(), model: Some(model) };
+        let clean = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
+        assert!(facts(&[ran(clean)]).complete);
+        std::fs::write(tmp.join("draft.ts"), "export const x = {\n  a: (\n}\n").unwrap();
+        let broken = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
+        drop(std::fs::remove_dir_all(&tmp));
+        assert_eq!(broken.diagnostics.broken.len(), 1);
+        assert!(!facts(&[ran(broken)]).complete);
+    }
 }

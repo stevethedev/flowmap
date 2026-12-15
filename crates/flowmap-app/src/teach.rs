@@ -145,7 +145,7 @@ pub(crate) struct CatalogUse {
     pub use_cases: Option<usize>,
 }
 
-/// The catalog panel's list: every entry with its use, and whether every use case ran.
+/// The catalog panel's list: every entry with its use, and whether every use case ran over code that all parsed.
 #[derive(Serialize, ts_rs::TS)]
 pub(crate) struct CatalogList {
     pub entries: Vec<CatalogUse>,
@@ -178,12 +178,12 @@ const RECORDED: [&str; 6] = ["sink", "exchange", "callback", "fluent", "handler"
 pub(crate) fn uses(rows: Vec<CatalogRow>, facts: &[Facts]) -> Vec<CatalogUse> {
     let mut lookup: Vec<(usize, &CatalogRow)> = rows.iter().enumerate().collect();
     lookup.sort_by_key(|(_, r)| !r.builtin);
-    let mut used: BTreeMap<usize, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+    let mut used: BTreeMap<usize, (BTreeSet<String>, BTreeSet<&str>)> = BTreeMap::new();
     for f in facts {
         for h in &f.hits {
             if let Some((i, _)) = lookup.iter().find(|(_, r)| same_key(r, h)) {
                 let (sites, cases) = used.entry(*i).or_default();
-                sites.insert(h.site.as_str());
+                sites.insert(project_site(&f.source, &h.site));
                 cases.insert(f.id.as_str());
             }
         }
@@ -407,6 +407,23 @@ mod tests {
         assert_eq!(calls(vec![row("sink", "OpenAI.send", false), row("sink", "OpenAI.send", true)]), [Some(0), Some(1)]);
         // Of two project entries with one key, the first in the file wins.
         assert_eq!(calls(vec![row("sink", "OpenAI.send", false), row("sink", "OpenAI.send", false)]), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn a_hits_site_is_read_within_its_use_cases_source_folder() {
+        let facts = |a: (&str, &str), b: (&str, &str)| {
+            [a, b].map(|(source, site)| Facts {
+                id: source.into(),
+                source: source.into(),
+                unknown: Vec::new(),
+                hits: vec![hit(site, "sink", "OpenAI.send")],
+            })
+        };
+        let calls = |f: &[Facts]| uses(vec![row("sink", "OpenAI.send", false)], f).into_iter().map(|u| u.calls).collect::<Vec<_>>();
+        // The same file name in two source folders is two calls.
+        assert_eq!(calls(&facts(("packages/a/src", "x.ts:1"), ("packages/b/src", "x.ts:1"))), [Some(2)]);
+        // One file read from the project root and from its own folder is one call.
+        assert_eq!(calls(&facts((".", "src/x.ts:1"), ("src", "x.ts:1"))), [Some(1)]);
     }
 
     #[test]
