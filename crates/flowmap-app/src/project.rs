@@ -62,18 +62,20 @@ impl UseCase {
 }
 
 /// `entry`'s `file#function` and site `file:…`, their files joined to `source` and written from
-/// the project's root (no `.` parts, `/` between parts).
+/// the project's root (no `.` or `..` parts, `/` between parts).
 pub(crate) fn root_key(source: &str, entry: &Entry) -> String {
     let rooted = |file: &str| {
-        Path::new(source)
-            .join(file)
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(p) => Some(p.to_string_lossy()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/")
+        let mut parts = Vec::new();
+        for c in Path::new(source).join(file).components() {
+            match c {
+                Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        parts.join("/")
     };
     let joined = |text: &str, sep: char| match text.split_once(sep) {
         Some((file, rest)) => format!("{}{sep}{rest}", rooted(file)),
@@ -470,9 +472,10 @@ impl Project {
 
     /// Names the datum known by `key` in `case` (`None` gives it back its code's name),
     /// drops older keys for the same datum (`others`), and saves `names.toml` through a
-    /// temporary file and a rename.
+    /// temporary file and a rename. The names change only once the file is written.
     pub(crate) fn set_name(&mut self, case: &str, key: &str, others: &[String], name: Option<&str>) -> Result<(), ProjectError> {
-        let entry = self.names.entry(case.to_owned()).or_default();
+        let mut names = self.names.clone();
+        let entry = names.entry(case.to_owned()).or_default();
         for k in others {
             entry.0.remove(k);
         }
@@ -481,7 +484,9 @@ impl Project {
         }
         // The folder must be the project's own: `.flowmap` itself may not lead elsewhere.
         let dir = self.inside(".flowmap")?;
-        write_config(&dir.join("names.toml"), NAMES, &write_names(&self.names)?)
+        write_config(&dir.join("names.toml"), NAMES, &write_names(&names)?)?;
+        self.names = names;
+        Ok(())
     }
 
     pub(crate) fn summaries(&self) -> Vec<UseCaseSummary> {
@@ -529,6 +534,8 @@ mod tests {
         let dot = case("./apps/a", "./routes.ts#handler", Some("./routes.ts:12"));
         assert_eq!(here.root_key(), a.root_key());
         assert_eq!(dot.root_key(), a.root_key());
+        let up = case("apps/b/../a", "routes.ts#handler", Some("routes.ts:12"));
+        assert_eq!(up.root_key(), a.root_key());
     }
 
     #[test]
@@ -636,6 +643,19 @@ mod tests {
         // A name the trace cannot hold is refused when read.
         std::fs::write(dir.join(NAMES), "[save]\n\"a#f=x\" = \"two words\"\n").unwrap();
         assert!(matches!(Project::open(&dir), Err(ProjectError::Config(_))));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_saved_is_not_kept() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, p) = project(case);
+        let mut p = p.unwrap();
+        p.set_name("save", "app.ts#onSave=r", &[], Some("receipt")).unwrap();
+        let huge = "x".repeat(usize::try_from(MAX_CONFIG).unwrap());
+        p.set_name("save", "app.ts#onSave=d", &["app.ts#onSave=r".into()], Some(&huge)).unwrap_err();
+        assert_eq!(p.names["save"].0.len(), 1);
+        assert_eq!(p.names["save"].0["app.ts#onSave=r"], "receipt");
         drop(std::fs::remove_dir_all(dir));
     }
 

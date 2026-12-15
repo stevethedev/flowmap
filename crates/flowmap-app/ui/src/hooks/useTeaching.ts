@@ -157,6 +157,7 @@ export function useTeaching(
   }, []);
 
   const start = useCallback((call: UnknownCall, row?: CatalogRow): void => {
+    request.current += 1;
     setTeaching(call);
     setEditing(row ?? null);
   }, []);

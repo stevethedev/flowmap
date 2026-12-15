@@ -315,7 +315,7 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
 /// The names a file makes functions under, by which a DOM event's handler is named (Rule 6.15):
 /// its indexed functions (a method by its own name), and any `const x = () => …`,
 /// `const x = useCallback(() => …)`, `function x() {}` or `{ x: () => … }` in it.
-pub(crate) fn made_fns(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+fn made_fns(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
     struct Made(BTreeSet<String>);
     fn is_fn(e: &Expression<'_>) -> bool {
         match e.without_parentheses() {
