@@ -678,8 +678,9 @@ function Workspace(): React.JSX.Element {
       try {
         const p = await backend.repointUseCase(id, to);
         // The diagram from before a repair's preview comes back first: a key site of another use
-        // case runs nothing, and the preview must not stay on screen.
-        await trying.back();
+        // case runs nothing, and the preview must not stay on screen. The re-point is saved by
+        // now, so a diagram that fails to come back does not undo what the project shows.
+        await trying.back().catch(() => undefined);
         setPointing(null);
         setProject(p);
         say(to.kind === "key" ? `${titleOf(id)} now starts by its key` : `Re-pointed ${titleOf(id)}`);
@@ -862,11 +863,14 @@ function Workspace(): React.JSX.Element {
                 onRemove={removeCase}
                 onPick={(id) => {
                   // The diagram from before a preview comes back first, so search and "Point … here" show.
-                  void trying.back().then(() => {
-                    setPointing(id);
-                    setPanel("inspector");
-                    say(`Find the function with search, then choose Point ${titleOf(id)} here`);
-                  });
+                  void trying
+                    .back()
+                    .catch(() => undefined)
+                    .then(() => {
+                      setPointing(id);
+                      setPanel("inspector");
+                      say(`Find the function with search, then choose Point ${titleOf(id)} here`);
+                    });
                 }}
                 onDecline={async (id) => {
                   try {

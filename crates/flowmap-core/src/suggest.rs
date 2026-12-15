@@ -549,12 +549,14 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                     let fits = s.method == method
                         && c.made_by.as_ref().is_none_or(|(module, class)| crate::catalog::module_is(s.module, module) && class == s.class)
                         && it.arguments.get(s.repeat_arg).and_then(|a| a.as_expression()).is_some_and(|e| self.repeats(e));
+                    if !fits {
+                        return None;
+                    }
                     // The queue a sink names by an argument, else the one the client was made for.
-                    let named = match s.target_arg {
+                    match s.target_arg {
                         Some(t) => it.arguments.get(t).and_then(|a| a.as_expression()).and_then(|e| self.queue_of(e)),
                         None => c.queue.clone(),
-                    };
-                    named.filter(|_| fits)
+                    }
                 })
             });
             if let Some(q) = queue {

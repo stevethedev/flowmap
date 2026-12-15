@@ -3236,9 +3236,6 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// A queue's name from what it was read by: an enum member's value
-    /// (`QueueName.SocialIngestionFilter` is `social-ingestion-filter`), else the last name,
-    /// in kebab case.
     /// The module and exported name of a class from an outside package that `new` is given:
     /// `Queue` imported by name, or `bull.Queue` of a `*` or default import.
     fn outside_class(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
@@ -3263,6 +3260,9 @@ impl<'a> Run<'_, 'a> {
         Some((imp.module.clone(), named))
     }
 
+    /// A queue's name from what it was read by: an enum member's value
+    /// (`QueueName.SocialIngestionFilter` is `social-ingestion-filter`), else the last name,
+    /// in kebab case.
     fn queue_name(&self, path: &str) -> String {
         queue_name(self.ws, path)
     }

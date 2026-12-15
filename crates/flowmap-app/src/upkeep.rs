@@ -49,9 +49,17 @@ pub(crate) fn repair_id(case: &str, entry: &str, site: Option<&str>) -> String {
     format!("repair:{case}:{entry}@{}", site.unwrap_or_default())
 }
 
+/// The use case and the place in its candidates of the repair tried as `id` in the check `found`.
+fn find_repair(found: &[Health], id: &str) -> Option<(String, usize)> {
+    found.iter().find_map(|h| {
+        let nth = h.candidates.iter().position(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id)?;
+        Some((h.id.clone(), nth))
+    })
+}
+
 /// Whether the repair tried as `id` is no longer one the check `found` offers: then it goes.
 pub(crate) fn stale_repair(id: &str, found: &[Health]) -> bool {
-    id.starts_with("repair:") && !found.iter().any(|h| h.candidates.iter().any(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id))
+    id.starts_with("repair:") && find_repair(found, id).is_none()
 }
 
 /// What the last upkeep check found, and for which project. Each check takes a number when it
@@ -97,13 +105,7 @@ impl Checks {
     /// The use case and the place in its candidates of the repair tried as `id` (`repair_id`), in
     /// the project open now (`root`): found by where it points, so a reordered check cannot swap it.
     pub(crate) fn repair(&self, root: Option<&str>, id: &str) -> Option<(String, usize)> {
-        if !self.holds(root) {
-            return None;
-        }
-        self.found.iter().find_map(|h| {
-            let nth = h.candidates.iter().position(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id)?;
-            Some((h.id.clone(), nth))
-        })
+        self.holds(root).then(|| find_repair(&self.found, id)).flatten()
     }
 
     pub(crate) fn of_mut(&mut self, root: Option<&str>, case: &str) -> Option<&mut Health> {
