@@ -230,6 +230,9 @@ function Workspace(): React.JSX.Element {
   useEffect(() => {
     const onProject = async (p: Opened): Promise<void> => {
       const { project: before, useCase: id } = shown.current;
+      const next = id === SYSTEM_CASE ? id : (afterRemoving(before?.cases ?? [], p.cases, id) ?? "");
+      // Kept now, not at the next render: another event may come first.
+      shown.current = { project: p, useCase: next };
       setProject(p);
       if (id === SYSTEM_CASE) {
         try {
@@ -240,9 +243,8 @@ function Workspace(): React.JSX.Element {
         }
         return;
       }
-      const next = afterRemoving(before?.cases ?? [], p.cases, id);
       if (next === id) return;
-      if (next) {
+      if (next !== "") {
         void runCase(next);
         return;
       }
