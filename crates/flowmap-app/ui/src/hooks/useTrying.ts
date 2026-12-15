@@ -65,10 +65,11 @@ export function useTrying(
         if (!current()) return superseded();
         const { view: v, open: o, tried: t } = latest.current;
         // The diagram from before the first try, kept only once this try is on screen.
-        const kept = t === null ? (v ? { view: v, open: o } : null) : before.current;
+        const first = t === null;
+        const kept = v ? { view: v, open: o } : null;
         await show(s.view, s.open, current);
         if (!current()) return superseded();
-        before.current = kept;
+        if (first) before.current = kept;
         setTried(id);
         return null;
       } catch (e) {
@@ -106,8 +107,7 @@ export function useTrying(
     if (lastStart.current > n) return;
     const b = before.current;
     const current = (): boolean => n === seq.current;
-    // Still tried until the diagram from before is back, so the try on screen is never saved. A try
-    // started meanwhile keeps the diagram from before for its own Back.
+    // Still tried until the diagram from before is back, so the try on screen is never saved.
     try {
       if (b) await show(b.view, b.open, current);
       else clear();
