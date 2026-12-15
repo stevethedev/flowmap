@@ -55,7 +55,7 @@ describe("RepairPanel", () => {
     expect(within(screen.getByRole("region", { name: "Case moved" })).getByText("old/place.ts is not in the folder")).toBeTruthy();
     expect(screen.getByText("handle is in now/place.ts")).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: "Preview now/place.ts#handle" }));
-    expect(f.onTry).toHaveBeenCalledWith("moved", 0);
+    expect(f.onTry).toHaveBeenCalledWith("moved", moved.candidates[0]);
     await userEvent.click(screen.getByRole("button", { name: "Re-point Case moved to now/place.ts#handle" }));
     expect(f.onRepoint).toHaveBeenCalledWith("moved", { kind: "candidate", nth: 0 });
   });
@@ -81,8 +81,16 @@ describe("RepairPanel", () => {
   });
 
   it("goes back from a preview", async () => {
-    const f = setup({ tried: "repair:moved:0" });
+    const f = setup({ tried: "repair:moved:now/place.ts#handle@" });
     await userEvent.click(screen.getByRole("button", { name: "Back to the diagram" }));
     expect(f.onBack).toHaveBeenCalledOnce();
+  });
+
+  it("marks the candidate being tried by where it points, not by its place in the list", () => {
+    const a = { entry: "now/a.ts#handle", site: null, why: "handle is in now/a.ts" };
+    const b = { entry: "now/b.ts#main", site: "now/b.ts:digest", why: "made in main" };
+    setup({ broken: [{ ...moved, candidates: [b, a] }], tried: "repair:moved:now/a.ts#handle@" });
+    expect(screen.getByText("handle is in now/a.ts").closest("li")?.className).toBe("tried");
+    expect(screen.getByText("made in main").closest("li")?.className).not.toBe("tried");
   });
 });

@@ -28,6 +28,7 @@ export type {
   Placed,
   Renamed,
   Draft,
+  Candidate,
   Health,
   Repoint,
   StartFrom,

@@ -96,8 +96,9 @@ export const backend = {
   removeUseCase: (id: string): Promise<Opened> => invoke<Opened>("remove_use_case", { id }),
   /** Whether each use case still finds its code (design: Teaching Flowmap, Upkeep). */
   checkUseCases: (): Promise<Health[]> => invoke<Health[]>("check_use_cases"),
-  tryRepair: (useCase: string, nth: number, open: readonly string[], toggle: Toggle | null): Promise<Shown> =>
-    invoke<Shown>("try_repair", { case: useCase, nth, open, toggle }),
+  /** A repair's diagram, named by its key (`repairKey`): Rust finds the candidate it points at in its own check. */
+  tryRepair: (id: string, open: readonly string[], toggle: Toggle | null): Promise<Shown> =>
+    invoke<Shown>("try_repair", { id, open, toggle }),
   repointUseCase: (useCase: string, to: Repoint): Promise<Opened> => invoke<Opened>("repoint_use_case", { case: useCase, to }),
   declineKeySite: (useCase: string): Promise<null> => invoke<null>("decline_key_site", { case: useCase }),
   /** A suggestion's diagram before it is added, a throwaway Tier 1 run kept while it is tried. */

@@ -36,17 +36,7 @@ import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorChoices, draftFor, type Starting } from "./model/start";
-import {
-  afterRemove,
-  attention,
-  broken,
-  isRepairKey,
-  keyOffers,
-  newestOnly,
-  ofRepairKey,
-  repairKey,
-  rerunsAfterRepoint,
-} from "./model/upkeep";
+import { afterRemove, attention, broken, isRepairKey, keyOffers, newestOnly, repairKey, rerunsAfterRepoint } from "./model/upkeep";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
 import { comparable } from "./model/since";
@@ -77,8 +67,7 @@ const CASE_PREFIX = "case:";
 /** Trying a suggestion, or a repair by its key (design: Teaching Flowmap): one canvas preview at a time. */
 const TRY_API = {
   trySuggestion: (id: string, open: readonly string[], toggle: Toggle | null): Promise<Shown> => {
-    const r = ofRepairKey(id);
-    return r ? backend.tryRepair(r.useCase, r.nth, open, toggle) : backend.trySuggestion(id, open, toggle);
+    return isRepairKey(id) ? backend.tryRepair(id, open, toggle) : backend.trySuggestion(id, open, toggle);
   },
   stopTrying: backend.stopTrying,
 };
@@ -860,8 +849,8 @@ function Workspace(): React.JSX.Element {
                 offers={keyOffers(health)}
                 titleOf={titleOf}
                 tried={trying.tried !== null && isRepairKey(trying.tried) ? trying.tried : null}
-                onTry={async (id, nth) => {
-                  const e = await trying.start(repairKey(id, nth));
+                onTry={async (id, to) => {
+                  const e = await trying.start(repairKey(id, to));
                   if (!e) say("Preview, not saved");
                   return e;
                 }}

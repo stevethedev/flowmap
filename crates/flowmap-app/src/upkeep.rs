@@ -1,7 +1,7 @@
 //! Upkeep (design: Teaching Flowmap): use cases that no longer find their code, re-pointed
 //! where the check says they may have gone, at a function the person picks, or at the key
 //! site that survives edits above a line site. The webview names a candidate by its place in
-//! the check, or a box id: never a path.
+//! the check, by the id Rust gave its repair (`repair_id`), or a box id: never a path.
 
 use flowmap_core::check::Health;
 use flowmap_core::view::{BoxKind, Tree};
@@ -92,6 +92,18 @@ impl Checks {
     /// The check's word on `case` in the project open now (`root`).
     pub(crate) fn of(&self, root: Option<&str>, case: &str) -> Option<&Health> {
         self.holds(root).then(|| self.found.iter().find(|h| h.id == case)).flatten()
+    }
+
+    /// The use case and the place in its candidates of the repair tried as `id` (`repair_id`), in
+    /// the project open now (`root`): found by where it points, so a reordered check cannot swap it.
+    pub(crate) fn repair(&self, root: Option<&str>, id: &str) -> Option<(String, usize)> {
+        if !self.holds(root) {
+            return None;
+        }
+        self.found.iter().find_map(|h| {
+            let nth = h.candidates.iter().position(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id)?;
+            Some((h.id.clone(), nth))
+        })
     }
 
     pub(crate) fn of_mut(&mut self, root: Option<&str>, case: &str) -> Option<&mut Health> {
@@ -224,5 +236,19 @@ mod tests {
         h.problem = None;
         h.candidates.clear();
         assert_eq!(target(&h, "jobs.ts#main", &Repoint::Key, None).unwrap(), ("jobs.ts#main".into(), Some("jobs.ts:digest".into())));
+    }
+
+    #[test]
+    fn a_repair_is_found_by_where_it_points_whatever_its_place() {
+        let mut c = Checks::default();
+        let seq = c.begin();
+        let mut reordered = health();
+        reordered.candidates.reverse();
+        assert!(c.finish(seq, "/p", Some("/p"), vec![reordered]));
+        let id = repair_id("moved", "now/a.ts#handle", None);
+        assert_eq!(c.repair(Some("/p"), &id), Some(("moved".to_owned(), 1)));
+        assert_eq!(c.repair(Some("/p"), &repair_id("moved", "now/b.ts#main", Some("now/b.ts:digest"))), Some(("moved".to_owned(), 0)));
+        assert_eq!(c.repair(Some("/p"), &repair_id("moved", "gone.ts#x", None)), None);
+        assert_eq!(c.repair(Some("/q"), &id), None);
     }
 }

@@ -60,23 +60,17 @@ export function rerunsAfterRepoint(to: Repoint, id: string, shown: string): bool
 
 const PREFIX = "repair:";
 
-/** The id a repair is tried by, beside suggestions' ids. */
-export function repairKey(useCase: string, nth: number): string {
-  return `${PREFIX}${useCase}:${String(nth)}`;
+/**
+ * The id a repair is tried by, beside suggestions' ids: the use case and where the candidate
+ * points, as Rust's `repair_id` writes it, so a check that lists the candidates in another order
+ * never marks or tries the wrong one.
+ */
+export function repairKey(useCase: string, to: { readonly entry: string; readonly site: string | null }): string {
+  return `${PREFIX}${useCase}:${to.entry}@${to.site ?? ""}`;
 }
 
 export function isRepairKey(id: string): boolean {
   return id.startsWith(PREFIX);
-}
-
-/** The use case and candidate a repair key names, or null. */
-export function ofRepairKey(id: string): { useCase: string; nth: number } | null {
-  if (!isRepairKey(id)) return null;
-  const rest = id.slice(PREFIX.length);
-  const cut = rest.lastIndexOf(":");
-  const nth = Number(rest.slice(cut + 1));
-  if (cut <= 0 || !Number.isInteger(nth) || rest.slice(cut + 1) === "") return null;
-  return { useCase: rest.slice(0, cut), nth };
 }
 
 /** Asks again and again, taking only the newest answer: a check that ends after a newer one began is dropped. */

@@ -8,7 +8,6 @@ import {
   isRepairKey,
   keyOffers,
   newestOnly,
-  ofRepairKey,
   repairKey,
   rerunsAfterRepoint,
   siteDiff,
@@ -56,13 +55,21 @@ describe("siteDiff", () => {
 });
 
 describe("repair keys", () => {
-  it("name a candidate of a use case in a try, and read back", () => {
-    const k = repairKey("nightly-digest", 2);
+  it("name a candidate by the use case and where it points, as Rust's repair_id does", () => {
+    const k = repairKey("nightly-digest", { entry: "now/a.ts#handle", site: null });
+    expect(k).toBe("repair:nightly-digest:now/a.ts#handle@");
+    expect(repairKey("moved", { entry: "now/b.ts#main", site: "now/b.ts:digest" })).toBe("repair:moved:now/b.ts#main@now/b.ts:digest");
     expect(isRepairKey(k)).toBe(true);
     expect(isRepairKey("get-users")).toBe(false);
-    expect(ofRepairKey(k)).toEqual({ useCase: "nightly-digest", nth: 2 });
-    expect(ofRepairKey("repair:x")).toBeNull();
-    expect(ofRepairKey("repair:x:y")).toBeNull();
+  });
+
+  it("stay with their candidate when a check lists the candidates in another order", () => {
+    const a = { entry: "now/a.ts#handle", site: null, why: "" };
+    const b = { entry: "now/b.ts#main", site: "now/b.ts:digest", why: "" };
+    const before = [a, b].map((c) => repairKey("moved", c));
+    const after = [b, a].map((c) => repairKey("moved", c));
+    expect(after.indexOf(before[0] ?? "")).toBe(1);
+    expect(new Set(after)).toEqual(new Set(before));
   });
 });
 

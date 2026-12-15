@@ -402,30 +402,34 @@ fn health_of(state: &App, case: &str) -> Res<Health> {
     Ok(h)
 }
 
-/// A broken use case's diagram at the check's `nth` candidate, before it is re-pointed: a
-/// Tier 1 run kept while it is tried, as a suggestion is (design: Teaching Flowmap).
+/// A broken use case's diagram at one of the check's candidates, before it is re-pointed: a
+/// Tier 1 run kept while it is tried, as a suggestion is (design: Teaching Flowmap). `id` is the
+/// repair's (`upkeep::repair_id`): Rust finds the candidate it points at in its own check, so a
+/// check that lists them in another order cannot try one place for another. With `toggle`, that
+/// box opens or closes in the try's own tree. A run that a newer try, `stop_trying`, a re-point or
+/// another project overtook is not kept.
 #[tauri::command]
-pub(crate) async fn try_repair(
-    state: State<'_, App>,
-    case: String,
-    nth: usize,
-    open: Vec<String>,
-    toggle: Option<find::Toggle>,
-) -> Res<Shown> {
-    // The place first: the try is kept by where it points, not by its place in the check.
-    let h = health_of(&state, &case)?;
-    let entry = lock(&state.project).as_ref().and_then(|p| p.cases.get(&case).map(|c| c.entry.entry.clone())).ok_or("no such use case")?;
-    let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { nth }, None)?;
-    let id = upkeep::repair_id(&case, &to, site.as_deref());
+pub(crate) async fn try_repair(state: State<'_, App>, id: String, open: Vec<String>, toggle: Option<find::Toggle>) -> Res<Shown> {
     let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open, toggle.as_ref()));
     if let Some((view, open)) = kept {
         return Ok(Shown { open, view });
     }
+    let root = state.root();
+    let (case, nth) = lock(&state.health).repair(root.as_deref(), &id).ok_or("that place is no longer offered; check again")?;
+    let h = health_of(&state, &case)?;
+    let entry = lock(&state.project).as_ref().and_then(|p| p.cases.get(&case).map(|c| c.entry.entry.clone())).ok_or("no such use case")?;
+    let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { nth }, None)?;
     let j = repair_job(&state, &case, to, site)?;
+    let at = find::begin(&state.try_generation);
     let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
     let (view, open) = t.view(&open, toggle.as_ref());
-    *lock(&state.trying) = Some(t);
+    keep_try(&state, at, t)?;
     Ok(Shown { open, view })
+}
+
+/// Keeps try `t`, begun at `at`, unless a newer try, a stop or another project came since.
+fn keep_try(state: &App, at: u64, t: find::Trying) -> Res<()> {
+    if find::install_if_current(&state.trying, &state.try_generation, at, t) { Ok(()) } else { Err("the try was let go".into()) }
 }
 
 /// Points a use case where `to` says: a candidate of the check, a function's box on screen
@@ -450,7 +454,8 @@ pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint)
         t?
     };
     project::repoint_use_case(&root, &case, &entry, site.as_deref()).map_err(|e| e.to_string())?;
-    *lock(&state.trying) = None;
+    // A repair try still running is let go too: it no longer stands for anything.
+    find::stop(&state.trying, &state.try_generation);
     reread(&state)
 }
 
@@ -496,9 +501,7 @@ pub(crate) async fn try_suggestion(state: State<'_, App>, id: String, open: Vec<
     let at = find::begin(&state.try_generation);
     let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
     let (view, open) = t.view(&open, toggle.as_ref());
-    if !find::install_if_current(&state.trying, &state.try_generation, at, t) {
-        return Err("the try was let go".into());
-    }
+    keep_try(&state, at, t)?;
     Ok(Shown { open, view })
 }
 
@@ -1010,5 +1013,31 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
         assert_eq!(broken.diagnostics.broken.len(), 1);
         assert!(!facts(&[ran(broken)]).complete);
+    }
+
+    #[test]
+    fn a_try_overtaken_by_a_stop_a_project_or_a_newer_try_is_not_kept() {
+        let state = App::default();
+        let job = Job {
+            src: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src"),
+            source: ".".into(),
+            tsconfig: None,
+            entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
+            name: "src".into(),
+            catalog: flowmap_core::catalog::Catalog::builtin(),
+            names: flowmap_core::flow::Names::default(),
+        };
+        let tried = |id: &str| find::Trying::run(id, &job).unwrap();
+        // A repair try begun before the person stopped it, or re-pointed, or opened a project.
+        let stopped = find::begin(&state.try_generation);
+        find::stop(&state.trying, &state.try_generation);
+        keep_try(&state, stopped, tried("repair:a:app.ts#onSubmit@")).unwrap_err();
+        assert!(lock(&state.trying).is_none());
+        // Of two tries, the newer one is kept and the older one, finishing late, is not.
+        let older = find::begin(&state.try_generation);
+        let newer = find::begin(&state.try_generation);
+        keep_try(&state, newer, tried("repair:b:app.ts#onSubmit@")).unwrap();
+        keep_try(&state, older, tried("repair:a:app.ts#onSubmit@")).unwrap_err();
+        assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some("repair:b:app.ts#onSubmit@".to_owned()));
     }
 }

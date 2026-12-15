@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { repairKey, siteDiff } from "../../model/upkeep";
-import type { Health, Repoint } from "../../types";
+import type { Candidate, Health, Repoint } from "../../types";
 
 /**
  * Use cases that no longer find their code, and line sites that a key would keep (design:
@@ -26,7 +26,7 @@ export function RepairPanel({
   /** The repair on the canvas, by its key, while one is previewed. */
   tried: string | null;
   /** Each returns null, or why nothing changed. */
-  onTry: (useCase: string, nth: number) => Promise<string | null>;
+  onTry: (useCase: string, to: Candidate) => Promise<string | null>;
   onBack: () => void;
   onRepoint: (useCase: string, to: Repoint) => Promise<string | null>;
   onRemove: (useCase: string) => Promise<string | null>;
@@ -77,7 +77,7 @@ export function RepairPanel({
             ) : (
               <ul className="suggestions">
                 {h.candidates.map((c, nth) => (
-                  <li key={`${c.entry} ${c.site ?? ""}`} className={tried === repairKey(h.id, nth) ? "tried" : undefined}>
+                  <li key={`${c.entry} ${c.site ?? ""}`} className={tried === repairKey(h.id, c) ? "tried" : undefined}>
                     <div className="what">
                       <strong>{c.why}</strong>
                       <small>
@@ -94,7 +94,7 @@ export function RepairPanel({
                       className="act ghost small"
                       aria-label={`Preview ${c.entry}`}
                       disabled={working}
-                      onClick={() => void run(() => onTry(h.id, nth))}
+                      onClick={() => void run(() => onTry(h.id, c))}
                     >
                       Preview
                     </button>
