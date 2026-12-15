@@ -3806,7 +3806,9 @@ impl<'a> Run<'_, 'a> {
             .cloned()
             .and_then(|s| Some((self.pairing(&s, args, &env, idents.as_deref()?)?, s)))
             // The parts it reached of what it was given dispatch as they did then (Rule 6.12).
-            .filter(|(pairs, s)| self.parts_alike(s, pairs));
+            .filter(|(pairs, s)| self.parts_alike(s, pairs))
+            // A union it returns picks its class in the order its data were made (Rule 2.14).
+            .filter(|(pairs, s)| self.made_after_given(s, pairs));
         let mut fresh: Option<(summary::Digest, summary::Summary)> = None;
         // Data made during this call are new to the caller (Rule 5.6).
         let born = self.data.len();
@@ -4203,6 +4205,21 @@ impl<'a> Run<'_, 'a> {
             let state = now.map_or_else(summary::unlearned, |x| summary::dispatch(self.data.at(x)));
             state == found.state || (found.made && now.is_none())
         })
+    }
+
+    /// Whether what `s`'s walk made with a class, in the result, still comes after the given data
+    /// the result holds. A walk made it after them; a reuse gives the same datum, which a datum
+    /// given now, made since, would come after, and a union picks the first datum with a class
+    /// (Rule 2.14).
+    fn made_after_given(&self, s: &summary::Summary, pairs: &HashMap<D, D>) -> bool {
+        let result = s.result.data();
+        let made = |d: &D| (s.born.0..s.born.1).contains(d);
+        let classed = |d: &D| {
+            let datum = self.data.at(*d);
+            datum.class.is_some() || datum.ty.class.is_some()
+        };
+        let Some(first) = result.iter().filter(|d| made(d) && classed(d)).min() else { return true };
+        result.iter().filter(|d| !made(d)).all(|d| pairs.get(d).is_none_or(|now| now < first))
     }
 
     /// The datum of this call that `d` of an earlier call stands for, without making one: an

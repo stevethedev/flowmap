@@ -223,7 +223,7 @@ npm run changeset                                # a changelog note for a change
    `Run::idents` and forgotten, with everything worked out from it, when its deps change). Reuse maps updates and
    deliveries onto this call's arguments (`replay`, `remap`), gives again what the walk journalled below the call
    for its data (`Effect`, `Run::journal` while `recording`; lines by `summary::Line`, once per line), and remaps
-   returned closures; the key holds the function's definition and which arguments are one datum, in the order they were made (`summary::aliases`; exchanges/reused-arg-order,
+   returned closures; the key holds the function's definition and which arguments are one datum, in the order they were made (`summary::aliases`; exchanges/reused-arg-order; a result's made data with a class must still come after given data, `made_after_given`, exchanges/reused-made-order;
    fixtures mutation/replayed-effects, mutation/nested-replays, stores/reused-constructor, identity/reused-closures,
    identity/aliased-arguments); arguments pair by their idents as each call began (`Summary::idents`, `summary::Began`; no
    partner, no reuse), what the walk made gains each reuse's inputs where they would be labelled apart (`Summary::inputs`, `Run::apart`), and walks that make or are given
