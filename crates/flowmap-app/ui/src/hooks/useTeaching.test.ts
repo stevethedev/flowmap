@@ -61,7 +61,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let got: Preview | string = "";
+    let got: Preview | string | null = "";
     await act(async () => {
       got = await hook.result.current.preview("[[ignore]]");
     });
@@ -179,7 +179,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let one: Promise<Preview | string> = Promise.resolve("");
+    let one: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       one = hook.result.current.preview("[[ignore]]");
     });
@@ -187,7 +187,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let two: Promise<Preview | string> = Promise.resolve("");
+    let two: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       two = hook.result.current.preview("[[ignore]]");
     });
@@ -216,7 +216,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let one: Promise<Preview | string> = Promise.resolve("");
+    let one: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       one = hook.result.current.preview("[[ignore]]");
     });
@@ -245,7 +245,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let one: Promise<Preview | string> = Promise.resolve("");
+    let one: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       one = hook.result.current.preview("[[ignore]]");
     });
@@ -274,17 +274,19 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let one: Promise<Preview | string> = Promise.resolve("");
+    let one: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       one = hook.result.current.preview("[[ignore]]");
     });
     await act(async () => {
       await hook.result.current.back();
     });
+    let got: Preview | string | null = "";
     await act(async () => {
       resolve(preview);
-      await one;
+      got = await one;
     });
+    expect(got).toBeNull();
     expect(show).not.toHaveBeenCalled();
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBe(call);

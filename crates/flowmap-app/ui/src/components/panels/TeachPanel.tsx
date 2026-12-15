@@ -25,8 +25,8 @@ export function TeachPanel({
   previewing: boolean;
   toToml: (entry: Teach) => Promise<string>;
   reach: (keys: Key[]) => Promise<Reach[]>;
-  /** Shows the entry's effect on the canvas; a preview, or why there is none. */
-  onPreview: (toml: string) => Promise<Preview | string>;
+  /** Shows the entry's effect on the canvas; a preview, why there is none, or null when it was let go. */
+  onPreview: (toml: string) => Promise<Preview | string | null>;
   /** Writes the entry; null, or why it was not written. */
   onSave: (toml: string) => Promise<string | null>;
   /** Puts the diagram back as it was before the preview. */
@@ -99,7 +99,7 @@ export function TeachPanel({
     try {
       const p = await onPreview(toml);
       if (typeof p === "string") setError(p);
-      else setShown({ toml, preview: p });
+      else if (p) setShown({ toml, preview: p });
     } finally {
       setWorking(false);
     }
