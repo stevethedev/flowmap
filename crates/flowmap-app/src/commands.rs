@@ -13,7 +13,7 @@ use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, forget_derived,
-    job, lock, millis, open_watching, places, project, rerun_needed, run_job, tsc, watch, write_atomic,
+    job, lock, millis, open_watching, places, project, run_job, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -73,14 +73,15 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
             .map_err(|e| e.to_string())?;
         *lock(&state.compiler) = compiler;
         let done = result?;
+        // A newer analysis owns the compiler slot now: never clear it for a retry.
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return Err("superseded by a newer analysis".into());
+        }
         tries += 1;
-        if !rerun_needed(epoch, state.settings_epoch.load(Ordering::SeqCst)) || tries >= SETTINGS_RETRIES {
+        if state.settings_epoch.load(Ordering::SeqCst) == epoch || tries >= SETTINGS_RETRIES {
             break done;
         }
     };
-    if state.generation.load(Ordering::SeqCst) != generation {
-        return Err("superseded by a newer analysis".into());
-    }
     // Where this use case was left; else the top level: the actors and the system as
     // one box (design: Core view). Boxes that no longer exist are dropped.
     let root = state.root().unwrap_or_default();

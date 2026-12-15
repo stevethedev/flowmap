@@ -25,7 +25,8 @@ export interface Teaching {
   readonly previewing: boolean;
   /** The preview's marks against the diagram without the entry. */
   readonly since: Since | null;
-  readonly preview: (toml: string) => Promise<Preview | string>;
+  /** The preview, why there is none, or null when it was let go before it landed. */
+  readonly preview: (toml: string) => Promise<Preview | string | null>;
   readonly back: () => Promise<void>;
   /** Lets the preview go without redrawing: a re-analysis has put the diagram back already. */
   readonly drop: () => void;
@@ -66,9 +67,13 @@ export function useTeaching(
   latest.current = { view, open, shown };
   // Bumped whenever what a pending preview was asked for is let go: one that lands after shows nothing.
   const request = useRef(0);
+  // A preview being drawn, and the diagram it covers: Back pressed meanwhile puts that back once it is drawn.
+  // Whatever else lets it go (an update, another use case) has drawn the diagram already.
+  const drawing = useRef<{ drawn: Promise<void>; before: { view: View; open: readonly string[] } } | null>(null);
 
   const forget = useCallback((): void => {
     request.current += 1;
+    drawing.current = null;
     setTeaching(null);
     setEditing(null);
     setShown(null);
@@ -106,13 +111,23 @@ export function useTeaching(
     // A preview still pending is let go too: it would show what Back took away.
     request.current += 1;
     const s = latest.current.shown;
-    if (!s) return;
-    setShown(null);
-    await show(s.before.view, s.before.open);
+    if (s) {
+      setShown(null);
+      await show(s.before.view, s.before.open);
+      return;
+    }
+    const d = drawing.current;
+    if (!d) return;
+    drawing.current = null;
+    try {
+      await d.drawn;
+    } finally {
+      await show(d.before.view, d.before.open);
+    }
   }, [show]);
 
   const preview = useCallback(
-    async (toml: string): Promise<Preview | string> => {
+    async (toml: string): Promise<Preview | string | null> => {
       if (!teaching) return "Pick a call to teach first.";
       const origin = teaching.keys.at(0);
       if (!origin) return "This call has no name Flowmap can look up.";
@@ -121,16 +136,21 @@ export function useTeaching(
       if (!before) return "Nothing is analyzed.";
       request.current += 1;
       const asked = request.current;
-      const stale = "The preview was let go.";
       try {
         const p = await api.previewEntry(toml, teaching.site, origin, before.open);
-        if (asked !== request.current) return stale;
-        await show(p.view, before.open);
-        if (asked !== request.current) return stale;
+        if (asked !== request.current) return null;
+        const mine = { drawn: show(p.view, before.open), before };
+        drawing.current = mine;
+        try {
+          await mine.drawn;
+        } finally {
+          if (drawing.current === mine) drawing.current = null;
+        }
+        if (asked !== request.current) return null;
         setShown({ since: sinceOf(WITHOUT, p.comparison), before });
         return p;
       } catch (e) {
-        return String(e);
+        return asked === request.current ? String(e) : null;
       }
     },
     [api, show, teaching],
@@ -157,6 +177,7 @@ export function useTeaching(
 
   const drop = useCallback((): void => {
     request.current += 1;
+    drawing.current = null;
     setShown(null);
   }, []);
 

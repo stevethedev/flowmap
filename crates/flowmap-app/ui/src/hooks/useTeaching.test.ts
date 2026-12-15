@@ -33,11 +33,14 @@ function api(over: Partial<TeachApi> = {}): TeachApi {
   };
 }
 
-function setup(a: TeachApi): {
+function setup(
+  a: TeachApi,
+  draw: (v: View, o: readonly string[]) => Promise<void> = () => Promise.resolve(),
+): {
   show: ReturnType<typeof vi.fn>;
   hook: RenderHookResult<Teaching, { v: View | null; scope: string }>;
 } {
-  const show = vi.fn((_v: View, _o: readonly string[]) => Promise.resolve());
+  const show = vi.fn(draw);
   const hook = renderHook<Teaching, { v: View | null; scope: string }>(
     ({ v, scope }) => useTeaching(a, { view: v, open: ["f"], show, enabled: true, scope }),
     {
@@ -62,7 +65,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let got: Preview | string = "";
+    let got: Preview | string | null = "";
     await act(async () => {
       got = await hook.result.current.preview("[[ignore]]");
     });
@@ -166,7 +169,7 @@ describe("useTeaching", () => {
           resolve = r;
         }),
     );
-    let pending: Promise<Preview | string> = Promise.resolve("");
+    let pending: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       pending = hook.result.current.preview("[[ignore]]");
     });
@@ -174,10 +177,13 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.reset();
     });
+    let landed: Preview | string | null = "";
     await act(async () => {
       resolve(preview);
-      await pending;
+      landed = await pending;
     });
+    // Let go before it landed: no preview and no error.
+    expect(landed).toBeNull();
     expect(show).not.toHaveBeenCalled();
     expect(hook.result.current.teaching).toBeNull();
     expect(hook.result.current.editing).toBeNull();
@@ -214,7 +220,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let one: Promise<Preview | string> = Promise.resolve("");
+    let one: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       one = hook.result.current.preview("[[ignore]]");
     });
@@ -222,7 +228,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let two: Promise<Preview | string> = Promise.resolve("");
+    let two: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       two = hook.result.current.preview("[[ignore]]");
     });
@@ -251,7 +257,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let one: Promise<Preview | string> = Promise.resolve("");
+    let one: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       one = hook.result.current.preview("[[ignore]]");
     });
@@ -280,7 +286,7 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let one: Promise<Preview | string> = Promise.resolve("");
+    let one: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       one = hook.result.current.preview("[[ignore]]");
     });
@@ -309,20 +315,120 @@ describe("useTeaching", () => {
     act(() => {
       hook.result.current.start(call);
     });
-    let one: Promise<Preview | string> = Promise.resolve("");
+    let one: Promise<Preview | string | null> = Promise.resolve("");
     act(() => {
       one = hook.result.current.preview("[[ignore]]");
     });
     await act(async () => {
       await hook.result.current.back();
     });
+    let got: Preview | string | null = "";
     await act(async () => {
       resolve(preview);
-      await one;
+      got = await one;
     });
+    expect(got).toBeNull();
     expect(show).not.toHaveBeenCalled();
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBe(call);
+  });
+
+  it("puts the diagram back when Back is pressed while the preview is being drawn", async () => {
+    let drawn: () => void = () => {};
+    const { show, hook } = setup(api(), (v) =>
+      v === after
+        ? new Promise<void>((r) => {
+            drawn = r;
+          })
+        : Promise.resolve(),
+    );
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string | null> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(after, ["f"]);
+    });
+    let back: Promise<void> = Promise.resolve();
+    act(() => {
+      back = hook.result.current.back();
+    });
+    let got: Preview | string | null = "";
+    await act(async () => {
+      drawn();
+      got = await one;
+      await back;
+    });
+    expect(got).toBeNull();
+    expect(show).toHaveBeenLastCalledWith(before, ["f"]);
+    expect(hook.result.current.previewing).toBe(false);
+  });
+
+  it("does not draw the old diagram on Back after an update let a drawing preview go", async () => {
+    let drawn: () => void = () => {};
+    const { show, hook } = setup(api(), (v) =>
+      v === after
+        ? new Promise<void>((r) => {
+            drawn = r;
+          })
+        : Promise.resolve(),
+    );
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string | null> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(after, ["f"]);
+    });
+    act(() => {
+      hook.result.current.drop();
+    });
+    let back: Promise<void> = Promise.resolve();
+    act(() => {
+      back = hook.result.current.back();
+    });
+    await act(async () => {
+      drawn();
+      await one;
+      await back;
+    });
+    expect(show).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives back no error for a preview let go before its drawing failed", async () => {
+    let fail: (e: Error) => void = () => {};
+    const { show, hook } = setup(api(), (v) =>
+      v === after
+        ? new Promise<void>((_, r) => {
+            fail = r;
+          })
+        : Promise.resolve(),
+    );
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string | null> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(after, ["f"]);
+    });
+    act(() => {
+      hook.result.current.drop();
+    });
+    let got: Preview | string | null = "";
+    await act(async () => {
+      fail(new Error("layout failed"));
+      got = await one;
+    });
+    expect(got).toBeNull();
   });
 
   it("gives back why a preview or a save failed", async () => {
