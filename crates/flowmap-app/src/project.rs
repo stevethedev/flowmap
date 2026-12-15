@@ -199,6 +199,7 @@ pub(crate) fn rename_use_case(root: &Path, id: &str, title: &str) -> Result<(), 
         return Err(ProjectError::Config("a use case needs a title".into()));
     }
     edit_use_cases(root, id, |doc| {
+        // `[digest]` or `digest = { … }`: both read as a use case.
         if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) {
             t.insert("title", toml_edit::value(title));
         }
@@ -372,6 +373,7 @@ fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &Key, en
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
     let tables = doc.get_mut(kind).and_then(toml_edit::Item::as_array_of_tables_mut).ok_or_else(changed)?;
     let table = tables.get(index).ok_or_else(changed)?;
+    // A missing key reads as empty, as `rows_of` lists it (`key_of`): a `[[mutator]]` has neither.
     if key_of(table) != (expect.module.as_str(), expect.function.as_str()) {
         return Err(changed());
     }
@@ -674,6 +676,19 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_table_use_case_is_renamed_or_removed() {
+        let config = "save = { source = \"src\", entry = \"app.ts#onSave\", actor = \"User\" }\n\
+                      digest = { source = \"src\", entry = \"jobs.ts#main\", actor = \"Queue\" }\n";
+        let (dir, p) = project(config);
+        assert_eq!(p.unwrap().cases.len(), 2);
+        rename_use_case(&dir, "digest", "Nightly digest").unwrap();
+        assert_eq!(Project::open(&dir).unwrap().cases["digest"].title.as_deref(), Some("Nightly digest"));
+        remove_use_case(&dir, "digest").unwrap();
+        assert_eq!(Project::open(&dir).unwrap().cases.keys().collect::<Vec<_>>(), ["save"]);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
     fn names_are_saved_and_read_back() {
         let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
         let (dir, p) = project(case);
@@ -827,6 +842,19 @@ mod tests {
         remove_catalog_entry(&dir, "entry_point", 1, &files).unwrap();
         let left = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
         assert!(left.contains("registerJob") && !left.contains("pages/") && !left.contains("on*"), "{left}");
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_entry_without_a_module_or_function_is_removed_by_its_empty_key() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), "[[mutator]]\nmethods = [\"draw\"]\n").unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let empty = Key { module: rows[0].module.clone(), function: rows[0].function.clone() };
+        assert_eq!((empty.module.as_str(), empty.function.as_str()), ("", ""));
+        remove_catalog_entry(&dir, "mutator", 0, &empty).unwrap();
+        assert!(catalog_rows(&dir).unwrap().is_empty());
         drop(std::fs::remove_dir_all(dir));
     }
 

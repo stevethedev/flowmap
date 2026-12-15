@@ -58,7 +58,9 @@ fn broken_use_cases_are_found_and_offered_repairs_from_names_in_the_code() {
 }
 
 /// A key names one function only when its call is handed one: `queue.retry("audit", a, b)`
-/// runs both, so neither line is offered the key, nor is the key a repair candidate.
+/// runs both, so neither line is offered the key, nor is the key a repair candidate. Of two
+/// calls with one key (`queue.process("digest", …)` at lines 7 and 23), the walk finds the
+/// first by the key (Rule 6.16), so the second keeps its line.
 #[test]
 fn a_key_shared_by_several_functions_is_not_offered() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/start/project/src");
@@ -66,6 +68,7 @@ fn a_key_shared_by_several_functions_is_not_offered() {
         ("single".to_owned(), entry("worker.ts#main", Some("worker.ts:7"))),
         ("shared".to_owned(), entry("worker.ts#main", Some("worker.ts:20"))),
         ("lost".to_owned(), entry("worker.ts#main", Some("worker.ts:99"))),
+        ("second".to_owned(), entry("worker.ts#main", Some("worker.ts:23"))),
     ];
     let health = check(&src, &cases, &Catalog::builtin()).unwrap();
     assert_eq!(health[0].key_site.as_deref(), Some("worker.ts:digest"), "{:?}", health[0]);
@@ -73,6 +76,8 @@ fn a_key_shared_by_several_functions_is_not_offered() {
     let sites: Vec<&str> = health[2].candidates.iter().filter_map(|c| c.site.as_deref()).collect();
     assert!(sites.contains(&"worker.ts:19") && sites.contains(&"worker.ts:20"), "{sites:?}");
     assert!(!sites.iter().any(|s| s.ends_with(":audit") || s.ends_with(":pair")), "{sites:?}");
+    assert!(sites.contains(&"worker.ts:digest") && sites.contains(&"worker.ts:23"), "{sites:?}");
+    assert_eq!(health[3].key_site, None, "{:?}", health[3]);
 }
 
 /// A DOM event named by a prop the component was handed finds no function: whoever renders

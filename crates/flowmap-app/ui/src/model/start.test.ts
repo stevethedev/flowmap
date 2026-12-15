@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { UnknownCall } from "../types";
-import { actorChoices, canStart, startProblem, startsOf } from "./start";
+import { actorChoices, canStart, draftFor, startProblem, startsOf } from "./start";
 import { box, view } from "./test-data";
 
 const call = (starts: UnknownCall["starts"]): UnknownCall => ({
@@ -50,5 +50,20 @@ describe("starting one", () => {
     expect(startProblem("digest", "")).toBe("Name who starts it, in one word: Queue, Client.");
     expect(startProblem("digest", "Job queue")).toBe("Name who starts it, in one word: Queue, Client.");
     expect(startProblem("digest", "Queue")).toBeNull();
+  });
+});
+
+describe("a start in progress", () => {
+  const from = { kind: "box", id: "worker.ts#main" } as const;
+  const started = { from, useCase: "digest", draft: null, problem: null };
+
+  it("shows while its use case is on screen", () => {
+    expect(draftFor(started, "digest")).toBe(started);
+  });
+
+  it("goes when another use case or project takes the screen", () => {
+    expect(draftFor(started, "mail")).toBeNull();
+    expect(draftFor(started, "")).toBeNull();
+    expect(draftFor(null, "digest")).toBeNull();
   });
 });

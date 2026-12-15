@@ -12,5 +12,10 @@ export function Toolbar({ save: saveAs }: { save: (what: string) => void }) {
 
 // A handler made at the module's top level.
 export function SaveButton() {
-  return <button onClick={save}>Save</button>
+  return (
+    <div>
+      <button onClick={save}>Save</button>
+      <input onChange={save} onBlur={save} />
+    </div>
+  )
 }

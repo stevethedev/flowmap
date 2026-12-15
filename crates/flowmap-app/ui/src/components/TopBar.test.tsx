@@ -283,6 +283,13 @@ describe("TopBar in a narrow window", () => {
     expect(screen.getByRole("combobox", { name: "Use case" })).toBeTruthy();
   });
 
+  it("offers no search when there is none, as while a preview is on the canvas", () => {
+    renderBar({ search: null });
+    expect(screen.queryByRole("button", { name: "Find a function or datum" })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(screen.queryByRole("combobox", { name: "Find a function or datum" })).toBeNull();
+  });
+
   it("opens search with / and Cmd+K, and closes it from its close button", async () => {
     renderBar({ search: search() });
     fireEvent.keyDown(document.body, { key: "/" });

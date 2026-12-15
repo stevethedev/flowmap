@@ -25,12 +25,16 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
             "worker.ts:14 | 1 | worker.ts#main | worker.ts:opened",
             "worker.ts:14 | 1 | worker.ts#main | worker.ts:closed",
             // Made elsewhere and handed by name: the box that made it, at its own line.
-            "worker.ts:16 | 1 | worker.ts#makeHandler | worker.ts:30",
+            "worker.ts:16 | 1 | worker.ts#makeHandler | worker.ts:32",
             // A key that names two functions names neither: each starts at its line.
             "worker.ts:17 | 1 | worker.ts#main | worker.ts:19",
             "worker.ts:17 | 2 | worker.ts#main | worker.ts:20",
             // Two on one line, with no key to tell them apart: only the first is offered.
             "worker.ts:22 | 1 | worker.ts#main | worker.ts:22",
+            // A key an earlier call's function has: its line, since the key finds that one.
+            "worker.ts:23 | 1 | worker.ts#main | worker.ts:23",
+            // Two calls on one line, neither keyed: only the first call's function is offered.
+            "worker.ts:24 | 0 | worker.ts#main | worker.ts:24",
             // Handed with a key before it: the key names it, and survives edits above it.
             "worker.ts:7 | 1 | worker.ts#main | worker.ts:digest",
         ],
@@ -39,13 +43,13 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
 
     // Each start runs as a use case of its own, and runs only its function: the ones that
     // erase never save, and the rest never erase.
-    // By the call and the argument, as the person points at them.
-    let erases = [("queue.once", 1), ("queue.retry", 2)];
+    // By the call's line, the call and the argument, as the person points at them.
+    let erases = [("worker.ts:14", "queue.once", 1), ("worker.ts:17", "queue.retry", 2), ("worker.ts:23", "queue.process", 1)];
     for u in model.unknown_calls() {
         for s in &u.starts {
             let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
             let trace = analyze_model(&dir.join("src"), &started, &opts).unwrap().trace_at(Level::Function).to_string();
-            let (want, not) = if erases.contains(&(u.callee.as_str(), s.arg)) {
+            let (want, not) = if erases.contains(&(u.site.as_str(), u.callee.as_str(), s.arg)) {
                 ("store.ts#erase", "store.ts#save")
             } else {
                 ("store.ts#save", "store.ts#erase")

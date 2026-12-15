@@ -58,3 +58,11 @@ export function sinceSentence(cmp: Comparison): string {
   const inside = cmp.inside.length > 0 ? `, ${plural(cmp.inside.length, "closed box", "closed boxes")} changed inside` : "";
   return `${boxes}, ${exchanges}, ${gone} gone${inside}.`;
 }
+
+/**
+ * Whether the view on screen is a use case's own diagram, so it can be compared with a commit: not the
+ * system view, and not a suggestion tried on top of it (its boxes are not the saved use case's).
+ */
+export function comparable(on: { readonly useCase: string; readonly inSystem: boolean; readonly tried: string | null }): boolean {
+  return on.useCase !== "" && !on.inSystem && on.tried === null;
+}

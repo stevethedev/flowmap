@@ -120,6 +120,15 @@ describe("TeachPanel", () => {
     expect(screen.queryByText("+1 actor (OpenAI)")).toBeNull();
   });
 
+  it("lets a pending preview go when the choices change", async () => {
+    const { onBack } = setup({ onPreview: () => new Promise<Preview>(() => {}) });
+    await userEvent.click(screen.getByRole("radio", { name: "Nothing that matters" }));
+    await userEvent.click(screen.getByRole("button", { name: "Preview" }));
+    expect(onBack).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("radio", { name: "Returns the same object, for chaining" }));
+    expect(onBack).toHaveBeenCalled();
+  });
+
   it("says when the calls across use cases cannot be counted", async () => {
     render(
       <TeachPanel

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Rank, SuggestedUseCase } from "../types";
-import { groupName, groups, progressLabel, rankLabel, toggled } from "./suggest";
+import { groupName, groups, progressLabel, rankLabel } from "./suggest";
 
 const s = (id: string, over: Partial<SuggestedUseCase> = {}): SuggestedUseCase => ({
   id,
@@ -50,13 +50,5 @@ describe("progressLabel", () => {
     expect(progressLabel({ done: 37, total: 215 })).toBe("Analyzing 37/215");
     expect(progressLabel({ done: 215, total: 215 })).toBeNull();
     expect(progressLabel(null)).toBeNull();
-  });
-});
-
-describe("toggled", () => {
-  it("opens a box, and closing one closes what is inside it", () => {
-    expect(toggled(["."], "src/", true)).toEqual([".", "src/"]);
-    expect(toggled([".", "src/", "src/a/", "src/a/x.ts", "srcs/"], "src/", false)).toEqual([".", "srcs/"]);
-    expect(toggled([".", "src/x.ts", "src/x.ts#f", "src/x.tsx"], "src/x.ts", false)).toEqual([".", "src/x.tsx"]);
   });
 });

@@ -30,3 +30,19 @@ actor = "Queue"
 form = "jsx"
 props = "onDoubleClick"
 actor = "Operator"
+
+# Any receiver, a parameter here: argument 2 is the job.
+[[entry_point]]
+form = "call"
+module = "*"
+function = "enqueueAfter"
+handler = 2
+title = 0
+actor = "Queue"
+
+# A default export is the file's handler.
+[[entry_point]]
+form = "file"
+files = "pages/api/**"
+exports = ["default"]
+actor = "Client"

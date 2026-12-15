@@ -3,11 +3,16 @@ import { act, renderHook, type RenderHookResult } from "@testing-library/react";
 import { useCallback, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { box, view } from "../model/test-data";
-import type { Shown, View } from "../types";
+import type { Shown, Toggle, View } from "../types";
 import { useTrying, type TryApi, type Trying } from "./useTrying";
 
 const before = view({ boxes: [box("a.ts#f")] });
 const tried = (open: string[]): Shown => ({ view: view({ boxes: [box("src/")] }), open });
+
+/** Lets the promises already settled run on, so the hook reaches its next await. */
+async function ticks(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+}
 
 function setup(initial: View | null = before): {
   api: TryApi;
@@ -16,17 +21,18 @@ function setup(initial: View | null = before): {
   hook: RenderHookResult<Trying, unknown>;
 } {
   const api: TryApi = {
-    trySuggestion: vi.fn((_id: string, open: readonly string[]) => Promise.resolve(tried([...open]))),
+    trySuggestion: vi.fn((_id: string, open: readonly string[], _toggle: Toggle | null) => Promise.resolve(tried([...open]))),
     stopTrying: vi.fn(() => Promise.resolve(null)),
   };
-  const show = vi.fn((_v: View, _o: readonly string[]) => Promise.resolve());
+  const show = vi.fn((_v: View, _o: readonly string[], _isCurrent: () => boolean) => Promise.resolve());
   const clear = vi.fn();
   // As the app does: what is shown becomes the view and the open boxes the hook is given.
   const hook = renderHook(() => {
     const [on, setOn] = useState<{ view: View | null; open: readonly string[] }>({ view: initial, open: ["."] });
-    const shown = useCallback(async (v: View, o: readonly string[]): Promise<void> => {
-      await show(v, o);
-      setOn({ view: v, open: o });
+    // As the app's show does: after the layout, nothing is set once the answer is no longer current.
+    const shown = useCallback(async (v: View, o: readonly string[], isCurrent: () => boolean): Promise<void> => {
+      await show(v, o, isCurrent);
+      if (isCurrent()) setOn({ view: v, open: o });
     }, []);
     return useTrying(api, { view: on.view, open: on.open, show: shown, clear });
   });
@@ -40,16 +46,17 @@ describe("useTrying", () => {
       await hook.result.current.start("users");
     });
     expect(hook.result.current.tried).toBe("users");
-    expect(api.trySuggestion).toHaveBeenLastCalledWith("users", []);
+    expect(api.trySuggestion).toHaveBeenLastCalledWith("users", [], null);
     await act(async () => {
       await hook.result.current.toggle("src/", true);
     });
-    expect(api.trySuggestion).toHaveBeenLastCalledWith("users", ["src/"]);
+    // Rust opens or closes the box in the try's own tree.
+    expect(api.trySuggestion).toHaveBeenLastCalledWith("users", [], { id: "src/", opening: true });
     await act(async () => {
       await hook.result.current.back();
     });
     expect(api.stopTrying).toHaveBeenCalled();
-    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
     expect(hook.result.current.tried).toBeNull();
   });
 
@@ -64,7 +71,7 @@ describe("useTrying", () => {
     await act(async () => {
       await hook.result.current.back();
     });
-    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
   });
 
   it("gives back why a suggestion could not be tried", async () => {
@@ -156,7 +163,7 @@ describe("useTrying", () => {
       release(null);
       await pending;
     });
-    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
     expect(hook.result.current.tried).toBeNull();
   });
 
@@ -169,7 +176,7 @@ describe("useTrying", () => {
     await act(async () => {
       await hook.result.current.back();
     });
-    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
     expect(hook.result.current.tried).toBeNull();
   });
 
@@ -193,7 +200,7 @@ describe("useTrying", () => {
       await pending;
     });
     expect(api.stopTrying).toHaveBeenCalledOnce();
-    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
   });
 
   it("keeps the diagram from before for a try started while Back is on its way", async () => {
@@ -218,7 +225,7 @@ describe("useTrying", () => {
     await act(async () => {
       await hook.result.current.back();
     });
-    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
   });
 
   it("opens no box in a try while Back is on its way", async () => {
@@ -241,6 +248,71 @@ describe("useTrying", () => {
       await pending;
     });
     expect(api.trySuggestion).not.toHaveBeenCalled();
-    expect(show).toHaveBeenLastCalledWith(before, ["."]);
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
+  });
+
+  it("lets go of the try when the person tried and the drop said so", async () => {
+    const { hook } = setup();
+    let none = true;
+    act(() => {
+      none = hook.result.current.drop();
+    });
+    expect(none).toBe(false);
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let dropped = false;
+    act(() => {
+      dropped = hook.result.current.drop();
+    });
+    expect(dropped).toBe(true);
+  });
+
+  it("ends with nothing tried when Back comes while the try is laid out", async () => {
+    const { api, show, hook } = setup();
+    let laid: () => void = () => {};
+    show.mockReturnValueOnce(new Promise<void>((r) => (laid = r)));
+    let pending: Promise<string | null> = Promise.resolve(null);
+    act(() => {
+      pending = hook.result.current.start("users");
+    });
+    await act(async () => {
+      await ticks();
+      await hook.result.current.back();
+    });
+    await act(async () => {
+      laid();
+      await pending;
+    });
+    expect(hook.result.current.tried).toBeNull();
+    // Nothing tried on screen: the backend's copy goes too.
+    expect(api.stopTrying).toHaveBeenCalled();
+  });
+
+  it("keeps the diagram from before for a try that starts while Back lays it out", async () => {
+    const { show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let laid: () => void = () => {};
+    show.mockReturnValueOnce(new Promise<void>((r) => (laid = r)));
+    let pending: Promise<void> = Promise.resolve();
+    act(() => {
+      pending = hook.result.current.back();
+    });
+    await act(async () => {
+      await ticks();
+      await hook.result.current.start("orders");
+    });
+    await act(async () => {
+      laid();
+      await pending;
+    });
+    expect(hook.result.current.tried).toBe("orders");
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
+    expect(hook.result.current.tried).toBeNull();
   });
 });

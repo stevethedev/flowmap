@@ -78,6 +78,8 @@ describe("useTeaching", () => {
     });
     expect(show).toHaveBeenLastCalledWith(before, ["f"]);
     expect(hook.result.current.since).toBeNull();
+    // Find use cases waits on Back, so a tried suggestion's boxes open afterwards.
+    expect(hook.result.current.previewing).toBe(false);
   });
 
   it("does not read the calls again while a preview is on screen", async () => {
@@ -149,6 +151,40 @@ describe("useTeaching", () => {
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBe(call);
     expect(show).not.toHaveBeenCalled();
+  });
+
+  it("resets without redrawing the diagram the preview was over", async () => {
+    let resolve: (p: Preview) => void = () => {};
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    vi.mocked(a.previewEntry).mockImplementationOnce(
+      () =>
+        new Promise<Preview>((r) => {
+          resolve = r;
+        }),
+    );
+    let pending: Promise<Preview | string> = Promise.resolve("");
+    act(() => {
+      pending = hook.result.current.preview("[[ignore]]");
+    });
+    show.mockClear();
+    act(() => {
+      hook.result.current.reset();
+    });
+    await act(async () => {
+      resolve(preview);
+      await pending;
+    });
+    expect(show).not.toHaveBeenCalled();
+    expect(hook.result.current.teaching).toBeNull();
+    expect(hook.result.current.editing).toBeNull();
+    expect(hook.result.current.previewing).toBe(false);
   });
 
   it("lets go of the call and the preview when the analysis goes away", async () => {
@@ -260,6 +296,36 @@ describe("useTeaching", () => {
     });
     expect(show).not.toHaveBeenCalled();
     expect(hook.result.current.previewing).toBe(false);
+  });
+
+  it("shows nothing when Back was pressed while a preview was pending", async () => {
+    let resolve: (p: Preview) => void = () => {};
+    const a = api({
+      previewEntry: vi.fn(
+        () =>
+          new Promise<Preview>((r) => {
+            resolve = r;
+          }),
+      ),
+    });
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let one: Promise<Preview | string> = Promise.resolve("");
+    act(() => {
+      one = hook.result.current.preview("[[ignore]]");
+    });
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    await act(async () => {
+      resolve(preview);
+      await one;
+    });
+    expect(show).not.toHaveBeenCalled();
+    expect(hook.result.current.previewing).toBe(false);
+    expect(hook.result.current.teaching).toBe(call);
   });
 
   it("gives back why a preview or a save failed", async () => {

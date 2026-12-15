@@ -444,6 +444,9 @@ struct Run<'w, 'a> {
     gaps: BTreeSet<(String, String)>,
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
+    /// Each site a start offers, and the function (its file and where it starts) the walk
+    /// would find there: the first it meets, as the site walk does (Rule 6.16).
+    start_sites: HashMap<String, (usize, u32)>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
     hits: BTreeSet<crate::catalog::Hit>,
     data: Arena<Datum>,
@@ -474,6 +477,9 @@ struct Run<'w, 'a> {
     site_handler: bool,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
+    /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
+    /// handler, when one element hands one function to several (Rule 6.15).
+    entry_event: Option<String>,
     /// The names arguments were read by, per call site: `fastify.queues.enrichmentHubspotDelivery`
     /// is `enrichmentHubspotDelivery` (design: System view).
     arg_paths: HashMap<(usize, u32), Vec<Option<String>>>,
@@ -494,8 +500,9 @@ struct Run<'w, 'a> {
     cur: Option<(usize, u32)>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
-    /// The keys of the calls being evaluated, innermost last, for naming handlers.
-    call_keys: Vec<Option<String>>,
+    /// The keys of the calls being evaluated, innermost last, for naming handlers; and where
+    /// the argument a call entry point names as its handler starts, when it names one (Rule 6.15).
+    call_keys: Vec<(Option<String>, Option<u32>)>,
     /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
     param_types: HashMap<usize, (String, Vec<String>)>,
     /// Results of sink calls, which the use case's actor does not get back.
@@ -659,6 +666,7 @@ fn setup<'w, 'a>(
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
         unknown: BTreeMap::new(),
+        start_sites: HashMap::new(),
         hits: BTreeSet::new(),
         data: Arena::new(),
         intern: HashMap::new(),
@@ -679,6 +687,7 @@ fn setup<'w, 'a>(
         call_at: None,
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
         entry_actor: entry.actor.clone(),
+        entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
         return_at: None,
         arg_paths: HashMap::new(),
@@ -1789,7 +1798,14 @@ impl<'a> Run<'_, 'a> {
         // (Rule 6.10).
         // A site names it by line, or by the key of the call it is handed to, which does not
         // move when lines above it change: `enrichment-queue.ts:SUBMIT_ROUTE`.
-        let by_key = self.call_keys.last().cloned().flatten().map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        // A call entry point's key names only the argument it says is the handler, so
+        // `registerAfter("x", () => before(), () => job())` names the second function.
+        let by_key = self
+            .call_keys
+            .last()
+            .filter(|(_, handler)| handler.is_none_or(|start| start == def.span_start()))
+            .and_then(|(k, _)| k.as_ref())
+            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
         if self.site_handler
             && let Some(s) =
                 self.site_match(&self.line_of(frame.file, def.span_start())).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
@@ -2063,6 +2079,10 @@ impl<'a> Run<'_, 'a> {
                     return self.ask_actor(frame, &entry.actor, &function, &args, t.span.start);
                 }
                 let receiver = self.receiver_data(frame, &t.tag);
+                // ``sql`INSERT … ${row}` ``, a tag the catalog names a sink: sent out like a call (Rule 6.9).
+                if let Some((sk, function)) = self.sink(frame, &t.tag) {
+                    return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
+                }
                 let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
                 self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start, None);
                 // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
@@ -2244,9 +2264,12 @@ impl<'a> Run<'_, 'a> {
                         // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
                         // not move when lines above it change (Rule 6.2).
                         let by_name = handler_name(a).map(|h| format!("{}:{h}", self.ws.files.at(frame.file).rel));
-                        // An entry with a site runs only that handler, on any element;
-                        // otherwise DOM events on elements are User entries.
-                        let (wanted, named) = if wants_site {
+                        // An entry with a site runs only that handler, on any element, for its
+                        // own event; otherwise DOM events on elements are User entries.
+                        let its_event = self.entry_event.as_deref().is_none_or(|e| name.strip_prefix("on") == Some(e));
+                        let (wanted, named) = if !its_event {
+                            (false, None)
+                        } else if wants_site {
                             if self.site_match(&site).is_some() {
                                 (true, None)
                             } else {
@@ -2256,8 +2279,10 @@ impl<'a> Run<'_, 'a> {
                         } else {
                             (component.is_none(), None)
                         };
-                        // A site already collected (a component rendered again) makes no new closure.
-                        if wanted && !self.handler_sites.contains(&site) {
+                        // A site already collected (a component rendered again) makes no new closure;
+                        // another event on the same line is another handler.
+                        let collected = format!("{site} {name}");
+                        if wanted && !self.handler_sites.contains(&collected) {
                             let closure = match &v {
                                 Val::Closure(c) => Some(*c),
                                 _ => self.target(v.clone()).map(|t| {
@@ -2266,7 +2291,7 @@ impl<'a> Run<'_, 'a> {
                                 }),
                             };
                             if let Some(c) = closure {
-                                self.handler_sites.insert(site.clone());
+                                self.handler_sites.insert(collected);
                                 self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
                             }
                         }
@@ -2449,14 +2474,14 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// The argument a call entry point says `callee` registers as its handler (Rule 6.15).
+    /// The argument a call entry point says `callee` registers as its handler (Rule 6.15), read
+    /// as discovery reads it (`suggest::entry_point_of`), so a `module = "*"` entry on a
+    /// parameter's method names the same argument here.
     fn entry_point_handler(&self, frame: &Frame, callee: &Expression<'_>) -> Option<usize> {
-        let (module, function) = self.boundary_name(frame, callee)?;
-        let path: Vec<&str> = function.split('.').collect();
-        self.ws.catalog.entry_point.iter().find_map(|p| match p {
-            EntryPoint::Call { handler, .. } if p.calls(Some(&module), &path) => Some(*handler),
+        match crate::suggest::entry_point_of(self.ws.files.at(frame.file), &self.ws.catalog.entry_point, callee)? {
+            (EntryPoint::Call { handler, .. }, _) => Some(*handler),
             _ => None,
-        })
+        }
     }
 
     /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.
@@ -2578,33 +2603,33 @@ impl<'a> Run<'_, 'a> {
     /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
     /// a workspace function is its own entry; any other is the box that made it, at the site
     /// the walk would find it by (Rule 6.10): the call's key when the call is handed that one
-    /// function and makes it, else the function's line. Of two functions on one line, only
-    /// the first can be found by it, so only the first is offered.
-    fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
-        let made_here = |cl: &Closure<'_>| cl.file == frame.file && c.span.start <= cl.def.span_start() && cl.def.span_start() < c.span.end;
+    /// function and makes it, else the function's line. A site finds the first function the
+    /// walk meets there, in any call: a key another function has is left for its line, and of
+    /// two functions on one line only the first is offered.
+    fn starts(&mut self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
         let functions = handed.iter().filter(|v| matches!(v, Val::Func(..) | Val::Closure(_))).count();
         let key = if functions == 1 { self.call_key(frame, c) } else { None };
-        let rel = &self.ws.files.at(frame.file).rel;
-        let mut lines = HashSet::new();
-        handed
-            .iter()
-            .enumerate()
-            .filter_map(|(arg, v)| match v {
-                Val::Func(file, name) => Some(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
+        let keyed = key.map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        let mut out = Vec::new();
+        for (arg, v) in handed.iter().enumerate() {
+            match v {
+                Val::Func(file, name) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
                 Val::Closure(i) => {
                     let cl = self.closures.at(*i);
-                    let site = match &key {
-                        Some(k) if made_here(cl) => format!("{rel}:{k}"),
-                        _ => {
-                            let line = self.line_of(cl.file, cl.def.span_start());
-                            lines.insert(line.clone()).then_some(line)?
-                        }
-                    };
-                    Some(crate::unknown::Start { arg, entry: cl.box_id.clone(), site: Some(site) })
+                    let at = (cl.file, cl.def.span_start());
+                    let made_here = cl.file == frame.file && c.span.start <= at.1 && at.1 < c.span.end;
+                    let entry = cl.box_id.clone();
+                    let line = self.line_of(at.0, at.1);
+                    let mut claim = |site: &String| *self.start_sites.entry(site.clone()).or_insert(at) == at;
+                    let site = keyed.as_ref().filter(|k| made_here && claim(k)).cloned().or_else(|| claim(&line).then_some(line));
+                    if let Some(site) = site {
+                        out.push(crate::unknown::Start { arg, entry, site: Some(site) });
+                    }
                 }
-                _ => None,
-            })
-            .collect()
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -3338,6 +3363,8 @@ impl<'a> Run<'_, 'a> {
 
     fn call_here(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         let key = if self.site_handler { self.call_key(frame, c) } else { None };
+        // A call entry point names the argument that is its handler (Rule 6.15): only that one.
+        let handler_arg = key.as_ref().and_then(|_| self.entry_point_handler(frame, &c.callee));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         if let Some(k) = &key
@@ -3346,9 +3373,8 @@ impl<'a> Run<'_, 'a> {
         {
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
-            // A call entry point names the argument that is its handler (Rule 6.15): only that one.
             let mut args = c.arguments.iter().filter_map(|a| a.as_expression());
-            let handed = match self.entry_point_handler(frame, &c.callee) {
+            let handed = match handler_arg {
                 Some(i) => args.nth(i).and_then(|e| self.peek_fn(frame, e)),
                 None => args.find_map(|e| self.peek_fn(frame, e)),
             };
@@ -3360,7 +3386,10 @@ impl<'a> Run<'_, 'a> {
                 self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
             }
         }
-        self.call_keys.push(key);
+        let handler_start = handler_arg
+            .and_then(|i| c.arguments.iter().filter_map(|a| a.as_expression()).nth(i))
+            .map(|e| e.without_parentheses().span().start);
+        self.call_keys.push((key, handler_start));
         self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
         self.call_keys.pop();
@@ -3719,6 +3748,14 @@ impl<'a> Run<'_, 'a> {
                 self.mutate(frame, receiver.clone(), &written);
                 return Val::Unknown;
             }
+        }
+        // `api.get(…)`, api a default or namespace import the catalog says returns itself: the
+        // arguments run and the call gives back its receiver, which may be nothing known (Rule 6.12).
+        if let Some((module, function)) = self.boundary_name(frame, &c.callee)
+            && self.ws.catalog.fluent(&module, &function)
+        {
+            self.eval_args(frame, &c.arguments);
+            return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
         }
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();

@@ -59,6 +59,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         [
             "mutation-create-user | mutation createUser | api/router.ts#makeRouter | Client | - | api/router.ts:5",
             "query-users | query users | api/router.ts#makeRouter | Client | - | api/router.ts:6",
+            // One function exported under two method names is two routes.
+            "get-teams | GET /teams | app/teams/route.ts#handle | Client | - | -",
+            "post-teams | POST /teams | app/teams/route.ts#handle | Client | - | -",
             // A private `PUT` is not a route; `export { remove as DELETE }` is.
             "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
@@ -71,12 +74,18 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
+            "save-button-save-change | SaveButton save Change | components/Toolbar.tsx#SaveButton | User | Change | components/Toolbar.tsx:save",
+            "save-button-save-blur | SaveButton save Blur | components/Toolbar.tsx#SaveButton | User | Blur | components/Toolbar.tsx:save",
             "register-after-digest | registerAfter digest | jobs/after.ts#startAfter | Queue | - | jobs/after.ts:digest",
+            "register-after-inline-digest | registerAfter inline-digest | jobs/after.ts#startInline | Queue | - | jobs/after.ts:inline-digest",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
             "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
             "schedule-5 | schedule */5 * * * * | jobs/digest.ts#pollInbox | Scheduler | - | -",
             "register-job-local-run | registerJob local-run | jobs/digest.ts#startLocal | Queue | - | jobs/digest.ts:local-run",
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
+            "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
+            // An anonymous `export default function`.
+            "default-ping-ts | default /ping.ts | pages/api/ping.ts#default | Client | - | -",
         ],
         "{rows:#?}"
     );
@@ -96,6 +105,15 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // The handler is the argument the entry point names (`handler = 2`), not the first function handed.
     let after = &traces["register-after-digest"];
     assert!(after.contains("jobs/after.ts#digest") && !after.contains("jobs/after.ts#before"), "{after}");
+    // So are inline handlers: the first function made in the call is not the job.
+    let inline = &traces["register-after-inline-digest"];
+    assert!(inline.contains("jobs/send.ts#sendDigest") && !inline.contains("jobs/after.ts#before"), "{inline}");
+    // And a receiver the code was handed (`module = "*"`), as discovery matched it.
+    let late = &traces["enqueue-after-late"];
+    assert!(late.contains("jobs/registry.ts#digest") && !late.contains("jobs/registry.ts#before"), "{late}");
+    // Two events with one named handler on one element: each use case runs its own event.
+    let blur = &traces["save-button-save-blur"];
+    assert!(blur.contains("onBlur") && !blur.contains("onChange") && !blur.contains("onClick"), "{blur}");
     // A DOM event's actor is the entry point's own.
     let review = &traces["review-confirm-double-click"];
     assert!(review.contains("actor:Operator") && !review.contains("actor:User"), "{review}");

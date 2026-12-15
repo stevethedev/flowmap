@@ -157,6 +157,14 @@ impl Names<'_, '_> {
 }
 
 impl Places {
+    /// Whether key `k` finds the function made at `line`: its calls are made in one function, and
+    /// of the functions made for a call with that key this is the first, since the walk finds a
+    /// key site at the first and a later one keeps its line (Rule 6.16).
+    fn key_names(&self, line: usize, k: &str) -> bool {
+        self.keys.get(k).is_some_and(|ins| ins.len() == 1)
+            && self.made.iter().find(|(_, (_, key))| key.as_deref() == Some(k)).is_some_and(|(first, _)| *first == line)
+    }
+
     /// Whether a JSX attribute in function `inside` is given a function named `name`.
     fn jsx_in(&self, inside: &str, name: &str) -> bool {
         self.jsx.contains(&(inside.to_owned(), name.to_owned()))
@@ -324,7 +332,7 @@ impl Lookup<'_, '_> {
         let p = self.places.get(sf);
         if let Ok(line) = at.parse::<usize>() {
             match p.and_then(|p| p.made.get(&line)) {
-                Some((_, Some(k))) if p.and_then(|p| p.keys.get(k)).is_some_and(|ins| ins.len() == 1) => {
+                Some((_, Some(k))) if p.is_some_and(|p| p.key_names(line, k)) => {
                     h.key_site = Some(format!("{srel}:{k}"));
                 }
                 Some(_) => {}
@@ -384,7 +392,7 @@ impl Lookup<'_, '_> {
             .iter()
             .filter(|(_, (inside, _))| inside.as_deref() == Some(name))
             .map(|(line, (_, key))| match key {
-                Some(k) if p.keys.get(k).is_some_and(|ins| ins.len() == 1) => format!("{rel}:{k}"),
+                Some(k) if p.key_names(*line, k) => format!("{rel}:{k}"),
                 _ => format!("{rel}:{line}"),
             })
             .collect();
