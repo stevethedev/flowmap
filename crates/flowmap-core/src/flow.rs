@@ -2250,8 +2250,9 @@ impl<'a> Run<'_, 'a> {
             Some(imp) if (imp.name == "*" || imp.name == "default") && imp.file.is_none() => {
                 path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join(".")))
             }
-            // `http.fetch(v)`, `import { client as http } from "sdk"`: the export's own name.
-            Some(imp) if imp.file.is_none() => {
+            // `http.fetch(v)`, `import { client as http } from "sdk"`: the export's own name. A
+            // relative import that does not resolve is not a package.
+            Some(imp) if imp.file.is_none() && !imp.module.starts_with(['.', '/']) => {
                 path.split_first().map(|(_, rest)| (imp.module.clone(), format!("{}.{}", imp.name, rest.join("."))))
             }
             Some(_) => None,
