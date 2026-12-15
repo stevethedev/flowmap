@@ -223,7 +223,7 @@ npm run changeset                                # a changelog note for a change
    `Run::idents` and forgotten, with everything worked out from it, when its deps change). Reuse maps updates and
    deliveries onto this call's arguments (`replay`, `remap`), gives again what the walk journalled below the call
    for its data (`Effect`, `Run::journal` while `recording`; lines by `summary::Line`, once per line), and remaps
-   returned closures; the key holds the function's definition and which arguments are one datum (`summary::aliases`;
+   returned closures; the key holds the function's definition and which arguments are one datum, in the order they were made (`summary::aliases`; exchanges/reused-arg-order,
    fixtures mutation/replayed-effects, mutation/nested-replays, stores/reused-constructor, identity/reused-closures,
    identity/aliased-arguments); arguments pair by their idents as each call began (`Summary::idents`, `summary::Began`; no
    partner, no reuse), what the walk made gains each reuse's inputs where they would be labelled apart (`Summary::inputs`, `Run::apart`), and walks that make or are given
@@ -235,7 +235,7 @@ npm run changeset                                # a changelog note for a change
    context and class (mutation/reused-context); what the walk made is one datum for every such path,
    so twins made alike are no longer numbered apart (fixtures identity/made-alike, mutation/reused-summaries;
    hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
-   handlers are not reused, nor are walks where their depth below the call no longer fits (`summary::Reach`; limits/reused-depth), or whose returned made data (closures' captures and nested reuses' results too, `made_carried`) have since learned a sink's type, class or context (`Summary::made`, `made_state`; actors/reused-made-learned, reused-made-class, reused-made-captured, reused-made-nested); props reads count as store reads (react/reused-props), and a box changing or adding to data it created is an effect (`Effect::Deps`; mutation/reused-closure-deps, reused-accumulator); ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
+   handlers are not reused, nor are walks where their depth below the call no longer fits (`summary::Reach`; limits/reused-depth), or whose returned made data (closures' captures and nested reuses' results too, `made_carried`) have since learned a sink's type, class or context (`Summary::made`, `made_state`; actors/reused-made-learned, reused-made-class, reused-made-captured, reused-made-nested, reused-made-members, reused-made-parts); props reads count as store reads (react/reused-props), and a box changing or adding to data it created is an effect (`Effect::Deps`; mutation/reused-closure-deps, reused-accumulator); ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
    (`Summary::entered`, `Run::entered`; exchanges/reused-cycles) or while a store it read dispatches otherwise
    (`Summary::reads`, with the queue key it holds, `store_state`; actors/reused-store-types), while a store a sink named a queue by
    names another (`Summary::queues`; system/queue-held, system/queue-returned), or while a part it reached of its data, parameter
@@ -247,7 +247,7 @@ npm run changeset                                # a changelog note for a change
    (`is_node_module`, actors/node-default-imports). Copying what a
    reused walk made per path was tried and is the exponential again. `FileSystem` and `Terminal` actors in the
    built-in catalog (Rule 6.8, fixture actors/node-cli). Effects, lines and inputs are kept once
-   each (`summary::Table`; journals and summaries hold numbers). About 60 s and 7.4 GB.
+   each (`summary::Table`; journals and summaries hold numbers). About 60 s and 8.6 GB.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

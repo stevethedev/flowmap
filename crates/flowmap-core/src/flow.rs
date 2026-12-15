@@ -1200,14 +1200,32 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// How calls on `d`, which a reused walk made, would dispatch differently were it made
-    /// anew: its class, the workspace class a written type names (Rule 1.15), 2D context, and a
-    /// learned type that is a way back to an actor (a sink's, Rule 6.12). Other named types are
-    /// not checked: a catalog type that is no sink's still reaches its actor, but checking every
-    /// named type costs a third more on `hedge build`.
+    /// anew: its class, the workspace class a written type names (Rule 1.15), 2D context, and the
+    /// learned types, its members' included, that are a way back to an actor (a sink's, Rule
+    /// 6.12). Other named types are not checked: a catalog type that is no sink's still reaches
+    /// its actor, but checking every named type costs a third more on `hedge build`.
     fn made_state(&self, d: D) -> u64 {
         let datum = self.data.at(d);
-        let named = datum.ty.named.as_ref().filter(|(m, t)| self.ws.catalog.sink_type(m, t));
-        summary::hash_of(&(named, &datum.ty.class, &datum.class, datum.context))
+        summary::hash_of(&(self.sink_types(&datum.ty), &datum.ty.class, &datum.class, datum.context))
+    }
+
+    /// The types in `ty` that are a way back to an actor (Rule 6.12), its members' included, each
+    /// with the members that lead to it: a part read by one of them is a sink's.
+    fn sink_types<'t>(&self, ty: &'t Ty) -> Vec<(Vec<&'t str>, &'t (String, String))> {
+        let mut out = Vec::new();
+        let mut todo = vec![(Vec::new(), ty)];
+        while let Some((path, t)) = todo.pop() {
+            if let Some(named) = t.named.as_ref().filter(|(m, n)| self.ws.catalog.sink_type(m, n)) {
+                out.push((path.clone(), named));
+            }
+            for (k, m) in &t.members {
+                let mut p = path.clone();
+                p.push(k.as_str());
+                todo.push((p, m));
+            }
+        }
+        out.sort();
+        out
     }
 
     /// What a walk that read store `d` depended on: how calls on it dispatch, and the key the

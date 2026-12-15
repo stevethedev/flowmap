@@ -239,19 +239,18 @@ pub(super) struct Key {
     pub(super) aliases: Vec<u32>,
 }
 
-/// Which of `vals`' data are one datum, the values functions among them close over too: for
-/// each datum, in order, where it first appears. `f(a, a)` is `[0, 0]` and `f(b, c)` is
-/// `[0, 1]`, so a walk of one is not reused for the other: its data would pair with two data
-/// at once.
+/// Which of `vals`' data are one datum, the values functions among them close over too, and
+/// in what order they were made: for each datum, in order, its rank among them by number.
+/// `f(a, a)` is `[0, 0]` and `f(b, c)` is `[0, 1]`, so a walk of one is not reused for the
+/// other: its data would pair with two data at once. `f(c, b)` is `[1, 0]`: a union the walk
+/// forms of them lists b first, and the first datum with a class picks a method (Rule 1.15).
 pub(super) fn aliases(data: &[D]) -> Vec<u32> {
-    let mut first: HashMap<D, u32> = HashMap::new();
-    let mut out = Vec::new();
-    for &d in data {
-        #[expect(clippy::cast_possible_truncation, reason = "a call is given far fewer than 2^32 data")]
-        let next = first.len() as u32;
-        out.push(*first.entry(d).or_insert(next));
-    }
-    out
+    let mut sorted = data.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    // Every datum is in `sorted`: either result is its rank.
+    #[expect(clippy::cast_possible_truncation, reason = "a call is given far fewer than 2^32 data")]
+    data.iter().map(|d| sorted.binary_search(d).unwrap_or_else(|at| at) as u32).collect()
 }
 
 /// The data of `vals`, in order, each followed by the data it is a part of, those of the
@@ -525,6 +524,15 @@ mod tests {
         assert_eq!(aliases(&[2, 3]), vec![0, 1]);
         let (same, apart) = (aliases(&[1, 1]), aliases(&[2, 3]));
         assert_ne!(key((0, 40), same).digest(), key((0, 40), apart).digest());
+    }
+
+    #[test]
+    fn aliases_keep_the_order_of_data_across_arguments() {
+        // A union formed inside the walk lists its data by number: `(a1, b1)` and `(a2, b2)` with
+        // b2 made before a2 put them in other orders.
+        assert_eq!(aliases(&[2, 5]), vec![0, 1]);
+        assert_eq!(aliases(&[5, 2]), vec![1, 0]);
+        assert_eq!(aliases(&[5, 2, 5]), vec![1, 0, 1]);
     }
 
     #[test]
