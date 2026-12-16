@@ -30,7 +30,7 @@ export interface Teaching {
   readonly save: (toml: string) => Promise<Saved | string>;
 }
 
-/** A save that went through; `current` is false when another call or nothing is taught by the time it did. */
+/** A save that went through; `current` is false when teaching stopped or moved to another call before it did. */
 export interface Saved {
   readonly current: boolean;
 }
@@ -80,16 +80,20 @@ export function useTeaching(
   // A preview being drawn, and the diagram it covers: Back pressed meanwhile puts that back once it is drawn.
   // Whatever else lets it go (an update, another use case) has drawn the diagram already.
   const drawing = useRef<{ drawn: Promise<void>; before: { view: View; open: readonly string[] } } | null>(null);
-  // Bumped whenever the call taught is let go or replaced by another: a save that lands after leaves it alone.
+  // Bumped whenever the call taught is stopped or replaced by another: a save that lands after leaves it alone.
+  // An update that takes the call away does not bump it, since a save's own re-analysis does that.
   const session = useRef(0);
 
-  const forget = useCallback((): void => {
+  const letGo = useCallback((): void => {
     request.current += 1;
-    session.current += 1;
     drawing.current = null;
     setTeaching(null);
     setShown(null);
   }, []);
+  const forget = useCallback((): void => {
+    session.current += 1;
+    letGo();
+  }, [letGo]);
 
   useEffect(forget, [scope, forget]);
 
@@ -116,7 +120,7 @@ export function useTeaching(
         if (!t) return;
         const fresh = u.find((c) => sameCall(c, t));
         if (fresh) setTeaching(fresh);
-        else forget();
+        else letGo();
       },
       () => {
         if (live) setUnknown(null);
@@ -125,7 +129,7 @@ export function useTeaching(
     return (): void => {
       live = false;
     };
-  }, [api, view, enabled, forget]);
+  }, [api, view, enabled, letGo]);
 
   const back = useCallback(async (): Promise<void> => {
     // A preview still pending is let go too: it would show what Back took away.

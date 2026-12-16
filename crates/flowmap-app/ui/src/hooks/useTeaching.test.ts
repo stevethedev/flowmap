@@ -530,6 +530,36 @@ describe("useTeaching", () => {
     expect(show).not.toHaveBeenCalled();
   });
 
+  it("still counts a save as current when its own update took the call away first", async () => {
+    let finish: (redrawn: boolean) => void = () => {};
+    const a = api({
+      saveEntry: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      ),
+    });
+    const { hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let saved: Promise<{ current: boolean } | string> = Promise.resolve("");
+    act(() => {
+      saved = hook.result.current.save("[[ignore]]");
+    });
+    // The save's re-analysis lands before the save does: the call is covered now, so it is gone.
+    vi.mocked(a.unknownCalls).mockResolvedValue([]);
+    hook.rerender({ v: view({ boxes: [box("f")] }), scope: "case-a" });
+    await waitFor(() => {
+      expect(hook.result.current.teaching).toBeNull();
+    });
+    await act(async () => {
+      finish(true);
+      expect(await saved).toEqual({ current: true });
+    });
+  });
+
   it("gives back why a preview or a save failed", async () => {
     const a = api({
       previewEntry: vi.fn(() => Promise.reject(new Error("write exactly one entry, not 0"))),
