@@ -6,8 +6,10 @@ import type { CatalogRow, Key, Preview, UnknownCall, View } from "../types";
 export interface TeachApi {
   readonly unknownCalls: () => Promise<UnknownCall[]>;
   readonly previewEntry: (toml: string, site: string, origin: Key, open: readonly string[]) => Promise<Preview>;
-  readonly saveEntry: (toml: string, site: string) => Promise<null>;
-  readonly replaceEntry: (kind: string, index: number, expect: Key, toml: string, site: string) => Promise<null>;
+  /** Whether the re-run it starts stored a fresh analysis, whose update redraws the diagram. */
+  readonly saveEntry: (toml: string, site: string) => Promise<boolean>;
+  /** As `saveEntry`, for an entry put in place of one the project has. */
+  readonly replaceEntry: (kind: string, index: number, expect: Key, toml: string, site: string) => Promise<boolean>;
 }
 
 export interface Teaching {
@@ -39,7 +41,8 @@ const WITHOUT = { short: "without the entry", title: "The diagram before this en
 /**
  * Teaching Flowmap a call (design: Teaching Flowmap): the preview takes the canvas, marked
  * as Compare marks a commit, and Back puts the diagram back. A save re-runs the analysis,
- * whose update redraws, so the preview is simply let go.
+ * whose update redraws, so the preview is simply let go; when that run drew nothing, the
+ * diagram is put back here. Leaving the Teach panel stops teaching and puts it back too.
  */
 export function useTeaching(
   api: TeachApi,
@@ -49,6 +52,7 @@ export function useTeaching(
     show,
     enabled,
     scope,
+    visible,
   }: {
     view: View | null;
     open: readonly string[];
@@ -56,6 +60,8 @@ export function useTeaching(
     enabled: boolean;
     /** The use case on screen: another one lets go of the call and its preview. */
     scope: string;
+    /** Whether the Teach panel is on screen: without it there is no Save or Back, so teaching stops. */
+    visible: boolean;
   },
 ): Teaching {
   const [unknown, setUnknown] = useState<readonly UnknownCall[] | null>(null);
@@ -160,19 +166,18 @@ export function useTeaching(
     async (toml: string): Promise<string | null> => {
       if (!teaching) return "Pick a call to teach first.";
       try {
-        if (editing) {
-          const expect = { module: editing.module, function: editing.function };
-          await api.replaceEntry(editing.kind, editing.index, expect, toml, teaching.site);
-        } else {
-          await api.saveEntry(toml, teaching.site);
-        }
+        const redrawn = editing
+          ? await api.replaceEntry(editing.kind, editing.index, { module: editing.module, function: editing.function }, toml, teaching.site)
+          : await api.saveEntry(toml, teaching.site);
+        const s = latest.current.shown;
         forget();
+        if (!redrawn && s) await show(s.before.view, s.before.open);
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [api, teaching, editing, forget],
+    [api, teaching, editing, forget, show],
   );
 
   const drop = useCallback((): void => {
@@ -192,6 +197,12 @@ export function useTeaching(
     setEditing(null);
     await back();
   }, [back]);
+
+  // The panel went away (another panel, or the side panel hidden): its draft and its Back go too.
+  const taught = teaching !== null;
+  useEffect(() => {
+    if (!visible && taught) void stop();
+  }, [visible, taught, stop]);
 
   return { unknown, teaching, editing, start, stop, reset: forget, previewing, since: shown?.since ?? null, preview, back, drop, save };
 }

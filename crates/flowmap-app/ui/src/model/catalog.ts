@@ -16,6 +16,17 @@ export function useLabel(u: CatalogUse, complete: boolean): string {
   return `${plural(u.calls, "call", "calls")} · ${plural(u.use_cases, "use case", "use cases")}`;
 }
 
+/**
+ * What an entry is called: its function, or for a mutator (no module or function) the
+ * methods its TOML lists, so two mutators read apart.
+ */
+export function entryName(row: CatalogRow): string {
+  if (row.function !== "") return row.function;
+  const list = /methods\s*=\s*\[([^\]]*)\]/.exec(row.text)?.[1] ?? "";
+  const methods = [...list.matchAll(/(["'])(.*?)\1/g)].map((m) => m[2]);
+  return methods.length > 0 ? `${row.kind} ${methods.join(", ")}` : row.kind;
+}
+
 export type CatalogFilter = "all" | "stale" | "dismissed";
 
 export interface PackageGroup {
