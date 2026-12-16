@@ -159,8 +159,9 @@ function Workspace(): React.JSX.Element {
       const n = ++runs.current;
       // Now, not at the next render: a system view already on its way must see it was left.
       shown.current = { ...shown.current, useCase: id };
-      // Another use case takes the canvas: a try on it goes (a redraw's mark keeps its boxes).
-      if (dropTry() !== null) leftover.current ??= { open: null };
+      // Another use case takes the canvas: a try on it goes. The boxes a redraw kept were the old
+      // use case's; this run's analysis opens its own.
+      if (dropTry() !== null) leftover.current = { open: null };
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
