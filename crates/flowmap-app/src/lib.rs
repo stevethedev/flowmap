@@ -819,16 +819,16 @@ struct Ranked {
     total: usize,
 }
 
-fn places(a: &Analysis, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
+fn places(model: &Model, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
     match target {
-        CodeTarget::Box { id } => a.model.code_of(id).into_iter().collect(),
+        CodeTarget::Box { id } => model.code_of(id).into_iter().collect(),
         CodeTarget::Line { asker, answerer } => {
             let set: BTreeSet<String> = open.into_iter().collect();
             let fold = |b: &str| Tree::fold(b, &set);
-            let mut v = a.model.calls_between(&fold, asker, answerer);
+            let mut v = model.calls_between(&fold, asker, answerer);
             // A line from an actor to the entry: the entry where it is written.
             if v.is_empty() && asker.starts_with("actor:") {
-                v.extend(a.model.code_of(answerer));
+                v.extend(model.code_of(answerer));
             }
             v
         }

@@ -52,6 +52,8 @@ export function useTrying(
   // The number of the last try started, and of the last Back or drop.
   const lastStart = useRef(0);
   const lastStop = useRef(0);
+  // The try being started, until it is shown or given up: no box opens in the one before meanwhile.
+  const starting = useRef<number | null>(null);
   // The last let-go sent to the backend: a try waits for it, or it would let the new try go.
   const stopping = useRef<Promise<unknown> | null>(null);
   const stop = useCallback((): Promise<null> => {
@@ -71,6 +73,7 @@ export function useTrying(
     async (id: string): Promise<string | null> => {
       const n = ++seq.current;
       lastStart.current = n;
+      starting.current = n;
       const current = (): boolean => n === seq.current;
       // Let go after it was asked for, with no try since: the backend's copy goes too.
       const superseded = (): null => {
@@ -96,6 +99,8 @@ export function useTrying(
         return null;
       } catch (e) {
         return current() ? String(e) : null;
+      } finally {
+        if (starting.current === n) starting.current = null;
       }
     },
     [api, show, stop],
@@ -104,8 +109,8 @@ export function useTrying(
   const toggle = useCallback(
     async (id: string, opening: boolean): Promise<void> => {
       const { open: o, tried: t } = latest.current;
-      // Nothing tried, or Back on its way: no box opens in the try.
-      if (t === null || lastStop.current > lastStart.current) return;
+      // Nothing tried, Back on its way, or a newer try coming: no box opens in the try.
+      if (t === null || lastStop.current > lastStart.current || starting.current !== null) return;
       const n = ++seq.current;
       const current = (): boolean => n === seq.current;
       const s = await api.trySuggestion(t, o, { id, opening });
@@ -125,10 +130,11 @@ export function useTrying(
     } catch {
       // The tried copy is throwaway: the diagram goes back whether or not the backend let it go.
     }
-    // A try started meanwhile takes the canvas, and keeps the diagram from before for its own Back.
-    if (lastStart.current > n) return;
-    const b = before.current;
     const current = (): boolean => n === seq.current;
+    // A try started meanwhile takes the canvas, and keeps the diagram from before for its own Back;
+    // a drop meanwhile gave the canvas to something else, which must not be cleared.
+    if (!current()) return;
+    const b = before.current;
     // Still tried until the diagram from before is back, so the try on screen is never saved.
     try {
       if (b) await show(b.view, b.open, current);
