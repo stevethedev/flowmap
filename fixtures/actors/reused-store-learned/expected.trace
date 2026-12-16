@@ -1,0 +1,13 @@
+actor Client : entry main.ts#main
+exchange actor:Client -> main.ts#main : {seed} -> {second}
+exchange main.ts#main -> main.ts#mk : {seed} -> {second}
+exchange main.ts#main -> main.ts#w1 : {first} -> ∅
+exchange main.ts#main -> main.ts#w1 : {second} -> {second}
+exchange main.ts#w1 -> main.ts#w2 : {first, second} -> {second}
+exchange main.ts#w2 -> main.ts#w3 : {first, second} -> {second}
+exchange main.ts#w3 -> main.ts#w4 : {first, second} -> {second}
+exchange main.ts#w4 -> main.ts#send : {first, second} -> {second}
+annotate main.ts#mk : creates {second} from {seed}
+annotate main.ts#send : delivers {second}
+name first : main.ts#main=first main.ts#send=x main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name second : main.ts#main=second main.ts#send=x main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x

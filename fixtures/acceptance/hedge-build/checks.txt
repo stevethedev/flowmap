@@ -1,0 +1,32 @@
+# Acceptance checks for Hedge's "hedge build" (spec: Acceptance: hedge build).
+# Corpus: hedge at commit 8ebde9f, from the repository root. Tier 1; nothing to install.
+# Check kinds as in ../excalidraw-export-png/checks.txt. The test also fails when the
+# analysis takes longer than FLOWMAP_HEDGE_SECONDS (default 60): a compiler's call graph is
+# where walking once per call path grows exponentially (Rule 5.1).
+
+[tier1]
+line actor User : entry toolchain/cli/src/command/build.ts#build
+line actor FileSystem : answers readFile
+line actor FileSystem : receives writeFile
+line actor Terminal : receives stdout.write
+line actor Terminal : receives stderr.write
+# 1. The user names the file; the file system answers with its source.
+edge actor:User -> toolchain/cli/src/command/build.ts#build
+line exchange toolchain/cli/src/command/build.ts#build -> actor:FileSystem : {"utf8", file} -> {source}
+# 2. The compiler's stages, in the driver's order.
+edge toolchain/cli/src/command/build.ts#build -> toolchain/compiler/src/driver.ts#compile
+edge toolchain/compiler/src/driver.ts#compile -> toolchain/compiler/src/prelude.ts#assembleProgram
+edge toolchain/compiler/src/prelude.ts#assembleProgram -> toolchain/compiler/src/lexer/lexer.ts#tokenize
+edge toolchain/compiler/src/prelude.ts#assembleProgram -> toolchain/compiler/src/parser/parser.ts#parse
+edge toolchain/compiler/src/driver.ts#compile -> toolchain/compiler/src/semantics/analyzer.ts#analyze
+edge toolchain/compiler/src/driver.ts#compile -> toolchain/compiler/src/ownership/borrowck.ts#checkBorrows
+edge toolchain/compiler/src/driver.ts#compile -> toolchain/compiler/src/ownership/move-check.ts#analyzeOwnership
+edge toolchain/compiler/src/driver.ts#compile -> toolchain/compiler/src/optimization/optimizer.ts#optimize
+edge toolchain/compiler/src/driver.ts#compile -> toolchain/compiler/src/jsim/jsim.ts#toJsim
+edge toolchain/compiler/src/driver.ts#compile -> toolchain/compiler/src/codegen/generator.ts#generate
+# 3. The JavaScript and the declarations go to the file system, diagnostics to the terminal.
+starts exchange toolchain/cli/src/command/build.ts#build -> actor:FileSystem : {"utf8", _, result
+edge toolchain/cli/src/command/build.ts#build -> toolchain/cli/src/util/render.ts#renderDiagnostics
+starts exchange toolchain/cli/src/command/build.ts#build -> actor:Terminal : {_} -> ∅ when result.diagnostics.length > 0
+# Functions handed in as parameters (Tier 1 does not know which), and what they leave unbalanced.
+gaps-only unresolved-call toolchain/compiler/src/jsim/jsim.ts:2960, unresolved-call toolchain/compiler/src/jsim/jsim.ts:492, unresolved-call toolchain/compiler/src/jsim/jsim.ts:3600, unresolved-call toolchain/compiler/src/parser/item.ts:2005, unresolved-call toolchain/compiler/src/semantics/analyzer.ts:786, unresolved-call toolchain/compiler/src/semantics/analyzer.ts:905, unbalanced toolchain/compiler/src/jsim/jsim.ts#jsimIfLetStatement, unbalanced toolchain/compiler/src/jsim/jsim.ts#lowerDestructuringLetStatement, unbalanced toolchain/compiler/src/semantics/analyzer.ts#resolveBoundNames, unbalanced toolchain/compiler/src/semantics/analyzer.ts#validateTraitBoundNames
