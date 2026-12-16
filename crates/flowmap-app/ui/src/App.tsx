@@ -159,8 +159,8 @@ function Workspace(): React.JSX.Element {
       const n = ++runs.current;
       // Now, not at the next render: a system view already on its way must see it was left.
       shown.current = { ...shown.current, useCase: id };
-      // Another use case takes the canvas: a try on it goes.
-      if (dropTry() !== null) leftover.current = { open: null };
+      // Another use case takes the canvas: a try on it goes (a redraw's mark keeps its boxes).
+      if (dropTry() !== null) leftover.current ??= { open: null };
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -317,7 +317,9 @@ function Workspace(): React.JSX.Element {
         // What the save changed pulses, then fades (design: Live updates).
         if (before) pulse(changes(before, s.view));
         const t = latest.current.trace;
-        setTrace(t ? { datum: t.datum, path: await backend.datumPath(s.open, t.datum) } : null);
+        const path = t ? await backend.datumPath(s.open, t.datum) : null;
+        if (!current()) return;
+        setTrace(t && path ? { datum: t.datum, path } : null);
         say(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
       } catch (e) {
         if (!current()) return;
