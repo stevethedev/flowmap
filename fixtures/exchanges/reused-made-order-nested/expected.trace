@@ -1,0 +1,14 @@
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {flag, s} -> {first, second}
+exchange main.ts#A.run -> main.ts#aOnly : {s} -> {first, second}
+exchange main.ts#either -> main.ts#A.run : {s} -> {first, second}
+exchange main.ts#h -> main.ts#either : {a0, a2, flag, s} -> {second}
+exchange main.ts#main -> main.ts#either : {a1, flag, s} -> {first}
+exchange main.ts#main -> main.ts#h : {a0, flag, s} -> {second}
+exchange main.ts#main -> main.ts#h : {a2, flag, s} -> {second}
+annotate main.ts#aOnly : creates {first} from {s}
+annotate main.ts#aOnly : creates {second} from {s}
+name a0 : main.ts#c1=x main.ts#c2=x main.ts#c3=x main.ts#choose=x main.ts#either=x main.ts#h=x main.ts#main=a0
+name a1 : main.ts#c1=x main.ts#c2=x main.ts#c3=x main.ts#choose=x main.ts#either=x main.ts#main=a1
+name a2 : main.ts#c1=x main.ts#c2=x main.ts#c3=x main.ts#choose=x main.ts#either=x main.ts#h=x main.ts#main=a2
+name flag : main.ts#c1=f main.ts#c2=f main.ts#c3=f main.ts#choose=f main.ts#either=f main.ts#h=f main.ts#main=flag

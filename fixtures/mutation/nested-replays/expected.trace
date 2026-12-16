@@ -1,0 +1,24 @@
+actor FileSystem : receives writeFile
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {seed} -> ∅
+exchange main.ts#main -> main.ts#make : {seed} -> {a}
+exchange main.ts#main -> main.ts#make : {seed} -> {b}
+exchange main.ts#main -> main.ts#v1 : {a} -> ∅
+exchange main.ts#main -> main.ts#w1 : {a} -> ∅
+exchange main.ts#main -> main.ts#w1 : {b} -> ∅
+exchange main.ts#relay -> main.ts#v1 : {a, b} -> ∅
+exchange main.ts#save -> actor:FileSystem : {"out", "utf8", a} -> ∅
+exchange main.ts#save -> actor:FileSystem : {"out", "utf8", b} -> ∅
+exchange main.ts#v1 -> main.ts#v2 : {a, b} -> ∅
+exchange main.ts#v2 -> main.ts#v3 : {a, b} -> ∅
+exchange main.ts#v3 -> main.ts#v4 : {a, b} -> ∅
+exchange main.ts#v4 -> main.ts#save : {a, b} -> ∅
+exchange main.ts#w1 -> main.ts#w2 : {a, b} -> ∅
+exchange main.ts#w2 -> main.ts#w3 : {a, b} -> ∅
+exchange main.ts#w3 -> main.ts#w4 : {a, b} -> ∅
+exchange main.ts#w4 -> main.ts#relay : {a, b} -> ∅
+annotate main.ts#make : creates {a} from {seed}
+annotate main.ts#make : creates {b} from {seed}
+annotate main.ts#save : delivers {a, b}
+name a : main.ts#main=a main.ts#relay=doc main.ts#save=doc main.ts#v1=x main.ts#v2=x main.ts#v3=x main.ts#v4=x main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name b : main.ts#main=b main.ts#relay=doc main.ts#save=doc main.ts#v1=x main.ts#v2=x main.ts#v3=x main.ts#v4=x main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x

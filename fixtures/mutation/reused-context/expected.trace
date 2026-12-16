@@ -1,0 +1,10 @@
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {n, seed} -> {c1, c2}
+exchange main.ts#main -> main.ts#make : {seed} -> {c1}
+exchange main.ts#main -> main.ts#make : {seed} -> {c2}
+annotate main.ts#main : updates {c1} from {n}
+annotate main.ts#main : updates {c2} from {n}
+annotate main.ts#make : creates {c1} from {seed}
+annotate main.ts#make : creates {c2} from {seed}
+name c1 : main.ts#ctxOf=c main.ts#main=c1 main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name c2 : main.ts#ctxOf=c main.ts#main=c2 main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
