@@ -269,13 +269,14 @@ mod tests {
     }
 
     #[test]
-    fn a_taught_entry_point_covers_the_call_it_names_and_changes_nothing_else_here() {
+    fn a_taught_entry_point_does_not_cover_a_call_handed_no_function_and_changes_nothing_here() {
         let teach =
             Teach::EntryPoint { module: "lodash-es".into(), function: "kebabCase".into(), handler: 0, title: None, actor: "Queue".into() };
         let origin = key("lodash-es", "kebabCase");
+        // `kebabCase(job.title)` is handed text, not a function: it registers nothing, so it stays unknown.
         let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:23", &origin)).unwrap();
-        assert!(p.covers_origin);
-        assert_eq!(p.matched_here, 1);
+        assert!(!p.covers_origin);
+        assert_eq!(p.matched_here, 0);
         assert_eq!(p.gaps_before, p.gaps_after);
     }
 

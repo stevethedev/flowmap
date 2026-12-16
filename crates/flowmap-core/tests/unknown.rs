@@ -92,7 +92,7 @@ fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
 }
 
 #[test]
-fn a_call_an_entry_point_names_is_known_not_listed() {
+fn a_call_an_entry_point_names_handed_no_function_is_still_listed() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
     let entry = Entry::load(&dir.join("use-case.json")).unwrap();
     let mut opts = Options::new(Tier::One, Level::Function);
@@ -100,8 +100,26 @@ fn a_call_an_entry_point_names_is_known_not_listed() {
     opts.catalog = Catalog::builtin().with(Catalog::parse(point).unwrap());
     let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let sites: Vec<&str> = model.unknown_calls().iter().map(|u| u.site.as_str()).collect();
-    assert!(!sites.contains(&"stage.ts:23"), "{sites:?}");
+    // `kebabCase(job.title)` is handed no function, so it registers nothing and stays listed.
+    assert!(sites.contains(&"stage.ts:23"), "{sites:?}");
     assert!(sites.contains(&"stage.ts:22"), "{sites:?}");
+}
+
+#[test]
+fn a_call_an_entry_point_names_is_listed_unless_it_is_handed_a_function() {
+    let rows = unknown_in(
+        "pg-query",
+        &[(
+            "src/main.ts",
+            "import { Client } from \"pg\";\n\nexport function run(db: Client, sql: string) {\n  return db.query(sql);\n}\n",
+        )],
+    );
+    assert_eq!(rows, ["pg Client.query"]);
+    let rows = unknown_in(
+        "cron-handed",
+        &[("src/main.ts", "import cron from \"node-cron\";\n\nexport function run() {\n  cron.schedule(\"* * * * *\", () => {});\n}\n")],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
 }
 
 /// The unknown calls of `run` in `src/main.ts` of a project made of `files`, at Tier 1 with the

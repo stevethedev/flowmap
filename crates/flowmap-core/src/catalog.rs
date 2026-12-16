@@ -477,28 +477,74 @@ pub fn prop_matches(pattern: &str, name: &str) -> bool {
 /// (`""` for none); None when it does not match.
 #[must_use]
 pub fn glob(pattern: &str, rel: &str) -> Option<String> {
+    // `*` within one name, matched in one pass: on a miss, the last `*` takes one more byte.
+    // A literal starts on a character's first byte, so a match never splits a character.
     fn name(p: &str, n: &str) -> bool {
-        match p.split_once('*') {
-            None => p == n,
-            Some((head, tail)) => {
-                n.strip_prefix(head).is_some_and(|rest| (0..=rest.len()).any(|i| rest.get(i..).is_some_and(|r| name(tail, r))))
+        let (p, n) = (p.as_bytes(), n.as_bytes());
+        let (mut pi, mut ni) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while ni < n.len() {
+            match p.get(pi) {
+                Some(b'*') => {
+                    star = Some((pi, ni));
+                    pi += 1;
+                }
+                Some(c) if n.get(ni) == Some(c) => {
+                    pi += 1;
+                    ni += 1;
+                }
+                _ => {
+                    let Some((sp, sn)) = star else { return false };
+                    star = Some((sp, sn + 1));
+                    pi = sp + 1;
+                    ni = sn + 1;
+                }
             }
         }
-    }
-    // What matched, and what the last `**` stood for (`""` until one has).
-    fn go(p: &[&str], r: &[&str], last: &str) -> Option<String> {
-        match (p.split_first(), r.split_first()) {
-            (None, None) => Some(last.to_owned()),
-            (Some((&"**", rest)), _) => {
-                (0..=r.len()).rev().find_map(|k| go(rest, r.get(k..).unwrap_or_default(), &r.get(..k).unwrap_or_default().join("/")))
-            }
-            (Some((pp, prest)), Some((rr, rrest))) if name(pp, rr) => go(prest, rrest, last),
-            _ => None,
-        }
+        p.get(pi..).is_some_and(|rest| rest.iter().all(|c| *c == b'*'))
     }
     let p: Vec<&str> = pattern.split('/').collect();
     let r: Vec<&str> = rel.split('/').collect();
-    go(&p, &r, "")
+    // ok[pi][ri]: whether p[pi..] matches r[ri..], filled from the end.
+    let mut ok = vec![vec![false; r.len() + 1]; p.len() + 1];
+    if let Some(row) = ok.last_mut()
+        && let Some(end) = row.last_mut()
+    {
+        *end = true;
+    }
+    for pi in (0..p.len()).rev() {
+        let next = ok.get(pi + 1).cloned().unwrap_or_default();
+        let Some(row) = ok.get_mut(pi) else { continue };
+        for ri in (0..=r.len()).rev() {
+            let hit = match (p.get(pi), r.get(ri)) {
+                // Stands for no folders, or for this one and more.
+                (Some(&"**"), _) => next.get(ri).copied().unwrap_or(false) || row.get(ri + 1).copied().unwrap_or(false),
+                (Some(pp), Some(rr)) => name(pp, rr) && next.get(ri + 1).copied().unwrap_or(false),
+                _ => false,
+            };
+            if let Some(cell) = row.get_mut(ri) {
+                *cell = hit;
+            }
+        }
+    }
+    let at = |pi: usize, ri: usize| ok.get(pi).and_then(|row| row.get(ri)).copied().unwrap_or(false);
+    if !at(0, 0) {
+        return None;
+    }
+    // Walk the match, each `**` taking the most folders it can, as a search from the longest
+    // would; what the last one stood for is the answer (`""` until one has).
+    let (mut pi, mut ri, mut last) = (0, 0, String::new());
+    while let Some(pp) = p.get(pi) {
+        if *pp == "**" {
+            let k = (ri..=r.len()).rev().find(|k| at(pi + 1, *k))?;
+            last = r.get(ri..k).unwrap_or_default().join("/");
+            ri = k;
+        } else {
+            ri += 1;
+        }
+        pi += 1;
+    }
+    Some(last)
 }
 
 /// Whether a catalog function matches a called one: the same dotted names, where `*`
@@ -558,6 +604,16 @@ mod tests {
         assert_eq!(glob("**/app/**/route.*", "app/users/page.tsx"), None);
         assert_eq!(glob("pages/api/*.ts", "pages/api/users.ts").as_deref(), Some(""));
         assert!(prop_matches("on*", "onClick") && !prop_matches("on*", "one") && !prop_matches("on*", "on"));
+    }
+
+    #[test]
+    fn a_files_pattern_with_many_stars_matches_quickly() {
+        assert_eq!(glob(&("*".repeat(24) + "z"), &("a".repeat(30) + ".ts")), None);
+        assert_eq!(glob(&("*".repeat(24) + "s"), &("a".repeat(30) + ".ts")).as_deref(), Some(""));
+        let pattern = "**/".repeat(20) + "x";
+        assert_eq!(glob(&pattern, &("a/".repeat(20) + "y")), None);
+        assert!(glob(&pattern, &("a/".repeat(20) + "x")).is_some());
+        assert_eq!(glob("**/b/**/x", "a/b/c/b/d/x").as_deref(), Some("d"));
     }
 
     #[test]
