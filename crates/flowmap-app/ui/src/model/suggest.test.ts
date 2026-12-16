@@ -35,6 +35,17 @@ describe("groups", () => {
     expect(g.map((x) => x.name)).toEqual(["@shop/billing", "src"]);
     expect(g[1]?.rows.map((r) => r.id)).toEqual(["orders", "users", "unranked", "health"]);
   });
+
+  it("ranks by actors, then queues, then lines, however large the later counts", () => {
+    const found = [s("big"), s("queued"), s("huge"), s("wide")];
+    const ranks = new Map([
+      ["big", rank(["Client", "Database"], 0, 104)],
+      ["queued", rank(["Client", "Database"], 1, 3)],
+      ["huge", rank(["Client"], 0, 1500)],
+      ["wide", rank(["Client", "Database", "OpenAI"], 0, 4)],
+    ]);
+    expect(groups(found, ranks)[0]?.rows.map((r) => r.id)).toEqual(["wide", "queued", "big", "huge"]);
+  });
 });
 
 describe("rankLabel", () => {

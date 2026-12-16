@@ -15,8 +15,11 @@ export interface Trying {
   readonly toggle: (id: string, opening: boolean) => Promise<void>;
   /** Puts back the diagram from before the first try, or an empty canvas when there was none. */
   readonly back: () => Promise<void>;
-  /** Lets the try go without redrawing: something else has taken the canvas. Whether one was tried. */
-  readonly drop: () => boolean;
+  /**
+   * Lets the try go without redrawing: something else has taken the canvas. Null when nothing was
+   * tried, else the boxes open before the try (none when nothing was shown), for the redraw.
+   */
+  readonly drop: () => readonly string[] | null;
 }
 
 /**
@@ -138,14 +141,15 @@ export function useTrying(
     }
   }, [stop, show, clear]);
 
-  const drop = useCallback((): boolean => {
+  const drop = useCallback((): readonly string[] | null => {
     const n = ++seq.current;
     lastStop.current = n;
+    const kept = before.current;
     before.current = null;
-    if (latest.current.tried === null) return false;
+    if (latest.current.tried === null) return null;
     setTried(null);
     void stop().catch(() => null);
-    return true;
+    return kept?.open ?? [];
   }, [stop]);
 
   return { tried, start, toggle, back, drop };

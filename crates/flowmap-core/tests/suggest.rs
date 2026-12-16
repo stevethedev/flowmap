@@ -59,9 +59,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         [
             "mutation-create-user | mutation createUser | api/router.ts#makeRouter | Client | - | api/router.ts:5",
             "query-users | query users | api/router.ts#makeRouter | Client | - | api/router.ts:6",
-            // One function exported under two method names is two routes.
-            "get-teams | GET /teams | app/teams/route.ts#handle | Client | - | -",
-            "post-teams | POST /teams | app/teams/route.ts#handle | Client | - | -",
+            // One function exported under two method names is one use case, titled by both.
+            "get-post-teams | GET, POST /teams | app/teams/route.ts#handle | Client | - | -",
             // A private `PUT` is not a route; `export { remove as DELETE }` is.
             "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
@@ -74,9 +73,12 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "save-button-save-blur | SaveButton save Blur | components/Toolbar.tsx#SaveButton | User | Blur | components/Toolbar.tsx:save",
             "register-after-digest | registerAfter digest | jobs/after.ts#startAfter | Queue | - | jobs/after.ts:digest",
             "register-after-inline-digest | registerAfter inline-digest | jobs/after.ts#startInline | Queue | - | jobs/after.ts:inline-digest",
+            "register-after-digest-job | registerAfter digest job | jobs/after.ts#startSpaced | Queue | - | jobs/after.ts:25",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
             "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
             "schedule-5 | schedule */5 * * * * | jobs/digest.ts#pollInbox | Scheduler | - | -",
+            // Kept under a name at the top level: still found.
+            "schedule-10 | schedule */10 * * * * | jobs/digest.ts#pollInbox | Scheduler | - | -",
             "register-job-local-run | registerJob local-run | jobs/digest.ts#startLocal | Queue | - | jobs/digest.ts:local-run",
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
@@ -85,6 +87,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         ],
         "{rows:#?}"
     );
+    // A handler the registering function was handed is data, not a function it makes.
+    assert!(found.iter().all(|s| s.id != "register-job-given-run"), "{rows:#?}");
     // Without the team's entry, its wrapper is not a registration.
     let plain = suggest_with(&src, &Catalog::builtin()).unwrap();
     assert!(plain.iter().all(|s| !s.title.starts_with("registerJob")));
@@ -104,6 +108,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // So are inline handlers: the first function made in the call is not the job.
     let inline = &traces["register-after-inline-digest"];
     assert!(inline.contains("jobs/send.ts#sendDigest") && !inline.contains("jobs/after.ts#before"), "{inline}");
+    // A line site is held to the argument the entry point names too, when the call has no key.
+    let spaced = &traces["register-after-digest-job"];
+    assert!(spaced.contains("jobs/send.ts#sendDigest") && !spaced.contains("jobs/after.ts#before"), "{spaced}");
     // And a receiver the code was handed (`module = "*"`), as discovery matched it.
     let late = &traces["enqueue-after-late"];
     assert!(late.contains("jobs/registry.ts#digest") && !late.contains("jobs/registry.ts#before"), "{late}");

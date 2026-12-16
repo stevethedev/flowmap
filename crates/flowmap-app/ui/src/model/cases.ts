@@ -28,3 +28,8 @@ export function systemStatus(view: { readonly boxes: readonly Pick<VisibleBox, "
   const n = view.boxes.filter((b) => b.kind === "usecase").length;
   return `System · ${n} use cases · open one to see its own diagram`;
 }
+
+/** Whether `e` is the error of a run that a newer one replaced: nothing to tell anyone. */
+export function isSuperseded(e: unknown): boolean {
+  return e === "superseded by a newer analysis";
+}

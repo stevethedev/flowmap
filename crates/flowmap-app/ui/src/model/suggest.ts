@@ -14,9 +14,9 @@ export function groupName(s: SuggestedUseCase): string {
 /** A flow this small (a health check) sinks below the rest. */
 const SMALL = 3;
 
-/** Higher reaches more: other actors count most, then queues, then size. */
-function score(r: Rank): number {
-  return (r.actors.length - 1) * 1000 + r.queues * 100 + r.lines;
+/** Below zero when `a` reaches more: more actors first, then more queues, then more lines. */
+function byReach(a: Rank, b: Rank): number {
+  return b.actors.length - a.actors.length || b.queues - a.queues || b.lines - a.lines;
 }
 
 export interface SuggestionGroup {
@@ -44,7 +44,7 @@ export function groups(found: readonly SuggestedUseCase[], ranks: ReadonlyMap<st
           if (t !== 0) return t;
           const ra = ranks.get(a.s.id);
           const rb = ranks.get(b.s.id);
-          const d = ra && rb ? score(rb) - score(ra) : 0;
+          const d = ra && rb ? byReach(ra, rb) : 0;
           return d !== 0 ? d : a.i - b.i;
         })
         .map(({ s }) => s),

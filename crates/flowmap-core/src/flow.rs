@@ -11,7 +11,7 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryOperator,
     BindingPattern, CallExpression, ChainElement, Expression, ForStatementLeft, JSXAttribute, JSXAttributeItem, JSXAttributeName,
     JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span, Statement,
-    TSSignature, TSType, TSTypeAnnotation, TSTypeName, UnaryOperator, VariableDeclaration,
+    TSSignature, TSType, TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, UnaryOperator, VariableDeclaration,
 };
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -471,9 +471,9 @@ struct Run<'w, 'a> {
     cur: Option<(usize, u32)>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
-    /// The keys of the calls being evaluated (`file:KEY`), innermost last, for naming handlers; and where
-    /// the argument a call entry point names as its handler starts, when it names one (Rule 6.15).
-    call_keys: Vec<(Option<String>, Option<u32>)>,
+    /// The keys of the calls being evaluated, innermost last, for naming handlers; the argument
+    /// a call entry point names as its handler, when it names one (Rule 6.15); and the call.
+    call_keys: Vec<(Option<String>, Option<Span>, Span)>,
     /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
     param_types: HashMap<usize, (String, Vec<String>)>,
     /// Results of sink calls, which the use case's actor does not get back.
@@ -1717,18 +1717,25 @@ impl<'a> Run<'_, 'a> {
         // (Rule 6.10).
         // A site names it by line, or by the key of the call it is handed to, which does not
         // move when lines above it change: `enrichment-queue.ts:SUBMIT_ROUTE`.
-        // A call entry point's key names only the argument it says is the handler, so
+        // A call entry point names only the argument it says is the handler, by key or by line, so
         // `registerAfter("x", () => before(), () => job())` names the second function.
-        let by_key =
-            self.call_keys.last().filter(|(_, handler)| handler.is_none_or(|start| start == def.span_start())).and_then(|(k, _)| k.clone());
+        let start = def.span_start();
+        let last = self.call_keys.last();
+        let by_key = last.filter(|(_, handler, _)| handler.is_none_or(|h| h.start == start)).and_then(|(k, ..)| k.clone());
         if let Some(k) = &by_key
             && !self.start_keys.contains_key(k)
         {
             self.start_keys.insert(k.clone(), Some(at));
         }
+        // On a line, any function but another argument of that call: one the handler makes is its own.
+        let by_line = last.is_none_or(|(_, handler, call)| {
+            handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(call.start..call.end).contains(&start))
+        });
         if self.site_handler
-            && let Some(s) =
-                self.site_match(&self.line_of(frame.file, def.span_start())).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
+            && let Some(s) = by_line
+                .then(|| self.site_match(&self.line_of(frame.file, def.span_start())))
+                .flatten()
+                .or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
             && self.handler_sites.insert(s.clone())
         {
             self.handlers.push(Handler { closure: c, prop: String::new(), site: s, named: None });
@@ -1979,33 +1986,7 @@ impl<'a> Run<'_, 'a> {
                 last
             }
             Expression::AssignmentExpression(a) => self.assign(frame, a),
-            // ``client.$executeRaw`UPDATE … ${patch}` ``: a call given the template's values.
-            Expression::TaggedTemplateExpression(t) => {
-                let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
-                if let Some((entry, function)) = self.answering_actor(frame, &t.tag) {
-                    self.hit(frame, "exchange", &entry.module, &entry.function, t.span.start);
-                    return self.ask_actor(frame, &entry.actor, &function, &args, t.span.start);
-                }
-                let receiver = self.receiver_data(frame, &t.tag);
-                // ``sql`INSERT … ${row}` ``, a tag the catalog names a sink: sent out like a call (Rule 6.9).
-                if let Some((sk, function)) = self.sink(frame, &t.tag) {
-                    return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
-                }
-                let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
-                self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start, None);
-                // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
-                let deps = args.iter().flat_map(Val::data).collect();
-                let d = self.fresh(frame, t.span.start, deps);
-                let tag = match &t.tag {
-                    Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
-                    Expression::Identifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                };
-                if let Some(tag) = tag {
-                    self.data.at_mut(d).hint.get_or_insert_with(|| format!("{tag}()"));
-                }
-                Val::one(d)
-            }
+            Expression::TaggedTemplateExpression(t) => self.tagged(frame, t),
             // `res?.setHeader(…)`, `req?.cookies?.uid`: read as the plain call or access.
             Expression::ChainExpression(ch) => match &ch.expression {
                 ChainElement::CallExpression(c) => self.call(frame, c),
@@ -2022,6 +2003,45 @@ impl<'a> Run<'_, 'a> {
             },
             _ => Val::Unknown,
         }
+    }
+
+    /// ``client.$executeRaw`UPDATE … ${patch}` ``: a call given the template's values. Every exchange
+    /// made while it runs was made at the template, as in `call`.
+    fn tagged(&mut self, frame: &mut Frame, t: &'a TaggedTemplateExpression<'a>) -> Val {
+        let was = self.cur.replace((frame.file, t.span.start));
+        let v = self.tagged_here(frame, t);
+        self.cur = was;
+        v
+    }
+
+    fn tagged_here(&mut self, frame: &mut Frame, t: &'a TaggedTemplateExpression<'a>) -> Val {
+        let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
+        if let Some((entry, function)) = self.answering_actor(frame, &t.tag) {
+            self.hit(frame, "exchange", &entry.module, &entry.function, t.span.start);
+            return self.ask_actor(frame, &entry.actor, &function, &args, t.span.start);
+        }
+        let receiver = self.receiver_data(frame, &t.tag);
+        // ``sql`INSERT … ${row}` ``, a tag the catalog names a sink: sent out like a call (Rule 6.9).
+        if let Some((sk, function)) = self.sink(frame, &t.tag) {
+            // The value a sink's `target_arg` picks names where it goes (Rule 6.14).
+            self.sink_target = sk.target_arg.map(|i| self.expr_name(frame, t.quasi.expressions.get(i)));
+            self.hit(frame, "sink", &sk.module, &sk.function, t.span.start);
+            return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
+        }
+        let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
+        self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start, None);
+        // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
+        let deps = args.iter().flat_map(Val::data).collect();
+        let d = self.fresh(frame, t.span.start, deps);
+        let tag = match &t.tag {
+            Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            self.data.at_mut(d).hint.get_or_insert_with(|| format!("{tag}()"));
+        }
+        Val::one(d)
     }
 
     fn assign(&mut self, frame: &mut Frame, a: &'a AssignmentExpression<'a>) -> Val {
@@ -2415,8 +2435,12 @@ impl<'a> Run<'_, 'a> {
     /// What an argument names, for a sink's target: a string as written, or the name it was
     /// read by (`QueueName.SocialIngestionFilter`, or a parameter given it) (Rule 6.14).
     fn arg_name(&self, frame: &Frame, args: &[Argument<'_>], i: Option<usize>) -> Option<String> {
-        let e = args.get(i?)?.as_expression()?;
-        match e.without_parentheses() {
+        self.expr_name(frame, args.get(i?).and_then(Argument::as_expression))
+    }
+
+    /// What an expression names, for a sink's target: a string as written, or the name it was read by.
+    fn expr_name(&self, frame: &Frame, e: Option<&Expression<'_>>) -> Option<String> {
+        match e?.without_parentheses() {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
             other => self.path_of(frame, other),
         }
@@ -2426,7 +2450,7 @@ impl<'a> Run<'_, 'a> {
     /// dismisses it. Globals, workspace modules and methods of the code's own values are not
     /// listed (design: Teaching Flowmap).
     /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
-    /// `call` is the call and what it is handed, for the functions a use case could start from; a tagged template has none.
+    /// `call` is the call and what it is handed, for the functions a use case could start from and the one an entry point registers; a tagged template has none.
     fn note_unknown(
         &mut self,
         frame: &Frame,
@@ -2460,9 +2484,21 @@ impl<'a> Run<'_, 'a> {
             return;
         }
         // A call that registers a use case's start is known: Find use cases lists what it
-        // registers (Rule 6.15).
+        // registers (Rule 6.15). Only when it is handed a function where the entry point says:
+        // `db.query(sql)` matches tRPC's `*.query` but registers nothing.
         let path: Vec<&str> = function.split('.').collect();
-        if self.ws.catalog.entry_point.iter().any(|p| p.calls(Some(&module), &path)) {
+        let handed: &[Argument<'_>] = call.map_or(&[], |(c, _)| &c.arguments);
+        let callable = |i: usize| {
+            handed
+                .iter()
+                .filter_map(|a| a.as_expression())
+                .nth(i)
+                .is_some_and(|e| crate::suggest::function_start(e).is_some() || self.peek_fn(frame, e).is_some())
+        };
+        if self.ws.catalog.entry_point.iter().any(|p| match p {
+            EntryPoint::Call { handler, .. } => p.calls(Some(&module), &path) && callable(*handler),
+            _ => false,
+        }) {
             return;
         }
         let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
@@ -3224,8 +3260,9 @@ impl<'a> Run<'_, 'a> {
             .filter(|_| self.site_handler || self.may_hand_fn(frame, c))
             .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
             .filter(|k| self.site_handler || !self.start_keys.contains_key(k));
-        // A call entry point names the argument that is its handler (Rule 6.15): only that one.
-        let handler_arg = key.as_ref().and_then(|_| self.entry_point_handler(frame, &c.callee));
+        // A call entry point names the argument that is its handler (Rule 6.15): only that one,
+        // whether a site names the call by its key or the handler by its line.
+        let handler_arg = if self.site_handler || key.is_some() { self.entry_point_handler(frame, &c.callee) } else { None };
         let handler_expr = handler_arg.and_then(|i| c.arguments.iter().filter_map(|a| a.as_expression()).nth(i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
@@ -3256,8 +3293,8 @@ impl<'a> Run<'_, 'a> {
                 }
             }
         }
-        let handler_start = handler_expr.map(|e| e.without_parentheses().span().start);
-        self.call_keys.push((key, handler_start));
+        let handler_span = handler_expr.map(|e| e.without_parentheses().span());
+        self.call_keys.push((key, handler_span, c.span));
         self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
         self.call_keys.pop();
@@ -3607,8 +3644,9 @@ impl<'a> Run<'_, 'a> {
         // `api.get(…)`, api a default or namespace import the catalog says returns itself: the
         // arguments run and the call gives back its receiver, which may be nothing known (Rule 6.12).
         if let Some((module, function)) = self.boundary_name(frame, &c.callee)
-            && self.ws.catalog.fluent(&module, &function)
+            && let Some(entry) = self.ws.catalog.fluent_entry(&module, &function).cloned()
         {
+            self.hit(frame, "fluent", &entry.module, &entry.function, c.span.start);
             self.eval_args(frame, &c.arguments);
             return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
         }

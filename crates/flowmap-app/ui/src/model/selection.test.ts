@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { escapeLetsGoOfLine } from "./selection";
+import { escapeLetsGoOfLine, shownTrace, type Trace } from "./selection";
 
 type Places = Record<"line" | "card" | "row" | "box" | "field", Element | null>;
 
@@ -31,5 +31,18 @@ describe("Escape and the selected line", () => {
     expect(escapeLetsGoOfLine("Escape", field)).toBe(false);
     expect(escapeLetsGoOfLine("Escape", null)).toBe(false);
     expect(escapeLetsGoOfLine("Enter", line)).toBe(false);
+  });
+});
+
+describe("the trace on screen", () => {
+  const trace: Trace = { datum: "a", path: { upstream: [], downstream: ["b"] } };
+
+  it("is the trace while the analysis is shown", () => {
+    expect(shownTrace(trace, false)).toBe(trace);
+  });
+
+  it("is suspended while a preview covers the analysis", () => {
+    expect(shownTrace(trace, true)).toBeNull();
+    expect(shownTrace(null, true)).toBeNull();
   });
 });
