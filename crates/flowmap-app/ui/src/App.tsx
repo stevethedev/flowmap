@@ -148,13 +148,19 @@ function Workspace(): React.JSX.Element {
   // What is saved is the use case's own view, never a try or a preview on top of it, nor what is
   // still on screen while another use case is analyzed (a dropped try stays there until then).
   const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing || busy || redrawing);
+  // A dropped try's or preview's diagram is still on screen until the use case's own is drawn, with
+  // the boxes to redraw it with (null: those on screen). Kept across runs: a newer one may inherit it.
+  const leftover = useRef<{ readonly open: readonly string[] | null } | null>(null);
+  // The last use case run: only it ends `busy`, since a superseded one ends while it still analyzes.
+  const runs = useRef(0);
 
   const runCase = useCallback(
     async (id: string) => {
+      const n = ++runs.current;
       // Now, not at the next render: a system view already on its way must see it was left.
       shown.current = { ...shown.current, useCase: id };
       // Another use case takes the canvas: a try on it goes.
-      const dropped = dropTry() !== null;
+      if (dropTry() !== null) leftover.current = { open: null };
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -162,6 +168,7 @@ function Workspace(): React.JSX.Element {
         if (id === SYSTEM_CASE) {
           const s = await backend.systemView();
           await show(s.view, s.open);
+          leftover.current = null;
           setSel(null);
           setDiag(null);
           setStale(null);
@@ -172,6 +179,7 @@ function Workspace(): React.JSX.Element {
         // Back where this use case was left: camera and selection (design: Persistence).
         restoreNext(asCamera(parseJson(a.saved?.camera)));
         await show(a.view, a.open);
+        leftover.current = null;
         setSel(asSelection(parseJson(a.saved?.selection)));
         say(`Tier ${a.tier} · ${a.millis} ms`);
         setDiag(a.diagnostics);
@@ -180,11 +188,14 @@ function Workspace(): React.JSX.Element {
       } catch (e) {
         // A newer run replaced this one and draws its own result.
         if (isSuperseded(e)) return;
-        // The try's diagram is still on screen: clear it, so nothing of it is saved to the use case before.
-        if (dropped) clearCanvas();
+        // A try's diagram is still on screen: clear it, so nothing of it is saved to this use case.
+        if (leftover.current) {
+          leftover.current = null;
+          clearCanvas();
+        }
         fail(e);
       } finally {
-        setBusy(false);
+        if (n === runs.current) setBusy(false);
       }
     },
     [show, restoreNext, say, fail, dropTry, clearCanvas],
@@ -213,6 +224,7 @@ function Workspace(): React.JSX.Element {
       setPanel("inspector");
       resetTeaching();
       setView(null);
+      leftover.current = null;
       say(p.problem ?? "");
       const first = p.cases.at(0);
       if (first) void runCase(p.last_case ?? first.id);
@@ -271,6 +283,8 @@ function Workspace(): React.JSX.Element {
   };
   const latest = useRef({ open, trace, view });
   latest.current = { open, trace, view };
+  // The last saved file's redraw: an older one landing later draws nothing and settles nothing.
+  const redraws = useRef(0);
   useEffect(() => {
     const onUpdate = async (u: Updated): Promise<void> => {
       if (u.diagnostics) setDiag(u.diagnostics);
@@ -286,24 +300,35 @@ function Workspace(): React.JSX.Element {
         return;
       }
       setStale(null);
+      const n = ++redraws.current;
+      const current = (): boolean => n === redraws.current;
       // Nothing is saved until the use case's own diagram is back (as while a use case is analyzed).
       setRedrawing(true);
-      const { dropped, open: kept } = dropPreview.current();
+      const d = dropPreview.current();
+      if (d.dropped) leftover.current = { open: d.open };
       try {
-        const s = await backend.refresh(kept ?? latest.current.open);
-        const before = latest.current.view;
-        await show(s.view, s.open, undefined, true);
+        const s = await backend.refresh(leftover.current?.open ?? latest.current.open);
+        if (!current()) return;
+        // A try or a preview on screen is not what the save changed: nothing pulses against it.
+        const before = leftover.current ? null : latest.current.view;
+        await show(s.view, s.open, undefined, true, current);
+        if (!current()) return;
+        leftover.current = null;
         // What the save changed pulses, then fades (design: Live updates).
         if (before) pulse(changes(before, s.view));
         const t = latest.current.trace;
         setTrace(t ? { datum: t.datum, path: await backend.datumPath(s.open, t.datum) } : null);
         say(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
       } catch (e) {
+        if (!current()) return;
         // The try's or the preview's diagram is still on screen: clear it, so nothing of it is saved to the use case.
-        if (dropped) clearCanvas();
+        if (leftover.current) {
+          leftover.current = null;
+          clearCanvas();
+        }
         fail(e);
       } finally {
-        setRedrawing(false);
+        if (current()) setRedrawing(false);
       }
     };
     const off = backend.onUpdated((u) => {
@@ -586,8 +611,14 @@ function Workspace(): React.JSX.Element {
   );
   // Teaching a call, from Diagnostics or the catalog: a try gives way first, since a preview analyzes
   // the use case, not the tried suggestion, and the two must not share the canvas.
+  // Back also lets go of a try still on its way, which would otherwise land under the preview.
   const startTeaching = async (call: UnknownCall, row?: CatalogRow): Promise<void> => {
-    if (trying.tried !== null) await trying.back();
+    try {
+      await trying.back();
+    } catch (e) {
+      fail(e);
+      return;
+    }
     teach.start(call, row);
     openPanel("teach");
   };
@@ -661,10 +692,10 @@ function Workspace(): React.JSX.Element {
                 ranks={ranking.ranks}
                 progress={ranking.progress}
                 tried={trying.tried}
-                busy={busy}
+                busy={busy || redrawing}
                 onTry={async (id) => {
-                  // The use case being analyzed would take the canvas from under the try.
-                  if (busy) return "Wait for the analysis to finish.";
+                  // The use case being analyzed or redrawn would take the canvas from under the try.
+                  if (busy || redrawing) return "Wait for the analysis to finish.";
                   const e = await trying.start(id);
                   if (!e) say("Preview, not saved");
                   return e;
