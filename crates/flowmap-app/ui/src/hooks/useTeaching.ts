@@ -8,8 +8,8 @@ export interface TeachApi {
   readonly previewEntry: (toml: string, site: string, origin: Key, open: readonly string[]) => Promise<Preview>;
   /** Whether the re-run it starts stored a fresh analysis, whose update redraws the diagram. */
   readonly saveEntry: (toml: string, site: string) => Promise<boolean>;
-  /** As `saveEntry`, for an entry put in place of one the project has. */
-  readonly replaceEntry: (kind: string, index: number, expect: Key, toml: string, site: string) => Promise<boolean>;
+  /** As `saveEntry`, for an entry put in place of one the project has, if it still reads as `expect` (its row's text). */
+  readonly replaceEntry: (kind: string, index: number, expect: string, toml: string, site: string) => Promise<boolean>;
 }
 
 export interface Teaching {
@@ -167,7 +167,7 @@ export function useTeaching(
       if (!teaching) return "Pick a call to teach first.";
       try {
         const redrawn = editing
-          ? await api.replaceEntry(editing.kind, editing.index, { module: editing.module, function: editing.function }, toml, teaching.site)
+          ? await api.replaceEntry(editing.kind, editing.index, editing.text, toml, teaching.site)
           : await api.saveEntry(toml, teaching.site);
         const s = latest.current.shown;
         forget();

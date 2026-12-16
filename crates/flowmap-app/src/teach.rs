@@ -75,8 +75,9 @@ pub(crate) enum Target<'a> {
 /// The catalog entries behind `target` in the view with `open` boxes (design: Teaching
 /// Flowmap): for a line, those applied at its calls; for an actor, at the calls of the lines
 /// that reach it; for a box of the code, those applied inside it. A sink without an actor
-/// delivers to the use case's actor and makes no line of its own, so it is behind that
-/// actor and behind each line between it and the box that makes the call.
+/// delivers to the use case's actor and makes no line of its own: what it delivers goes back on
+/// the actor's own exchange, so it is behind that actor and every line touching it, when the box
+/// that makes the call delivers in the use case (not in setup only).
 pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: &BTreeSet<String>, own: &Own<'_>) -> Vec<Hit> {
     let fold = |b: &str| Tree::fold(b, open);
     let actor = format!("actor:{}", own.actor);
@@ -85,14 +86,11 @@ pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: 
         h.kind == "sink"
             && own.catalog.sink.iter().find(|s| s.module == h.module && s.function == h.function).is_some_and(|s| s.actor.is_none())
     };
-    // The box at the other end from the use case's actor, when the target touches it.
-    let beyond: Option<Option<&str>> = match target {
-        Target::Box(id) if *id == actor => Some(None),
-        Target::Line { asker, answerer } if *asker == actor => Some(Some(answerer)),
-        Target::Line { asker, answerer } if *answerer == actor => Some(Some(asker)),
-        _ => None,
+    let touches_actor = match target {
+        Target::Box(id) => *id == actor,
+        Target::Line { asker, answerer } => *asker == actor || *answerer == actor,
     };
-    let delivered = |h: &Hit| beyond.is_some_and(|end| actor_less(h) && end.is_none_or(|b| fold(&h.box_id) == b));
+    let delivered = |h: &Hit| touches_actor && actor_less(h) && model.delivers_from(&h.box_id);
     let sites: BTreeSet<String> = match target {
         Target::Line { asker, answerer } => model.calls_between(&fold, asker, answerer).into_iter().collect(),
         Target::Box(id) if id.starts_with("actor:") => view::view(model, tree, open)
@@ -335,6 +333,66 @@ mod tests {
         let project = "[[sink]]\nmodule = \"fastify\"\nfunction = \"FastifyReply.send\"\npayload = 0\nactor = \"Mail\"\n";
         let catalog = Catalog::parse(project).unwrap().with(Catalog::builtin());
         let (model, tree, entry) = fastify(&catalog);
+        let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
+        assert!(model.catalog_hits().iter().any(|h| h.function == "FastifyReply.send"), "{:?}", model.catalog_hits());
+        let send = "sink fastify FastifyReply.send".to_owned();
+        assert!(!names(Target::Box("actor:Client")).contains(&send), "{:?}", names(Target::Box("actor:Client")));
+    }
+
+    /// The fastify-reply fixture with its routes written as `routes`, the handler on `line`, analyzed with the built-in catalog.
+    fn fastify_routes(name: &str, routes: &str, line: u32) -> (Model, Tree, flowmap_core::Entry) {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/fastify-reply");
+        let dir = std::env::temp_dir().join(format!("flowmap-teach-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(fixture.join("src/decisions.ts"), dir.join("decisions.ts")).unwrap();
+        std::fs::write(dir.join("routes.ts"), routes).unwrap();
+        let entry = format!(r#"{{"entry": "routes.ts#decisionRoutes", "actor": "Client", "site": "routes.ts:{line}"}}"#);
+        let entry: flowmap_core::Entry = serde_json::from_str(&entry).unwrap();
+        let opts = Options { catalog: Catalog::builtin(), ..Options::new(Tier::One, Level::Function) };
+        let model = flowmap_core::analyze_model(&dir, &entry, &opts).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        drop(std::fs::remove_dir_all(dir));
+        (model, tree, entry)
+    }
+
+    #[test]
+    fn a_sink_a_helper_calls_is_behind_the_line_from_the_actor_to_the_handler() {
+        let routes = "import type { FastifyInstance, FastifyReply } from 'fastify'\n\
+                      import { saveDecision } from './decisions'\n\
+                      export default function decisionRoutes(fastify: FastifyInstance): void {\n\
+                      \x20 fastify.route({ url: '/decisions', method: 'POST', handler: async (request, reply) => {\n\
+                      \x20   const decision = await saveDecision(request.body.id)\n\
+                      \x20   return sendReply(reply, decision)\n\
+                      \x20 } })\n\
+                      }\n\
+                      function sendReply(reply: FastifyReply, body: unknown) {\n\
+                      \x20 return reply.send(body)\n\
+                      }\n";
+        let (model, tree, entry) = fastify_routes("helper", routes, 4);
+        let catalog = Catalog::builtin();
+        let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
+        let sender = model.catalog_hits().iter().find(|h| h.function == "FastifyReply.send").unwrap().box_id.clone();
+        let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
+        let handler = view::view(&model, &tree, &open).exchanges.iter().find(|x| x.asker == "actor:Client").unwrap().answerer.clone();
+        assert_ne!(handler, sender, "the helper is a box of its own");
+        let send = "sink fastify FastifyReply.send".to_owned();
+        let line = names(Target::Line { asker: "actor:Client", answerer: &handler });
+        assert!(line.contains(&send), "{line:?}");
+    }
+
+    #[test]
+    fn a_sink_only_the_setup_called_is_not_behind_the_use_cases_actor() {
+        let routes = "import type { FastifyInstance, FastifyReply } from 'fastify'\n\
+                      import { saveDecision } from './decisions'\n\
+                      export default function decisionRoutes(fastify: FastifyInstance, fallback: FastifyReply): void {\n\
+                      \x20 fallback.send({ failed: true })\n\
+                      \x20 fastify.route({ url: '/decisions', method: 'POST', handler: async (request, reply) => {\n\
+                      \x20   return saveDecision(request.body.id)\n\
+                      \x20 } })\n\
+                      }\n";
+        let (model, tree, entry) = fastify_routes("setup", routes, 5);
+        let catalog = Catalog::builtin();
         let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
         assert!(model.catalog_hits().iter().any(|h| h.function == "FastifyReply.send"), "{:?}", model.catalog_hits());
         let send = "sink fastify FastifyReply.send".to_owned();

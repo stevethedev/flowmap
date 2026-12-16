@@ -390,21 +390,18 @@ pub(crate) async fn preview_entry(state: State<'_, App>, toml: String, site: Str
 /// The use cases are analyzed once, then kept until a file or the settings change.
 #[tauri::command]
 pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<Reach>> {
-    Ok(teach::reach(&across(&state).await?.facts, &keys))
+    Ok(teach::reach(&across(&state).await?.0.facts, &keys))
 }
 
-/// Every use case's facts, run once and kept until a file or the settings change.
-async fn across(state: &App) -> Res<Across> {
-    let cached = lock(&state.across).get();
-    let started = match cached {
-        Ok(a) => return Ok(a),
-        Err(epoch) => epoch,
-    };
-    let jobs = all_jobs(state)?;
-    let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-    let a = facts(&models);
-    lock(&state.across).put(started, a.clone());
-    Ok(a)
+/// Every use case's facts, run once and kept until a file or the settings change, with the
+/// epoch they are kept at. Facts a change made old while they ran are worked out again.
+async fn across(state: &App) -> Res<(Across, u64)> {
+    crate::kept(&state.across, &state.across_running, || async {
+        let jobs = all_jobs(state)?;
+        let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
+        Ok(facts(&models))
+    })
+    .await
 }
 
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
@@ -413,30 +410,35 @@ async fn across(state: &App) -> Res<Across> {
 #[tauri::command]
 pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    let read = lock(&state.across).epoch();
     let mut rows = project::catalog_rows(&root).map_err(|e| e.to_string())?;
+    let (a, kept) = across(&state).await?;
+    // The settings changed while the facts were worked out: the rows are read again to match them.
+    if kept != read {
+        rows = project::catalog_rows(&root).map_err(|e| e.to_string())?;
+    }
     rows.extend(project::builtin_rows());
-    let a = across(&state).await?;
     Ok(CatalogList { entries: teach::uses(rows, &a.facts), complete: a.complete })
 }
 
-/// Removes the project's entry `kind` number `index`, if it still has the key `expect`, then
+/// Removes the project's entry `kind` number `index`, if it still reads as `expect` (its row's text), then
 /// reads the project again and re-runs the use case on screen.
 #[tauri::command]
-pub(crate) async fn remove_entry(app: AppHandle, state: State<'_, App>, kind: String, index: usize, expect: Key) -> Res<()> {
+pub(crate) async fn remove_entry(app: AppHandle, state: State<'_, App>, kind: String, index: usize, expect: String) -> Res<()> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     project::remove_catalog_entry(&root, &kind, index, &expect).map_err(|e| e.to_string())?;
     settings_changed(app, &state, &root).await.map(drop)
 }
 
 /// Puts the entry `toml` holds, after a comment naming `site`, in place of the project's entry
-/// `kind` number `index`, if it still has the key `expect`. Gives back what `save_entry` does.
+/// `kind` number `index`, if it still reads as `expect`. Gives back what `save_entry` does.
 #[tauri::command]
 pub(crate) async fn replace_entry(
     app: AppHandle,
     state: State<'_, App>,
     kind: String,
     index: usize,
-    expect: Key,
+    expect: String,
     toml: String,
     site: String,
 ) -> Res<bool> {

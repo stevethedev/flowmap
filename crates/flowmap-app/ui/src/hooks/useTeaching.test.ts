@@ -503,7 +503,7 @@ describe("useTeaching", () => {
       module: "clsx",
       function: "default",
       teach: { kind: "ignore", module: "clsx", function: "default" },
-      text: "",
+      text: '[[ignore]]\nmodule = "clsx"\nfunction = "default"',
       builtin: false,
     };
     act(() => {
@@ -514,7 +514,7 @@ describe("useTeaching", () => {
       await hook.result.current.save("[[fluent]]");
     });
     expect(a.saveEntry).not.toHaveBeenCalled();
-    expect(a.replaceEntry).toHaveBeenCalledWith("ignore", 2, { module: "clsx", function: "default" }, "[[fluent]]", "a.ts:3");
+    expect(a.replaceEntry).toHaveBeenCalledWith("ignore", 2, row.text, "[[fluent]]", "a.ts:3");
     expect(hook.result.current.editing).toBeNull();
     expect(hook.result.current.teaching).toBeNull();
   });

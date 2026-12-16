@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use store::{SavedView, Store};
+use tauri::async_runtime::Mutex as AsyncMutex;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// A lock on the app's state, also after a command panicked while holding it: one failed
@@ -56,6 +57,8 @@ struct App {
     system: Mutex<Cache<View>>,
     /// Each use case's unknown calls and catalog hits, kept as the system view is (design: Teaching Flowmap).
     across: Mutex<Cache<Across>>,
+    /// Held while `across` is worked out, so overlapping `key_reach` calls run every use case once.
+    across_running: AsyncMutex<()>,
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
@@ -142,6 +145,41 @@ impl<T: Clone> Cache<T> {
         self.value = None;
         self.epoch += 1;
     }
+}
+
+/// The value `cache` keeps, else the one `work` makes, kept for the next caller. `gate` lets one
+/// caller work at a time: one arriving while the work runs waits, then takes the value it kept.
+async fn cached<T: Clone, F: Future<Output = Res<T>>>(cache: &Mutex<Cache<T>>, gate: &AsyncMutex<()>, work: impl FnOnce() -> F) -> Res<T> {
+    let kept = lock(cache).get();
+    if let Ok(v) = kept {
+        return Ok(v);
+    }
+    let _working = gate.lock().await;
+    let kept = lock(cache).get();
+    let started = match kept {
+        Ok(v) => return Ok(v),
+        Err(epoch) => epoch,
+    };
+    let v = work().await?;
+    lock(cache).put(started, v.clone());
+    Ok(v)
+}
+
+/// What `cached` gives, with the epoch it is kept at. When a forget drops it before it is kept,
+/// it is worked out again (three tries): work a change made old is not handed out.
+async fn kept<T: Clone + Send, F: Future<Output = Res<T>> + Send>(
+    cache: &Mutex<Cache<T>>,
+    gate: &AsyncMutex<()>,
+    work: impl Fn() -> F + Send + Sync,
+) -> Res<(T, u64)> {
+    for _ in 0..3 {
+        cached(cache, gate, &work).await?;
+        let c = lock(cache);
+        if let Ok(v) = c.get() {
+            return Ok((v, c.epoch()));
+        }
+    }
+    Err(SUPERSEDED.into())
 }
 
 /// What every use case's run says about the catalog (`teach::Facts`), and whether each ran
@@ -989,7 +1027,7 @@ mod watch_tests {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::Cache;
+    use super::{AsyncMutex, AtomicU64, Cache, Mutex, Ordering, cached, kept, lock};
 
     #[test]
     fn a_value_worked_out_before_a_forget_is_dropped() {
@@ -1003,6 +1041,42 @@ mod cache_tests {
         assert_eq!(c.epoch(), 1);
         c.forget();
         assert_eq!(c.get(), Err(2));
+    }
+
+    #[test]
+    fn work_a_forget_made_old_while_it_ran_is_done_again() {
+        let (cache, gate, runs) = (Mutex::new(Cache::<u64>::default()), AsyncMutex::new(()), AtomicU64::new(0));
+        let work = || async {
+            let run = runs.fetch_add(1, Ordering::SeqCst) + 1;
+            if run == 1 {
+                lock(&cache).forget();
+            }
+            Ok(run)
+        };
+        let got = tauri::async_runtime::block_on(kept(&cache, &gate, work));
+        assert_eq!(got, Ok((2, 1)), "the value made before the forget was handed out");
+        assert_eq!(lock(&cache).get(), Ok(2));
+    }
+
+    #[test]
+    fn a_caller_arriving_while_the_work_runs_waits_for_it_and_takes_its_value() {
+        let shared = std::sync::Arc::new((Mutex::new(Cache::<u32>::default()), AsyncMutex::new(()), AtomicU64::new(0)));
+        let call = || {
+            let s = std::sync::Arc::clone(&shared);
+            tauri::async_runtime::spawn(async move {
+                cached(&s.0, &s.1, || async {
+                    s.2.fetch_add(1, Ordering::SeqCst);
+                    let slow = || std::thread::sleep(std::time::Duration::from_millis(150));
+                    tauri::async_runtime::spawn_blocking(slow).await.map_err(|e| e.to_string())?;
+                    Ok(7)
+                })
+                .await
+            })
+        };
+        let (a, b) = (call(), call());
+        let (a, b) = tauri::async_runtime::block_on(async { (a.await.unwrap(), b.await.unwrap()) });
+        assert_eq!((a, b), (Ok(7), Ok(7)));
+        assert_eq!(shared.2.load(Ordering::SeqCst), 1, "the second caller ran the work again");
     }
 }
 

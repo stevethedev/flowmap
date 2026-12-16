@@ -4807,6 +4807,12 @@ impl Model {
         &self.hits
     }
 
+    /// Whether box `id` delivers anything to an actor in the use case: setup's deliveries are dropped.
+    #[must_use]
+    pub fn delivers_from(&self, id: &str) -> bool {
+        self.delivers.get(id).is_some_and(|ds| !ds.is_empty())
+    }
+
     /// Where box `id` is written, `rel:line` relative to the source folder: a function
     /// where it starts, a store where its name is first written, a file at its top. A
     /// closed folder or an actor has none.

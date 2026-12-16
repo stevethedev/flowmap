@@ -274,6 +274,8 @@ function Workspace(): React.JSX.Element {
     // A use case picked meanwhile wins: this view is no longer the one on screen.
     const left = (): boolean => shown.current.useCase !== SYSTEM_CASE;
     try {
+      // Making the system view clears the use case on screen, so one picked meanwhile is left alone.
+      if (left()) return;
       const s = await backend.systemView();
       if (left()) return;
       await show(s.view, s.open, undefined, true);
@@ -502,7 +504,7 @@ function Workspace(): React.JSX.Element {
   const removeEntry = useCallback(
     async (row: CatalogRow): Promise<string | null> => {
       try {
-        await backend.removeEntry(row.kind, row.index, { module: row.module, function: row.function });
+        await backend.removeEntry(row.kind, row.index, row.text);
         say(`Removed ${row.module} ${row.function} from .flowmap/catalog.toml`);
         readCatalog();
         // Re-running the use case on screen does not draw the system view: it is made again here.
