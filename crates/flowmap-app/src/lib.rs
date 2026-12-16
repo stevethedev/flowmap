@@ -63,8 +63,8 @@ struct App {
     update: Mutex<Option<tauri_plugin_updater::Update>>,
     /// The last read of the settings failed, so reading the ones in use again is news.
     settings_failed: AtomicBool,
-    /// Bumped each time the settings in use are replaced, so an analysis that read the old
-    /// ones runs again (`analyze`).
+    /// Bumped each time the settings in use are replaced, or a change is left to a use case
+    /// opening (`rerun`), so an analysis that read the old ones runs again (`analyze`).
     settings_epoch: AtomicU64,
     /// The generation of the `analyze` opening a use case now, if any. The watcher leaves a
     /// change to it rather than run the use case on screen (`rerun`); it is taken and cleared
