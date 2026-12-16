@@ -11,7 +11,7 @@ use crate::workspace::{File, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, Expression, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName,
-    JSXAttributeValue, JSXExpression, ObjectPropertyKind, Statement, VariableDeclarator,
+    JSXAttributeValue, ObjectPropertyKind, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -331,20 +331,21 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 JSXAttributeName::Identifier(n) => n.name.strip_prefix("on").unwrap_or(&n.name).to_owned(),
                 JSXAttributeName::NamespacedName(_) => String::new(),
             };
-            match &c.expression {
+            // `onClick={(save)}` is `save`, as discovery and the walk read it.
+            match c.expression.as_expression().map(Expression::without_parentheses) {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
-                JSXExpression::Identifier(id) if self.shadowed.iter().any(|s| s == id.name.as_str()) => {}
-                JSXExpression::Identifier(id) => {
+                Some(Expression::Identifier(id)) if self.shadowed.iter().any(|s| s == id.name.as_str()) => {}
+                Some(Expression::Identifier(id)) => {
                     let inside = self.inside(it.span.start).unwrap_or_default();
                     self.out.jsx.insert((inside, id.name.to_string(), event));
                 }
                 // `handlers.remove` is named `remove`, as the walk names it.
-                JSXExpression::StaticMemberExpression(m) => {
+                Some(Expression::StaticMemberExpression(m)) => {
                     let inside = self.inside(it.span.start).unwrap_or_default();
                     self.out.jsx.insert((inside, m.property.name.to_string(), event));
                 }
                 // A DOM event's inline handler is found by the line of its attribute.
-                JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_) => self.made(it.span.start, None),
+                Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) => self.made(it.span.start, None),
                 _ => {}
             }
         }

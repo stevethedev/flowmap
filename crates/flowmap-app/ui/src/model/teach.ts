@@ -118,6 +118,13 @@ export function previewLines(p: Preview): string[] {
   if (actors.length > 0) out.push(`+${plural(actors.length, "actor", "actors")} (${actors.join(", ")})`);
   const boxes = p.comparison.boxes.filter((b) => b.change === "added" && b.kind !== "actor").length;
   if (boxes > 0) out.push(`+${plural(boxes, "box", "boxes")}`);
+  // The boxes the canvas marks changed or changed inside, as `sinceOf` marks them, and the boxes gone.
+  const changedBoxes = p.comparison.changed.length;
+  if (changedBoxes > 0) out.push(`${plural(changedBoxes, "box", "boxes")} changed`);
+  const inside = p.comparison.inside.filter((id) => !p.comparison.changed.includes(id)).length;
+  if (inside > 0) out.push(`${plural(inside, "closed box", "closed boxes")} changed inside`);
+  const removed = p.comparison.boxes.filter((b) => b.change === "removed").length;
+  if (removed > 0) out.push(`${plural(removed, "box", "boxes")} gone`);
   const lines = (c: string): number => p.comparison.exchanges.filter((x) => x.change === c).length;
   const [added, changed, gone] = [lines("added"), lines("changed"), lines("removed")];
   if (added + changed + gone > 0) {

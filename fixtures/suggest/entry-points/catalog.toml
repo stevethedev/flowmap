@@ -46,3 +46,9 @@ form = "file"
 files = "pages/api/**"
 exports = ["default"]
 actor = "Client"
+
+# A prop that is not `on` and a capital: a form's action.
+[[entry_point]]
+form = "jsx"
+props = "action"
+actor = "User"

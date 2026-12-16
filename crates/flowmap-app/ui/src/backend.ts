@@ -70,10 +70,10 @@ export const backend = {
   saveEntry: (toml: string, site: string): Promise<boolean> => invoke<boolean>("save_entry", { toml, site }),
   /** The project's catalog entries and Flowmap's own, each with its use across every use case. */
   catalogEntries: (): Promise<CatalogList> => invoke<CatalogList>("catalog_entries"),
-  /** Removes the project's entry `kind` number `index`, if it still has the key `expect`. */
-  removeEntry: (kind: string, index: number, expect: Key): Promise<null> => invoke<null>("remove_entry", { kind, index, expect }),
+  /** Removes the project's entry `kind` number `index`, if it still reads as `expect` (its row's `text`). */
+  removeEntry: (kind: string, index: number, expect: string): Promise<null> => invoke<null>("remove_entry", { kind, index, expect }),
   /** Puts the entry `toml` holds in place of the project's entry `kind` number `index`; as `saveEntry`, true when the re-run redraws. */
-  replaceEntry: (kind: string, index: number, expect: Key, toml: string, site: string): Promise<boolean> =>
+  replaceEntry: (kind: string, index: number, expect: string, toml: string, site: string): Promise<boolean> =>
     invoke<boolean>("replace_entry", { kind, index, expect, toml, site }),
   /** The catalog entries behind a box or a line on screen. */
   provenance: (target: CodeTarget, open: readonly string[]): Promise<Provenance[]> => invoke<Provenance[]>("provenance", { target, open }),
@@ -90,8 +90,9 @@ export const backend = {
   addUseCases: (ids: readonly string[]): Promise<Opened> => invoke<Opened>("add_use_cases", { ids }),
   /** The use case that would start there (design: Teaching Flowmap); `from` names a box or a call, never a path. */
   draftUseCase: (from: StartFrom): Promise<Draft> => invoke<Draft>("draft_use_case", { from }),
-  startUseCase: (from: StartFrom, title: string, actor: string): Promise<Started> =>
-    invoke<Started>("start_use_case", { from, title, actor }),
+  /** `expect` is the draft the person saw: Rust adds nothing when the call now drafts another. */
+  startUseCase: (from: StartFrom, expect: Draft, title: string, actor: string): Promise<Started> =>
+    invoke<Started>("start_use_case", { from, expect, title, actor }),
   renameUseCase: (id: string, title: string): Promise<Opened> => invoke<Opened>("rename_use_case", { id, title }),
   removeUseCase: (id: string): Promise<Opened> => invoke<Opened>("remove_use_case", { id }),
   /** Whether each use case still finds its code (design: Teaching Flowmap, Upkeep). */

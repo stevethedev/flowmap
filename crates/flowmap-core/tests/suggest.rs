@@ -57,6 +57,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert_eq!(
         rows,
         [
+            // Two inline procedures on one line: the second would run the first (one line site).
+            "query-a | query a | api/pair.ts#makePair | Client | - | api/pair.ts:3",
             "mutation-create-user | mutation createUser | api/router.ts#makeRouter | Client | - | api/router.ts:5",
             "query-users | query users | api/router.ts#makeRouter | Client | - | api/router.ts:6",
             // One function exported under two method names is one use case, titled by both.
@@ -65,6 +67,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
             "delete-users-id | DELETE /users/[id] | app/users/[id]/route.ts#remove | Client | - | -",
+            // A catalog prop that is not `on` and a capital, and a named handler in parentheses.
+            "form-form-action | Form form action | components/Form.tsx#Form | User | action | components/Form.tsx:8",
+            "form-save-click | Form save Click | components/Form.tsx#Form | User | Click | components/Form.tsx:save",
+            "pair-a-click | Pair a Click | components/Pair.tsx#Pair | User | Click | components/Pair.tsx:3",
             "opener-open-click | Opener open Click | components/Pair.tsx#Opener | User | Click | components/Pair.tsx:open",
             "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
             "row-remove-click | Row remove Click | components/Row.tsx#Row | User | Click | components/Row.tsx:remove",
@@ -86,6 +92,11 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-job-local-run | registerJob local-run | jobs/digest.ts#startLocal | Queue | - | jobs/digest.ts:local-run",
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
+            // Not found: a parameter named as an import (jobs/shadowed.ts), a spread before the
+            // handler (jobs/spread.ts), registrations in functions the factory only makes
+            // (jobs/factory.ts), and locals hiding a module function (digest.ts, startShadowed and
+            // startData). Found: a field's written type (`this.jobs: Jobs`).
+            "register-after-typed | registerAfter typed | jobs/worker.ts#Worker.start | Queue | - | jobs/worker.ts:typed",
             // An anonymous `export default function`.
             "default-ping-ts | default /ping.ts | pages/api/ping.ts#default | Client | - | -",
         ],
@@ -124,6 +135,14 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // A DOM event's actor is the entry point's own.
     let review = &traces["review-confirm-double-click"];
     assert!(review.contains("actor:Operator") && !review.contains("actor:User"), "{review}");
+    // The one offered of two on a line runs the first, not the other.
+    let pair = &traces["query-a"];
+    assert!(pair.contains("/a") && !pair.contains("/b"), "{pair}");
+    let pair = &traces["pair-a-click"];
+    assert!(pair.contains("/x") && !pair.contains("/y"), "{pair}");
+    // A typed field's registration runs argument 2, as the walk reads it.
+    let typed = &traces["register-after-typed"];
+    assert!(typed.contains("jobs/worker.ts#digest") && !typed.contains("jobs/worker.ts#before"), "{typed}");
 }
 
 /// Each repeatable job is suggested as a Scheduler use case, found where it is added; a

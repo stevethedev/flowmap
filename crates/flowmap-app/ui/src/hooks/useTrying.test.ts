@@ -374,4 +374,48 @@ describe("useTrying", () => {
     });
     expect(kept).toEqual([]);
   });
+  it("opens no box in the old try while a newer try is pending", async () => {
+    const { api, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let resolve: (s: Shown) => void = () => {};
+    vi.mocked(api.trySuggestion).mockReturnValueOnce(new Promise<Shown>((r) => (resolve = r)));
+    let pending: Promise<string | null> = Promise.resolve(null);
+    act(() => {
+      pending = hook.result.current.start("orders");
+    });
+    await act(async () => {
+      await hook.result.current.toggle("src/", true);
+    });
+    await act(async () => {
+      resolve(tried([]));
+      await pending;
+    });
+    // The newer try wins: no box opened in the old one, and the backend keeps the newer.
+    expect(api.trySuggestion).not.toHaveBeenCalledWith("users", expect.anything(), { id: "src/", opening: true });
+    expect(hook.result.current.tried).toBe("orders");
+  });
+
+  it("does not clear the canvas when the try is dropped while Back waits for the backend", async () => {
+    const { api, clear, hook } = setup(null);
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let release: (v: null) => void = () => {};
+    vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
+    let pending: Promise<void> = Promise.resolve();
+    act(() => {
+      pending = hook.result.current.back();
+    });
+    // Another use case takes the canvas meanwhile: its diagram must stay.
+    act(() => {
+      hook.result.current.drop();
+    });
+    await act(async () => {
+      release(null);
+      await pending;
+    });
+    expect(clear).not.toHaveBeenCalled();
+  });
 });

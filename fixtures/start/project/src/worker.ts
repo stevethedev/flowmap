@@ -25,7 +25,7 @@ export function main(): void {
   queue.consume("mail", async (b: string) => erase(b));
   queue.process("audit", async (a: string) => save(a));
   queue.process("ping", async (a: string) => save(a)); queue.later(async (b: string) => erase(b));
-  [1].forEach((x) => save(String(x))); queue.after(async (b: string) => erase(b));
+  [1].forEach((x) => save(String(x))); queue.after(async (b: string) => erase(b)); more();
 }
 
 export function shutdown(reason: string): string {
@@ -34,4 +34,17 @@ export function shutdown(reason: string): string {
 
 export function makeHandler(): (job: { id: string }) => Promise<string> {
   return async (job: { id: string }) => save(job.id);
+}
+
+// A key in a call that hands no function, whose function is made later, in a callee or in a
+// template: the key still finds the function the later call with it is handed.
+export function more(): void {
+  makeKeyed("digest2");
+  queue.process("digest2", async (job: { id: string }) => erase(job.id));
+  queue.label("digest3", `${async (b: string) => save(b)}`);
+  queue.process("digest3", async (job: { id: string }) => erase(job.id));
+}
+
+export function makeKeyed(key: string): (job: { id: string }) => Promise<string> {
+  return async (job: { id: string }) => save(key + job.id);
 }

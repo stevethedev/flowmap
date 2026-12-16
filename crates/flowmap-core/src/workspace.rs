@@ -421,6 +421,13 @@ impl<'a> Workspace<'a> {
         self.package_at(&self.files.at(file).rel)
     }
 
+    /// The module a type name in `file` comes from, for the catalog: a workspace file's
+    /// package by its `package.json` name, so `../providers.js` in packages/crm is
+    /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
+    pub(crate) fn type_module(&self, file: &File<'_>, name: &str) -> String {
+        file.imports.get(name).map_or_else(String::new, |i| i.file.and_then(|t| self.package_of(t)).unwrap_or_else(|| i.module.clone()))
+    }
+
     /// The workspace package of the file at `rel`, as `package_of` reads it.
     pub fn package_at(&self, rel: &str) -> Option<String> {
         self.lookup
