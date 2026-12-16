@@ -1,0 +1,15 @@
+actor FileSystem : answers readFile
+actor FileSystem : receives writeFile
+actor Terminal : receives stderr.write
+actor Terminal : receives stdout.write
+actor User : entry cli.ts#build
+exchange actor:User -> cli.ts#build : {file} -> {0, 1}
+exchange cli.ts#build -> actor:FileSystem : {"utf8", _, output} -> ∅
+exchange cli.ts#build -> actor:FileSystem : {"utf8", file} -> {source}
+exchange cli.ts#build -> actor:Terminal : {_} -> ∅
+exchange cli.ts#build -> actor:Terminal : {_} -> ∅ when output.errors.length > 0
+exchange cli.ts#build -> cli.ts#compile : {source} -> {output}
+annotate cli.ts#build : creates {_} from {file}
+annotate cli.ts#build : creates {_} from {output}
+annotate cli.ts#build : delivers {_, output}
+annotate cli.ts#compile : creates {output} from {source}

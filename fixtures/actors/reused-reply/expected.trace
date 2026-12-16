@@ -1,0 +1,3 @@
+actor Client : entry main.ts#main
+exchange actor:Client -> main.ts#main : {other, payload, seed} -> {other, payload}
+annotate main.ts#main : delivers {other, payload}

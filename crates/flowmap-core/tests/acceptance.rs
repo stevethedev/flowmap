@@ -223,3 +223,33 @@ fn calcom_reserve_slot() {
     }
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
+
+/// Hedge's `hedge build` (spec: Acceptance: hedge build). Set `FLOWMAP_HEDGE` to a checkout of
+/// hedge at 8ebde9f. Tier 1, from the repository root. A compiler's call graph is where walking
+/// once per call path grows exponentially, so the run must also finish within
+/// `FLOWMAP_HEDGE_SECONDS` (default 60; release build).
+#[test]
+fn hedge_build() {
+    let Some(corpus) = std::env::var_os("FLOWMAP_HEDGE").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_HEDGE to a hedge checkout");
+        return;
+    };
+    let limit: u64 = std::env::var("FLOWMAP_HEDGE_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let dir = fixtures_root().join("hedge-build");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
+    let mut fails = Vec::new();
+    for (tier, checks) in sections(&text) {
+        let started = std::time::Instant::now();
+        let trace = analyze(&corpus, &entry, &Options::new(tier, Level::Function)).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        let took = started.elapsed();
+        eprintln!("hedge build, {tier:?}: {} ms", took.as_millis());
+        if took.as_secs() > limit {
+            fails.push(format!("{tier:?} took {} s, over {limit} s", took.as_secs()));
+        }
+        for f in check(&trace, &checks) {
+            fails.push(format!("{tier:?} {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
+}

@@ -47,7 +47,114 @@ function = "NextApiResponse.setHeader"
 payload = 1
 actor = "Client"
 
+# A command-line program writes files and prints: the file system takes what is written,
+# the terminal what is printed (Rule 6.8). Both spellings of each module.
+[[sink]]
+module = "node:fs/promises"
+function = "writeFile"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "node:fs/promises"
+function = "appendFile"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "fs/promises"
+function = "writeFile"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "fs/promises"
+function = "appendFile"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "node:fs"
+function = "writeFileSync"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "node:fs"
+function = "appendFileSync"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "fs"
+function = "writeFileSync"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "fs"
+function = "appendFileSync"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "node:process"
+function = "stdout.write"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "node:process"
+function = "stderr.write"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "process"
+function = "stdout.write"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "process"
+function = "stderr.write"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "globalThis"
+function = "process.stdout.write"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "globalThis"
+function = "process.stderr.write"
+payload = 0
+actor = "Terminal"
+
 # A call an actor answers: the arguments are given to it, the result comes back (Rule 6.7).
+# The file system answers a read with the file's contents.
+[[exchange]]
+module = "node:fs/promises"
+function = "readFile"
+actor = "FileSystem"
+
+[[exchange]]
+module = "fs/promises"
+function = "readFile"
+actor = "FileSystem"
+
+[[exchange]]
+module = "node:fs"
+function = "readFileSync"
+actor = "FileSystem"
+
+[[exchange]]
+module = "fs"
+function = "readFileSync"
+actor = "FileSystem"
+
 [[exchange]]
 module = "browser-fs-access"
 function = "fileOpen"

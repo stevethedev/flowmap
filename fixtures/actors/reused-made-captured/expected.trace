@@ -1,0 +1,3 @@
+actor Client : entry main.ts#main
+exchange actor:Client -> main.ts#main : {seed} -> ∅
+name seed : main.ts#main=seed main.ts#make=seed main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
