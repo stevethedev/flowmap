@@ -481,7 +481,7 @@ pub(crate) async fn try_repair(state: State<'_, App>, id: String, open: Vec<Stri
 
 /// Keeps repair try `t`, begun at `at`, while the check of project `root` still offers it: the
 /// check is held while it is kept, so one finishing now drops it after (`check_use_cases` takes
-/// the same locks in the same order, health then trying).
+/// health, then trying, and never holds both: no deadlock).
 fn keep_repair(state: &App, root: Option<&str>, at: u64, t: find::Trying) -> Res<()> {
     let health = lock(&state.health);
     if health.repair(root, &t.id).is_none() {
