@@ -30,14 +30,17 @@ fn outside_calls_no_entry_covers_are_listed_with_their_keys() {
     assert_eq!(
         rows,
         [
-            "stage.ts:22 | stage.ts#SummaryStage.handle | openai OpenAI.responses.create, openai OpenAI.responses.*, openai OpenAI.*.*",
-            "stage.ts:23 | stage.ts#SummaryStage.handle | lodash-es kebabCase",
-            "stage.ts:24 | stage.ts#SummaryStage.handle | mime-types lookup",
+            "stage.ts:25 | stage.ts#SummaryStage.handle | openai OpenAI.responses.create, openai OpenAI.responses.*, openai OpenAI.*.*",
+            "stage.ts:26 | stage.ts#SummaryStage.handle | lodash-es kebabCase",
+            "stage.ts:27 | stage.ts#SummaryStage.handle | mime-types lookup",
             // A method of a named import keeps the export's name; a default import is the module.
-            "stage.ts:26 | stage.ts#SummaryStage.handle | http-sdk client.fetch, http-sdk client.*",
-            "stage.ts:27 | stage.ts#SummaryStage.handle | rest-api get",
+            "stage.ts:29 | stage.ts#SummaryStage.handle | http-sdk client.fetch, http-sdk client.*",
+            "stage.ts:30 | stage.ts#SummaryStage.handle | rest-api get",
             // A tagged template is a call (Rule 6.9).
-            "stage.ts:28 | stage.ts#SummaryStage.handle | sql-tag sql",
+            "stage.ts:31 | stage.ts#SummaryStage.handle | sql-tag sql",
+            // An instance `new` made of an imported class: the export's name, a default export by its local name.
+            "stage.ts:32 | stage.ts#SummaryStage.handle | store-sdk Store.get, store-sdk Store.*",
+            "stage.ts:34 | stage.ts#SummaryStage.handle | cache-sdk Cache.read, cache-sdk Cache.*",
         ],
         "{rows:#?}"
     );
@@ -51,7 +54,7 @@ fn outside_calls_no_entry_covers_are_listed_with_their_keys() {
     // many call sites an entry with it would match.
     let groups = group(&[&model, &model]);
     let openai = groups.iter().find(|g| g.key == key("openai", "OpenAI.responses.create")).unwrap();
-    assert_eq!(openai.sites, ["stage.ts:22"]);
+    assert_eq!(openai.sites, ["stage.ts:25"]);
     assert_eq!(openai.use_cases, 2);
     let counts: Vec<(String, usize)> = openai.keys.iter().map(|(k, n)| (k.function.clone(), *n)).collect();
     assert_eq!(counts, [("OpenAI.responses.create".into(), 1), ("OpenAI.responses.*".into(), 1), ("OpenAI.*.*".into(), 1)]);
@@ -86,10 +89,10 @@ fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
     assert_eq!(
         rows,
         [
-            "exchange openai OpenAI.*.* | stage.ts:22 | stage.ts#SummaryStage.handle",
-            "ignore slugify-lite slugify | stage.ts:25 | stage.ts#SummaryStage.handle",
-            "fluent rest-api get | stage.ts:27 | stage.ts#SummaryStage.handle",
-            "sink sql-tag sql | stage.ts:28 | stage.ts#SummaryStage.handle",
+            "exchange openai OpenAI.*.* | stage.ts:25 | stage.ts#SummaryStage.handle",
+            "ignore slugify-lite slugify | stage.ts:28 | stage.ts#SummaryStage.handle",
+            "fluent rest-api get | stage.ts:30 | stage.ts#SummaryStage.handle",
+            "sink sql-tag sql | stage.ts:31 | stage.ts#SummaryStage.handle",
         ],
         "{rows:#?}"
     );
@@ -105,8 +108,8 @@ fn a_call_an_entry_point_names_handed_no_function_is_still_listed() {
     let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let sites: Vec<&str> = model.unknown_calls().iter().map(|u| u.site.as_str()).collect();
     // `kebabCase(job.title)` is handed no function, so it registers nothing and stays listed.
-    assert!(sites.contains(&"stage.ts:23"), "{sites:?}");
-    assert!(sites.contains(&"stage.ts:22"), "{sites:?}");
+    assert!(sites.contains(&"stage.ts:26"), "{sites:?}");
+    assert!(sites.contains(&"stage.ts:25"), "{sites:?}");
 }
 
 #[test]
@@ -129,11 +132,11 @@ fn a_call_an_entry_point_names_is_listed_unless_it_is_handed_a_function() {
 /// The unknown calls of `run` in `src/main.ts` of a project made of `files`, at Tier 1 with the
 /// built-in catalog.
 fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
-    unknown_with(name, files, Catalog::builtin())
+    unknown_with(name, files, "")
 }
 
-/// As `unknown_in`, with `catalog`.
-fn unknown_with(name: &str, files: &[(&str, &str)], catalog: Catalog) -> Vec<String> {
+/// As `unknown_in`, with `catalog` (TOML) beside the built-in catalog.
+fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
     let root = std::env::temp_dir().join(format!("flowmap-unknown-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     for (path, text) in files {
@@ -144,7 +147,7 @@ fn unknown_with(name: &str, files: &[(&str, &str)], catalog: Catalog) -> Vec<Str
     let entry_file = root.join("use-case.json");
     std::fs::write(&entry_file, r#"{ "entry": "main.ts#run", "actor": "Queue" }"#).unwrap();
     let entry = Entry::load(&entry_file).unwrap();
-    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
     let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
     let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
     drop(std::fs::remove_dir_all(&root));
@@ -185,7 +188,7 @@ fn a_call_is_known_only_by_the_first_entry_point_it_matches() {
     let rows = unknown_with(
         "first-entry",
         &[("src/main.ts", "import api from \"sdk\";\n\nexport function run(sql: string) {\n  api.client.query(sql, () => {});\n}\n")],
-        Catalog::builtin().with(Catalog::parse(point).unwrap()),
+        point,
     );
     assert_eq!(rows, ["sdk client.query"]);
 }
@@ -201,4 +204,29 @@ fn a_spread_before_an_entry_points_handler_leaves_the_call_listed() {
         )],
     );
     assert_eq!(rows, ["node-cron schedule"]);
+}
+
+#[test]
+fn a_tag_a_fluent_entry_covers_is_not_listed() {
+    let rows = unknown_with(
+        "fluent-tag",
+        &[("src/main.ts", "import { db } from \"db-sdk\";\n\nexport function run(id: string) {\n  return db.sql`SELECT ${id}`;\n}\n")],
+        "[[fluent]]\nmodule = \"db-sdk\"\nfunction = \"db.sql\"\n",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_tag_a_callback_entry_covers_runs_its_functions_and_is_not_listed() {
+    // The function among the substitutions runs: the call inside it is what is left to list.
+    let rows = unknown_with(
+        "callback-tag",
+        &[(
+            "src/main.ts",
+            "import styled from \"styled-lite\";\nimport { kebabCase } from \"lodash-es\";\n\n\
+             export function run() {\n  return styled.div`color: ${(p: { c: string }) => kebabCase(p.c)}`;\n}\n",
+        )],
+        "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
+    );
+    assert_eq!(rows, ["lodash-es kebabCase"]);
 }

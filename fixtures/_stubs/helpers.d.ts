@@ -17,3 +17,13 @@ declare module "rest-api" {
 declare module "sql-tag" {
   export function sql(strings: TemplateStringsArray, ...values: unknown[]): string;
 }
+declare module "store-sdk" {
+  export class Store {
+    get(key: string): Promise<string>;
+  }
+}
+declare module "cache-sdk" {
+  export default class Cache {
+    read(key: string): string;
+  }
+}

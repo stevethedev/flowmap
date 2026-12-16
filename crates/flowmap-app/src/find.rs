@@ -2,12 +2,14 @@
 //! how far each reaches, for ranking them.
 
 use crate::{Job, lock};
+use flowmap_core::catalog::Catalog;
 use flowmap_core::flow::Model;
 use flowmap_core::trace::Kind;
 use flowmap_core::view::{self, Tree, View};
 use flowmap_core::{Level, Options, Tier};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -76,6 +78,10 @@ pub(crate) struct Trying {
     pub id: String,
     pub model: Model,
     pub tree: Tree,
+    /// The folder it ran over, its actor and catalog: what the Inspector's code and catalog answers need.
+    pub src: PathBuf,
+    pub actor: String,
+    pub catalog: Catalog,
 }
 
 impl Trying {
@@ -83,7 +89,7 @@ impl Trying {
         let opts = Options { catalog: job.catalog.clone(), names: job.names.clone(), ..Options::new(Tier::One, Level::Function) };
         let model = flowmap_core::analyze_model(&job.src, &job.entry, &opts).map_err(|e| e.to_string())?;
         let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
-        Ok(Self { id: id.to_owned(), model, tree })
+        Ok(Self { id: id.to_owned(), model, tree, src: job.src.clone(), actor: job.entry.actor.clone(), catalog: job.catalog.clone() })
     }
 
     /// The view with `open` boxes open, those it has, after the `toggle` if one is given; and that set.
@@ -102,8 +108,6 @@ impl Trying {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flowmap_core::catalog::Catalog;
-    use std::path::PathBuf;
 
     fn job(entry: &str, actor: &str) -> Job {
         let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");

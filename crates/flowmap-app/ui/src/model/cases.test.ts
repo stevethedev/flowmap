@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { afterRemoving, isSuperseded, systemStatus } from "./cases";
+import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./cases";
 
 const list = (...ids: string[]): { id: string }[] => ids.map((id) => ({ id }));
 
@@ -49,5 +49,25 @@ describe("isSuperseded", () => {
     expect(isSuperseded("no project is open")).toBe(false);
     expect(isSuperseded(new Error("superseded by a newer analysis"))).toBe(false);
     expect(isSuperseded(undefined)).toBe(false);
+  });
+});
+
+describe("mustRun", () => {
+  it("leaves the case shown to the backend's own re-run", () => {
+    expect(mustRun(list("a", "b"), "a", "a")).toBe(false);
+  });
+
+  it("runs another case", () => {
+    expect(mustRun(list("a", "b"), "a", "b")).toBe(true);
+    expect(mustRun([], "", "x")).toBe(true);
+  });
+
+  it("runs a case not in the old list even when its id matches", () => {
+    expect(mustRun([], "a", "a")).toBe(true);
+    expect(mustRun(list("b"), "a", "a")).toBe(true);
+  });
+
+  it("runs nothing when no case is left", () => {
+    expect(mustRun(list("a"), "a", "")).toBe(false);
   });
 });

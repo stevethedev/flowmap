@@ -77,7 +77,7 @@ describe("useTeaching", () => {
     });
     expect(got).toBe(preview);
     expect(a.previewEntry).toHaveBeenCalledWith("[[ignore]]", "stage.ts:18", call.keys[0], ["f"]);
-    expect(show).toHaveBeenLastCalledWith(after, ["f"]);
+    expect(show).toHaveBeenLastCalledWith(after, ["f"], expect.any(Function));
     expect(hook.result.current.since?.boxes.get("actor:OpenAI")).toBe("added");
     expect(hook.result.current.previewing).toBe(true);
     hook.rerender({ v: after, scope: "case-a" });
@@ -116,11 +116,11 @@ describe("useTeaching", () => {
       await hook.result.current.preview("[[ignore]]");
     });
     show.mockClear();
-    let saved: string | null = "x";
+    let saved: { current: boolean } | string = "x";
     await act(async () => {
       saved = await hook.result.current.save("[[ignore]]");
     });
-    expect(saved).toBeNull();
+    expect(saved).toEqual({ current: true });
     expect(a.saveEntry).toHaveBeenCalledWith("[[ignore]]", "stage.ts:18");
     expect(show).not.toHaveBeenCalled();
     expect(hook.result.current.teaching).toBeNull();
@@ -247,7 +247,7 @@ describe("useTeaching", () => {
       await one;
     });
     expect(show).toHaveBeenCalledTimes(1);
-    expect(show).toHaveBeenLastCalledWith(second, ["f"]);
+    expect(show).toHaveBeenLastCalledWith(second, ["f"], expect.any(Function));
     expect(hook.result.current.previewing).toBe(true);
   });
 
@@ -358,7 +358,7 @@ describe("useTeaching", () => {
       one = hook.result.current.preview("[[ignore]]");
     });
     await waitFor(() => {
-      expect(show).toHaveBeenCalledWith(after, ["f"]);
+      expect(show).toHaveBeenCalledWith(after, ["f"], expect.any(Function));
     });
     let back: Promise<void> = Promise.resolve();
     act(() => {
@@ -392,7 +392,7 @@ describe("useTeaching", () => {
       one = hook.result.current.preview("[[ignore]]");
     });
     await waitFor(() => {
-      expect(show).toHaveBeenCalledWith(after, ["f"]);
+      expect(show).toHaveBeenCalledWith(after, ["f"], expect.any(Function));
     });
     act(() => {
       hook.result.current.drop();
@@ -426,7 +426,7 @@ describe("useTeaching", () => {
       one = hook.result.current.preview("[[ignore]]");
     });
     await waitFor(() => {
-      expect(show).toHaveBeenCalledWith(after, ["f"]);
+      expect(show).toHaveBeenCalledWith(after, ["f"], expect.any(Function));
     });
     act(() => {
       hook.result.current.drop();
@@ -449,11 +449,11 @@ describe("useTeaching", () => {
       await hook.result.current.preview("[[ignore]]");
     });
     show.mockClear();
-    let saved: string | null = "x";
+    let saved: { current: boolean } | string = "x";
     await act(async () => {
       saved = await hook.result.current.save("[[ignore]]");
     });
-    expect(saved).toBeNull();
+    expect(saved).toEqual({ current: true });
     expect(show).toHaveBeenCalledWith(before, ["f"]);
     expect(hook.result.current.teaching).toBeNull();
     expect(hook.result.current.previewing).toBe(false);
@@ -481,6 +481,125 @@ describe("useTeaching", () => {
     expect(hook.result.current.teaching).toBeNull();
   });
 
+  it("replaces the call taught with the one read again after an update, keeping the session", async () => {
+    const fresh: UnknownCall = { ...call, keys: [...call.keys] };
+    const a = api();
+    const { hook } = setup(a);
+    await waitFor(() => {
+      expect(a.unknownCalls).toHaveBeenCalledTimes(1);
+    });
+    act(() => {
+      hook.result.current.start(call);
+    });
+    vi.mocked(a.unknownCalls).mockResolvedValue([fresh]);
+    hook.rerender({ v: view({ boxes: [box("f")] }), scope: "case-a" });
+    await waitFor(() => {
+      expect(hook.result.current.teaching).toBe(fresh);
+    });
+  });
+
+  it("lets go of the call when an update changes its arguments or takes it away", async () => {
+    const a = api();
+    const { hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    vi.mocked(a.unknownCalls).mockResolvedValue([{ ...call, args: ["other", "req"] }]);
+    hook.rerender({ v: view({ boxes: [box("f")] }), scope: "case-a" });
+    await waitFor(() => {
+      expect(hook.result.current.teaching).toBeNull();
+    });
+    act(() => {
+      hook.result.current.start(call);
+    });
+    vi.mocked(a.unknownCalls).mockResolvedValue([]);
+    hook.rerender({ v: view({ boxes: [box("g")] }), scope: "case-a" });
+    await waitFor(() => {
+      expect(hook.result.current.teaching).toBeNull();
+    });
+  });
+
+  it("hands show a guard that turns false once the preview being laid out is let go", async () => {
+    const { show, hook } = setup(api(), () => new Promise<void>(() => {}));
+    act(() => {
+      hook.result.current.start(call);
+    });
+    act(() => {
+      void hook.result.current.preview("[[ignore]]");
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledTimes(1);
+    });
+    const current = show.mock.calls[0]?.[2] as (() => boolean) | undefined;
+    expect(current?.()).toBe(true);
+    hook.rerender({ v: before, scope: "case-b" });
+    expect(current?.()).toBe(false);
+  });
+
+  it("leaves another call alone when a save finishes after it was started", async () => {
+    let finish: (redrawn: boolean) => void = () => {};
+    const a = api({
+      saveEntry: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      ),
+    });
+    const other: UnknownCall = { ...call, site: "stage.ts:30" };
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let saved: Promise<{ current: boolean } | string> = Promise.resolve("");
+    act(() => {
+      saved = hook.result.current.save("[[ignore]]");
+    });
+    await act(async () => {
+      await hook.result.current.stop();
+    });
+    act(() => {
+      hook.result.current.start(other);
+    });
+    show.mockClear();
+    await act(async () => {
+      finish(false);
+      expect(await saved).toEqual({ current: false });
+    });
+    expect(hook.result.current.teaching).toBe(other);
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it("still counts a save as current when its own update took the call away first", async () => {
+    let finish: (redrawn: boolean) => void = () => {};
+    const a = api({
+      saveEntry: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      ),
+    });
+    const { hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    let saved: Promise<{ current: boolean } | string> = Promise.resolve("");
+    act(() => {
+      saved = hook.result.current.save("[[ignore]]");
+    });
+    // The save's re-analysis lands before the save does: the call is covered now, so it is gone.
+    vi.mocked(a.unknownCalls).mockResolvedValue([]);
+    hook.rerender({ v: view({ boxes: [box("f")] }), scope: "case-a" });
+    await waitFor(() => {
+      expect(hook.result.current.teaching).toBeNull();
+    });
+    await act(async () => {
+      finish(true);
+      expect(await saved).toEqual({ current: true });
+    });
+  });
+
   it("gives back why a preview or a save failed", async () => {
     const a = api({
       previewEntry: vi.fn(() => Promise.reject(new Error("write exactly one entry, not 0"))),
@@ -505,7 +624,7 @@ describe("useTeaching", () => {
       module: "clsx",
       function: "default",
       teach: { kind: "ignore", module: "clsx", function: "default" },
-      text: "",
+      text: '[[ignore]]\nmodule = "clsx"\nfunction = "default"',
       builtin: false,
     };
     act(() => {
@@ -516,7 +635,7 @@ describe("useTeaching", () => {
       await hook.result.current.save("[[fluent]]");
     });
     expect(a.saveEntry).not.toHaveBeenCalled();
-    expect(a.replaceEntry).toHaveBeenCalledWith("ignore", 2, { module: "clsx", function: "default" }, "[[fluent]]", "a.ts:3");
+    expect(a.replaceEntry).toHaveBeenCalledWith("ignore", 2, row.text, "[[fluent]]", "a.ts:3");
     expect(hook.result.current.editing).toBeNull();
     expect(hook.result.current.teaching).toBeNull();
   });

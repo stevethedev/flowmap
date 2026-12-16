@@ -113,6 +113,16 @@ describe("previewLines", () => {
     ]);
     expect(previewLines(preview({ gaps_before: 0, gaps_after: 1 }))).toEqual(["No change in this view", "1 new gap"]);
   });
+
+  it("counts changed, changed-inside and removed boxes, so no change is said only when nothing differs", () => {
+    const cmp = comparison({
+      boxes: [{ id: "f", label: "f", kind: "function", change: "removed", parent: null }],
+      changed: ["a", "b"],
+      inside: ["b", "c"],
+    });
+    expect(previewLines(preview({ comparison: cmp }))).toEqual(["2 boxes changed", "1 closed box changed inside", "1 box gone"]);
+    expect(previewLines(preview({ comparison: comparison({ inside: ["c"] }) }))).toEqual(["1 closed box changed inside"]);
+  });
 });
 
 describe("saveBlock", () => {
