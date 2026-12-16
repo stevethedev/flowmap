@@ -381,19 +381,18 @@ pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
-/// then reads the project again and re-runs the use case on screen.
+/// then reads the project again and re-runs the use case on screen. Gives back whether that run
+/// stored a fresh analysis, whose update redraws the diagram; when not, the webview puts its own back.
 #[tauri::command]
-pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: String, site: String) -> Res<()> {
+pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: String, site: String) -> Res<bool> {
     let teach = Teach::parse(&toml)?;
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     project::append_catalog(&root, &teach.to_toml(&site).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     state.forget_caches();
-    if crate::reread(&app, &root) {
-        tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &root, &FileChanges::default()))
-            .await
-            .map_err(|e| e.to_string())?;
+    if !crate::reread(&app, &root) {
+        return Ok(false);
     }
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &root, &FileChanges::default())).await.map_err(|e| e.to_string())
 }
 
 /// Where in the code a box or a line is: a box where it is written, a line each call it

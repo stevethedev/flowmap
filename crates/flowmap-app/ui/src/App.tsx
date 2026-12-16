@@ -28,7 +28,7 @@ import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { actorsOf } from "./model/teach";
-import { markOf, type Selection, type Trace } from "./model/selection";
+import { markOf, shownTrace, type Selection, type Trace } from "./model/selection";
 import type { BoxKind, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
@@ -101,7 +101,14 @@ function Workspace(): React.JSX.Element {
 
   // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
   const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
-  const teach = useTeaching(backend, { view, open, show: showKept, enabled: useCase !== "" && !inSystem, scope: useCase });
+  const teach = useTeaching(backend, {
+    view,
+    open,
+    show: showKept,
+    enabled: useCase !== "" && !inSystem,
+    scope: useCase,
+    visible: panel === "teach" && side.panel.shown,
+  });
 
   const runCase = useCallback(
     async (id: string) => {
@@ -315,6 +322,8 @@ function Workspace(): React.JSX.Element {
 
   const rename = useCallback(
     async (datum: string, name: string) => {
+      // A preview is not the analysis: a rename would redraw the real diagram under it.
+      if (teach.previewing) return "Go back from the preview to rename.";
       try {
         const r = await backend.rename(open, datum, name);
         await show(r.shown.view, r.shown.open, undefined, true);
@@ -325,7 +334,7 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [open, show],
+    [open, show, teach.previewing],
   );
 
   const boxOf = useMemo(() => new Map((view?.boxes ?? []).map((b) => [b.id, b])), [view]);
@@ -363,11 +372,12 @@ function Workspace(): React.JSX.Element {
 
   const ui: Ui = useMemo(() => {
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
+    const t = shownTrace(trace, teach.previewing);
     return {
       ...boxFacts(view),
-      trace,
+      trace: t,
       canTrace: !inSystem && !teach.previewing,
-      mark: (d) => markOf(trace, d),
+      mark: (d) => markOf(t, d),
       pickDatum,
       toggle: toggleBox,
       madeAt: (d) => at.get(d) ?? null,

@@ -566,10 +566,12 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     true
 }
 
-fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
+/// Re-runs the use case on screen and sends `flowmap://updated`. Gives back whether it stored a fresh
+/// analysis, which the update then draws: not when nothing runs, the run is stale, or it failed or kept the last good one.
+fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> bool {
     let state = app.state::<App>();
     let Some(case) = lock(&state.case).clone() else {
-        return;
+        return false;
     };
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
@@ -585,8 +587,9 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
     // Another folder opened meanwhile: this run is not about what is on screen.
     let open = lock(&state.root);
     if state.generation.load(Ordering::SeqCst) != generation || !same_root(open.as_deref(), root) {
-        return;
+        return false;
     }
+    let mut stored = false;
     let updated = match result {
         // A file mid-edit: keep the last good diagram, say where (design: Edge cases).
         Ok((analysis, tier)) if !analysis.model.diagnostics.broken.is_empty() && lock(&state.analysis).is_some() => {
@@ -598,12 +601,14 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
         Ok((analysis, tier)) => {
             let d = analysis.model.diagnostics.clone();
             *lock(&state.analysis) = Some(analysis);
+            stored = true;
             Updated { tier, millis: millis(started), problem: None, stale: !d.broken.is_empty(), diagnostics: Some(d) }
         }
         Err(e) => Updated { tier: 0, millis: millis(started), problem: Some(e), diagnostics: None, stale: false },
     };
     drop(app.emit("flowmap://updated", updated));
     drop(open);
+    stored
 }
 
 #[derive(Serialize, ts_rs::TS)]

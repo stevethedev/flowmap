@@ -9,6 +9,11 @@ export interface Trace {
   readonly path: DatumPath;
 }
 
+/** The trace the canvas and inspector show: none while a preview covers the analysis it was traced in. */
+export function shownTrace(trace: Trace | null, previewing: boolean): Trace | null {
+  return previewing ? null : trace;
+}
+
 /** How a datum draws: the traced one red, its path bold, the rest plain or faded. */
 export type Mark = "datum" | "path" | "plain" | "faded";
 

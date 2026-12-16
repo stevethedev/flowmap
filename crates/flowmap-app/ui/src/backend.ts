@@ -57,8 +57,8 @@ export const backend = {
     invoke<Preview>("preview_entry", { toml, site, origin, open }),
   /** For each key, the unknown calls across every use case an entry with it would cover. */
   keyReach: (keys: Key[]): Promise<Reach[]> => invoke<Reach[]>("key_reach", { keys }),
-  /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. */
-  saveEntry: (toml: string, site: string): Promise<null> => invoke<null>("save_entry", { toml, site }),
+  /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. True when that run redraws the diagram. */
+  saveEntry: (toml: string, site: string): Promise<boolean> => invoke<boolean>("save_entry", { toml, site }),
   /** Boxes and data of the use case whose names hold `query`, best first. */
   search: (query: string): Promise<Hit[]> => invoke<Hit[]>("search", { query }),
   /** The view with every container of box `id` opened too, so it shows. */
