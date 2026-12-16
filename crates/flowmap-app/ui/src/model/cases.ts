@@ -23,6 +23,14 @@ export function afterRemoving(before: readonly HasId[], now: readonly HasId[], i
   return (after ?? prior ?? now.at(0))?.id ?? null;
 }
 
+/**
+ * Whether `next`, chosen by `afterRemoving` after the list changed from `before`, must be run: any case
+ * but the one shown, and that one too when it was not in `before` (it is not running, whatever its id).
+ */
+export function mustRun(before: readonly HasId[], id: string, next: string): boolean {
+  return next !== "" && (next !== id || !before.some((c) => c.id === id));
+}
+
 /** The status line for the system view `view`: how many use cases it joins. */
 export function systemStatus(view: { readonly boxes: readonly Pick<VisibleBox, "kind">[] }): string {
   const n = view.boxes.filter((b) => b.kind === "usecase").length;
