@@ -216,7 +216,7 @@ npm run changeset                                # a changelog note for a change
    the store's `settings` table. Webview `CodePlaces` in the inspector for a box or a line.
    Hedge `hedge build` (`fixtures/acceptance/hedge-build/`): **done**, Tier 1 from the repository root. Run with
    `FLOWMAP_HEDGE=/tmp/hedge` (clone hedge-lang/hedge, check out `8ebde9f`; nothing to install); it also fails over
-   `FLOWMAP_HEDGE_SECONDS` (default 60, CI 120). The walk entered a function once per call path, which is
+   `FLOWMAP_HEDGE_SECONDS` (default 60, CI 180). The walk entered a function once per call path, which is
    exponential on a compiler (the analyzer ran out of memory). Rule 5.1 summaries (`flow/summary.rs`): a call reuses
    an earlier walk when it is the same call, through the same last `summary::CONTEXT` (3) calls, in the same use
    case, with arguments made alike (`summary::ident`: where a datum was made and, recursively, from what; kept in

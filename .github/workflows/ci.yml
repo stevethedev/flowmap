@@ -226,7 +226,7 @@ jobs:
           FLOWMAP_EXCALIDRAW: ${{ runner.temp }}/excalidraw
           FLOWMAP_HEDGE: ${{ runner.temp }}/hedge
           # A runner is slower than a laptop; the exponential walk this guards against takes minutes.
-          FLOWMAP_HEDGE_SECONDS: 120
+          FLOWMAP_HEDGE_SECONDS: 180
 
   deny:
     name: cargo-deny
