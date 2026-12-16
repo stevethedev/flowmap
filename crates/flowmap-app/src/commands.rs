@@ -408,8 +408,8 @@ pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
-/// then reads the project again and re-runs the use case on screen. Gives back whether that run
-/// stored a fresh analysis, whose update redraws the diagram; when not, the webview puts its own back.
+/// then reads the project again and re-runs the use case on screen. Gives back whether an update
+/// will redraw the diagram (this run's, or a run that took over); when not, the webview puts its own back.
 #[tauri::command]
 pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: String, site: String) -> Res<bool> {
     let teach = Teach::parse(&toml)?;
