@@ -653,7 +653,8 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
 }
 
 /// Re-runs the use case on screen and sends `flowmap://updated`. Gives back whether it stored a fresh
-/// analysis, which the update then draws: not when nothing runs, the run is stale, or it failed or kept the last good one.
+/// analysis, which the update then draws: not when nothing runs, an opening use case will run instead, the run is stale,
+/// or it failed or kept the last good one.
 fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> bool {
     let state = app.state::<App>();
     // The root checked, and the generation taken, under one lock: another folder opened since the
