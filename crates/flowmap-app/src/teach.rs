@@ -261,6 +261,22 @@ mod tests {
         Key { module: module.into(), function: function.into() }
     }
 
+    /// The entries `provenance` names behind `t`, every box open, as `kind module function`.
+    fn hit_names(model: &Model, tree: &Tree, own: &Own<'_>, t: &Target<'_>) -> Vec<String> {
+        let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
+        provenance(model, tree, t, &open, own).iter().map(|h| format!("{} {} {}", h.kind, h.module, h.function)).collect()
+    }
+
+    /// The fastify-reply fixture analyzed with `catalog`.
+    fn fastify(catalog: &Catalog) -> (Model, Tree, flowmap_core::Entry) {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/fastify-reply");
+        let entry = flowmap_core::Entry::load(&dir.join("entry.json")).unwrap();
+        let opts = Options { catalog: catalog.clone(), ..Options::new(Tier::One, Level::Function) };
+        let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        (model, tree, entry)
+    }
+
     #[test]
     fn a_preview_shows_the_actor_an_entry_adds_and_whether_it_covers_the_call() {
         let teach = Teach::Exchange { module: "openai".into(), function: "OpenAI.*.*".into(), actor: "OpenAI".into() };
@@ -290,14 +306,8 @@ mod tests {
         let opts = Options { catalog: j.catalog.clone(), ..Options::new(Tier::One, Level::Function) };
         let model = flowmap_core::analyze_model(&j.src, &j.entry, &opts).unwrap();
         let tree = Tree::from_trace(&model.trace_at(Level::Function), &j.name);
-        let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
         let handle = "stage.ts#SummaryStage.handle";
-        let names = |t: Target<'_>| -> Vec<String> {
-            provenance(&model, &tree, &t, &open, &Own { actor: &j.entry.actor, catalog: &j.catalog })
-                .iter()
-                .map(|h| format!("{} {} {}", h.kind, h.module, h.function))
-                .collect()
-        };
+        let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &j.entry.actor, catalog: &j.catalog }, &t);
         let openai = ["exchange openai OpenAI.*.*".to_owned()];
         assert_eq!(names(Target::Line { asker: handle, answerer: "actor:OpenAI" }), openai);
         assert_eq!(names(Target::Box("actor:OpenAI")), openai);
@@ -310,17 +320,9 @@ mod tests {
 
     #[test]
     fn the_use_cases_actor_is_behind_its_actor_less_sinks() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/fastify-reply");
-        let entry = flowmap_core::Entry::load(&dir.join("entry.json")).unwrap();
         let catalog = Catalog::builtin();
-        let opts = Options { catalog: catalog.clone(), ..Options::new(Tier::One, Level::Function) };
-        let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &opts).unwrap();
-        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
-        let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
-        let own = Own { actor: &entry.actor, catalog: &catalog };
-        let names = |t: Target<'_>| -> Vec<String> {
-            provenance(&model, &tree, &t, &open, &own).iter().map(|h| format!("{} {} {}", h.kind, h.module, h.function)).collect()
-        };
+        let (model, tree, entry) = fastify(&catalog);
+        let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
         let send = "sink fastify FastifyReply.send".to_owned();
         assert!(names(Target::Box("actor:Client")).contains(&send), "{:?}", names(Target::Box("actor:Client")));
         let sender = model.catalog_hits().iter().find(|h| h.function == "FastifyReply.send").unwrap().box_id.clone();
@@ -330,18 +332,10 @@ mod tests {
 
     #[test]
     fn a_sink_shadowed_by_one_with_an_actor_is_not_behind_the_use_cases_actor() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/fastify-reply");
-        let entry = flowmap_core::Entry::load(&dir.join("entry.json")).unwrap();
         let project = "[[sink]]\nmodule = \"fastify\"\nfunction = \"FastifyReply.send\"\npayload = 0\nactor = \"Mail\"\n";
         let catalog = Catalog::parse(project).unwrap().with(Catalog::builtin());
-        let opts = Options { catalog: catalog.clone(), ..Options::new(Tier::One, Level::Function) };
-        let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &opts).unwrap();
-        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
-        let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
-        let own = Own { actor: &entry.actor, catalog: &catalog };
-        let names = |t: Target<'_>| -> Vec<String> {
-            provenance(&model, &tree, &t, &open, &own).iter().map(|h| format!("{} {} {}", h.kind, h.module, h.function)).collect()
-        };
+        let (model, tree, entry) = fastify(&catalog);
+        let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
         assert!(model.catalog_hits().iter().any(|h| h.function == "FastifyReply.send"), "{:?}", model.catalog_hits());
         let send = "sink fastify FastifyReply.send".to_owned();
         assert!(!names(Target::Box("actor:Client")).contains(&send), "{:?}", names(Target::Box("actor:Client")));
