@@ -641,7 +641,6 @@ impl Entries<'_, '_> {
         else {
             return;
         };
-        let args: Vec<&Expression<'_>> = it.arguments.iter().filter_map(|a| a.as_expression()).collect();
         let Some(h) = handler_arg(&it.arguments, *handler).map(Expression::without_parentheses) else { return };
         let by_arg = title.and_then(|i| handler_arg(&it.arguments, i)).and_then(|a| self.text(a));
         let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
@@ -665,7 +664,7 @@ impl Entries<'_, '_> {
                 // The key the walk names a site by: the first argument's text, when it is not the
                 // handler and holds no space (`registerJob("rebuild-index", fn)`).
                 let key = (*handler != 0)
-                    .then(|| args.first().and_then(|a| self.text(a)))
+                    .then(|| handler_arg(&it.arguments, 0).and_then(|a| self.text(a)))
                     .flatten()
                     .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace));
                 if let Some(k) = key.filter(|_| inline.is_some() || named_fn.is_some() || made_fn) {
