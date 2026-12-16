@@ -359,16 +359,17 @@ function Workspace(): React.JSX.Element {
   // The system view made again, where the camera is: Rust forgets it whenever the settings change.
   const systemRedraws = useRef(0);
   const redrawSystem = useCallback(async (): Promise<void> => {
-    const n = ++systemRedraws.current;
     // A use case picked meanwhile, or a newer redraw, wins: this view is no longer the one on screen.
     const mine = ++drawing.current;
     const left = (): boolean => shown.current.useCase !== SYSTEM_CASE || drawing.current !== mine;
+    // Making the system view clears the use case on screen, so one picked meanwhile is left alone,
+    // and so is a try on it.
+    if (left()) return;
+    const n = ++systemRedraws.current;
     // The system view takes the canvas back: a try on it goes, and none starts until it is drawn.
     if (dropTry() !== null) leftover.current = { open: null };
     setRedrawingSystem(true);
     try {
-      // Making the system view clears the use case on screen, so one picked meanwhile is left alone.
-      if (left()) return;
       const s = await backend.systemView();
       if (left()) return;
       await show(s.view, s.open, undefined, true, () => !left());
