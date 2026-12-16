@@ -29,7 +29,7 @@ import { useTrying } from "./hooks/useTrying";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
-import { afterRemoving, isSuperseded, systemStatus } from "./model/cases";
+import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./model/cases";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -91,6 +91,8 @@ function Workspace(): React.JSX.Element {
   const [mode, setMode] = useState<Mode>("diagram");
   // A saved file's redraw is on its way: what is on screen until it lands may be a try's, never the use case's.
   const [redrawing, setRedrawing] = useState(false);
+  // The system view is made again after a settings change: a try started now would be drawn over.
+  const [redrawingSystem, setRedrawingSystem] = useState(false);
   const side = usePanel();
   const { show: showSide } = side;
   // Find use cases, Diagnostics and Stale bring the side panel back when it is hidden, even when
@@ -134,9 +136,11 @@ function Workspace(): React.JSX.Element {
   // still drawing reads them after an await.
   const shown = useRef({ project, useCase });
   shown.current = { project, useCase };
+  // Bumped by each run and each system redraw after a settings change: only the newest one is drawn.
+  const drawing = useRef(0);
 
   // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
-  const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
+  const showKept = useCallback((v: View, o: readonly string[], current?: () => boolean) => show(v, o, undefined, true, current), [show]);
   const teach = useTeaching(backend, {
     view,
     open,
@@ -163,7 +167,7 @@ function Workspace(): React.JSX.Element {
   const comparing = useComparison(project, view, open, comparable({ useCase, inSystem, tried: trying.tried }), fail);
   // What is saved is the use case's own view, never a try or a preview on top of it, nor what is
   // still on screen while another use case is analyzed (a dropped try stays there until then).
-  const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing || busy || redrawing);
+  const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing || busy || redrawing || redrawingSystem);
   // A dropped try's or preview's diagram is still on screen until the use case's own is drawn, with
   // the boxes to redraw it with (null: those on screen). Kept across runs: a newer one may inherit it.
   const leftover = useRef<{ readonly open: readonly string[] | null } | null>(null);
@@ -185,6 +189,8 @@ function Workspace(): React.JSX.Element {
       if (dropTry() !== null) leftover.current = { open: null };
       setStarting(null);
       setPanel((p) => (p === "start" ? "inspector" : p));
+      // A system redraw still on its way gives way to this run, the system view's included.
+      drawing.current += 1;
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -253,7 +259,13 @@ function Workspace(): React.JSX.Element {
       leftover.current = null;
       say(p.problem ?? "");
       const first = p.cases.at(0);
-      if (first) void runCase(p.last_case ?? first.id);
+      if (first) {
+        void runCase(p.last_case ?? first.id);
+        return;
+      }
+      // No use case runs: a case added later with the old one's id is not taken for it.
+      shown.current = { project: p, useCase: "" };
+      setUseCase("");
     },
     [runCase, say, dropTry, resetTeaching],
   );
@@ -373,22 +385,39 @@ function Workspace(): React.JSX.Element {
   }, [show, pulse, say, fail, rereadCatalog, clearCanvas]);
 
   // The system view made again, where the camera is: Rust forgets it whenever the settings change.
+  const systemRedraws = useRef(0);
   const redrawSystem = useCallback(async (): Promise<void> => {
-    // A use case picked meanwhile wins: this view is no longer the one on screen.
-    const left = (): boolean => shown.current.useCase !== SYSTEM_CASE;
+    // A use case picked meanwhile, or a newer redraw, wins: this view is no longer the one on screen.
+    const mine = ++drawing.current;
+    const left = (): boolean => shown.current.useCase !== SYSTEM_CASE || drawing.current !== mine;
+    // Making the system view clears the use case on screen, so one picked meanwhile is left alone,
+    // and so is a try on it.
+    if (left()) return;
+    const n = ++systemRedraws.current;
+    // The system view takes the canvas back: a try on it goes, and none starts until it is drawn.
+    if (dropTry() !== null) leftover.current = { open: null };
+    setRedrawingSystem(true);
     try {
       const s = await backend.systemView();
       if (left()) return;
-      await show(s.view, s.open, undefined, true);
+      await show(s.view, s.open, undefined, true, () => !left());
       if (left()) return;
+      leftover.current = null;
       // A reload after a settings error clears it.
       say(systemStatus(s.view));
     } catch (e) {
       // A newer run or newer settings replaced it; their own redraw follows.
       if (isSuperseded(e) || left()) return;
+      // A try's diagram is still on screen: clear it, so nothing of it is taken for the system view.
+      if (leftover.current) {
+        leftover.current = null;
+        clearCanvas();
+      }
       fail(e);
+    } finally {
+      if (n === systemRedraws.current) setRedrawingSystem(false);
     }
-  }, [show, say, fail]);
+  }, [show, say, fail, dropTry, clearCanvas]);
   // Settings edited on disk: the use cases may differ. A use case still there follows in the
   // re-run's update; one removed or renamed gives way to its neighbour; with none shown, the first
   // one added runs; the system view is made again (design: Teaching Flowmap).
@@ -404,12 +433,14 @@ function Workspace(): React.JSX.Element {
         await redrawSystem();
         return;
       }
-      if (next === id) return;
       if (next !== "") {
-        void runCase(next);
+        if (mustRun(before?.cases ?? [], id, next)) void runCase(next);
         return;
       }
       if (id === "") return;
+      // The canvas empties: a try on it goes too, so Back has nothing of the removed use case to restore.
+      dropTry();
+      leftover.current = null;
       setUseCase("");
       setView(null);
       say("No use cases are left in .flowmap/use-cases.toml");
@@ -422,7 +453,7 @@ function Workspace(): React.JSX.Element {
         f();
       });
     };
-  }, [runCase, say, redrawSystem, rereadCatalog]);
+  }, [runCase, say, redrawSystem, rereadCatalog, dropTry]);
 
   /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
   const { tried, toggle: toggleTried } = trying;
@@ -584,10 +615,10 @@ function Workspace(): React.JSX.Element {
     backend.openProject().then(opened, fail);
   };
 
-  const { previewing, back: backFromPreview } = teach;
+  const { back: backFromPreview } = teach;
   const findUseCases = useCallback(async () => {
-    // A preview gives way first: a tried suggestion's boxes must open.
-    if (previewing) await backFromPreview();
+    // A preview gives way first, one still being drawn too: a tried suggestion's boxes must open.
+    await backFromPreview();
     openPanel("suggest");
     setSuggested(null);
     try {
@@ -596,7 +627,7 @@ function Workspace(): React.JSX.Element {
       setPanel("inspector");
       fail(e);
     }
-  }, [fail, openPanel, previewing, backFromPreview]);
+  }, [fail, openPanel, backFromPreview]);
   const addUseCases = useCallback(
     async (ids: string[]) => {
       try {
@@ -628,7 +659,7 @@ function Workspace(): React.JSX.Element {
   const removeEntry = useCallback(
     async (row: CatalogRow): Promise<string | null> => {
       try {
-        await backend.removeEntry(row.kind, row.index, { module: row.module, function: row.function });
+        await backend.removeEntry(row.kind, row.index, row.text);
         say(`Removed ${row.module} ${row.function} from .flowmap/catalog.toml`);
         readCatalog();
         // Re-running the use case on screen does not draw the system view: it is made again here.
@@ -797,10 +828,10 @@ function Workspace(): React.JSX.Element {
                 ranks={ranking.ranks}
                 progress={ranking.progress}
                 tried={trying.tried}
-                busy={busy || redrawing}
+                busy={busy || redrawing || redrawingSystem}
                 onTry={async (id) => {
                   // The use case being analyzed or redrawn would take the canvas from under the try.
-                  if (busy || redrawing) return "Wait for the analysis to finish.";
+                  if (busy || redrawing || redrawingSystem) return "Wait for the analysis to finish.";
                   const e = await trying.start(id);
                   if (!e) say("Preview, not saved");
                   return e;
@@ -873,13 +904,15 @@ function Workspace(): React.JSX.Element {
                 onSave={async (toml) => {
                   const edited = teach.editing !== null;
                   const e = await teach.save(toml);
-                  if (!e) {
-                    say("Saved to .flowmap/catalog.toml");
-                    if (inSystem) void redrawSystem();
+                  if (typeof e === "string") return e;
+                  say("Saved to .flowmap/catalog.toml");
+                  if (inSystem) void redrawSystem();
+                  // A save superseded by another call taught leaves that call's panel where it is.
+                  if (e.current) {
                     if (edited) showCatalog();
                     else setPanel("diagnostics");
                   }
-                  return e;
+                  return null;
                 }}
                 onBack={() => {
                   void teach.back();

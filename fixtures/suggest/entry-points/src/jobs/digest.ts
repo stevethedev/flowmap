@@ -34,3 +34,17 @@ export function startLocal(): void {
 export function startGiven(run: () => Promise<void>): void {
   registerJob('given-run', run)
 }
+
+// A local named as a module function hides it: not the module's `pollInbox`.
+export function startShadowed(): void {
+  const pollInbox = async () => {
+    await sendDigest()
+  }
+  cron.schedule('* * * * *', pollInbox)
+}
+
+// A local that is data hides the module's function too.
+export function startData(): void {
+  const pollInbox = { every: 5 }
+  registerJob('data-poll', pollInbox)
+}

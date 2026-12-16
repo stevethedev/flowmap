@@ -15,8 +15,8 @@ use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Ranked, Renamed, Res, SUPERSEDED, Settled, Shown,
-    Started, SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job,
-    settled, tsc, watch, write_atomic,
+    Started, Step, SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project,
+    run_job, settled, step, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -87,7 +87,6 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
             }
             *slot = compiler;
         }
-        let done = result?;
         tries += 1;
         // Checked under the watcher's lock, which is held until the use case is on record: a
         // change the watcher leaves to this run moves the epoch first.
@@ -95,10 +94,10 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         if state.generation.load(Ordering::SeqCst) != generation {
             return Err(SUPERSEDED.into());
         }
-        match settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries) {
-            Settled::Done => break (done, analyzing),
-            Settled::Again => {}
-            Settled::GaveUp => return Err("the project kept changing while this use case opened; open it again".into()),
+        match step(result, settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries)) {
+            Step::Show(done) => break (done, analyzing),
+            Step::Again => {}
+            Step::Fail(e) => return Err(e),
         }
     };
     // Where this use case was left; else the top level: the actors and the system as
@@ -606,21 +605,18 @@ pub(crate) async fn preview_entry(state: State<'_, App>, toml: String, site: Str
 /// The use cases are analyzed once, then kept until a file or the settings change.
 #[tauri::command]
 pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<Reach>> {
-    Ok(teach::reach(&across(&state).await?.facts, &keys))
+    Ok(teach::reach(&across(&state).await?.0.facts, &keys))
 }
 
-/// Every use case's facts, run once and kept until a file or the settings change.
-async fn across(state: &App) -> Res<Across> {
-    let cached = lock(&state.across).get();
-    let started = match cached {
-        Ok(a) => return Ok(a),
-        Err(epoch) => epoch,
-    };
-    let jobs = all_jobs(state)?;
-    let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-    let a = facts(&models);
-    lock(&state.across).put(started, a.clone());
-    Ok(a)
+/// Every use case's facts, run once and kept until a file or the settings change, with the
+/// epoch they are kept at. Facts a change made old while they ran are worked out again.
+async fn across(state: &App) -> Res<(Across, u64)> {
+    crate::kept(&state.across, &state.across_running, || async {
+        let jobs = all_jobs(state)?;
+        let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
+        Ok(facts(&models))
+    })
+    .await
 }
 
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
@@ -629,30 +625,35 @@ async fn across(state: &App) -> Res<Across> {
 #[tauri::command]
 pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    let read = lock(&state.across).epoch();
     let mut rows = project::catalog_rows(&root).map_err(|e| e.to_string())?;
+    let (a, kept) = across(&state).await?;
+    // The settings changed while the facts were worked out: the rows are read again to match them.
+    if kept != read {
+        rows = project::catalog_rows(&root).map_err(|e| e.to_string())?;
+    }
     rows.extend(project::builtin_rows());
-    let a = across(&state).await?;
     Ok(CatalogList { entries: teach::uses(rows, &a.facts), complete: a.complete })
 }
 
-/// Removes the project's entry `kind` number `index`, if it still has the key `expect`, then
+/// Removes the project's entry `kind` number `index`, if it still reads as `expect` (its row's text), then
 /// reads the project again and re-runs the use case on screen.
 #[tauri::command]
-pub(crate) async fn remove_entry(app: AppHandle, state: State<'_, App>, kind: String, index: usize, expect: Key) -> Res<()> {
+pub(crate) async fn remove_entry(app: AppHandle, state: State<'_, App>, kind: String, index: usize, expect: String) -> Res<()> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     project::remove_catalog_entry(&root, &kind, index, &expect).map_err(|e| e.to_string())?;
     settings_changed(app, &state, &root).await.map(drop)
 }
 
 /// Puts the entry `toml` holds, after a comment naming `site`, in place of the project's entry
-/// `kind` number `index`, if it still has the key `expect`. Gives back what `save_entry` does.
+/// `kind` number `index`, if it still reads as `expect`. Gives back what `save_entry` does.
 #[tauri::command]
 pub(crate) async fn replace_entry(
     app: AppHandle,
     state: State<'_, App>,
     kind: String,
     index: usize,
-    expect: Key,
+    expect: String,
     toml: String,
     site: String,
 ) -> Res<bool> {
@@ -678,8 +679,29 @@ async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -
 /// `open` open, each marked built in or the project's.
 #[tauri::command]
 pub(crate) fn provenance(state: State<'_, App>, target: CodeTarget, open: Vec<String>) -> Res<Vec<Provenance>> {
+    provenance_shown(&state, &target, open)
+}
+
+/// While a suggestion is tried (kept until Back, a drop or another try), the Inspector asks about
+/// its diagram: the try's run answers, with its own actor and catalog. Else the use case on screen.
+fn provenance_shown(state: &App, target: &CodeTarget, open: Vec<String>) -> Res<Vec<Provenance>> {
     let builtins = project::builtin_rows();
     let open: BTreeSet<String> = open.into_iter().collect();
+    let t = match target {
+        CodeTarget::Box { id } => teach::Target::Box(id),
+        CodeTarget::Line { asker, answerer } => teach::Target::Line { asker, answerer },
+    };
+    let tried = lock(&state.trying)
+        .as_ref()
+        .map(|tr| teach::provenance(&tr.model, &tr.tree, &t, &open, &teach::Own { actor: &tr.actor, catalog: &tr.catalog }));
+    let hits = match tried {
+        Some(hits) => hits,
+        None => saved_provenance(state, &t, &open)?,
+    };
+    Ok(hits.into_iter().map(|hit| Provenance { builtin: teach::is_builtin(&hit, &builtins), hit }).collect())
+}
+
+fn saved_provenance(state: &App, t: &teach::Target<'_>, open: &BTreeSet<String>) -> Res<Vec<flowmap_core::catalog::Hit>> {
     let case = lock(&state.case).clone().ok_or("no use case is shown")?;
     let (actor, catalog) = {
         let guard = lock(&state.project);
@@ -691,13 +713,9 @@ pub(crate) fn provenance(state: State<'_, App>, target: CodeTarget, open: Vec<St
     };
     let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let t = match &target {
-        CodeTarget::Box { id } => teach::Target::Box(id),
-        CodeTarget::Line { asker, answerer } => teach::Target::Line { asker, answerer },
-    };
-    let hits = teach::provenance(&a.model, &a.tree, &t, &open, &teach::Own { actor: &actor, catalog: &catalog });
+    let hits = teach::provenance(&a.model, &a.tree, t, open, &teach::Own { actor: &actor, catalog: &catalog });
     drop(guard);
-    Ok(hits.into_iter().map(|hit| Provenance { builtin: teach::is_builtin(&hit, &builtins), hit }).collect())
+    Ok(hits)
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
@@ -715,9 +733,19 @@ pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: Stri
 /// stands for, `rel:line` within the use case's source folder.
 #[tauri::command]
 pub(crate) fn code_places(state: State<'_, App>, target: CodeTarget, open: Vec<String>) -> Res<Vec<String>> {
+    places_shown(&state, &target, open)
+}
+
+/// The try's places while one is kept (see `provenance_shown`), else the use case's.
+fn places_shown(state: &App, target: &CodeTarget, open: Vec<String>) -> Res<Vec<String>> {
+    let tried = lock(&state.trying).as_ref().map(|t| places(&t.model, target, open.clone()));
+    tried.map_or_else(|| saved_places(state, target, open), Ok)
+}
+
+fn saved_places(state: &App, target: &CodeTarget, open: Vec<String>) -> Res<Vec<String>> {
     let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let places = places(a, &target, open);
+    let places = places(&a.model, target, open);
     drop(guard);
     Ok(places)
 }
@@ -726,20 +754,26 @@ pub(crate) fn code_places(state: State<'_, App>, target: CodeTarget, open: Vec<S
 /// from the analysis, and must be a file inside the source folder reached through no link.
 #[tauri::command]
 pub(crate) fn open_code(state: State<'_, App>, target: CodeTarget, open: Vec<String>, nth: usize) -> Res<()> {
-    let place = {
-        let guard = lock(&state.analysis);
-        let a = guard.as_ref().ok_or("nothing is analyzed")?;
-        let place = places(a, &target, open).into_iter().nth(nth);
-        drop(guard);
-        place.ok_or("that is not in the code")?
-    };
-    let (rel, line) = place.rsplit_once(':').ok_or("no line")?;
-    let line: u32 = line.parse().map_err(|e| format!("no line ({e})"))?;
-    let case = lock(&state.case).clone().ok_or("no use case is shown")?;
-    let j = job(&state, &case)?;
-    let path = editor::inside(&j.src, rel)?;
+    let (path, line) = code_at(&state, &target, open, nth)?;
     let chosen = state.with_store(|s| s.setting("editor")).flatten().filter(|e| editor::known(e)).unwrap_or_else(|| "vscode".into());
     editor::open(&editor::target(&chosen, &path, line)?)
+}
+
+/// The file and line of the `nth` place of `target`, checked to be inside the source folder: the
+/// try's folder and run while one is kept (see `provenance_shown`), else the use case's.
+fn code_at(state: &App, target: &CodeTarget, open: Vec<String>, nth: usize) -> Res<(PathBuf, u32)> {
+    let tried = lock(&state.trying).as_ref().map(|t| (places(&t.model, target, open.clone()), t.src.clone()));
+    let (all, src) = if let Some(pair) = tried {
+        pair
+    } else {
+        let all = saved_places(state, target, open)?;
+        let case = lock(&state.case).clone().ok_or("no use case is shown")?;
+        (all, job(state, &case)?.src)
+    };
+    let place = all.into_iter().nth(nth).ok_or("that is not in the code")?;
+    let (rel, line) = place.rsplit_once(':').ok_or("no line")?;
+    let line: u32 = line.parse().map_err(|e| format!("no line ({e})"))?;
+    Ok((editor::inside(&src, rel)?, line))
 }
 
 /// The editor code opens in, and the ones Flowmap knows.
@@ -1047,5 +1081,43 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
         assert_eq!(broken.diagnostics.broken.len(), 1);
         assert!(!facts(&[ran(broken)]).complete);
+    }
+
+    /// A run over the system fixture, with the queue client a sink, as a try would make it.
+    fn tried(entry: &str, actor: &str) -> find::Trying {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");
+        let queue = "[[sink]]\nmodule = \"./queues\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\n";
+        let job = Job {
+            src,
+            source: ".".into(),
+            tsconfig: None,
+            entry: flowmap_core::Entry { entry: entry.into(), actor: actor.into(), event: None, site: None },
+            name: "src".into(),
+            catalog: flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(queue).unwrap()),
+            names: flowmap_core::flow::Names::default(),
+        };
+        find::Trying::run(entry, &job).unwrap()
+    }
+
+    #[test]
+    fn the_inspector_answers_from_the_try_while_one_is_shown() {
+        let state = App::default();
+        let saved = tried("deliver.ts#DeliveryStage.handle", "Queue");
+        *lock(&state.analysis) = Some(Analysis { model: saved.model, tree: saved.tree, tier: 1 });
+        let t = tried("decide.ts#onDecide", "Client");
+        let decide = t.tree.nodes.keys().find(|k| k.ends_with("#onDecide")).unwrap().clone();
+        let expected = t.model.code_of(&decide).unwrap();
+        *lock(&state.trying) = Some(t);
+        let target = CodeTarget::Box { id: decide };
+        assert_eq!(places_shown(&state, &target, vec![]).unwrap(), std::slice::from_ref(&expected));
+        let (path, line) = code_at(&state, &target, vec![], 0).unwrap();
+        let (rel, at) = expected.rsplit_once(':').unwrap();
+        assert!(path.ends_with(rel), "{path:?}");
+        assert_eq!(line.to_string(), at);
+        let hits = provenance_shown(&state, &CodeTarget::Box { id: "actor:Queue".into() }, vec![]).unwrap();
+        assert!(hits.iter().any(|p| p.hit.function == "QueueClient.add" && !p.builtin), "{:?}", hits.len());
+        // Back: the saved use case answers again.
+        find::stop(&state.trying, &state.try_generation);
+        assert!(places_shown(&state, &target, vec![]).unwrap().is_empty());
     }
 }
