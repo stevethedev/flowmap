@@ -34,7 +34,7 @@ import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
-import { actorChoices, draftFor, type Starting } from "./model/start";
+import { actorChoices, canStartOn, draftFor, type Starting } from "./model/start";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
 import { comparable } from "./model/since";
@@ -553,7 +553,7 @@ function Workspace(): React.JSX.Element {
     [readCatalog, say, inSystem, redrawSystem],
   );
   const shownStart = draftFor(starting, useCase);
-  const canStartHere = view !== null && !inSystem && !teach.previewing && trying.tried === null;
+  const canStartHere = canStartOn({ view, inSystem, previewing: teach.previewing, tried: trying.tried !== null, busy });
   const startHere = useCallback(
     async (from: StartFrom): Promise<void> => {
       setStarting({ from, useCase, draft: null, problem: null });

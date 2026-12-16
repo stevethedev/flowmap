@@ -262,19 +262,47 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
     Ok(open_watching(&app, &state, &root))
 }
 
-/// The project read again after a change to its use cases, the analysis on screen kept.
-fn reread(state: &App) -> Res<Opened> {
-    let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
-    let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
+/// A change a command made to `.flowmap/use-cases.toml`, by use case id.
+enum Took<'a> {
+    Started(&'a str),
+    Renamed(&'a str, &'a str),
+    Removed(&'a str),
+}
+
+/// The project in use after a command's own change to its use cases, the analysis on screen
+/// kept. Only that change is taken over: a hand edit not yet read (an entry, the catalog,
+/// names) still differs from the settings in use, so the watcher reads it and runs again.
+fn reread(state: &App, took: &Took<'_>) -> Res<Opened> {
+    // The use case a start added, as it reads back from disk.
+    let started = match took {
+        Took::Started(id) => {
+            let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
+            let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
+            fresh.cases.get(*id).cloned().ok_or("the new use case did not read back")?.into()
+        }
+        Took::Renamed(..) | Took::Removed(_) => None,
+    };
+    let mut guard = lock(&state.project);
+    let p = guard.as_mut().ok_or("no project is open")?;
+    match *took {
+        Took::Started(id) => p.cases.extend(started.map(|case| (id.to_owned(), case))),
+        Took::Renamed(id, title) => {
+            if let Some(c) = p.cases.get_mut(id) {
+                c.title = Some(title.trim().to_owned());
+            }
+        }
+        Took::Removed(id) => drop(p.cases.remove(id)),
+    }
     // A use case removed is no longer the one on screen: a later save would analyze it again.
     let last_case = {
         let mut case = lock(&state.case);
-        *case = crate::still_shown(case.take(), |c| fresh.cases.contains_key(c));
+        *case = crate::still_shown(case.take(), |c| p.cases.contains_key(c));
         case.clone()
     };
-    let o = Opened { name: fresh.name.clone(), cases: fresh.summaries(), problem: None, last_case };
-    *lock(&state.project) = Some(fresh);
-    state.forget_caches();
+    let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
+    drop(guard);
+    // The system view, the per-key reach and the earlier commit were made with the old use cases.
+    forget_derived(state);
     Ok(o)
 }
 
@@ -320,7 +348,8 @@ pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: Stri
         (root, id, table)
     };
     project::append_use_cases(&root, &[(id.as_str(), table.as_str())]).map_err(|e| e.to_string())?;
-    Ok(Started { id, opened: reread(&state)? })
+    let opened = reread(&state, &Took::Started(&id))?;
+    Ok(Started { id, opened })
 }
 
 /// Gives a use case a new title; its id, and the views saved under it, stay.
@@ -328,7 +357,7 @@ pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: Stri
 pub(crate) fn rename_use_case(state: State<'_, App>, id: String, title: String) -> Res<Opened> {
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     project::rename_use_case(&root, &id, &title).map_err(|e| e.to_string())?;
-    reread(&state)
+    reread(&state, &Took::Renamed(&id, &title))
 }
 
 /// Takes a use case out of `.flowmap/use-cases.toml`.
@@ -336,7 +365,7 @@ pub(crate) fn rename_use_case(state: State<'_, App>, id: String, title: String) 
 pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     project::remove_use_case(&root, &id).map_err(|e| e.to_string())?;
-    reread(&state)
+    reread(&state, &Took::Removed(&id))
 }
 
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
@@ -862,9 +891,55 @@ mod tests {
         *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
         *lock(&state.case) = Some("b".into());
         project::remove_use_case(&dir, "b").unwrap();
-        let opened = reread(&state).unwrap();
+        let opened = reread(&state, &Took::Removed("b")).unwrap();
         assert_eq!(opened.last_case, None);
         assert_eq!(*lock(&state.case), None);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    /// A folder with use cases `a` and `b`, its project installed in a fresh `App`.
+    fn installed(name: &str) -> (PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("flowmap-app-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config =
+            "[a]\nsource = \"src\"\nentry = \"a.ts#f\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        let state = App::default();
+        *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        (dir, state)
+    }
+
+    #[test]
+    fn a_use_case_change_leaves_a_pending_hand_edit_to_the_watcher() {
+        let (dir, state) = installed("pending-edit");
+        std::fs::write(dir.join(project::CATALOG), "[[exchange]]\nmodule = \"db\"\nfunction = \"query\"\nactor = \"Database\"\n").unwrap();
+        let config = "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        project::rename_use_case(&dir, "b", "Bee").unwrap();
+        let opened = reread(&state, &Took::Renamed("b", "Bee")).unwrap();
+        assert_eq!(opened.cases.iter().find(|c| c.id == "b").map(|c| c.title.as_str()), Some("Bee"));
+        let on_disk = project::Project::open(&dir).unwrap();
+        let guard = lock(&state.project);
+        let p = guard.as_ref().unwrap();
+        assert_eq!(p.cases.get("a").map(|c| c.entry.entry.as_str()), Some("a.ts#f"));
+        assert!(!p.same_settings(&on_disk));
+        drop(guard);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_change_forgets_the_earlier_commit() {
+        let (dir, state) = installed("forget-earlier");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "b".into(), then: Analysis { model, tree, tier: 1 }, now: None });
+        project::remove_use_case(&dir, "b").unwrap();
+        reread(&state, &Took::Removed("b")).unwrap();
+        assert!(lock(&state.earlier).is_none());
         drop(std::fs::remove_dir_all(dir));
     }
 

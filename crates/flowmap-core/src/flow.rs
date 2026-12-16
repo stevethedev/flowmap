@@ -411,10 +411,13 @@ struct Run<'w, 'a> {
     gaps: BTreeSet<(String, String)>,
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
-    /// Each site a start offers, and the function (its file and where it starts) the walk
-    /// would find there: the first it meets, as the site walk does (Rule 6.16). `None`: a key
-    /// whose function no start is offered by (made elsewhere, or named), so none is.
-    start_sites: HashMap<String, Option<(usize, u32)>>,
+    /// Each call key (`file:KEY`) and the function the walk would find by it: the first one a
+    /// call with that key is handed, as the site walk does (Rule 6.16). `None`: one made
+    /// elsewhere, or named, so no start is offered by the key.
+    start_keys: HashMap<String, Option<(usize, u32)>>,
+    /// Where each function made in the walk starts (file and offset), and in what order it was
+    /// first made: a line site finds the first one made on its line (Rule 6.16).
+    made: BTreeMap<(usize, u32), usize>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
     hits: BTreeSet<crate::catalog::Hit>,
     data: Arena<Datum>,
@@ -468,7 +471,7 @@ struct Run<'w, 'a> {
     cur: Option<(usize, u32)>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
-    /// The keys of the calls being evaluated, innermost last, for naming handlers; and where
+    /// The keys of the calls being evaluated (`file:KEY`), innermost last, for naming handlers; and where
     /// the argument a call entry point names as its handler starts, when it names one (Rule 6.15).
     call_keys: Vec<(Option<String>, Option<u32>)>,
     /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
@@ -617,7 +620,8 @@ fn setup<'w, 'a>(
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
         unknown: BTreeMap::new(),
-        start_sites: HashMap::new(),
+        start_keys: HashMap::new(),
+        made: BTreeMap::new(),
         hits: BTreeSet::new(),
         data: Arena::new(),
         intern: HashMap::new(),
@@ -1705,6 +1709,9 @@ impl<'a> Run<'_, 'a> {
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
         self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
         let c = self.closures.len() - 1;
+        let at = (frame.file, def.span_start());
+        let order = self.made.len();
+        self.made.entry(at).or_insert(order);
         // An entry whose site is a function made on that line, with no event: the function
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
         // (Rule 6.10).
@@ -1712,12 +1719,13 @@ impl<'a> Run<'_, 'a> {
         // move when lines above it change: `enrichment-queue.ts:SUBMIT_ROUTE`.
         // A call entry point's key names only the argument it says is the handler, so
         // `registerAfter("x", () => before(), () => job())` names the second function.
-        let by_key = self
-            .call_keys
-            .last()
-            .filter(|(_, handler)| handler.is_none_or(|start| start == def.span_start()))
-            .and_then(|(k, _)| k.as_ref())
-            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        let by_key =
+            self.call_keys.last().filter(|(_, handler)| handler.is_none_or(|start| start == def.span_start())).and_then(|(k, _)| k.clone());
+        if let Some(k) = &by_key
+            && !self.start_keys.contains_key(k)
+        {
+            self.start_keys.insert(k.clone(), Some(at));
+        }
         if self.site_handler
             && let Some(s) =
                 self.site_match(&self.line_of(frame.file, def.span_start())).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
@@ -2482,52 +2490,58 @@ impl<'a> Run<'_, 'a> {
     /// a workspace function is its own entry; any other is the box that made it, at the site
     /// the walk would find it by (Rule 6.10): the call's key when the call is handed that one
     /// function and makes it, else the function's line. A site finds the first function the
-    /// walk meets there, in any call: a key finds the first function its call is handed, made
-    /// there or not, so a key another function has is left for its line, and of two functions
-    /// on one line only the first is offered.
-    fn starts(&mut self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
+    /// walk meets there, in any call, known or not: a key finds the first function its call is
+    /// handed (`start_keys`), a line the first function made on it (`made`). A line or key is
+    /// offered only to the function that owns it (Rule 6.16).
+    fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
         let is_fn = |v: &Val| matches!(v, Val::Func(..) | Val::Closure(_));
         let Some(first) = handed.iter().position(is_fn) else {
             return Vec::new();
         };
         let alone = handed.iter().filter(|v| is_fn(v)).count() == 1;
-        // Where a closure is made, and whether it is made in this call.
-        let place = |cl: &Closure<'_>| {
-            let at = (cl.file, cl.def.span_start());
-            (at, cl.file == frame.file && c.span.start <= at.1 && at.1 < c.span.end)
+        let place = |i: usize| {
+            let cl = self.closures.at(i);
+            (cl.file, cl.def.span_start())
         };
-        // The key goes to the first function handed, whether or not it is offered by it: only a
-        // closure made here is (`None` stands for any other).
-        let owner = match handed.get(first) {
-            Some(Val::Closure(i)) => Some(place(self.closures.at(*i))).filter(|(_, here)| *here).map(|(at, _)| at),
-            _ => None,
-        };
-        let keyed = self.call_key(frame, c).map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
-        // Claimed even when it is not offered, since the walk finds that function by it.
-        let claimed = keyed.as_ref().map(|k| *self.start_sites.entry(k.clone()).or_insert(owner));
-        let keyed = keyed.filter(|_| alone && owner.is_some() && claimed == Some(owner));
+        let keyed = self
+            .call_key(frame, c)
+            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
+            .filter(|k| alone && matches!(handed.get(first), Some(Val::Closure(i)) if self.start_keys.get(k) == Some(&Some(place(*i)))));
         let mut out = Vec::new();
         for (arg, v) in handed.iter().enumerate() {
             match v {
                 Val::Func(file, name) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
                 Val::Closure(i) => {
-                    let cl = self.closures.at(*i);
-                    let (at, _) = place(cl);
-                    let entry = cl.box_id.clone();
+                    let at = place(*i);
                     let site = if arg == first && keyed.is_some() {
                         keyed.clone()
                     } else {
-                        let line = self.line_of(at.0, at.1);
-                        (*self.start_sites.entry(line.clone()).or_insert(Some(at)) == Some(at)).then_some(line)
+                        self.first_on_line(at).then(|| self.line_of(at.0, at.1))
                     };
                     if let Some(site) = site {
-                        out.push(crate::unknown::Start { arg, entry, site: Some(site) });
+                        out.push(crate::unknown::Start { arg, entry: self.closures.at(*i).box_id.clone(), site: Some(site) });
                     }
                 }
                 _ => {}
             }
         }
         out
+    }
+
+    /// Whether the function made at `at` is the first the walk made on its line, so the line
+    /// finds it (Rule 6.16).
+    fn first_on_line(&self, at: (usize, u32)) -> bool {
+        let (file, start) = at;
+        let text = self.ws.files.at(file).text;
+        let Some((before, after)) = text.split_at_checked(start as usize) else {
+            return false;
+        };
+        let from = before.rfind('\n').map_or(0, |i| i + 1);
+        let to = after.find('\n').map_or(text.len(), |i| before.len() + i);
+        let (Ok(from), Ok(to)) = (u32::try_from(from), u32::try_from(to)) else {
+            return false;
+        };
+        self.made.range((file, from)..(file, to)).min_by_key(|(_, order)| **order).map(|(made, _)| *made) == Some(at)
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -3178,6 +3192,20 @@ impl<'a> Run<'_, 'a> {
         text(first).filter(|k| !k.is_empty() && !k.contains(char::is_whitespace))
     }
 
+    /// Whether `c` could hand a function: some argument is not a literal, nor a name or field
+    /// that holds no function.
+    fn may_hand_fn(&self, frame: &Frame, c: &CallExpression<'_>) -> bool {
+        c.arguments.iter().filter_map(|a| a.as_expression()).any(|e| match e.without_parentheses() {
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::TemplateLiteral(_) => false,
+            n @ (Expression::Identifier(_) | Expression::StaticMemberExpression(_)) => self.peek_fn(frame, n).is_some(),
+            _ => true,
+        })
+    }
+
     fn call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         // Every exchange made while this call runs was made in it, unless a call inside it
         // says otherwise.
@@ -3188,28 +3216,44 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn call_here(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
-        let key = if self.site_handler { self.call_key(frame, c) } else { None };
+        // A key is claimed by the first function a call with it is handed (`start_keys`), so a
+        // walk with no site reads keys only until they are claimed, and only for calls that
+        // could hand a function.
+        let key = self
+            .call_key(frame, c)
+            .filter(|_| self.site_handler || self.may_hand_fn(frame, c))
+            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
+            .filter(|k| self.site_handler || !self.start_keys.contains_key(k));
         // A call entry point names the argument that is its handler (Rule 6.15): only that one.
         let handler_arg = key.as_ref().and_then(|_| self.entry_point_handler(frame, &c.callee));
         let handler_expr = handler_arg.and_then(|i| c.arguments.iter().filter_map(|a| a.as_expression()).nth(i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
-        if let Some(k) = &key
-            && let Some(site) = self.site_match(&format!("{}:{k}", self.ws.files.at(frame.file).rel))
-            && !self.handler_sites.contains(&site)
-        {
+        if let Some(k) = &key {
+            let site = self.site_match(k).filter(|s| !self.handler_sites.contains(s));
+            let unclaimed = !self.start_keys.contains_key(k);
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
-            let handed = match (handler_arg, handler_expr) {
-                (Some(_), e) => e.and_then(|e| self.peek_fn(frame, e)),
-                (None, _) => c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e)),
+            let handed = if site.is_some() || unclaimed {
+                match (handler_arg, handler_expr) {
+                    (Some(_), e) => e.and_then(|e| self.peek_fn(frame, e)),
+                    (None, _) => c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e)),
+                }
+            } else {
+                None
             };
             if let Some(f) = handed
                 && let Some(t) = self.target(f)
             {
-                self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
-                self.handler_sites.insert(site.clone());
-                self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
+                // Made elsewhere: the key finds it, and no start offers it by the key.
+                if unclaimed {
+                    self.start_keys.insert(k.clone(), None);
+                }
+                if let Some(site) = site {
+                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
+                    self.handler_sites.insert(site.clone());
+                    self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
+                }
             }
         }
         let handler_start = handler_expr.map(|e| e.without_parentheses().span().start);

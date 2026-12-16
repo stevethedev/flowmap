@@ -24,6 +24,8 @@ export function main(): void {
   queue.later(async (a: string) => save(a)); queue.after(async (b: string) => erase(b));
   queue.consume("mail", async (b: string) => erase(b));
   queue.process("audit", async (a: string) => save(a));
+  queue.process("ping", async (a: string) => save(a)); queue.later(async (b: string) => erase(b));
+  [1].forEach((x) => save(String(x))); queue.after(async (b: string) => erase(b));
 }
 
 export function shutdown(reason: string): string {
