@@ -12,8 +12,9 @@ use crate::store::{SavedView, Store};
 use crate::teach::{self, Preview, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, forget_derived,
-    job, lock, millis, open_watching, places, project, run_job, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Settled, Shown,
+    SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job, settled,
+    tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -48,20 +49,25 @@ pub(crate) async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<O
     Ok(Some(open_watching(&app, &state, &root)))
 }
 
-/// How many times `analyze` runs a use case whose settings keep changing while it runs.
-const SETTINGS_RETRIES: u32 = 3;
-
 /// Analyzes one use case of the open project and returns its top view. From then on,
 /// a change to its sources re-analyzes it (see `watch`).
 #[tauri::command]
 pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
     let tsc = tsc(&app);
-    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // Marked as opening under the same lock the watcher reads it by: a change from now on is
+    // left to this run (`rerun`), and none before it can supersede it.
+    let generation = {
+        let mut analyzing = lock(&state.analyzing);
+        let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *analyzing = Some(generation);
+        generation
+    };
+    let _opening = Opening { state: &state, generation };
     let started = std::time::Instant::now();
-    // Settings replaced while it ran (the watcher only re-runs a use case already on screen):
-    // run again with the new ones, a few times at most, rather than show the old ones' result.
+    // Settings or sources changed while it ran (the watcher leaves them to it): run again with
+    // the new ones, a few times at most, rather than show the old ones' result.
     let mut tries = 0;
-    let (analysis, tier) = loop {
+    let ((analysis, tier), mut analyzing) = loop {
         let epoch = state.settings_epoch.load(Ordering::SeqCst);
         let job = job(&state, &case)?;
         let tsc = tsc.clone();
@@ -71,15 +77,26 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
             .await
             .map_err(|e| e.to_string())?;
-        *lock(&state.compiler) = compiler;
-        let done = result?;
-        // A newer analysis owns the compiler slot now: never clear it for a retry.
-        if state.generation.load(Ordering::SeqCst) != generation {
-            return Err("superseded by a newer analysis".into());
+        // A newer analysis owns the compiler slot now: never store into it, nor clear it for a retry.
+        {
+            let mut slot = lock(&state.compiler);
+            if !keeps_compiler(generation, state.generation.load(Ordering::SeqCst)) {
+                return Err(SUPERSEDED.into());
+            }
+            *slot = compiler;
         }
+        let done = result?;
         tries += 1;
-        if state.settings_epoch.load(Ordering::SeqCst) == epoch || tries >= SETTINGS_RETRIES {
-            break done;
+        // Checked under the watcher's lock, which is held until the use case is on record: a
+        // change the watcher leaves to this run moves the epoch first.
+        let analyzing = lock(&state.analyzing);
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return Err(SUPERSEDED.into());
+        }
+        match settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries) {
+            Settled::Done => break (done, analyzing),
+            Settled::Again => {}
+            Settled::GaveUp => return Err("the settings kept changing while this use case ran; open it again".into()),
         }
     };
     // Where this use case was left; else the top level: the actors and the system as
@@ -93,6 +110,8 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
     let diagnostics = analysis.model.diagnostics.clone();
     *lock(&state.analysis) = Some(analysis);
     *lock(&state.case) = Some(case);
+    *analyzing = None;
+    drop(analyzing);
     // The whole project: the compiler reads files outside the use case's source folder
     // (other packages, tsconfig), and must hear when they change.
     watch(&app, &state, std::path::Path::new(&root));
@@ -255,7 +274,9 @@ pub(crate) fn add_use_case(app: AppHandle, state: State<'_, App>, id: String) ->
 /// on screen is cleared, so saving the view and re-analysis leave the use cases alone.
 #[tauri::command]
 pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
-    state.generation.fetch_add(1, Ordering::SeqCst);
+    // What it is made from: a run begun later, or settings replaced meanwhile, make it old.
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let epoch = state.settings_epoch.load(Ordering::SeqCst);
     *lock(&state.case) = None;
     let cached = lock(&state.system).get();
     let started = match cached {
@@ -275,7 +296,13 @@ pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Sh
         })
         .collect();
     let view = flowmap_core::system::system(&cases);
-    lock(&state.system).put(started, view.clone());
+    {
+        let mut slot = lock(&state.system);
+        if !fresh(generation, state.generation.load(Ordering::SeqCst), epoch, state.settings_epoch.load(Ordering::SeqCst)) {
+            return Err(SUPERSEDED.into());
+        }
+        slot.put(started, view.clone());
+    }
     // Opened before any use case: watch the project, so a change makes the view again.
     if lock(&state.watcher).is_none()
         && let Some(root) = state.root()

@@ -66,6 +66,10 @@ struct App {
     /// Bumped each time the settings in use are replaced, so an analysis that read the old
     /// ones runs again (`analyze`).
     settings_epoch: AtomicU64,
+    /// The generation of the `analyze` opening a use case now, if any. The watcher leaves a
+    /// change to it rather than run the use case on screen (`rerun`); it is taken and cleared
+    /// under this lock with the generation and the settings epoch, so neither side misses the other.
+    analyzing: Mutex<Option<u64>>,
 }
 
 struct Earlier {
@@ -142,6 +146,22 @@ impl<T: Clone> Cache<T> {
 
 /// Each use case's unknown calls (design: Teaching Flowmap).
 type UnknownLists = Vec<teach::CaseCalls>;
+
+/// An `analyze` opening a use case: clears `App::analyzing` when it ends, however it ends,
+/// unless a newer one took it.
+struct Opening<'a> {
+    state: &'a App,
+    generation: u64,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut analyzing = lock(&self.state.analyzing);
+        if *analyzing == Some(self.generation) {
+            *analyzing = None;
+        }
+    }
+}
 
 /// What one analysis needs, read from the project.
 struct Job {
@@ -363,7 +383,9 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
                 settings |= note(&app, &root, &mut changes, ev);
             }
             let reread = settings && reread(&app, &root);
-            if !changes.is_empty() || reread {
+            // A batch the last project's watcher collected touches none of this one's state.
+            let state = app.state::<App>();
+            if (!changes.is_empty() || reread) && same_root(lock(&state.root).as_deref(), &root) {
                 // Any change can change any use case: the system view is made again.
                 app.state::<App>().forget_caches();
                 reanalyze(&app, &root, &changes);
@@ -438,8 +460,12 @@ fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: 
     for p in ev.paths {
         let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
         let skipped = p.file_name().and_then(|n| n.to_str()).is_none_or(flowmap_core::tsgo::skipped_dir);
+        // The watcher in the slot is another project's once that one is open.
+        let ours = || same_root(lock(&app.state::<App>().root).as_deref(), root);
         if is_dir && matches!(ev.kind, EventKind::Create(_)) && p == root.join(".flowmap") {
-            if let Some(w) = lock(&app.state::<App>().watcher).as_mut() {
+            if ours()
+                && let Some(w) = lock(&app.state::<App>().watcher).as_mut()
+            {
                 drop(w.watch(&p, notify::RecursiveMode::NonRecursive));
             }
             // What was written before the watch began.
@@ -448,7 +474,9 @@ fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: 
             let dirs = folders(&p).0;
             let state = app.state::<App>();
             let mut guard = lock(&state.watcher);
-            if let Some(w) = guard.as_mut() {
+            if ours()
+                && let Some(w) = guard.as_mut()
+            {
                 for dir in &dirs {
                     drop(w.watch(dir, notify::RecursiveMode::NonRecursive));
                 }
@@ -510,6 +538,64 @@ fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> Option<Strin
     case.filter(|c| has(c))
 }
 
+/// What the watcher does after a change.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Rerun {
+    /// Nothing is on screen to run again.
+    Skip,
+    /// A use case is opening: it runs again by itself (`analyze` sees the epoch move), and
+    /// running the one on screen before it would supersede it.
+    Defer,
+    /// Run this use case again.
+    Case(String),
+}
+
+/// What to run again after a change, `shown` being the use case on screen and `in_flight`
+/// whether `analyze` is opening one.
+fn rerun(shown: Option<String>, in_flight: bool) -> Rerun {
+    if in_flight { Rerun::Defer } else { shown.map_or(Rerun::Skip, Rerun::Case) }
+}
+
+/// Whether a run that took generation `ours` keeps its compiler, `now` being the newest
+/// generation: a newer run owns the slot.
+const fn keeps_compiler(ours: u64, now: u64) -> bool {
+    ours == now
+}
+
+/// Whether a system view made from generation `g0` and settings epoch `e0` is still current
+/// at `g1` and `e1`: no other run began and the settings were not replaced.
+const fn fresh(g0: u64, g1: u64, e0: u64, e1: u64) -> bool {
+    g0 == g1 && e0 == e1
+}
+
+/// What an opening use case does after a run that began at settings epoch `then`, the epoch
+/// being `now` and `tries` runs done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Settled {
+    /// The settings it read are those in use: show it.
+    Done,
+    /// They were replaced meanwhile: run again.
+    Again,
+    /// They kept changing: say so rather than show a result from old ones.
+    GaveUp,
+}
+
+/// How many times `analyze` runs a use case whose settings keep changing while it runs.
+const SETTINGS_RETRIES: u32 = 3;
+
+const fn settled(then: u64, now: u64, tries: u32) -> Settled {
+    if then == now {
+        Settled::Done
+    } else if tries >= SETTINGS_RETRIES {
+        Settled::GaveUp
+    } else {
+        Settled::Again
+    }
+}
+
+/// The error of a run a newer one replaced; the webview drops it without a word (`isSuperseded`).
+const SUPERSEDED: &str = "superseded by a newer analysis";
+
 /// Forgets what was made from the settings in use: the caches across use cases (`forget_caches`)
 /// and the use case at an earlier commit (reused by commit and use case alone).
 fn forget_derived(state: &App) {
@@ -570,16 +656,39 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
 /// analysis, which the update then draws: not when nothing runs, the run is stale, or it failed or kept the last good one.
 fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> bool {
     let state = app.state::<App>();
-    let Some(case) = lock(&state.case).clone() else {
-        return false;
+    // The root checked, and the generation taken, under one lock: another folder opened since the
+    // batch began has nothing of this run's, not even a newer generation to lose to it.
+    let (case, generation) = {
+        let open = lock(&state.root);
+        if !same_root(open.as_deref(), root) {
+            return false;
+        }
+        let analyzing = lock(&state.analyzing);
+        let shown = lock(&state.case).clone();
+        let case = match rerun(shown, analyzing.is_some()) {
+            Rerun::Skip => return false,
+            Rerun::Defer => {
+                state.settings_epoch.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+            Rerun::Case(case) => case,
+        };
+        let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(analyzing);
+        drop(open);
+        (case, generation)
     };
-    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let started = std::time::Instant::now();
     let kept = lock(&state.compiler).take();
     let result = match job(&state, &case) {
         Ok(j) => {
             let (result, compiler) = run_job(j, tsc(app).as_deref(), kept, changes);
-            *lock(&state.compiler) = compiler;
+            // A newer run owns the slot: this one's compiler is dropped.
+            let mut slot = lock(&state.compiler);
+            if keeps_compiler(generation, state.generation.load(Ordering::SeqCst)) {
+                *slot = compiler;
+            }
+            drop(slot);
             result
         }
         Err(e) => Err(e),
@@ -624,14 +733,36 @@ struct Renamed {
     label: Option<String>,
 }
 
+/// How many temporary names `write_atomic` tries before it gives up.
+const TEMP_TRIES: u32 = 16;
+
 /// Writes through a temporary file beside `path` and a rename, so a symlink at `path`
-/// is replaced, never written through (design: Security).
+/// is replaced, never written through (design: Security). The temporary file is made new
+/// (`create_new`: a path already there, a link too, is refused, never followed), under
+/// another name when one is taken.
 pub(crate) fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.flowmap-{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    let pid = std::process::id();
+    let mut taken = None;
+    for n in 0..TEMP_TRIES {
+        let tmp = if n == 0 { dir.join(format!(".{name}.flowmap-{pid}")) } else { dir.join(format!(".{name}.flowmap-{pid}-{n}")) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => {
+                taken = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((tmp, mut file)) = taken else {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("no free temporary name beside {name}")));
+    };
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    written.and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
         drop(std::fs::remove_file(&tmp));
     })
 }
@@ -896,6 +1027,55 @@ mod settings_tests {
         assert_eq!(lock(&state.system).get().map(drop), Err(1));
         assert_eq!(lock(&state.across).get().map(drop), Err(1));
         assert!(lock(&state.earlier).is_none());
+    }
+
+    #[test]
+    fn a_change_while_a_use_case_opens_is_left_to_it() {
+        assert_eq!(rerun(Some("a".into()), true), Rerun::Defer);
+        assert_eq!(rerun(None, true), Rerun::Defer);
+        assert_eq!(rerun(Some("a".into()), false), Rerun::Case("a".into()));
+        assert_eq!(rerun(None, false), Rerun::Skip);
+    }
+
+    #[test]
+    fn a_run_keeps_its_compiler_only_while_it_is_the_newest() {
+        assert!(keeps_compiler(3, 3));
+        assert!(!keeps_compiler(3, 4));
+    }
+
+    #[test]
+    fn a_system_view_is_kept_only_when_nothing_newer_began() {
+        assert!(fresh(5, 5, 1, 1));
+        assert!(!fresh(5, 6, 1, 1));
+        assert!(!fresh(5, 5, 1, 2));
+        assert!(!fresh(5, 6, 1, 2));
+    }
+
+    #[test]
+    fn a_use_case_whose_settings_keep_changing_gives_up() {
+        assert_eq!(settled(1, 1, 1), Settled::Done);
+        assert_eq!(settled(1, 2, 1), Settled::Again);
+        assert_eq!(settled(1, 2, 2), Settled::Again);
+        assert_eq!(settled(1, 2, 3), Settled::GaveUp);
+        assert_eq!(settled(1, 1, 3), Settled::Done);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_never_writes_through_a_link_at_its_temporary_path() {
+        let root = std::env::temp_dir().join(format!("flowmap-atomic-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let target = root.join("project/catalog.toml");
+        let first_tmp = root.join(format!("project/.catalog.toml.flowmap-{}", std::process::id()));
+        std::os::unix::fs::symlink(&outside, &first_tmp).unwrap();
+        write_atomic(&target, "new text").unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new text");
+        assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        drop(std::fs::remove_dir_all(&root));
     }
 
     #[test]
