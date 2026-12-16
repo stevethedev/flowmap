@@ -20,7 +20,7 @@ pub(crate) enum StartFrom {
 }
 
 /// The use case that would start there, before the person names it and its actor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub(crate) struct Draft {
     pub entry: String,
     pub site: Option<String>,

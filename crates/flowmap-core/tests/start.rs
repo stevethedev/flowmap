@@ -42,6 +42,10 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
             // A keyed function has its line too, and so does a function a known call is
             // handed (line 28): the later calls' functions on those lines are not offered.
             "worker.ts:27 | 1 | worker.ts#main | worker.ts:ping",
+            // A key a call with no function had first (line 42, a factory; line 44, a template
+            // making a function): the key names the later call's, which is what runs.
+            "worker.ts:43 | 1 | worker.ts#more | worker.ts:digest2",
+            "worker.ts:45 | 1 | worker.ts#more | worker.ts:digest3",
             // Handed with a key before it: the key names it, and survives edits above it.
             "worker.ts:7 | 1 | worker.ts#main | worker.ts:digest",
         ],
@@ -56,6 +60,8 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
         ("worker.ts:17", "queue.retry", 2),
         ("worker.ts:23", "queue.process", 1),
         ("worker.ts:25", "queue.consume", 1),
+        ("worker.ts:43", "queue.process", 1),
+        ("worker.ts:45", "queue.process", 1),
     ];
     for u in model.unknown_calls() {
         for s in &u.starts {
@@ -96,6 +102,37 @@ fn a_start_is_offered_only_where_its_site_finds_it() {
     for u in model.unknown_calls() {
         for s in &u.starts {
             let started = Entry { entry: s.entry.clone(), actor: "Scheduler".into(), event: None, site: s.site.clone() };
+            assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
+        }
+    }
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A function made in a DOM event's handler runs only while that handler does, and an entry
+/// holds one site: the handler's own or the inner function's, not both. So no start is offered
+/// for it, and every start offered still analyzes (Rule 6.16).
+#[test]
+fn a_function_made_in_a_dom_event_handler_offers_no_start() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-dom-event-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+    let app = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { save } from \"./store\";\n",
+        "export function App() {\n",
+        "  return <button onClick={() => queue.process(\"digest\", (job: string) => save(job))}>Go</button>;\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("app.tsx"), app).unwrap();
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process");
+    assert!(process.is_some_and(|u| u.starts.is_empty()), "{:#?}", model.unknown_calls());
+    for u in model.unknown_calls() {
+        for s in &u.starts {
+            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
             assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
         }
     }

@@ -42,6 +42,7 @@ import type {
   BoxKind,
   CatalogRow,
   Diagnostics,
+  Draft,
   Hit,
   Opened,
   StartFrom,
@@ -168,6 +169,8 @@ function Workspace(): React.JSX.Element {
   const leftover = useRef<{ readonly open: readonly string[] | null } | null>(null);
   // The last use case run: only it ends `busy`, since a superseded one ends while it still analyzes.
   const runs = useRef(0);
+  // Each project opened: a command answering for an earlier one changes nothing on screen.
+  const projects = useRef(0);
 
   // Starting a use case here: from a function's box (a search hit reveals one) or a function an
   // unknown call is handed. Not from a preview, whose analysis is not the one on screen.
@@ -237,6 +240,7 @@ function Workspace(): React.JSX.Element {
   const opened = useCallback(
     (p: Opened | null) => {
       if (!p) return;
+      projects.current += 1;
       dropTry();
       setProject(p);
       setProjectKey((k) => k + 1);
@@ -322,6 +326,9 @@ function Workspace(): React.JSX.Element {
         return;
       }
       setStale(null);
+      // A start drafted from the old analysis may name another function now: it is drafted again.
+      setStarting(null);
+      setPanel((p) => (p === "start" ? "inspector" : p));
       const n = ++redraws.current;
       const current = (): boolean => n === redraws.current;
       // Nothing is saved until the use case's own diagram is back (as while a use case is analyzed).
@@ -650,13 +657,17 @@ function Workspace(): React.JSX.Element {
     [openPanel, useCase],
   );
   const addStarted = useCallback(
-    async (from: StartFrom, title: string, actor: string): Promise<string | null> => {
+    async (from: StartFrom, expect: Draft, title: string, actor: string): Promise<string | null> => {
+      // Another project opened meanwhile changes nothing here; another use case picked keeps the canvas.
+      const [n, p0] = [runs.current, projects.current];
       try {
-        const r = await backend.startUseCase(from, title, actor);
+        const r = await backend.startUseCase(from, expect, title, actor);
+        if (projects.current !== p0) return null;
         setProject(r.opened);
+        say(`Added ${title} to .flowmap/use-cases.toml`);
+        if (runs.current !== n) return null;
         setStarting(null);
         setPanel("inspector");
-        say(`Added ${title} to .flowmap/use-cases.toml`);
         void runCase(r.id);
         return null;
       } catch (e) {
@@ -678,12 +689,16 @@ function Workspace(): React.JSX.Element {
     [useCase, say],
   );
   const removeCase = useCallback(async (): Promise<string | null> => {
+    // Another project opened meanwhile changes nothing here; another use case picked keeps the canvas.
+    const [n, p0] = [runs.current, projects.current];
     try {
       const before = project?.cases ?? [];
       const p = await backend.removeUseCase(useCase);
+      if (projects.current !== p0) return null;
       setProject(p);
       setPanel("inspector");
       say("Removed from .flowmap/use-cases.toml");
+      if (runs.current !== n) return null;
       const next = afterRemoving(before, p.cases, useCase);
       if (next === null) {
         setUseCase("");
@@ -830,7 +845,9 @@ function Workspace(): React.JSX.Element {
                 draft={shownStart.draft}
                 problem={shownStart.problem}
                 actors={actorChoices(view)}
-                onStart={(title, actor) => addStarted(shownStart.from, title, actor)}
+                onStart={(title, actor) =>
+                  shownStart.draft ? addStarted(shownStart.from, shownStart.draft, title, actor) : Promise.resolve("nothing is drafted yet")
+                }
                 onClose={() => {
                   setStarting(null);
                   setPanel("inspector");

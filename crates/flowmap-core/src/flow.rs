@@ -538,6 +538,9 @@ struct Run<'w, 'a> {
     call_at: Option<(usize, u32)>,
     /// The entry names a function by its line, not a DOM event: any function made there.
     site_handler: bool,
+    /// The DOM event prop (`onClick`) whose handler is running: a function made now runs only
+    /// inside it, and an entry holds one site, so it offers no start (Rule 6.16).
+    in_event: Option<String>,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
@@ -780,6 +783,7 @@ fn setup<'w, 'a>(
         sites: Vec::new(),
         call_at: None,
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
+        in_event: None,
         entry_actor: entry.actor.clone(),
         entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
@@ -2888,6 +2892,7 @@ impl<'a> Run<'_, 'a> {
         for (arg, v) in handed.iter().enumerate() {
             match v {
                 Val::Func(file, name) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
+                Val::Closure(_) if self.in_event.is_some() => {}
                 Val::Closure(i) => {
                     let at = place(*i);
                     let site = if arg == first && keyed.is_some() {
@@ -3601,9 +3606,10 @@ impl<'a> Run<'_, 'a> {
 
     fn call_here(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         // A key is claimed by the first function a call with it is handed (`start_keys`), so a
-        // walk with no site reads keys only until they are claimed, and only for calls that
-        // could hand a function.
-        let may_hand = self.site_handler || self.may_hand_fn(frame, c);
+        // walk with no site reads keys only until they are claimed. Every walk reads them only
+        // for calls that could hand a function, so a site walk finds a key where the walk that
+        // offered it did, not in a call that hands nothing but makes a function deeper.
+        let may_hand = self.may_hand_fn(frame, c);
         let key = self
             .call_key(frame, c)
             .filter(|_| may_hand)
@@ -4825,7 +4831,9 @@ impl<'a> Run<'_, 'a> {
         }
         frame.inset.insert(ev);
         self.stack = vec![t.box_id.clone()];
+        let was = self.in_event.replace(h.prop.clone());
         self.exec_body(&mut frame, t.def);
+        self.in_event = was;
         for (d, from) in std::mem::take(&mut frame.updated) {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }

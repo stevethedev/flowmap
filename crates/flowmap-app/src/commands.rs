@@ -292,19 +292,14 @@ enum Took<'a> {
 /// kept. Only that change is taken over: a hand edit not yet read (an entry, the catalog,
 /// names) still differs from the settings in use, so the watcher reads it and runs again.
 fn reread(state: &App, took: &Took<'_>) -> Res<Opened> {
-    // The use case a start added, as it reads back from disk.
-    let started = match took {
-        Took::Started(id) => {
-            let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
-            let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
-            Some(fresh.cases.get(*id).cloned().ok_or("the new use case did not read back")?)
-        }
-        Took::Renamed(..) | Took::Removed(_) => None,
-    };
     let mut guard = lock(&state.project);
     let p = guard.as_mut().ok_or("no project is open")?;
     match *took {
-        Took::Started(id) => p.cases.extend(started.map(|case| (id.to_owned(), case))),
+        // The use case a start added, as it reads back from disk.
+        Took::Started(id) => {
+            let case = p.read_use_case(id).map_err(|e| e.to_string())?;
+            p.cases.insert(id.to_owned(), case);
+        }
         Took::Renamed(id, title) => {
             if let Some(c) = p.cases.get_mut(id) {
                 c.title = Some(title.trim().to_owned());
@@ -313,13 +308,26 @@ fn reread(state: &App, took: &Took<'_>) -> Res<Opened> {
         Took::Removed(id) => drop(p.cases.remove(id)),
     }
     // A use case removed is no longer the one on screen: a later save would analyze it again.
-    let last_case = {
+    let (was_shown, last_case) = {
         let mut case = lock(&state.case);
+        let was = case.is_some();
         *case = crate::still_shown(case.take(), |c| p.cases.contains_key(c));
-        case.clone()
+        (was, case.clone())
     };
     let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
     drop(guard);
+    if was_shown && o.last_case.is_none() {
+        // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing
+        // of it. Under the root lock, which `reanalyze` holds while it checks and stores.
+        let root = lock(&state.root);
+        {
+            let mut analyzing = lock(&state.analyzing);
+            state.generation.fetch_add(1, Ordering::SeqCst);
+            *analyzing = None;
+        }
+        *lock(&state.analysis) = None;
+        drop(root);
+    }
     // The system view, the per-key reach and the earlier commit were made with the old use cases.
     forget_derived(state);
     Ok(o)
@@ -338,9 +346,14 @@ pub(crate) fn draft_use_case(state: State<'_, App>, from: StartFrom) -> Res<Draf
 
 /// Adds the use case that starts at `from`, beside the one on screen (same folder and
 /// tsconfig), titled `title` and started by `actor`. Rust reads the entry again from the
-/// analysis; the webview sends no path.
+/// analysis; the webview sends no path. `expect` is the draft the person saw: an update since
+/// may have put another function there, and then nothing is added.
 #[tauri::command]
-pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: String, actor: String) -> Res<Started> {
+pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, expect: Draft, title: String, actor: String) -> Res<Started> {
+    start_case(&state, &from, &expect, &title, &actor)
+}
+
+fn start_case(state: &App, from: &StartFrom, expect: &Draft, title: &str, actor: &str) -> Res<Started> {
     let (title, actor) = (title.trim(), actor.trim());
     if title.is_empty() {
         return Err("a use case needs a title".into());
@@ -351,10 +364,13 @@ pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: Stri
     let draft = {
         let guard = lock(&state.analysis);
         let a = guard.as_ref().ok_or("nothing is analyzed")?;
-        let d = start::draft(&a.model, &a.tree, &from)?;
+        let d = start::draft(&a.model, &a.tree, from)?;
         drop(guard);
         d
     };
+    if draft != *expect {
+        return Err("that function changed since it was shown; look at it again".into());
+    }
     let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
     let (root, id, table) = {
         let guard = lock(&state.project);
@@ -367,7 +383,7 @@ pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: Stri
         (root, id, table)
     };
     project::append_use_cases(&root, &[(id.as_str(), table.as_str())]).map_err(|e| e.to_string())?;
-    let opened = reread(&state, &Took::Started(&id))?;
+    let opened = reread(state, &Took::Started(&id))?;
     Ok(Started { id, opened })
 }
 
@@ -916,10 +932,53 @@ mod tests {
         let state = App::default();
         *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
         *lock(&state.case) = Some("b".into());
+        // Its analysis is on screen, and a re-analysis of it may be running.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1 });
+        let running = state.generation.load(Ordering::SeqCst);
+        *lock(&state.analyzing) = Some(running);
         project::remove_use_case(&dir, "b").unwrap();
         let opened = reread(&state, &Took::Removed("b")).unwrap();
         assert_eq!(opened.last_case, None);
         assert_eq!(*lock(&state.case), None);
+        // The running one stores nothing, and a refresh draws nothing of it.
+        assert!(!keeps_compiler(running, state.generation.load(Ordering::SeqCst)));
+        assert_eq!(*lock(&state.analyzing), None);
+        assert!(lock(&state.analysis).is_none());
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_started_use_case_reads_back_when_the_catalog_does_not() {
+        let (dir, state) = installed("start-broken-catalog");
+        std::fs::write(dir.join(project::CATALOG), "[[exchange]\nnot toml").unwrap();
+        project::append_use_cases(&dir, &[("c", "[c]\nsource = \"src\"\nentry = \"c.ts#h\"\nactor = \"Queue\"\n")]).unwrap();
+        let opened = reread(&state, &Took::Started("c")).unwrap();
+        assert!(opened.cases.iter().any(|c| c.id == "c"));
+        assert!(lock(&state.project).as_ref().unwrap().cases.contains_key("c"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_start_is_refused_when_the_call_now_hands_another_function() {
+        let (dir, state) = installed("start-changed");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/start/project/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "worker.ts#main", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        let key = model.unknown_calls().iter().find(|u| u.site == "worker.ts:7").and_then(|u| u.keys.first().cloned()).unwrap();
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1 });
+        *lock(&state.case) = Some("a".into());
+        let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
+        // Shown before an edit: the call's function then started at its line.
+        let shown = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:7".into()), title: "process".into() };
+        assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
+        assert!(!std::fs::read_to_string(dir.join(project::CONFIG)).unwrap().contains("digest"));
+        let now = Draft { site: Some("worker.ts:digest".into()), title: "process digest".into(), ..shown };
+        assert_eq!(start_case(&state, &from, &now, "Digest", "Queue").unwrap().id, "digest");
         drop(std::fs::remove_dir_all(dir));
     }
 

@@ -461,6 +461,21 @@ impl Project {
         Ok(p)
     }
 
+    /// Use case `id` as it reads back from `use-cases.toml`, its paths checked. Nothing else is
+    /// read, so a broken catalog or names file, or another case's path, does not lose a case
+    /// just written; the watcher reports those when it reads the project again.
+    pub(crate) fn read_use_case(&self, id: &str) -> Result<UseCase, ProjectError> {
+        let text = read_config(&self.root.join(CONFIG))?.ok_or(ProjectError::NoConfig)?;
+        let mut table: toml::Table = toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+        let value = table.remove(id).ok_or_else(|| ProjectError::Config(format!("{CONFIG}: no use case `{id}`")))?;
+        let case: UseCase = value.try_into().map_err(|e| ProjectError::Config(format!("{CONFIG}: {id}: {e}")))?;
+        self.inside(&case.source)?;
+        if let Some(t) = &case.tsconfig {
+            self.inside(t)?;
+        }
+        Ok(case)
+    }
+
     /// `rel` resolved inside the project, following no way out: no absolute paths, no `..`,
     /// and no symlink that leads elsewhere.
     pub(crate) fn inside(&self, rel: &str) -> Result<PathBuf, ProjectError> {
