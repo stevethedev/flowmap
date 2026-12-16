@@ -162,3 +162,26 @@ fn an_entry_points_handler_is_found_on_a_typed_receiver() {
     // `this.jobs` is a `Jobs` from `@acme/jobs`: argument 2 is the job, not the first function handed.
     assert!(trace.contains("worker.ts#digest") && !trace.contains("worker.ts#before"), "{trace}");
 }
+
+#[test]
+fn a_line_sites_handler_is_the_named_argument_even_through_a_nested_call() {
+    let root = PathBuf::from("/project/src");
+    let text = "import { registerAfter, wrap } from '@acme/jobs'\n\
+                \n\
+                function before(): Promise<Response> {\n  return fetch('/before')\n}\n\
+                \n\
+                function digest(): Promise<Response> {\n  return fetch('/digest')\n}\n\
+                \n\
+                export function start(): void {\n  registerAfter('digest job', wrap(() => before()), () => digest())\n}\n";
+    let sources = flowmap_core::Sources::from_files(&root, vec![("jobs.ts".into(), text.into())]);
+    let catalog = Catalog::parse(
+        "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n",
+    )
+    .unwrap();
+    let entry = flowmap_core::Entry { entry: "jobs.ts#start".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:12".into()) };
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    // The function handed to `wrap` is inside another argument of the registration: not the job.
+    assert!(trace.contains("jobs.ts#digest") && !trace.contains("jobs.ts#before"), "{trace}");
+}
