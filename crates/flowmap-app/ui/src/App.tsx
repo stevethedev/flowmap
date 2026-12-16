@@ -332,9 +332,8 @@ function Workspace(): React.JSX.Element {
         return;
       }
       if (u.problem) {
+        // The use case's function may have moved: the source change that led here has already asked for a check.
         setStatus({ text: `Not updated: ${u.problem}`, tone: "error" });
-        // The use case's function may have moved: the check marks it in the picker.
-        recheckSoon.current();
         return;
       }
       setStale(null);
@@ -359,7 +358,6 @@ function Workspace(): React.JSX.Element {
         if (!current()) return;
         setTrace(t && path ? { datum: t.datum, path } : null);
         say(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
-        recheckSoon.current();
       } catch (e) {
         if (!current()) return;
         // The try's or the preview's diagram is still on screen: clear it, so nothing of it is saved to the use case.

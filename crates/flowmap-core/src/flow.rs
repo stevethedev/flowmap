@@ -2993,7 +2993,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// The package and name a call is looked up by: an import's, or a value's type's; and
-    /// whether the type named it (the call's root is no imported name).
+    /// whether a type named it (the receiver's, or a name whose root is no imported one).
     fn call_name(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String, bool)> {
         let typed = || {
             let Expression::StaticMemberExpression(m) = callee else {
@@ -3002,7 +3002,11 @@ impl<'a> Run<'_, 'a> {
             let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
             Some((module, format!("{ty}.{}", m.property.name)))
         };
-        let (module, function) = self.boundary_name(frame, callee).or_else(typed)?;
+        let Some((module, function)) = self.boundary_name(frame, callee) else {
+            // Named by the receiver's type, whatever the chain starts at: `wrap(provider).createQueue(…)`.
+            let (module, function) = typed()?;
+            return Some((module, function, true));
+        };
         let mut root = callee.without_parentheses();
         loop {
             root = match root {

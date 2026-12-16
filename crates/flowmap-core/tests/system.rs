@@ -376,3 +376,18 @@ fn a_helper_adding_two_schedules_keeps_both_when_its_walk_could_be_reused() {
     assert_eq!(scheduled_targets(&files, "", "main.ts:alpha:schedule"), [Some("alpha".to_owned())]);
     assert_eq!(scheduled_targets(&files, "", "main.ts:beta:schedule"), [Some("beta".to_owned())]);
 }
+
+/// A chain that starts at an imported workspace function, `wrap(provider).createQueue(…)`, is
+/// named by the type of what the function returns: the seam types the client, and its
+/// repeatable add is a schedule (Rule 1.20, 6.18).
+#[test]
+fn a_seam_called_on_what_an_imported_function_returns_is_named_by_its_type() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface QueueProvider {\n  createQueue(name: string): QueueClient\n}\n";
+    let wrap = "import type { QueueProvider } from '@acme/q'\nexport function wrap(p: QueueProvider): QueueProvider {\n  return p\n}\n";
+    let main = "import type { QueueProvider } from '@acme/q'\nimport { wrap } from './wrap'\n\
+                export async function main(provider: QueueProvider) {\n  await wrap(provider).createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("wrap.ts", wrap), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}

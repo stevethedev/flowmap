@@ -10,8 +10,8 @@ use crate::suggest::def_span;
 use crate::workspace::{File, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, CallExpression, Expression, JSXAttribute, JSXAttributeValue, JSXExpression,
-    ObjectPropertyKind, VariableDeclarator,
+    ArrowFunctionExpression, BindingPattern, CallExpression, Expression, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName,
+    JSXAttributeValue, JSXExpression, ObjectPropertyKind, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -59,7 +59,7 @@ pub(crate) fn check_sources(sources: &workspace::Sources, cases: &[(String, Entr
     let mut broken = Vec::new();
     let programs = workspace::parse(sources, &allocs, &mut broken);
     let ws = Workspace::index(sources, &programs, catalog);
-    let made: Vec<BTreeSet<String>> = ws.files.iter().zip(&programs).map(|(f, p)| crate::suggest::made_fns(f, p)).collect();
+    let made: Vec<BTreeSet<String>> = programs.iter().enumerate().map(|(i, p)| crate::suggest::made_fns(&ws, i, p)).collect();
     // The names any file makes a function under: `handlers.done` is a function some file made.
     let all: BTreeSet<&str> = made.iter().flatten().map(String::as_str).collect();
     let places: Vec<Places> = ws
@@ -82,9 +82,12 @@ struct Places {
     made: BTreeMap<usize, (Option<String>, Option<String>)>,
     /// By key: the indexed functions a call with that key is made in.
     keys: BTreeMap<String, BTreeSet<String>>,
+    /// By key: how many calls with it are handed a function, and whether one of them is in a
+    /// function made inside an indexed one (`function later() {…}`), which runs when it is called.
+    calls: BTreeMap<String, (usize, bool)>,
     /// Names and members a JSX attribute is given (`onClick={exportDrawing}`), each with the
-    /// indexed function the attribute is in (empty at the top level).
-    jsx: BTreeSet<(String, String)>,
+    /// indexed function the attribute is in (empty at the top level) and its event (`Click`).
+    jsx: BTreeSet<(String, String, String)>,
 }
 
 /// The names a file's calls may hand a function by, for a lookup without a walk.
@@ -162,12 +165,21 @@ impl Places {
     /// key site at the first and a later one keeps its line (Rule 6.16).
     fn key_names(&self, line: usize, k: &str) -> bool {
         self.keys.get(k).is_some_and(|ins| ins.len() == 1)
+            && !self.unordered(k)
             && self.made.iter().find(|(_, (_, key))| key.as_deref() == Some(k)).is_some_and(|(first, _)| *first == line)
     }
 
-    /// Whether a JSX attribute in function `inside` is given a function named `name`.
-    fn jsx_in(&self, inside: &str, name: &str) -> bool {
-        self.jsx.contains(&(inside.to_owned(), name.to_owned()))
+    /// Whether the walk may meet key `k`'s calls in another order than the text's: one of several
+    /// is in a function made inside its own, run only where that one is called. The key then
+    /// names no handler a lookup can tell.
+    fn unordered(&self, k: &str) -> bool {
+        matches!(self.calls.get(k), Some((n, true)) if *n > 1)
+    }
+
+    /// Whether a JSX attribute in function `inside` is given a function named `name`, for
+    /// `event` when there is one: the walk runs a site with an event only for its own prop.
+    fn jsx_in(&self, inside: &str, name: &str, event: Option<&str>) -> bool {
+        self.jsx.iter().any(|(i, n, ev)| i == inside && n == name && event.is_none_or(|e| e == ev))
     }
 
     fn of(names: &Names<'_, '_>, f: &File<'_>, program: &oxc_ast::ast::Program<'_>) -> Self {
@@ -181,16 +193,16 @@ impl Places {
             .collect();
         // Innermost first: the smallest span that holds a place is its function.
         spans.sort_by_key(|(a, b, _)| b - a);
-        let mut v = Visitor { text: f.text, spans, names, out: Self::default() };
+        let mut v = Visitor { text: f.text, spans, names, shadowed: Vec::new(), params: Vec::new(), nested: 0, out: Self::default() };
         v.visit_program(program);
         // A DOM event is named by a function its component makes, or the file's top level does,
         // not by a prop it was handed nor by what another component makes (`suggest::made_near`).
-        let top = crate::suggest::made_at_top(f, program);
+        let top = crate::suggest::made_at_top(names.ws, names.file, program);
         let mut near: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        v.out.jsx.retain(|(inside, n)| {
-            let made = near
-                .entry(inside.clone())
-                .or_insert_with(|| f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(f, def, &top)));
+        v.out.jsx.retain(|(inside, n, _)| {
+            let made = near.entry(inside.clone()).or_insert_with(|| {
+                f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(names.ws, names.file, def, &top))
+            });
             made.contains(n)
         });
         // A repeatable job is found by `<queue>:schedule` in the function that adds it.
@@ -206,12 +218,27 @@ struct Visitor<'t, 'n, 'a> {
     text: &'t str,
     spans: Vec<(u32, u32, &'t str)>,
     names: &'t Names<'n, 'a>,
+    /// Parameter names of the functions around, which hide a function of that name.
+    shadowed: Vec<String>,
+    /// The parameters last read, for the function body that follows them.
+    params: Vec<String>,
+    /// How many functions made by name, and not indexed, are around: `function later() {…}` in `main`.
+    nested: usize,
     out: Places,
 }
 
 impl Visitor<'_, '_, '_> {
     fn inside(&self, at: u32) -> Option<String> {
         self.spans.iter().find(|(a, b, _)| *a <= at && at < *b).map(|(_, _, n)| (*n).to_owned())
+    }
+
+    /// Reads with one more nested function around when `start`, a function made by name, is not
+    /// an indexed one.
+    fn nest(&mut self, start: Option<u32>, read: impl FnOnce(&mut Self)) {
+        let nested = start.is_some_and(|at| !self.spans.iter().any(|(a, _, _)| *a == at));
+        self.nested += usize::from(nested);
+        read(self);
+        self.nested -= usize::from(nested);
     }
 
     fn line(&self, at: u32) -> usize {
@@ -243,6 +270,9 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         if let Some(k) = key.as_ref().filter(|_| handed > 0) {
             let inside = self.inside(it.span.start).unwrap_or_default();
             self.out.keys.entry(k.clone()).or_default().insert(inside);
+            let calls = self.out.calls.entry(k.clone()).or_default();
+            calls.0 += 1;
+            calls.1 |= self.nested > 0;
         }
         // The key names a function made here only when the call is handed no other: the walk
         // runs every function `queue.retry("audit", a, b)` is handed, so its key is neither's,
@@ -261,6 +291,33 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         walk::walk_arrow_function_expression(self, it);
     }
 
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        let start = match it {
+            Statement::FunctionDeclaration(func) => Some(func.span.start),
+            _ => None,
+        };
+        self.nest(start, |v| walk::walk_statement(v, it));
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let start = it.init.as_ref().map(Expression::without_parentheses).filter(|e| is_fn(e)).map(|e| e.span().start);
+        self.nest(start, |v| walk::walk_variable_declarator(v, it));
+    }
+
+    // A function's parameters, read just before its body, hide what the file makes under their
+    // names inside it: every function, arrow or method, declared, exported or not.
+    fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
+        walk::walk_formal_parameters(self, it);
+        self.params = crate::suggest::params_of(it);
+    }
+
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        let was = self.shadowed.len();
+        self.shadowed.append(&mut self.params);
+        walk::walk_function_body(self, it);
+        self.shadowed.truncate(was);
+    }
+
     fn visit_expression(&mut self, it: &Expression<'a>) {
         if let Expression::FunctionExpression(f) = it {
             self.made(f.span.start, None);
@@ -270,15 +327,21 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
 
     fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
         if let Some(JSXAttributeValue::ExpressionContainer(c)) = &it.value {
+            let event = match &it.name {
+                JSXAttributeName::Identifier(n) => n.name.strip_prefix("on").unwrap_or(&n.name).to_owned(),
+                JSXAttributeName::NamespacedName(_) => String::new(),
+            };
             match &c.expression {
+                // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
+                JSXExpression::Identifier(id) if self.shadowed.iter().any(|s| s == id.name.as_str()) => {}
                 JSXExpression::Identifier(id) => {
                     let inside = self.inside(it.span.start).unwrap_or_default();
-                    self.out.jsx.insert((inside, id.name.to_string()));
+                    self.out.jsx.insert((inside, id.name.to_string(), event));
                 }
                 // `handlers.remove` is named `remove`, as the walk names it.
                 JSXExpression::StaticMemberExpression(m) => {
                     let inside = self.inside(it.span.start).unwrap_or_default();
-                    self.out.jsx.insert((inside, m.property.name.to_string()));
+                    self.out.jsx.insert((inside, m.property.name.to_string(), event));
                 }
                 // A DOM event's inline handler is found by the line of its attribute.
                 JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_) => self.made(it.span.start, None),
@@ -314,12 +377,12 @@ impl Lookup<'_, '_> {
         };
         let Some(file) = self.file(rel) else {
             h.problem = Some(format!("{rel} is not in the folder"));
-            h.candidates = self.same_name(rel, name, e.site.as_deref());
+            h.candidates = self.same_name(rel, name, e.site.as_deref(), e.event.as_deref());
             return h;
         };
         if self.ws.find(&e.entry).is_none() {
             h.problem = Some(format!("{rel} has no function {name}"));
-            let mut c = self.same_name(rel, name, e.site.as_deref());
+            let mut c = self.same_name(rel, name, e.site.as_deref(), e.event.as_deref());
             c.extend(self.renamed_method(file, name));
             h.candidates = c;
             return h;
@@ -331,6 +394,9 @@ impl Lookup<'_, '_> {
         };
         let Some(sf) = self.file(srel) else {
             h.problem = Some(format!("{srel} is not in the folder"));
+            if at.parse::<usize>().is_err() {
+                h.candidates = self.moved_key(&e.entry, name, at, e.event.as_deref());
+            }
             return h;
         };
         let p = self.places.get(sf);
@@ -347,7 +413,13 @@ impl Lookup<'_, '_> {
             }
             return h;
         }
-        let found = p.is_some_and(|p| p.keys.contains_key(at) || p.jsx_in(name, at)) || self.ws.files.at(sf).fns.contains_key(at);
+        // A site with an event is found only by its own prop (`flow::its_event`).
+        let event = e.event.as_deref();
+        let found = if event.is_some() {
+            p.is_some_and(|p| p.jsx_in(name, at, event))
+        } else {
+            p.is_some_and(|p| p.keys.contains_key(at) || p.jsx_in(name, at, None)) || self.ws.files.at(sf).fns.contains_key(at)
+        };
         if !found {
             h.problem = Some(format!("nothing in {srel} is handed by {at}"));
             h.candidates = self.same_key(sf, at);
@@ -356,7 +428,7 @@ impl Lookup<'_, '_> {
     }
 
     /// The same function in another file; a key site goes with it when that file has the key.
-    fn same_name(&self, rel: &str, name: &str, site: Option<&str>) -> Vec<Candidate> {
+    fn same_name(&self, rel: &str, name: &str, site: Option<&str>, event: Option<&str>) -> Vec<Candidate> {
         let key = site.and_then(|s| s.split_once(':')).map(|(_, k)| k).filter(|k| k.parse::<usize>().is_err());
         let mut out: Vec<Candidate> = self
             .ws
@@ -366,7 +438,9 @@ impl Lookup<'_, '_> {
             .filter(|(f, _)| f.rel != rel && f.fns.contains_key(name))
             .map(|(f, p)| Candidate {
                 entry: format!("{}#{name}", f.rel),
-                site: key.filter(|k| p.keys.contains_key(*k) || p.jsx_in(name, k)).map(|k| format!("{}:{k}", f.rel)),
+                site: key
+                    .filter(|k| (event.is_none() && p.keys.contains_key(*k) && !p.unordered(k)) || p.jsx_in(name, k, event))
+                    .map(|k| format!("{}:{k}", f.rel)),
                 why: format!("{name} is in {}", f.rel),
             })
             .collect();
@@ -403,11 +477,35 @@ impl Lookup<'_, '_> {
         sites.into_iter().map(|s| Candidate { entry: entry.to_owned(), site: Some(s), why: format!("made in {name}") }).collect()
     }
 
+    /// The key in the files that hand it now, the entry as it is: only the site moved.
+    fn moved_key(&self, entry: &str, name: &str, key: &str, event: Option<&str>) -> Vec<Candidate> {
+        let mut out: Vec<Candidate> = self
+            .ws
+            .files
+            .iter()
+            .zip(self.places)
+            .filter(|(_, p)| match event {
+                Some(_) => p.jsx_in(name, key, event),
+                None => p.keys.contains_key(key) && !p.unordered(key),
+            })
+            .map(|(f, _)| Candidate {
+                entry: entry.to_owned(),
+                site: Some(format!("{}:{key}", f.rel)),
+                why: format!("{key} is handed in {}", f.rel),
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// The key in another file, in the function its call is made in.
     fn same_key(&self, file: usize, key: &str) -> Vec<Candidate> {
         let mut out = Vec::new();
         for (i, (f, p)) in self.ws.files.iter().zip(self.places).enumerate() {
             if i == file {
+                continue;
+            }
+            if p.unordered(key) {
                 continue;
             }
             for inside in p.keys.get(key).into_iter().flatten().filter(|n| !n.is_empty()) {
@@ -428,9 +526,13 @@ mod tests {
     use super::*;
 
     fn health(files: &[(&str, &str)], entry: &str, site: &str) -> Health {
+        health_of(files, entry, site, None)
+    }
+
+    fn health_of(files: &[(&str, &str)], entry: &str, site: &str, event: Option<&str>) -> Health {
         let sources =
             workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-        let e = Entry { entry: entry.into(), actor: "Queue".into(), event: None, site: Some(site.into()) };
+        let e = Entry { entry: entry.into(), actor: "Queue".into(), event: event.map(str::to_owned), site: Some(site.into()) };
         check_sources(&sources, &[("case".to_owned(), e)], &Catalog::builtin()).remove(0)
     }
 
@@ -487,5 +589,47 @@ mod tests {
         assert_eq!(given("\"digest\", routes.jobs.handler"), None);
         assert_eq!(given("\"digest\", h"), None);
         assert_eq!(given("\"digest\", this.missing"), Some("nothing in jobs/digest.ts is handed by digest".into()));
+    }
+
+    /// A site with an event is found only by its own prop, as the walk runs it: `onMouseDown={save}`
+    /// is no Click, and no function of that name stands in for the prop.
+    #[test]
+    fn a_dom_event_site_is_found_only_by_its_own_prop() {
+        let text = "export function Toolbar() {\n  const save = () => \"saved\";\n  return <button onMouseDown={save}>x</button>;\n}\n";
+        let files = [("Toolbar.tsx", text)];
+        let click = health_of(&files, "Toolbar.tsx#Toolbar", "Toolbar.tsx:save", Some("Click"));
+        assert_eq!(click.problem, Some("nothing in Toolbar.tsx is handed by save".into()), "{click:?}");
+        let down = health_of(&files, "Toolbar.tsx#Toolbar", "Toolbar.tsx:save", Some("MouseDown"));
+        assert_eq!(down.problem, None, "{down:?}");
+        let named = "export function Toolbar() {\n  return <button onMouseDown={() => 1}>x</button>;\n}\nexport function save() {}\n";
+        let by_fn = health_of(&[("Toolbar.tsx", named)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:save", Some("Click"));
+        assert!(by_fn.problem.is_some(), "{by_fn:?}");
+    }
+
+    /// When a call with the key sits in a function made inside the entry and run later, the
+    /// walk may meet another call with that key first: the key names neither handler.
+    #[test]
+    fn a_key_whose_calls_run_in_an_unknown_order_is_not_offered() {
+        let text = "import * as queue from \"bullish\";\nexport function main(): void {\n  function later() {\n    \
+                    queue.consume(\"digest\", (job: string) => job);\n  }\n  queue.consume(\"digest\", (job: string) => job + \"!\");\n  \
+                    later();\n}\n";
+        let h = health(&[("jobs/main.ts", text)], "jobs/main.ts#main", "jobs/main.ts:4");
+        assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, None), "{h:?}");
+        let lost = health(&[("jobs/main.ts", text)], "jobs/main.ts#main", "jobs/main.ts:40");
+        let sites: Vec<Option<&str>> = lost.candidates.iter().map(|c| c.site.as_deref()).collect();
+        assert_eq!(sites, [Some("jobs/main.ts:4"), Some("jobs/main.ts:6")], "{lost:?}");
+    }
+
+    /// A keyed registration moved to another file while its entry stayed: the same key there is
+    /// offered with the entry as it is, only the site moved.
+    #[test]
+    fn a_key_site_whose_file_is_gone_is_found_in_another_file() {
+        let main = "import { register } from \"./routes/new\";\nexport function main(): void {\n  register();\n}\n";
+        let routes =
+            "import * as q from \"bullish\";\nexport function register(): void {\n  q.process(\"digest\", (job: string) => job);\n}\n";
+        let h = health(&[("bootstrap.ts", main), ("routes/new.ts", routes)], "bootstrap.ts#main", "routes/old.ts:digest");
+        assert_eq!(h.problem.as_deref(), Some("routes/old.ts is not in the folder"));
+        let c: Vec<(&str, Option<&str>)> = h.candidates.iter().map(|c| (c.entry.as_str(), c.site.as_deref())).collect();
+        assert_eq!(c, [("bootstrap.ts#main", Some("routes/new.ts:digest"))], "{h:?}");
     }
 }

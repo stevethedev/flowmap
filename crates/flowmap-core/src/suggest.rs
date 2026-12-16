@@ -131,7 +131,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
         for (start, s) in top_level(f, program, points).into_iter().chain(files(f, program, points)) {
             found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
         }
-        let top = made_at_top(f, program);
+        let top = made_at_top(ws, i, program);
         for (name, def) in &f.fns {
             let span = def_span(def);
             let size = span.1 - span.0;
@@ -139,7 +139,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 FnDef::Func(func) => &*func.params,
                 FnDef::Arrow(a) => &*a.params,
             };
-            let made = made_near(f, def, &top);
+            let made = made_near(ws, i, def, &top);
             let mut entries = Entries {
                 file: f,
                 points,
@@ -378,6 +378,9 @@ pub(crate) struct Schedules<'w, 'a> {
     /// The named functions being read, innermost last: `function later() {}` and
     /// `const later = () => …`, each by its name and span.
     named: Vec<(String, (u32, u32))>,
+    /// How many function bodies are being read: a client made at the top level is a store the
+    /// walk changes (`Run::store_chain`), not a sink it calls, so only clients a function makes count.
+    depth: usize,
     pub(crate) out: Vec<(u32, String)>,
 }
 
@@ -421,7 +424,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
         if sinks.is_empty() {
             return Vec::new();
         }
-        let mut v = Self { ws, file, sinks, clients: BTreeMap::new(), named: Vec::new(), out: Vec::new() };
+        let mut v = Self { ws, file, sinks, clients: BTreeMap::new(), named: Vec::new(), depth: 0, out: Vec::new() };
         v.visit_program(program);
         v.out
     }
@@ -484,9 +487,9 @@ impl<'w, 'a> Schedules<'w, 'a> {
         let Some((module, class)) = &c.made_by else {
             return true;
         };
-        (crate::catalog::module_is(s.module, module) && class == s.class)
+        (crate::catalog::module_is(s.module, module) && names(s.class, class))
             || c.class.as_ref().is_some_and(|(cf, cls)| {
-                self.ws.implemented(*cf, cls).iter().any(|(m, t)| t == s.class && crate::catalog::module_is(s.module, m))
+                self.ws.implemented(*cf, cls).iter().any(|(m, t)| names(s.class, t) && crate::catalog::module_is(s.module, m))
             })
     }
 
@@ -543,6 +546,11 @@ impl<'w, 'a> Schedules<'w, 'a> {
             _ => false,
         }
     }
+}
+
+/// Whether a sink's class or method names `name`, `*` any, as the catalog matches them (`Catalog::sink`).
+fn names(pattern: &str, name: &str) -> bool {
+    pattern == "*" || pattern == name
 }
 
 /// Whether an object has a `repeat` key of its own.
@@ -608,6 +616,7 @@ impl<'a> Visit<'a> for Callees {
 impl<'a> Visit<'a> for Schedules<'_, 'a> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let BindingPattern::BindingIdentifier(id) = &it.id
+            && self.depth > 0
             && let Some(c) = it.init.as_ref().and_then(|e| self.made_for(e))
         {
             self.clients.insert(id.name.to_string(), c);
@@ -633,13 +642,15 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     /// The clients a function makes are its own: the ones around it are back once it is read.
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         let around = self.clients.clone();
+        self.depth += 1;
         walk::walk_function_body(self, it);
+        self.depth -= 1;
         self.clients = around;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Expression::StaticMemberExpression(m) = &it.callee
-            && self.sinks.iter().any(|s| s.method == m.property.name.as_str())
+            && self.sinks.iter().any(|s| names(s.method, m.property.name.as_str()))
         {
             let client = match m.object.without_parentheses() {
                 Expression::Identifier(id) => self.clients.get(id.name.as_str()).cloned(),
@@ -648,7 +659,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             let method = m.property.name.as_str();
             let queue = client.and_then(|c| {
                 self.sinks.iter().find_map(|s| {
-                    let fits = s.method == method
+                    let fits = names(s.method, method)
                         && self.client_fits(&c, s)
                         && it.arguments.get(s.repeat_arg).and_then(|a| a.as_expression()).is_some_and(|e| self.repeats(e));
                     if !fits {
@@ -672,30 +683,30 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
 /// The names a file makes functions under, by which a DOM event's handler is named (Rule 6.15):
 /// its indexed functions (a method by its own name), and any `const x = () => …`,
 /// `const x = useCallback(() => …)` (by the name the file imports React's hook under),
-/// `function x() {}` or `{ x: () => … }` in it.
-pub(crate) fn made_fns(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> {
-    let mut made = Made { file: f, names: indexed(f), deep: true };
+/// `function x() {}` or `{ x: () => … }` in it, and `const { x } = make()` of a workspace function.
+pub(crate) fn made_fns(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> BTreeSet<String> {
+    let mut made = Made { ws, file, names: indexed(ws.files.at(file)), deep: true };
     made.visit_program(program);
     made.names
 }
 
 /// The names made at a file's top level, not inside a function: its indexed functions too.
-pub(crate) fn made_at_top(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> {
-    let mut made = Made { file: f, names: indexed(f), deep: false };
+pub(crate) fn made_at_top(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> BTreeSet<String> {
+    let mut made = Made { ws, file, names: indexed(ws.files.at(file)), deep: false };
     made.visit_program(program);
     made.names
 }
 
 /// The names a DOM event's handler may have in the component `def`: made in it or at the top level.
-pub(crate) fn made_near(f: &workspace::File<'_>, def: &FnDef<'_>, top: &BTreeSet<String>) -> BTreeSet<String> {
-    let mut made = made_in(f, def);
+pub(crate) fn made_near(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, top: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut made = made_in(ws, file, def);
     made.extend(top.iter().cloned());
     made
 }
 
 /// The names a function makes functions under, in its body and the functions made there.
-fn made_in(f: &workspace::File<'_>, def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut made = Made { file: f, names: BTreeSet::new(), deep: true };
+fn made_in(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut made = Made { ws, file, names: BTreeSet::new(), deep: true };
     match def {
         FnDef::Func(func) => {
             if let Some(b) = &func.body {
@@ -711,14 +722,28 @@ fn indexed(f: &workspace::File<'_>) -> BTreeSet<String> {
     f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect()
 }
 
-struct Made<'f, 'a> {
-    file: &'f workspace::File<'a>,
+struct Made<'w, 'a> {
+    ws: &'w Workspace<'a>,
+    file: usize,
     names: BTreeSet<String>,
     /// Whether functions made in functions count: not for the top level alone.
     deep: bool,
 }
 
 impl Made<'_, '_> {
+    /// Whether `e` is a call, awaited or not, to a function the workspace makes: what it returns
+    /// may hold functions the walk runs (`const { mark } = useMarker()`, Rule 1.21). An outside
+    /// package's call may return only data.
+    fn calls_workspace(&self, e: &Expression<'_>) -> bool {
+        let call = match e.without_parentheses() {
+            Expression::AwaitExpression(a) => a.argument.without_parentheses(),
+            e => e,
+        };
+        let Expression::CallExpression(c) = call else { return false };
+        let Expression::Identifier(id) = c.callee.without_parentheses() else { return false };
+        self.ws.resolve(self.file, id.name.as_str()).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name))
+    }
+
     fn is_fn(&self, e: &Expression<'_>) -> bool {
         match e.without_parentheses() {
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
@@ -733,14 +758,15 @@ impl Made<'_, '_> {
     /// default or namespace import (`React.useCallback`), or bare when nothing is imported by it.
     fn is_use_callback(&self, callee: &Expression<'_>) -> bool {
         let react = |i: &workspace::Import| i.module == "react";
+        let imports = &self.ws.files.at(self.file).imports;
         match callee.without_parentheses() {
             Expression::Identifier(id) => {
-                self.file.imports.get(id.name.as_str()).map_or(id.name == "useCallback", |i| react(i) && i.name == "useCallback")
+                imports.get(id.name.as_str()).map_or(id.name == "useCallback", |i| react(i) && i.name == "useCallback")
             }
             Expression::StaticMemberExpression(m) => {
                 m.property.name == "useCallback"
                     && matches!(&m.object, Expression::Identifier(o)
-                        if self.file.imports.get(o.name.as_str()).is_some_and(|i| react(i) && (i.name == "default" || i.name == "*")))
+                        if imports.get(o.name.as_str()).is_some_and(|i| react(i) && (i.name == "default" || i.name == "*")))
             }
             _ => false,
         }
@@ -753,6 +779,11 @@ impl<'a> Visit<'a> for Made<'_, '_> {
             && self.is_fn(init)
         {
             self.names.insert(id.name.to_string());
+        }
+        if let (BindingPattern::ObjectPattern(_), Some(init)) = (&it.id, &it.init)
+            && self.calls_workspace(init)
+        {
+            self.names.extend(it.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -790,7 +821,7 @@ impl<'a> Visit<'a> for Made<'_, '_> {
 }
 
 /// The names a function's parameters bind: `(a, { b }, ...c)` binds a, b and c.
-fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
+pub(crate) fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
     let rest = params.rest.iter().map(|r| &r.rest.argument);
     params.items.iter().map(|p| &p.pattern).chain(rest).flat_map(|p| p.get_binding_identifiers()).map(|id| id.name.to_string()).collect()
 }
@@ -1003,6 +1034,8 @@ impl Entries<'_, '_> {
             // handed: whoever renders it makes the function, so the walk has nothing to run.
             let named = |n: &str| self.made.contains(n).then(|| (format!("{rel}:{n}"), n.to_owned()));
             let (site, what) = match e.without_parentheses() {
+                // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
+                Expression::Identifier(id) if self.shadowed.iter().any(|s| s == id.name.as_str()) => continue,
                 Expression::Identifier(id) => {
                     let Some(n) = named(id.name.as_str()) else { continue };
                     n
@@ -1226,6 +1259,91 @@ mod tests {
         let touches = m.touches();
         let to: Vec<Option<&str>> = touches.iter().filter(|t| !t.from_actor).map(|t| t.target.as_deref()).collect();
         assert_eq!(to, [Some("digest")]);
+    }
+
+    /// A sink's class and method match with `*` as the walk's catalog lookup does: `Jobs.*` and
+    /// `*.add` both name `new Jobs("mail").add(…)`.
+    #[test]
+    fn a_schedule_sink_matches_a_wildcard_class_or_method() {
+        let main = "import { Jobs } from \"@acme/jobs\";\n\
+                    export function main() { const j = new Jobs(\"mail\"); j.add({}, { repeat: 1 }); }\n";
+        for function in ["Jobs.*", "*.add"] {
+            let catalog =
+                format!("[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"{function}\"\npayload = 0\nactor = \"Queue\"\nrepeat_arg = 1\n");
+            assert_eq!(schedules(&[("main.ts", main)], &catalog), ["mail schedule | main.ts:mail:schedule"], "{function}");
+        }
+    }
+
+    /// A client made at the module's top level is a store the walk changes, not a sink it calls:
+    /// its repeatable add is no schedule, only one a function makes is.
+    #[test]
+    fn a_module_level_client_has_no_schedule() {
+        let main = "import { Queue } from \"bullmq\";\nconst q = new Queue(\"mail\");\n\
+                    export function main() {\n  q.add(\"x\", {}, { repeat: { every: 1000 } });\n}\n";
+        assert!(schedules(&[("main.ts", main)], "").is_empty());
+    }
+
+    /// What `files` suggests, by id and site, and the health of `site` as a Click of `entry`.
+    fn dom_events(files: &[(&str, &str)], entry: &str, site: &str) -> (Vec<String>, Option<String>) {
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let catalog = Catalog::builtin();
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
+        let mut broken = Vec::new();
+        let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
+        let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
+        let found = super::find(&ws, &programs).into_iter().map(|s| format!("{} | {}", s.id, s.entry.site.unwrap_or_default())).collect();
+        let e = crate::Entry { entry: entry.into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+        let h = crate::check::check_sources(&sources, &[("case".to_owned(), e)], &catalog);
+        (found, h[0].problem.clone())
+    }
+
+    /// A handler destructured from what a workspace function returns is made there, and the walk
+    /// runs it (Rule 1.21): its DOM event is a use case, and its site is healthy. One from an
+    /// outside package's call may be data, and is not.
+    #[test]
+    fn a_handler_destructured_from_a_workspace_call_names_a_dom_event() {
+        let hook = "export function useMarker() {\n  return { mark: () => \"marked\" };\n}\n";
+        let page = |from: &str| {
+            format!(
+                "import {{ useMarker }} from \"{from}\";\nexport function Page() {{\n  const {{ mark }} = useMarker();\n  \
+                 return <button onClick={{mark}}>x</button>;\n}}\n"
+            )
+        };
+        let ours = page("./useMarker");
+        let files = [("useMarker.ts", hook), ("Page.tsx", ours.as_str())];
+        let (found, problem) = dom_events(&files, "Page.tsx#Page", "Page.tsx:mark");
+        assert_eq!(found, ["page-mark-click | Page.tsx:mark"]);
+        assert_eq!(problem, None);
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let e = crate::Entry {
+            entry: "Page.tsx#Page".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("Page.tsx:mark".into()),
+        };
+        let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
+        crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
+        let theirs = page("outside-hooks");
+        let (found, problem) = dom_events(&[("Page.tsx", theirs.as_str())], "Page.tsx#Page", "Page.tsx:mark");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+    }
+
+    /// A component's parameter hides a function of that name the file makes: `onClick={save}` in
+    /// `Button({ save })` is a prop, whoever renders Button makes it, so it is no use case.
+    #[test]
+    fn a_parameter_hides_a_handler_of_its_name() {
+        let button = "function save() {\n  return \"saved\";\n}\n\
+                      export function Button({ save }: { save: () => void }) {\n  return <button onClick={save}>x</button>;\n}\n";
+        let (found, problem) = dom_events(&[("Button.tsx", button)], "Button.tsx#Button", "Button.tsx:save");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
     }
 
     #[test]
