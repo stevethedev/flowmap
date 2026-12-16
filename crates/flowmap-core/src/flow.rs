@@ -415,8 +415,9 @@ struct Run<'w, 'a> {
     /// call with that key is handed, as the site walk does (Rule 6.16). `None`: one made
     /// elsewhere, or named, so no start is offered by the key.
     start_keys: HashMap<String, Option<(usize, u32)>>,
-    /// Where each function made in the walk starts (file and offset), and in what order it was
-    /// first made: a line site finds the first one made on its line (Rule 6.16).
+    /// Where each function a line site can find starts (file and offset), and in what order the
+    /// walk first made it: a line site finds the first one made on its line (Rule 6.16). Not
+    /// another argument of a call entry point than its handler (Rule 6.15).
     made: BTreeMap<(usize, u32), usize>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
     hits: BTreeSet<crate::catalog::Hit>,
@@ -1710,8 +1711,6 @@ impl<'a> Run<'_, 'a> {
         self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
         let c = self.closures.len() - 1;
         let at = (frame.file, def.span_start());
-        let order = self.made.len();
-        self.made.entry(at).or_insert(order);
         // An entry whose site is a function made on that line, with no event: the function
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
         // (Rule 6.10).
@@ -1731,6 +1730,11 @@ impl<'a> Run<'_, 'a> {
         let by_line = last.is_none_or(|(_, handler, call)| {
             handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(call.start..call.end).contains(&start))
         });
+        // What a line site can find, in the order the walk makes it (`first_on_line`).
+        if by_line {
+            let order = self.made.len();
+            self.made.entry(at).or_insert(order);
+        }
         if self.site_handler
             && let Some(s) = by_line
                 .then(|| self.site_match(&self.line_of(frame.file, def.span_start())))
@@ -2450,7 +2454,8 @@ impl<'a> Run<'_, 'a> {
     /// dismisses it. Globals, workspace modules and methods of the code's own values are not
     /// listed (design: Teaching Flowmap).
     /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
-    /// `call` is the call and what it is handed, for the functions a use case could start from and the one an entry point registers; a tagged template has none.
+    /// `call` is the call and what it is handed, for the functions a use case could start from and the
+    /// one an entry point registers; a tagged template has none.
     fn note_unknown(
         &mut self,
         frame: &Frame,
@@ -3255,14 +3260,16 @@ impl<'a> Run<'_, 'a> {
         // A key is claimed by the first function a call with it is handed (`start_keys`), so a
         // walk with no site reads keys only until they are claimed, and only for calls that
         // could hand a function.
+        let may_hand = self.site_handler || self.may_hand_fn(frame, c);
         let key = self
             .call_key(frame, c)
-            .filter(|_| self.site_handler || self.may_hand_fn(frame, c))
+            .filter(|_| may_hand)
             .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
             .filter(|k| self.site_handler || !self.start_keys.contains_key(k));
         // A call entry point names the argument that is its handler (Rule 6.15): only that one,
-        // whether a site names the call by its key or the handler by its line.
-        let handler_arg = if self.site_handler || key.is_some() { self.entry_point_handler(frame, &c.callee) } else { None };
+        // whether a site names the call by its key or the handler by its line. Read in every walk
+        // that could meet a function here, so a start is offered only by a line that finds it.
+        let handler_arg = if may_hand { self.entry_point_handler(frame, &c.callee) } else { None };
         let handler_expr = handler_arg.and_then(|i| c.arguments.iter().filter_map(|a| a.as_expression()).nth(i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).

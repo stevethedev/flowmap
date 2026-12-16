@@ -71,3 +71,33 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
         }
     }
 }
+
+/// A call an entry point names, handed a function where it says the handler is not: the walk
+/// lists it as unknown, and a line site finds only the handler argument's functions (Rule 6.15),
+/// so no start is offered by a line that would find nothing.
+#[test]
+fn a_start_is_offered_only_where_its_site_finds_it() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-entry-point-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+    let worker = concat!(
+        "import * as cron from \"node-cron\";\n",
+        "import { save } from \"./store\";\n",
+        "export function main(at: string): void {\n",
+        "  cron.schedule(async (a: string) => save(a), at);\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    assert!(model.unknown_calls().iter().any(|u| u.callee == "cron.schedule"), "{:#?}", model.unknown_calls());
+    for u in model.unknown_calls() {
+        for s in &u.starts {
+            let started = Entry { entry: s.entry.clone(), actor: "Scheduler".into(), event: None, site: s.site.clone() };
+            assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
+        }
+    }
+    drop(std::fs::remove_dir_all(dir));
+}

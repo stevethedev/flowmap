@@ -62,7 +62,6 @@ interface Dropped {
   readonly open: readonly string[] | null;
 }
 
-/** A use case being started here: where from, and what Rust read for it (design: Teaching Flowmap). */
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
 

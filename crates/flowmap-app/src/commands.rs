@@ -297,7 +297,7 @@ fn reread(state: &App, took: &Took<'_>) -> Res<Opened> {
         Took::Started(id) => {
             let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
             let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
-            fresh.cases.get(*id).cloned().ok_or("the new use case did not read back")?.into()
+            Some(fresh.cases.get(*id).cloned().ok_or("the new use case did not read back")?)
         }
         Took::Renamed(..) | Took::Removed(_) => None,
     };
@@ -941,7 +941,10 @@ mod tests {
     fn a_use_case_change_leaves_a_pending_hand_edit_to_the_watcher() {
         let (dir, state) = installed("pending-edit");
         std::fs::write(dir.join(project::CATALOG), "[[exchange]]\nmodule = \"db\"\nfunction = \"query\"\nactor = \"Database\"\n").unwrap();
-        let config = "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        let config = concat!(
+            "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n",
+            "[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n",
+        );
         std::fs::write(dir.join(project::CONFIG), config).unwrap();
         project::rename_use_case(&dir, "b", "Bee").unwrap();
         let opened = reread(&state, &Took::Renamed("b", "Bee")).unwrap();
