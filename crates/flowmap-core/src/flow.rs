@@ -1942,6 +1942,7 @@ impl<'a> Run<'_, 'a> {
                 let receiver = self.receiver_data(frame, &t.tag);
                 // ``sql`INSERT … ${row}` ``, a tag the catalog names a sink: sent out like a call (Rule 6.9).
                 if let Some((sk, function)) = self.sink(frame, &t.tag) {
+                    self.hit(frame, "sink", &sk.module, &sk.function, t.span.start);
                     return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
                 }
                 let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
@@ -3414,8 +3415,9 @@ impl<'a> Run<'_, 'a> {
         // `api.get(…)`, api a default or namespace import the catalog says returns itself: the
         // arguments run and the call gives back its receiver, which may be nothing known (Rule 6.12).
         if let Some((module, function)) = self.boundary_name(frame, &c.callee)
-            && self.ws.catalog.fluent(&module, &function)
+            && let Some(entry) = self.ws.catalog.fluent_entry(&module, &function).cloned()
         {
+            self.hit(frame, "fluent", &entry.module, &entry.function, c.span.start);
             self.eval_args(frame, &c.arguments);
             return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
         }
