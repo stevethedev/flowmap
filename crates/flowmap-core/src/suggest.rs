@@ -101,12 +101,7 @@ fn schedules(
     found: &mut BTreeMap<(String, u32), (u32, Suggestion)>,
 ) {
     for (start, queue) in Schedules::of(ws, i, program) {
-        let inner = f
-            .fns
-            .iter()
-            .filter(|(_, d)| def_span(d).0 <= start && start < def_span(d).1)
-            .min_by_key(|(_, d)| def_span(d).1 - def_span(d).0);
-        if let Some((name, _)) = inner {
+        if let Some((name, _)) = innermost_fn(f, start) {
             let entry = format!("{}#{name}", f.rel);
             let site = format!("{}:{queue}:schedule", f.rel);
             // Adds to one queue in one function are one use case: the first add's.
@@ -230,6 +225,11 @@ fn is_test(rel: &str) -> bool {
     name.contains(".test.")
         || name.contains(".spec.")
         || rel.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "testing"))
+}
+
+/// The innermost indexed function of `f` holding `start`, with its name.
+fn innermost_fn<'f, 'a>(f: &'f workspace::File<'a>, start: u32) -> Option<(&'f String, &'f FnDef<'a>)> {
+    f.fns.iter().filter(|(_, d)| def_span(d).0 <= start && start < def_span(d).1).min_by_key(|(_, d)| def_span(d).1 - def_span(d).0)
 }
 
 pub(crate) const fn def_span(def: &FnDef<'_>) -> (u32, u32) {
@@ -495,9 +495,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
     /// handed (Rule 1.17).
     fn runs(&self, start: u32) -> bool {
         let f = self.ws.files.at(self.file);
-        let Some(def) =
-            f.fns.values().filter(|d| def_span(d).0 <= start && start < def_span(d).1).min_by_key(|d| def_span(d).1 - def_span(d).0)
-        else {
+        let Some((_, def)) = innermost_fn(f, start) else {
             return true;
         };
         let (a, b) = def_span(def);
@@ -516,6 +514,16 @@ impl<'w, 'a> Schedules<'w, 'a> {
             FnDef::Arrow(arrow) => callees.visit_arrow_function_expression(arrow),
         }
         inner.iter().all(|n| callees.names.contains(*n))
+    }
+
+    /// Reads with `named`, when there is one, as the innermost named function.
+    fn within(&mut self, named: Option<(String, (u32, u32))>, read: impl FnOnce(&mut Self)) {
+        let pushed = named.is_some();
+        self.named.extend(named);
+        read(self);
+        if pushed {
+            self.named.pop();
+        }
     }
 
     /// Whether options repeat: `{ repeat: … }`, or a call to a workspace function whose returned
@@ -611,12 +619,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             ) => Some((id.name.to_string(), (e.span().start, e.span().end))),
             _ => None,
         };
-        let pushed = named.is_some();
-        self.named.extend(named);
-        walk::walk_variable_declarator(self, it);
-        if pushed {
-            self.named.pop();
-        }
+        self.within(named, |v| walk::walk_variable_declarator(v, it));
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
@@ -624,12 +627,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             Statement::FunctionDeclaration(func) => func.id.as_ref().map(|id| (id.name.to_string(), (func.span.start, func.span.end))),
             _ => None,
         };
-        let pushed = named.is_some();
-        self.named.extend(named);
-        walk::walk_statement(self, it);
-        if pushed {
-            self.named.pop();
-        }
+        self.within(named, |v| walk::walk_statement(v, it));
     }
 
     /// The clients a function makes are its own: the ones around it are back once it is read.

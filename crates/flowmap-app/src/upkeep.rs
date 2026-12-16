@@ -3,7 +3,7 @@
 //! site that survives edits above a line site. The webview names a candidate by the id Rust gave
 //! its repair (`repair_id`), or a box id: never a path.
 
-use flowmap_core::check::Health;
+use flowmap_core::check::{Candidate, Health};
 use flowmap_core::view::{BoxKind, Tree};
 use serde::Deserialize;
 
@@ -27,11 +27,7 @@ pub(crate) fn target(h: &Health, entry: &str, to: &Repoint, shown: Option<&Tree>
     match to {
         // The id names its use case: another's candidate is not found in `h`.
         Repoint::Candidate { id } => {
-            let c = h
-                .candidates
-                .iter()
-                .find(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == *id)
-                .ok_or("that place is no longer offered; check again")?;
+            let c = offered(h, id).ok_or(NOT_OFFERED)?;
             Ok((c.entry.clone(), c.site.clone()))
         }
         Repoint::Box { id } => {
@@ -55,9 +51,17 @@ pub(crate) fn repair_id(case: &str, entry: &str, site: Option<&str>) -> String {
     format!("repair:{case}:{entry}@{}", site.unwrap_or_default())
 }
 
+/// Said when a repair names a place the check no longer offers.
+pub(crate) const NOT_OFFERED: &str = "that place is no longer offered; check again";
+
+/// The candidate of `h` whose repair is `id`.
+fn offered<'h>(h: &'h Health, id: &str) -> Option<&'h Candidate> {
+    h.candidates.iter().find(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id)
+}
+
 /// The use case of the repair tried as `id`, when the check `found` offers it.
 fn find_repair(found: &[Health], id: &str) -> Option<String> {
-    found.iter().find(|h| h.candidates.iter().any(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id)).map(|h| h.id.clone())
+    found.iter().find(|h| offered(h, id).is_some()).map(|h| h.id.clone())
 }
 
 /// Whether the repair tried as `id` is no longer one the check `found` offers: then it goes.
@@ -142,7 +146,6 @@ pub(crate) fn declined(root: &str, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flowmap_core::check::Candidate;
 
     fn health() -> Health {
         Health {
@@ -176,7 +179,7 @@ mod tests {
         assert_eq!(target(&reordered, "old.ts#handle", &id("now/b.ts#main", Some("now/b.ts:digest")), None).unwrap(), b);
         // A place the check no longer offers, or another use case's, is refused.
         let gone = target(&health(), "old.ts#handle", &id("gone.ts#x", None), None).unwrap_err();
-        assert_eq!(gone, "that place is no longer offered; check again");
+        assert_eq!(gone, NOT_OFFERED);
         let other = Repoint::Candidate { id: repair_id("other", "now/a.ts#handle", None) };
         target(&health(), "old.ts#handle", &other, None).unwrap_err();
     }

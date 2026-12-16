@@ -13,7 +13,7 @@ use crate::start::{self, Draft, StartFrom};
 use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
-use crate::upkeep::{self, Repoint};
+use crate::upkeep::{self, NOT_OFFERED, Repoint};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Ranked, Renamed, Res, SUPERSEDED, Settled, Shown,
     Started, SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job,
@@ -301,7 +301,7 @@ fn reread(state: &App, took: &Took<'_>) -> Res<Opened> {
         Took::Started(id) | Took::Repointed(id) => {
             let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
             let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
-            fresh.cases.get(*id).cloned().ok_or("the new use case did not read back")?.into()
+            fresh.cases.get(*id).cloned().ok_or("the use case did not read back")?.into()
         }
         Took::Renamed(..) | Took::Removed(_) => None,
     };
@@ -478,8 +478,6 @@ pub(crate) async fn try_repair(state: State<'_, App>, id: String, open: Vec<Stri
     keep_repair(&state, root.as_deref(), at, t)?;
     Ok(Shown { open, view })
 }
-
-const NOT_OFFERED: &str = "that place is no longer offered; check again";
 
 /// Keeps repair try `t`, begun at `at`, while the check of project `root` still offers it: the
 /// check is held while it is kept, so one finishing now drops it after (`check_use_cases` takes
