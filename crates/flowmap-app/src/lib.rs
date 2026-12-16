@@ -213,6 +213,13 @@ fn tsc(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn opened(state: &App, root: &std::path::Path) -> Opened {
+    // A use case of the last project still opening is superseded: it stores nothing here, and
+    // this project's watcher does not wait for it. Under the lock `analyze` checks the generation by.
+    {
+        let mut analyzing = lock(&state.analyzing);
+        state.generation.fetch_add(1, Ordering::SeqCst);
+        *analyzing = None;
+    }
     // The last project's watcher and use case go with it: a batch it collected is not this one's.
     *lock(&state.watcher) = None;
     *lock(&state.case) = None;
@@ -989,6 +996,21 @@ mod cache_tests {
 mod settings_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn opening_a_folder_supersedes_a_use_case_still_opening() {
+        let root = std::env::temp_dir().join(format!("flowmap-reopen-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = App::default();
+        let old = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&state.analyzing) = Some(old);
+        drop(opened(&state, &root));
+        // The old folder's open sees a newer generation, and the new folder's watcher runs at once.
+        assert!(!keeps_compiler(old, state.generation.load(Ordering::SeqCst)));
+        assert_eq!(*lock(&state.analyzing), None);
+        drop(std::fs::remove_dir_all(&root));
+    }
 
     #[test]
     fn a_batch_counts_only_for_the_project_open_now() {
