@@ -25,13 +25,13 @@ import { useTeaching } from "./hooks/useTeaching";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
-import { afterRemoving, systemStatus } from "./model/cases";
+import { afterRemoving, isSuperseded, systemStatus } from "./model/cases";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorsOf, unknownOf } from "./model/teach";
-import { markOf, type Selection, type Trace } from "./model/selection";
+import { markOf, shownTrace, type Selection, type Trace } from "./model/selection";
 import type { BoxKind, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
@@ -102,12 +102,26 @@ function Workspace(): React.JSX.Element {
     [frameNext],
   );
 
+  // The project and use case on screen, kept ahead of renders: a settings event or a system view
+  // still drawing reads them after an await.
+  const shown = useRef({ project, useCase });
+  shown.current = { project, useCase };
+
   // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
   const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
-  const teach = useTeaching(backend, { view, open, show: showKept, enabled: useCase !== "" && !inSystem, scope: useCase });
+  const teach = useTeaching(backend, {
+    view,
+    open,
+    show: showKept,
+    enabled: useCase !== "" && !inSystem,
+    scope: useCase,
+    visible: panel === "teach" && side.panel.shown,
+  });
 
   const runCase = useCallback(
     async (id: string) => {
+      // Now, not at the next render: a system view already on its way must see it was left.
+      shown.current = { ...shown.current, useCase: id };
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -131,6 +145,8 @@ function Workspace(): React.JSX.Element {
         const b = a.diagnostics.broken.at(0);
         setStale(b ? `${b.file}:${b.line} does not parse (${b.message}); the diagram may be incomplete` : null);
       } catch (e) {
+        // A newer run replaced this one and draws its own result.
+        if (isSuperseded(e)) return;
         fail(e);
       } finally {
         setBusy(false);
@@ -255,20 +271,24 @@ function Workspace(): React.JSX.Element {
 
   // The system view made again, where the camera is: Rust forgets it whenever the settings change.
   const redrawSystem = useCallback(async (): Promise<void> => {
+    // A use case picked meanwhile wins: this view is no longer the one on screen.
+    const left = (): boolean => shown.current.useCase !== SYSTEM_CASE;
     try {
       const s = await backend.systemView();
+      if (left()) return;
       await show(s.view, s.open, undefined, true);
+      if (left()) return;
       // A reload after a settings error clears it.
       say(systemStatus(s.view));
     } catch (e) {
+      // A newer run or newer settings replaced it; their own redraw follows.
+      if (isSuperseded(e) || left()) return;
       fail(e);
     }
   }, [show, say, fail]);
   // Settings edited on disk: the use cases may differ. A use case still there follows in the
   // re-run's update; one removed or renamed gives way to its neighbour; with none shown, the first
   // one added runs; the system view is made again (design: Teaching Flowmap).
-  const shown = useRef({ project, useCase });
-  shown.current = { project, useCase };
   useEffect(() => {
     const onProject = async (p: Opened): Promise<void> => {
       const { project: before, useCase: id } = shown.current;
@@ -341,6 +361,8 @@ function Workspace(): React.JSX.Element {
 
   const rename = useCallback(
     async (datum: string, name: string) => {
+      // A preview is not the analysis: a rename would redraw the real diagram under it.
+      if (teach.previewing) return "Go back from the preview to rename.";
       try {
         const r = await backend.rename(open, datum, name);
         await show(r.shown.view, r.shown.open, undefined, true);
@@ -351,7 +373,7 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [open, show],
+    [open, show, teach.previewing],
   );
 
   const boxOf = useMemo(() => new Map((view?.boxes ?? []).map((b) => [b.id, b])), [view]);
@@ -389,11 +411,12 @@ function Workspace(): React.JSX.Element {
 
   const ui: Ui = useMemo(() => {
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
+    const t = shownTrace(trace, teach.previewing);
     return {
       ...boxFacts(view),
-      trace,
+      trace: t,
       canTrace: !inSystem && !teach.previewing,
-      mark: (d) => markOf(trace, d),
+      mark: (d) => markOf(t, d),
       pickDatum,
       toggle: toggleBox,
       madeAt: (d) => at.get(d) ?? null,

@@ -27,10 +27,16 @@ function api(over: Partial<TeachApi> = {}): TeachApi {
   return {
     unknownCalls: vi.fn(() => Promise.resolve([call])),
     previewEntry: vi.fn(() => Promise.resolve(preview)),
-    saveEntry: vi.fn(() => Promise.resolve(null)),
-    replaceEntry: vi.fn(() => Promise.resolve(null)),
+    saveEntry: vi.fn(() => Promise.resolve(true)),
+    replaceEntry: vi.fn(() => Promise.resolve(true)),
     ...over,
   };
+}
+
+interface Props {
+  readonly v: View | null;
+  readonly scope: string;
+  readonly visible?: boolean;
 }
 
 function setup(
@@ -38,11 +44,11 @@ function setup(
   draw: (v: View, o: readonly string[]) => Promise<void> = () => Promise.resolve(),
 ): {
   show: ReturnType<typeof vi.fn>;
-  hook: RenderHookResult<Teaching, { v: View | null; scope: string }>;
+  hook: RenderHookResult<Teaching, Props>;
 } {
   const show = vi.fn(draw);
-  const hook = renderHook<Teaching, { v: View | null; scope: string }>(
-    ({ v, scope }) => useTeaching(a, { view: v, open: ["f"], show, enabled: true, scope }),
+  const hook = renderHook<Teaching, Props>(
+    ({ v, scope, visible = true }) => useTeaching(a, { view: v, open: ["f"], show, enabled: true, scope, visible }),
     {
       initialProps: { v: before, scope: "case-a" },
     },
@@ -429,6 +435,48 @@ describe("useTeaching", () => {
       got = await one;
     });
     expect(got).toBeNull();
+  });
+
+  it("puts the diagram back when a save's re-analysis drew nothing", async () => {
+    const a = api({ saveEntry: vi.fn(() => Promise.resolve(false)) });
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    show.mockClear();
+    let saved: string | null = "x";
+    await act(async () => {
+      saved = await hook.result.current.save("[[ignore]]");
+    });
+    expect(saved).toBeNull();
+    expect(show).toHaveBeenCalledWith(before, ["f"]);
+    expect(hook.result.current.teaching).toBeNull();
+    expect(hook.result.current.previewing).toBe(false);
+  });
+
+  it("puts the diagram back and stops teaching when the Teach panel is no longer on screen", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    hook.rerender({ v: after, scope: "case-a" });
+    show.mockClear();
+    await act(async () => {
+      hook.rerender({ v: after, scope: "case-a", visible: false });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(before, ["f"]);
+    });
+    expect(hook.result.current.previewing).toBe(false);
+    expect(hook.result.current.teaching).toBeNull();
   });
 
   it("gives back why a preview or a save failed", async () => {
