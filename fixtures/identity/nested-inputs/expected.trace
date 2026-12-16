@@ -1,0 +1,24 @@
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {seed} -> {wrap()}
+exchange main.ts#main -> main.ts#make : {seed} -> {a}
+exchange main.ts#main -> main.ts#make : {seed} -> {b}
+exchange main.ts#main -> main.ts#make : {seed} -> {c}
+exchange main.ts#main -> main.ts#v1 : {b} -> {wrap()}
+exchange main.ts#main -> main.ts#v1 : {c} -> {wrap()}
+exchange main.ts#main -> main.ts#w1 : {a} -> {wrap()}
+exchange main.ts#outer -> main.ts#w1 : {b, c} -> {wrap()}
+exchange main.ts#v1 -> main.ts#v2 : {b, c} -> {wrap()}
+exchange main.ts#v2 -> main.ts#v3 : {b, c} -> {wrap()}
+exchange main.ts#v3 -> main.ts#v4 : {b, c} -> {wrap()}
+exchange main.ts#v4 -> main.ts#outer : {b, c} -> {wrap()}
+exchange main.ts#w1 -> main.ts#w2 : {a, b, c} -> {wrap()}
+exchange main.ts#w2 -> main.ts#w3 : {a, b, c} -> {wrap()}
+exchange main.ts#w3 -> main.ts#w4 : {a, b, c} -> {wrap()}
+exchange main.ts#w4 -> main.ts#wrap : {a, b, c} -> {wrap()}
+annotate main.ts#make : creates {a} from {seed}
+annotate main.ts#make : creates {b} from {seed}
+annotate main.ts#make : creates {c} from {seed}
+annotate main.ts#wrap : creates {wrap()} from {a, b, c}
+name a : main.ts#main=a main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x main.ts#wrap=doc
+name b : main.ts#main=b main.ts#outer=d main.ts#v1=x main.ts#v2=x main.ts#v3=x main.ts#v4=x main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x main.ts#wrap=doc
+name c : main.ts#main=c main.ts#outer=d main.ts#v1=x main.ts#v2=x main.ts#v3=x main.ts#v4=x main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x main.ts#wrap=doc

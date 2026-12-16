@@ -1,0 +1,10 @@
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {seed} -> {a, b}
+exchange main.ts#main -> main.ts#getter : ∅ -> {a}
+exchange main.ts#main -> main.ts#getter : ∅ -> {b}
+exchange main.ts#main -> main.ts#make : {seed} -> {a}
+exchange main.ts#main -> main.ts#make : {seed} -> {b}
+annotate main.ts#make : creates {a} from {seed}
+annotate main.ts#make : creates {b} from {seed}
+name a : main.ts#getter=doc main.ts#main=a main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name b : main.ts#getter=doc main.ts#main=b main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x

@@ -1,0 +1,11 @@
+actor Host : entry app.ts#onRequest
+exchange actor:Host -> app.ts#onRequest : {url} -> {decoded}
+exchange app.ts#onRequest -> path.ts#loose : {url} -> {decoded}
+exchange app.ts#onRequest -> path.ts#strict : {url} -> {decoded}
+exchange path.ts#clean -> path.ts#normalize : {url} -> {decoded}
+exchange path.ts#loose -> path.ts#clean : {url} -> {decoded}
+exchange path.ts#normalize -> path.ts#decode : {url} -> {decoded}
+exchange path.ts#strict -> path.ts#loose : {url} -> {decoded}
+annotate path.ts#decode : creates {decoded} from {url}
+name decoded : app.ts#onRequest=relaxed path.ts#decode=decoded
+name url : app.ts#onRequest=url path.ts#clean=url path.ts#decode=raw path.ts#loose=url path.ts#normalize=url path.ts#strict=url
