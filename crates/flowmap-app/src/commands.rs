@@ -392,17 +392,12 @@ pub(crate) async fn preview_entry(state: State<'_, App>, toml: String, site: Str
 /// The use cases are analyzed once, then kept until a file or the settings change.
 #[tauri::command]
 pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<Reach>> {
-    let cached = lock(&state.across).get();
-    let lists = match cached {
-        Ok(l) => l,
-        Err(started) => {
-            let jobs = all_jobs(&state)?;
-            let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-            let lists = unknown_lists(&models);
-            lock(&state.across).put(started, lists.clone());
-            lists
-        }
-    };
+    let lists = crate::cached(&state.across, &state.across_running, || async {
+        let jobs = all_jobs(&state)?;
+        let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
+        Ok(unknown_lists(&models))
+    })
+    .await?;
     Ok(teach::reach(&lists, &keys))
 }
 

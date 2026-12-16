@@ -26,8 +26,18 @@ export interface Teaching {
   readonly back: () => Promise<void>;
   /** Lets the preview go without redrawing: a re-analysis has put the diagram back already. */
   readonly drop: () => void;
-  readonly save: (toml: string) => Promise<string | null>;
+  /** Saved, and whether this call is still the one taught; or why it was not saved. */
+  readonly save: (toml: string) => Promise<Saved | string>;
 }
+
+/** A save that went through; `current` is false when another call or nothing is taught by the time it did. */
+export interface Saved {
+  readonly current: boolean;
+}
+
+/** The same call read again: same line, callee and arguments, so an argument index still means the same thing. */
+const sameCall = (a: UnknownCall, b: UnknownCall): boolean =>
+  a.site === b.site && a.callee === b.callee && a.args.length === b.args.length && a.args.every((x, i) => x === b.args[i]);
 
 /** What the preview is marked against, in the words a line's tooltip uses. */
 const WITHOUT = { short: "without the entry", title: "The diagram before this entry" };
@@ -50,7 +60,8 @@ export function useTeaching(
   }: {
     view: View | null;
     open: readonly string[];
-    show: (v: View, o: readonly string[]) => Promise<void>;
+    /** Draws a view; with `current`, only when it still says yes once laid out. */
+    show: (v: View, o: readonly string[], current?: () => boolean) => Promise<void>;
     enabled: boolean;
     /** The use case on screen: another one lets go of the call and its preview. */
     scope: string;
@@ -62,16 +73,19 @@ export function useTeaching(
   const [teaching, setTeaching] = useState<UnknownCall | null>(null);
   const [shown, setShown] = useState<{ since: Since; before: { view: View; open: readonly string[] } } | null>(null);
   const previewing = shown !== null;
-  const latest = useRef({ view, open, shown });
-  latest.current = { view, open, shown };
+  const latest = useRef({ view, open, shown, teaching });
+  latest.current = { view, open, shown, teaching };
   // Bumped whenever what a pending preview was asked for is let go: one that lands after shows nothing.
   const request = useRef(0);
   // A preview being drawn, and the diagram it covers: Back pressed meanwhile puts that back once it is drawn.
   // Whatever else lets it go (an update, another use case) has drawn the diagram already.
   const drawing = useRef<{ drawn: Promise<void>; before: { view: View; open: readonly string[] } } | null>(null);
+  // Bumped whenever the call taught is let go or replaced by another: a save that lands after leaves it alone.
+  const session = useRef(0);
 
   const forget = useCallback((): void => {
     request.current += 1;
+    session.current += 1;
     drawing.current = null;
     setTeaching(null);
     setShown(null);
@@ -94,7 +108,15 @@ export function useTeaching(
     let live = true;
     api.unknownCalls().then(
       (u) => {
-        if (live) setUnknown(u);
+        if (!live) return;
+        setUnknown(u);
+        // The call taught, as this analysis has it: its reach is counted again, and a call whose
+        // arguments moved or that went away is let go, since a draft's argument index would point elsewhere.
+        const t = latest.current.teaching;
+        if (!t) return;
+        const fresh = u.find((c) => sameCall(c, t));
+        if (fresh) setTeaching(fresh);
+        else forget();
       },
       () => {
         if (live) setUnknown(null);
@@ -103,7 +125,7 @@ export function useTeaching(
     return (): void => {
       live = false;
     };
-  }, [api, view, enabled]);
+  }, [api, view, enabled, forget]);
 
   const back = useCallback(async (): Promise<void> => {
     // A preview still pending is let go too: it would show what Back took away.
@@ -137,7 +159,7 @@ export function useTeaching(
       try {
         const p = await api.previewEntry(toml, teaching.site, origin, before.open);
         if (asked !== request.current) return null;
-        const mine = { drawn: show(p.view, before.open), before };
+        const mine = { drawn: show(p.view, before.open, () => asked === request.current), before };
         drawing.current = mine;
         try {
           await mine.drawn;
@@ -155,14 +177,16 @@ export function useTeaching(
   );
 
   const save = useCallback(
-    async (toml: string): Promise<string | null> => {
+    async (toml: string): Promise<Saved | string> => {
       if (!teaching) return "Pick a call to teach first.";
+      const mine = session.current;
       try {
         const redrawn = await api.saveEntry(toml, teaching.site);
+        if (mine !== session.current) return { current: false };
         const s = latest.current.shown;
         forget();
         if (!redrawn && s) await show(s.before.view, s.before.open);
-        return null;
+        return { current: true };
       } catch (e) {
         return String(e);
       }
@@ -178,10 +202,12 @@ export function useTeaching(
 
   const start = useCallback((call: UnknownCall): void => {
     request.current += 1;
+    session.current += 1;
     setTeaching(call);
   }, []);
   const stop = useCallback(async (): Promise<void> => {
     request.current += 1;
+    session.current += 1;
     setTeaching(null);
     await back();
   }, [back]);

@@ -111,7 +111,7 @@ function Workspace(): React.JSX.Element {
   const drawing = useRef(0);
 
   // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
-  const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
+  const showKept = useCallback((v: View, o: readonly string[], current?: () => boolean) => show(v, o, undefined, true, current), [show]);
   const teach = useTeaching(backend, {
     view,
     open,
@@ -558,11 +558,11 @@ function Workspace(): React.JSX.Element {
                 }}
                 onSave={async (toml) => {
                   const e = await teach.save(toml);
-                  if (!e) {
-                    say("Saved to .flowmap/catalog.toml");
-                    setPanel("diagnostics");
-                  }
-                  return e;
+                  if (typeof e === "string") return e;
+                  say("Saved to .flowmap/catalog.toml");
+                  // A save superseded by another call taught leaves that call's panel where it is.
+                  if (e.current) setPanel("diagnostics");
+                  return null;
                 }}
                 onBack={() => {
                   void teach.back();
