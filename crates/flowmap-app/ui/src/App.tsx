@@ -34,12 +34,18 @@ import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, type Selection, type Trace } from "./model/selection";
-import { comparable } from "./model/since";
-import type { BoxKind, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
+import { comparable, marksUnknown } from "./model/since";
+import type { BoxKind, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, UnknownCall, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
 type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog";
+
+/** What a redraw after a saved file let go: whether a try or a preview, and the boxes open before a try. */
+interface Dropped {
+  readonly dropped: boolean;
+  readonly open: readonly string[] | null;
+}
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
@@ -67,6 +73,8 @@ function Workspace(): React.JSX.Element {
   const [panel, setPanel] = useState<Panel>("inspector");
   const [suggested, setSuggested] = useState<SuggestedUseCase[] | null>(null);
   const [mode, setMode] = useState<Mode>("diagram");
+  // A saved file's redraw is on its way: what is on screen until it lands may be a try's, never the use case's.
+  const [redrawing, setRedrawing] = useState(false);
   const side = usePanel();
   const { show: showSide } = side;
   // Find use cases, Diagnostics and Stale bring the side panel back when it is hidden, even when
@@ -127,12 +135,12 @@ function Workspace(): React.JSX.Element {
   const comparing = useComparison(project, view, open, comparable({ useCase, inSystem, tried: trying.tried }), fail);
   // What is saved is the use case's own view, never a try or a preview on top of it, nor what is
   // still on screen while another use case is analyzed (a dropped try stays there until then).
-  const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing || busy);
+  const saveSoon = useSaveView(view, open, sel, trying.tried !== null || teach.previewing || busy || redrawing);
 
   const runCase = useCallback(
     async (id: string) => {
       // Another use case takes the canvas: a try on it goes.
-      const dropped = dropTry();
+      const dropped = dropTry() !== null;
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -237,11 +245,13 @@ function Workspace(): React.JSX.Element {
   };
 
   // A saved file re-analyzes the use case on screen; redraw it with the same boxes open. A
-  // preview on screen gives way to it.
-  const dropPreview = useRef(teach.drop);
-  dropPreview.current = (): void => {
+  // preview on screen gives way to it: whether one did, and the boxes open before a try.
+  const dropPreview = useRef((): Dropped => ({ dropped: false, open: null }));
+  dropPreview.current = (): Dropped => {
+    const previewed = teach.previewing;
     teach.drop();
-    trying.drop();
+    const kept = trying.drop();
+    return { dropped: previewed || kept !== null, open: kept };
   };
   const latest = useRef({ open, trace, view });
   latest.current = { open, trace, view };
@@ -260,9 +270,11 @@ function Workspace(): React.JSX.Element {
         return;
       }
       setStale(null);
-      dropPreview.current();
+      // Nothing is saved until the use case's own diagram is back (as while a use case is analyzed).
+      setRedrawing(true);
+      const { dropped, open: kept } = dropPreview.current();
       try {
-        const s = await backend.refresh(latest.current.open);
+        const s = await backend.refresh(kept ?? latest.current.open);
         const before = latest.current.view;
         await show(s.view, s.open, undefined, true);
         // What the save changed pulses, then fades (design: Live updates).
@@ -271,7 +283,11 @@ function Workspace(): React.JSX.Element {
         setTrace(t ? { datum: t.datum, path: await backend.datumPath(s.open, t.datum) } : null);
         say(`Updated ${new Date().toLocaleTimeString()} · Tier ${u.tier} · ${u.millis} ms`);
       } catch (e) {
+        // The try's or the preview's diagram is still on screen: clear it, so nothing of it is saved to the use case.
+        if (dropped) clearCanvas();
         fail(e);
+      } finally {
+        setRedrawing(false);
       }
     };
     const off = backend.onUpdated((u) => {
@@ -282,7 +298,7 @@ function Workspace(): React.JSX.Element {
         f();
       });
     };
-  }, [show, pulse, say, fail, rereadCatalog]);
+  }, [show, pulse, say, fail, rereadCatalog, clearCanvas]);
 
   // The system view made again, where the camera is: Rust forgets it whenever the settings change.
   const redrawSystem = useCallback(async (): Promise<void> => {
@@ -429,6 +445,7 @@ function Workspace(): React.JSX.Element {
     [inSystem, open, show, frameNow, fail, trying.tried, teach.previewing],
   );
 
+  const marks = marksUnknown({ previewing: teach.previewing, tried: trying.tried });
   const ui: Ui = useMemo(() => {
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
     return {
@@ -446,7 +463,8 @@ function Workspace(): React.JSX.Element {
       since: teach.since ?? comparing.since,
       open,
       // A preview shows what an entry would change; the marks are for the diagram as analyzed.
-      unknownOf: teach.previewing ? new Map() : unknownOf(teach.unknown, view),
+      // A tried suggestion is not that diagram either: its boxes would wear the use case's marks.
+      unknownOf: marks ? unknownOf(teach.unknown, view) : new Map(),
     };
   }, [
     view,
@@ -463,6 +481,7 @@ function Workspace(): React.JSX.Element {
     teach.since,
     teach.unknown,
     trying.tried,
+    marks,
   ]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
@@ -542,6 +561,13 @@ function Workspace(): React.JSX.Element {
     },
     [readCatalog, say, inSystem, redrawSystem],
   );
+  // Teaching a call, from Diagnostics or the catalog: a try gives way first, since a preview analyzes
+  // the use case, not the tried suggestion, and the two must not share the canvas.
+  const startTeaching = async (call: UnknownCall, row?: CatalogRow): Promise<void> => {
+    if (trying.tried !== null) await trying.back();
+    teach.start(call, row);
+    openPanel("teach");
+  };
   // Diagnostics is on screen only while the side panel is: the toolbar's pressed state says so.
   const diagnosticsShown = panel === "diagnostics" && side.panel.shown;
 
@@ -612,7 +638,10 @@ function Workspace(): React.JSX.Element {
                 ranks={ranking.ranks}
                 progress={ranking.progress}
                 tried={trying.tried}
+                busy={busy}
                 onTry={async (id) => {
+                  // The use case being analyzed would take the canvas from under the try.
+                  if (busy) return "Wait for the analysis to finish.";
                   const e = await trying.start(id);
                   if (!e) say("Preview, not saved");
                   return e;
@@ -634,8 +663,7 @@ function Workspace(): React.JSX.Element {
                 list={catalog}
                 onEdit={(row) => {
                   if (!row.teach) return;
-                  teach.start(callOf(row), row);
-                  openPanel("teach");
+                  void startTeaching(callOf(row), row);
                 }}
                 onRemove={removeEntry}
                 onClose={backToInspector}
@@ -645,10 +673,9 @@ function Workspace(): React.JSX.Element {
                 diag={diag}
                 view={view}
                 stale={stale}
-                unknown={teach.unknown}
+                unknown={marks ? teach.unknown : null}
                 onTeach={(c) => {
-                  teach.start(c);
-                  openPanel("teach");
+                  void startTeaching(c);
                 }}
                 onClose={backToInspector}
               />

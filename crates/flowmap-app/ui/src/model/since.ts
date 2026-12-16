@@ -66,3 +66,11 @@ export function sinceSentence(cmp: Comparison): string {
 export function comparable(on: { readonly useCase: string; readonly inSystem: boolean; readonly tried: string | null }): boolean {
   return on.useCase !== "" && !on.inSystem && on.tried === null;
 }
+
+/**
+ * Whether boxes wear the marks for calls Flowmap cannot see into: those come from the use case as
+ * analyzed, so not on a preview of a taught entry nor on a tried suggestion.
+ */
+export function marksUnknown(on: { readonly previewing: boolean; readonly tried: string | null }): boolean {
+  return !on.previewing && on.tried === null;
+}

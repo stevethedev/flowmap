@@ -12,6 +12,7 @@ export function SuggestionsPanel({
   ranks,
   progress,
   tried,
+  busy,
   onTry,
   onBack,
   onAdd,
@@ -24,6 +25,8 @@ export function SuggestionsPanel({
   progress: { done: number; total: number } | null;
   /** The suggestion on the canvas, while one is tried. */
   tried: string | null;
+  /** A use case is being analyzed: its diagram will take the canvas, so nothing is tried meanwhile. */
+  busy: boolean;
   /** Shows a suggestion's diagram; null, or why it could not run. */
   onTry: (id: string) => Promise<string | null>;
   onBack: () => void;
@@ -179,7 +182,7 @@ export function SuggestionsPanel({
                       </div>
                       <button
                         className="act ghost small"
-                        disabled={working}
+                        disabled={working || busy}
                         aria-pressed={tried === s.id}
                         aria-label={`Try ${s.title}`}
                         onClick={() => void act(() => onTry(s.id))}
