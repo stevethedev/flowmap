@@ -625,7 +625,7 @@ fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
     let Some(JSXAttributeValue::ExpressionContainer(x)) = &a.value else {
         return None;
     };
-    match x.expression.as_expression()? {
+    match x.expression.as_expression()?.without_parentheses() {
         Expression::Identifier(id) => Some(id.name.as_str()),
         Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
         _ => None,
@@ -2507,14 +2507,14 @@ impl<'a> Run<'_, 'a> {
                     // A DOM event prop on an element is a User entry (Rule 6.1, 6.2). An entry with
                     // a site may name a function made at the module's top level (`onClick={save}`).
                     let wants_site = self.site.is_some() || !self.wanted.is_empty();
-                    if is_event_prop(&name) && (matches!(v, Val::Closure(_)) || (wants_site && matches!(v, Val::Func(..)))) {
+                    if self.is_entry_prop(&name) && (matches!(v, Val::Closure(_)) || (wants_site && matches!(v, Val::Func(..)))) {
                         let site = self.line_of(frame.file, a.span.start);
                         // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
                         // not move when lines above it change (Rule 6.2).
                         let by_name = handler_name(a).map(|h| format!("{}:{h}", self.ws.files.at(frame.file).rel));
                         // An entry with a site runs only that handler, on any element, for its
                         // own event; otherwise DOM events on elements are User entries.
-                        let its_event = self.entry_event.as_deref().is_none_or(|e| name.strip_prefix("on") == Some(e));
+                        let its_event = self.entry_event.as_deref().is_none_or(|e| name.strip_prefix("on").unwrap_or(&name) == e);
                         let (wanted, named) = if !its_event {
                             (false, None)
                         } else if wants_site {
@@ -2732,12 +2732,26 @@ impl<'a> Run<'_, 'a> {
             EntryPoint::Call { handler, .. } => Some(*handler),
             _ => None,
         };
-        if let Some((p, _)) = crate::suggest::entry_point_of(self.ws.files.at(frame.file), &self.ws.catalog.entry_point, callee) {
+        let file = self.ws.files.at(frame.file);
+        let is_local = |root: &str| frame.locals.contains_key(root);
+        if let Some((p, _)) = crate::suggest::entry_point_of(self.ws, file, frame.class.as_deref(), is_local, callee) {
             return handler(p);
         }
         let (module, function) = self.boundary_name(frame, callee)?;
         let path: Vec<&str> = function.split('.').collect();
         self.ws.catalog.entry_point.iter().filter(|p| p.calls(Some(&module), &path)).find_map(handler)
+    }
+
+    /// A DOM event prop (Rule 6.1), or a prop a catalog entry point names (`props = "action"`,
+    /// Rule 6.15), as discovery reads it.
+    fn is_entry_prop(&self, name: &str) -> bool {
+        is_event_prop(name)
+            || self
+                .ws
+                .catalog
+                .entry_point
+                .iter()
+                .any(|p| matches!(p, EntryPoint::Jsx { props, .. } if crate::catalog::prop_matches(props, name)))
     }
 
     /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.
@@ -2807,17 +2821,14 @@ impl<'a> Run<'_, 'a> {
         // registers (Rule 6.15). Only when it is handed a function where the entry point says:
         // `db.query(sql)` matches tRPC's `*.query` but registers nothing.
         let path: Vec<&str> = function.split('.').collect();
+        // The first entry that matches, as discovery takes it (`suggest::entry_point_of`).
         let callable = |i: usize| {
-            handed
-                .iter()
-                .filter_map(|a| a.as_expression())
-                .nth(i)
+            crate::suggest::handler_arg(handed, i)
                 .is_some_and(|e| crate::suggest::function_start(e).is_some() || self.peek_fn(frame, e).is_some())
         };
-        if self.ws.catalog.entry_point.iter().any(|p| match p {
-            EntryPoint::Call { handler, .. } => p.calls(Some(&module), &path) && callable(*handler),
-            _ => false,
-        }) {
+        if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
+            && callable(*handler)
+        {
             return;
         }
         let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
@@ -2894,12 +2905,7 @@ impl<'a> Run<'_, 'a> {
     /// package by its `package.json` name, so `../providers.js` in packages/crm is
     /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
     fn type_module(&self, file: usize, name: &str) -> String {
-        self.ws
-            .files
-            .at(file)
-            .imports
-            .get(name)
-            .map_or_else(String::new, |i| i.file.and_then(|t| self.ws.package_of(t)).unwrap_or_else(|| i.module.clone()))
+        self.ws.type_module(self.ws.files.at(file), name)
     }
 
     /// The members an interface or type literal declares, each with its type.
@@ -3508,7 +3514,7 @@ impl<'a> Run<'_, 'a> {
         // A call entry point names the argument that is its handler (Rule 6.15): only that one,
         // whether a site names the call by its key or the handler by its line.
         let handler_arg = if self.site_handler { self.entry_point_handler(frame, &c.callee) } else { None };
-        let handler_expr = handler_arg.and_then(|i| c.arguments.iter().filter_map(|a| a.as_expression()).nth(i));
+        let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         if let Some(k) = &key

@@ -129,6 +129,11 @@ fn a_call_an_entry_point_names_is_listed_unless_it_is_handed_a_function() {
 /// The unknown calls of `run` in `src/main.ts` of a project made of `files`, at Tier 1 with the
 /// built-in catalog.
 fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+    unknown_with(name, files, Catalog::builtin())
+}
+
+/// As `unknown_in`, with `catalog`.
+fn unknown_with(name: &str, files: &[(&str, &str)], catalog: Catalog) -> Vec<String> {
     let root = std::env::temp_dir().join(format!("flowmap-unknown-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     for (path, text) in files {
@@ -139,7 +144,7 @@ fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
     let entry_file = root.join("use-case.json");
     std::fs::write(&entry_file, r#"{ "entry": "main.ts#run", "actor": "Queue" }"#).unwrap();
     let entry = Entry::load(&entry_file).unwrap();
-    let opts = Options { catalog: Catalog::builtin(), ..Options::new(Tier::One, Level::Function) };
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
     let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
     drop(std::fs::remove_dir_all(&root));
@@ -170,4 +175,30 @@ fn a_catalog_callback_that_gives_nothing_back_is_covered() {
         )],
     );
     assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_call_is_known_only_by_the_first_entry_point_it_matches() {
+    // The built-in `*.query` (handler 0) comes before the project's `client.query` (handler 1),
+    // as discovery reads them: argument 0 is no function, so the call registers nothing.
+    let point = "[[entry_point]]\nform = \"call\"\nmodule = \"sdk\"\nfunction = \"client.query\"\nhandler = 1\nactor = \"Queue\"\n";
+    let rows = unknown_with(
+        "first-entry",
+        &[("src/main.ts", "import api from \"sdk\";\n\nexport function run(sql: string) {\n  api.client.query(sql, () => {});\n}\n")],
+        Catalog::builtin().with(Catalog::parse(point).unwrap()),
+    );
+    assert_eq!(rows, ["sdk client.query"]);
+}
+
+#[test]
+fn a_spread_before_an_entry_points_handler_leaves_the_call_listed() {
+    // Which argument is node-cron's job is not known past `...when`.
+    let rows = unknown_in(
+        "spread",
+        &[(
+            "src/main.ts",
+            "import cron from \"node-cron\";\n\nexport function run(when: string[]) {\n  cron.schedule(...when, () => {}, () => {});\n}\n",
+        )],
+    );
+    assert_eq!(rows, ["node-cron schedule"]);
 }

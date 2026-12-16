@@ -15,9 +15,9 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionBody, BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameters,
-    FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, ObjectProperty,
-    ObjectPropertyKind, Program, Statement, VariableDeclarator,
+    Argument, ArrowFunctionBody, BindingIdentifier, BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression,
+    FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement,
+    ObjectProperty, ObjectPropertyKind, Program, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -54,6 +54,9 @@ impl Suggestion {
             q(&self.entry.entry),
             q(&self.entry.actor)
         );
+        if let Some(event) = &self.entry.event {
+            writeln!(out, "event = {}", q(event))?;
+        }
         if let Some(site) = &self.entry.site {
             writeln!(out, "site = {}", q(site))?;
         }
@@ -94,7 +97,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
     for (f, program) in ws.files.iter().zip(programs).filter(|(f, _)| !is_test(&f.rel)) {
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
-        for (start, s) in top_level(f, program, points).into_iter().chain(files(f, program, points)) {
+        for (start, s) in top_level(ws, f, program).into_iter().chain(files(f, program, points)) {
             found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
         }
         let top = made_fns(f, program);
@@ -106,11 +109,16 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 FnDef::Arrow(a) => &*a.params,
             };
             let made = made_in(&top, def);
+            let locals = bound_in(def);
+            let local_fns = made_in(&BTreeSet::new(), def);
             let mut entries = Entries {
+                ws,
                 file: f,
                 points,
                 inside: Some(name.as_str()),
                 made: &made,
+                locals: &locals,
+                local_fns: &local_fns,
                 shadowed: params_of(params),
                 prop: None,
                 out: Vec::new(),
@@ -170,6 +178,12 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
         }
     }
     let mut out: Vec<Suggestion> = found.into_values().map(|(_, s)| s).collect();
+    // Two inline handlers on one line share its line site, and the walk collects only the first
+    // function a site names: a later one would run the first, so it is not offered.
+    let mut lines = BTreeSet::new();
+    out.retain(|s| {
+        !is_line_site(s.entry.site.as_deref()) || lines.insert((s.entry.entry.clone(), s.entry.event.clone(), s.entry.site.clone()))
+    });
     // Ids are unique: a second `get-users` is `get-users-2`.
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for s in &mut out {
@@ -182,6 +196,11 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
         }
     }
     out
+}
+
+/// A site by line, `file:12`, rather than by a name.
+fn is_line_site(site: Option<&str>) -> bool {
+    site.and_then(|s| s.rsplit_once(':')).is_some_and(|(_, l)| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Tests register routes and stages of their own: `*.test.ts`, `*.spec.ts`, and anything
@@ -346,6 +365,36 @@ fn made_in(top: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
     made.names
 }
 
+/// The names a registering function's own body binds, which hide what the file makes under
+/// those names: its declarations and the parameters of functions inside it.
+fn bound_in(def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut bound = Bound(BTreeSet::new());
+    match def {
+        FnDef::Func(func) => {
+            if let Some(b) = &func.body {
+                bound.visit_function_body(b);
+            }
+        }
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => bound.visit_function_body(b),
+            other => {
+                if let Some(e) = other.as_expression() {
+                    bound.visit_expression(e);
+                }
+            }
+        },
+    }
+    bound.0
+}
+
+struct Bound(BTreeSet<String>);
+
+impl<'a> Visit<'a> for Bound {
+    fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+        self.0.insert(it.name.to_string());
+    }
+}
+
 /// The names a function's parameters bind: `(a, { b }, ...c)` binds a, b and c.
 fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
     let rest = params.rest.iter().map(|r| &r.rest.argument);
@@ -407,9 +456,20 @@ impl<'a> Visit<'a> for Made {
 
 /// Registrations at the top level (Rule 6.15): only a named handler, its own entry, wherever the
 /// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
-fn top_level(f: &workspace::File<'_>, program: &Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
-    let made = BTreeSet::new();
-    let mut top = Entries { file: f, points, inside: None, made: &made, shadowed: Vec::new(), prop: None, out: Vec::new() };
+fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>) -> Vec<(u32, Suggestion)> {
+    let none = BTreeSet::new();
+    let mut top = Entries {
+        ws,
+        file: f,
+        points: &ws.catalog.entry_point,
+        inside: None,
+        made: &none,
+        locals: &none,
+        local_fns: &none,
+        shadowed: Vec::new(),
+        prop: None,
+        out: Vec::new(),
+    };
     top.visit_program(program);
     top.out
 }
@@ -478,11 +538,16 @@ fn files(f: &workspace::File<'_>, program: &Program<'_>, points: &[EntryPoint]) 
 /// Registrations and DOM events the catalog's entry points name (Rule 6.15), inside a function
 /// (its name), or at the top level, where only a named handler makes a suggestion.
 struct Entries<'f, 'a> {
+    ws: &'f Workspace<'a>,
     file: &'f workspace::File<'a>,
     points: &'f [EntryPoint],
     inside: Option<&'f str>,
     /// The names the registering function can name a handler by (`made_in`).
     made: &'f BTreeSet<String>,
+    /// The names the registering function's body binds (`bound_in`), which hide the file's own.
+    locals: &'f BTreeSet<String>,
+    /// The functions its body makes under a name (`made_in` without the file's).
+    local_fns: &'f BTreeSet<String>,
     /// Parameter names of the functions around the call, which hide a function of that name.
     shadowed: Vec<String>,
     /// Where the value of the object property being visited starts, and its key.
@@ -509,26 +574,49 @@ fn callee_path(e: &Expression<'_>) -> Option<(String, Vec<String>)> {
 /// The call entry point `callee` names (Rule 6.15), and the name that titles it: its last
 /// dotted name, or for a default import called directly the name the file gives it. Discovery
 /// and the walk both read a call by this, so the walk runs the handler discovery found: the
-/// root is what it was imported from, or for a root that is no import (a local, a parameter,
-/// a chain's first call) only a `module = "*"` entry matches.
+/// root is what it was imported from, `this.field` the module of the field's written type in
+/// `class`, or for a root that is no import (a local, a parameter, a chain's first call) only a
+/// `module = "*"` entry matches. `is_local` says a root is bound where the call is, which hides
+/// an import of its name (`function f(cron) { cron.schedule(…) }`).
 pub(crate) fn entry_point_of<'c>(
+    ws: &'c Workspace<'_>,
     file: &workspace::File<'_>,
-    points: &'c [EntryPoint],
+    class: Option<&str>,
+    is_local: impl Fn(&str) -> bool,
     callee: &Expression<'_>,
 ) -> Option<(&'c EntryPoint, String)> {
     let (root, rest) = callee_path(callee)?;
-    let (module, names): (Option<&str>, Vec<String>) = match file.imports.get(&root) {
+    // `this.jobs.registerAfter(…)`, `jobs: Jobs`: named by the type, as the walk names it.
+    let field_type = (root == "this")
+        .then(|| class.and_then(|c| file.classes.get(c)).zip(rest.first()))
+        .flatten()
+        .and_then(|(c, field)| c.field_types.get(field));
+    let import = if is_local(&root) { None } else { file.imports.get(&root) };
+    let (module, names): (Option<String>, Vec<String>) = match (field_type, import) {
+        (Some(t), _) => {
+            let module = Some(ws.type_module(file, t)).filter(|m| !m.is_empty());
+            (module, std::iter::once(t.clone()).chain(rest.into_iter().skip(1)).collect())
+        }
         // `import registerJob from "@acme/jobs"; registerJob(…)`: the module's `default`.
-        Some(imp) if imp.name == "default" && rest.is_empty() => (Some(&imp.module), vec!["default".to_owned()]),
-        Some(imp) if imp.name == "*" || imp.name == "default" => (Some(&imp.module), rest),
-        Some(imp) => (Some(&imp.module), std::iter::once(imp.name.clone()).chain(rest).collect()),
-        None => (None, std::iter::once(root.clone()).chain(rest).collect()),
+        (None, Some(imp)) if imp.name == "default" && rest.is_empty() => (Some(imp.module.clone()), vec!["default".to_owned()]),
+        (None, Some(imp)) if imp.name == "*" || imp.name == "default" => (Some(imp.module.clone()), rest),
+        (None, Some(imp)) => (Some(imp.module.clone()), std::iter::once(imp.name.clone()).chain(rest).collect()),
+        (None, None) => (None, std::iter::once(root.clone()).chain(rest).collect()),
     };
     let path: Vec<&str> = names.iter().map(String::as_str).collect();
-    let point = points.iter().find(|p| p.calls(module, &path))?;
+    let point = ws.catalog.entry_point.iter().find(|p| p.calls(module.as_deref(), &path))?;
     // A default import is titled by the name the file gives it.
     let last = if path == ["default"] { root } else { path.last().copied().unwrap_or_default().to_owned() };
     Some((point, last))
+}
+
+/// The argument at `i`, read as written: none when a spread comes at or before it, since which
+/// argument lands at `i` is then not known (`registerJob(...names, job)`).
+pub(crate) fn handler_arg<'x, 'a>(args: &'x [Argument<'a>], i: usize) -> Option<&'x Expression<'a>> {
+    if args.iter().take(i + 1).any(|a| matches!(a, Argument::SpreadElement(_))) {
+        return None;
+    }
+    args.get(i)?.as_expression()
 }
 
 impl Entries<'_, '_> {
@@ -547,24 +635,29 @@ impl Entries<'_, '_> {
     }
 
     fn call(&mut self, it: &CallExpression<'_>) {
-        let Some((EntryPoint::Call { handler, title, actor, .. }, last)) = entry_point_of(self.file, self.points, &it.callee) else {
+        let class = self.inside.and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
+        let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.locals.contains(root);
+        let Some((EntryPoint::Call { handler, title, actor, .. }, last)) = entry_point_of(self.ws, self.file, class, is_local, &it.callee)
+        else {
             return;
         };
         let args: Vec<&Expression<'_>> = it.arguments.iter().filter_map(|a| a.as_expression()).collect();
-        let Some(h) = args.get(*handler).map(|h| h.without_parentheses()) else { return };
-        let by_arg = title.and_then(|i| args.get(i)).and_then(|a| self.text(a));
+        let Some(h) = handler_arg(&it.arguments, *handler).map(Expression::without_parentheses) else { return };
+        let by_arg = title.and_then(|i| handler_arg(&it.arguments, i)).and_then(|a| self.text(a));
         let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
         let title = by_arg.or(by_key).map_or_else(|| last.clone(), |t| format!("{last} {t}"));
         let inline = function_start(h);
         let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
         let hidden = |name: &str| self.shadowed.iter().any(|s| s == name);
+        // A name the registering function binds hides the file's function of that name.
         let named_fn = match h {
-            Expression::Identifier(id) if !hidden(id.name.as_str()) => own(id.name.as_str()),
+            Expression::Identifier(id) if !hidden(id.name.as_str()) && !self.locals.contains(id.name.as_str()) => own(id.name.as_str()),
             _ => None,
         };
         // A keyed site names its handler by the call, so a function the registering function
-        // makes (`const run = async () => …`) is found too.
-        let made_fn = matches!(h, Expression::Identifier(id) if self.made.contains(id.name.as_str()) && !hidden(id.name.as_str()));
+        // makes (`const run = async () => …`) is found too, unless a local that is no function hides it.
+        let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
+            && (self.local_fns.contains(id.name.as_str()) || (self.made.contains(id.name.as_str()) && !self.locals.contains(id.name.as_str()))));
         let entry = |entry: String, site: Option<String>| Entry { entry, actor: actor.clone(), event: None, site };
         let rel = &self.file.rel;
         match self.inside {
@@ -639,6 +732,11 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
+        // A function the registering function declares runs only if it is called: what it
+        // registers is not this entry's (the walk would not collect it).
+        if self.inside.is_some() && matches!(it, Statement::FunctionDeclaration(_)) {
+            return;
+        }
         let was = self.shadowed.len();
         if let Statement::FunctionDeclaration(func) = it {
             self.shadowed.extend(params_of(&func.params));
@@ -657,6 +755,18 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         self.call(it);
         walk::walk_call_expression(self, it);
+    }
+
+    // As a declared one, a function bound to a name (`const start = () => …`) inside the
+    // registering function; functions handed to calls and object properties are still read.
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let bound_fn = it
+            .init
+            .as_ref()
+            .is_some_and(|e| matches!(e.without_parentheses(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)));
+        if self.inside.is_none() || !bound_fn {
+            walk::walk_variable_declarator(self, it);
+        }
     }
 
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
@@ -690,5 +800,18 @@ mod tests {
         assert_eq!(slug("SUBMIT_ENRICHMENT_DECISION_ROUTE"), "submit-enrichment-decision-route");
         assert_eq!(slug("/users/:id"), "users-id");
         assert_eq!(slug("$$"), "use-case");
+    }
+
+    #[test]
+    fn a_dom_events_table_names_its_event() {
+        let entry = crate::Entry {
+            entry: "App.tsx#SaveButton".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("App.tsx:save".into()),
+        };
+        let s = super::Suggestion { id: "save".into(), title: "Save".into(), entry, at: "App.tsx:3".into(), package: None };
+        let toml = s.to_toml("src").unwrap();
+        assert!(toml.contains("event = \"Click\"\n"), "{toml}");
     }
 }
