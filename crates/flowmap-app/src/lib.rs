@@ -63,8 +63,8 @@ struct App {
     update: Mutex<Option<tauri_plugin_updater::Update>>,
     /// The last read of the settings failed, so reading the ones in use again is news.
     settings_failed: AtomicBool,
-    /// Bumped each time the settings in use are replaced, so an analysis that read the old
-    /// ones runs again (`analyze`).
+    /// Bumped each time the settings in use are replaced, or a change is left to a use case
+    /// opening (`rerun`), so an analysis that read the old ones runs again (`analyze`).
     settings_epoch: AtomicU64,
     /// The generation of the `analyze` opening a use case now, if any. The watcher leaves a
     /// change to it rather than run the use case on screen (`rerun`); it is taken and cleared
@@ -657,8 +657,10 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     true
 }
 
-/// Re-runs the use case on screen and sends `flowmap://updated`. Gives back whether it stored a fresh
-/// analysis, which the update then draws: not when nothing runs, the run is stale, or it failed or kept the last good one.
+/// Re-runs the use case on screen and sends `flowmap://updated`. Gives back whether an update will
+/// redraw the diagram: this run's, when it stored a fresh analysis, or another's, when a use case
+/// opening will run instead or a newer run took over. False when nothing runs, or this run failed
+/// or kept the last good diagram: the caller then draws what it had.
 fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> bool {
     let state = app.state::<App>();
     // The root checked, and the generation taken, under one lock: another folder opened since the
@@ -674,7 +676,7 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> 
             Rerun::Skip => return false,
             Rerun::Defer => {
                 state.settings_epoch.fetch_add(1, Ordering::SeqCst);
-                return false;
+                return true;
             }
             Rerun::Case(case) => case,
         };
@@ -698,10 +700,10 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> 
         }
         Err(e) => Err(e),
     };
-    // Another folder opened meanwhile: this run is not about what is on screen.
+    // A newer run draws instead; another folder opened meanwhile has nothing to do with this run.
     let open = lock(&state.root);
     if state.generation.load(Ordering::SeqCst) != generation || !same_root(open.as_deref(), root) {
-        return false;
+        return true;
     }
     let mut stored = false;
     let updated = match result {

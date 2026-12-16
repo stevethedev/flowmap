@@ -411,12 +411,12 @@ function Workspace(): React.JSX.Element {
 
   const ui: Ui = useMemo(() => {
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
-    const t = shownTrace(trace, teach.previewing);
+    const onScreen = shownTrace(trace, teach.previewing);
     return {
       ...boxFacts(view),
-      trace: t,
+      trace: onScreen,
       canTrace: !inSystem && !teach.previewing,
-      mark: (d) => markOf(t, d),
+      mark: (d) => markOf(onScreen, d),
       pickDatum,
       toggle: toggleBox,
       madeAt: (d) => at.get(d) ?? null,

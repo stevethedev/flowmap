@@ -59,7 +59,7 @@ export const backend = {
     invoke<Preview>("preview_entry", { toml, site, origin, open }),
   /** For each key, the unknown calls across every use case an entry with it would cover. */
   keyReach: (keys: Key[]): Promise<Reach[]> => invoke<Reach[]>("key_reach", { keys }),
-  /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. True when that run redraws the diagram. */
+  /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. True when an update will redraw the diagram: that run's, or a run that took over. */
   saveEntry: (toml: string, site: string): Promise<boolean> => invoke<boolean>("save_entry", { toml, site }),
   /** The project's catalog entries and Flowmap's own, each with its use across every use case. */
   catalogEntries: (): Promise<CatalogList> => invoke<CatalogList>("catalog_entries"),

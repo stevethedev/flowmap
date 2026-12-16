@@ -96,7 +96,7 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         match settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries) {
             Settled::Done => break (done, analyzing),
             Settled::Again => {}
-            Settled::GaveUp => return Err("the settings kept changing while this use case ran; open it again".into()),
+            Settled::GaveUp => return Err("the project kept changing while this use case opened; open it again".into()),
         }
     };
     // Where this use case was left; else the top level: the actors and the system as
@@ -485,8 +485,8 @@ pub(crate) fn provenance(state: State<'_, App>, target: CodeTarget, open: Vec<St
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
-/// then reads the project again and re-runs the use case on screen. Gives back whether that run
-/// stored a fresh analysis, whose update redraws the diagram; when not, the webview puts its own back.
+/// then reads the project again and re-runs the use case on screen. Gives back whether an update
+/// will redraw the diagram (this run's, or a run that took over); when not, the webview puts its own back.
 #[tauri::command]
 pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: String, site: String) -> Res<bool> {
     let teach = Teach::parse(&toml)?;
