@@ -514,6 +514,15 @@ struct Run<'w, 'a> {
     sink_inputs: BTreeSet<D>,
     /// For an entry with a site: the props its render was given.
     setup_given: Option<(String, BTreeSet<D>)>,
+    /// What the actor gave the setup's entry (its parameters), apart from the store reads
+    /// `setup_given` also holds: a schedule's Scheduler gives only these (Rule 6.18).
+    setup_params: BTreeSet<D>,
+    /// The entry box's store reads the setup dropped into `setup_given`, and its reads, for a
+    /// schedule to read again as its own.
+    setup_store_reads: Vec<Exchange>,
+    setup_reads: Option<BTreeSet<D>>,
+    /// Whether the use case is a schedule the setup made (Rule 6.18).
+    scheduled: bool,
     /// Data made at a source site, for their `at` (Rule 2.7).
     sites_of: Vec<(D, usize, u32)>,
     reads: BTreeMap<String, BTreeSet<D>>,
@@ -704,6 +713,10 @@ fn setup<'w, 'a>(
         resolved: Arena::new(),
         sink_inputs: BTreeSet::new(),
         setup_given: None,
+        setup_params: BTreeSet::new(),
+        setup_store_reads: Vec::new(),
+        setup_reads: None,
+        scheduled: false,
         sites_of: Vec::new(),
         reads: BTreeMap::new(),
         updates: BTreeMap::new(),
@@ -789,14 +802,18 @@ fn setup<'w, 'a>(
         r.gaps.clear();
         r.store_updates.clear();
         let entry_box = entry.entry.clone();
+        r.setup_params.clone_from(&given);
+        let mut store_reads = Vec::new();
         r.exchanges.retain(|x| {
             let read = x.asker == entry_box && x.answerer.starts_with("store:") && x.given.is_empty();
             if read {
                 given.extend(&x.got);
+                store_reads.push(x.clone());
             }
             !read
         });
-        r.reads.remove(&entry_box);
+        r.setup_store_reads = store_reads;
+        r.setup_reads = r.reads.remove(&entry_box);
         r.setup_given = Some((entry.entry.clone(), given));
     } else {
         r.exchanges.push(Exchange {
@@ -824,9 +841,16 @@ fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
     if scheduled.is_empty() {
         return false;
     }
-    // The setup is the use case, and the Scheduler gives it what an actor gives a
-    // function it starts.
-    let given = r.setup_given.take().map(|(_, g)| g).unwrap_or_default();
+    // The setup is the use case, and the Scheduler gives it what an actor gives a function it
+    // starts: its parameters. What its entry read from stores it reads again, as its own. The
+    // setup stays one (`setup_given`), so slicing keeps of it only what the add uses.
+    let given = std::mem::take(&mut r.setup_params);
+    let reads = std::mem::take(&mut r.setup_store_reads);
+    r.exchanges.extend(reads);
+    if let Some(reads) = r.setup_reads.take() {
+        r.reads.entry(entry.entry.clone()).or_default().extend(reads);
+    }
+    r.scheduled = true;
     r.actors = vec![format!("actor {} : schedule {site}", entry.actor)];
     r.exchanges.push(Exchange {
         asker: format!("actor:{}", entry.actor),
@@ -933,6 +957,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         actors: r.actors,
         sink_inputs: r.sink_inputs,
         setup_given: r.setup_given,
+        scheduled: r.scheduled,
         reads: r.reads,
         updates: r.updates,
         store_updates: r.store_updates,
@@ -2536,11 +2561,13 @@ impl<'a> Run<'_, 'a> {
         };
         let package = !module.is_empty() && module != "globalThis" && !module.starts_with('.') && !module.starts_with('/');
         // A workspace type's method reaches here only when the walk found nothing to run; a
-        // workspace package whose entry does not resolve is not an outside one.
+        // workspace package whose entry does not resolve is not an outside one, though a type
+        // it declares is named by the package (one exporting only subpaths, Rule 1.20).
+        let seam = || by_type && self.ws.declares_method(&module, &function);
         let listed = package
             && match self.ws.resolve_module(frame.file, &module) {
-                None => !self.ws.is_workspace_specifier(&module),
-                Some(_) => by_type && self.ws.declares_method(&module, &function),
+                None => !self.ws.is_workspace_specifier(&module) || (self.ws.is_package(&module) && seam()),
+                Some(_) => seam(),
             };
         if !listed {
             return;
@@ -2605,8 +2632,11 @@ impl<'a> Run<'_, 'a> {
     /// runs (Rule 1.20).
     fn seam_call(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String)> {
         let (module, function, by_type) = self.call_name(frame, callee, receiver)?;
-        (by_type && self.ws.resolve_module(frame.file, &module).is_some() && self.ws.declares_method(&module, &function))
-            .then_some((module, function))
+        // A package that exports only subpaths has no root entry, and is a workspace package all the same.
+        (by_type
+            && (self.ws.resolve_module(frame.file, &module).is_some() || self.ws.is_package(&module))
+            && self.ws.declares_method(&module, &function))
+        .then_some((module, function))
     }
 
     /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
@@ -3705,14 +3735,6 @@ impl<'a> Run<'_, 'a> {
             (None, Some(m)) => self.eval(frame, &m.object).data(),
             (None, None) => BTreeSet::new(),
         };
-        // A method of a workspace class that implements an interface the catalog names a
-        // sink on: the catalog's, not the class's code (Rule 6.18).
-        if let Some(m) = method
-            && !receiver.iter().any(|d| self.data.at(*d).ty.named.is_some())
-            && let Some((sk, function)) = self.receiver_sink(&receiver, &m.property.name)
-        {
-            return self.catalog_sink(frame, c, &sk, &function, &receiver);
-        }
         // A method of a value whose type the catalog knows, whatever expression gave the
         // value: `reply.code(201).send(result)` (Rule 6.12).
         if let Some(m) = method
@@ -3753,6 +3775,14 @@ impl<'a> Run<'_, 'a> {
                 }
                 return Val::Unknown;
             }
+        }
+        // A method of a workspace class that implements an interface the catalog names a
+        // sink on: the catalog's, not the class's code (Rule 6.18), when the named type's own
+        // entries above have nothing for it (`createQueue` returning an `Adapter`).
+        if let Some(m) = method
+            && let Some((sk, function)) = self.receiver_sink(&receiver, &m.property.name)
+        {
+            return self.catalog_sink(frame, c, &sk, &function, &receiver);
         }
         if let Some(m) = method {
             // `canvas.getContext("2d")` is a part of the canvas.
@@ -4156,6 +4186,8 @@ pub struct Model {
     actors: Vec<String>,
     sink_inputs: BTreeSet<D>,
     setup_given: Option<(String, BTreeSet<D>)>,
+    /// A schedule the setup made (Rule 6.18): its calls that lead to the add are kept.
+    scheduled: bool,
     reads: BTreeMap<String, BTreeSet<D>>,
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
@@ -4691,8 +4723,10 @@ impl Model {
         // An exchange is on the slice when what it gets back is.
         let carries = |x: &Exchange| keep_all || x.got.iter().any(|d| lin.contains(d) && !self.called.contains(d));
         // A handler's setup (case 0 of a site entry) is kept only for what it computes for
-        // the handler, never for its own effects (Rule 6.10).
-        let setup = |x: &Exchange| self.setup_given.is_some() && x.case == 0;
+        // the handler, never for its own effects (Rule 6.10). A schedule's exchanges with
+        // actors (the Scheduler's start, the add) are its work, not setup (Rule 6.18).
+        let setup =
+            |x: &Exchange| self.setup_given.is_some() && x.case == 0 && !x.asker.starts_with("actor:") && !x.answerer.starts_with("actor:");
         let mut kept: Vec<bool> = self
             .exchanges
             .iter()
@@ -4735,8 +4769,10 @@ impl Model {
             }
             let mut changed = false;
             for (x, k) in self.exchanges.iter().zip(&mut kept) {
-                // Only a call that gets nothing back is kept for its effects alone.
-                if !*k && !setup(x) && (x.got.is_empty() || effects.contains(&x.answerer)) && busy.contains(&x.answerer) {
+                // Only a call that gets nothing back is kept for its effects alone. Of a
+                // schedule's setup, only a call leading to the add is.
+                let open = !setup(x) || (self.scheduled && effects.contains(&x.answerer));
+                if !*k && open && (x.got.is_empty() || effects.contains(&x.answerer)) && busy.contains(&x.answerer) {
                     *k = true;
                     changed = true;
                 }

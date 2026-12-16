@@ -385,6 +385,11 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             if !changes.is_empty() || reread {
                 // Any change can change any use case: the system view is made again.
                 app.state::<App>().forget_caches();
+                // Upkeep checks again on any source change, whatever is on screen: the System
+                // view re-analyzes nothing, so no `flowmap://updated` follows.
+                if !changes.is_empty() {
+                    drop(app.emit("flowmap://sources", ()));
+                }
                 reanalyze(&app, &root, &changes);
             }
         }

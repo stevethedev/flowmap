@@ -57,7 +57,7 @@ describe("RepairPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "Preview now/place.ts#handle" }));
     expect(f.onTry).toHaveBeenCalledWith("moved", moved.candidates[0]);
     await userEvent.click(screen.getByRole("button", { name: "Re-point Case moved to now/place.ts#handle" }));
-    expect(f.onRepoint).toHaveBeenCalledWith("moved", { kind: "candidate", nth: 0 });
+    expect(f.onRepoint).toHaveBeenCalledWith("moved", { kind: "candidate", id: "repair:moved:now/place.ts#handle@" });
   });
 
   it("lets the person pick the function when the code names no place, or remove the use case", async () => {

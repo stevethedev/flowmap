@@ -178,3 +178,24 @@ fn calls_through_a_workspace_interface_with_no_implementation_are_listed() {
     let taught = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     assert!(taught.unknown_calls().is_empty(), "{:?}", taught.unknown_calls());
 }
+
+/// A method a workspace package's interface declares and nothing runs is listed, named by the
+/// package, though the package exports only subpaths (Rule 1.20).
+#[test]
+fn a_seam_of_a_package_with_only_subpath_exports_is_listed() {
+    let root = PathBuf::from("/project/src");
+    let package = r#"{ "name": "@acme/q", "exports": { "./types": { "types": "./dist/types.d.ts" } } }"#;
+    let types = "export interface QueueProvider {\n  createQueue(name: string): void\n}\n";
+    let main = "import type { QueueProvider } from '@acme/q/types'\n\
+                export async function main(provider: QueueProvider) {\n  provider.createQueue('mail')\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/types.ts", types), ("main.ts", main)];
+    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
+    let rows: Vec<String> = model
+        .unknown_calls()
+        .iter()
+        .map(|u| format!("{} | {}", u.site, u.keys.first().map(|k| format!("{} {}", k.module, k.function)).unwrap_or_default()))
+        .collect();
+    assert_eq!(rows, ["main.ts:3 | @acme/q QueueProvider.createQueue"], "{rows:#?}");
+}

@@ -671,7 +671,23 @@ function Workspace(): React.JSX.Element {
   }, [project, recheck]);
   const recheckSoon = useRef(recheck);
   recheckSoon.current = recheck;
+  // A saved source can move any use case's code, whatever is on screen (the System view
+  // re-analyzes nothing): the check runs again.
+  useEffect(() => {
+    const off = backend.onSources(() => {
+      recheckSoon.current();
+    });
+    return (): void => {
+      void off.then((f) => {
+        f();
+      });
+    };
+  }, []);
   const [pointing, setPointing] = useState<string | null>(null);
+  // A pick begun in another project is not this one's to point.
+  useEffect(() => {
+    setPointing(null);
+  }, [projectKey]);
   const titleOf = useCallback((id: string): string => project?.cases.find((c) => c.id === id)?.title ?? id, [project]);
   const repoint = useCallback(
     async (id: string, to: Repoint): Promise<string | null> => {

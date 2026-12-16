@@ -253,7 +253,7 @@ key_site: string | null, };
 
 export type Candidate = { entry: string, site: string | null, why: string, };
 
-export type Repoint = { "kind": "candidate", nth: number, } | { "kind": "box", id: string, } | { "kind": "key" };
+export type Repoint = { "kind": "candidate", id: string, } | { "kind": "box", id: string, } | { "kind": "key" };
 
 export type Draft = { entry: string, site: string | null, 
 /**

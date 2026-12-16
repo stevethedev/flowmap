@@ -107,15 +107,16 @@ fn schedules(
             .filter(|(_, d)| def_span(d).0 <= start && start < def_span(d).1)
             .min_by_key(|(_, d)| def_span(d).1 - def_span(d).0);
         if let Some((name, _)) = inner {
+            let entry = format!("{}#{name}", f.rel);
+            let site = format!("{}:{queue}:schedule", f.rel);
+            // Adds to one queue in one function are one use case: the first add's.
+            if found.values().any(|(_, s)| s.entry.entry == entry && s.entry.site.as_deref() == Some(site.as_str())) {
+                continue;
+            }
             let s = Suggestion {
                 id: slug(&format!("{queue} schedule")),
                 title: format!("{queue} schedule"),
-                entry: Entry {
-                    entry: format!("{}#{name}", f.rel),
-                    actor: "Scheduler".into(),
-                    event: None,
-                    site: Some(format!("{}:{queue}:schedule", f.rel)),
-                },
+                entry: Entry { entry, actor: "Scheduler".into(), event: None, site: Some(site) },
                 at: format!("{}:{}", f.rel, line(f.text, start)),
                 package: None,
             };
@@ -365,6 +366,9 @@ pub(crate) struct Schedules<'w, 'a> {
     /// Locals made for a queue, by name, in the function being read: the queue, and the module
     /// and class of a client made by `new`.
     clients: BTreeMap<String, Client>,
+    /// The named functions being read, innermost last: `function later() {}` and
+    /// `const later = () => …`, each by its name and span.
+    named: Vec<(String, (u32, u32))>,
     pub(crate) out: Vec<(u32, String)>,
 }
 
@@ -387,6 +391,9 @@ struct Client {
     /// The module and exported name of the class it was made by with `new`; none for a client a
     /// call made (`provider.createQueue(…)`), whose type a lookup cannot know.
     made_by: Option<(String, String)>,
+    /// The workspace class it was made by, by file and name: its interfaces may be the sink's
+    /// class (`MemoryQueueClient implements QueueClient`), as the walk finds them.
+    class: Option<(usize, String)>,
 }
 
 impl<'w, 'a> Schedules<'w, 'a> {
@@ -397,24 +404,32 @@ impl<'w, 'a> Schedules<'w, 'a> {
             .iter()
             .filter_map(|s| {
                 let (class, method) = s.function.rsplit_once('.').unwrap_or(("", s.function.as_str()));
+                // The walk keeps a schedule only for a sink with its own actor (`flow::Run::sink_call`).
+                s.actor.as_ref()?;
                 Some(ScheduleSink { module: &s.module, class, method, repeat_arg: s.repeat_arg?, target_arg: s.target_arg })
             })
             .collect();
         if sinks.is_empty() {
             return Vec::new();
         }
-        let mut v = Self { ws, file, sinks, clients: BTreeMap::new(), out: Vec::new() };
+        let mut v = Self { ws, file, sinks, clients: BTreeMap::new(), named: Vec::new(), out: Vec::new() };
         v.visit_program(program);
         v.out
     }
 
     /// The client `e` makes: for its first argument, a name or an enum member.
     fn made_for(&self, e: &Expression<'_>) -> Option<Client> {
-        let (args, made_by) = match e.without_parentheses() {
+        let (args, made_by, class) = match e.without_parentheses() {
             Expression::AwaitExpression(a) => return self.made_for(&a.argument),
             // `new X(…)` of a class the file does not import is no queue client.
-            Expression::NewExpression(n) => (&n.arguments, Some(self.class_of(&n.callee)?)),
-            Expression::CallExpression(c) => (&c.arguments, None),
+            Expression::NewExpression(n) => {
+                let class = match n.callee.without_parentheses() {
+                    Expression::Identifier(id) => self.ws.resolve_class(self.file, id.name.as_str()),
+                    _ => None,
+                };
+                (&n.arguments, Some(self.class_of(&n.callee)?), class)
+            }
+            Expression::CallExpression(c) => (&c.arguments, None, None),
             _ => return None,
         };
         let queue = args.first().and_then(|a| a.as_expression()).and_then(|e| self.queue_of(e));
@@ -422,7 +437,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
         if queue.is_none() && made_by.is_none() {
             return None;
         }
-        Some(Client { queue, made_by })
+        Some(Client { queue, made_by, class })
     }
 
     /// The queue an argument names: a string, or an enum member read as its value, as the walk
@@ -452,6 +467,46 @@ impl<'w, 'a> Schedules<'w, 'a> {
             },
             _ => None,
         }
+    }
+
+    /// Whether a client may be the receiver of `s`: made by the sink's class of its module, or by
+    /// a workspace class that implements it, or by a call, whose type a lookup cannot know.
+    fn client_fits(&self, c: &Client, s: &ScheduleSink<'_>) -> bool {
+        let Some((module, class)) = &c.made_by else {
+            return true;
+        };
+        (crate::catalog::module_is(s.module, module) && class == s.class)
+            || c.class.as_ref().is_some_and(|(cf, cls)| {
+                self.ws.implemented(*cf, cls).iter().any(|(m, t)| t == s.class && crate::catalog::module_is(s.module, m))
+            })
+    }
+
+    /// Whether an add at `start` runs when the indexed function holding it runs: each named
+    /// function between them is called by name in it. An inline callback runs where it is
+    /// handed (Rule 1.17).
+    fn runs(&self, start: u32) -> bool {
+        let f = self.ws.files.at(self.file);
+        let Some(def) =
+            f.fns.values().filter(|d| def_span(d).0 <= start && start < def_span(d).1).min_by_key(|d| def_span(d).1 - def_span(d).0)
+        else {
+            return true;
+        };
+        let (a, b) = def_span(def);
+        let inner: Vec<&str> =
+            self.named.iter().filter(|(_, span)| a <= span.0 && span.1 <= b && *span != (a, b)).map(|(n, _)| n.as_str()).collect();
+        if inner.is_empty() {
+            return true;
+        }
+        let mut callees = Callees::default();
+        match def {
+            FnDef::Func(func) => {
+                if let Some(body) = &func.body {
+                    callees.visit_function_body(body);
+                }
+            }
+            FnDef::Arrow(arrow) => callees.visit_arrow_function_expression(arrow),
+        }
+        inner.iter().all(|n| callees.names.contains(*n))
     }
 
     /// Whether options repeat: `{ repeat: … }`, or a call to a workspace function whose returned
@@ -518,6 +573,21 @@ fn body_returns_repeat(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
     r.found
 }
 
+/// The names a function calls by name, `later()`, in its body and the functions made there.
+#[derive(Default)]
+struct Callees {
+    names: BTreeSet<String>,
+}
+
+impl<'a> Visit<'a> for Callees {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::Identifier(id) = it.callee.without_parentheses() {
+            self.names.insert(id.name.to_string());
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
 impl<'a> Visit<'a> for Schedules<'_, 'a> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let BindingPattern::BindingIdentifier(id) = &it.id
@@ -525,7 +595,32 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         {
             self.clients.insert(id.name.to_string(), c);
         }
+        let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+            (
+                BindingPattern::BindingIdentifier(id),
+                Some(e @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))),
+            ) => Some((id.name.to_string(), (e.span().start, e.span().end))),
+            _ => None,
+        };
+        let pushed = named.is_some();
+        self.named.extend(named);
         walk::walk_variable_declarator(self, it);
+        if pushed {
+            self.named.pop();
+        }
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        let named = match it {
+            Statement::FunctionDeclaration(func) => func.id.as_ref().map(|id| (id.name.to_string(), (func.span.start, func.span.end))),
+            _ => None,
+        };
+        let pushed = named.is_some();
+        self.named.extend(named);
+        walk::walk_statement(self, it);
+        if pushed {
+            self.named.pop();
+        }
     }
 
     /// The clients a function makes are its own: the ones around it are back once it is read.
@@ -547,7 +642,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             let queue = client.and_then(|c| {
                 self.sinks.iter().find_map(|s| {
                     let fits = s.method == method
-                        && c.made_by.as_ref().is_none_or(|(module, class)| crate::catalog::module_is(s.module, module) && class == s.class)
+                        && self.client_fits(&c, s)
                         && it.arguments.get(s.repeat_arg).and_then(|a| a.as_expression()).is_some_and(|e| self.repeats(e));
                     if !fits {
                         return None;
@@ -559,7 +654,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                     }
                 })
             });
-            if let Some(q) = queue {
+            if let Some(q) = queue.filter(|_| self.runs(it.span.start)) {
                 self.out.push((it.span.start, q));
             }
         }
@@ -676,6 +771,13 @@ impl<'a> Visit<'a> for Made<'_, '_> {
     fn visit_function_body(&mut self, it: &oxc_ast::ast::FunctionBody<'a>) {
         if self.deep {
             walk::walk_function_body(self, it);
+        }
+    }
+
+    /// An expression-bodied arrow's body is inside a function too.
+    fn visit_arrow_function_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+        if self.deep {
+            walk::walk_arrow_function_expression(self, it);
         }
     }
 }
@@ -972,6 +1074,73 @@ mod tests {
                     export function main() {\n  const q = new Queue(\"a\");\n  function later() { const q = new Queue(\"b\"); return q; }\n  \
                     q.add(\"x\", {}, { repeat: { every: 1 } });\n}\n";
         assert_eq!(schedules(&[("main.ts", main)], ""), ["a schedule | main.ts:a:schedule"]);
+    }
+
+    /// Two repeatable adds to one queue in one function are one use case: the entry and site
+    /// they share, where the first add is.
+    #[test]
+    fn two_adds_to_one_queue_in_one_function_are_one_schedule() {
+        let main = "import { Queue } from \"bullmq\";\n\
+                    export function main() {\n  const q = new Queue(\"a\");\n  \
+                    q.add(\"x\", {}, { repeat: { every: 1 } });\n  q.add(\"y\", {}, { repeat: { every: 2 } });\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], ""), ["a schedule | main.ts:a:schedule"]);
+    }
+
+    /// A schedule's add runs in a nested function only when the function holding it calls that
+    /// one by name; a callback handed inline runs where it is handed (Rule 1.17).
+    #[test]
+    fn an_add_in_an_uncalled_nested_function_is_no_schedule() {
+        let main = |call: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\n\
+                 export function main() {{\n  const q = new Queue(\"a\");\n  \
+                 function later() {{ q.add(\"x\", {{}}, {{ repeat: {{ every: 1 }} }}); }}\n  {call}\n}}\n"
+            )
+        };
+        assert!(schedules(&[("main.ts", &main(""))], "").is_empty());
+        assert_eq!(schedules(&[("main.ts", &main("later();"))], ""), ["a schedule | main.ts:a:schedule"]);
+        let arrow = "import { Queue } from \"bullmq\";\n\
+                     export function main() {\n  const q = new Queue(\"a\");\n  \
+                     const later = () => q.add(\"x\", {}, { repeat: { every: 1 } });\n}\n";
+        assert!(schedules(&[("main.ts", arrow)], "").is_empty());
+        let inline = "import { Queue } from \"bullmq\";\n\
+                      export function main() {\n  const q = new Queue(\"a\");\n  \
+                      [1].forEach(() => q.add(\"x\", {}, { repeat: { every: 1 } }));\n}\n";
+        assert_eq!(schedules(&[("main.ts", inline)], ""), ["a schedule | main.ts:a:schedule"]);
+    }
+
+    /// A sink with an options argument and no actor has no Scheduler use case: the walk keeps
+    /// schedules only for sinks that name their actor.
+    #[test]
+    fn a_schedule_sink_without_an_actor_is_no_schedule() {
+        let catalog = "[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.add\"\npayload = 0\nrepeat_arg = 1\n";
+        let main = "import { Jobs } from \"@acme/jobs\";\n\
+                    export function main() { const j = new Jobs(\"mail\"); j.add({}, { repeat: 1 }); }\n";
+        assert!(schedules(&[("main.ts", main)], catalog).is_empty());
+    }
+
+    /// A function made in an arrow's expression body is not made at the top level: another
+    /// component's `onClick={open}` names nothing it can run.
+    #[test]
+    fn a_function_an_arrow_returns_is_not_made_at_the_top_level() {
+        let main = "export const makeHandlers = () => ({ open: () => \"opened\" });\n\
+                    export function Other() {\n  return <button onClick={open}>x</button>;\n}\n";
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.tsx".to_owned(), main.to_owned())]);
+        let catalog = Catalog::builtin();
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
+        let mut broken = Vec::new();
+        let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
+        let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
+        let found: Vec<String> = super::find(&ws, &programs).into_iter().map(|s| s.id).collect();
+        assert!(found.is_empty(), "{found:?}");
+        let e = crate::Entry {
+            entry: "main.tsx#Other".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("main.tsx:open".into()),
+        };
+        let h = crate::check::check_sources(&sources, &[("open".to_owned(), e)], &catalog);
+        assert!(h[0].problem.is_some(), "{h:?}");
     }
 
     /// Every sink with the method is tried, each with its own options argument, and only on a

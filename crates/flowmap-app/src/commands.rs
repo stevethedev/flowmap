@@ -416,16 +416,32 @@ pub(crate) async fn try_repair(state: State<'_, App>, id: String, open: Vec<Stri
         return Ok(Shown { open, view });
     }
     let root = state.root();
-    let (case, nth) = lock(&state.health).repair(root.as_deref(), &id).ok_or("that place is no longer offered; check again")?;
+    let case = lock(&state.health).repair(root.as_deref(), &id).ok_or(NOT_OFFERED)?;
+    // The candidate is found again in the one Health the job is made from.
     let h = health_of(&state, &case)?;
     let entry = lock(&state.project).as_ref().and_then(|p| p.cases.get(&case).map(|c| c.entry.entry.clone())).ok_or("no such use case")?;
-    let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { nth }, None)?;
+    let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { id: id.clone() }, None)?;
     let j = repair_job(&state, &case, to, site)?;
     let at = find::begin(&state.try_generation);
     let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
     let (view, open) = t.view(&open, toggle.as_ref());
-    keep_try(&state, at, t)?;
+    keep_repair(&state, root.as_deref(), at, t)?;
     Ok(Shown { open, view })
+}
+
+const NOT_OFFERED: &str = "that place is no longer offered; check again";
+
+/// Keeps repair try `t`, begun at `at`, while the check of project `root` still offers it: the
+/// check is held while it is kept, so one finishing now drops it after (`check_use_cases` takes
+/// the same locks in the same order, health then trying).
+fn keep_repair(state: &App, root: Option<&str>, at: u64, t: find::Trying) -> Res<()> {
+    let health = lock(&state.health);
+    if health.repair(root, &t.id).is_none() {
+        return Err(NOT_OFFERED.into());
+    }
+    let kept = keep_try(state, at, t);
+    drop(health);
+    kept
 }
 
 /// Keeps try `t`, begun at `at`, unless a newer try, a stop or another project came since.
@@ -1040,5 +1056,43 @@ mod tests {
         keep_try(&state, newer, tried("repair:b:app.ts#onSubmit@")).unwrap();
         keep_try(&state, older, tried("repair:a:app.ts#onSubmit@")).unwrap_err();
         assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some("repair:b:app.ts#onSubmit@".to_owned()));
+    }
+
+    #[test]
+    fn a_repair_try_a_newer_check_no_longer_offers_is_not_kept() {
+        let state = App::default();
+        let job = Job {
+            src: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src"),
+            source: ".".into(),
+            tsconfig: None,
+            entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
+            name: "src".into(),
+            catalog: flowmap_core::catalog::Catalog::builtin(),
+            names: flowmap_core::flow::Names::default(),
+        };
+        let health = |candidates: Vec<flowmap_core::check::Candidate>| Health {
+            id: "a".into(),
+            entry: "old.ts#onSubmit".into(),
+            site: None,
+            problem: Some("old.ts is not in the folder".into()),
+            candidates,
+            key_site: None,
+        };
+        let offered = flowmap_core::check::Candidate { entry: "app.ts#onSubmit".into(), site: None, why: String::new() };
+        let id = upkeep::repair_id("a", "app.ts#onSubmit", None);
+        // The try begins while the check offers its place; a newer check that does not ends first.
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health(vec![offered.clone()])]));
+        let at = find::begin(&state.try_generation);
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health(Vec::new())]));
+        keep_repair(&state, Some("/p"), at, find::Trying::run(&id, &job).unwrap()).unwrap_err();
+        assert!(lock(&state.trying).is_none());
+        // Still offered, it is kept.
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health(vec![offered])]));
+        let at = find::begin(&state.try_generation);
+        keep_repair(&state, Some("/p"), at, find::Trying::run(&id, &job).unwrap()).unwrap();
+        assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id));
     }
 }

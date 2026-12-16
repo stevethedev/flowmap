@@ -145,7 +145,7 @@ describe("after a use case is removed", () => {
 
 describe("after a use case is re-pointed", () => {
   it("runs it again unless only another use case's key changed", () => {
-    expect(rerunsAfterRepoint({ kind: "candidate", nth: 0 }, "a", "b")).toBe(true);
+    expect(rerunsAfterRepoint({ kind: "candidate", id: "repair:a:x.ts#f@" }, "a", "b")).toBe(true);
     expect(rerunsAfterRepoint({ kind: "box", id: "x.ts#f" }, "a", "b")).toBe(true);
     expect(rerunsAfterRepoint({ kind: "key" }, "a", "a")).toBe(true);
     expect(rerunsAfterRepoint({ kind: "key" }, "a", "b")).toBe(false);

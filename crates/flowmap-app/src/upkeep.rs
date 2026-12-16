@@ -1,7 +1,7 @@
 //! Upkeep (design: Teaching Flowmap): use cases that no longer find their code, re-pointed
 //! where the check says they may have gone, at a function the person picks, or at the key
-//! site that survives edits above a line site. The webview names a candidate by its place in
-//! the check, by the id Rust gave its repair (`repair_id`), or a box id: never a path.
+//! site that survives edits above a line site. The webview names a candidate by the id Rust gave
+//! its repair (`repair_id`), or a box id: never a path.
 
 use flowmap_core::check::Health;
 use flowmap_core::view::{BoxKind, Tree};
@@ -11,8 +11,9 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Deserialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum Repoint {
-    /// The check's `nth` candidate.
-    Candidate { nth: usize },
+    /// The check's candidate whose repair is `id` (`repair_id`): found by where it points, so a
+    /// newer check that reorders or replaces the candidates cannot swap it for another.
+    Candidate { id: String },
     /// A function's box in the use case on screen, found through search.
     Box { id: String },
     /// The key site the check offered for its line site.
@@ -24,8 +25,13 @@ pub(crate) enum Repoint {
 /// to their folder.
 pub(crate) fn target(h: &Health, entry: &str, to: &Repoint, shown: Option<&Tree>) -> Result<(String, Option<String>), String> {
     match to {
-        Repoint::Candidate { nth } => {
-            let c = h.candidates.get(*nth).ok_or("that place is no longer offered; check again")?;
+        // The id names its use case: another's candidate is not found in `h`.
+        Repoint::Candidate { id } => {
+            let c = h
+                .candidates
+                .iter()
+                .find(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == *id)
+                .ok_or("that place is no longer offered; check again")?;
             Ok((c.entry.clone(), c.site.clone()))
         }
         Repoint::Box { id } => {
@@ -49,12 +55,9 @@ pub(crate) fn repair_id(case: &str, entry: &str, site: Option<&str>) -> String {
     format!("repair:{case}:{entry}@{}", site.unwrap_or_default())
 }
 
-/// The use case and the place in its candidates of the repair tried as `id` in the check `found`.
-fn find_repair(found: &[Health], id: &str) -> Option<(String, usize)> {
-    found.iter().find_map(|h| {
-        let nth = h.candidates.iter().position(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id)?;
-        Some((h.id.clone(), nth))
-    })
+/// The use case of the repair tried as `id`, when the check `found` offers it.
+fn find_repair(found: &[Health], id: &str) -> Option<String> {
+    found.iter().find(|h| h.candidates.iter().any(|c| repair_id(&h.id, &c.entry, c.site.as_deref()) == id)).map(|h| h.id.clone())
 }
 
 /// Whether the repair tried as `id` is no longer one the check `found` offers: then it goes.
@@ -102,9 +105,9 @@ impl Checks {
         self.holds(root).then(|| self.found.iter().find(|h| h.id == case)).flatten()
     }
 
-    /// The use case and the place in its candidates of the repair tried as `id` (`repair_id`), in
-    /// the project open now (`root`): found by where it points, so a reordered check cannot swap it.
-    pub(crate) fn repair(&self, root: Option<&str>, id: &str) -> Option<(String, usize)> {
+    /// The use case of the repair tried as `id` (`repair_id`), when the check of the project open
+    /// now (`root`) offers it.
+    pub(crate) fn repair(&self, root: Option<&str>, id: &str) -> Option<String> {
         self.holds(root).then(|| find_repair(&self.found, id)).flatten()
     }
 
@@ -163,12 +166,19 @@ mod tests {
     }
 
     #[test]
-    fn a_candidate_is_named_by_its_place_in_the_check() {
-        assert_eq!(
-            target(&health(), "old.ts#handle", &Repoint::Candidate { nth: 1 }, None).unwrap(),
-            ("now/b.ts#main".into(), Some("now/b.ts:digest".into()))
-        );
-        target(&health(), "old.ts#handle", &Repoint::Candidate { nth: 2 }, None).unwrap_err();
+    fn a_candidate_is_named_by_its_repair_id_whatever_its_place() {
+        let id = |entry: &str, site: Option<&str>| Repoint::Candidate { id: repair_id("moved", entry, site) };
+        let b = ("now/b.ts#main".to_owned(), Some("now/b.ts:digest".to_owned()));
+        assert_eq!(target(&health(), "old.ts#handle", &id("now/b.ts#main", Some("now/b.ts:digest")), None).unwrap(), b);
+        // A newer check that lists them in another order points at the same place.
+        let mut reordered = health();
+        reordered.candidates.reverse();
+        assert_eq!(target(&reordered, "old.ts#handle", &id("now/b.ts#main", Some("now/b.ts:digest")), None).unwrap(), b);
+        // A place the check no longer offers, or another use case's, is refused.
+        let gone = target(&health(), "old.ts#handle", &id("gone.ts#x", None), None).unwrap_err();
+        assert_eq!(gone, "that place is no longer offered; check again");
+        let other = Repoint::Candidate { id: repair_id("other", "now/a.ts#handle", None) };
+        target(&health(), "old.ts#handle", &other, None).unwrap_err();
     }
 
     #[test]
@@ -248,8 +258,8 @@ mod tests {
         reordered.candidates.reverse();
         assert!(c.finish(seq, "/p", Some("/p"), vec![reordered]));
         let id = repair_id("moved", "now/a.ts#handle", None);
-        assert_eq!(c.repair(Some("/p"), &id), Some(("moved".to_owned(), 1)));
-        assert_eq!(c.repair(Some("/p"), &repair_id("moved", "now/b.ts#main", Some("now/b.ts:digest"))), Some(("moved".to_owned(), 0)));
+        assert_eq!(c.repair(Some("/p"), &id), Some("moved".to_owned()));
+        assert_eq!(c.repair(Some("/p"), &repair_id("moved", "now/b.ts#main", Some("now/b.ts:digest"))), Some("moved".to_owned()));
         assert_eq!(c.repair(Some("/p"), &repair_id("moved", "gone.ts#x", None)), None);
         assert_eq!(c.repair(Some("/q"), &id), None);
     }

@@ -431,6 +431,12 @@ impl<'a> Workspace<'a> {
             .map(|(n, _)| n.clone())
     }
 
+    /// Whether `name` is a workspace package's own name, whether or not its root entry
+    /// resolves to a file (a package may export only subpaths).
+    pub(crate) fn is_package(&self, name: &str) -> bool {
+        self.lookup.packages.iter().any(|(n, _)| n == name)
+    }
+
     pub fn is_workspace_specifier(&self, spec: &str) -> bool {
         spec.starts_with('.') || self.lookup.packages.iter().any(|(n, _)| spec == n || spec.starts_with(&format!("{n}/")))
     }

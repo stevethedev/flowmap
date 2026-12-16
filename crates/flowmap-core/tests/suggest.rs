@@ -135,9 +135,10 @@ fn repeatable_jobs_are_suggested_as_scheduler_use_cases() {
         rows,
         [
             "archive-schedule | archive schedule | worker/bulk.ts#startBulk | Scheduler | worker/bulk.ts:archive:schedule",
-            "digest-schedule | digest schedule | worker/local.ts#startLocal | Scheduler | worker/local.ts:digest:schedule",
+            "digest-schedule | digest schedule | worker/direct.ts#startDirect | Scheduler | worker/direct.ts:digest:schedule",
+            "digest-schedule-2 | digest schedule | worker/local.ts#startLocal | Scheduler | worker/local.ts:digest:schedule",
             "coverage-export-schedule | coverage-export schedule | worker/main.ts#main | Scheduler | worker/main.ts:coverage-export:schedule",
-            "digest-schedule-2 | digest schedule | worker/main.ts#main | Scheduler | worker/main.ts:digest:schedule",
+            "digest-schedule-3 | digest schedule | worker/main.ts#main | Scheduler | worker/main.ts:digest:schedule",
             "reports-schedule | reports schedule | worker/main.ts#main | Scheduler | worker/main.ts:reports:schedule",
             "coverage-export-stage | CoverageExportStage | worker/stages/coverage-export.ts#CoverageExportStage.handle | Queue | -",
         ],

@@ -1,7 +1,8 @@
 actor Queue : receives QueueClient.add
 actor Scheduler : schedule worker/main.ts:digest:schedule
 exchange actor:Scheduler -> worker/main.ts#main : {config, provider} -> ∅
-exchange worker/main.ts#main -> actor:Queue : {'start', config, since} -> ∅
-annotate worker/main.ts#main : creates {since}
-annotate worker/main.ts#main : delivers {since}
-name config : worker/coverage-export-schedule.ts#buildCoverageExportScheduleJobOptions=cron worker/main.ts#main=config
+exchange worker/main.ts#main -> actor:Queue : {'start', config, payload} -> ∅
+exchange worker/main.ts#main -> store:worker/main.ts#payload : ∅ -> {payload}
+annotate worker/main.ts#main : delivers {payload}
+annotate worker/main.ts#main : reads {payload}
+name config : worker/coverage-export-schedule.ts#buildCoverageExportScheduleJobOptions=cron worker/main.ts#configure=config worker/main.ts#main=config

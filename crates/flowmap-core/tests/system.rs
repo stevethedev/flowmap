@@ -1,5 +1,7 @@
 //! The system view joins use cases by the queues between them (design: System view).
 
+#![expect(clippy::unwrap_used, clippy::panic, reason = "test helpers fail the test the same way the tests do")]
+
 use flowmap_core::catalog::Catalog;
 use flowmap_core::system::{Case, system};
 use flowmap_core::{Entry, Level, Options, Tier, analyze_model};
@@ -171,6 +173,12 @@ fn a_schedule_gives_its_job_to_the_queue_its_stage_runs_from() {
     };
     let trace = analyze_model(&src, &digest, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(!trace.contains("'now'"), "{trace}");
+    // Startup work no add uses stays out, as a handler's setup does: no line or box of it (the
+    // `name` table still lists what config is called there).
+    assert!(!trace.lines().any(|l| !l.starts_with("name ") && l.contains("#configure")), "{trace}");
+    // The Scheduler gives the setup its parameters; a module-level value it reads is read.
+    assert!(trace.contains("exchange actor:Scheduler -> worker/main.ts#main : {config, provider} -> ∅\n"), "{trace}");
+    assert!(trace.contains("exchange worker/main.ts#main -> store:"), "{trace}");
 }
 
 #[test]
@@ -213,4 +221,46 @@ fn each_site_of_a_shared_setup_is_handed_on_as_it_finishes() {
     })
     .unwrap();
     assert_eq!(count.into_inner().unwrap(), 1);
+}
+
+/// The targets of what a Scheduler use case of `files` at `site` hands to actors, with `catalog`.
+fn scheduled_targets(files: &[(&str, &str)], catalog: &str, site: &str) -> Vec<Option<String>> {
+    let root = PathBuf::from("/project/src");
+    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
+    let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+    let m = flowmap_core::analyze_sources(&sources, &root, &e, &opts).unwrap_or_else(|e| panic!("{site}: {e}"));
+    m.touches().into_iter().filter(|t| !t.from_actor && t.actor == "Queue").map(|t| t.target).collect()
+}
+
+const QUEUE_SINK: &str = "[[sink]]\nmodule = \"@acme/q\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n";
+
+/// A workspace package that exports only subpaths is still a workspace package: the seam's
+/// interface methods name what they return, and the schedule runs (Rule 1.20, 6.18).
+#[test]
+fn a_package_with_only_subpath_exports_names_its_seams() {
+    let package = r#"{ "name": "@acme/q", "exports": { "./types": { "types": "./dist/types.d.ts" }, "./memory": { "types": "./dist/memory.d.ts" } } }"#;
+    let types = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface QueueProvider {\n  createQueue(name: string): QueueClient\n}\n";
+    let memory = "import type { QueueClient } from './types'\nexport class MemoryQueueClient implements QueueClient {\n  \
+                  async add(name: string, data: object, options?: object): Promise<void> {}\n}\n";
+    let main = "import type { QueueProvider } from '@acme/q/types'\n\
+                export async function main(provider: QueueProvider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files =
+        [("packages/q/package.json", package), ("packages/q/src/types.ts", types), ("packages/q/src/memory.ts", memory), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
+/// A provider's method that returns a workspace class implementing the catalog's interface:
+/// the interface's sink covers the class's add (Rule 6.18).
+#[test]
+fn a_seam_returning_an_adapter_class_uses_its_interfaces_sink() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export class Adapter implements QueueClient {\n  async add(name: string, data: object, options?: object): Promise<void> {}\n}\n\
+                 export interface QueueProvider {\n  createQueue(name: string): Adapter\n}\n";
+    let main = "import type { QueueProvider } from '@acme/q'\n\
+                export async function main(provider: QueueProvider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }

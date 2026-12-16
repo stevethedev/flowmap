@@ -140,6 +140,11 @@ export const backend = {
     listen<Opened>("flowmap://project", (e) => {
       f(e.payload);
     }),
+  /** Called when source files changed, before any re-analysis: what was checked may be out of date. */
+  onSources: (f: () => void): Promise<UnlistenFn> =>
+    listen<null>("flowmap://sources", () => {
+      f();
+    }),
   /** Called after the backend re-analyzed a source change. */
   onUpdated: (f: (u: Updated) => void): Promise<UnlistenFn> =>
     listen<Updated>("flowmap://updated", (e) => {

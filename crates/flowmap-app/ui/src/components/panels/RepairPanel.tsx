@@ -76,7 +76,7 @@ export function RepairPanel({
               <p className="ev">Nothing in the code says where it went.</p>
             ) : (
               <ul className="suggestions">
-                {h.candidates.map((c, nth) => (
+                {h.candidates.map((c) => (
                   <li key={`${c.entry} ${c.site ?? ""}`} className={tried === repairKey(h.id, c) ? "tried" : undefined}>
                     <div className="what">
                       <strong>{c.why}</strong>
@@ -102,7 +102,7 @@ export function RepairPanel({
                       className="act small"
                       aria-label={`Re-point ${title} to ${c.entry}`}
                       disabled={working}
-                      onClick={() => void run(() => onRepoint(h.id, { kind: "candidate", nth }))}
+                      onClick={() => void run(() => onRepoint(h.id, { kind: "candidate", id: repairKey(h.id, c) }))}
                     >
                       Re-point
                     </button>
