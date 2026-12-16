@@ -100,7 +100,7 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         match settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries) {
             Settled::Done => break (done, analyzing),
             Settled::Again => {}
-            Settled::GaveUp => return Err("the settings kept changing while this use case ran; open it again".into()),
+            Settled::GaveUp => return Err("the project kept changing while this use case opened; open it again".into()),
         }
     };
     // Where this use case was left; else the top level: the actors and the system as
@@ -301,7 +301,7 @@ fn reread(state: &App, took: &Took<'_>) -> Res<Opened> {
         Took::Started(id) | Took::Repointed(id) => {
             let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
             let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
-            fresh.cases.get(*id).cloned().ok_or("the use case did not read back")?.into()
+            Some(fresh.cases.get(*id).cloned().ok_or("the use case did not read back")?)
         }
         Took::Renamed(..) | Took::Removed(_) => None,
     };
@@ -831,8 +831,8 @@ pub(crate) fn provenance(state: State<'_, App>, target: CodeTarget, open: Vec<St
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
-/// then reads the project again and re-runs the use case on screen. Gives back whether that run
-/// stored a fresh analysis, whose update redraws the diagram; when not, the webview puts its own back.
+/// then reads the project again and re-runs the use case on screen. Gives back whether an update
+/// will redraw the diagram (this run's, or a run that took over); when not, the webview puts its own back.
 #[tauri::command]
 pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: String, site: String) -> Res<bool> {
     let teach = Teach::parse(&toml)?;
@@ -1087,7 +1087,10 @@ mod tests {
     fn a_use_case_change_leaves_a_pending_hand_edit_to_the_watcher() {
         let (dir, state) = installed("pending-edit");
         std::fs::write(dir.join(project::CATALOG), "[[exchange]]\nmodule = \"db\"\nfunction = \"query\"\nactor = \"Database\"\n").unwrap();
-        let config = "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        let config = concat!(
+            "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n",
+            "[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n",
+        );
         std::fs::write(dir.join(project::CONFIG), config).unwrap();
         project::rename_use_case(&dir, "b", "Bee").unwrap();
         let opened = reread(&state, &Took::Renamed("b", "Bee")).unwrap();

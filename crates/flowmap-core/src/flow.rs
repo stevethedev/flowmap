@@ -339,6 +339,17 @@ struct Target<'a> {
     closure: bool,
 }
 
+/// A call being evaluated, for naming the handlers made in it (Rule 6.15).
+#[derive(Clone)]
+struct CallAt {
+    /// The call's key, when a site may name it by one.
+    key: Option<String>,
+    /// The argument a call entry point names as its handler, when it names one.
+    handler: Option<Span>,
+    span: Span,
+    file: usize,
+}
+
 #[derive(Clone)]
 struct Handler {
     closure: usize,
@@ -448,8 +459,9 @@ struct Run<'w, 'a> {
     /// call with that key is handed, as the site walk does (Rule 6.16). `None`: one made
     /// elsewhere, or named, so no start is offered by the key.
     start_keys: HashMap<String, Option<(usize, u32)>>,
-    /// Where each function made in the walk starts (file and offset), and in what order it was
-    /// first made: a line site finds the first one made on its line (Rule 6.16).
+    /// Where each function a line site can find starts (file and offset), and in what order the
+    /// walk first made it: a line site finds the first one made on its line (Rule 6.16). Not
+    /// another argument of a call entry point than its handler (Rule 6.15).
     made: BTreeMap<(usize, u32), usize>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
     hits: BTreeSet<crate::catalog::Hit>,
@@ -504,9 +516,8 @@ struct Run<'w, 'a> {
     cur: Option<(usize, u32)>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
-    /// The keys of the calls being evaluated, innermost last, for naming handlers; the argument
-    /// a call entry point names as its handler, when it names one (Rule 6.15); and the call.
-    call_keys: Vec<(Option<String>, Option<Span>, Span)>,
+    /// The calls being evaluated, innermost last, for naming handlers (Rule 6.15).
+    call_keys: Vec<CallAt>,
     /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
     param_types: HashMap<usize, (String, Vec<String>)>,
     /// Results of sink calls, which the use case's actor does not get back.
@@ -1824,8 +1835,6 @@ impl<'a> Run<'_, 'a> {
         self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
         let c = self.closures.len() - 1;
         let at = (frame.file, def.span_start());
-        let order = self.made.len();
-        self.made.entry(at).or_insert(order);
         // An entry whose site is a function made on that line, with no event: the function
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
         // (Rule 6.10).
@@ -1834,17 +1843,28 @@ impl<'a> Run<'_, 'a> {
         // A call entry point names only the argument it says is the handler, by key or by line, so
         // `registerAfter("x", () => before(), () => job())` names the second function.
         let start = def.span_start();
-        let last = self.call_keys.last();
-        let by_key = last.filter(|(_, handler, _)| handler.is_none_or(|h| h.start == start)).and_then(|(k, ..)| k.clone());
+        // Keys are read with their file (`call_here`), so a call in another file names nothing here.
+        let by_key = self
+            .call_keys
+            .last()
+            .filter(|c| c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
+            .and_then(|c| c.key.clone());
         if let Some(k) = &by_key
             && !self.start_keys.contains_key(k)
         {
             self.start_keys.insert(k.clone(), Some(at));
         }
-        // On a line, any function but another argument of that call: one the handler makes is its own.
-        let by_line = last.is_none_or(|(_, handler, call)| {
-            handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(call.start..call.end).contains(&start))
+        // On a line, any function but one inside another argument of a registration around it,
+        // however deep (`wrap(() => before())`): one the handler makes is its own.
+        let by_line = self.call_keys.iter().all(|c| {
+            c.file != frame.file
+                || c.handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(c.span.start..c.span.end).contains(&start))
         });
+        // What a line site can find, in the order the walk makes it (`first_on_line`).
+        if by_line {
+            let order = self.made.len();
+            self.made.entry(at).or_insert(order);
+        }
         if self.site_handler
             && let Some(s) = by_line
                 .then(|| self.site_match(&self.line_of(frame.file, def.span_start())))
@@ -2578,7 +2598,8 @@ impl<'a> Run<'_, 'a> {
     /// package and type as the catalog names it). Globals, workspace functions and methods of
     /// the code's own values are not listed (design: Teaching Flowmap).
     /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
-    /// `call` is the call and what it is handed, for the functions a use case could start from and the one an entry point registers; a tagged template has none.
+    /// `call` is the call and what it is handed, for the functions a use case could start from and the
+    /// one an entry point registers; a tagged template has none.
     fn note_unknown(
         &mut self,
         frame: &Frame,
@@ -3488,14 +3509,16 @@ impl<'a> Run<'_, 'a> {
         // A key is claimed by the first function a call with it is handed (`start_keys`), so a
         // walk with no site reads keys only until they are claimed, and only for calls that
         // could hand a function.
+        let may_hand = self.site_handler || self.may_hand_fn(frame, c);
         let key = self
             .call_key(frame, c)
-            .filter(|_| self.site_handler || self.may_hand_fn(frame, c))
+            .filter(|_| may_hand)
             .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
             .filter(|k| self.site_handler || !self.start_keys.contains_key(k));
         // A call entry point names the argument that is its handler (Rule 6.15): only that one,
-        // whether a site names the call by its key or the handler by its line.
-        let handler_arg = if self.site_handler || key.is_some() { self.entry_point_handler(frame, &c.callee) } else { None };
+        // whether a site names the call by its key or the handler by its line. Read in every walk
+        // that could meet a function here, so a start is offered only by a line that finds it.
+        let handler_arg = if may_hand { self.entry_point_handler(frame, &c.callee) } else { None };
         let handler_expr = handler_arg.and_then(|i| c.arguments.iter().filter_map(|a| a.as_expression()).nth(i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
@@ -3527,7 +3550,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         let handler_span = handler_expr.map(|e| e.without_parentheses().span());
-        self.call_keys.push((key, handler_span, c.span));
+        self.call_keys.push(CallAt { key, handler: handler_span, span: c.span, file: frame.file });
         self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
         self.call_keys.pop();
