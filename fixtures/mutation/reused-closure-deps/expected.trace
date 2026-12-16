@@ -1,0 +1,20 @@
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {input, seed} -> {doc, doc#2}
+exchange main.ts#main -> main.ts#clean : {input} -> {e1}
+exchange main.ts#main -> main.ts#clean : {input} -> {e2}
+exchange main.ts#main -> main.ts#make : {seed} -> ∅
+exchange main.ts#main -> main.ts#w1 : {e1} -> {doc}
+exchange main.ts#main -> main.ts#w1 : {e2} -> {doc#2}
+exchange main.ts#w1 -> main.ts#w2 : {e1, e2} -> {doc, doc#2}
+exchange main.ts#w2 -> main.ts#w3 : {e1, e2} -> {doc, doc#2}
+exchange main.ts#w3 -> main.ts#w4 : {e1, e2} -> {doc, doc#2}
+exchange main.ts#w4 -> main.ts#make : {e1, e2} -> {doc, doc#2}
+annotate main.ts#clean : creates {e1} from {input}
+annotate main.ts#clean : creates {e2} from {input}
+annotate main.ts#make : creates {doc#2} from {e2, seed}
+annotate main.ts#make : creates {doc} from {e1, seed}
+name doc : at=main.ts:11 main.ts#make=doc
+name doc#2 : at=main.ts:11 main.ts#make=doc
+name e1 : main.ts#main=e1 main.ts#make=extra main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name e2 : main.ts#main=e2 main.ts#make=extra main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name input : main.ts#clean=s main.ts#main=input
