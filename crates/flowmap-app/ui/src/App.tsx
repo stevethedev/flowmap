@@ -23,7 +23,7 @@ import { useTeaching } from "./hooks/useTeaching";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
-import { afterRemoving, isSuperseded, systemStatus } from "./model/cases";
+import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./model/cases";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -83,10 +83,14 @@ function Workspace(): React.JSX.Element {
   const comparing = useComparison(project, view, open, useCase !== "" && !inSystem, fail);
   const saveSoon = useSaveView(view, open, sel);
 
-  /** Lays out a view and shows it; after a source change (`keep`) the camera, selection and trace stay. */
+  /**
+   * Lays out a view and shows it; after a source change (`keep`) the camera, selection and trace stay.
+   * Nothing is shown when `current` says, once laid out, that the view is no longer wanted.
+   */
   const show = useCallback(
-    async (v: View, o: readonly string[], focus?: string, keep = false) => {
+    async (v: View, o: readonly string[], focus?: string, keep = false, current?: () => boolean) => {
       const l = await layout(v);
+      if (current && !current()) return;
       setView(v);
       setOpen(o);
       setPlaced(l.boxes);
@@ -103,6 +107,8 @@ function Workspace(): React.JSX.Element {
   // still drawing reads them after an await.
   const shown = useRef({ project, useCase });
   shown.current = { project, useCase };
+  // Bumped by each run and each system redraw after a settings change: only the newest one is drawn.
+  const drawing = useRef(0);
 
   // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
   const showKept = useCallback((v: View, o: readonly string[]) => show(v, o, undefined, true), [show]);
@@ -119,6 +125,8 @@ function Workspace(): React.JSX.Element {
     async (id: string) => {
       // Now, not at the next render: a system view already on its way must see it was left.
       shown.current = { ...shown.current, useCase: id };
+      // A system redraw still on its way gives way to this run, the system view's included.
+      drawing.current += 1;
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -159,7 +167,13 @@ function Workspace(): React.JSX.Element {
       setView(null);
       say(p.problem ?? "");
       const first = p.cases.at(0);
-      if (first) void runCase(p.last_case ?? first.id);
+      if (first) {
+        void runCase(p.last_case ?? first.id);
+        return;
+      }
+      // No use case runs: a case added later with the old one's id is not taken for it.
+      shown.current = { project: p, useCase: "" };
+      setUseCase("");
     },
     [runCase, say],
   );
@@ -259,12 +273,13 @@ function Workspace(): React.JSX.Element {
       shown.current = { project: p, useCase: next };
       setProject(p);
       if (id === SYSTEM_CASE) {
-        // A use case picked meanwhile wins: this view is no longer the one on screen.
-        const left = (): boolean => shown.current.useCase !== SYSTEM_CASE;
+        // A use case picked meanwhile, or a newer redraw, wins: this view is no longer the one on screen.
+        const mine = ++drawing.current;
+        const left = (): boolean => shown.current.useCase !== SYSTEM_CASE || drawing.current !== mine;
         try {
           const s = await backend.systemView();
           if (left()) return;
-          await show(s.view, s.open, undefined, true);
+          await show(s.view, s.open, undefined, true, () => !left());
           if (left()) return;
           // A reload after a settings error clears it.
           say(systemStatus(s.view));
@@ -275,9 +290,8 @@ function Workspace(): React.JSX.Element {
         }
         return;
       }
-      if (next === id) return;
       if (next !== "") {
-        void runCase(next);
+        if (mustRun(before?.cases ?? [], id, next)) void runCase(next);
         return;
       }
       if (id === "") return;

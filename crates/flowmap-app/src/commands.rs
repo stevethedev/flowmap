@@ -12,9 +12,9 @@ use crate::store::{SavedView, Store};
 use crate::teach::{self, Preview, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Settled, Shown,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Shown, Step,
     SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job, settled,
-    tsc, watch, write_atomic,
+    step, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -85,7 +85,6 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
             }
             *slot = compiler;
         }
-        let done = result?;
         tries += 1;
         // Checked under the watcher's lock, which is held until the use case is on record: a
         // change the watcher leaves to this run moves the epoch first.
@@ -93,10 +92,10 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         if state.generation.load(Ordering::SeqCst) != generation {
             return Err(SUPERSEDED.into());
         }
-        match settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries) {
-            Settled::Done => break (done, analyzing),
-            Settled::Again => {}
-            Settled::GaveUp => return Err("the project kept changing while this use case opened; open it again".into()),
+        match step(result, settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries)) {
+            Step::Show(done) => break (done, analyzing),
+            Step::Again => {}
+            Step::Fail(e) => return Err(e),
         }
     };
     // Where this use case was left; else the top level: the actors and the system as

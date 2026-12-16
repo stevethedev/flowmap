@@ -132,7 +132,7 @@ mod tests {
     fn a_preview_shows_the_actor_an_entry_adds_and_whether_it_covers_the_call() {
         let teach = Teach::Exchange { module: "openai".into(), function: "OpenAI.*.*".into(), actor: "OpenAI".into() };
         let origin = key("openai", "OpenAI.responses.create");
-        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:22", &origin)).unwrap();
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:25", &origin)).unwrap();
         assert!(p.covers_origin);
         assert_eq!(p.matched_here, 1);
         assert!(p.view.boxes.iter().any(|b| b.id == "actor:OpenAI"), "{:?}", p.view.boxes);
@@ -143,7 +143,7 @@ mod tests {
     fn an_entry_that_matches_nothing_covers_nothing() {
         let teach = Teach::Fluent { module: "openai".into(), function: "Nope.x".into() };
         let origin = key("openai", "OpenAI.responses.create");
-        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:22", &origin)).unwrap();
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:25", &origin)).unwrap();
         assert!(!p.covers_origin);
         assert_eq!(p.matched_here, 0);
         assert!(p.comparison.is_empty(), "{:?}", p.comparison);
@@ -153,7 +153,7 @@ mod tests {
     fn a_fluent_entry_covers_a_method_of_a_default_import() {
         let teach = Teach::Fluent { module: "rest-api".into(), function: "get".into() };
         let origin = key("rest-api", "get");
-        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:27", &origin)).unwrap();
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:30", &origin)).unwrap();
         assert!(p.covers_origin);
         assert_eq!(p.matched_here, 1);
     }
@@ -163,7 +163,7 @@ mod tests {
         let teach =
             Teach::Sink { module: "sql-tag".into(), function: "sql".into(), payload: 0, actor: Some("Database".into()), target_arg: None };
         let origin = key("sql-tag", "sql");
-        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:28", &origin)).unwrap();
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:31", &origin)).unwrap();
         assert!(p.covers_origin);
         assert_eq!(p.matched_here, 1);
         assert!(p.view.boxes.iter().any(|b| b.id == "actor:Database"), "{:?}", p.view.boxes);
