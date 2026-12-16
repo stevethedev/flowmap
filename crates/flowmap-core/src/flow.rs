@@ -306,6 +306,17 @@ struct Target<'a> {
     closure: bool,
 }
 
+/// A call being evaluated, for naming the handlers made in it (Rule 6.15).
+#[derive(Clone)]
+struct CallAt {
+    /// The call's key, when a site may name it by one.
+    key: Option<String>,
+    /// The argument a call entry point names as its handler, when it names one.
+    handler: Option<Span>,
+    span: Span,
+    file: usize,
+}
+
 #[derive(Clone)]
 struct Handler {
     closure: usize,
@@ -464,9 +475,8 @@ struct Run<'w, 'a> {
     cur: Option<(usize, u32)>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
-    /// The keys of the calls being evaluated, innermost last, for naming handlers; the argument
-    /// a call entry point names as its handler, when it names one (Rule 6.15); and the call.
-    call_keys: Vec<(Option<String>, Option<Span>, Span)>,
+    /// The calls being evaluated, innermost last, for naming handlers (Rule 6.15).
+    call_keys: Vec<CallAt>,
     /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
     param_types: HashMap<usize, (String, Vec<String>)>,
     /// Results of sink calls, which the use case's actor does not get back.
@@ -1708,14 +1718,17 @@ impl<'a> Run<'_, 'a> {
         // A call entry point names only the argument it says is the handler, by key or by line, so
         // `registerAfter("x", () => before(), () => job())` names the second function.
         let start = def.span_start();
-        let last = self.call_keys.last();
-        let by_key = last
-            .filter(|(_, handler, _)| handler.is_none_or(|h| h.start == start))
-            .and_then(|(k, ..)| k.as_ref())
+        let by_key = self
+            .call_keys
+            .last()
+            .filter(|c| c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
+            .and_then(|c| c.key.as_ref())
             .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
-        // On a line, any function but another argument of that call: one the handler makes is its own.
-        let by_line = last.is_none_or(|(_, handler, call)| {
-            handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(call.start..call.end).contains(&start))
+        // On a line, any function but one inside another argument of a registration around it,
+        // however deep (`wrap(() => before())`): one the handler makes is its own.
+        let by_line = self.call_keys.iter().all(|c| {
+            c.file != frame.file
+                || c.handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(c.span.start..c.span.end).contains(&start))
         });
         if self.site_handler
             && let Some(s) = by_line
@@ -3190,7 +3203,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         let handler_span = handler_expr.map(|e| e.without_parentheses().span());
-        self.call_keys.push((key, handler_span, c.span));
+        self.call_keys.push(CallAt { key, handler: handler_span, span: c.span, file: frame.file });
         self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
         self.call_keys.pop();
