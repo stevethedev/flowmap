@@ -14,9 +14,9 @@ use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Ranked, Renamed, Res, SUPERSEDED, Settled, Shown,
-    Started, Step, SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project,
-    run_job, settled, step, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Ranked, Renamed, Res, SUPERSEDED, Shown, Started,
+    Step, SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job,
+    settled, step, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
