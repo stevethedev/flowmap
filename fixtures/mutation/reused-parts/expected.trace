@@ -1,0 +1,28 @@
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {seed} -> {r1, r2}
+exchange main.ts#main -> main.ts#make : {seed} -> {r1}
+exchange main.ts#main -> main.ts#make : {seed} -> {r2}
+exchange main.ts#main -> main.ts#w1 : {i1} -> ∅
+exchange main.ts#main -> main.ts#w1 : {i2} -> ∅
+exchange main.ts#w1 -> main.ts#w2 : {i1, i2} -> ∅
+exchange main.ts#w2 -> main.ts#w3 : {i1, i2} -> ∅
+exchange main.ts#w3 -> main.ts#w4 : {i1, i2} -> ∅
+exchange main.ts#w4 -> main.ts#fill : {i1, i2} -> ∅
+annotate main.ts#fill : updates {r1} from ∅
+annotate main.ts#fill : updates {r2} from ∅
+annotate main.ts#main : updates {r1} from ∅
+annotate main.ts#main : updates {r2} from ∅
+annotate main.ts#make : creates {r1} from {seed}
+annotate main.ts#make : creates {r2} from {seed}
+annotate main.ts#w1 : updates {r1} from ∅
+annotate main.ts#w1 : updates {r2} from ∅
+annotate main.ts#w2 : updates {r1} from ∅
+annotate main.ts#w2 : updates {r2} from ∅
+annotate main.ts#w3 : updates {r1} from ∅
+annotate main.ts#w3 : updates {r2} from ∅
+annotate main.ts#w4 : updates {r1} from ∅
+annotate main.ts#w4 : updates {r2} from ∅
+name i1 : main.ts#fill=x main.ts#main=i1 main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name i2 : main.ts#fill=x main.ts#main=i2 main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+part i1 of r1
+part i2 of r2

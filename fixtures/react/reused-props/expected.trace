@@ -1,0 +1,13 @@
+actor Host : entry Panel.tsx#Panel.run
+actor Host : render Panel.tsx#Panel
+exchange Panel.tsx#Panel.run -> Panel.tsx#Panel.w1 : {body} -> {body}
+exchange Panel.tsx#Panel.run -> Panel.tsx#Panel.w1 : {body} -> ∅
+exchange Panel.tsx#Panel.w1 -> Panel.tsx#Panel.w2 : {body} -> {body}
+exchange Panel.tsx#Panel.w2 -> Panel.tsx#Panel.w3 : {body} -> {body}
+exchange Panel.tsx#Panel.w3 -> Panel.tsx#Panel.w4 : {body} -> {body}
+exchange Panel.tsx#Panel.w4 -> Panel.tsx#Panel.sendIt : {body} -> {body}
+exchange actor:Host -> Panel.tsx#Panel.run : {body} -> {body}
+exchange actor:Host -> Panel.tsx#Panel.run : {props} -> ∅
+exchange actor:Host -> Panel.tsx#Panel.sendIt : {props} -> ∅
+annotate Panel.tsx#Panel.sendIt : delivers {body}
+name props : Panel.tsx#Panel.sendIt=p Panel.tsx#learn=reply

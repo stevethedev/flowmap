@@ -1,0 +1,74 @@
+actor FileSystem : receives writeFile
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {seed} -> ∅
+exchange main.ts#d1 -> main.ts#d2 : {b} -> ∅
+exchange main.ts#d10 -> main.ts#d11 : {b} -> ∅
+exchange main.ts#d11 -> main.ts#d12 : {b} -> ∅
+exchange main.ts#d12 -> main.ts#d13 : {b} -> ∅
+exchange main.ts#d13 -> main.ts#d14 : {b} -> ∅
+exchange main.ts#d14 -> main.ts#d15 : {b} -> ∅
+exchange main.ts#d15 -> main.ts#d16 : {b} -> ∅
+exchange main.ts#d16 -> main.ts#d17 : {b} -> ∅
+exchange main.ts#d17 -> main.ts#d18 : {b} -> ∅
+exchange main.ts#d18 -> main.ts#d19 : {b} -> ∅
+exchange main.ts#d19 -> main.ts#d20 : {b} -> ∅
+exchange main.ts#d2 -> main.ts#d3 : {b} -> ∅
+exchange main.ts#d20 -> main.ts#d21 : {b} -> ∅
+exchange main.ts#d21 -> main.ts#d22 : {b} -> ∅
+exchange main.ts#d22 -> main.ts#d23 : {b} -> ∅
+exchange main.ts#d23 -> main.ts#d24 : {b} -> ∅
+exchange main.ts#d24 -> main.ts#d25 : {b} -> ∅
+exchange main.ts#d25 -> main.ts#d26 : {b} -> ∅
+exchange main.ts#d26 -> main.ts#d27 : {b} -> ∅
+exchange main.ts#d27 -> main.ts#d28 : {b} -> ∅
+exchange main.ts#d28 -> main.ts#d29 : {b} -> ∅
+exchange main.ts#d29 -> main.ts#d30 : {b} -> ∅
+exchange main.ts#d3 -> main.ts#d4 : {b} -> ∅
+exchange main.ts#d30 -> main.ts#d31 : {b} -> ∅
+exchange main.ts#d31 -> main.ts#d32 : {b} -> ∅
+exchange main.ts#d32 -> main.ts#d33 : {b} -> ∅
+exchange main.ts#d33 -> main.ts#d34 : {b} -> ∅
+exchange main.ts#d34 -> main.ts#d35 : {b} -> ∅
+exchange main.ts#d35 -> main.ts#d36 : {b} -> ∅
+exchange main.ts#d36 -> main.ts#d37 : {b} -> ∅
+exchange main.ts#d37 -> main.ts#d38 : {b} -> ∅
+exchange main.ts#d38 -> main.ts#d39 : {b} -> ∅
+exchange main.ts#d39 -> main.ts#d40 : {b} -> ∅
+exchange main.ts#d4 -> main.ts#d5 : {b} -> ∅
+exchange main.ts#d40 -> main.ts#d41 : {b} -> ∅
+exchange main.ts#d41 -> main.ts#d42 : {b} -> ∅
+exchange main.ts#d42 -> main.ts#d43 : {b} -> ∅
+exchange main.ts#d43 -> main.ts#d44 : {b} -> ∅
+exchange main.ts#d44 -> main.ts#d45 : {b} -> ∅
+exchange main.ts#d45 -> main.ts#d46 : {b} -> ∅
+exchange main.ts#d46 -> main.ts#d47 : {b} -> ∅
+exchange main.ts#d47 -> main.ts#d48 : {b} -> ∅
+exchange main.ts#d48 -> main.ts#d49 : {b} -> ∅
+exchange main.ts#d49 -> main.ts#d50 : {b} -> ∅
+exchange main.ts#d5 -> main.ts#d6 : {b} -> ∅
+exchange main.ts#d50 -> main.ts#d51 : {b} -> ∅
+exchange main.ts#d51 -> main.ts#d52 : {b} -> ∅
+exchange main.ts#d52 -> main.ts#d53 : {b} -> ∅
+exchange main.ts#d53 -> main.ts#d54 : {b} -> ∅
+exchange main.ts#d54 -> main.ts#d55 : {b} -> ∅
+exchange main.ts#d55 -> main.ts#d56 : {b} -> ∅
+exchange main.ts#d56 -> main.ts#d57 : {b} -> ∅
+exchange main.ts#d57 -> main.ts#d58 : {b} -> ∅
+exchange main.ts#d58 -> main.ts#d59 : {b} -> ∅
+exchange main.ts#d59 -> main.ts#w1 : {b} -> ∅
+exchange main.ts#d6 -> main.ts#d7 : {b} -> ∅
+exchange main.ts#d7 -> main.ts#d8 : {b} -> ∅
+exchange main.ts#d8 -> main.ts#d9 : {b} -> ∅
+exchange main.ts#d9 -> main.ts#d10 : {b} -> ∅
+exchange main.ts#main -> main.ts#d1 : {b} -> ∅
+exchange main.ts#main -> main.ts#make : {seed} -> {a}
+exchange main.ts#main -> main.ts#w1 : {a} -> ∅
+exchange main.ts#save -> actor:FileSystem : {"out", "utf8", a} -> ∅
+exchange main.ts#w1 -> main.ts#w2 : {a, b} -> ∅
+exchange main.ts#w2 -> main.ts#w3 : {a, b} -> ∅
+exchange main.ts#w3 -> main.ts#w4 : {a, b} -> ∅
+exchange main.ts#w4 -> main.ts#save : {a} -> ∅
+annotate main.ts#make : creates {a} from {seed}
+annotate main.ts#save : delivers {a}
+name a : main.ts#main=a main.ts#save=doc main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name b : main.ts#d10=x main.ts#d11=x main.ts#d12=x main.ts#d13=x main.ts#d14=x main.ts#d15=x main.ts#d16=x main.ts#d17=x main.ts#d18=x main.ts#d19=x main.ts#d1=x main.ts#d20=x main.ts#d21=x main.ts#d22=x main.ts#d23=x main.ts#d24=x main.ts#d25=x main.ts#d26=x main.ts#d27=x main.ts#d28=x main.ts#d29=x main.ts#d2=x main.ts#d30=x main.ts#d31=x main.ts#d32=x main.ts#d33=x main.ts#d34=x main.ts#d35=x main.ts#d36=x main.ts#d37=x main.ts#d38=x main.ts#d39=x main.ts#d3=x main.ts#d40=x main.ts#d41=x main.ts#d42=x main.ts#d43=x main.ts#d44=x main.ts#d45=x main.ts#d46=x main.ts#d47=x main.ts#d48=x main.ts#d49=x main.ts#d4=x main.ts#d50=x main.ts#d51=x main.ts#d52=x main.ts#d53=x main.ts#d54=x main.ts#d55=x main.ts#d56=x main.ts#d57=x main.ts#d58=x main.ts#d59=x main.ts#d5=x main.ts#d6=x main.ts#d7=x main.ts#d8=x main.ts#d9=x main.ts#main=b main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x

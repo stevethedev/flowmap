@@ -78,7 +78,7 @@ npm run changeset                                # a changelog note for a change
 - Config: `.flowmap/` TOML at repo root (sorted keys, one entry per line).
 - Test corpus: excalidraw @ `4372494d` (acceptance: Export as PNG), hono 5.0.0 @ `f2d1868` (acceptance: app.fetch),
   express 5.3.0 @ `43fca52` (acceptance: res.json), cal.com @ `ae027bb` (acceptance: reserveSlot),
-  vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
+  hedge @ `8ebde9f` (acceptance: hedge build; also a time bound), vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
 
 ## Security rules (the analyzed repo is untrusted)
 
@@ -214,6 +214,40 @@ npm run changeset                                # a changelog note for a change
    a file) and hands one URL or path to `open` / `xdg-open` / `rundll32` as a single argument. Editors by URL
    scheme (`editor::EDITORS`: vscode, cursor, idea, webstorm, zed, default), chosen in the inspector and kept in
    the store's `settings` table. Webview `CodePlaces` in the inspector for a box or a line.
+   Hedge `hedge build` (`fixtures/acceptance/hedge-build/`): **done**, Tier 1 from the repository root. Run with
+   `FLOWMAP_HEDGE=/tmp/hedge` (clone hedge-lang/hedge, check out `8ebde9f`; nothing to install); it also fails over
+   `FLOWMAP_HEDGE_SECONDS` (default 60, CI 180). The walk entered a function once per call path, which is
+   exponential on a compiler (the analyzer ran out of memory). Rule 5.1 summaries (`flow/summary.rs`): a call reuses
+   an earlier walk when it is the same call, through the same last `summary::CONTEXT` (3) calls, in the same use
+   case, with arguments made alike (`summary::ident`: where a datum was made and, recursively, from what; kept in
+   `Run::idents` and forgotten, with everything worked out from it, when its deps change). Reuse maps updates and
+   deliveries onto this call's arguments (`replay`, `remap`), gives again what the walk journalled below the call
+   for its data (`Effect`, `Run::journal` while `recording`; lines by `summary::Line`, once per line), and remaps
+   returned closures; the key holds the function's definition and which arguments are one datum, in the order they were made (`summary::aliases`; exchanges/reused-arg-order; a result's made data with a class must still come after given data, `made_after_given` over `Summary::made`, exchanges/reused-made-order, reused-made-order-nested;
+   fixtures mutation/replayed-effects, mutation/nested-replays, stores/reused-constructor, identity/reused-closures,
+   identity/aliased-arguments); arguments pair by their idents as each call began (`Summary::idents`, `summary::Began`; no
+   partner, no reuse), what the walk made gains each reuse's inputs where they would be labelled apart (`Summary::inputs`, `Run::apart`), and walks that make or are given
+   data with `fn_fields`, or return closures past `MAX_SHAPE_DEPTH`, are not reused (identity/reused-results,
+   identity/reused-getters, identity/getter-arguments, identity/mutated-arguments); parts pair their wholes (`pair_wholes`),
+   and parameter types (`Effect::Typed`), nested reuses' inputs (`Effect::Inputs`) and queues named by receiver
+   (`Run::receivers`) are given again (actors/reused-reply, mutation/reused-parts, identity/nested-inputs, tests/system.rs); arguments
+   must dispatch alike too (`summary::dispatch`: type, class, 2D context; actors/reused-types), and remapped parts keep their
+   context and class (mutation/reused-context); what the walk made is one datum for every such path,
+   so twins made alike are no longer numbered apart (fixtures identity/made-alike, mutation/reused-summaries;
+   hono's `notFoundHandler -> Context.text` line changed). Walks that met a depth or inline limit or handed out
+   handlers are not reused, nor are walks where their depth below the call no longer fits (`summary::Reach`; limits/reused-depth), or whose returned made data (closures' captures and nested reuses' results too, `made_carried`) have since learned a sink's type, class or context (`Summary::made`, `made_state`; actors/reused-made-learned, reused-made-class, reused-made-captured, reused-made-nested, reused-made-members, reused-made-member-class, reused-made-parts); props reads count as store reads (react/reused-props), and a box changing or adding to data it created is an effect (`Effect::Deps`; mutation/reused-closure-deps, reused-accumulator); data reused walks below a call made stay below it (`Frame::made_below`, `summary::Spans`; mutation/reused-made-updated); ones that met a recursion cut-off only while that box runs (`needs`), and none while a box it entered runs
+   (`Summary::entered`, `Run::entered`; exchanges/reused-cycles) or while a store it read dispatches otherwise
+   (`Summary::reads`, with the queue key it holds, `store_state`; actors/reused-store-types), while a store a sink named a queue by
+   names another (`Summary::queues`; system/queue-held, system/queue-returned), or while a part it reached of its data, parameter
+   destructuring included (`Run::binding`), dispatches otherwise than first found (`Summary::parts_read`, `summary::Found`,
+   `counterpart`; actors/reused-part-learned, reused-param-parts, reused-send-then-learn, reused-nested-send-then-learn); remade parts dispatch as the walk left them
+   (`Summary::parts`, `Remap`; actors/reused-part-types). Shapes keep their data's order (exchanges/reused-union-order); field paths
+   are journalled (`Effect::FieldPath`) and replayed lines keep their queue unless the receiver moved
+   (system/queue-rewritten, system/queue-switched; one line per receiver, system/queue-receivers). Node modules' default imports are the module
+   (`is_node_module`, actors/node-default-imports). Copying what a
+   reused walk made per path was tried and is the exponential again. `FileSystem` and `Terminal` actors in the
+   built-in catalog (Rule 6.8, fixture actors/node-cli). Effects, lines and inputs are kept once
+   each (`summary::Table`; journals and summaries hold numbers). About 60 s and 8.6 GB.
    Speed: `flowmap_core::analyze_many` loads once and walks many entries, each of up to four threads with its own
    parse of the shared text (the oxc AST is not Sync). 161 change-outreach use cases: 45.7 s to 3.7 s on two cores,
    same output. The app caches the system view until a file changes, the project reopens, or a name is given.

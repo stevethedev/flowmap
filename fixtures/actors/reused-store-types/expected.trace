@@ -1,0 +1,10 @@
+actor Client : entry main.ts#main
+exchange actor:Client -> main.ts#main : {payload} -> {payload}
+exchange main.ts#main -> main.ts#w1 : {payload} -> {payload}
+exchange main.ts#main -> main.ts#w1 : {payload} -> ∅
+exchange main.ts#w1 -> main.ts#w2 : {payload} -> {payload}
+exchange main.ts#w2 -> main.ts#w3 : {payload} -> {payload}
+exchange main.ts#w3 -> main.ts#w4 : {payload} -> {payload}
+exchange main.ts#w4 -> main.ts#send : {payload} -> {payload}
+annotate main.ts#send : delivers {payload}
+name payload : main.ts#main=payload main.ts#send=x main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x

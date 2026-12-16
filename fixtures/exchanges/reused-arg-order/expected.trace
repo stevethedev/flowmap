@@ -1,0 +1,19 @@
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {flag, s, seed} -> {aOnly(), bOnly()}
+exchange main.ts#A.run -> main.ts#aOnly : {s} -> {aOnly()}
+exchange main.ts#B.run -> main.ts#bOnly : {s} -> {bOnly()}
+exchange main.ts#either -> main.ts#A.run : {s} -> {aOnly()}
+exchange main.ts#either -> main.ts#B.run : {s} -> {bOnly()}
+exchange main.ts#main -> main.ts#w1 : {d1, d2, flag, s} -> {aOnly()}
+exchange main.ts#main -> main.ts#w1 : {d3, d4, flag, s} -> {bOnly()}
+exchange main.ts#w1 -> main.ts#w2 : {d1, d2, d3, d4, flag, s} -> {aOnly(), bOnly()}
+exchange main.ts#w2 -> main.ts#w3 : {d1, d2, d3, d4, flag, s} -> {aOnly(), bOnly()}
+exchange main.ts#w3 -> main.ts#w4 : {d1, d2, d3, d4, flag, s} -> {aOnly(), bOnly()}
+exchange main.ts#w4 -> main.ts#either : {d1, d2, d3, d4, flag, s} -> {aOnly(), bOnly()}
+annotate main.ts#aOnly : creates {aOnly()} from {s}
+annotate main.ts#bOnly : creates {bOnly()} from {s}
+name d1 : main.ts#asA=x main.ts#either=x main.ts#main=d1 main.ts#pick=a main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name d2 : main.ts#asB=x main.ts#either=y main.ts#main=d2 main.ts#pick=b main.ts#w1=y main.ts#w2=y main.ts#w3=y main.ts#w4=y
+name d3 : main.ts#asB=x main.ts#either=y main.ts#main=d3 main.ts#pick=b main.ts#w1=y main.ts#w2=y main.ts#w3=y main.ts#w4=y
+name d4 : main.ts#asA=x main.ts#either=x main.ts#main=d4 main.ts#pick=a main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name flag : main.ts#either=f main.ts#main=flag main.ts#pick=f main.ts#w1=f main.ts#w2=f main.ts#w3=f main.ts#w4=f
