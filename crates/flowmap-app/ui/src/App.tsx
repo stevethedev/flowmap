@@ -21,7 +21,7 @@ import { useSaveView } from "./hooks/useSaveView";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
-import { afterRemoving, systemStatus } from "./model/cases";
+import { afterRemoving, isSuperseded, systemStatus } from "./model/cases";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -96,8 +96,15 @@ function Workspace(): React.JSX.Element {
     [frameNext],
   );
 
+  // The project and use case on screen, kept ahead of renders: a settings event or a system view
+  // still drawing reads them after an await.
+  const shown = useRef({ project, useCase });
+  shown.current = { project, useCase };
+
   const runCase = useCallback(
     async (id: string) => {
+      // Now, not at the next render: a system view already on its way must see it was left.
+      shown.current = { ...shown.current, useCase: id };
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -121,6 +128,8 @@ function Workspace(): React.JSX.Element {
         const b = a.diagnostics.broken.at(0);
         setStale(b ? `${b.file}:${b.line} does not parse (${b.message}); the diagram may be incomplete` : null);
       } catch (e) {
+        // A newer run replaced this one and draws its own result.
+        if (isSuperseded(e)) return;
         fail(e);
       } finally {
         setBusy(false);
@@ -224,8 +233,6 @@ function Workspace(): React.JSX.Element {
   // Settings edited on disk: the use cases may differ. A use case still there follows in the
   // re-run's update; one removed or renamed gives way to its neighbour; with none shown, the first
   // one added runs; the system view is made again (design: Teaching Flowmap).
-  const shown = useRef({ project, useCase });
-  shown.current = { project, useCase };
   useEffect(() => {
     const onProject = async (p: Opened): Promise<void> => {
       const { project: before, useCase: id } = shown.current;
@@ -234,12 +241,18 @@ function Workspace(): React.JSX.Element {
       shown.current = { project: p, useCase: next };
       setProject(p);
       if (id === SYSTEM_CASE) {
+        // A use case picked meanwhile wins: this view is no longer the one on screen.
+        const left = (): boolean => shown.current.useCase !== SYSTEM_CASE;
         try {
           const s = await backend.systemView();
+          if (left()) return;
           await show(s.view, s.open, undefined, true);
+          if (left()) return;
           // A reload after a settings error clears it.
           say(systemStatus(s.view));
         } catch (e) {
+          // A newer run or newer settings replaced it; their own redraw follows.
+          if (isSuperseded(e) || left()) return;
           fail(e);
         }
         return;
