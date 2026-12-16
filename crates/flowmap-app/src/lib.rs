@@ -435,9 +435,15 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             let reread = settings && reread(&app, &root);
             // A batch the last project's watcher collected touches none of this one's state.
             let state = app.state::<App>();
-            if (!changes.is_empty() || reread) && same_root(lock(&state.root).as_deref(), &root) {
-                // Any change can change any use case: the system view is made again.
-                app.state::<App>().forget_caches();
+            if !changes.is_empty() || reread {
+                // Any change can change any use case: the system view is made again. Forgotten under the
+                // root lock, so a folder opened meanwhile keeps its own.
+                let open = lock(&state.root);
+                if !same_root(open.as_deref(), &root) {
+                    continue;
+                }
+                state.forget_caches();
+                drop(open);
                 reanalyze(&app, &root, &changes);
             }
         }
@@ -499,20 +505,27 @@ fn ignored(ignores: &[ignore::gitignore::Gitignore], p: &std::path::Path) -> boo
     ignores.iter().any(|gi| p.starts_with(gi.path()) && gi.matched_path_or_any_parents(p, is_dir).is_ignore())
 }
 
+/// Whether a watcher event at `p` touches the project's settings: a `.flowmap/*.toml` file, or
+/// the `.flowmap/` folder itself, whatever the event (made, renamed into place or away, removed).
+fn settings_event(root: &std::path::Path, p: &std::path::Path) -> bool {
+    project::is_config(root, p) || p == root.join(".flowmap")
+}
+
 /// Adds a watcher event's source files to `changes`, as the compiler names them: real
 /// paths, without symlinks in the folders above. A new folder is watched too, and the
 /// source files already in it count as created. True when the event touches the
-/// project's settings, including a `.flowmap/` folder made while the project is open.
+/// project's settings, including a `.flowmap/` folder made, renamed or removed while the project is open.
 fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: notify::Event) -> bool {
     use notify::{EventKind, Watcher};
-    let mut settings = ev.paths.iter().any(|p| project::is_config(root, p));
+    let mut settings = ev.paths.iter().any(|p| settings_event(root, p));
     let mut paths = Vec::new();
     for p in ev.paths {
         let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
         let skipped = p.file_name().and_then(|n| n.to_str()).is_none_or(flowmap_core::tsgo::skipped_dir);
         // The watcher in the slot is another project's once that one is open.
         let ours = || same_root(lock(&app.state::<App>().root).as_deref(), root);
-        if is_dir && matches!(ev.kind, EventKind::Create(_)) && p == root.join(".flowmap") {
+        // Made or renamed into place: either way it comes with no watch of its own yet.
+        if is_dir && p == root.join(".flowmap") {
             if ours()
                 && let Some(w) = lock(&app.state::<App>().watcher).as_mut()
             {
@@ -643,6 +656,30 @@ const fn settled(then: u64, now: u64, tries: u32) -> Settled {
     }
 }
 
+/// What an opening use case does with a run's result once `settled` has been asked.
+#[derive(PartialEq, Eq, Debug)]
+enum Step<T> {
+    /// Show it.
+    Show(T),
+    /// Run again.
+    Again,
+    /// Say why it is not shown.
+    Fail(String),
+}
+
+/// A run that failed on settings replaced meanwhile runs again too: the new ones may fix it.
+fn step<T>(result: Res<T>, settled: Settled) -> Step<T> {
+    match (settled, result) {
+        (Settled::Again, _) => Step::Again,
+        (Settled::GaveUp, _) => Step::Fail(GAVE_UP.into()),
+        (Settled::Done, Ok(done)) => Step::Show(done),
+        (Settled::Done, Err(e)) => Step::Fail(e),
+    }
+}
+
+/// Why an opening use case is not shown when its settings kept changing.
+const GAVE_UP: &str = "the project kept changing while this use case opened; open it again";
+
 /// The error of a run a newer one replaced; the webview drops it without a word (`isSuperseded`).
 const SUPERSEDED: &str = "superseded by a newer analysis";
 
@@ -710,7 +747,7 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> 
     let state = app.state::<App>();
     // The root checked, and the generation taken, under one lock: another folder opened since the
     // batch began has nothing of this run's, not even a newer generation to lose to it.
-    let (case, generation) = {
+    let (case, generation, kept) = {
         let open = lock(&state.root);
         if !same_root(open.as_deref(), root) {
             return false;
@@ -726,12 +763,13 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> 
             Rerun::Case(case) => case,
         };
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Taken before the root lock goes: a folder opened next keeps the compiler it stores.
+        let kept = lock(&state.compiler).take();
         drop(analyzing);
         drop(open);
-        (case, generation)
+        (case, generation, kept)
     };
     let started = std::time::Instant::now();
-    let kept = lock(&state.compiler).take();
     let result = match job(&state, &case) {
         Ok(j) => {
             let (result, compiler) = run_job(j, tsc(app).as_deref(), kept, changes);
@@ -1170,6 +1208,26 @@ mod settings_tests {
         assert_eq!(settled(1, 2, 2), Settled::Again);
         assert_eq!(settled(1, 2, 3), Settled::GaveUp);
         assert_eq!(settled(1, 1, 3), Settled::Done);
+    }
+
+    #[test]
+    fn a_run_that_failed_on_replaced_settings_runs_again() {
+        assert_eq!(step::<u8>(Err("broken entry".into()), Settled::Again), Step::Again);
+        assert_eq!(step::<u8>(Err("broken entry".into()), Settled::Done), Step::Fail("broken entry".into()));
+        assert_eq!(step::<u8>(Err("broken entry".into()), Settled::GaveUp), Step::Fail(GAVE_UP.into()));
+        assert_eq!(step(Ok(1), Settled::Done), Step::Show(1));
+        assert_eq!(step(Ok(1), Settled::Again), Step::Again);
+        assert_eq!(step(Ok(1), Settled::GaveUp), Step::Fail(GAVE_UP.into()));
+    }
+
+    #[test]
+    fn the_settings_folder_itself_is_a_settings_event() {
+        let root = Path::new("/p/a");
+        assert!(settings_event(root, &root.join(".flowmap")));
+        assert!(settings_event(root, &root.join(".flowmap/catalog.toml")));
+        assert!(!settings_event(root, &root.join(".flowmap/notes.txt")));
+        assert!(!settings_event(root, &root.join("src")));
+        assert!(!settings_event(root, Path::new("/p/b/.flowmap")));
     }
 
     #[cfg(unix)]
