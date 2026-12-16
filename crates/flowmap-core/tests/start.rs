@@ -25,7 +25,7 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
             "worker.ts:14 | 1 | worker.ts#main | worker.ts:opened",
             "worker.ts:14 | 1 | worker.ts#main | worker.ts:closed",
             // Made elsewhere and handed by name: the box that made it, at its own line.
-            "worker.ts:16 | 1 | worker.ts#makeHandler | worker.ts:34",
+            "worker.ts:16 | 1 | worker.ts#makeHandler | worker.ts:36",
             // A key that names two functions names neither: each starts at its line.
             "worker.ts:17 | 1 | worker.ts#main | worker.ts:19",
             "worker.ts:17 | 2 | worker.ts#main | worker.ts:20",
@@ -39,6 +39,9 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
             "worker.ts:25 | 1 | worker.ts#main | worker.ts:25",
             // A key the first of two functions has (line 17): its line too.
             "worker.ts:26 | 1 | worker.ts#main | worker.ts:26",
+            // A keyed function has its line too, and so does a function a known call is
+            // handed (line 28): the later calls' functions on those lines are not offered.
+            "worker.ts:27 | 1 | worker.ts#main | worker.ts:ping",
             // Handed with a key before it: the key names it, and survives edits above it.
             "worker.ts:7 | 1 | worker.ts#main | worker.ts:digest",
         ],

@@ -17,9 +17,9 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionBody, BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression, JSXAttributeItem,
-    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement,
-    VariableDeclarator,
+    ArrowFunctionBody, BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameters,
+    FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, ObjectProperty,
+    ObjectPropertyKind, Program, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -97,8 +97,8 @@ pub fn suggest_with(src: &Path, catalog: &Catalog) -> Result<Vec<Suggestion>, An
 fn schedules(
     ws: &Workspace<'_>,
     (i, f): (usize, &workspace::File<'_>),
-    program: &oxc_ast::ast::Program<'_>,
-    found: &mut BTreeMap<(String, u32, String), (u32, Suggestion)>,
+    program: &Program<'_>,
+    found: &mut BTreeMap<(String, u32), (u32, Suggestion)>,
 ) {
     for (start, queue) in Schedules::of(ws, i, program) {
         let inner = f
@@ -120,31 +120,40 @@ fn schedules(
                 at: format!("{}:{}", f.rel, line(f.text, start)),
                 package: None,
             };
-            found.insert((f.rel.clone(), start, String::new()), (0, s));
+            found.insert((f.rel.clone(), start), (0, s));
         }
     }
 }
 
-fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Suggestion> {
-    // By site: the innermost function that registers a route is its entry. A file entry point's
-    // export name is part of its identity, since one function may be exported under two
-    // (`export { handle as GET, handle as POST }`); every other suggestion has "".
-    let mut found: BTreeMap<(String, u32, String), (u32, Suggestion)> = BTreeMap::new();
+fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
+    // By site: the innermost function that registers a route is its entry.
+    let mut found: BTreeMap<(String, u32), (u32, Suggestion)> = BTreeMap::new();
     let points = &ws.catalog.entry_point;
     for (i, (f, program)) in ws.files.iter().zip(programs).enumerate().filter(|(_, (f, _))| !is_test(&f.rel)) {
         schedules(ws, (i, f), program, &mut found);
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
-        let top = top_level(f, program, points).into_iter().map(|(start, s)| (start, String::new(), s));
-        for (start, export, s) in top.chain(files(f, program, points)) {
-            found.entry((f.rel.clone(), start, export)).or_insert_with(|| (u32::MAX, s));
+        for (start, s) in top_level(f, program, points).into_iter().chain(files(f, program, points)) {
+            found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
         }
         let top = made_at_top(f, program);
         for (name, def) in &f.fns {
             let span = def_span(def);
             let size = span.1 - span.0;
+            let params = match def {
+                FnDef::Func(func) => &*func.params,
+                FnDef::Arrow(a) => &*a.params,
+            };
             let made = made_near(f, def, &top);
-            let mut entries = Entries { file: f, points, inside: Some(name.as_str()), made: &made, prop: None, out: Vec::new() };
+            let mut entries = Entries {
+                file: f,
+                points,
+                inside: Some(name.as_str()),
+                made: &made,
+                shadowed: params_of(params),
+                prop: None,
+                out: Vec::new(),
+            };
             match def {
                 FnDef::Func(func) => {
                     if let Some(b) = &func.body {
@@ -154,13 +163,13 @@ fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Sugge
                 FnDef::Arrow(a) => entries.visit_arrow_function_expression(a),
             }
             for (start, s) in entries.out {
-                let at = (f.rel.clone(), start, String::new());
+                let at = (f.rel.clone(), start);
                 if found.get(&at).is_none_or(|(s, _)| size < *s) {
                     found.insert(at, (size, s));
                 }
             }
             if let Some(s) = stage(f, name, def) {
-                found.insert((f.rel.clone(), span.0, String::new()), (span.1 - span.0, s));
+                found.insert((f.rel.clone(), span.0), (span.1 - span.0, s));
             }
             let mut routes = Routes { file: f, out: Vec::new() };
             match def {
@@ -180,7 +189,7 @@ fn find(ws: &Workspace<'_>, programs: &[oxc_ast::ast::Program<'_>]) -> Vec<Sugge
             }
             for (start, title, key, actor) in routes.out {
                 let size = span.1 - span.0;
-                let at = (f.rel.clone(), start, String::new());
+                let at = (f.rel.clone(), start);
                 if found.get(&at).is_none_or(|(s, _)| size < *s) {
                     let s = Suggestion {
                         id: slug(&key),
@@ -300,7 +309,7 @@ impl Routes<'_, '_> {
     }
 }
 
-fn function_start(e: &Expression<'_>) -> Option<u32> {
+pub(crate) fn function_start(e: &Expression<'_>) -> Option<u32> {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(a) => Some(a.span.start),
         Expression::FunctionExpression(f) => Some(f.span.start),
@@ -397,7 +406,7 @@ struct Client {
 }
 
 impl<'w, 'a> Schedules<'w, 'a> {
-    pub(crate) fn of(ws: &'w Workspace<'a>, file: usize, program: &oxc_ast::ast::Program<'_>) -> Vec<(u32, String)> {
+    pub(crate) fn of(ws: &'w Workspace<'a>, file: usize, program: &Program<'_>) -> Vec<(u32, String)> {
         let sinks: Vec<ScheduleSink<'w>> = ws
             .catalog
             .sink
@@ -550,7 +559,7 @@ fn returns_repeat(def: &FnDef<'_>) -> bool {
 
 /// Whether a function body returns an object with a `repeat` key of its own; functions made in
 /// it return their own.
-fn body_returns_repeat(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
+fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
     struct Returns {
         found: bool,
         entered: bool,
@@ -561,7 +570,7 @@ fn body_returns_repeat(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
                 matches!(it.argument.as_ref().map(Expression::without_parentheses), Some(Expression::ObjectExpression(o)) if has_repeat(o));
         }
         // Only the body asked about: a function made in it returns its own.
-        fn visit_function_body(&mut self, it: &oxc_ast::ast::FunctionBody<'a>) {
+        fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
             if !self.entered {
                 self.entered = true;
                 walk::walk_function_body(self, it);
@@ -624,7 +633,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     }
 
     /// The clients a function makes are its own: the ones around it are back once it is read.
-    fn visit_function_body(&mut self, it: &oxc_ast::ast::FunctionBody<'a>) {
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         let around = self.clients.clone();
         walk::walk_function_body(self, it);
         self.clients = around;
@@ -666,14 +675,14 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
 /// its indexed functions (a method by its own name), and any `const x = () => …`,
 /// `const x = useCallback(() => …)` (by the name the file imports React's hook under),
 /// `function x() {}` or `{ x: () => … }` in it.
-pub(crate) fn made_fns(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+pub(crate) fn made_fns(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> {
     let mut made = Made { file: f, names: indexed(f), deep: true };
     made.visit_program(program);
     made.names
 }
 
 /// The names made at a file's top level, not inside a function: its indexed functions too.
-pub(crate) fn made_at_top(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+pub(crate) fn made_at_top(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> {
     let mut made = Made { file: f, names: indexed(f), deep: false };
     made.visit_program(program);
     made.names
@@ -768,7 +777,7 @@ impl<'a> Visit<'a> for Made<'_, '_> {
         walk::walk_statement(self, it);
     }
 
-    fn visit_function_body(&mut self, it: &oxc_ast::ast::FunctionBody<'a>) {
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         if self.deep {
             walk::walk_function_body(self, it);
         }
@@ -782,23 +791,24 @@ impl<'a> Visit<'a> for Made<'_, '_> {
     }
 }
 
-/// Registrations at the top level (Rule 6.15): only a named handler, its own entry.
-fn top_level(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
+/// The names a function's parameters bind: `(a, { b }, ...c)` binds a, b and c.
+fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
+    let rest = params.rest.iter().map(|r| &r.rest.argument);
+    params.items.iter().map(|p| &p.pattern).chain(rest).flat_map(|p| p.get_binding_identifiers()).map(|id| id.name.to_string()).collect()
+}
+
+/// Registrations at the top level (Rule 6.15): only a named handler, its own entry, wherever the
+/// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
+fn top_level(f: &workspace::File<'_>, program: &Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
     let made = BTreeSet::new();
-    let mut top = Entries { file: f, points, inside: None, made: &made, prop: None, out: Vec::new() };
-    for st in &program.body {
-        if let Statement::ExpressionStatement(x) = st
-            && let Expression::CallExpression(c) = x.expression.without_parentheses()
-        {
-            top.call(c);
-        }
-    }
+    let mut top = Entries { file: f, points, inside: None, made: &made, shadowed: Vec::new(), prop: None, out: Vec::new() };
+    top.visit_program(program);
     top.out
 }
 
 /// The names a file exports declarations under: `export function f`, `export const f = …`, and
 /// `default` for an anonymous `export default function () {}`, which is indexed as `default`.
-fn declared_exports(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+fn declared_exports(program: &Program<'_>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for st in &program.body {
         match st {
@@ -820,25 +830,33 @@ fn declared_exports(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
     out
 }
 
-/// A file entry point (Rule 6.15): each export it names that the file makes, titled by the
-/// folders the pattern's last `**` stood for: `GET /users/[id]`. Only exports count, through
-/// `export { handler as GET }` to the function the file makes. Each comes with its export name.
-fn files(f: &workspace::File<'_>, program: &oxc_ast::ast::Program<'_>, points: &[EntryPoint]) -> Vec<(u32, String, Suggestion)> {
+/// A file entry point (Rule 6.15): each function the file makes that is exported under names it
+/// lists, titled by those names and the folders the pattern's last `**` stood for: `GET /users/[id]`,
+/// or `GET, POST /teams` for `export { handle as GET, handle as POST }`, one use case since the
+/// function is one. Only exports count, through `export { handler as GET }` to the function.
+fn files(f: &workspace::File<'_>, program: &Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
     let declared = declared_exports(program);
     let mut out = Vec::new();
     for p in points {
         let EntryPoint::File { files, exports, actor } = p else { continue };
         let Some(route) = crate::catalog::glob(files, &f.rel) else { continue };
+        // Each local function, with the names it is exported under, in the entry point's order.
+        let mut by_fn: Vec<(&String, u32, Vec<&str>)> = Vec::new();
         for e in exports {
             let local = f.exports.get(e).or_else(|| declared.get(e));
-            let Some((name, def)) = local.and_then(|n| f.fns.get(n).map(|d| (n, d))) else { continue };
-            let start = def_span(def).0;
+            let Some((name, def)) = local.and_then(|n| f.fns.get_key_value(n)) else { continue };
+            match by_fn.iter_mut().find(|(n, ..)| *n == name) {
+                Some((.., names)) => names.push(e),
+                None => by_fn.push((name, def_span(def).0, vec![e])),
+            }
+        }
+        for (name, start, names) in by_fn {
+            let names = names.join(", ");
             out.push((
                 start,
-                e.clone(),
                 Suggestion {
-                    id: slug(&format!("{e} {route}")),
-                    title: format!("{e} /{route}"),
+                    id: slug(&format!("{names} {route}")),
+                    title: format!("{names} /{route}"),
                     entry: Entry { entry: format!("{}#{name}", f.rel), actor: actor.clone(), event: None, site: None },
                     at: format!("{}:{}", f.rel, line(f.text, start)),
                     package: None,
@@ -855,8 +873,10 @@ struct Entries<'f, 'a> {
     file: &'f workspace::File<'a>,
     points: &'f [EntryPoint],
     inside: Option<&'f str>,
-    /// The names functions are made under in the component and at the file's top level.
+    /// The names the registering function can name a handler by: made in it or at the file's top level (`made_near`).
     made: &'f BTreeSet<String>,
+    /// Parameter names of the functions around the call, which hide a function of that name.
+    shadowed: Vec<String>,
     /// Where the value of the object property being visited starts, and its key.
     prop: Option<(u32, String)>,
     /// Where each starts, and the suggestion, its id not yet made unique.
@@ -929,13 +949,14 @@ impl Entries<'_, '_> {
         let title = by_arg.or(by_key).map_or_else(|| last.clone(), |t| format!("{last} {t}"));
         let inline = function_start(h);
         let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
+        let hidden = |name: &str| self.shadowed.iter().any(|s| s == name);
         let named_fn = match h {
-            Expression::Identifier(id) => own(id.name.as_str()),
+            Expression::Identifier(id) if !hidden(id.name.as_str()) => own(id.name.as_str()),
             _ => None,
         };
         // A keyed site names its handler by the call, so a function the registering function
         // makes (`const run = async () => …`) is found too.
-        let made_fn = matches!(h, Expression::Identifier(id) if self.made.contains(id.name.as_str()));
+        let made_fn = matches!(h, Expression::Identifier(id) if self.made.contains(id.name.as_str()) && !hidden(id.name.as_str()));
         let entry = |entry: String, site: Option<String>| Entry { entry, actor: actor.clone(), event: None, site };
         let rel = &self.file.rel;
         match self.inside {
@@ -1005,6 +1026,35 @@ impl Entries<'_, '_> {
 }
 
 impl<'a> Visit<'a> for Entries<'_, 'a> {
+    // A function's parameters hide what the file makes under their names, inside it.
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        let params = match it {
+            Expression::ArrowFunctionExpression(a) => Some(&*a.params),
+            Expression::FunctionExpression(func) => Some(&*func.params),
+            _ => None,
+        };
+        let was = self.shadowed.len();
+        self.shadowed.extend(params.map(params_of).unwrap_or_default());
+        walk::walk_expression(self, it);
+        self.shadowed.truncate(was);
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        let was = self.shadowed.len();
+        if let Statement::FunctionDeclaration(func) = it {
+            self.shadowed.extend(params_of(&func.params));
+        }
+        walk::walk_statement(self, it);
+        self.shadowed.truncate(was);
+    }
+
+    // At the top level, each function's body is its own (`find`'s scan of each function).
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        if self.inside.is_some() {
+            walk::walk_function_body(self, it);
+        }
+    }
+
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         self.call(it);
         walk::walk_call_expression(self, it);

@@ -19,3 +19,8 @@ export function startAfter(): void {
 export function startInline(): void {
   registerAfter('inline-digest', () => before(), () => digest())
 }
+
+// A first argument with a space is no key: the site is the job's line, and still argument 2.
+export function startSpaced(): void {
+  registerAfter('digest job', () => before(), () => digest())
+}

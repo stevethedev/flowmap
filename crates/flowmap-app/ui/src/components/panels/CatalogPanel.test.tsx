@@ -82,6 +82,24 @@ describe("CatalogPanel", () => {
     expect(screen.getByRole("alert").textContent).toContain("changed on disk");
   });
 
+  it("names each mutator by its methods, under Methods", async () => {
+    const mutator = (index: number, methods: string): CatalogUse =>
+      entry({ kind: "mutator", index, module: "", function: "", teach: null, text: `[[mutator]]\nmethods = [${methods}]` }, null);
+    const { onRemove } = setup({ complete: true, entries: [mutator(0, '"push", "pop"'), mutator(1, '"draw"')] });
+    const ours = screen.getByRole("region", { name: "This project" });
+    expect(
+      within(ours)
+        .getAllByRole("heading", { level: 4 })
+        .map((h) => h.textContent),
+    ).toEqual(["Methods"]);
+    expect(within(ours).getByText("mutator push, pop")).toBeTruthy();
+    expect(within(ours).getByText("mutator draw")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Remove mutator draw" }));
+    expect(screen.queryByRole("button", { name: "Confirm removing mutator push, pop" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Confirm removing mutator draw" }));
+    expect(onRemove).toHaveBeenCalledWith(expect.objectContaining({ index: 1 }));
+  });
+
   it("says when it is still counting, and when the use cases could not run", () => {
     setup(undefined);
     expect(screen.getByRole("status").textContent).toContain("Reading the catalog");

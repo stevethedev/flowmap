@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { afterRemoving, systemStatus } from "./cases";
+import { afterRemoving, isSuperseded, systemStatus } from "./cases";
 
 const list = (...ids: string[]): { id: string }[] => ids.map((id) => ({ id }));
 
@@ -37,5 +37,17 @@ describe("systemStatus", () => {
     const boxes = [{ kind: "usecase" }, { kind: "actor" }, { kind: "usecase" }] as const;
     expect(systemStatus({ boxes })).toBe("System · 2 use cases · open one to see its own diagram");
     expect(systemStatus({ boxes: [] })).toBe("System · 0 use cases · open one to see its own diagram");
+  });
+});
+
+describe("isSuperseded", () => {
+  it("knows the error of a run a newer one replaced", () => {
+    expect(isSuperseded("superseded by a newer analysis")).toBe(true);
+  });
+
+  it("is false for any other error", () => {
+    expect(isSuperseded("no project is open")).toBe(false);
+    expect(isSuperseded(new Error("superseded by a newer analysis"))).toBe(false);
+    expect(isSuperseded(undefined)).toBe(false);
   });
 });

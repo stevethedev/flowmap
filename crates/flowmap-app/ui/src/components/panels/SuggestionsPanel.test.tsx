@@ -28,7 +28,12 @@ const found = [
 type Fake = ReturnType<typeof vi.fn>;
 
 function setup(
-  over: { ranks?: ReadonlyMap<string, Rank>; progress?: { done: number; total: number } | null; tried?: string | null } = {},
+  over: {
+    ranks?: ReadonlyMap<string, Rank>;
+    progress?: { done: number; total: number } | null;
+    tried?: string | null;
+    busy?: boolean;
+  } = {},
 ): Record<"onTry" | "onBack" | "onAdd" | "onOpen", Fake> {
   const onTry = vi.fn((_id: string) => Promise.resolve(null));
   const onBack = vi.fn();
@@ -40,6 +45,7 @@ function setup(
       ranks={over.ranks ?? new Map()}
       progress={over.progress ?? null}
       tried={over.tried ?? null}
+      busy={over.busy ?? false}
       onTry={onTry}
       onBack={onBack}
       onAdd={onAdd}
@@ -117,8 +123,25 @@ describe("SuggestionsPanel", () => {
     expect(onAdd).not.toHaveBeenCalled();
   });
 
+  it("tries nothing while a use case is analyzed", async () => {
+    const { onTry } = setup({ busy: true });
+    const button = screen.getByRole("button", { name: "Try POST /pay" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.click(button);
+    expect(onTry).not.toHaveBeenCalled();
+  });
+
   it("says it is reading, then that there is nothing", () => {
-    const props = { ranks: new Map(), progress: null, tried: null, onTry: vi.fn(), onBack: vi.fn(), onAdd: vi.fn(), onOpen: vi.fn() };
+    const props = {
+      ranks: new Map(),
+      progress: null,
+      tried: null,
+      busy: false,
+      onTry: vi.fn(),
+      onBack: vi.fn(),
+      onAdd: vi.fn(),
+      onOpen: vi.fn(),
+    };
     const { rerender } = render(<SuggestionsPanel found={null} {...props} onClose={() => {}} />);
     expect(screen.getByRole("status").textContent).toBe("Reading the code…");
     rerender(<SuggestionsPanel found={[]} {...props} onClose={() => {}} />);

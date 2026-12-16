@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { UnknownCall } from "../types";
-import { actorChoices, canStart, draftFor, startProblem, startsOf } from "./start";
+import { actorChoices, canStart, canStartOn, draftFor, startProblem, startsOf } from "./start";
 import { box, view } from "./test-data";
 
 const call = (starts: UnknownCall["starts"]): UnknownCall => ({
@@ -18,6 +18,17 @@ describe("where a use case can start", () => {
     expect(canStart(box("a.ts", { kind: "file" }))).toBe(false);
     expect(canStart(box("actor:User", { kind: "actor" }))).toBe(false);
     expect(canStart(undefined)).toBe(false);
+  });
+
+  it("is offered only on a use case's own view, at rest", () => {
+    const at = { view: view(), inSystem: false, previewing: false, tried: false, busy: false };
+    expect(canStartOn(at)).toBe(true);
+    expect(canStartOn({ ...at, view: null })).toBe(false);
+    expect(canStartOn({ ...at, inSystem: true })).toBe(false);
+    expect(canStartOn({ ...at, previewing: true })).toBe(false);
+    expect(canStartOn({ ...at, tried: true })).toBe(false);
+    // Another use case is being analyzed: what is on screen is no longer its analysis.
+    expect(canStartOn({ ...at, busy: true })).toBe(false);
   });
 
   it("is each function an unknown call is handed, by its argument", () => {

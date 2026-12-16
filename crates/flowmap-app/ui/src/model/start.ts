@@ -29,6 +29,21 @@ export function canStart(b: VisibleBox | undefined): boolean {
   return b?.kind === "function";
 }
 
+/** What is on screen, for whether a start can begin there. */
+export interface StartScreen {
+  readonly view: View | null;
+  readonly inSystem: boolean;
+  readonly previewing: boolean;
+  readonly tried: boolean;
+  /** Another use case is being analyzed: the analysis on screen is not yet its. */
+  readonly busy: boolean;
+}
+
+/** Whether a start can begin: on a use case's own view, with no preview, try or analysis in progress. */
+export function canStartOn(s: StartScreen): boolean {
+  return s.view !== null && !s.inSystem && !s.previewing && !s.tried && !s.busy;
+}
+
 /** Each function `call` is handed, as a place to start from: the call by its line and narrowest key, since a line can hold two. */
 export function startsOf(call: UnknownCall): { from: Extract<StartFrom, { kind: "call" }>; label: string }[] {
   const key = call.keys.at(0);

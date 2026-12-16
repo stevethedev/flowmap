@@ -238,6 +238,31 @@ describe("TeachPanel", () => {
     expect(screen.queryByRole("button", { name: "Preview" })).toBeNull();
   });
 
+  it("counts no calls while editing: an entry's own calls are no longer unknown", async () => {
+    const reach = vi.fn((keys: Key[]) => Promise.resolve(keys.map((): Reach => ({ calls: 0, files: 0, use_cases: 0 }))));
+    const teach: Teach = { kind: "exchange", module: "openai", function: "OpenAI.*.*", actor: "OpenAI" };
+    render(
+      <TeachPanel
+        call={{ ...call, keys: [{ module: "openai", function: "OpenAI.*.*" }] }}
+        initial={formOf(teach)}
+        editing
+        actors={[]}
+        previewing={false}
+        toToml={(e: Teach) => Promise.resolve(`[[${e.kind}]]\nfunction = "${e.function}"\n`)}
+        reach={reach}
+        onPreview={() => Promise.resolve(preview())}
+        onSave={() => Promise.resolve(null)}
+        onBack={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByRole("button", { name: "Save changes" });
+    expect(reach).not.toHaveBeenCalled();
+    expect(screen.getByText("Every OpenAI.*.*")).toBeTruthy();
+    expect(screen.queryByText(/0 calls/)).toBeNull();
+    expect(screen.queryByText(/Counting calls|could not be counted/)).toBeNull();
+  });
+
   it("lets a sink send back to the use case's own actor, naming none", async () => {
     const toToml = vi.fn((e: Teach) => Promise.resolve(`[[${e.kind}]]\n`));
     const teach: Teach = { kind: "sink", module: "fastify", function: "FastifyReply.send", payload: 0, actor: null, target_arg: null };

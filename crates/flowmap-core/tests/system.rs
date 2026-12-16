@@ -264,3 +264,39 @@ fn a_seam_returning_an_adapter_class_uses_its_interfaces_sink() {
     let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", main)];
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
+
+#[test]
+fn a_tagged_template_sink_goes_to_the_queue_its_value_names_from_its_own_line() {
+    let src = [
+        "import { Queue } from \"bullmq\";",
+        "",
+        "export function main(job: { id: string }) {",
+        "  const q = new Queue(\"fallback\");",
+        "  q.dispatch`${\"social-score\"} ${job}`;",
+        "  console.log(",
+        "    q.dispatch`${pick()} ${job}`,",
+        "  );",
+        "}",
+        "",
+        "function pick(): string {",
+        "  return \"x\";",
+        "}",
+        "",
+    ]
+    .join("\n");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".into(), src)]);
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin().with(
+        Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\ntarget_arg = 0\nactor = \"Queue\"\n").unwrap(),
+    );
+    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
+    // The interpolation a sink's `target_arg` picks names the queue; one that names nothing is
+    // nowhere known, not the receiver's queue (Rule 6.14).
+    let targets: Vec<Option<String>> = model.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
+    assert_eq!(targets, [Some("social-score".to_owned()), None], "{targets:#?}");
+    // Each template is a call at its own line, alone or inside another call (Rule 6.9).
+    let all = |b: &str| b.to_owned();
+    assert_eq!(model.calls_between(&all, "main.ts#main", "actor:Queue"), ["main.ts:5", "main.ts:7"]);
+}

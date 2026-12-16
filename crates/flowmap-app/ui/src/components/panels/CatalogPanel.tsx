@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { groups, isStale, useLabel, type CatalogFilter, type PackageGroup } from "../../model/catalog";
+import { entryName, groups, isStale, useLabel, type CatalogFilter, type PackageGroup } from "../../model/catalog";
 import type { CatalogList, CatalogRow, CatalogUse } from "../../types";
 
 const FILTERS: readonly (readonly [CatalogFilter, string])[] = [
@@ -43,12 +43,12 @@ export function CatalogPanel({
 
   const item = (u: CatalogUse): React.JSX.Element => {
     const { row } = u;
-    const name = `${row.module} ${row.function}`;
+    const name = [row.module, entryName(row)].filter((part) => part !== "").join(" ");
     const stale = list ? isStale(u, list.complete) : false;
     return (
       <li key={`${row.kind}:${String(row.index)}:${name}`} className={stale ? "stale" : undefined}>
         <div className="what">
-          <strong>{row.function}</strong>
+          <strong>{entryName(row)}</strong>
           <small>
             {row.kind} · {useLabel(u, list?.complete ?? false)}
           </small>
@@ -102,7 +102,7 @@ export function CatalogPanel({
   const packages = (gs: readonly PackageGroup[]): React.JSX.Element[] =>
     gs.map((g) => (
       <section key={g.module}>
-        <h4>{g.module}</h4>
+        <h4>{g.module === "" ? "Methods" : g.module}</h4>
         <ul className="suggestions">{g.entries.map(item)}</ul>
       </section>
     ));

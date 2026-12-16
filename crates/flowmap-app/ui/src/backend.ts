@@ -66,15 +66,15 @@ export const backend = {
     invoke<Preview>("preview_entry", { toml, site, origin, open }),
   /** For each key, the unknown calls across every use case an entry with it would cover. */
   keyReach: (keys: Key[]): Promise<Reach[]> => invoke<Reach[]>("key_reach", { keys }),
-  /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. */
-  saveEntry: (toml: string, site: string): Promise<null> => invoke<null>("save_entry", { toml, site }),
+  /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. True when that run redraws the diagram. */
+  saveEntry: (toml: string, site: string): Promise<boolean> => invoke<boolean>("save_entry", { toml, site }),
   /** The project's catalog entries and Flowmap's own, each with its use across every use case. */
   catalogEntries: (): Promise<CatalogList> => invoke<CatalogList>("catalog_entries"),
   /** Removes the project's entry `kind` number `index`, if it still has the key `expect`. */
   removeEntry: (kind: string, index: number, expect: Key): Promise<null> => invoke<null>("remove_entry", { kind, index, expect }),
-  /** Puts the entry `toml` holds in place of the project's entry `kind` number `index`. */
-  replaceEntry: (kind: string, index: number, expect: Key, toml: string, site: string): Promise<null> =>
-    invoke<null>("replace_entry", { kind, index, expect, toml, site }),
+  /** Puts the entry `toml` holds in place of the project's entry `kind` number `index`; as `saveEntry`, true when the re-run redraws. */
+  replaceEntry: (kind: string, index: number, expect: Key, toml: string, site: string): Promise<boolean> =>
+    invoke<boolean>("replace_entry", { kind, index, expect, toml, site }),
   /** The catalog entries behind a box or a line on screen. */
   provenance: (target: CodeTarget, open: readonly string[]): Promise<Provenance[]> => invoke<Provenance[]>("provenance", { target, open }),
   /** Boxes and data of the use case whose names hold `query`, best first. */

@@ -15,8 +15,9 @@ use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::upkeep::{self, Repoint};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Ranked, Renamed, Res, Shown, Started, SuggestedUseCase,
-    editor, forget_derived, job, lock, millis, open_watching, places, project, run_job, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Ranked, Renamed, Res, SUPERSEDED, Settled, Shown,
+    Started, SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job,
+    settled, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::check::Health;
@@ -52,20 +53,25 @@ pub(crate) async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<O
     Ok(Some(open_watching(&app, &state, &root)))
 }
 
-/// How many times `analyze` runs a use case whose settings keep changing while it runs.
-const SETTINGS_RETRIES: u32 = 3;
-
 /// Analyzes one use case of the open project and returns its top view. From then on,
 /// a change to its sources re-analyzes it (see `watch`).
 #[tauri::command]
 pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
     let tsc = tsc(&app);
-    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // Marked as opening under the same lock the watcher reads it by: a change from now on is
+    // left to this run (`rerun`), and none before it can supersede it.
+    let generation = {
+        let mut analyzing = lock(&state.analyzing);
+        let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *analyzing = Some(generation);
+        generation
+    };
+    let _opening = Opening { state: &state, generation };
     let started = std::time::Instant::now();
-    // Settings replaced while it ran (the watcher only re-runs a use case already on screen):
-    // run again with the new ones, a few times at most, rather than show the old ones' result.
+    // Settings or sources changed while it ran (the watcher leaves them to it): run again with
+    // the new ones, a few times at most, rather than show the old ones' result.
     let mut tries = 0;
-    let (analysis, tier) = loop {
+    let ((analysis, tier), mut analyzing) = loop {
         let epoch = state.settings_epoch.load(Ordering::SeqCst);
         let job = job(&state, &case)?;
         let tsc = tsc.clone();
@@ -75,15 +81,26 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
             .await
             .map_err(|e| e.to_string())?;
-        *lock(&state.compiler) = compiler;
-        let done = result?;
-        // A newer analysis owns the compiler slot now: never clear it for a retry.
-        if state.generation.load(Ordering::SeqCst) != generation {
-            return Err("superseded by a newer analysis".into());
+        // A newer analysis owns the compiler slot now: never store into it, nor clear it for a retry.
+        {
+            let mut slot = lock(&state.compiler);
+            if !keeps_compiler(generation, state.generation.load(Ordering::SeqCst)) {
+                return Err(SUPERSEDED.into());
+            }
+            *slot = compiler;
         }
+        let done = result?;
         tries += 1;
-        if state.settings_epoch.load(Ordering::SeqCst) == epoch || tries >= SETTINGS_RETRIES {
-            break done;
+        // Checked under the watcher's lock, which is held until the use case is on record: a
+        // change the watcher leaves to this run moves the epoch first.
+        let analyzing = lock(&state.analyzing);
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return Err(SUPERSEDED.into());
+        }
+        match settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries) {
+            Settled::Done => break (done, analyzing),
+            Settled::Again => {}
+            Settled::GaveUp => return Err("the settings kept changing while this use case ran; open it again".into()),
         }
     };
     // Where this use case was left; else the top level: the actors and the system as
@@ -97,6 +114,8 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
     let diagnostics = analysis.model.diagnostics.clone();
     *lock(&state.analysis) = Some(analysis);
     *lock(&state.case) = Some(case);
+    *analyzing = None;
+    drop(analyzing);
     // The whole project: the compiler reads files outside the use case's source folder
     // (other packages, tsconfig), and must hear when they change.
     watch(&app, &state, std::path::Path::new(&root));
@@ -264,19 +283,49 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
     Ok(open_watching(&app, &state, &root))
 }
 
-/// The project read again after a change to its use cases, the analysis on screen kept.
-fn reread(state: &App) -> Res<Opened> {
-    let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
-    let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
+/// A change a command made to `.flowmap/use-cases.toml`, by use case id.
+enum Took<'a> {
+    Started(&'a str),
+    /// Pointed at other code (Rule 6.17).
+    Repointed(&'a str),
+    Renamed(&'a str, &'a str),
+    Removed(&'a str),
+}
+
+/// The project in use after a command's own change to its use cases, the analysis on screen
+/// kept. Only that change is taken over: a hand edit not yet read (an entry, the catalog,
+/// names) still differs from the settings in use, so the watcher reads it and runs again.
+fn reread(state: &App, took: &Took<'_>) -> Res<Opened> {
+    // The use case a start added or a repair pointed elsewhere, as it reads back from disk.
+    let read_back = match took {
+        Took::Started(id) | Took::Repointed(id) => {
+            let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
+            let fresh = project::Project::open(&root).map_err(|e| e.to_string())?;
+            fresh.cases.get(*id).cloned().ok_or("the new use case did not read back")?.into()
+        }
+        Took::Renamed(..) | Took::Removed(_) => None,
+    };
+    let mut guard = lock(&state.project);
+    let p = guard.as_mut().ok_or("no project is open")?;
+    match *took {
+        Took::Started(id) | Took::Repointed(id) => p.cases.extend(read_back.map(|case| (id.to_owned(), case))),
+        Took::Renamed(id, title) => {
+            if let Some(c) = p.cases.get_mut(id) {
+                c.title = Some(title.trim().to_owned());
+            }
+        }
+        Took::Removed(id) => drop(p.cases.remove(id)),
+    }
     // A use case removed is no longer the one on screen: a later save would analyze it again.
     let last_case = {
         let mut case = lock(&state.case);
-        *case = crate::still_shown(case.take(), |c| fresh.cases.contains_key(c));
+        *case = crate::still_shown(case.take(), |c| p.cases.contains_key(c));
         case.clone()
     };
-    let o = Opened { name: fresh.name.clone(), cases: fresh.summaries(), problem: None, last_case };
-    *lock(&state.project) = Some(fresh);
-    state.forget_caches();
+    let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
+    drop(guard);
+    // The system view, the per-key reach and the earlier commit were made with the old use cases.
+    forget_derived(state);
     Ok(o)
 }
 
@@ -322,7 +371,8 @@ pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: Stri
         (root, id, table)
     };
     project::append_use_cases(&root, &[(id.as_str(), table.as_str())]).map_err(|e| e.to_string())?;
-    Ok(Started { id, opened: reread(&state)? })
+    let opened = reread(&state, &Took::Started(&id))?;
+    Ok(Started { id, opened })
 }
 
 /// Gives a use case a new title; its id, and the views saved under it, stay.
@@ -330,7 +380,7 @@ pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, title: Stri
 pub(crate) fn rename_use_case(state: State<'_, App>, id: String, title: String) -> Res<Opened> {
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     project::rename_use_case(&root, &id, &title).map_err(|e| e.to_string())?;
-    reread(&state)
+    reread(&state, &Took::Renamed(&id, &title))
 }
 
 /// Takes a use case out of `.flowmap/use-cases.toml`.
@@ -338,7 +388,7 @@ pub(crate) fn rename_use_case(state: State<'_, App>, id: String, title: String) 
 pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     project::remove_use_case(&root, &id).map_err(|e| e.to_string())?;
-    reread(&state)
+    reread(&state, &Took::Removed(&id))
 }
 
 /// Whether each use case still finds its code (design: Teaching Flowmap, Upkeep): a lookup in
@@ -473,7 +523,7 @@ pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint)
     project::repoint_use_case(&root, &case, &entry, site.as_deref()).map_err(|e| e.to_string())?;
     // A repair try still running is let go too: it no longer stands for anything.
     find::stop(&state.trying, &state.try_generation);
-    reread(&state)
+    reread(&state, &Took::Repointed(&case))
 }
 
 /// The person turned down a use case's key site: it is not offered again.
@@ -572,7 +622,9 @@ pub(crate) fn stop_ranking(state: State<'_, App>) {
 /// on screen is cleared, so saving the view and re-analysis leave the use cases alone.
 #[tauri::command]
 pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
-    state.generation.fetch_add(1, Ordering::SeqCst);
+    // What it is made from: a run begun later, or settings replaced meanwhile, make it old.
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let epoch = state.settings_epoch.load(Ordering::SeqCst);
     *lock(&state.case) = None;
     let cached = lock(&state.system).get();
     let started = match cached {
@@ -592,7 +644,13 @@ pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Sh
         })
         .collect();
     let view = flowmap_core::system::system(&cases);
-    lock(&state.system).put(started, view.clone());
+    {
+        let mut slot = lock(&state.system);
+        if !fresh(generation, state.generation.load(Ordering::SeqCst), epoch, state.settings_epoch.load(Ordering::SeqCst)) {
+            return Err(SUPERSEDED.into());
+        }
+        slot.put(started, view.clone());
+    }
     // Opened before any use case: watch the project, so a change makes the view again.
     if lock(&state.watcher).is_none()
         && let Some(root) = state.root()
@@ -715,11 +773,11 @@ pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
 pub(crate) async fn remove_entry(app: AppHandle, state: State<'_, App>, kind: String, index: usize, expect: Key) -> Res<()> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     project::remove_catalog_entry(&root, &kind, index, &expect).map_err(|e| e.to_string())?;
-    settings_changed(app, &state, &root).await
+    settings_changed(app, &state, &root).await.map(drop)
 }
 
 /// Puts the entry `toml` holds, after a comment naming `site`, in place of the project's entry
-/// `kind` number `index`, if it still has the key `expect`.
+/// `kind` number `index`, if it still has the key `expect`. Gives back what `save_entry` does.
 #[tauri::command]
 pub(crate) async fn replace_entry(
     app: AppHandle,
@@ -729,7 +787,7 @@ pub(crate) async fn replace_entry(
     expect: Key,
     toml: String,
     site: String,
-) -> Res<()> {
+) -> Res<bool> {
     let teach = Teach::parse(&toml)?;
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     let text = teach.to_toml(&site).map_err(|e| e.to_string())?;
@@ -739,15 +797,13 @@ pub(crate) async fn replace_entry(
 
 /// After Flowmap wrote the catalog: what was kept from the old one goes, the project is read
 /// again, and the use case on screen runs with it.
-async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -> Res<()> {
+async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -> Res<bool> {
     state.forget_caches();
-    if crate::reread(&app, root) {
-        let root = root.to_path_buf();
-        tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &root, &FileChanges::default()))
-            .await
-            .map_err(|e| e.to_string())?;
+    if !crate::reread(&app, root) {
+        return Ok(false);
     }
-    Ok(())
+    let root = root.to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &root, &FileChanges::default())).await.map_err(|e| e.to_string())
 }
 
 /// The catalog entries behind a box or a line in the use case on screen, with the boxes in
@@ -777,9 +833,10 @@ pub(crate) fn provenance(state: State<'_, App>, target: CodeTarget, open: Vec<St
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
-/// then reads the project again and re-runs the use case on screen.
+/// then reads the project again and re-runs the use case on screen. Gives back whether that run
+/// stored a fresh analysis, whose update redraws the diagram; when not, the webview puts its own back.
 #[tauri::command]
-pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: String, site: String) -> Res<()> {
+pub(crate) async fn save_entry(app: AppHandle, state: State<'_, App>, toml: String, site: String) -> Res<bool> {
     let teach = Teach::parse(&toml)?;
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     project::append_catalog(&root, &teach.to_toml(&site).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -1008,9 +1065,71 @@ mod tests {
         *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
         *lock(&state.case) = Some("b".into());
         project::remove_use_case(&dir, "b").unwrap();
-        let opened = reread(&state).unwrap();
+        let opened = reread(&state, &Took::Removed("b")).unwrap();
         assert_eq!(opened.last_case, None);
         assert_eq!(*lock(&state.case), None);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    /// A folder with use cases `a` and `b`, its project installed in a fresh `App`.
+    fn installed(name: &str) -> (PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("flowmap-app-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config =
+            "[a]\nsource = \"src\"\nentry = \"a.ts#f\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        let state = App::default();
+        *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        (dir, state)
+    }
+
+    #[test]
+    fn a_use_case_change_leaves_a_pending_hand_edit_to_the_watcher() {
+        let (dir, state) = installed("pending-edit");
+        std::fs::write(dir.join(project::CATALOG), "[[exchange]]\nmodule = \"db\"\nfunction = \"query\"\nactor = \"Database\"\n").unwrap();
+        let config = "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        project::rename_use_case(&dir, "b", "Bee").unwrap();
+        let opened = reread(&state, &Took::Renamed("b", "Bee")).unwrap();
+        assert_eq!(opened.cases.iter().find(|c| c.id == "b").map(|c| c.title.as_str()), Some("Bee"));
+        let on_disk = project::Project::open(&dir).unwrap();
+        let guard = lock(&state.project);
+        let p = guard.as_ref().unwrap();
+        assert_eq!(p.cases.get("a").map(|c| c.entry.entry.as_str()), Some("a.ts#f"));
+        assert!(!p.same_settings(&on_disk));
+        drop(guard);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_repointed_use_case_takes_its_new_entry_and_leaves_a_pending_hand_edit() {
+        let (dir, state) = installed("repointed");
+        let config = "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        project::repoint_use_case(&dir, "b", "c.ts#h", Some("c.ts:3")).unwrap();
+        reread(&state, &Took::Repointed("b")).unwrap();
+        let guard = lock(&state.project);
+        let p = guard.as_ref().unwrap();
+        let b = &p.cases["b"];
+        assert_eq!((b.entry.entry.as_str(), b.entry.site.as_deref()), ("c.ts#h", Some("c.ts:3")));
+        assert_eq!(p.cases.get("a").map(|c| c.entry.entry.as_str()), Some("a.ts#f"));
+        drop(guard);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_change_forgets_the_earlier_commit() {
+        let (dir, state) = installed("forget-earlier");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "b".into(), then: Analysis { model, tree, tier: 1 }, now: None });
+        project::remove_use_case(&dir, "b").unwrap();
+        reread(&state, &Took::Removed("b")).unwrap();
+        assert!(lock(&state.earlier).is_none());
         drop(std::fs::remove_dir_all(dir));
     }
 

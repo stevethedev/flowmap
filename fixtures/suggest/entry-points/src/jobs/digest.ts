@@ -15,6 +15,9 @@ export function startJobs(): void {
 // At the top level a named handler is its own entry.
 cron.schedule('*/5 * * * *', pollInbox)
 
+// Kept under a name, still a top-level registration of a named handler.
+export const task = cron.schedule('*/10 * * * *', pollInbox)
+
 export async function pollInbox(): Promise<void> {
   await sendDigest()
 }
@@ -25,4 +28,9 @@ export function startLocal(): void {
     await sendDigest()
   }
   registerJob('local-run', run)
+}
+
+// A handler it was handed: data to the walk, not a function the file makes.
+export function startGiven(run: () => Promise<void>): void {
+  registerJob('given-run', run)
 }

@@ -54,15 +54,16 @@ fn here() -> String {
 }
 
 impl UseCase {
-    /// The use case's entry and site from the project's root, so two use cases match only when
-    /// they name the same function and handler, whatever their `source`.
+    /// The use case's entry and site from the project's root, with its event and actor, so two use
+    /// cases match only when they name the same function, handler, event and actor, whatever their `source`.
     pub(crate) fn root_key(&self) -> String {
         root_key(&self.source, &self.entry)
     }
 }
 
 /// `entry`'s `file#function` and site `file:…`, their files joined to `source` and written from
-/// the project's root (no `.` or `..` parts, `/` between parts).
+/// the project's root (no `.` or `..` parts, `/` between parts), then its event and actor: one
+/// element's Click and Blur are two use cases.
 pub(crate) fn root_key(source: &str, entry: &Entry) -> String {
     let rooted = |file: &str| {
         let mut parts = Vec::new();
@@ -82,7 +83,7 @@ pub(crate) fn root_key(source: &str, entry: &Entry) -> String {
         None => rooted(text),
     };
     let site = entry.site.as_deref().map(|s| joined(s, ':'));
-    format!("{}|{site:?}", joined(&entry.entry, '#'))
+    format!("{}|{site:?}|{:?}|{:?}", joined(&entry.entry, '#'), entry.event, entry.actor)
 }
 
 #[derive(Clone, Debug, Serialize, ts_rs::TS)]
@@ -555,6 +556,14 @@ mod tests {
         assert_eq!(dot.root_key(), a.root_key());
         let up = case("apps/b/../a", "routes.ts#handler", Some("routes.ts:12"));
         assert_eq!(up.root_key(), a.root_key());
+        // One element's events, and one site's actors, are each their own use case.
+        let with = |event: Option<&str>, actor: &str| UseCase {
+            entry: Entry { event: event.map(Into::into), actor: actor.into(), ..a.entry.clone() },
+            ..a.clone()
+        };
+        assert_ne!(with(Some("Click"), "User").root_key(), with(Some("Blur"), "User").root_key());
+        assert_ne!(with(None, "User").root_key(), with(None, "Operator").root_key());
+        assert_eq!(with(Some("Click"), "User").root_key(), with(Some("Click"), "User").root_key());
     }
 
     #[test]
