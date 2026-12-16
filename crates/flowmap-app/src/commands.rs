@@ -92,7 +92,7 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         match settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries) {
             Settled::Done => break (done, analyzing),
             Settled::Again => {}
-            Settled::GaveUp => return Err("the settings kept changing while this use case ran; open it again".into()),
+            Settled::GaveUp => return Err("the project kept changing while this use case opened; open it again".into()),
         }
     };
     // Where this use case was left; else the top level: the actors and the system as
