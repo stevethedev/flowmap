@@ -254,19 +254,19 @@ describe("useTrying", () => {
 
   it("lets go of the try when the person tried and the drop said so", async () => {
     const { hook } = setup();
-    let none = true;
+    let none: readonly string[] | null = [];
     act(() => {
       none = hook.result.current.drop();
     });
-    expect(none).toBe(false);
+    expect(none).toBeNull();
     await act(async () => {
       await hook.result.current.start("users");
     });
-    let dropped = false;
+    let dropped: readonly string[] | null = null;
     act(() => {
       dropped = hook.result.current.drop();
     });
-    expect(dropped).toBe(true);
+    expect(dropped).not.toBeNull();
   });
 
   it("ends with nothing tried when Back comes while the try is laid out", async () => {
@@ -346,5 +346,32 @@ describe("useTrying", () => {
     });
     expect(api.trySuggestion).toHaveBeenCalledWith("orders", [], null);
     expect(hook.result.current.tried).toBe("orders");
+  });
+
+  it("gives back, when dropped, the boxes open before the try, not the try's own", async () => {
+    const { hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    await act(async () => {
+      await hook.result.current.toggle("src/", true);
+    });
+    let kept: readonly string[] | null = null;
+    act(() => {
+      kept = hook.result.current.drop();
+    });
+    expect(kept).toEqual(["."]);
+  });
+
+  it("gives back no boxes when dropped with nothing shown before the try", async () => {
+    const { hook } = setup(null);
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let kept: readonly string[] | null = null;
+    act(() => {
+      kept = hook.result.current.drop();
+    });
+    expect(kept).toEqual([]);
   });
 });

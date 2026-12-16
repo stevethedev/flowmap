@@ -54,6 +54,8 @@ export function TeachPanel({
   const toml = edited ?? ("entry" in made && generated?.entry === made.entry ? generated.text : "");
 
   useEffect(() => {
+    // An entry's own calls are no longer unknown, so they are not counted while editing it.
+    if (editing) return;
     let live = true;
     reach([...call.keys]).then(
       (r) => {
@@ -66,7 +68,7 @@ export function TeachPanel({
     return (): void => {
       live = false;
     };
-  }, [call, reach]);
+  }, [call, reach, editing]);
 
   useEffect(() => {
     if (!("entry" in made)) return;
@@ -226,11 +228,11 @@ export function TeachPanel({
                 update({ key: k });
               }}
             />
-            {scopeLabel(k, reaches?.[i] ?? null)}
+            {scopeLabel(k, editing ? null : (reaches?.[i] ?? null))}
           </label>
         ))}
-        {reaches === undefined && <small className="kind">Counting calls across use cases…</small>}
-        {reaches === null && <small className="kind">Calls in other use cases could not be counted.</small>}
+        {!editing && reaches === undefined && <small className="kind">Counting calls across use cases…</small>}
+        {!editing && reaches === null && <small className="kind">Calls in other use cases could not be counted.</small>}
       </fieldset>
 
       {form.effect === "registers" && <p className="kind">Once saved, Find use cases lists each function a call like this registers.</p>}

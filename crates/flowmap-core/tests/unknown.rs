@@ -74,7 +74,9 @@ fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
     let taught = Catalog::parse(
         "[[exchange]]\nmodule = \"openai\"\nfunction = \"OpenAI.*.*\"\nactor = \"OpenAI\"\n\n\
          [[ignore]]\nmodule = \"slugify-lite\"\nfunction = \"slugify\"\n\n\
-         [[fluent]]\nmodule = \"nothing-calls-this\"\nfunction = \"A.b\"\n",
+         [[fluent]]\nmodule = \"nothing-calls-this\"\nfunction = \"A.b\"\n\n\
+         [[fluent]]\nmodule = \"rest-api\"\nfunction = \"get\"\n\n\
+         [[sink]]\nmodule = \"sql-tag\"\nfunction = \"sql\"\npayload = 0\nactor = \"Database\"\n",
     )
     .unwrap();
     opts.catalog = Catalog::builtin().with(taught);
@@ -86,6 +88,8 @@ fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
         [
             "exchange openai OpenAI.*.* | stage.ts:22 | stage.ts#SummaryStage.handle",
             "ignore slugify-lite slugify | stage.ts:25 | stage.ts#SummaryStage.handle",
+            "fluent rest-api get | stage.ts:27 | stage.ts#SummaryStage.handle",
+            "sink sql-tag sql | stage.ts:28 | stage.ts#SummaryStage.handle",
         ],
         "{rows:#?}"
     );

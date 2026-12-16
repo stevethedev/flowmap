@@ -80,8 +80,10 @@ pub(crate) enum Target<'a> {
 pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: &BTreeSet<String>, own: &Own<'_>) -> Vec<Hit> {
     let fold = |b: &str| Tree::fold(b, open);
     let actor = format!("actor:{}", own.actor);
+    // The entry with the hit's key that the walk applied: the first, as `Catalog::sink` finds.
     let actor_less = |h: &Hit| {
-        h.kind == "sink" && own.catalog.sink.iter().any(|s| s.actor.is_none() && s.module == h.module && s.function == h.function)
+        h.kind == "sink"
+            && own.catalog.sink.iter().find(|s| s.module == h.module && s.function == h.function).is_some_and(|s| s.actor.is_none())
     };
     // The box at the other end from the use case's actor, when the target touches it.
     let beyond: Option<Option<&str>> = match target {
@@ -99,8 +101,10 @@ pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: 
             .filter(|x| x.asker == *id || x.answerer == *id)
             .flat_map(|x| model.calls_between(&fold, &x.asker, &x.answerer))
             .collect(),
+        // Folded with the box itself closed: what is inside it, whichever boxes inside it are open.
         Target::Box(id) => {
-            return dedup(model.catalog_hits().iter().filter(|h| fold(&h.box_id) == *id));
+            let shut: BTreeSet<String> = open.iter().filter(|o| o.as_str() != *id).cloned().collect();
+            return dedup(model.catalog_hits().iter().filter(|h| Tree::fold(&h.box_id, &shut) == *id));
         }
     };
     dedup(model.catalog_hits().iter().filter(|h| sites.contains(&h.site) || delivered(h)))
@@ -311,6 +315,9 @@ mod tests {
         assert_eq!(names(Target::Box("actor:OpenAI")), openai);
         assert_eq!(names(Target::Box(handle)), openai);
         assert!(names(Target::Box("actor:Queue")).is_empty());
+        // A box shows what was applied inside it whichever boxes inside it are open.
+        assert_eq!(names(Target::Box("stage.ts")), openai);
+        assert_eq!(names(Target::Box(".")), openai);
     }
 
     #[test]
@@ -331,6 +338,25 @@ mod tests {
         let sender = model.catalog_hits().iter().find(|h| h.function == "FastifyReply.send").unwrap().box_id.clone();
         assert!(names(Target::Line { asker: "actor:Client", answerer: &sender }).contains(&send));
         assert!(names(Target::Line { asker: &sender, answerer: "actor:Client" }).contains(&send));
+    }
+
+    #[test]
+    fn a_sink_shadowed_by_one_with_an_actor_is_not_behind_the_use_cases_actor() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/fastify-reply");
+        let entry = flowmap_core::Entry::load(&dir.join("entry.json")).unwrap();
+        let project = "[[sink]]\nmodule = \"fastify\"\nfunction = \"FastifyReply.send\"\npayload = 0\nactor = \"Mail\"\n";
+        let catalog = Catalog::parse(project).unwrap().with(Catalog::builtin());
+        let opts = Options { catalog: catalog.clone(), ..Options::new(Tier::One, Level::Function) };
+        let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
+        let own = Own { actor: &entry.actor, catalog: &catalog };
+        let names = |t: Target<'_>| -> Vec<String> {
+            provenance(&model, &tree, &t, &open, &own).iter().map(|h| format!("{} {} {}", h.kind, h.module, h.function)).collect()
+        };
+        assert!(model.catalog_hits().iter().any(|h| h.function == "FastifyReply.send"), "{:?}", model.catalog_hits());
+        let send = "sink fastify FastifyReply.send".to_owned();
+        assert!(!names(Target::Box("actor:Client")).contains(&send), "{:?}", names(Target::Box("actor:Client")));
     }
 
     #[test]

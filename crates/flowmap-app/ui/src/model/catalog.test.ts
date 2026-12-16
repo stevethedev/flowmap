@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CatalogRow, CatalogUse } from "../types";
-import { callOf, formOf, groups, isStale, provenanceLine, siteOf, useLabel } from "./catalog";
+import { callOf, entryName, formOf, groups, isStale, provenanceLine, siteOf, useLabel } from "./catalog";
 import { entryOf } from "./teach";
 
 const row = (over: Partial<CatalogRow> = {}): CatalogRow => ({
@@ -35,6 +35,16 @@ describe("useLabel", () => {
     expect(useLabel(use({}, 0, 0), true)).toBe("Stale: no call in any use case");
     expect(useLabel(use({}, 0, 0), false)).toBe("No call in the use cases that ran");
     expect(useLabel(use({ kind: "mutator" }, null, null), true)).toBe("Not counted");
+  });
+});
+
+describe("entryName", () => {
+  it("is the entry's function, or a mutator's methods as its text names them", () => {
+    expect(entryName(row())).toBe("OpenAI.*.*");
+    const mutator = (text: string): CatalogRow => row({ kind: "mutator", module: "", function: "", teach: null, text });
+    expect(entryName(mutator('# Arrays\n[[mutator]]\nmethods = ["push", "pop"]'))).toBe("mutator push, pop");
+    expect(entryName(mutator("[[mutator]]\nmethods = [\n  'draw',\n]"))).toBe("mutator draw");
+    expect(entryName(mutator("[[mutator]]"))).toBe("mutator");
   });
 });
 
