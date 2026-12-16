@@ -1,0 +1,20 @@
+actor User : entry main.ts#main
+exchange actor:User -> main.ts#main : {seed} -> {doc}
+exchange main.ts#Holder.constructor -> store:main.ts#Holder.doc : {a} -> ∅
+exchange main.ts#Holder.constructor -> store:main.ts#Holder.doc : {b} -> ∅
+exchange main.ts#Holder.read -> store:main.ts#Holder.doc : ∅ -> {doc}
+exchange main.ts#main -> main.ts#Holder.read : ∅ -> {doc}
+exchange main.ts#main -> main.ts#make : {seed} -> {a}
+exchange main.ts#main -> main.ts#make : {seed} -> {b}
+exchange main.ts#main -> main.ts#w1 : {"first", a} -> {ha}
+exchange main.ts#main -> main.ts#w1 : {"second", b} -> {hb}
+exchange main.ts#w1 -> main.ts#w2 : {"first", "second", a, b} -> {ha, hb}
+exchange main.ts#w2 -> main.ts#w3 : {"first", "second", a, b} -> {ha, hb}
+exchange main.ts#w3 -> main.ts#w4 : {"first", "second", a, b} -> {ha, hb}
+exchange main.ts#w4 -> main.ts#Holder.constructor : {a, b} -> ∅
+annotate main.ts#Holder.read : reads {doc}
+annotate main.ts#make : creates {a} from {seed}
+annotate main.ts#make : creates {b} from {seed}
+annotate store:main.ts#Holder.doc : updates {doc} from {a, b}
+name a : main.ts#Holder.constructor=doc main.ts#main=a main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
+name b : main.ts#Holder.constructor=doc main.ts#main=b main.ts#w1=x main.ts#w2=x main.ts#w3=x main.ts#w4=x
