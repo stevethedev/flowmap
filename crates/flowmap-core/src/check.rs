@@ -11,7 +11,7 @@ use crate::workspace::{File, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, Expression, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName,
-    JSXAttributeValue, ObjectPropertyKind, Statement, VariableDeclarator,
+    JSXAttributeValue, ObjectPropertyKind, Statement, TSTypeAnnotation, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -311,6 +311,14 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         self.params = crate::suggest::params_of(it);
     }
 
+    // A type names parameters too, as in a return type read after the function's own
+    // (`(): (save: string) => void`): they hide nothing, and leave the function's for its body.
+    fn visit_ts_type_annotation(&mut self, it: &TSTypeAnnotation<'a>) {
+        let params = std::mem::take(&mut self.params);
+        walk::walk_ts_type_annotation(self, it);
+        self.params = params;
+    }
+
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         let was = self.shadowed.len();
         self.shadowed.append(&mut self.params);
@@ -605,6 +613,16 @@ mod tests {
         let named = "export function Toolbar() {\n  return <button onMouseDown={() => 1}>x</button>;\n}\nexport function save() {}\n";
         let by_fn = health_of(&[("Toolbar.tsx", named)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:save", Some("Click"));
         assert!(by_fn.problem.is_some(), "{by_fn:?}");
+    }
+
+    /// Parameters a type names, as in a return type read after the function's own, hide nothing:
+    /// `save` here is the component's own function.
+    #[test]
+    fn a_parameter_a_return_type_names_hides_nothing() {
+        let text = "export function Toolbar(): JSX.Element & { onSave?: (save: string) => void } {\n  \
+                    const save = () => \"saved\";\n  return <button onClick={save}>x</button>;\n}\n";
+        let h = health_of(&[("Toolbar.tsx", text)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:save", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
     }
 
     /// When a call with the key sits in a function made inside the entry and run later, the

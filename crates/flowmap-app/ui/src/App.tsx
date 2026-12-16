@@ -736,11 +736,13 @@ function Workspace(): React.JSX.Element {
   );
   const removeCase = useCallback(
     async (id: string): Promise<string | null> => {
+      // Another project opened meanwhile changes nothing here, not even while a try gives way: `id`
+      // is this one's. Another use case picked keeps the canvas.
+      const [n, p0] = [runs.current, projects.current];
       try {
         // A repair tried on screen goes first: it may be of the use case removed.
         await trying.back();
-        // Another project opened meanwhile changes nothing here; another use case picked keeps the canvas.
-        const [n, p0] = [runs.current, projects.current];
+        if (projects.current !== p0) return null;
         const before = project?.cases ?? [];
         const p = await backend.removeUseCase(id);
         if (projects.current !== p0) return null;
