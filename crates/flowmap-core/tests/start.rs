@@ -317,6 +317,41 @@ fn a_factory_given_a_key_and_an_object_starts_at_its_line() {
     drop(std::fs::remove_dir_all(dir));
 }
 
+/// A factory given a key makes a function in its own body; a later call with the same key is
+/// handed another. The key site names the function made inside that call, not the factory's
+/// (Rule 6.16).
+#[test]
+fn a_key_site_names_the_function_made_inside_its_call_not_a_factorys() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-factory-other-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  makeHandler(\"digest\", {});\n",
+        "  queue.process(\"digest\", (job: string) => erase(job));\n",
+        "}\n",
+        "export function makeHandler(key: string, opts: object): (job: string) => string {\n",
+        "  return (job: string) => save(key + job);\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
+    let starts: Vec<_> = process.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
+    assert_eq!(starts, [(1, "worker.ts#main", Some("worker.ts:digest"))], "{process:#?}");
+    let started = Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#erase"), "{trace}");
+    assert!(!trace.contains("store.ts#save"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// One call reached twice, handed nothing the first time and a function the second: the
 /// function is still offered, once per argument (Rule 6.16).
 #[test]
