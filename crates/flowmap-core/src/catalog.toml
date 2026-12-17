@@ -304,7 +304,8 @@ actor = "Scheduler"
 form = "call"
 module = "node-schedule"
 function = "scheduleJob"
-handler = 1
+# `scheduleJob(spec, fn)` or `scheduleJob(name, spec, fn)`: the first of these that is a function.
+handler = [1, 2]
 title = 0
 actor = "Scheduler"
 

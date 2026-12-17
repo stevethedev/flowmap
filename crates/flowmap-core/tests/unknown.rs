@@ -194,6 +194,19 @@ fn a_call_is_known_only_by_the_first_entry_point_it_matches() {
 }
 
 #[test]
+fn a_named_node_schedule_job_is_known_by_its_later_handler() {
+    // `scheduleJob(name, spec, fn)`: the built-in lists arguments 1 and 2, and 2 is the job.
+    let rows = unknown_in(
+        "named-schedule",
+        &[(
+            "src/main.ts",
+            "import schedule from \"node-schedule\";\n\nexport function run() {\n  schedule.scheduleJob(\"digest\", \"0 9 * * *\", () => {});\n}\n",
+        )],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
 fn a_spread_before_an_entry_points_handler_leaves_the_call_listed() {
     // Which argument is node-cron's job is not known past `...when`.
     let rows = unknown_in(

@@ -2764,19 +2764,26 @@ impl<'a> Run<'_, 'a> {
     /// first as discovery reads it (`suggest::entry_point_of`), so a `module = "*"` entry on a
     /// parameter's method names the same argument here; then by the catalog's name for the
     /// call (`boundary_name`), for a receiver known by its type (`this.jobs`, a typed local).
-    fn entry_point_handler(&self, frame: &Frame, callee: &Expression<'_>) -> Option<usize> {
+    /// The arguments it may be, in the order the entry lists them (`handler = [1, 2]`).
+    fn entry_point_handler(&self, frame: &Frame, callee: &Expression<'_>) -> Option<Vec<usize>> {
         let handler = |p: &EntryPoint| match p {
-            EntryPoint::Call { handler, .. } => Some(*handler),
+            EntryPoint::Call { handler, .. } => Some(handler.indexes().to_vec()),
             _ => None,
         };
         let file = self.ws.files.at(frame.file);
         let is_local = |root: &str| frame.locals.contains_key(root);
-        if let Some((p, _)) = crate::suggest::entry_point_of(self.ws, file, frame.class.as_deref(), is_local, callee) {
+        if let Some((p, _)) = crate::suggest::entry_point_of(self.ws, file, frame.class.as_deref(), is_local, |_| None, callee) {
             return handler(p);
         }
         let (module, function) = self.boundary_name(frame, callee)?;
         let path: Vec<&str> = function.split('.').collect();
         self.ws.catalog.entry_point.iter().filter(|p| p.calls(Some(&module), &path)).find_map(handler)
+    }
+
+    /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
+    fn hands_fn(&self, frame: &Frame, args: &[Argument<'_>], i: usize) -> bool {
+        crate::suggest::handler_arg(args, i)
+            .is_some_and(|e| crate::suggest::function_start(e).is_some() || self.peek_fn(frame, e).is_some())
     }
 
     /// A DOM event prop (Rule 6.1), or a prop a catalog entry point names (`props = "action"`,
@@ -2882,12 +2889,8 @@ impl<'a> Run<'_, 'a> {
         // `db.query(sql)` matches tRPC's `*.query` but registers nothing.
         let path: Vec<&str> = function.split('.').collect();
         // The first entry that matches, as discovery takes it (`suggest::entry_point_of`).
-        let callable = |i: usize| {
-            crate::suggest::handler_arg(handed, i)
-                .is_some_and(|e| crate::suggest::function_start(e).is_some() || self.peek_fn(frame, e).is_some())
-        };
         if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
-            && callable(*handler)
+            && handler.indexes().iter().any(|&i| self.hands_fn(frame, handed, i))
         {
             return;
         }
@@ -3572,8 +3575,11 @@ impl<'a> Run<'_, 'a> {
     fn call_here(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         let key = if self.site_handler { self.call_key(frame, c) } else { None };
         // A call entry point names the argument that is its handler (Rule 6.15): only that one,
-        // whether a site names the call by its key or the handler by its line.
-        let handler_arg = if self.site_handler { self.entry_point_handler(frame, &c.callee) } else { None };
+        // the first it lists that is a function, whether a site names the call by its key or the
+        // handler by its line. Handed no function there, the call registers nothing (`db.query(sql, cb)`
+        // matches `*.query`), and any function it is handed may be the site's, as for any call.
+        let handler_arg = if self.site_handler { self.entry_point_handler(frame, &c.callee) } else { None }
+            .and_then(|all| all.into_iter().find(|&i| self.hands_fn(frame, &c.arguments, i)));
         let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
