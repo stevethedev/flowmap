@@ -502,10 +502,11 @@ function Workspace(): React.JSX.Element {
         setTrace(null);
         return;
       }
+      // A try, use case or project drawn meanwhile is not the analysis this path was traced in.
+      const drawn = peek(drawing);
       try {
         const path = await backend.datumPath(open, d);
-        // A try that took the canvas meanwhile is not the analysis this path was traced in.
-        if (tryOwns()) return;
+        if (!drawn() || tryOwns()) return;
         setTrace({ datum: d, path });
       } catch (e) {
         fail(e);
