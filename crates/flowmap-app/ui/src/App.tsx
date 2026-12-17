@@ -28,6 +28,7 @@ import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
 import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./model/cases";
+import { claim, claimSystem } from "./model/drawing";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -166,8 +167,7 @@ function Workspace(): React.JSX.Element {
       // use case's; this run's analysis opens its own.
       if (dropTry() !== null) leftover.current = { open: null };
       // A system redraw, or an earlier run, still on its way gives way to this run.
-      const mine = ++drawing.current;
-      const current = (): boolean => drawing.current === mine;
+      const current = claim(drawing);
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
@@ -363,12 +363,12 @@ function Workspace(): React.JSX.Element {
   // The system view made again, where the camera is: Rust forgets it whenever the settings change.
   const systemRedraws = useRef(0);
   const redrawSystem = useCallback(async (): Promise<void> => {
-    // A use case picked meanwhile, or a newer redraw, wins: this view is no longer the one on screen.
-    const mine = ++drawing.current;
-    const left = (): boolean => shown.current.useCase !== SYSTEM_CASE || drawing.current !== mine;
-    // Making the system view clears the use case on screen, so one picked meanwhile is left alone,
-    // and so is a try on it.
-    if (left()) return;
+    // Making the system view clears the use case on screen, so with one shown nothing starts, and
+    // a run of it still on its way keeps the canvas, and so does a try on it.
+    const current = claimSystem(drawing, () => shown.current.useCase === SYSTEM_CASE);
+    if (current === null) return;
+    // A use case picked meanwhile, or a newer draw, wins: this view is no longer the one on screen.
+    const left = (): boolean => !current();
     const n = ++systemRedraws.current;
     // The system view takes the canvas back: a try on it goes, and none starts until it is drawn.
     if (dropTry() !== null) leftover.current = { open: null };
@@ -376,7 +376,7 @@ function Workspace(): React.JSX.Element {
     try {
       const s = await backend.systemView();
       if (left()) return;
-      await show(s.view, s.open, undefined, true, () => !left());
+      await show(s.view, s.open, undefined, true, current);
       if (left()) return;
       leftover.current = null;
       // A reload after a settings error clears it.
