@@ -1,0 +1,1 @@
+{ "extends": "../../_stubs/tsconfig.base.json", "files": ["../../_stubs/bullmq.d.ts"], "include": ["src"] }

@@ -268,6 +268,30 @@ fn a_seam_typed_by_an_aliased_import_is_listed_by_its_exported_name() {
     assert_eq!(rows, ["main.ts:3 | @acme/q QueueProvider.createQueue"], "{rows:#?}");
 }
 
+/// A method a seam's interface inherits (`QueueProvider extends BaseProvider`) is declared by it
+/// too: the call is listed by the interface it is called on, and interfaces that extend each
+/// other end the lookup (Rule 1.20).
+#[test]
+fn a_seam_method_an_interface_inherits_is_listed() {
+    let root = PathBuf::from("/project/src");
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let types = "export interface BaseProvider {\n  createQueue(name: string): void\n}\n\
+                 export interface QueueProvider extends BaseProvider {\n  close(): void\n}\n\
+                 export interface A extends B {}\nexport interface B extends A {}\n";
+    let main = "import type { QueueProvider, A } from '@acme/q'\n\
+                export async function main(provider: QueueProvider, a: A) {\n  provider.createQueue('mail')\n  a.missing()\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", types), ("main.ts", main)];
+    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
+    let rows: Vec<String> = model
+        .unknown_calls()
+        .iter()
+        .map(|u| format!("{} | {}", u.site, u.keys.first().map(|k| format!("{} {}", k.module, k.function)).unwrap_or_default()))
+        .collect();
+    assert_eq!(rows, ["main.ts:3 | @acme/q QueueProvider.createQueue"], "{rows:#?}");
+}
+
 #[test]
 fn a_call_is_known_only_by_the_first_entry_point_it_matches() {
     // The built-in `*.query` (handler 0) comes before the project's `client.query` (handler 1),

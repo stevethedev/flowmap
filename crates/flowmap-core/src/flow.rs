@@ -630,6 +630,9 @@ struct Run<'w, 'a> {
     /// The setup's requests to actors it dropped, with the actor lines it declared: a schedule
     /// keeps those whose answers its add is given (Rule 6.18).
     setup_asked: (Vec<Exchange>, Vec<String>),
+    /// The setup's store writes it dropped, with what each store datum was written from: a
+    /// schedule keeps those that feed its add (Rule 6.18).
+    setup_writes: (Vec<Exchange>, StoreUpdates),
     /// Whether the use case is a schedule the setup made (Rule 6.18).
     scheduled: bool,
     /// Data made at a source site, for their `at` (Rule 2.7).
@@ -877,6 +880,7 @@ fn setup<'w, 'a>(
         setup_params: BTreeSet::new(),
         setup_store_reads: Vec::new(),
         setup_asked: (Vec::new(), Vec::new()),
+        setup_writes: (Vec::new(), BTreeMap::new()),
         setup_reads: None,
         scheduled: false,
         sites_of: Vec::new(),
@@ -973,17 +977,16 @@ fn setup<'w, 'a>(
         let declared = std::mem::take(&mut r.actors);
         // What the setup itself sends out (a server's other handlers, run as functions
         // handed to unseen callees) is not this use case: only what it computes stays, for
-        // the handler to use. Its requests to actors are kept aside, for a schedule.
-        let (asked, kept): (Vec<Exchange>, Vec<Exchange>) = std::mem::take(&mut r.exchanges)
-            .into_iter()
-            .filter(|x| !x.answerer.starts_with("store:") || x.given.is_empty())
-            .partition(|x| x.answerer.starts_with("actor:"));
+        // the handler to use. Its requests to actors and its store writes are kept aside, for a schedule.
+        let (writes, kept): (Vec<Exchange>, Vec<Exchange>) =
+            std::mem::take(&mut r.exchanges).into_iter().partition(|x| x.answerer.starts_with("store:") && !x.given.is_empty());
+        let (asked, kept): (Vec<Exchange>, Vec<Exchange>) = kept.into_iter().partition(|x| x.answerer.starts_with("actor:"));
         r.exchanges = kept;
         r.setup_asked = (asked.into_iter().filter(|x| !x.got.is_empty()).collect(), declared);
+        r.setup_writes = (writes, std::mem::take(&mut r.store_updates));
         r.sink_inputs.clear();
         r.delivers.clear();
         r.gaps.clear();
-        r.store_updates.clear();
         let entry_box = entry.entry.clone();
         r.setup_params.clone_from(&given);
         let mut store_reads = Vec::new();
@@ -1022,6 +1025,9 @@ fn setup<'w, 'a>(
     Ok((r, file))
 }
 
+/// What each store datum was written from, by store and datum (`Run::store_updates`).
+type StoreUpdates = BTreeMap<(String, D), BTreeSet<D>>;
+
 /// A schedule is the setup's own add, kept: the Scheduler starts it (Rule 6.18). Whether
 /// the setup made one for `site`.
 fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
@@ -1040,8 +1046,15 @@ fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
     }
     r.scheduled = true;
     r.actors = vec![format!("actor {} : schedule {site}", entry.actor)];
-    // A request the setup made to an actor is the schedule's when its answer is part of what an
-    // add is given (`const settings = await fetch(…)`); the setup's other requests stay out.
+    // A request the setup made to an actor, or a store write, is the schedule's when what it
+    // gives back or writes is part of what an add is given (`const settings = await fetch(…)`,
+    // `payload = input`), through updates too (`job.settings = settings`), as lineage follows
+    // them; the setup's other requests and writes stay out.
+    let (writes, store_updates) = std::mem::take(&mut r.setup_writes);
+    let mut made_from: BTreeMap<D, Vec<D>> = BTreeMap::new();
+    for ((_, d), from) in r.updates.iter().chain(&store_updates) {
+        made_from.entry(*d).or_default().extend(from);
+    }
     let mut feeds = BTreeSet::new();
     let mut todo: Vec<D> = scheduled.iter().flat_map(|s| s.exchange.given.iter().copied()).collect();
     while let Some(d) = todo.pop() {
@@ -1049,8 +1062,11 @@ fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
             let datum = r.data.at(d);
             todo.extend(&datum.deps);
             todo.extend(datum.part_of.map(|(p, _)| p));
+            todo.extend(made_from.get(&d).into_iter().flatten());
         }
     }
+    r.store_updates.extend(store_updates.into_iter().filter(|((_, d), _)| feeds.contains(d)));
+    r.exchanges.extend(writes.into_iter().filter(|x| x.written.is_some_and(|d| feeds.contains(&d))));
     let (asked, declared) = std::mem::take(&mut r.setup_asked);
     for x in asked.into_iter().filter(|x| x.got.iter().any(|d| feeds.contains(d))) {
         let actor = x.answerer.strip_prefix("actor:").unwrap_or(&x.answerer);
@@ -3410,7 +3426,7 @@ impl<'a> Run<'_, 'a> {
         let f = self.ws.files.at(file);
         match f.types.get(name) {
             Some(TypeDef::Alias(t)) => self.ty_in(file, t, 1),
-            Some(TypeDef::Interface(body)) => self.members_ty(file, &body.body, 1),
+            Some(TypeDef::Interface(i)) => self.members_ty(file, &i.body.body, 1),
             None => Ty { named: Some(self.ws.type_name(f, name)), class: self.ws.resolve_class(file, name), ..Ty::default() },
         }
     }
@@ -3427,7 +3443,7 @@ impl<'a> Run<'_, 'a> {
                 let name = id.name.as_str();
                 match f.types.get(name) {
                     Some(TypeDef::Alias(t)) if depth < 4 => self.ty_in(file, t, depth + 1),
-                    Some(TypeDef::Interface(body)) if depth < 4 => members_of(&body.body, depth),
+                    Some(TypeDef::Interface(i)) if depth < 4 => members_of(&i.body.body, depth),
                     Some(_) => Ty::default(),
                     None => Ty { named: Some(self.ws.type_name(f, name)), class: self.ws.resolve_class(file, name), ..Ty::default() },
                 }
@@ -5944,9 +5960,12 @@ impl Model {
         let carries = |x: &Exchange| keep_all || x.got.iter().any(|d| lin.contains(d) && !self.called.contains(d));
         // A handler's setup (case 0 of a site entry) is kept only for what it computes for
         // the handler, never for its own effects (Rule 6.10). A schedule's exchanges with
-        // actors (the Scheduler's start, the add) are its work, not setup (Rule 6.18).
-        let setup =
-            |x: &Exchange| self.setup_given.is_some() && x.case == 0 && !x.asker.starts_with("actor:") && !x.answerer.starts_with("actor:");
+        // actors (the Scheduler's start, the add) and the store writes it kept (those feeding the
+        // add, `keep_schedules`) are its work, not setup (Rule 6.18).
+        let write = |x: &Exchange| self.scheduled && x.answerer.starts_with("store:") && !x.given.is_empty();
+        let setup = |x: &Exchange| {
+            self.setup_given.is_some() && x.case == 0 && !x.asker.starts_with("actor:") && !x.answerer.starts_with("actor:") && !write(x)
+        };
         let mut kept: Vec<bool> = self
             .exchanges
             .iter()

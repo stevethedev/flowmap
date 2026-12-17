@@ -392,6 +392,20 @@ fn a_seam_called_on_what_an_imported_function_returns_is_named_by_its_type() {
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
 
+/// A method a seam's interface inherits types what it returns: the client of an inherited
+/// `createQueue` is the catalog's, and its repeatable add is a schedule (Rule 1.20, 6.18).
+#[test]
+fn a_seam_method_an_interface_inherits_types_its_result() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface BaseProvider {\n  createQueue(name: string): QueueClient\n}\n\
+                 export interface QueueProvider extends BaseProvider {}\n";
+    let main = "import type { QueueProvider } from '@acme/q'\n\
+                export async function main(provider: QueueProvider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
 /// A type imported under another name is named by its export, as the package declares it: the
 /// seam still types the client, and its repeatable add is a schedule (Rule 1.20, 6.18).
 #[test]

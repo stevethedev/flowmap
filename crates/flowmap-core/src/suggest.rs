@@ -394,6 +394,9 @@ pub(crate) struct Schedules<'w, 'a> {
     /// The parameters last read, for the function body that follows them: they hide a client of
     /// their name made around it.
     params: Vec<String>,
+    /// The names the functions being read bind, parameters and locals: they hide an import of
+    /// their name (`main(Queue: Other)`), and are values a `module = "*"` sink may be called on.
+    bound: Vec<String>,
     pub(crate) out: Vec<(u32, String)>,
 }
 
@@ -426,11 +429,18 @@ impl<'w, 'a> Schedules<'w, 'a> {
     /// around it, which are back afterwards.
     fn in_params_scope(&mut self, read: impl FnOnce(&mut Self)) {
         let around = self.clients.clone();
+        let was = self.bound.len();
         for p in std::mem::take(&mut self.params) {
             self.clients.remove(&p);
+            self.bound.push(p);
         }
         read(self);
+        self.bound.truncate(was);
         self.clients = around;
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        self.bound.iter().any(|b| b == name)
     }
 
     pub(crate) fn of(ws: &'w Workspace<'a>, file: usize, program: &Program<'_>) -> Vec<(u32, String)> {
@@ -448,7 +458,17 @@ impl<'w, 'a> Schedules<'w, 'a> {
         if sinks.is_empty() {
             return Vec::new();
         }
-        let mut v = Self { ws, file, sinks, clients: BTreeMap::new(), named: Vec::new(), depth: 0, params: Vec::new(), out: Vec::new() };
+        let mut v = Self {
+            ws,
+            file,
+            sinks,
+            clients: BTreeMap::new(),
+            named: Vec::new(),
+            depth: 0,
+            params: Vec::new(),
+            bound: Vec::new(),
+            out: Vec::new(),
+        };
         v.visit_program(program);
         v.out
     }
@@ -457,20 +477,25 @@ impl<'w, 'a> Schedules<'w, 'a> {
     fn made_for(&self, e: &Expression<'_>) -> Option<Client> {
         let (args, made_by, class) = match e.without_parentheses() {
             Expression::AwaitExpression(a) => return self.made_for(&a.argument),
-            // `new X(…)` of a class the file does not import is no queue client.
+            // `new X(…)` of a class the file neither imports nor declares is no queue client; a
+            // workspace class the file declares or imports is one by its interfaces.
             Expression::NewExpression(n) => {
                 let class = match n.callee.without_parentheses() {
-                    Expression::Identifier(id) => self.ws.resolve_class(self.file, id.name.as_str()),
+                    Expression::Identifier(id) if !self.is_bound(id.name.as_str()) => self.ws.resolve_class(self.file, id.name.as_str()),
                     _ => None,
                 };
-                (&n.arguments, Some(self.class_of(&n.callee)?), class)
+                let made_by = self.class_of(&n.callee);
+                if made_by.is_none() && class.is_none() {
+                    return None;
+                }
+                (&n.arguments, made_by, class)
             }
             Expression::CallExpression(c) => (&c.arguments, None, None),
             _ => return None,
         };
         let queue = args.first().and_then(|a| a.as_expression()).and_then(|e| self.queue_of(e));
         // A client a call made is known only by the name it was made for.
-        if queue.is_none() && made_by.is_none() {
+        if queue.is_none() && made_by.is_none() && class.is_none() {
             return None;
         }
         Some(Client { queue, made_by, class })
@@ -490,15 +515,18 @@ impl<'w, 'a> Schedules<'w, 'a> {
     }
 
     /// The module and exported name of an imported class: `Queue` from `bullmq`, or `bull.Queue`.
+    /// A parameter or local of the import's name hides it.
     fn class_of(&self, callee: &Expression<'_>) -> Option<(String, String)> {
         let imports = &self.ws.files.at(self.file).imports;
         match callee.without_parentheses() {
+            Expression::Identifier(id) if self.is_bound(id.name.as_str()) => None,
             // A whole module's import is named by its local name, as the walk names it (`Run::outside_class`).
             Expression::Identifier(id) => imports.get(id.name.as_str()).map(|i| {
                 let name = if i.name == "default" || i.name == "*" { id.name.to_string() } else { i.name.clone() };
                 (i.module.clone(), name)
             }),
             Expression::StaticMemberExpression(m) => match &m.object {
+                Expression::Identifier(o) if self.is_bound(o.name.as_str()) => None,
                 Expression::Identifier(o) => imports
                     .get(o.name.as_str())
                     .filter(|i| i.name == "*" || i.name == "default")
@@ -512,10 +540,10 @@ impl<'w, 'a> Schedules<'w, 'a> {
     /// Whether a client may be the receiver of `s`: made by the sink's class of its module, or by
     /// a workspace class that implements it, or by a call, whose type a lookup cannot know.
     fn client_fits(&self, c: &Client, s: &ScheduleSink<'_>) -> bool {
-        let Some((module, class)) = &c.made_by else {
+        if c.made_by.is_none() && c.class.is_none() {
             return true;
-        };
-        (crate::catalog::module_is(s.module, module) && names(s.class, class))
+        }
+        c.made_by.as_ref().is_some_and(|(module, class)| crate::catalog::module_is(s.module, module) && names(s.class, class))
             || c.class.as_ref().is_some_and(|(cf, cls)| {
                 self.ws.implemented(*cf, cls).iter().any(|(m, t)| names(s.class, t) && crate::catalog::module_is(s.module, m))
             })
@@ -695,6 +723,10 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         {
             self.clients.insert(id.name.to_string(), c);
         }
+        // A local is bound until its function's body is read (`in_params_scope`).
+        if self.depth > 0 {
+            self.bound.extend(it.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
+        }
         let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
             (
                 BindingPattern::BindingIdentifier(id),
@@ -767,6 +799,27 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                         Some(t) => it.arguments.get(t).and_then(|a| a.as_expression()).and_then(|e| self.queue_of(e)),
                         None => c.queue.clone(),
                     }
+                })
+            });
+            // `context.dispatch("digest", job, { repeat })` on a value the function was handed or
+            // binds: a sink the catalog names by its method alone names its queue by an argument,
+            // as the walk finds it (`flow::Run::sink`, Rule 6.14).
+            let queue = queue.or_else(|| {
+                let mut root = &m.object;
+                while let Expression::StaticMemberExpression(inner) = root {
+                    root = &inner.object;
+                }
+                let Expression::Identifier(id) = root.without_parentheses() else {
+                    return None;
+                };
+                if !self.is_bound(id.name.as_str()) {
+                    return None;
+                }
+                self.sinks.iter().find_map(|s| {
+                    let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
+                    let fits =
+                        s.module == "*" && s.class.is_empty() && s.method == method && arg(s.repeat_arg).is_some_and(|e| self.repeats(e));
+                    fits.then(|| arg(s.target_arg?).and_then(|e| self.queue_of(e))).flatten()
                 })
             });
             if let Some(q) = queue.filter(|_| self.runs(it.span.start)) {
@@ -946,7 +999,7 @@ impl<'a> Visit<'a> for Bound {
 }
 
 /// The written types of a function's parameters (`jobs: Jobs`).
-fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
+pub(crate) fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
     params
         .items
         .iter()
@@ -1724,6 +1777,79 @@ mod tests {
         let touches = m.touches();
         let to: Vec<Option<&str>> = touches.iter().filter(|t| !t.from_actor).map(|t| t.target.as_deref()).collect();
         assert_eq!(to, [Some("digest")]);
+    }
+
+    /// The health of `site` as `entry`'s Scheduler use case, and the queues its analysis sends to.
+    fn schedule_runs(files: &[(&str, &str)], catalog: &str, entry: &str, site: &str) -> (Option<String>, Vec<Option<String>>) {
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
+        let e = crate::Entry { entry: entry.into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+        let h = crate::check::check_sources(&sources, &[("case".to_owned(), e.clone())], &catalog);
+        let opts = crate::Options { catalog, ..crate::Options::new(crate::Tier::One, crate::Level::Function) };
+        let to = crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).map_or_else(
+            |err| vec![Some(format!("{err}"))],
+            |m| m.touches().iter().filter(|t| !t.from_actor).map(|t| t.target.clone()).collect(),
+        );
+        (h[0].problem.clone(), to)
+    }
+
+    /// An adapter declared in the same file, implementing the catalog's interface, is a queue
+    /// client as the walk finds it (`interface_sink`): its repeatable add is a schedule.
+    #[test]
+    fn a_same_file_adapter_makes_a_schedule() {
+        let catalog =
+            "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n";
+        let main = "import type { QueueClient } from \"@acme/queue\";\n\
+                    class LocalQueueClient implements QueueClient {\n  constructor(readonly name: string) {}\n  \
+                    add(job: string, data: object, options: object): void {}\n}\n\
+                    export function main() {\n  const q = new LocalQueueClient(\"digest\");\n  q.add(\"x\", {}, { repeat: 1 });\n}\n";
+        let package = "{ \"name\": \"@acme/queue\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(job: string, data: object, options: object): void;\n}\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", index)];
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+    }
+
+    /// A parameter or local hides an imported class of its name, and a namespace import's root:
+    /// `new Queue("mail")` there is not the `bullmq` one, as the walk reads it.
+    #[test]
+    fn a_parameter_hides_an_imported_client_class() {
+        let given = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport * as bull from \"bullmq\";\ninterface Other {{ new (n: string): any }}\n{body}\n"
+            )
+        };
+        for body in [
+            "export function main(Queue: Other) {\n  const q = new Queue(\"mail\");\n  q.add(\"x\", {}, { repeat: { every: 1 } });\n}",
+            "export function main(bull: { Queue: Other }) {\n  const q = new bull.Queue(\"mail\");\n  q.add(\"x\", {}, { repeat: { every: 1 } });\n}",
+            "export function main(make: () => Other) {\n  const Queue = make();\n  const q = new Queue(\"mail\");\n  \
+             q.add(\"x\", {}, { repeat: { every: 1 } });\n}",
+        ] {
+            let text = given(body);
+            assert!(schedules(&[("main.ts", &text)], "").is_empty(), "{text}");
+        }
+        let around = given("export function main() {\n  const q = new Queue(\"mail\");\n  q.add(\"x\", {}, { repeat: { every: 1 } });\n}");
+        assert_eq!(schedules(&[("main.ts", &around)], ""), ["mail schedule | main.ts:mail:schedule"]);
+    }
+
+    /// A `module = "*"` sink that names its queue by an argument is a schedule on any value the
+    /// function was handed or binds, as the walk finds it (Rule 6.14): no client made for a queue.
+    #[test]
+    fn a_wildcard_sink_with_a_target_argument_schedules_on_a_parameter() {
+        let catalog = "[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        let main = "export function main(context: { dispatch(q: string, job: object, o: object): void }) {\n  \
+                    context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&[("main.ts", main)], catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+        // A global's or an import's dispatch is no value the code was handed.
+        let global = "import { context } from \"./ctx\";\nexport function main() {\n  context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
+        let ctx = "export const context = { dispatch(q: string, job: object, o: object) {} };\n";
+        assert!(schedules(&[("main.ts", global), ("ctx.ts", ctx)], catalog).is_empty());
     }
 
     /// A sink's class and method match with `*` as the walk's catalog lookup does: `Jobs.*` and

@@ -234,10 +234,11 @@ struct Visitor<'t, 'n, 'a> {
     text: &'t str,
     spans: Vec<(u32, u32, &'t str)>,
     names: &'t Names<'n, 'a>,
-    /// Parameter names of the functions around, which hide a function of that name.
-    shadowed: Vec<String>,
+    /// Parameter names of the functions around, which hide a function of that name, each with
+    /// its written type (`jobs: Jobs`), which names a call on it as discovery names it.
+    shadowed: Vec<(String, Option<String>)>,
     /// The parameters last read, for the function body that follows them.
-    params: Vec<String>,
+    params: Vec<(String, Option<String>)>,
     /// How many functions made by name, and not indexed, are around: `function later() {…}` in `main`.
     nested: usize,
     /// The spans of the call entry points' arguments around other than their handlers: the walk
@@ -253,9 +254,11 @@ impl Visitor<'_, '_, '_> {
         let file = ws.files.at(self.names.file);
         let class = self.inside(it.span.start);
         let class = class.as_deref().and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
-        let is_local = |root: &str| self.shadowed.iter().any(|s| s == root);
+        let is_local = |root: &str| self.shadowed.iter().any(|(s, _)| s == root);
+        // The innermost parameter of that name types it; one with no written type hides an outer one's.
+        let type_of = |root: &str| self.shadowed.iter().rev().find(|(s, _)| s == root).and_then(|(_, t)| t.clone());
         let (crate::catalog::EntryPoint::Call { handler, .. }, _) =
-            crate::suggest::entry_point_of(ws, file, class, is_local, |_| None, &it.callee)?
+            crate::suggest::entry_point_of(ws, file, class, is_local, type_of, &it.callee)?
         else {
             return None;
         };
@@ -279,7 +282,7 @@ impl Visitor<'_, '_, '_> {
     /// through calls too (`actions.get().remove`), as discovery reads it (`suggest::callee_path`).
     fn root_shadowed(&self, e: &Expression<'_>) -> bool {
         match e.without_parentheses() {
-            Expression::Identifier(id) => self.shadowed.iter().any(|s| s == id.name.as_str()),
+            Expression::Identifier(id) => self.shadowed.iter().any(|(s, _)| s == id.name.as_str()),
             Expression::StaticMemberExpression(m) => self.root_shadowed(&m.object),
             Expression::CallExpression(c) => self.root_shadowed(&c.callee),
             _ => false,
@@ -409,7 +412,8 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     // names inside it: every function, arrow or method, declared, exported or not.
     fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
         walk::walk_formal_parameters(self, it);
-        self.params = crate::suggest::params_of(it);
+        let types = crate::suggest::param_types(it);
+        self.params = crate::suggest::params_of(it).into_iter().map(|n| (n.clone(), types.get(&n).cloned())).collect();
     }
 
     // A type names parameters too, as in a return type read after the function's own
@@ -457,7 +461,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             // `onClick={(save)}` is `save`, as discovery and the walk read it.
             let handed = match c.expression.as_expression().map(Expression::without_parentheses) {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
-                Some(Expression::Identifier(id)) if self.shadowed.iter().any(|s| s == id.name.as_str()) => None,
+                Some(Expression::Identifier(id)) if self.shadowed.iter().any(|(s, _)| s == id.name.as_str()) => None,
                 Some(Expression::Identifier(id)) => Some(Some(id.name.to_string())),
                 // `handlers.remove` is named `remove`, as the walk names it; read from a parameter
                 // (`actions.remove` of a prop), it is the renderer's, as discovery reads it.
@@ -570,7 +574,9 @@ impl Lookup<'_, '_> {
         h
     }
 
-    /// The same function in another file; a key site goes with it when that file has the key.
+    /// The same function in another file; a key site goes with it when that file has the key. A
+    /// site that does not carry (a line, or a key that file does not hand) gives that function's
+    /// own sites there, as `renamed_method` does: never the function without one.
     fn same_name(&self, rel: &str, name: &str, site: Option<&str>, event: Option<&str>) -> Vec<Candidate> {
         let key = site.and_then(|s| s.split_once(':')).map(|(_, k)| k).filter(|k| k.parse::<usize>().is_err());
         let mut out: Vec<Candidate> = self
@@ -578,13 +584,17 @@ impl Lookup<'_, '_> {
             .files
             .iter()
             .zip(self.places)
-            .filter(|(f, _)| f.rel != rel && f.fns.contains_key(name))
-            .map(|(f, p)| Candidate {
-                entry: format!("{}#{name}", f.rel),
-                site: key
+            .enumerate()
+            .filter(|(_, (f, _))| f.rel != rel && f.fns.contains_key(name))
+            .flat_map(|(i, (f, p))| {
+                let entry = format!("{}#{name}", f.rel);
+                let carried = key
                     .filter(|k| (event.is_none() && p.keys.contains_key(*k) && !p.unordered(k)) || p.jsx_in(name, k, event))
-                    .map(|k| format!("{}:{k}", f.rel)),
-                why: format!("{name} is in {}", f.rel),
+                    .map(|k| format!("{}:{k}", f.rel));
+                match (site, carried) {
+                    (Some(_), None) => event.map_or_else(|| self.made_in(i, &f.rel, name, &entry), |ev| self.props_in(i, name, ev, &entry)),
+                    (_, site) => vec![Candidate { entry, site, why: format!("{name} is in {}", f.rel) }],
+                }
             })
             .collect();
         out.sort();
@@ -916,6 +926,24 @@ mod tests {
         assert!(inner.problem.is_some(), "{inner:?}");
     }
 
+    /// A call entry point on a typed parameter (`jobs: Jobs`) is named by its type, as discovery and
+    /// the walk name it: only its handler is a site.
+    #[test]
+    fn an_entry_point_on_a_typed_parameter_runs_only_its_handler() {
+        let catalog = Catalog::builtin().with(
+            Catalog::parse(
+                "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.registerAfter\"\nhandler = 2\nactor = \"Queue\"\n",
+            )
+            .unwrap(),
+        );
+        let text = "import type { Jobs } from \"@acme/jobs\";\nexport function main(jobs: Jobs): void {\n  jobs.registerAfter(\n    \
+                    \"daily\",\n    () => 1,\n    () => 2,\n  );\n}\n";
+        let before = health_with(&[("jobs.ts", text)], &catalog, "jobs.ts#main", "jobs.ts:5", None);
+        assert_eq!(before.problem, Some("no function is made at jobs.ts:5".into()), "{before:?}");
+        let job = health_with(&[("jobs.ts", text)], &catalog, "jobs.ts#main", "jobs.ts:6", None);
+        assert_eq!((job.problem.as_deref(), job.key_site.as_deref()), (None, Some("jobs.ts:daily")), "{job:?}");
+    }
+
     /// A JSX handler read from a parameter or prop, as a member too (`actions.remove`), is the
     /// renderer's: the walk finds nothing, whatever the component makes under that name.
     #[test]
@@ -948,6 +976,20 @@ mod tests {
         assert_eq!(sites(&h), [("Menu.tsx#Menu", Some("Menu.tsx:save"))], "{h:?}");
         let h = health_of(&files, "Toolbar.tsx#Toolbar", "Toolbar.tsx:save", Some("MouseDown"));
         assert!(h.candidates.is_empty(), "{h:?}");
+    }
+
+    /// A function moved to another file with a site that does not carry: its own sites there are
+    /// offered (props for an event, else the functions it makes), never the function without one.
+    #[test]
+    fn a_moved_function_is_offered_its_own_sites() {
+        let toolbar = "export function Toolbar() {\n  const save = () => 1;\n  return <button onClick={save}>x</button>;\n}\n";
+        let h = health_of(&[("ui/Toolbar.tsx", toolbar)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:3", Some("Click"));
+        assert_eq!(sites(&h), [("ui/Toolbar.tsx#Toolbar", Some("ui/Toolbar.tsx:save"))], "{h:?}");
+        let jobs = "import * as q from \"bullish\";\nexport function main(): void {\n  q.later((job: string) => job);\n}\n";
+        let h = health(&[("jobs/main.ts", jobs)], "main.ts#main", "main.ts:9");
+        assert_eq!(sites(&h), [("jobs/main.ts#main", Some("jobs/main.ts:3"))], "{h:?}");
+        let h = health(&[("jobs/main.ts", jobs)], "main.ts#main", "main.ts:gone");
+        assert_eq!(sites(&h), [("jobs/main.ts#main", Some("jobs/main.ts:3"))], "{h:?}");
     }
 
     /// A method renamed while its site stayed: the site goes with the class's one method when it

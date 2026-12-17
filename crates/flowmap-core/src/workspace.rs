@@ -6,8 +6,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern, CallExpression, Class,
     ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameters, Function, ImportDeclarationSpecifier,
-    MethodDefinitionKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement, TSInterfaceBody, TSType, TSTypeAnnotation,
-    TSTypeName, VariableDeclaration, VariableDeclarationKind,
+    MethodDefinitionKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement, TSInterfaceDeclaration, TSType,
+    TSTypeAnnotation, TSTypeName, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -291,7 +291,8 @@ pub(crate) struct File<'a> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TypeDef<'a> {
     Alias(&'a TSType<'a>),
-    Interface(&'a TSInterfaceBody<'a>),
+    /// An interface, with what it extends: its members include those it inherits.
+    Interface(&'a TSInterfaceDeclaration<'a>),
 }
 
 impl File<'_> {
@@ -595,12 +596,16 @@ impl<'a> Workspace<'a> {
     }
 
     /// The type a field of class or interface `ty` (declared in `file`) is written with, where
-    /// that type is declared.
+    /// that type is declared; an interface's inherited fields too.
     fn field_type(&self, file: usize, ty: &str, field: &str) -> Option<(usize, String)> {
+        self.inherited(file, ty, &|f, t| self.own_field_type(f, t, field))
+    }
+
+    fn own_field_type(&self, file: usize, ty: &str, field: &str) -> Option<(usize, String)> {
         let f = self.files.at(file);
         let written = match (f.classes.get(ty), f.types.get(ty)) {
             (Some(c), _) => c.field_types.get(field).cloned(),
-            (None, Some(TypeDef::Interface(body))) => body.body.iter().find_map(|m| match m {
+            (None, Some(TypeDef::Interface(i))) => i.body.body.iter().find_map(|m| match m {
                 oxc_ast::ast::TSSignature::TSPropertySignature(p) if key_name(&p.key).as_deref() == Some(field) => {
                     match &p.type_annotation.as_ref()?.type_annotation {
                         TSType::TSTypeReference(r) => match &r.type_name {
@@ -632,13 +637,41 @@ impl<'a> Workspace<'a> {
         (tf.types.contains_key(&local) || tf.classes.contains_key(&local)).then_some((t, local))
     }
 
+    /// What `find` finds in interface `ty` of `file`, else in the interfaces it extends, nearest
+    /// first, each where it is declared; interfaces that extend each other end it.
+    fn inherited<T>(&self, file: usize, ty: &str, find: &dyn Fn(usize, &str) -> Option<T>) -> Option<T> {
+        let mut todo = vec![(file, ty.to_owned())];
+        let mut seen = HashSet::new();
+        while let Some((f, t)) = todo.pop() {
+            if seen.len() >= 16 || !seen.insert((f, t.clone())) {
+                continue;
+            }
+            if let Some(found) = find(f, &t) {
+                return Some(found);
+            }
+            if let Some(TypeDef::Interface(i)) = self.files.at(f).types.get(&t) {
+                // Reversed, so the first one written is looked in first.
+                todo.extend(i.extends.iter().rev().filter_map(|h| match &h.type_name {
+                    TSTypeName::IdentifierReference(id) => self.type_at(f, id.name.as_str()),
+                    _ => None,
+                }));
+            }
+        }
+        None
+    }
+
     /// Whether interface `ty` in `file` declares `method` (a method signature, or a property
-    /// whose type is a function), and then where its return type is declared.
+    /// whose type is a function), itself or through what it extends, and then where its return
+    /// type is declared.
     fn interface_method(&self, file: usize, ty: &str, method: &str) -> Option<Seam> {
-        let Some(TypeDef::Interface(body)) = self.files.at(file).types.get(ty) else {
+        self.inherited(file, ty, &|f, t| self.own_interface_method(f, t, method))
+    }
+
+    fn own_interface_method(&self, file: usize, ty: &str, method: &str) -> Option<Seam> {
+        let Some(TypeDef::Interface(i)) = self.files.at(file).types.get(ty) else {
             return None;
         };
-        body.body.iter().find_map(|m| {
+        i.body.body.iter().find_map(|m| {
             let returns = match m {
                 oxc_ast::ast::TSSignature::TSMethodSignature(s) if key_name(&s.key).as_deref() == Some(method) => {
                     s.return_type.as_ref().map(|r| &r.type_annotation)
@@ -849,7 +882,7 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
             file.types.insert(t.id.name.to_string(), TypeDef::Alias(&t.type_annotation));
         }
         Statement::TSInterfaceDeclaration(i) => {
-            file.types.insert(i.id.name.to_string(), TypeDef::Interface(&i.body));
+            file.types.insert(i.id.name.to_string(), TypeDef::Interface(i));
         }
         Statement::ExpressionStatement(e) => {
             if let Expression::AssignmentExpression(a) = &e.expression {
@@ -1004,7 +1037,7 @@ fn index_declaration<'a>(file: &mut File<'a>, decl: &'a Declaration<'a>) {
             file.types.insert(t.id.name.to_string(), TypeDef::Alias(&t.type_annotation));
         }
         Declaration::TSInterfaceDeclaration(i) => {
-            file.types.insert(i.id.name.to_string(), TypeDef::Interface(&i.body));
+            file.types.insert(i.id.name.to_string(), TypeDef::Interface(i));
         }
         Declaration::FunctionDeclaration(f) => index_function(file, f),
         Declaration::VariableDeclaration(v) => index_variables(file, v),
