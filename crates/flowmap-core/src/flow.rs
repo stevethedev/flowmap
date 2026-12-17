@@ -475,6 +475,18 @@ impl Clone for TsgoSlot<'_> {
     }
 }
 
+/// A catalog entry applied at byte `start` of file `file`: named by its line once the walk is done
+/// (`finish`), so a file with many covered calls is not read again for each.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HitAt {
+    file: usize,
+    start: u32,
+    kind: &'static str,
+    module: String,
+    function: String,
+    box_id: String,
+}
+
 #[derive(Clone)]
 struct Run<'w, 'a> {
     ws: &'w Workspace<'a>,
@@ -488,7 +500,7 @@ struct Run<'w, 'a> {
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
-    hits: BTreeSet<crate::catalog::Hit>,
+    hits: BTreeSet<HitAt>,
     data: Arena<Datum>,
     intern: HashMap<Origin, D>,
     closures: Arena<Closure<'a>>,
@@ -905,6 +917,15 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
     }
     // Where each file's lines start, found once: a big file has thousands of places to name.
     let mut newlines: HashMap<usize, Vec<usize>> = HashMap::new();
+    let hits: BTreeSet<crate::catalog::Hit> = std::mem::take(&mut r.hits)
+        .into_iter()
+        .map(|h| {
+            let f = ws.files.at(h.file);
+            let nl = newlines.entry(h.file).or_insert_with(|| f.text.match_indices('\n').map(|(i, _)| i).collect());
+            let site = format!("{}:{}", f.rel, nl.partition_point(|i| *i < h.start as usize) + 1);
+            crate::catalog::Hit { site, kind: h.kind.to_owned(), module: h.module, function: h.function, box_id: h.box_id }
+        })
+        .collect();
     let mut line_at = |file: usize, start: u32| {
         let f = ws.files.at(file);
         // Some sites are synthetic (past the end of the text): they have no line.
@@ -956,7 +977,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         called: r.called,
         gaps: r.gaps,
         unknown: r.unknown.into_values().collect(),
-        hits: r.hits.into_iter().collect(),
+        hits: hits.into_iter().collect(),
         data: r.data,
         exchanges: r.exchanges,
         actors: r.actors,
@@ -2900,11 +2921,11 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Notes that the catalog entry `kind` `module` `function` was applied at `start`.
-    fn hit(&mut self, frame: &Frame, kind: &str, module: &str, function: &str, start: u32) {
-        let site = self.line_of(frame.file, start);
-        self.hits.insert(crate::catalog::Hit {
-            site,
-            kind: kind.to_owned(),
+    fn hit(&mut self, frame: &Frame, kind: &'static str, module: &str, function: &str, start: u32) {
+        self.hits.insert(HitAt {
+            file: frame.file,
+            start,
+            kind,
             module: module.to_owned(),
             function: function.to_owned(),
             box_id: frame.box_id.clone(),
