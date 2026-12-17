@@ -119,6 +119,7 @@ export function useTrying(
 
   const toggle = useCallback(
     async (id: string, opening: boolean): Promise<void> => {
+      // The rendered try, not `held`: its open boxes come with the same render.
       const { open: o, tried: t } = latest.current;
       // Nothing tried, Back on its way, or a newer try coming: no box opens in the try.
       if (t === null || lastStop.current > lastStart.current || starting.current !== null) return;
