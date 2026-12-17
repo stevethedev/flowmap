@@ -28,7 +28,7 @@ import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
 import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./model/cases";
-import { claim, claimSystem, peek } from "./model/drawing";
+import { claim, claimSystem, peek, sameScreen } from "./model/drawing";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -336,7 +336,9 @@ function Workspace(): React.JSX.Element {
       }
       setStale(null);
       const n = ++redraws.current;
-      const current = (): boolean => n === redraws.current;
+      // A newer save, a use case or project picked meanwhile, or a draw that took the canvas wins: this
+      // redraw must not land over it (and save its boxes to the other use case).
+      const current = sameScreen(drawing, shown, () => n === redraws.current);
       // Nothing is saved until the use case's own diagram is back (as while a use case is analyzed).
       setRedrawing(true);
       const d = dropPreview.current();
@@ -368,7 +370,8 @@ function Workspace(): React.JSX.Element {
         }
         fail(e);
       } finally {
-        if (current()) setRedrawing(false);
+        // The newest redraw lets saving go even when navigation overtook it.
+        if (n === redraws.current) setRedrawing(false);
       }
     };
     const off = backend.onUpdated((u) => {
@@ -499,30 +502,39 @@ function Workspace(): React.JSX.Element {
         setTrace(null);
         return;
       }
+      // A try, use case or project drawn meanwhile is not the analysis this path was traced in.
+      const drawn = peek(drawing);
       try {
-        setTrace({ datum: d, path: await backend.datumPath(open, d) });
+        const path = await backend.datumPath(open, d);
+        if (!drawn() || tryOwns()) return;
+        setTrace({ datum: d, path });
       } catch (e) {
         fail(e);
       }
     },
-    [open, trace, inSystem, fail],
+    [open, trace, inSystem, fail, tryOwns],
   );
 
   const rename = useCallback(
     async (datum: string, name: string) => {
       // A preview is not the analysis: a rename would redraw the real diagram under it.
       if (teach.previewing) return "Go back from the preview to rename.";
+      // Nor is a tried suggestion: the rename would draw the saved use case over it.
+      if (trying.tried !== null || tryOwns()) return "Go back from the try to rename.";
       try {
         const r = await backend.rename(open, datum, name);
-        await show(r.shown.view, r.shown.open, undefined, true);
+        // A try started meanwhile took the canvas: the renamed use case waits for Back.
+        const ours = (): boolean => !tryOwns();
+        await show(r.shown.view, r.shown.open, undefined, true, ours);
         const label = r.label ?? datum;
-        setTrace({ datum: label, path: await backend.datumPath(r.shown.open, label) });
+        const path = await backend.datumPath(r.shown.open, label);
+        if (ours()) setTrace({ datum: label, path });
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [open, show, teach.previewing],
+    [open, show, teach.previewing, trying.tried, tryOwns],
   );
 
   const boxOf = useMemo(() => new Map((view?.boxes ?? []).map((b) => [b.id, b])), [view]);
@@ -569,7 +581,8 @@ function Workspace(): React.JSX.Element {
   const marks = marksUnknown({ previewing: teach.previewing, tried: trying.tried });
   const ui: Ui = useMemo(() => {
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
-    const onScreen = shownTrace(trace, teach.previewing);
+    // A try covers the analysis too: a trace from it does not show over the try.
+    const onScreen = shownTrace(trace, teach.previewing || trying.tried !== null);
     return {
       ...boxFacts(view),
       trace: onScreen,
