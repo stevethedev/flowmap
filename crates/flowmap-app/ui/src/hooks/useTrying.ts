@@ -8,6 +8,9 @@ export interface TryApi {
   readonly stopTrying: () => Promise<null>;
 }
 
+/** What a drop gives back for the redraw: the boxes open and the selection from before the try. */
+export type Dropped = { readonly open: readonly string[]; readonly sel: Selection } | null;
+
 export interface Trying {
   /** The suggestion on the canvas, by id, while one is tried. */
   readonly tried: string | null;
@@ -21,9 +24,9 @@ export interface Trying {
   readonly back: () => Promise<boolean>;
   /**
    * Lets the try go without redrawing: something else has taken the canvas. Null when nothing was
-   * tried, else the boxes open before the try (none when nothing was shown), for the redraw.
+   * tried, else the boxes open and the selection before the try (none when nothing was shown), for the redraw.
    */
-  readonly drop: () => readonly string[] | null;
+  readonly drop: () => Dropped;
   /**
    * Whether a try holds the canvas: from the moment it starts (before `tried` is set) until Back or
    * a drop. The saved use case's boxes do not open meanwhile, and its layouts in flight are dropped.
@@ -179,7 +182,7 @@ export function useTrying(
     [api, show, stop],
   );
 
-  const drop = useCallback((): readonly string[] | null => {
+  const drop = useCallback((): Dropped => {
     const n = ++seq.current;
     lastStop.current = n;
     const kept = before.current;
@@ -189,7 +192,7 @@ export function useTrying(
     held.current = false;
     setTried(null);
     void stop().catch(() => null);
-    return kept?.open ?? [];
+    return { open: kept?.open ?? [], sel: kept?.sel ?? null };
   }, [stop]);
 
   const owns = useCallback((): boolean => starting.current !== null || held.current, []);

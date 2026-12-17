@@ -274,7 +274,11 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
 fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
-    let catalog = lock(&state.project).as_ref().map_or_else(flowmap_core::catalog::Catalog::builtin, |p| p.catalog.clone());
+    let held = lock(&state.project).as_ref().map(|p| p.catalog.clone());
+    let catalog = match held {
+        Some(c) => c,
+        None => project::catalog_of(&root).map_err(|e| e.to_string())?,
+    };
     let name = root.file_name().map_or_else(|| "project".to_owned(), |n| n.to_string_lossy().into_owned());
     Ok(Job {
         src: root,

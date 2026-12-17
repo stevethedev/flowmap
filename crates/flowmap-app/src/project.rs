@@ -370,6 +370,15 @@ pub(crate) fn is_config(root: &Path, path: &Path) -> bool {
     path.parent() == Some(root.join(".flowmap").as_path()) && path.extension().is_some_and(|e| e == "toml")
 }
 
+/// The catalog a folder at `root` reads: the built-ins and its own `catalog.toml`, if it has one.
+/// A folder with a catalog and no use cases yet has no `Project`, and still reads its catalog.
+pub(crate) fn catalog_of(root: &Path) -> Result<Catalog, ProjectError> {
+    Ok(match read_config(&root.join(CATALOG))? {
+        Some(t) => Catalog::builtin().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
+        None => Catalog::builtin(),
+    })
+}
+
 impl Project {
     /// Whether `other`, the same project read again, has the same use cases, catalog and names.
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
@@ -395,10 +404,7 @@ impl Project {
         }
         let cases: BTreeMap<String, UseCase> =
             toml::Value::Table(table).try_into().map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
-        let catalog = match read_config(&root.join(CATALOG))? {
-            Some(t) => Catalog::builtin().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
-            None => Catalog::builtin(),
-        };
+        let catalog = catalog_of(&root)?;
         let names = match read_config(&root.join(NAMES))? {
             Some(t) => read_names(&t)?,
             None => BTreeMap::new(),
@@ -676,6 +682,23 @@ mod tests {
         assert_eq!((rows[0].module.as_str(), rows[0].function.as_str()), ("", ""));
         remove_catalog_entry(&dir, "mutator", 0, &rows[0].text).unwrap();
         assert!(catalog_rows(&dir).unwrap().is_empty());
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_catalog_is_read_in_a_folder_with_no_use_cases_yet() {
+        let (dir, _) = project("");
+        std::fs::remove_file(dir.join(CONFIG)).unwrap();
+        assert!(matches!(Project::open(&dir), Err(ProjectError::NoConfig)));
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let catalog = catalog_of(&dir).unwrap();
+        assert!(catalog.ignored("clsx", "default"));
+        assert!(catalog.handler("fastify", "FastifyInstance.get").is_some());
+        std::fs::write(dir.join(CATALOG), "[[sink]]\nmodule = \"mailer\"\nfunction = \"send\"\n").unwrap();
+        let Err(ProjectError::Config(why)) = catalog_of(&dir) else { panic!("a catalog that does not parse is an error") };
+        assert!(why.starts_with(".flowmap/catalog.toml: "), "{why}");
+        std::fs::remove_file(dir.join(CATALOG)).unwrap();
+        assert_eq!(catalog_of(&dir).unwrap(), Catalog::builtin());
         drop(std::fs::remove_dir_all(dir));
     }
 
