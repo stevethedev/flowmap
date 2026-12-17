@@ -8,6 +8,9 @@
 //!   flowmap suggest <src-dir>      print use cases found in the code, as use-cases.toml tables
 //!   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>]
 //!                                  print the system view: each use case's exchanges with actors
+//!   flowmap unknown <src-dir> --entry <entry.json>... [--catalog <catalog.toml>]
+//!                                  print calls out of the workspace no catalog entry covers,
+//!                                  with the keys an entry could take and how many calls each matches
 //!   flowmap commits <src-dir>      list the commits before the one checked out
 //!   flowmap compare <src-dir> --entry <entry.json> --rev <commit> [--catalog <catalog.toml>]
 //!                  [--open <box-id>]... [--reveal <box-id>]... [--json]
@@ -29,6 +32,7 @@ const USAGE: &str = "usage:
                   [--search <query>]
   flowmap suggest <src-dir>
   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>] [--tier 1|2]
+  flowmap unknown <src-dir> --entry <entry.json>... [--catalog <catalog.toml>]
   flowmap commits <src-dir>
   flowmap compare <src-dir> --entry <entry.json> --rev <commit> [--catalog <catalog.toml>]
                   [--open <box-id>]... [--reveal <box-id>]... [--json]
@@ -116,41 +120,23 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        "system" => {
-            let mut src = None;
-            let mut entries = Vec::new();
-            let mut catalog = Catalog::builtin();
-            let mut tier = Tier::One;
-            let mut it = rest.iter();
-            while let Some(a) = it.next() {
-                match a.as_str() {
-                    "--entry" => entries.push(PathBuf::from(it.next().ok_or("--entry needs a path")?)),
-                    "--catalog" => {
-                        let path = it.next().ok_or("--catalog needs a path")?;
-                        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-                        catalog = catalog.with(Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?);
-                    }
-                    "--tier" => {
-                        tier = match it.next().map(String::as_str) {
-                            Some("1") => Tier::One,
-                            Some("2") => Tier::Two,
-                            _ => return Err("--tier takes 1 or 2".into()),
-                        }
-                    }
-                    _ if src.is_none() && !a.starts_with('-') => src = Some(PathBuf::from(a)),
-                    _ => return Err(format!("unexpected argument `{a}`\n{USAGE}")),
+        "unknown" => {
+            let models = use_cases(rest)?;
+            let models: Vec<&flowmap_core::flow::Model> = models.iter().map(|(_, m)| m).collect();
+            for g in flowmap_core::unknown::group(&models) {
+                let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+                println!("{} {}  ({}, {})", g.key.module, g.key.function, plural(g.use_cases, "use case"), plural(g.sites.len(), "site"));
+                for site in &g.sites {
+                    println!("  {site}");
                 }
+                let keys: Vec<String> = g.keys.iter().map(|(k, n)| format!("{} {n}", k.function)).collect();
+                println!("  keys: {}", keys.join(" · "));
             }
-            let src = src.ok_or(USAGE)?;
-            let opts = Options { catalog, ..Options::new(tier, Level::Function) };
-            let loaded: Vec<(Entry, flowmap_core::flow::Names)> = entries
-                .iter()
-                .map(|p| Entry::load(p).map(|e| (e, flowmap_core::flow::Names::default())).map_err(|e| e.to_string()))
-                .collect::<Result<_, _>>()?;
-            let models = flowmap_core::analyze_many(&src, &loaded, &opts.catalog).map_err(|e| e.to_string())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "system" => {
             let mut cases = Vec::new();
-            for (path, model) in entries.iter().zip(models) {
-                let model = model.map_err(|e| format!("{}: {e}", path.display()))?;
+            for (path, model) in use_cases(rest)? {
                 let id = path.file_stem().map_or_else(|| "case".into(), |s| s.to_string_lossy().into_owned());
                 cases.push(flowmap_core::system::Case { title: id.clone(), id, touches: model.touches() });
             }
@@ -279,4 +265,43 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
     }
+}
+
+/// `<src-dir> --entry <entry.json>... [--catalog <catalog.toml>] [--tier 1|2]`: each use case
+/// analyzed, with the path of its entry.
+fn use_cases(rest: &[String]) -> Result<Vec<(PathBuf, flowmap_core::flow::Model)>, String> {
+    let mut src = None;
+    let mut entries = Vec::new();
+    let mut catalog = Catalog::builtin();
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--entry" => entries.push(PathBuf::from(it.next().ok_or("--entry needs a path")?)),
+            "--catalog" => {
+                let path = it.next().ok_or("--catalog needs a path")?;
+                let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                catalog = catalog.with(Catalog::parse(&text).map_err(|e| format!("{path}: {e}"))?);
+            }
+            "--tier" => match it.next().map(String::as_str) {
+                Some("1" | "2") => {}
+                _ => return Err("--tier takes 1 or 2".into()),
+            },
+            _ if src.is_none() && !a.starts_with('-') => src = Some(PathBuf::from(a)),
+            _ => return Err(format!("unexpected argument `{a}`\n{USAGE}")),
+        }
+    }
+    let src = src.ok_or(USAGE)?;
+    let loaded: Vec<(Entry, flowmap_core::flow::Names)> = entries
+        .iter()
+        .map(|p| Entry::load(p).map(|e| (e, flowmap_core::flow::Names::default())).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let models = flowmap_core::analyze_many(&src, &loaded, &catalog).map_err(|e| e.to_string())?;
+    entries
+        .into_iter()
+        .zip(models)
+        .map(|(path, m)| match m {
+            Ok(m) => Ok((path, m)),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        })
+        .collect()
 }

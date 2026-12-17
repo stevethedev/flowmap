@@ -10,8 +10,9 @@
 use crate::store::{SavedView, Store};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Renamed, Res, Shown, SuggestedUseCase, editor, job, lock,
-    millis, opened, places, project, run_job, tsc, watch, write_atomic,
+    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Shown, Step,
+    SuggestedUseCase, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled, step,
+    store_compiler, tsc, watch, write_atomic,
 };
 use flowmap_core::flow::Model;
 use flowmap_core::tsgo::FileChanges;
@@ -28,10 +29,10 @@ use tauri_plugin_updater::UpdaterExt;
 /// The folder named on the command line (`flowmap-app <folder>`), else the project
 /// open last time, if any.
 #[tauri::command]
-pub(crate) fn startup(state: State<'_, App>) -> Option<Opened> {
+pub(crate) fn startup(app: AppHandle, state: State<'_, App>) -> Option<Opened> {
     let root =
         std::env::args_os().nth(1).map(PathBuf::from).or_else(|| state.with_store(Store::last_project).flatten().map(PathBuf::from))?;
-    Some(opened(&state, &root))
+    Some(open_watching(&app, &state, &root))
 }
 
 /// Asks for a folder with the native picker and reads its use cases.
@@ -41,28 +42,52 @@ pub(crate) async fn open_project(app: AppHandle, state: State<'_, App>) -> Res<O
         return Ok(None);
     };
     let root = picked.into_path().map_err(|e| e.to_string())?;
-    Ok(Some(opened(&state, &root)))
+    Ok(Some(open_watching(&app, &state, &root)))
 }
 
 /// Analyzes one use case of the open project and returns its top view. From then on,
 /// a change to its sources re-analyzes it (see `watch`).
 #[tauri::command]
 pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String) -> Res<Analyzed> {
-    let job = job(&state, &case)?;
     let tsc = tsc(&app);
-    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // Marked as opening under the same lock the watcher reads it by: a change from now on is
+    // left to this run (`rerun`), and none before it can supersede it.
+    let generation = {
+        let mut analyzing = lock(&state.analyzing);
+        let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *analyzing = Some(generation);
+        generation
+    };
+    let _opening = Opening { state: &state, generation };
     let started = std::time::Instant::now();
-    // Opening a use case starts the compiler afresh: files outside the watched folder
-    // may have changed since the last one.
-    *lock(&state.compiler) = None;
-    let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
-        .await
-        .map_err(|e| e.to_string())?;
-    *lock(&state.compiler) = compiler;
-    let (analysis, tier) = result?;
-    if state.generation.load(Ordering::SeqCst) != generation {
-        return Err("superseded by a newer analysis".into());
-    }
+    // Settings or sources changed while it ran (the watcher leaves them to it): run again with
+    // the new ones, a few times at most, rather than show the old ones' result.
+    let mut tries = 0;
+    let ((analysis, tier), mut analyzing) = loop {
+        let epoch = state.settings_epoch.load(Ordering::SeqCst);
+        let job = job(&state, &case)?;
+        let tsc = tsc.clone();
+        // Opening a use case starts the compiler afresh: files outside the watched folder
+        // may have changed since the last one. A newer analysis may own the slot by now: leave it.
+        store_compiler(&state, generation, None)?;
+        let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
+            .await
+            .map_err(|e| e.to_string())?;
+        // A newer analysis owns the compiler slot now: never store into it, nor clear it for a retry.
+        store_compiler(&state, generation, compiler)?;
+        tries += 1;
+        // Checked under the watcher's lock, which is held until the use case is on record: a
+        // change the watcher leaves to this run moves the epoch first.
+        let analyzing = lock(&state.analyzing);
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return Err(SUPERSEDED.into());
+        }
+        match step(result, settled(epoch, state.settings_epoch.load(Ordering::SeqCst), tries)) {
+            Step::Show(done) => break (done, analyzing),
+            Step::Again => {}
+            Step::Fail(e) => return Err(e),
+        }
+    };
     // Where this use case was left; else the top level: the actors and the system as
     // one box (design: Core view). Boxes that no longer exist are dropped.
     let root = state.root().unwrap_or_default();
@@ -74,6 +99,8 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
     let diagnostics = analysis.model.diagnostics.clone();
     *lock(&state.analysis) = Some(analysis);
     *lock(&state.case) = Some(case);
+    *analyzing = None;
+    drop(analyzing);
     // The whole project: the compiler reads files outside the use case's source folder
     // (other packages, tsconfig), and must hear when they change.
     watch(&app, &state, std::path::Path::new(&root));
@@ -185,8 +212,7 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
         names
     };
     a.model.rename(&names);
-    *lock(&state.system) = None;
-    *lock(&state.earlier) = None;
+    forget_derived(&state);
     let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     let label = a.model.label_of(&key);
     let view = view::view(&a.model, &a.tree, &set);
@@ -225,12 +251,11 @@ pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<Suggeste
 /// Adds a suggested use case to `.flowmap/use-cases.toml`, by id, and opens the project
 /// again with it.
 #[tauri::command]
-pub(crate) fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
+pub(crate) fn add_use_case(app: AppHandle, state: State<'_, App>, id: String) -> Res<Opened> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
     let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
     project::append_use_case(&root, &s.id, &s.to_toml(".").map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let o = opened(&state, &root);
-    Ok(o)
+    Ok(open_watching(&app, &state, &root))
 }
 
 /// The system view (design: System view): every use case analyzed at Tier 1, joined by the
@@ -238,7 +263,9 @@ pub(crate) fn add_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
 /// on screen is cleared, so saving the view and re-analysis leave the use cases alone.
 #[tauri::command]
 pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Shown> {
-    state.generation.fetch_add(1, Ordering::SeqCst);
+    // What it is made from: a run begun later, or settings replaced meanwhile, make it old.
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let epoch = state.settings_epoch.load(Ordering::SeqCst);
     *lock(&state.case) = None;
     let cached = lock(&state.system).clone();
     if let Some(v) = cached {
@@ -278,7 +305,13 @@ pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Sh
     .await
     .map_err(|e| e.to_string())?;
     let view = flowmap_core::system::system(&cases);
-    *lock(&state.system) = Some(view.clone());
+    {
+        let mut slot = lock(&state.system);
+        if !fresh(generation, state.generation.load(Ordering::SeqCst), epoch, state.settings_epoch.load(Ordering::SeqCst)) {
+            return Err(SUPERSEDED.into());
+        }
+        *slot = Some(view.clone());
+    }
     // Opened before any use case: watch the project, so a change makes the view again.
     if lock(&state.watcher).is_none()
         && let Some(root) = state.root()

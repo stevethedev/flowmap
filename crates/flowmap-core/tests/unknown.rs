@@ -1,0 +1,239 @@
+//! Calls that leave the workspace and that no catalog entry covers (design: Teaching Flowmap).
+
+#![expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "test helpers fail the test the same way the tests do")]
+
+use flowmap_core::catalog::Catalog;
+use flowmap_core::unknown::{Key, group};
+use flowmap_core::{Entry, Level, Options, Tier, analyze_model};
+use std::path::PathBuf;
+
+fn key(module: &str, function: &str) -> Key {
+    Key { module: module.into(), function: function.into() }
+}
+
+#[test]
+fn outside_calls_no_entry_covers_are_listed_with_their_keys() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+    let entry = Entry::load(&dir.join("use-case.json")).unwrap();
+    let mut opts = Options::new(Tier::One, Level::Function);
+    let project = Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap();
+    opts.catalog = Catalog::builtin().with(project);
+    let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let rows: Vec<String> = model
+        .unknown_calls()
+        .iter()
+        .map(|u| {
+            let keys: Vec<String> = u.keys.iter().map(|k| format!("{} {}", k.module, k.function)).collect();
+            format!("{} | {} | {}", u.site, u.box_id, keys.join(", "))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "stage.ts:25 | stage.ts#SummaryStage.handle | openai OpenAI.responses.create, openai OpenAI.responses.*, openai OpenAI.*.*",
+            "stage.ts:26 | stage.ts#SummaryStage.handle | lodash-es kebabCase",
+            "stage.ts:27 | stage.ts#SummaryStage.handle | mime-types lookup",
+            // A method of a named import keeps the export's name; a default import is the module.
+            "stage.ts:29 | stage.ts#SummaryStage.handle | http-sdk client.fetch, http-sdk client.*",
+            "stage.ts:30 | stage.ts#SummaryStage.handle | rest-api get",
+            // A tagged template is a call (Rule 6.9).
+            "stage.ts:31 | stage.ts#SummaryStage.handle | sql-tag sql",
+            // An instance `new` made of an imported class: the export's name, a default export by its local name.
+            "stage.ts:32 | stage.ts#SummaryStage.handle | store-sdk Store.get, store-sdk Store.*",
+            "stage.ts:34 | stage.ts#SummaryStage.handle | cache-sdk Cache.read, cache-sdk Cache.*",
+        ],
+        "{rows:#?}"
+    );
+
+    // Across use cases, a call is one row per exact key, and each candidate key says how
+    // many call sites an entry with it would match.
+    let groups = group(&[&model, &model]);
+    let openai = groups.iter().find(|g| g.key == key("openai", "OpenAI.responses.create")).unwrap();
+    assert_eq!(openai.sites, ["stage.ts:25"]);
+    assert_eq!(openai.use_cases, 2);
+    let counts: Vec<(String, usize)> = openai.keys.iter().map(|(k, n)| (k.function.clone(), *n)).collect();
+    assert_eq!(counts, [("OpenAI.responses.create".into(), 1), ("OpenAI.responses.*".into(), 1), ("OpenAI.*.*".into(), 1)]);
+}
+
+#[test]
+fn a_dismissed_call_is_listed_without_its_entry() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+    let entry = Entry::load(&dir.join("use-case.json")).unwrap();
+    let model = analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let keys: Vec<Key> = model.unknown_calls().iter().map(|u| u.keys[0].clone()).collect();
+    assert!(keys.contains(&key("slugify-lite", "slugify")), "{keys:?}");
+}
+
+/// The unknown calls of `run` in `src/main.ts` of a project made of `files`, at Tier 1 with the
+/// built-in catalog.
+fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+    unknown_with(name, files, "")
+}
+
+/// As `unknown_in`, with `catalog` (TOML) beside the built-in catalog.
+fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
+    walk_with(name, files, catalog).0
+}
+
+/// The unknown calls, and the actors asked (`actor function`), of `run` in `main.ts`.
+fn walk_with(name: &str, files: &[(&str, &str)], catalog: &str) -> (Vec<String>, Vec<String>) {
+    let root = std::env::temp_dir().join(format!("flowmap-unknown-{name}-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    for (path, text) in files {
+        let p = root.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+    }
+    let entry_file = root.join("use-case.json");
+    std::fs::write(&entry_file, r#"{ "entry": "main.ts#run", "actor": "Queue" }"#).unwrap();
+    let entry = Entry::load(&entry_file).unwrap();
+    let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
+    let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
+    let rows = model.unknown_calls().iter().map(|u| format!("{} {}", u.keys[0].module, u.keys[0].function)).collect();
+    let asked =
+        model.touches().iter().filter(|t| !t.from_actor).map(|t| format!("{} {}", t.actor, t.function.as_deref().unwrap_or(""))).collect();
+    drop(std::fs::remove_dir_all(&root));
+    (rows, asked)
+}
+
+#[test]
+fn a_workspace_package_whose_entry_is_missing_is_not_an_outside_call() {
+    let rows = unknown_in(
+        "missing-main",
+        &[
+            ("src/package.json", r#"{ "name": "app" }"#),
+            ("src/packages/llm/package.json", r#"{ "name": "@acme/llm", "main": "./gone/index.js" }"#),
+            ("src/main.ts", "import { send } from \"@acme/llm\";\n\nexport function run(text: string) {\n  return send(text);\n}\n"),
+        ],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_catalog_callback_that_gives_nothing_back_is_covered() {
+    let rows = unknown_in(
+        "callback",
+        &[(
+            "src/main.ts",
+            "import { PrismaClient } from \"@prisma/client\";\n\n\
+             export async function run(prisma: PrismaClient) {\n  await prisma.$transaction(async () => {});\n}\n",
+        )],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_tag_a_fluent_entry_covers_is_not_listed() {
+    let rows = unknown_with(
+        "fluent-tag",
+        &[("src/main.ts", "import { db } from \"db-sdk\";\n\nexport function run(id: string) {\n  return db.sql`SELECT ${id}`;\n}\n")],
+        "[[fluent]]\nmodule = \"db-sdk\"\nfunction = \"db.sql\"\n",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_tag_a_callback_entry_covers_runs_its_functions_and_is_not_listed() {
+    // The function among the substitutions runs: the call inside it is what is left to list.
+    let rows = unknown_with(
+        "callback-tag",
+        &[(
+            "src/main.ts",
+            "import styled from \"styled-lite\";\nimport { kebabCase } from \"lodash-es\";\n\n\
+             export function run() {\n  return styled.div`color: ${(p: { c: string }) => kebabCase(p.c)}`;\n}\n",
+        )],
+        "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
+    );
+    assert_eq!(rows, ["lodash-es kebabCase"]);
+}
+
+#[test]
+fn a_method_an_exchange_entry_covers_by_type_asks_its_actor() {
+    // The receiver is a value made by `new`, so the call has no boundary name, only a type (Rule 6.12).
+    let (rows, asked) = walk_with(
+        "typed-exchange",
+        &[(
+            "src/main.ts",
+            "import { Store } from \"store-sdk\";\n\nexport async function run(p: string) {\n  return new Store().get(p);\n}\n",
+        )],
+        "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.get\"\nactor = \"Store\"\n",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.get"]);
+}
+
+#[test]
+fn a_method_a_callback_entry_covers_by_type_runs_its_function_and_is_not_listed() {
+    let rows = unknown_with(
+        "typed-callback",
+        &[(
+            "src/main.ts",
+            "import { Pool } from \"pool-sdk\";\nimport { kebabCase } from \"lodash-es\";\n\n\
+             export function run(s: string) {\n  return new Pool().run(() => kebabCase(s));\n}\n",
+        )],
+        "[[callback]]\nmodule = \"pool-sdk\"\nfunction = \"Pool.run\"\n",
+    );
+    assert_eq!(rows, ["lodash-es kebabCase"]);
+}
+
+#[test]
+fn a_class_new_names_through_a_namespace_import_types_its_instance() {
+    // `new stores.Store()`: the class is a member of the module object, named as its member calls are.
+    let files = [(
+        "src/main.ts",
+        "import * as stores from \"store-sdk\";\n\nexport function run(p: string) {\n  const s = new stores.Store();\n  return s.get(p);\n}\n",
+    )];
+    let (rows, asked) = walk_with("namespace-new", &files, "");
+    assert_eq!(rows, ["store-sdk Store.get"]);
+    assert!(asked.is_empty(), "{asked:?}");
+    let (rows, asked) =
+        walk_with("namespace-new-covered", &files, "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.get\"\nactor = \"Store\"\n");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.get"]);
+}
+
+#[test]
+fn a_typed_entry_covers_a_method_named_like_a_mutator() {
+    // `set` is a built-in mutator name; the entry by type comes first.
+    let files = [(
+        "src/main.ts",
+        "import { Store } from \"store-sdk\";\n\nexport function run(k: string, v: string) {\n  new Store().set(k, v);\n}\n",
+    )];
+    let (rows, asked) =
+        walk_with("typed-mutator", &files, "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.set\"\nactor = \"Store\"\n");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.set"]);
+    let sink = "[[sink]]\nmodule = \"store-sdk\"\nfunction = \"Store.set\"\npayload = 1\nactor = \"Store\"\n";
+    let (rows, asked) = walk_with("typed-mutator-sink", &files, sink);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.set"]);
+}
+
+#[test]
+fn new_of_a_member_of_a_global_or_a_local_gives_no_type() {
+    // `new window.Store()` is a global's member; `new c.Store()` a member of a local, even one with a type.
+    let global = [("src/main.ts", "export function run(p: string) {\n  const s = new window.Store();\n  return s.get(p);\n}\n")];
+    let (rows, asked) =
+        walk_with("global-new", &global, "[[exchange]]\nmodule = \"globalThis\"\nfunction = \"window.Store.get\"\nactor = \"Store\"\n");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(asked.is_empty(), "{asked:?}");
+    let local = [(
+        "src/main.ts",
+        "import { Client } from \"store-sdk\";\n\nexport function run(p: string) {\n  const c = new Client();\n  const s = new c.Store();\n  return s.get(p);\n}\n",
+    )];
+    let (rows, asked) = walk_with("local-new", &local, "");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(asked.is_empty(), "{asked:?}");
+}
+
+#[test]
+fn new_of_a_member_of_an_unresolved_relative_import_gives_no_type() {
+    let files = [(
+        "src/main.ts",
+        "import * as stores from \"./gone\";\n\nexport function run(p: string) {\n  const s = new stores.Store();\n  return s.get(p);\n}\n",
+    )];
+    let (rows, asked) =
+        walk_with("relative-new", &files, "[[exchange]]\nmodule = \"./gone\"\nfunction = \"Store.get\"\nactor = \"Store\"\n");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(asked.is_empty(), "{asked:?}");
+}

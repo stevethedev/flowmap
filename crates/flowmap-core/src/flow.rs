@@ -485,6 +485,8 @@ struct Run<'w, 'a> {
     called: BTreeSet<D>,
     /// `(box, kind and detail)`.
     gaps: BTreeSet<(String, String)>,
+    /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
+    unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
     data: Arena<Datum>,
     intern: HashMap<Origin, D>,
     closures: Arena<Closure<'a>>,
@@ -642,33 +644,6 @@ fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
     }
 }
 
-/// Node's own modules, `node:fs` or bare `fs`: their default export is the module.
-fn is_node_module(module: &str) -> bool {
-    const NODE: [&str; 20] = [
-        "assert",
-        "buffer",
-        "child_process",
-        "crypto",
-        "dns",
-        "events",
-        "fs",
-        "fs/promises",
-        "http",
-        "https",
-        "net",
-        "os",
-        "path",
-        "process",
-        "readline",
-        "stream",
-        "timers",
-        "url",
-        "util",
-        "zlib",
-    ];
-    module.starts_with("node:") || NODE.contains(&module)
-}
-
 /// The class whose `this.props` a store chain reads, if it does.
 fn props_of(chain: &Chain) -> Option<String> {
     let (store, root, _) = chain;
@@ -735,6 +710,7 @@ fn setup<'w, 'a>(
         wanted,
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
+        unknown: BTreeMap::new(),
         data: Arena::new(),
         intern: HashMap::new(),
         closures: Arena::new(),
@@ -976,6 +952,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         code,
         called: r.called,
         gaps: r.gaps,
+        unknown: r.unknown.into_values().collect(),
         data: r.data,
         exchanges: r.exchanges,
         actors: r.actors,
@@ -2148,6 +2125,10 @@ impl<'a> Run<'_, 'a> {
                 let d = self.fresh(frame, n.span.start, deps);
                 if class.is_some() {
                     self.data.at_mut(d).class = class;
+                } else if let Some(named) = self.outside_class(frame, &n.callee) {
+                    // `new Client()` of an outside package's class: the instance has that type, as if
+                    // written (Rule 1.15).
+                    self.data.at_mut(d).ty.named = Some(named);
                 }
                 Val::one(d)
             }
@@ -2275,6 +2256,23 @@ impl<'a> Run<'_, 'a> {
                 let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
                 if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
                     return self.ask_actor(frame, &actor, &function, &args, t.span.start);
+                }
+                let receiver = self.receiver_data(frame, &t.tag);
+                let name = self.catalog_name(frame, &t.tag, &receiver);
+                let fluent = name.as_ref().is_some_and(|(m, f)| self.ws.catalog.fluent(m, f));
+                let callback = name.as_ref().filter(|(m, f)| self.ws.catalog.callback(m, f)).cloned();
+                // A `[[fluent]]` tag is its receiver (Rule 6.12).
+                if fluent && !receiver.is_empty() {
+                    return Val::Data(receiver);
+                }
+                // A `[[callback]]` tag runs the functions among its values, given a value of its
+                // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
+                if let Some((module, function)) = callback {
+                    if let Some(out) = self.run_callbacks(frame, &module, &function, &args, t.span.start) {
+                        return out;
+                    }
+                } else if !fluent {
+                    self.note_unknown(frame, &t.tag, &receiver, t.span.start);
                 }
                 // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
                 let deps = args.iter().flat_map(Val::data).collect();
@@ -2580,18 +2578,52 @@ impl<'a> Run<'_, 'a> {
         match file.imports.get(root) {
             // An imported function, called directly; a workspace module by its specifier.
             Some(imp) if path.len() == 1 => Some((imp.module.clone(), imp.name.clone())),
-            // `mime.contentType(v)`, mime from `require('mime-types')`; `fs.writeFile(…)`, fs a
-            // Node module's default import, which is the module (Rule 6.8).
-            Some(imp) if (imp.name == "*" || (imp.name == "default" && is_node_module(&imp.module))) && imp.file.is_none() => {
+            // `mime.contentType(v)`, mime from `require('mime-types')`, `import * as mime` or a
+            // default import (`fs.writeFile(…)`, Rule 6.8): the module object, so the path after it.
+            Some(imp) if (imp.name == "*" || imp.name == "default") && imp.file.is_none() => {
                 path.split_first().map(|(_, rest)| (imp.module.clone(), rest.join(".")))
             }
-            // `stdout.write(s)`, stdout from `import { stdout } from "node:process"`.
-            Some(imp) if imp.file.is_none() => path.split_first().map(|(_, rest)| {
-                (imp.module.clone(), std::iter::once(imp.name.as_str()).chain(rest.iter().copied()).collect::<Vec<_>>().join("."))
-            }),
+            // `http.fetch(v)`, `import { client as http } from "sdk"`: the export's own name. A
+            // relative import that does not resolve is not a package.
+            Some(imp) if imp.file.is_none() && !imp.module.starts_with(['.', '/']) => {
+                path.split_first().map(|(_, rest)| (imp.module.clone(), format!("{}.{}", imp.name, rest.join("."))))
+            }
             Some(_) => None,
             None => Some(("globalThis".to_owned(), path.join("."))),
         }
+    }
+
+    /// The class `new` names when it is an outside package's import, as the catalog names it:
+    /// `(module, export)`, a default or namespace import by its local name (Rule 1.15).
+    fn outside_class(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
+        let callee = callee.without_parentheses();
+        if let Expression::StaticMemberExpression(_) = callee {
+            // `new stores.Store()`, `new sdk.Store()`: a member of an import, named as its member calls are.
+            let mut root = callee;
+            while let Expression::StaticMemberExpression(m) = root {
+                root = &m.object;
+            }
+            let Expression::Identifier(id) = root else {
+                return None;
+            };
+            if frame.locals.contains_key(id.name.as_str()) {
+                return None;
+            }
+            return self.boundary_name(frame, callee).filter(|(module, _)| module != "globalThis" && !module.starts_with(['.', '/']));
+        }
+        let Expression::Identifier(id) = callee else {
+            return None;
+        };
+        let local = id.name.as_str();
+        if frame.locals.contains_key(local) {
+            return None;
+        }
+        let imp = self.ws.files.at(frame.file).imports.get(local)?;
+        if imp.file.is_some() || imp.module.starts_with(['.', '/']) {
+            return None;
+        }
+        let name = if imp.name == "default" || imp.name == "*" { local } else { imp.name.as_str() };
+        Some((imp.module.clone(), name.to_owned()))
     }
 
     /// The boundary-catalog sink `callee` names, and the function name it is called by (Rule 6.3).
@@ -2669,6 +2701,145 @@ impl<'a> Run<'_, 'a> {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
             other => self.path_of(frame, other),
         }
+    }
+
+    /// A `[[callback]]` call at `start`: each function among `args` runs, given a value of the
+    /// function's type, and the call is what they return; `None` when it was given no function (Rule 6.11).
+    fn run_callbacks(&mut self, frame: &mut Frame, module: &str, function: &str, args: &[Val], start: u32) -> Option<Val> {
+        let ty = function.split('.').next().unwrap_or(function).to_owned();
+        let mut out = BTreeSet::new();
+        let mut ran = false;
+        for a in args {
+            if let Some(t) = self.target(a.clone()) {
+                let given = self.fresh(frame, start, BTreeSet::new());
+                self.data.at_mut(given).ty.named = Some((module.to_owned(), ty.clone()));
+                self.call_at = Some((frame.file, start));
+                out.extend(self.invoke(frame, t, &[Val::one(given)]).data());
+                ran = true;
+            }
+        }
+        ran.then_some(Val::Data(out))
+    }
+
+    /// The entry a method of `receiver` falls under by the receiver's type: `(module, "Type.method")`
+    /// when a fluent, sink, handler, exchange or callback entry names it (Rule 6.12).
+    fn typed_entry(&self, receiver: &BTreeSet<D>, method: &str) -> Option<(String, String)> {
+        let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
+        let function = format!("{ty}.{method}");
+        let cat = &self.ws.catalog;
+        let covered = cat.fluent(&module, &function)
+            || cat.sink(&module, &function).is_some()
+            || cat.handler(&module, &function).is_some()
+            || cat.actor(&module, &function).is_some()
+            || cat.callback(&module, &function);
+        covered.then_some((module, function))
+    }
+
+    /// The target a typed sink names by its argument (Rule 6.14), read without running anything: a typed
+    /// method reads it before its arguments run, a mutator-named one after (they ran to find the store).
+    #[expect(clippy::option_option, reason = "as `sink_target`: None, no sink call; Some(None), one naming no target")]
+    fn typed_sink_target(&self, frame: &Frame, c: &CallExpression<'_>, module: &str, function: &str) -> Option<Option<String>> {
+        let target_arg = self.ws.catalog.sink(module, function)?.target_arg;
+        target_arg.map(|_| self.arg_name(frame, &c.arguments, target_arg))
+    }
+
+    /// A call `typed_entry` covers, its receiver and arguments already evaluated.
+    #[expect(clippy::option_option, reason = "`named` becomes `sink_target`, which tells no sink call from one naming no target")]
+    fn typed_call(
+        &mut self,
+        frame: &mut Frame,
+        c: &'a CallExpression<'a>,
+        (module, function): (&str, &str),
+        receiver: BTreeSet<D>,
+        args: &[Val],
+        named: Option<Option<String>>,
+    ) -> Val {
+        if self.ws.catalog.fluent(module, function) {
+            return Val::Data(receiver);
+        }
+        if let Some(sk) = self.ws.catalog.sink(module, function).cloned() {
+            self.sink_target = named;
+            return self.sink_call(frame, &sk, function, args, c.span.start, &receiver);
+        }
+        if let Some(h) = self.ws.catalog.handler(module, function).cloned() {
+            // The handler is called later, by the framework: here it only learns its
+            // parameters' types, and does not run as part of the setup.
+            let mut fns = Vec::new();
+            for a in args {
+                match (a, &h.option) {
+                    (Val::Closure(cl), None) => fns.push(*cl),
+                    (Val::Group(items, ..), Some(key)) => {
+                        for (k, v) in items {
+                            if k == key
+                                && let Val::Closure(cl) = v
+                            {
+                                fns.push(*cl);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cl in fns {
+                self.param_types.insert(cl, (h.module.clone(), h.params.clone()));
+            }
+            return Val::Unknown;
+        }
+        // `new Store().get(p)`: an exchange or callback entry covers the call by type too.
+        if let Some(actor) = self.ws.catalog.actor(module, function).map(str::to_owned) {
+            return self.ask_actor(frame, &actor, function, args, c.span.start);
+        }
+        if let Some(out) = self.run_callbacks(frame, module, function, args, c.span.start) {
+            return out;
+        }
+        // Only a callback entry is left (`typed_entry` found one), and the call was handed no function
+        // to run: it is still covered, and the asker makes the result from what it handed over.
+        let mut deps = receiver;
+        deps.extend(args.iter().flat_map(Val::data));
+        let result = self.fresh(frame, c.span.start, deps);
+        let method = function.rsplit('.').next().unwrap_or(function);
+        self.data.at_mut(result).hint.get_or_insert_with(|| format!("{method}()"));
+        Val::one(result)
+    }
+
+    /// How the catalog names a call to `callee` on `receiver`: by what it names (`boundary_name`), else
+    /// by the receiver's type and the method (`reply.code`, reply a `FastifyReply`).
+    fn catalog_name(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String)> {
+        self.boundary_name(frame, callee).or_else(|| {
+            let Expression::StaticMemberExpression(m) = callee else {
+                return None;
+            };
+            let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
+            Some((module, format!("{ty}.{}", m.property.name)))
+        })
+    }
+
+    /// Lists a call to an outside package that no catalog entry covers, unless the catalog
+    /// dismisses it. Globals, workspace modules and methods of the code's own values are not
+    /// listed (design: Teaching Flowmap).
+    fn note_unknown(&mut self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>, start: u32) {
+        let Some((module, function)) = self.catalog_name(frame, callee, receiver) else {
+            return;
+        };
+        let outside = !module.is_empty()
+            && module != "globalThis"
+            && !module.starts_with('.')
+            && !module.starts_with('/')
+            && !self.ws.is_workspace_specifier(&module)
+            && self.ws.resolve_module(frame.file, &module).is_none();
+        if !outside || self.ws.catalog.ignored(&module, &function) {
+            return;
+        }
+        let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
+        let Some(exact) = keys.first().cloned() else {
+            return;
+        };
+        let site = self.line_of(frame.file, start);
+        self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
+            site,
+            box_id: frame.box_id.clone(),
+            keys,
+        });
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -3375,20 +3546,19 @@ impl<'a> Run<'_, 'a> {
         if let Some((module, function)) = self.boundary_name(frame, &c.callee)
             && self.ws.catalog.callback(&module, &function)
         {
+            let receiver = self.receiver_data(frame, &c.callee);
             let args = self.eval_args(frame, &c.arguments);
-            let ty = function.split('.').next().unwrap_or(&function).to_owned();
-            let mut out = BTreeSet::new();
-            for a in &args {
-                if let Some(t) = self.target(a.clone()) {
-                    let given = self.fresh(frame, c.span.start, BTreeSet::new());
-                    self.data.at_mut(given).ty.named = Some((module.clone(), ty.clone()));
-                    self.call_at = Some((frame.file, c.span.start));
-                    out.extend(self.invoke(frame, t, &[Val::one(given)]).data());
-                }
+            if let Some(out) = self.run_callbacks(frame, &module, &function, &args, c.span.start) {
+                return out;
             }
-            if !out.is_empty() {
-                return Val::Data(out);
-            }
+            // Given no function (`$transaction([a, b])`): the catalog still covers the call, and
+            // the asker creates its result from what it was given (Rule 1.6).
+            let mut deps = receiver;
+            deps.extend(args.iter().flat_map(Val::data));
+            let result = self.fresh(frame, c.span.start, deps);
+            let name = function.rsplit('.').next().unwrap_or(&function);
+            self.data.at_mut(result).hint.get_or_insert_with(|| format!("{name}()"));
+            return Val::one(result);
         }
         // `handlers.bioLinkCompleted(context, result)`, handlers an object a function returned
         // with its functions in it (Rule 1.21).
@@ -3571,6 +3741,11 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
             let target = self.eval(frame, &m.object).data();
+            // `new Store().set(k, v)`: an entry by the receiver's type comes before the mutator name.
+            if let Some((module, function)) = self.typed_entry(&target, m.property.name.as_str()) {
+                let named = self.typed_sink_target(frame, c, &module, &function);
+                return self.typed_call(frame, c, (&module, &function), target, &args, named);
+            }
             self.mutate(frame, target.clone(), &written);
             return Val::Data(target);
         }
@@ -3613,44 +3788,11 @@ impl<'a> Run<'_, 'a> {
         // A method of a value whose type the catalog knows, whatever expression gave the
         // value: `reply.code(201).send(result)` (Rule 6.12).
         if let Some(m) = method
-            && let Some((module, ty)) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())
+            && let Some((module, function)) = self.typed_entry(&receiver, m.property.name.as_str())
         {
-            let function = format!("{ty}.{}", m.property.name);
-            if self.ws.catalog.fluent(&module, &function) {
-                self.eval_args(frame, &c.arguments);
-                return Val::Data(receiver);
-            }
-            if let Some(sk) = self.ws.catalog.sink(&module, &function).cloned() {
-                let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
-                let args = self.eval_args(frame, &c.arguments);
-                self.sink_target = named;
-                return self.sink_call(frame, &sk, &function, &args, c.span.start, &receiver);
-            }
-            if let Some(h) = self.ws.catalog.handler(&module, &function).cloned() {
-                // The handler is called later, by the framework: here it only learns its
-                // parameters' types, and does not run as part of the setup.
-                let args = self.eval_args(frame, &c.arguments);
-                let mut fns = Vec::new();
-                for a in &args {
-                    match (a, &h.option) {
-                        (Val::Closure(cl), None) => fns.push(*cl),
-                        (Val::Group(items, ..), Some(key)) => {
-                            for (k, v) in items {
-                                if k == key
-                                    && let Val::Closure(cl) = v
-                                {
-                                    fns.push(*cl);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                for cl in fns {
-                    self.param_types.insert(cl, (h.module.clone(), h.params.clone()));
-                }
-                return Val::Unknown;
-            }
+            let named = self.typed_sink_target(frame, c, &module, &function);
+            let args = self.eval_args(frame, &c.arguments);
+            return self.typed_call(frame, c, (&module, &function), receiver, &args, named);
         }
         if let Some(m) = method {
             // `canvas.getContext("2d")` is a part of the canvas.
@@ -3674,6 +3816,7 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
         }
+        self.note_unknown(frame, &c.callee, &receiver, c.span.start);
         let args = self.eval_args(frame, &c.arguments);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
@@ -4592,6 +4735,7 @@ impl<'a> Run<'_, 'a> {
 pub struct Model {
     called: BTreeSet<D>,
     gaps: BTreeSet<(String, String)>,
+    unknown: Vec<crate::unknown::UnknownCall>,
     data: Arena<Datum>,
     exchanges: Vec<Exchange>,
     actors: Vec<String>,
@@ -4699,6 +4843,12 @@ pub struct Touch {
 }
 
 impl Model {
+    /// Calls out of the workspace that no catalog entry covers, by site (design: Teaching Flowmap).
+    #[must_use]
+    pub fn unknown_calls(&self) -> &[crate::unknown::UnknownCall] {
+        &self.unknown
+    }
+
     /// Where box `id` is written, `rel:line` relative to the source folder: a function
     /// where it starts, a store where its name is first written, a file at its top. A
     /// closed folder or an actor has none.

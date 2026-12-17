@@ -255,6 +255,15 @@ npm run changeset                                # a changelog note for a change
    cold Tier 1 of the whole checkout, 16,572 files in about 4.2 s with 2.0 GB peak (2-core Linux). It fails above
    10 s or 3.5 GB (`FLOWMAP_SCALE_SECONDS`, `FLOWMAP_SCALE_MB`). Memory is the parsed trees kept for the walk;
    parsing only what a use case reaches is the lever if it matters.
+   Unknown outside calls (design: Teaching Flowmap, PR 1 of 7): the walk lists calls into outside packages that no
+   catalog entry covers where it gives up on them (Rule 1.6), not as gaps: `Model::unknown_calls()` (site, box, candidate
+   keys narrowest first: `OpenAI.responses.create`, `OpenAI.responses.*`, `OpenAI.*.*`), `unknown::group` across use
+   cases (sites, use cases, calls each key matches), CLI `flowmap unknown <src> --entry …`. `[[ignore]]` catalog entries
+   dismiss a call. Globals, workspace modules and methods of the code's own values are not listed. `import * as x` is now
+   recorded as an import (`name = "*"`, as `require` was). Fixture fixtures/unknown/project (`use-case.json`),
+   tests/unknown.rs. The app watches `.flowmap/` and reads the project again when a `*.toml` there changes
+   (`project::is_config`, `Project::same_settings`): only a real change replaces the settings, sends `flowmap://project`
+   and re-runs; a file that does not read keeps the old settings and says why.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

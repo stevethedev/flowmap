@@ -595,7 +595,10 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
                         file.imports
                             .insert(s.local.name.to_string(), Import { file: target, module: module.clone(), name: "default".into() });
                     }
-                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
+                    // `import * as mime from "mime-types"`: the module itself, as `require` gives it.
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                        file.imports.insert(s.local.name.to_string(), Import { file: target, module: module.clone(), name: "*".into() });
+                    }
                 }
             }
         }
