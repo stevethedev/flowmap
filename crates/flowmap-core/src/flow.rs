@@ -538,9 +538,11 @@ struct Run<'w, 'a> {
     call_at: Option<(usize, u32)>,
     /// The entry names a function by its line, not a DOM event: any function made there.
     site_handler: bool,
-    /// The DOM event prop (`onClick`) whose handler is running: a function made now runs only
-    /// inside it, and an entry holds one site, so it offers no start (Rule 6.16).
-    in_event: Option<String>,
+    /// The box of the event or site handler running: a function made in it now runs only inside
+    /// that handler, and an entry holds one site, so it offers no start (Rule 6.16).
+    deferred: Option<String>,
+    /// Functions made while their box ran as a handler (`deferred`), by index into `closures`.
+    deferred_closures: HashSet<usize>,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
@@ -783,7 +785,8 @@ fn setup<'w, 'a>(
         sites: Vec::new(),
         call_at: None,
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
-        in_event: None,
+        deferred: None,
+        deferred_closures: HashSet::new(),
         entry_actor: entry.actor.clone(),
         entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
@@ -2043,6 +2046,9 @@ impl<'a> Run<'_, 'a> {
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
         self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
         let c = self.closures.len() - 1;
+        if self.deferred.as_deref() == Some(frame.box_id.as_str()) {
+            self.deferred_closures.insert(c);
+        }
         let at = (frame.file, def.span_start());
         // An entry whose site is a function made on that line, with no event: the function
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
@@ -2945,27 +2951,38 @@ impl<'a> Run<'_, 'a> {
     /// function and makes it, else the function's line. A site finds the first function the
     /// walk meets there, in any call, known or not: a key finds the first function its call is
     /// handed (`start_keys`), a line the first function made on it (`made`). A line or key is
-    /// offered only to the function that owns it (Rule 6.16).
+    /// offered only to the function that owns it (Rule 6.16). An object argument holding one
+    /// function (`route({ url, handler })`) is that function at that argument; one holding more
+    /// offers none.
     fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
-        let is_fn = |v: &Val| matches!(v, Val::Func(..) | Val::Closure(_));
-        let Some(first) = handed.iter().position(is_fn) else {
+        let is_fn = |v: &&Val| matches!(v, Val::Func(..) | Val::Closure(_));
+        let handed: Vec<Option<&Val>> = handed
+            .iter()
+            .map(|v| match v {
+                Val::Group(items, ..) => match items.iter().map(|(_, v)| v).filter(is_fn).collect::<Vec<_>>()[..] {
+                    [f] => Some(f),
+                    _ => None,
+                },
+                v => Some(v).filter(is_fn),
+            })
+            .collect();
+        let Some(first) = handed.iter().position(Option::is_some) else {
             return Vec::new();
         };
-        let alone = handed.iter().filter(|v| is_fn(v)).count() == 1;
+        let alone = handed.iter().flatten().count() == 1;
         let place = |i: usize| {
             let cl = self.closures.at(i);
             (cl.file, cl.def.span_start())
         };
-        let keyed = self
-            .call_key(frame, c)
-            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
-            .filter(|k| alone && matches!(handed.get(first), Some(Val::Closure(i)) if self.start_keys.get(k) == Some(&Some(place(*i)))));
+        let keyed = self.call_key(frame, c).map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel)).filter(|k| {
+            alone && matches!(handed.get(first), Some(Some(Val::Closure(i))) if self.start_keys.get(k) == Some(&Some(place(*i))))
+        });
         let mut out = Vec::new();
         for (arg, v) in handed.iter().enumerate() {
             match v {
-                Val::Func(file, name) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
-                Val::Closure(_) if self.in_event.is_some() => {}
-                Val::Closure(i) => {
+                Some(Val::Func(file, name)) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
+                Some(Val::Closure(i)) if self.deferred_closures.contains(i) => {}
+                Some(Val::Closure(i)) => {
                     let at = place(*i);
                     let site = if arg == first && keyed.is_some() {
                         keyed.clone()
@@ -3690,7 +3707,7 @@ impl<'a> Run<'_, 'a> {
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         if let Some(k) = &key {
-            let site = self.site_match(k).filter(|s| !self.handler_sites.contains(s));
+            let site = self.site_match(k).filter(|s| self.site_handler && !self.handler_sites.contains(s));
             let unclaimed = !self.start_keys.contains_key(k);
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
@@ -4886,9 +4903,9 @@ impl<'a> Run<'_, 'a> {
         }
         frame.inset.insert(ev);
         self.stack = vec![t.box_id.clone()];
-        let was = self.in_event.replace(h.prop.clone());
+        let was = self.deferred.replace(t.box_id.clone());
         self.exec_body(&mut frame, t.def);
-        self.in_event = was;
+        self.deferred = was;
         for (d, from) in std::mem::take(&mut frame.updated) {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }
@@ -4971,7 +4988,9 @@ impl<'a> Run<'_, 'a> {
         }
         frame.inset.extend(&given);
         self.stack = vec![t.box_id.clone()];
+        let was = self.deferred.replace(t.box_id.clone());
         self.exec_body(&mut frame, t.def);
+        self.deferred = was;
         for (d, from) in std::mem::take(&mut frame.updated) {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }

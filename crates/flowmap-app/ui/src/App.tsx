@@ -672,7 +672,7 @@ function Workspace(): React.JSX.Element {
     [readCatalog, say, inSystem, redrawSystem],
   );
   const shownStart = draftFor(starting, useCase);
-  const canStartHere = canStartOn({ view, inSystem, previewing: teach.previewing, tried: trying.tried !== null, busy });
+  const canStartHere = canStartOn({ view, inSystem, previewing: teach.previewing, tried: trying.tried !== null, busy, redrawing });
   const startHere = useCallback(
     async (from: StartFrom): Promise<void> => {
       setStarting({ from, useCase, draft: null, problem: null });
@@ -709,8 +709,12 @@ function Workspace(): React.JSX.Element {
   );
   const renameCase = useCallback(
     async (title: string): Promise<string | null> => {
+      // Another project opened meanwhile changes nothing here.
+      const p0 = projects.current;
       try {
-        setProject(await backend.renameUseCase(useCase, title));
+        const p = await backend.renameUseCase(useCase, title);
+        if (projects.current !== p0) return null;
+        setProject(p);
         say(`Renamed to ${title}`);
         return null;
       } catch (e) {
@@ -720,9 +724,13 @@ function Workspace(): React.JSX.Element {
     [useCase, say],
   );
   const removeCase = useCallback(async (): Promise<string | null> => {
-    // Another project opened meanwhile changes nothing here; another use case picked keeps the canvas.
+    // Another project opened meanwhile changes nothing here, not even while a try gives way.
+    // Another use case picked keeps the canvas.
     const [n, p0] = [runs.current, projects.current];
     try {
+      // A try on screen goes first: Back would otherwise draw the use case removed.
+      await trying.back();
+      if (projects.current !== p0) return null;
       const before = project?.cases ?? [];
       const p = await backend.removeUseCase(useCase);
       if (projects.current !== p0) return null;
@@ -739,7 +747,7 @@ function Workspace(): React.JSX.Element {
     } catch (e) {
       return String(e);
     }
-  }, [project, useCase, runCase, say]);
+  }, [project, useCase, runCase, say, trying.back]);
   const shownCase = project?.cases.find((c) => c.id === useCase);
 
   // Teaching a call, from Diagnostics or the catalog: a try gives way first, since a preview analyzes

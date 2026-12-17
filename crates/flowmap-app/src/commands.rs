@@ -290,9 +290,13 @@ enum Took<'a> {
 /// The project in use after a command's own change to its use cases, the analysis on screen
 /// kept. Only that change is taken over: a hand edit not yet read (an entry, the catalog,
 /// names) still differs from the settings in use, so the watcher reads it and runs again.
-fn reread(state: &App, took: &Took<'_>) -> Res<Opened> {
+/// `root` is the project the command wrote to: one opened since is left as it is.
+fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
     let mut guard = lock(&state.project);
     let p = guard.as_mut().ok_or("no project is open")?;
+    if p.root != root {
+        return Err("another project was opened meanwhile".into());
+    }
     match *took {
         // The use case a start added, as it reads back from disk.
         Took::Started(id) => {
@@ -382,7 +386,7 @@ fn start_case(state: &App, from: &StartFrom, expect: &Draft, title: &str, actor:
         (root, id, table)
     };
     project::append_use_cases(&root, &[(id.as_str(), table.as_str())]).map_err(|e| e.to_string())?;
-    let opened = reread(state, &Took::Started(&id))?;
+    let opened = reread(state, &root, &Took::Started(&id))?;
     Ok(Started { id, opened })
 }
 
@@ -391,7 +395,7 @@ fn start_case(state: &App, from: &StartFrom, expect: &Draft, title: &str, actor:
 pub(crate) fn rename_use_case(state: State<'_, App>, id: String, title: String) -> Res<Opened> {
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     project::rename_use_case(&root, &id, &title).map_err(|e| e.to_string())?;
-    reread(&state, &Took::Renamed(&id, &title))
+    reread(&state, &root, &Took::Renamed(&id, &title))
 }
 
 /// Takes a use case out of `.flowmap/use-cases.toml`.
@@ -399,7 +403,7 @@ pub(crate) fn rename_use_case(state: State<'_, App>, id: String, title: String) 
 pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     project::remove_use_case(&root, &id).map_err(|e| e.to_string())?;
-    reread(&state, &Took::Removed(&id))
+    reread(&state, &root, &Took::Removed(&id))
 }
 
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
@@ -975,7 +979,7 @@ mod tests {
         let running = state.generation.load(Ordering::SeqCst);
         *lock(&state.analyzing) = Some(running);
         project::remove_use_case(&dir, "b").unwrap();
-        let opened = reread(&state, &Took::Removed("b")).unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
         assert_eq!(opened.last_case, None);
         assert_eq!(*lock(&state.case), None);
         // The running one stores nothing, and a refresh draws nothing of it.
@@ -990,9 +994,18 @@ mod tests {
         let (dir, state) = installed("start-broken-catalog");
         std::fs::write(dir.join(project::CATALOG), "[[exchange]\nnot toml").unwrap();
         project::append_use_cases(&dir, &[("c", "[c]\nsource = \"src\"\nentry = \"c.ts#h\"\nactor = \"Queue\"\n")]).unwrap();
-        let opened = reread(&state, &Took::Started("c")).unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Started("c")).unwrap();
         assert!(opened.cases.iter().any(|c| c.id == "c"));
         assert!(lock(&state.project).as_ref().unwrap().cases.contains_key("c"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_change_is_refused_when_another_project_is_open() {
+        let (dir, state) = installed("reread-other-root");
+        let other = dir.join("elsewhere");
+        assert!(reread(&state, &other, &Took::Removed("b")).is_err());
+        assert!(lock(&state.project).as_ref().unwrap().cases.contains_key("b"));
         drop(std::fs::remove_dir_all(dir));
     }
 
@@ -1014,6 +1027,11 @@ mod tests {
         let now = Draft { site: Some("worker.ts:digest".into()), title: "process digest".into(), ..shown };
         assert_eq!(start_case(&state, &from, &now, "Digest", "Queue").unwrap().id, "digest");
         drop(std::fs::remove_dir_all(dir));
+    }
+
+    /// The root of the project open in `state`, as the commands take it.
+    fn root_of(state: &App) -> PathBuf {
+        lock(&state.project).as_ref().unwrap().root.clone()
     }
 
     /// A folder with use cases `a` and `b`, its project installed in a fresh `App`.
@@ -1040,7 +1058,7 @@ mod tests {
         );
         std::fs::write(dir.join(project::CONFIG), config).unwrap();
         project::rename_use_case(&dir, "b", "Bee").unwrap();
-        let opened = reread(&state, &Took::Renamed("b", "Bee")).unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Renamed("b", "Bee")).unwrap();
         assert_eq!(opened.cases.iter().find(|c| c.id == "b").map(|c| c.title.as_str()), Some("Bee"));
         let on_disk = project::Project::open(&dir).unwrap();
         let guard = lock(&state.project);
@@ -1060,7 +1078,7 @@ mod tests {
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "b".into(), then: Analysis { model, tree, tier: 1 }, now: None });
         project::remove_use_case(&dir, "b").unwrap();
-        reread(&state, &Took::Removed("b")).unwrap();
+        reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
         assert!(lock(&state.earlier).is_none());
         drop(std::fs::remove_dir_all(dir));
     }
