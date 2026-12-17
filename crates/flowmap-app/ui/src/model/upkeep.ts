@@ -85,12 +85,18 @@ export interface Counters {
   readonly projects: { readonly current: number };
 }
 
+/** Whether a continuation still owns the project, and the canvas. */
+interface Owned {
+  readonly project: () => boolean;
+  readonly canvas: () => boolean;
+}
+
 /** What a continuation begun now still owns when it resumes: the project, until another opens, and the canvas,
  * until another use case runs too. */
-export function begun(counters: Counters): { readonly project: () => boolean; readonly canvas: () => boolean } {
-  const [n, p0] = [counters.runs.current, counters.projects.current];
-  const project = (): boolean => counters.projects.current === p0;
-  return { project, canvas: () => project() && counters.runs.current === n };
+export function begun(counters: Counters): Owned {
+  const [runAt, projectAt] = [counters.runs.current, counters.projects.current];
+  const project = (): boolean => counters.projects.current === projectAt;
+  return { project, canvas: () => project() && counters.runs.current === runAt };
 }
 
 /** Asks again and again, taking only the newest answer: a check that ends after a newer one began is dropped. */

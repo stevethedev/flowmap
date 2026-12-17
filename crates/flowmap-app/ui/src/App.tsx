@@ -803,7 +803,7 @@ function Workspace(): React.JSX.Element {
       (found) => {
         setHealth(found);
         // Rust lets go of a repair the check no longer offers: its preview goes too.
-        if (staleRepair(tryingNow.current.tried, found)) void tryingNow.current.back();
+        if (staleRepair(tryingNow.current.tried, found)) void tryingNow.current.back().catch(() => undefined);
       },
       () => {
         setHealth([]);
