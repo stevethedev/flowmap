@@ -2374,7 +2374,7 @@ impl<'a> Run<'_, 'a> {
         } else if fluent.is_none() {
             let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
             // A template hands no function: never an entry point's registration (Rule 6.15).
-            self.note_unknown(frame, &t.tag, &given, None, &receiver, t.span.start);
+            self.note_unknown(frame, &t.tag, name, &given, None, t.span.start);
         }
         // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
         let deps = args.iter().flat_map(Val::data).collect();
@@ -2557,7 +2557,8 @@ impl<'a> Run<'_, 'a> {
                         // A site already collected (a component rendered again) makes no new closure;
                         // another event on the same line is another handler. An inline function a site
                         // entry already collected as it was made (`closure`, by its bare site) is not.
-                        let collected = format!("{site} {name}");
+                        // A named site is one handler however many elements hand it (`App.tsx:save`).
+                        let collected = format!("{} {name}", named.as_deref().unwrap_or(&site));
                         if wanted && !self.handler_sites.contains(&collected) && !self.handler_sites.contains(&site) {
                             let closure = match &v {
                                 Val::Closure(c) => Some(*c),
@@ -2981,17 +2982,19 @@ impl<'a> Run<'_, 'a> {
     /// listed (design: Teaching Flowmap).
     /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
     /// `handed` are a call's arguments and the values they gave when the call ran, read for the
-    /// function an entry point registers (none for a tagged template).
+    /// function an entry point registers (none for a tagged template). `named` is the callee's
+    /// `catalog_name`, read before the arguments run, as the receiver is
+    /// (`client.request((client = other))` is the first client's call).
     fn note_unknown(
         &mut self,
         frame: &Frame,
         callee: &Expression<'_>,
+        named: Option<(String, String)>,
         args: &[Span],
         handed: Option<(&[Argument<'_>], &[Val])>,
-        receiver: &BTreeSet<D>,
         start: u32,
     ) {
-        let Some((module, function)) = self.catalog_name(frame, callee, receiver) else {
+        let Some((module, function)) = named else {
             return;
         };
         let outside = !module.is_empty()
@@ -4034,7 +4037,7 @@ impl<'a> Run<'_, 'a> {
             if receiver.iter().any(|r| self.data.at(*r).context) {
                 let args = self.eval_args(frame, &c.arguments);
                 let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-                self.mutate(frame, receiver.clone(), &written);
+                self.mutate(frame, receiver, &written);
                 return Val::Unknown;
             }
         }
@@ -4047,9 +4050,11 @@ impl<'a> Run<'_, 'a> {
             self.eval_args(frame, &c.arguments);
             return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
         }
+        // Named before the arguments run, which may rebind the receiver's name.
+        let named = self.catalog_name(frame, &c.callee, &receiver);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
-        self.note_unknown(frame, &c.callee, &given, Some((&c.arguments, &args)), &receiver, c.span.start);
+        self.note_unknown(frame, &c.callee, named, &given, Some((&c.arguments, &args)), c.span.start);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));

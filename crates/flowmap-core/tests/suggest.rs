@@ -69,7 +69,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
             "delete-users-id | DELETE /users/[id] | app/users/[id]/route.ts#remove | Client | - | -",
             // A catalog prop that is not `on` and a capital, and a named handler in parentheses. Not
-            // found: handlers read from a prop (components/Row.tsx), which the walk does not run.
+            // found: handlers read from a prop (components/Row.tsx, through a local in RowAlias too), which
+            // the walk does not run.
             "form-form-action | Form form action | components/Form.tsx#Form | User | action | components/Form.tsx:8",
             "form-save-click | Form save Click | components/Form.tsx#Form | User | Click | components/Form.tsx:save",
             "pair-a-click | Pair a Click | components/Pair.tsx#Pair | User | Click | components/Pair.tsx:3",
@@ -79,6 +80,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
             "save-button-save-change | SaveButton save Change | components/Toolbar.tsx#SaveButton | User | Change | components/Toolbar.tsx:save",
             "save-button-save-blur | SaveButton save Blur | components/Toolbar.tsx#SaveButton | User | Blur | components/Toolbar.tsx:save",
+            // Two elements handing one named handler for one event: one use case.
+            "twice-save-click | Twice save Click | components/Twice.tsx#Twice | User | Click | components/Twice.tsx:save",
             "register-after-digest | registerAfter digest | jobs/after.ts#startAfter | Queue | - | jobs/after.ts:digest",
             "register-after-inline-digest | registerAfter inline-digest | jobs/after.ts#startInline | Queue | - | jobs/after.ts:inline-digest",
             "register-after-digest-job | registerAfter digest job | jobs/after.ts#startSpaced | Queue | - | jobs/after.ts:25",
@@ -104,7 +107,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // Not found: a parameter named as an import (jobs/shadowed.ts), a spread before the
             // handler (jobs/spread.ts), registrations in functions the factory only makes
             // (jobs/factory.ts, `useCallback` too, and `React.useCallback` in jobs/namespaced-callback.ts),
-            // locals hiding a module function (digest.ts, startShadowed and startData), and a nested
+            // locals hiding a module function (digest.ts, startShadowed and startData), a block's local
+            // that is no function hiding the function's own (shadowed.ts, startNulled), and a nested
             // function's parameter hiding a block's typed local (typed-param.ts, startHidden). Found: a
             // field's written type (`this.jobs: Jobs`).
             "register-after-typed | registerAfter typed | jobs/worker.ts#Worker.start | Queue | - | jobs/worker.ts:typed",
@@ -141,6 +145,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     let blur = &traces["save-button-save-blur"];
     assert!(blur.contains("onBlur") && !blur.contains("onChange") && !blur.contains("onClick"), "{blur}");
     // A DOM event's actor is the entry point's own.
+    // Both elements name the one site: its handler runs once, given one event.
+    let twice = &traces["twice-save-click"];
+    assert_eq!(twice.matches("dom-event").count(), 1, "{twice}");
     let review = &traces["review-confirm-double-click"];
     assert!(review.contains("actor:Operator") && !review.contains("actor:User"), "{review}");
     // The one offered of two on a line runs the first, not the other.

@@ -7,3 +7,9 @@ export function Row({ actions, onPick }: { actions: { remove: () => void }; onPi
     </div>
   )
 }
+
+// A local read from a prop is the caller's function too: not offered.
+export function RowAlias({ actions }: { actions: { remove: () => void } }) {
+  const remove = actions.remove
+  return <button onClick={remove}>Remove</button>
+}
