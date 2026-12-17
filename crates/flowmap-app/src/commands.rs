@@ -314,28 +314,37 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
     let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
     drop(guard);
     if was_shown && o.last_case.is_none() {
-        // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing
-        // of it. Under the root lock, which `reanalyze` holds while it checks and stores.
-        // Another use case opening is left be: its own generation already superseded any
-        // re-analysis of the removed one, and it is what the webview waits for.
-        let root = lock(&state.root);
-        {
-            let mut analyzing = lock(&state.analyzing);
-            let removed = match *took {
-                Took::Removed(id) => Some(id),
-                Took::Started(_) | Took::Renamed(..) => None,
-            };
-            if analyzing.as_ref().is_none_or(|(_, case)| Some(case.as_str()) == removed) {
-                state.generation.fetch_add(1, Ordering::SeqCst);
-                *analyzing = None;
-            }
-        }
-        *lock(&state.analysis) = None;
-        drop(root);
+        // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing of it.
+        let removed = match *took {
+            Took::Removed(id) => Some(id),
+            Took::Started(_) | Took::Renamed(..) => None,
+        };
+        forget_removed(state, removed);
     }
     // The system view, the per-key reach and the earlier commit were made with the old use cases.
     forget_derived(state);
     Ok(o)
+}
+
+/// Forgets the analysis of a use case no longer shown, under the root lock, which `reanalyze`
+/// holds while it checks and stores. Another use case opening is left be: its own generation
+/// already superseded any re-analysis of the removed one, and it is what the webview waits for.
+/// One that finished opening since (`analyze` stores its analysis and case under `analyzing`,
+/// held here too) is on screen now, and its analysis stays.
+fn forget_removed(state: &App, removed: Option<&str>) {
+    let root = lock(&state.root);
+    let mut analyzing = lock(&state.analyzing);
+    // Released before `analysis` is locked: `export` holds that one and then locks the case.
+    let shown = lock(&state.case).is_some();
+    if !shown {
+        if analyzing.as_ref().is_none_or(|(_, case)| Some(case.as_str()) == removed) {
+            state.generation.fetch_add(1, Ordering::SeqCst);
+            *analyzing = None;
+        }
+        *lock(&state.analysis) = None;
+    }
+    drop(analyzing);
+    drop(root);
 }
 
 /// The use case that would start at a function's box or at a function an unknown call is
@@ -998,6 +1007,22 @@ mod tests {
         assert_eq!(state.generation.load(Ordering::SeqCst), opening);
         assert_eq!(*lock(&state.analyzing), Some((opening, "a".into())));
         drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_opened_before_the_cleanup_keeps_its_analysis() {
+        // "a" was removed and "b" finished opening before the cleanup ran: "b" stays analyzed.
+        let state = App::default();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1 });
+        *lock(&state.case) = Some("b".into());
+        let generation = state.generation.load(Ordering::SeqCst);
+        forget_removed(&state, Some("a"));
+        assert!(lock(&state.analysis).is_some());
+        assert_eq!(state.generation.load(Ordering::SeqCst), generation);
     }
 
     #[test]

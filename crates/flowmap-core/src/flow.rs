@@ -543,9 +543,13 @@ struct Run<'w, 'a> {
     deferred: Option<String>,
     /// Functions made while their box ran as a handler (`deferred`), by index into `closures`.
     deferred_closures: HashSet<usize>,
-    /// Boxes, other than the entry, where constants pruned a branch (`prune`): walked as an
-    /// entry they may run another branch, so a key there may find another function (Rule 6.16).
+    /// Boxes, other than the entry, where constants pruned a branch (`prune`) or a `switch`'s
+    /// cases: walked as an entry they may run another branch, so a key there may find another
+    /// function (Rule 6.16).
     decided: HashSet<String>,
+    /// What those decisions skipped, by file: a function made there, walked as an entry, may be
+    /// the first on a line that the function this walk made there shares (Rule 6.16).
+    pruned: Vec<(usize, Span)>,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
@@ -791,6 +795,7 @@ fn setup<'w, 'a>(
         deferred: None,
         deferred_closures: HashSet::new(),
         decided: HashSet::new(),
+        pruned: Vec::new(),
         entry_actor: entry.actor.clone(),
         entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
@@ -1782,7 +1787,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             // A branch that constants rule out is pruned (Rule 8.2).
-            Statement::IfStatement(i) => match self.prune(frame, &i.test) {
+            Statement::IfStatement(i) => match self.prune(frame, &i.test, i.consequent.span(), i.alternate.as_ref().map(GetSpan::span)) {
                 Some(true) => self.exec(frame, &i.consequent),
                 Some(false) => {
                     if let Some(alt) = &i.alternate {
@@ -1826,6 +1831,8 @@ impl<'a> Run<'_, 'a> {
                     };
                     running |= matches;
                     if !running {
+                        // Constants skipped the case (Rule 8.2).
+                        self.mark_decided(frame, case.span);
                         continue;
                     }
                     let pushed = value.is_none() && case.test.is_some();
@@ -2007,12 +2014,24 @@ impl<'a> Run<'_, 'a> {
 
     /// `decide`, for a branch it prunes: a box other than the entry that pruned one is kept
     /// (`decided`), since walked as an entry its parameters are unknown and both branches run.
-    fn prune(&mut self, frame: &Frame, test: &Expression<'_>) -> Option<bool> {
+    /// `yes` and `no` are the branches, so the one pruned is kept too (`pruned`).
+    fn prune(&mut self, frame: &Frame, test: &Expression<'_>, yes: Span, no: Option<Span>) -> Option<bool> {
         let d = self.decide(frame, test);
-        if d.is_some() && self.stack.first() != Some(&frame.box_id) {
-            self.decided.insert(frame.box_id.clone());
+        match d {
+            Some(true) => no.into_iter().for_each(|s| self.mark_decided(frame, s)),
+            Some(false) => self.mark_decided(frame, yes),
+            None => {}
         }
         d
+    }
+
+    /// Notes that constants skipped `skipped` in `frame`'s box, unless that box is the entry,
+    /// which runs alike when walked on its own (Rule 6.16).
+    fn mark_decided(&mut self, frame: &Frame, skipped: Span) {
+        if self.stack.first() != Some(&frame.box_id) {
+            self.decided.insert(frame.box_id.clone());
+            self.pruned.push((frame.file, skipped));
+        }
     }
 
     /// Whether constants decide `test`: `===`, `!==`, `==`, `!=`, `!`, literal booleans.
@@ -2309,7 +2328,7 @@ impl<'a> Run<'_, 'a> {
                 Val::one(self.fresh(frame, b.span.start, deps))
             }
             Expression::ConditionalExpression(c) => {
-                match self.prune(frame, &c.test) {
+                match self.prune(frame, &c.test, c.consequent.span(), Some(c.alternate.span())) {
                     Some(true) => return self.eval(frame, &c.consequent),
                     Some(false) => return self.eval(frame, &c.alternate),
                     None => {}
@@ -3145,7 +3164,7 @@ impl<'a> Run<'_, 'a> {
                     let site = if arg == first && keyed.is_some() {
                         keyed.clone()
                     } else {
-                        self.first_on_line(at).then(|| self.line_of(at.0, at.1))
+                        (self.first_on_line(at) && !self.shares_pruned_line(*i)).then(|| self.line_of(at.0, at.1))
                     };
                     if let Some(site) = site {
                         out.push(crate::unknown::Start { arg, entry: self.closures.at(*i).box_id.clone(), site: Some(site) });
@@ -3161,16 +3180,29 @@ impl<'a> Run<'_, 'a> {
     /// finds it (Rule 6.16).
     fn first_on_line(&self, at: (usize, u32)) -> bool {
         let (file, start) = at;
-        let text = self.ws.files.at(file).text;
-        let Some((before, after)) = text.split_at_checked(start as usize) else {
-            return false;
-        };
-        let from = before.rfind('\n').map_or(0, |i| i + 1);
-        let to = after.find('\n').map_or(text.len(), |i| before.len() + i);
-        let (Ok(from), Ok(to)) = (u32::try_from(from), u32::try_from(to)) else {
+        let Some((from, to)) = self.line_bounds(file, start) else {
             return false;
         };
         self.made.range((file, from)..(file, to)).min_by_key(|(_, order)| **order).map(|(made, _)| *made) == Some(at)
+    }
+
+    /// Whether closure `i`'s box was decided and a branch it skipped shares the closure's line:
+    /// walked as an entry, that branch runs and its function may be the first there (Rule 6.16).
+    fn shares_pruned_line(&self, i: usize) -> bool {
+        let cl = self.closures.at(i);
+        self.decided.contains(&cl.box_id)
+            && self
+                .line_bounds(cl.file, cl.def.span_start())
+                .is_some_and(|(from, to)| self.pruned.iter().any(|(file, span)| *file == cl.file && span.start <= to && from <= span.end))
+    }
+
+    /// The start and end of the line holding byte `start` of `file`.
+    fn line_bounds(&self, file: usize, start: u32) -> Option<(u32, u32)> {
+        let text = self.ws.files.at(file).text;
+        let (before, after) = text.split_at_checked(start as usize)?;
+        let from = before.rfind('\n').map_or(0, |i| i + 1);
+        let to = after.find('\n').map_or(text.len(), |i| before.len() + i);
+        Some((u32::try_from(from).ok()?, u32::try_from(to).ok()?))
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).

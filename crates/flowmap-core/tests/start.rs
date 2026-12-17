@@ -385,3 +385,77 @@ fn a_function_in_a_branch_a_caller_decided_starts_at_its_line() {
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
 }
+
+/// A constant `switch` a caller decided (`register("b")`) decides the box too: walked as an
+/// entry, every case runs, so a key there may find another case's function. The function
+/// starts at its line, which finds it either way (Rule 6.16).
+#[test]
+fn a_function_in_a_switch_case_a_caller_decided_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-decided-switch-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register(\"b\");\n",
+        "}\n",
+        "export function register(kind: string): void {\n",
+        "  switch (kind) {\n",
+        "    case \"a\":\n",
+        "      queue.process(\"digest\", (a: string) => erase(a));\n",
+        "      break;\n",
+        "    case \"b\":\n",
+        "      queue.process(\"digest\", (b: string) => save(b));\n",
+        "      break;\n",
+        "  }\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> =
+        model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+    assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:12".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:12".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A line a caller's constant decided, which a pruned branch's function shares, finds that
+/// function first when the box runs as an entry: it is offered to neither (Rule 6.16).
+#[test]
+fn a_line_a_caller_decided_with_a_pruned_function_offers_no_start() {
+    for (name, body) in [
+        ("if", "  if (flag) queue.process(\"digest\", (a: string) => erase(a)); else queue.process(\"digest\", (b: string) => save(b));\n"),
+        ("ternary", "  queue.process(\"digest\", flag ? (a: string) => erase(a) : (b: string) => save(b));\n"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("flowmap-start-decided-line-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+        std::fs::write(dir.join("store.ts"), store).unwrap();
+        let worker = [
+            "import * as queue from \"bullish\";\n",
+            "import { erase, save } from \"./store\";\n",
+            "export function main(): void {\n",
+            "  register(false);\n",
+            "}\n",
+            "export function register(flag: boolean): void {\n",
+            body,
+            "}\n",
+        ]
+        .concat();
+        std::fs::write(dir.join("worker.ts"), worker).unwrap();
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let model = analyze_model(&dir, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let starts: Vec<_> = model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| s.site.clone())).collect();
+        assert_eq!(starts, Vec::<Option<String>>::new(), "{name}: {:#?}", model.unknown_calls());
+        drop(std::fs::remove_dir_all(dir));
+    }
+}

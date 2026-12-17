@@ -696,9 +696,19 @@ function Workspace(): React.JSX.Element {
     [readCatalog, say, inSystem, redrawSystem],
   );
   const shownStart = draftFor(starting, useCase);
-  const canStartHere = canStartOn({ view, inSystem, previewing: teach.previewing, tried: trying.tried !== null, busy, redrawing });
+  // A try on its way owns the canvas before it is drawn (`tried` is set only then): a start
+  // would draft from the saved use case's analysis under the try's diagram.
+  const canStartHere = canStartOn({
+    view,
+    inSystem,
+    previewing: teach.previewing,
+    tried: trying.tried !== null || trying.owns(),
+    busy,
+    redrawing,
+  });
   const startHere = useCallback(
     async (from: StartFrom): Promise<void> => {
+      if (trying.owns()) return;
       setStarting({ from, useCase, draft: null, problem: null });
       openPanel("start");
       const mine = (s: Starting | null): s is Starting => s?.from === from;
@@ -709,10 +719,11 @@ function Workspace(): React.JSX.Element {
         setStarting((s) => (mine(s) ? { ...s, problem: String(e) } : s));
       }
     },
-    [openPanel, useCase],
+    [openPanel, useCase, trying.owns],
   );
   const addStarted = useCallback(
     async (from: StartFrom, expect: Draft, title: string, actor: string): Promise<string | null> => {
+      if (trying.owns()) return "A preview holds the canvas: go Back first.";
       // Another project opened meanwhile changes nothing here; another use case picked keeps the canvas.
       const [n, p0] = [runs.current, projects.current];
       try {
@@ -729,7 +740,7 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [runCase, say],
+    [runCase, say, trying.owns],
   );
   const renameCase = useCallback(
     async (title: string): Promise<string | null> => {
@@ -752,8 +763,9 @@ function Workspace(): React.JSX.Element {
     // Another use case picked keeps the canvas.
     const [n, p0] = [runs.current, projects.current];
     try {
-      // A try on screen goes first: Back would otherwise draw the use case removed.
-      await trying.back();
+      // A try on screen goes first: Back would otherwise draw the use case removed. Superseded
+      // (a newer try or a switch took the canvas meanwhile): nothing is removed.
+      if (!(await trying.back())) return null;
       if (projects.current !== p0) return null;
       const before = project?.cases ?? [];
       const p = await backend.removeUseCase(useCase);
@@ -866,7 +878,11 @@ function Workspace(): React.JSX.Element {
                   // The use case being analyzed or redrawn would take the canvas from under the try.
                   if (busy || redrawing || redrawingSystem) return "Wait for the analysis to finish.";
                   const e = await trying.start(id);
-                  if (!e) say("Preview, not saved");
+                  if (!e) {
+                    // A start drafted from the saved use case no longer matches the canvas.
+                    setStarting(null);
+                    say("Preview, not saved");
+                  }
                   return e;
                 }}
                 onBack={() => {
