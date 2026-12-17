@@ -36,7 +36,18 @@ import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorChoices, canStartOn, draftFor, type Starting } from "./model/start";
-import { afterRemove, attention, broken, isRepairKey, keyOffers, newestOnly, repairKey, rerunsAfterRepoint } from "./model/upkeep";
+import {
+  afterRemove,
+  attention,
+  begun,
+  broken,
+  isRepairKey,
+  keyOffers,
+  newestOnly,
+  repairKey,
+  rerunsAfterRepoint,
+  staleRepair,
+} from "./model/upkeep";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, shownTrace, type Selection, type Trace } from "./model/selection";
 import { comparable, marksUnknown } from "./model/since";
@@ -770,10 +781,17 @@ function Workspace(): React.JSX.Element {
   const [health, setHealth] = useState<readonly Health[]>([]);
   // Only the newest check's answer is taken: an older one may end after another project opened.
   const checks = useRef(newestOnly<readonly Health[]>());
+  // Read when a check ends, not when `recheck` was made.
+  const tryingNow = useRef(trying);
+  tryingNow.current = trying;
   const recheck = useCallback((): void => {
     checks.current.ask(
       () => backend.checkUseCases(),
-      setHealth,
+      (found) => {
+        setHealth(found);
+        // Rust lets go of a repair the check no longer offers: its preview goes too.
+        if (staleRepair(tryingNow.current.tried, found)) void tryingNow.current.back();
+      },
       () => {
         setHealth([]);
       },
@@ -808,15 +826,20 @@ function Workspace(): React.JSX.Element {
   const titleOf = useCallback((id: string): string => project?.cases.find((c) => c.id === id)?.title ?? id, [project]);
   const repoint = useCallback(
     async (id: string, to: Repoint): Promise<string | null> => {
+      // Another project opened meanwhile changes nothing here; another use case picked keeps the canvas.
+      const mine = begun({ runs, projects });
       try {
         const p = await backend.repointUseCase(id, to);
+        if (!mine.project()) return null;
         // The diagram from before a repair's preview comes back first: a key site of another use
         // case runs nothing, and the preview must not stay on screen. The re-point is saved by
         // now, so a diagram that fails to come back does not undo what the project shows.
         await trying.back().catch(() => undefined);
+        if (!mine.project()) return null;
         setPointing(null);
         setProject(p);
         say(to.kind === "key" ? `${titleOf(id)} now starts by its key` : `Re-pointed ${titleOf(id)}`);
+        if (!mine.canvas()) return null;
         if (rerunsAfterRepoint(to, id, useCase)) {
           setPanel("inspector");
           void runCase(id);
@@ -1011,11 +1034,14 @@ function Workspace(): React.JSX.Element {
                 onRepoint={repoint}
                 onRemove={removeCase}
                 onPick={(id) => {
-                  // The diagram from before a preview comes back first, so search and "Point … here" show.
+                  // The diagram from before a preview comes back first, so search and "Point … here" show;
+                  // not once another project opened or another use case ran meanwhile.
+                  const mine = begun({ runs, projects });
                   void trying
                     .back()
                     .catch(() => undefined)
                     .then(() => {
+                      if (!mine.canvas()) return;
                       setPointing(id);
                       setPanel("inspector");
                       say(`Find the function with search, then choose Point ${titleOf(id)} here`);

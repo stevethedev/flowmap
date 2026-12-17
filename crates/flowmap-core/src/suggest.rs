@@ -485,7 +485,11 @@ impl<'w, 'a> Schedules<'w, 'a> {
     fn class_of(&self, callee: &Expression<'_>) -> Option<(String, String)> {
         let imports = &self.ws.files.at(self.file).imports;
         match callee.without_parentheses() {
-            Expression::Identifier(id) => imports.get(id.name.as_str()).map(|i| (i.module.clone(), i.name.clone())),
+            // A whole module's import is named by its local name, as the walk names it (`Run::outside_class`).
+            Expression::Identifier(id) => imports.get(id.name.as_str()).map(|i| {
+                let name = if i.name == "default" || i.name == "*" { id.name.to_string() } else { i.name.clone() };
+                (i.module.clone(), name)
+            }),
             Expression::StaticMemberExpression(m) => match &m.object {
                 Expression::Identifier(o) => imports
                     .get(o.name.as_str())
@@ -532,7 +536,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
             }
             FnDef::Arrow(arrow) => callees.visit_arrow_function_expression(arrow),
         }
-        inner.iter().all(|n| callees.names.contains(*n))
+        let reached = callees.reached();
+        inner.iter().all(|n| reached.contains(*n))
     }
 
     /// Reads with `named`, when there is one, as the innermost named function.
@@ -614,18 +619,63 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
     r.found
 }
 
-/// The names a function calls by name, `later()`, in its body and the functions made there.
+/// The names a function calls by name, `later()`, by the named function made in it that makes
+/// each call (none for its own body; an inline callback's calls are its holder's, Rule 1.17).
 #[derive(Default)]
 struct Callees {
-    names: BTreeSet<String>,
+    calls: BTreeMap<Option<String>, BTreeSet<String>>,
+    /// The named functions being read, innermost last.
+    named: Vec<String>,
+}
+
+impl Callees {
+    /// The names called when the function runs: its own calls, and those of each named function
+    /// they reach.
+    fn reached(&self) -> BTreeSet<String> {
+        let mut reached = BTreeSet::new();
+        let mut next: Vec<&String> = self.calls.get(&None).into_iter().flatten().collect();
+        while let Some(n) = next.pop() {
+            if reached.insert(n.clone()) {
+                next.extend(self.calls.get(&Some(n.clone())).into_iter().flatten());
+            }
+        }
+        reached
+    }
+
+    fn within(&mut self, named: Option<String>, read: impl FnOnce(&mut Self)) {
+        let pushed = named.is_some();
+        self.named.extend(named);
+        read(self);
+        if pushed {
+            self.named.pop();
+        }
+    }
 }
 
 impl<'a> Visit<'a> for Callees {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Expression::Identifier(id) = it.callee.without_parentheses() {
-            self.names.insert(id.name.to_string());
+            self.calls.entry(self.named.last().cloned()).or_default().insert(id.name.to_string());
         }
         walk::walk_call_expression(self, it);
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        let named = match it {
+            Statement::FunctionDeclaration(func) => func.id.as_ref().map(|id| id.name.to_string()),
+            _ => None,
+        };
+        self.within(named, |v| walk::walk_statement(v, it));
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+            (BindingPattern::BindingIdentifier(id), Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))) => {
+                Some(id.name.to_string())
+            }
+            _ => None,
+        };
+        self.within(named, |v| walk::walk_variable_declarator(v, it));
     }
 }
 
@@ -1286,6 +1336,10 @@ mod tests {
         };
         assert!(schedules(&[("main.ts", &main(""))], "").is_empty());
         assert_eq!(schedules(&[("main.ts", &main("later();"))], ""), ["a schedule | main.ts:a:schedule"]);
+        // Called only by a nested function nothing calls, `later` does not run either; called by
+        // one that runs, it does.
+        assert!(schedules(&[("main.ts", &main("function unused() { later(); }"))], "").is_empty());
+        assert_eq!(schedules(&[("main.ts", &main("function a() { later(); }\n  a();"))], ""), ["a schedule | main.ts:a:schedule"]);
         let arrow = "import { Queue } from \"bullmq\";\n\
                      export function main() {\n  const q = new Queue(\"a\");\n  \
                      const later = () => q.add(\"x\", {}, { repeat: { every: 1 } });\n}\n";
@@ -1294,6 +1348,16 @@ mod tests {
                       export function main() {\n  const q = new Queue(\"a\");\n  \
                       [1].forEach(() => q.add(\"x\", {}, { repeat: { every: 1 } }));\n}\n";
         assert_eq!(schedules(&[("main.ts", inline)], ""), ["a schedule | main.ts:a:schedule"]);
+    }
+
+    /// A client class imported by default is named by its local name, as the walk names it
+    /// (`Run::outside_class`).
+    #[test]
+    fn a_default_imported_client_class_makes_a_schedule() {
+        let catalog = "[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.add\"\nactor = \"Queue\"\npayload = 1\nrepeat_arg = 2\n";
+        let main = "import Jobs from \"@acme/jobs\";\n\
+                    export function main() { const q = new Jobs(\"reports\"); q.add(\"x\", {}, { repeat: { every: 1 } }); }\n";
+        assert_eq!(schedules(&[("main.ts", main)], catalog), ["reports schedule | main.ts:reports:schedule"]);
     }
 
     /// A sink with an options argument and no actor has no Scheduler use case: the walk keeps

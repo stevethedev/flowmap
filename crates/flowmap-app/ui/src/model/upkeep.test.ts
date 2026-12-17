@@ -4,6 +4,7 @@ import {
   afterRemove,
   attention,
   attentionLabel,
+  begun,
   broken,
   isRepairKey,
   keyOffers,
@@ -11,6 +12,7 @@ import {
   repairKey,
   rerunsAfterRepoint,
   siteDiff,
+  staleRepair,
 } from "./upkeep";
 
 const health = (id: string, over: Partial<Health> = {}): Health => ({
@@ -149,5 +151,34 @@ describe("after a use case is re-pointed", () => {
     expect(rerunsAfterRepoint({ kind: "box", id: "x.ts#f" }, "a", "b")).toBe(true);
     expect(rerunsAfterRepoint({ kind: "key" }, "a", "a")).toBe(true);
     expect(rerunsAfterRepoint({ kind: "key" }, "a", "b")).toBe(false);
+  });
+});
+
+describe("staleRepair", () => {
+  const offered = health("digest", { problem: "x", candidates: [{ entry: "now/a.ts#main", site: null, why: "moved" }] });
+  const key = repairKey("digest", { entry: "now/a.ts#main", site: null });
+
+  it("is a tried repair the check no longer offers, as Rust's stale_repair says", () => {
+    expect(staleRepair(key, [health("digest")])).toBe(true);
+    expect(staleRepair(key, [])).toBe(true);
+  });
+
+  it("is not one still offered, a tried suggestion, or nothing tried", () => {
+    expect(staleRepair(key, [offered])).toBe(false);
+    expect(staleRepair("suggestion-1", [])).toBe(false);
+    expect(staleRepair(null, [])).toBe(false);
+  });
+});
+
+describe("begun", () => {
+  it("owns the project until another opens, and the canvas until another use case runs too", () => {
+    const counters = { runs: { current: 1 }, projects: { current: 1 } };
+    const mine = begun(counters);
+    expect([mine.project(), mine.canvas()]).toEqual([true, true]);
+    counters.runs.current = 2;
+    expect([mine.project(), mine.canvas()]).toEqual([true, false]);
+    counters.projects.current = 2;
+    expect([mine.project(), mine.canvas()]).toEqual([false, false]);
+    expect(begun(counters).canvas()).toBe(true);
   });
 });

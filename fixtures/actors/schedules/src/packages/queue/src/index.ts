@@ -3,16 +3,5 @@ export enum QueueName {
   Digest = 'digest',
 }
 
-export interface AddJobOptions {
-  readonly repeat?: string
-  readonly jobId?: string
-}
-
-export interface QueueClient {
-  add(name: string, data: object, options?: AddJobOptions): Promise<void>
-}
-
-export interface QueueProvider {
-  createQueue(name: QueueName): QueueClient
-}
-
+// The seam's types behind a star export: a lookup by type follows it (`Workspace::type_at`).
+export * from './types'

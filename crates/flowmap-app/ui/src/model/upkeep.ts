@@ -73,6 +73,26 @@ export function isRepairKey(id: string): boolean {
   return id.startsWith(PREFIX);
 }
 
+/** Whether the repair tried as `tried` is no longer one the check `found` offers, as Rust's `stale_repair` says:
+ * then its preview goes. */
+export function staleRepair(tried: string | null, found: readonly Health[]): boolean {
+  return tried !== null && isRepairKey(tried) && !found.some((h) => h.candidates.some((c) => repairKey(h.id, c) === tried));
+}
+
+/** The app's counters: each use case run, and each project opened. */
+export interface Counters {
+  readonly runs: { readonly current: number };
+  readonly projects: { readonly current: number };
+}
+
+/** What a continuation begun now still owns when it resumes: the project, until another opens, and the canvas,
+ * until another use case runs too. */
+export function begun(counters: Counters): { readonly project: () => boolean; readonly canvas: () => boolean } {
+  const [n, p0] = [counters.runs.current, counters.projects.current];
+  const project = (): boolean => counters.projects.current === p0;
+  return { project, canvas: () => project() && counters.runs.current === n };
+}
+
 /** Asks again and again, taking only the newest answer: a check that ends after a newer one began is dropped. */
 export interface NewestOnly<T> {
   readonly ask: (ask: () => Promise<T>, take: (t: T) => void, fail: () => void) => void;

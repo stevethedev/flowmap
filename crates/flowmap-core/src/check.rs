@@ -10,8 +10,8 @@ use crate::suggest::def_span;
 use crate::workspace::{File, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, CallExpression, Expression, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName,
-    JSXAttributeValue, ObjectPropertyKind, Statement, TSTypeAnnotation, VariableDeclarator,
+    ArrowFunctionBody, ArrowFunctionExpression, BindingPattern, CallExpression, Expression, FormalParameters, FunctionBody, JSXAttribute,
+    JSXAttributeName, JSXAttributeValue, ObjectPropertyKind, Statement, TSTypeAnnotation, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -88,6 +88,10 @@ struct Places {
     /// Names and members a JSX attribute is given (`onClick={exportDrawing}`), each with the
     /// indexed function the attribute is in (empty at the top level) and its event (`Click`).
     jsx: BTreeSet<(String, String, String)>,
+    /// By line: the JSX attributes there handed a function, each with the indexed function it is
+    /// in, its event, and the name it is given by (none for one made inline). The walk finds a
+    /// line site with an event by its attribute's line (`flow::site_match`).
+    jsx_lines: BTreeSet<(usize, String, String, Option<String>)>,
 }
 
 /// The names a file's calls may hand a function by, for a lookup without a walk.
@@ -199,12 +203,15 @@ impl Places {
         // not by a prop it was handed nor by what another component makes (`suggest::made_near`).
         let top = crate::suggest::made_at_top(names.ws, names.file, program);
         let mut near: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        v.out.jsx.retain(|(inside, n, _)| {
-            let made = near.entry(inside.clone()).or_insert_with(|| {
-                f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(names.ws, names.file, def, &top))
-            });
-            made.contains(n)
-        });
+        let mut made_near = |inside: &String, n: &String| {
+            near.entry(inside.clone())
+                .or_insert_with(|| {
+                    f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(names.ws, names.file, def, &top))
+                })
+                .contains(n)
+        };
+        v.out.jsx.retain(|(inside, n, _)| made_near(inside, n));
+        v.out.jsx_lines.retain(|(_, inside, _, n)| n.as_ref().is_none_or(|n| made_near(inside, n)));
         // A repeatable job is found by `<queue>:schedule` in the function that adds it.
         for (start, queue) in crate::suggest::Schedules::of(names.ws, names.file, program) {
             let inside = v.inside(start).unwrap_or_default();
@@ -278,9 +285,20 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         // runs every function `queue.retry("audit", a, b)` is handed, so its key is neither's,
         // and a later `queue.process("audit", …)` does not get it either.
         let own = key.filter(|_| handed == 1 && first);
-        for a in &it.arguments {
-            if let Some(e) = a.as_expression().filter(|e| is_fn(e)) {
-                self.made(e.span().start, own.clone());
+        for e in it.arguments.iter().filter_map(|a| a.as_expression()) {
+            match e.without_parentheses() {
+                e if is_fn(e) => self.made(e.span().start, own.clone()),
+                // `route({ url, handler })`: the key names the object's one function, and neither of two.
+                Expression::ObjectExpression(o) => {
+                    let mut fns = o.properties.iter().filter_map(|p| match p {
+                        ObjectPropertyKind::ObjectProperty(p) => Some(p.value.without_parentheses()).filter(|v| is_fn(v)),
+                        ObjectPropertyKind::SpreadProperty(_) => None,
+                    });
+                    if let (Some(f), None) = (fns.next(), fns.next()) {
+                        self.made(f.span().start, own.clone());
+                    }
+                }
+                _ => {}
             }
         }
         walk::walk_call_expression(self, it);
@@ -326,6 +344,18 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         self.shadowed.truncate(was);
     }
 
+    // An arrow's expression body is its body too: `({ save }) => <button onClick={save} />`.
+    fn visit_arrow_function_body(&mut self, it: &ArrowFunctionBody<'a>) {
+        if matches!(it, ArrowFunctionBody::FunctionBody(_)) {
+            walk::walk_arrow_function_body(self, it);
+            return;
+        }
+        let was = self.shadowed.len();
+        self.shadowed.append(&mut self.params);
+        walk::walk_arrow_function_body(self, it);
+        self.shadowed.truncate(was);
+    }
+
     fn visit_expression(&mut self, it: &Expression<'a>) {
         if let Expression::FunctionExpression(f) = it {
             self.made(f.span.start, None);
@@ -339,22 +369,27 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 JSXAttributeName::Identifier(n) => n.name.strip_prefix("on").unwrap_or(&n.name).to_owned(),
                 JSXAttributeName::NamespacedName(_) => String::new(),
             };
+            let inside = self.inside(it.span.start).unwrap_or_default();
+            let line = self.line(it.span.start);
             // `onClick={(save)}` is `save`, as discovery and the walk read it.
-            match c.expression.as_expression().map(Expression::without_parentheses) {
+            let handed = match c.expression.as_expression().map(Expression::without_parentheses) {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
-                Some(Expression::Identifier(id)) if self.shadowed.iter().any(|s| s == id.name.as_str()) => {}
-                Some(Expression::Identifier(id)) => {
-                    let inside = self.inside(it.span.start).unwrap_or_default();
-                    self.out.jsx.insert((inside, id.name.to_string(), event));
-                }
+                Some(Expression::Identifier(id)) if self.shadowed.iter().any(|s| s == id.name.as_str()) => None,
+                Some(Expression::Identifier(id)) => Some(Some(id.name.to_string())),
                 // `handlers.remove` is named `remove`, as the walk names it.
-                Some(Expression::StaticMemberExpression(m)) => {
-                    let inside = self.inside(it.span.start).unwrap_or_default();
-                    self.out.jsx.insert((inside, m.property.name.to_string(), event));
-                }
+                Some(Expression::StaticMemberExpression(m)) => Some(Some(m.property.name.to_string())),
                 // A DOM event's inline handler is found by the line of its attribute.
-                Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) => self.made(it.span.start, None),
-                _ => {}
+                Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) => {
+                    self.made(it.span.start, None);
+                    Some(None)
+                }
+                _ => None,
+            };
+            if let Some(name) = handed {
+                if let Some(n) = &name {
+                    self.out.jsx.insert((inside.clone(), n.clone(), event.clone()));
+                }
+                self.out.jsx_lines.insert((line, inside, event, name));
             }
         }
         walk::walk_jsx_attribute(self, it);
@@ -409,6 +444,20 @@ impl Lookup<'_, '_> {
             return h;
         };
         let p = self.places.get(sf);
+        if let (Ok(line), Some(event)) = (at.parse::<usize>(), e.event.as_deref()) {
+            // A line site with an event is found by an attribute of that event on the line (`flow::site_match`).
+            let attrs = || p.into_iter().flat_map(|p| &p.jsx_lines).filter(|(_, i, ev, _)| i == name && ev == event);
+            if !attrs().any(|(l, ..)| *l == line) {
+                h.problem = Some(format!("no {event} handler is at {site}"));
+                let sites: BTreeSet<String> =
+                    attrs().map(|(l, _, _, n)| n.as_ref().map_or_else(|| format!("{srel}:{l}"), |n| format!("{srel}:{n}"))).collect();
+                h.candidates = sites
+                    .into_iter()
+                    .map(|s| Candidate { entry: e.entry.clone(), site: Some(s), why: format!("{event} in {name}") })
+                    .collect();
+            }
+            return h;
+        }
         if let Ok(line) = at.parse::<usize>() {
             match p.and_then(|p| p.made.get(&line)) {
                 Some((_, Some(k))) if p.is_some_and(|p| p.key_names(line, k)) => {
@@ -623,6 +672,47 @@ mod tests {
                     const save = () => \"saved\";\n  return <button onClick={save}>x</button>;\n}\n";
         let h = health_of(&[("Toolbar.tsx", text)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:save", Some("Click"));
         assert_eq!(h.problem, None, "{h:?}");
+    }
+
+    /// An arrow's expression body is its body too: `Button`'s `save` is its prop, not the
+    /// file's function.
+    #[test]
+    fn an_arrow_parameter_hides_a_function_in_an_expression_body() {
+        let text = "function save() {}\nexport const Button = ({ save }) => <button onClick={save} />;\n";
+        let h = health_of(&[("Button.tsx", text)], "Button.tsx#Button", "Button.tsx:save", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+    }
+
+    /// A line site with an event is found by an attribute of that event on the line, as the walk
+    /// finds it: an inline handler for another event is not it, and a named handler made on
+    /// another line is.
+    #[test]
+    fn a_line_site_with_an_event_is_found_by_its_attribute() {
+        let inline = "export function Toolbar() {\n  return <button onMouseDown={() => 1}>x</button>;\n}\n";
+        let other = health_of(&[("Toolbar.tsx", inline)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:2", Some("Click"));
+        assert!(other.problem.is_some(), "{other:?}");
+        let own = health_of(&[("Toolbar.tsx", inline)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:2", Some("MouseDown"));
+        assert_eq!(own.problem, None, "{own:?}");
+        let named = "export function Toolbar() {\n  const save = () => \"saved\";\n  return <button onClick={save}>x</button>;\n}\n";
+        let h = health_of(&[("Toolbar.tsx", named)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:3", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+        let lost = health_of(&[("Toolbar.tsx", named)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:9", Some("Click"));
+        let sites: Vec<Option<&str>> = lost.candidates.iter().map(|c| c.site.as_deref()).collect();
+        assert_eq!(sites, [Some("Toolbar.tsx:save")], "{lost:?}");
+    }
+
+    /// A function handed in an object with a key (`route({ url, handler })`) has the key site,
+    /// when it is the object's one function.
+    #[test]
+    fn a_function_in_a_keyed_object_has_the_key_site() {
+        let given = |object: &str| {
+            let text = format!(
+                "import Fastify from \"fastify\";\nexport function main(): void {{\n  const app = Fastify();\n  app.route({object});\n}}\n"
+            );
+            health(&[("routes.ts", &text)], "routes.ts#main", "routes.ts:4").key_site
+        };
+        assert_eq!(given("{ url: \"/jobs\", handler: async () => 1 }"), Some("routes.ts:/jobs".into()));
+        assert_eq!(given("{ url: \"/jobs\", preHandler: async () => 0, handler: async () => 1 }"), None);
     }
 
     /// When a call with the key sits in a function made inside the entry and run later, the

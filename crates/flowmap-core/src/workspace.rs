@@ -515,11 +515,16 @@ impl<'a> Workspace<'a> {
     /// Where a name exported by `file` is defined: through `export { a as b }`,
     /// `export { b } from "./m"` and `export * from "./m"`.
     fn follow(&self, file: usize, name: &str, depth: usize) -> Option<(usize, String)> {
-        let f = self.files.at(file);
-        let root = name.split('.').next().unwrap_or(name);
         let defines = |f: &File<'_>, n: &str| {
             f.fns.contains_key(n) || f.classes.contains_key(n) || f.fns.keys().any(|k| k.starts_with(&format!("{n}.")))
         };
+        self.follow_by(file, name, depth, &defines)
+    }
+
+    /// `follow`, a star export taken when its file `defines` the name: a value or, for a type, a type.
+    fn follow_by(&self, file: usize, name: &str, depth: usize, defines: &impl Fn(&File<'_>, &str) -> bool) -> Option<(usize, String)> {
+        let f = self.files.at(file);
+        let root = name.split('.').next().unwrap_or(name);
         if let Some(local) = f.exports.get(name) {
             return Some((file, local.clone()));
         }
@@ -527,10 +532,10 @@ impl<'a> Workspace<'a> {
             return Some((file, name.to_owned()));
         }
         if let Some((t, n)) = f.reexports.get(name) {
-            return self.follow((*t)?, n, depth + 1);
+            return self.follow_by((*t)?, n, depth + 1, defines);
         }
         for &t in &f.star_exports {
-            if let Some((tf, n)) = self.follow(t, name, depth + 1)
+            if let Some((tf, n)) = self.follow_by(t, name, depth + 1, defines)
                 && defines(self.files.at(tf), n.split('.').next().unwrap_or(&n))
             {
                 return Some((tf, n));
@@ -607,7 +612,9 @@ impl<'a> Workspace<'a> {
             return Some((file, name.to_owned()));
         }
         let imp = f.imports.get(name)?;
-        let (t, local) = self.follow(imp.file?, &imp.name, 0)?;
+        // Behind `export * from "./types"` an interface is defined as a type, not a value.
+        let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
+        let (t, local) = self.follow_by(imp.file?, &imp.name, 0, &declares)?;
         let tf = self.files.at(t);
         (tf.types.contains_key(&local) || tf.classes.contains_key(&local)).then_some((t, local))
     }
