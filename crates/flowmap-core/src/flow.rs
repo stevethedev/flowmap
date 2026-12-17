@@ -2284,21 +2284,20 @@ impl<'a> Run<'_, 'a> {
         // `registerAfter("x", () => before(), () => job())` names the second function.
         let start = def.span_start();
         // Keys are read with their file (`call_here`), so a call in another file names nothing here.
+        // Only a function made inside the call takes its key: one a factory makes in its own body
+        // (`makeHandler("digest", {})`) is not what a later `process("digest", …)` hands.
         let by_key = self
             .call_keys
             .last()
-            .filter(|c| c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
+            .filter(|c| c.file == frame.file && (c.span.start..c.span.end).contains(&start) && c.handler.is_none_or(|h| h.start == start))
             .and_then(|c| c.key.clone());
         // Never one inside another argument of a registration around it, however deep
         // (`wrap(() => before())`), by line or by key (`wrap("x", …)` in `registerAfter("x", …)`):
         // one the handler makes is its own.
         let outside = self.outside_other_args(frame.file, start);
-        // The key is offered only for a function made inside its call: one a factory makes
-        // (`makeHandler("digest", {})`) has no such call around it when the factory is walked alone.
         if let Some(k) = &by_key
             && outside
             && !self.start_keys.contains_key(k)
-            && self.call_keys.last().is_some_and(|c| (c.span.start..c.span.end).contains(&start))
         {
             self.start_keys.insert(k.clone(), Some(at));
         }
