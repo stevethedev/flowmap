@@ -917,21 +917,26 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
     }
     // Where each file's lines start, found once: a big file has thousands of places to name.
     let mut newlines: HashMap<usize, Vec<usize>> = HashMap::new();
+    // `rel:line` of byte `start`, counted as `Run::line_of` does (an offset past the end is on the last line).
+    let mut line = |file: usize, start: u32| {
+        let f = ws.files.at(file);
+        let nl = newlines.entry(file).or_insert_with(|| f.text.match_indices('\n').map(|(i, _)| i).collect());
+        format!("{}:{}", f.rel, nl.partition_point(|i| *i < start as usize) + 1)
+    };
     let hits: BTreeSet<crate::catalog::Hit> = std::mem::take(&mut r.hits)
         .into_iter()
-        .map(|h| {
-            let f = ws.files.at(h.file);
-            let nl = newlines.entry(h.file).or_insert_with(|| f.text.match_indices('\n').map(|(i, _)| i).collect());
-            let site = format!("{}:{}", f.rel, nl.partition_point(|i| *i < h.start as usize) + 1);
-            crate::catalog::Hit { site, kind: h.kind.to_owned(), module: h.module, function: h.function, box_id: h.box_id }
+        .map(|h| crate::catalog::Hit {
+            site: line(h.file, h.start),
+            kind: h.kind.to_owned(),
+            module: h.module,
+            function: h.function,
+            box_id: h.box_id,
         })
         .collect();
     let mut line_at = |file: usize, start: u32| {
-        let f = ws.files.at(file);
         // Some sites are synthetic (past the end of the text): they have no line.
-        f.text.get(..start as usize)?;
-        let nl = newlines.entry(file).or_insert_with(|| f.text.match_indices('\n').map(|(i, _)| i).collect());
-        Some(format!("{}:{}", f.rel, nl.partition_point(|i| *i < start as usize) + 1))
+        ws.files.at(file).text.get(..start as usize)?;
+        Some(line(file, start))
     };
     for (d, file, start) in std::mem::take(&mut r.sites_of) {
         if let Some(at) = line_at(file, start) {

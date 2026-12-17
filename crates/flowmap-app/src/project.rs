@@ -6,6 +6,7 @@ use flowmap_core::Entry;
 use flowmap_core::catalog::{Catalog, Teach};
 use flowmap_core::flow::Names;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -220,10 +221,10 @@ fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
         // `sink = [{ … }]` reads as `[[sink]]` does. Such a key comes before every `[[…]]` header, so its
         // entries, which have no place of their own, go first.
         let (tables, inline) = match item.as_array_of_tables() {
-            Some(tables) => (tables.clone(), false),
+            Some(tables) => (Cow::Borrowed(tables), false),
             None => match item.clone().into_array_of_tables() {
-                Ok(tables) => (tables, true),
-                Err(_) => continue,
+                Ok(tables) => (Cow::Owned(tables), true),
+                Err(_not_tables) => continue,
             },
         };
         for (index, table) in tables.iter().enumerate() {
