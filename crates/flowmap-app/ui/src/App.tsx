@@ -663,7 +663,9 @@ function Workspace(): React.JSX.Element {
                 onClose={() => {
                   const edited = teach.editing !== null;
                   void teach.stop();
-                  setPanel(edited ? "catalog" : "diagnostics");
+                  // The catalog skipped its re-reads while the entry was open: read it again.
+                  if (edited) showCatalog();
+                  else setPanel("diagnostics");
                 }}
               />
             ) : view ? (
