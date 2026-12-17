@@ -1185,8 +1185,13 @@ mod settings_tests {
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let epoch = state.settings_epoch.load(Ordering::SeqCst);
         assert!(lock(&state.system).put(0, flowmap_core::system::system(&[])));
+        assert!(lock(&state.across).put(0, Arc::new(Across::default())));
         replace_project(&state, None);
-        lock(&state.system).get().unwrap_err();
+        assert_eq!(lock(&state.system).get().map(drop), Err(1));
+        // The reach and the system cases were worked out from the last project too.
+        assert_eq!(lock(&state.across).get().map(drop), Err(1));
+        // A walk of every use case begun before stores nothing.
+        assert!(!lock(&state.across).put(0, Arc::new(Across::default())));
         assert!(!fresh(generation, state.generation.load(Ordering::SeqCst), epoch, state.settings_epoch.load(Ordering::SeqCst)));
     }
 

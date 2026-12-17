@@ -10,11 +10,10 @@
 use crate::store::{SavedView, Store};
 use crate::teach::{self, Preview, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
-use crate::{Across, UnknownLists};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Shown, Step,
-    SuggestedUseCase, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled, step,
-    store_compiler, tsc, watch, write_atomic,
+    Across, Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Shown, Step,
+    SuggestedUseCase, UnknownLists, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled,
+    step, store_compiler, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
