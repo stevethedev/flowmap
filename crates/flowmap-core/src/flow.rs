@@ -575,9 +575,11 @@ struct Run<'w, 'a> {
     call_at: Option<(usize, u32)>,
     /// The entry names a function by its line, not a DOM event: any function made there.
     site_handler: bool,
-    /// The DOM event prop (`onClick`) whose handler is running: a function made now runs only
-    /// inside it, and an entry holds one site, so it offers no start (Rule 6.16).
-    in_event: Option<String>,
+    /// The box of the event or site handler running: a function made in it now runs only inside
+    /// that handler, and an entry holds one site, so it offers no start (Rule 6.16).
+    deferred: Option<String>,
+    /// Functions made while their box ran as a handler (`deferred`), by index into `closures`.
+    deferred_closures: HashSet<usize>,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
@@ -846,7 +848,8 @@ fn setup<'w, 'a>(
         sites: Vec::new(),
         call_at: None,
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
-        in_event: None,
+        deferred: None,
+        deferred_closures: HashSet::new(),
         entry_actor: entry.actor.clone(),
         entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
@@ -2161,6 +2164,9 @@ impl<'a> Run<'_, 'a> {
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
         self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
         let c = self.closures.len() - 1;
+        if self.deferred.as_deref() == Some(frame.box_id.as_str()) {
+            self.deferred_closures.insert(c);
+        }
         let at = (frame.file, def.span_start());
         // An entry whose site is a function made on that line, with no event: the function
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
@@ -2502,19 +2508,23 @@ impl<'a> Run<'_, 'a> {
             return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
         }
         let name = self.catalog_name(frame, &t.tag, &receiver);
-        let fluent = name.as_ref().is_some_and(|(m, f)| self.ws.catalog.fluent(m, f));
-        let callback = name.as_ref().filter(|(m, f)| self.ws.catalog.callback(m, f)).cloned();
-        // A `[[fluent]]` tag is its receiver (Rule 6.12).
-        if fluent && !receiver.is_empty() {
-            return Val::Data(receiver);
+        let fluent = name.as_ref().and_then(|(m, f)| self.ws.catalog.fluent_entry(m, f)).cloned();
+        let callback = name.as_ref().and_then(|(m, f)| Some((self.ws.catalog.callback_entry(m, f)?.clone(), m.clone(), f.clone())));
+        // A `[[fluent]]` tag is its receiver (Rule 6.12). Each entry applied is recorded by its own key, as for a call.
+        if let Some(entry) = &fluent {
+            self.hit(frame, "fluent", &entry.module, &entry.function, t.span.start);
+            if !receiver.is_empty() {
+                return Val::Data(receiver);
+            }
         }
         // A `[[callback]]` tag runs the functions among its values, given a value of its
         // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
-        if let Some((module, function)) = callback {
+        if let Some((entry, module, function)) = callback {
+            self.hit(frame, "callback", &entry.module, &entry.function, t.span.start);
             if let Some(out) = self.run_callbacks(frame, &module, &function, &args, t.span.start) {
                 return out;
             }
-        } else if !fluent {
+        } else if fluent.is_none() {
             let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
             // A template hands no function: never an entry point's registration (Rule 6.15).
             self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start, None);
@@ -2897,19 +2907,28 @@ impl<'a> Run<'_, 'a> {
     /// first as discovery reads it (`suggest::entry_point_of`), so a `module = "*"` entry on a
     /// parameter's method names the same argument here; then by the catalog's name for the
     /// call (`boundary_name`), for a receiver known by its type (`this.jobs`, a typed local).
-    fn entry_point_handler(&self, frame: &Frame, callee: &Expression<'_>) -> Option<usize> {
-        let handler = |p: &EntryPoint| match p {
-            EntryPoint::Call { handler, .. } => Some(*handler),
-            _ => None,
-        };
+    /// The arguments it may be, in the order the entry lists them (`handler = [1, 2]`).
+    fn entry_point_handler(&self, frame: &Frame, callee: &Expression<'_>) -> Option<&[usize]> {
+        fn handler(p: &EntryPoint) -> Option<&[usize]> {
+            match p {
+                EntryPoint::Call { handler, .. } => Some(handler.indexes()),
+                _ => None,
+            }
+        }
         let file = self.ws.files.at(frame.file);
         let is_local = |root: &str| frame.locals.contains_key(root);
-        if let Some((p, _)) = crate::suggest::entry_point_of(self.ws, file, frame.class.as_deref(), is_local, callee) {
+        if let Some((p, _)) = crate::suggest::entry_point_of(self.ws, file, frame.class.as_deref(), is_local, |_| None, callee) {
             return handler(p);
         }
         let (module, function) = self.boundary_name(frame, callee)?;
         let path: Vec<&str> = function.split('.').collect();
         self.ws.catalog.entry_point.iter().filter(|p| p.calls(Some(&module), &path)).find_map(handler)
+    }
+
+    /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
+    fn hands_fn(&self, frame: &Frame, args: &[Argument<'_>], i: usize) -> bool {
+        crate::suggest::handler_arg(args, i)
+            .is_some_and(|e| crate::suggest::function_start(e).is_some() || self.peek_fn(frame, e).is_some())
     }
 
     /// A DOM event prop (Rule 6.1), or a prop a catalog entry point names (`props = "action"`,
@@ -3017,12 +3036,8 @@ impl<'a> Run<'_, 'a> {
         let path: Vec<&str> = function.split('.').collect();
         // The first entry that matches, as discovery takes it (`suggest::entry_point_of`).
         let handed: &[Argument<'_>] = call.map_or(&[], |(c, _)| &c.arguments);
-        let callable = |i: usize| {
-            crate::suggest::handler_arg(handed, i)
-                .is_some_and(|e| crate::suggest::function_start(e).is_some() || self.peek_fn(frame, e).is_some())
-        };
         if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
-            && callable(*handler)
+            && handler.indexes().iter().any(|&i| self.hands_fn(frame, handed, i))
         {
             return;
         }
@@ -3093,27 +3108,38 @@ impl<'a> Run<'_, 'a> {
     /// function and makes it, else the function's line. A site finds the first function the
     /// walk meets there, in any call, known or not: a key finds the first function its call is
     /// handed (`start_keys`), a line the first function made on it (`made`). A line or key is
-    /// offered only to the function that owns it (Rule 6.16).
+    /// offered only to the function that owns it (Rule 6.16). An object argument holding one
+    /// function (`route({ url, handler })`) is that function at that argument; one holding more
+    /// offers none.
     fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
-        let is_fn = |v: &Val| matches!(v, Val::Func(..) | Val::Closure(_));
-        let Some(first) = handed.iter().position(is_fn) else {
+        let is_fn = |v: &&Val| matches!(v, Val::Func(..) | Val::Closure(_));
+        let handed: Vec<Option<&Val>> = handed
+            .iter()
+            .map(|v| match v {
+                Val::Group(items, ..) => match items.iter().map(|(_, v)| v).filter(is_fn).collect::<Vec<_>>()[..] {
+                    [f] => Some(f),
+                    _ => None,
+                },
+                v => Some(v).filter(is_fn),
+            })
+            .collect();
+        let Some(first) = handed.iter().position(Option::is_some) else {
             return Vec::new();
         };
-        let alone = handed.iter().filter(|v| is_fn(v)).count() == 1;
+        let alone = handed.iter().flatten().count() == 1;
         let place = |i: usize| {
             let cl = self.closures.at(i);
             (cl.file, cl.def.span_start())
         };
-        let keyed = self
-            .call_key(frame, c)
-            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
-            .filter(|k| alone && matches!(handed.get(first), Some(Val::Closure(i)) if self.start_keys.get(k) == Some(&Some(place(*i)))));
+        let keyed = self.call_key(frame, c).map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel)).filter(|k| {
+            alone && matches!(handed.get(first), Some(Some(Val::Closure(i))) if self.start_keys.get(k) == Some(&Some(place(*i))))
+        });
         let mut out = Vec::new();
         for (arg, v) in handed.iter().enumerate() {
             match v {
-                Val::Func(file, name) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
-                Val::Closure(_) if self.in_event.is_some() => {}
-                Val::Closure(i) => {
+                Some(Val::Func(file, name)) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
+                Some(Val::Closure(i)) if self.deferred_closures.contains(i) => {}
+                Some(Val::Closure(i)) => {
                     let at = place(*i);
                     let site = if arg == first && keyed.is_some() {
                         keyed.clone()
@@ -3907,14 +3933,18 @@ impl<'a> Run<'_, 'a> {
             .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
             .filter(|k| self.site_handler || !self.start_keys.contains_key(k));
         // A call entry point names the argument that is its handler (Rule 6.15): only that one,
-        // whether a site names the call by its key or the handler by its line. Read in every walk
-        // that could meet a function here, so a start is offered only by a line that finds it.
-        let handler_arg = if may_hand { self.entry_point_handler(frame, &c.callee) } else { None };
+        // the first it lists that is a function, whether a site names the call by its key or the
+        // handler by its line. Read in every walk that could meet a function here, so a start is
+        // offered only by a line that finds it. Handed no function there, the call registers nothing
+        // (`db.query(sql, cb)` matches `*.query`), and any function it is handed may be the site's, as
+        // for any call.
+        let listed = if may_hand { self.entry_point_handler(frame, &c.callee) } else { None };
+        let handler_arg = listed.and_then(|all| all.iter().copied().find(|&i| self.hands_fn(frame, &c.arguments, i)));
         let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         if let Some(k) = &key {
-            let site = self.site_match(k).filter(|s| !self.handler_sites.contains(s));
+            let site = self.site_match(k).filter(|s| self.site_handler && !self.handler_sites.contains(s));
             let unclaimed = !self.start_keys.contains_key(k);
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
@@ -4259,6 +4289,24 @@ impl<'a> Run<'_, 'a> {
                     self.param_types.insert(cl, (h.module.clone(), h.params.clone()));
                 }
                 return Val::Unknown;
+            }
+            // `new Store().get(p)`: an exchange or callback entry covers the call by type too.
+            if let Some(entry) = self.ws.catalog.exchange_entry(&module, &function).cloned() {
+                self.hit(frame, "exchange", &entry.module, &entry.function, c.span.start);
+                let args = self.eval_args(frame, &c.arguments);
+                return self.ask_actor(frame, &entry.actor, &function, &args, c.span.start);
+            }
+            if let Some(entry) = self.ws.catalog.callback_entry(&module, &function).cloned() {
+                self.hit(frame, "callback", &entry.module, &entry.function, c.span.start);
+                let args = self.eval_args(frame, &c.arguments);
+                if let Some(out) = self.run_callbacks(frame, &module, &function, &args, c.span.start) {
+                    return out;
+                }
+                let mut deps = receiver;
+                deps.extend(args.iter().flat_map(Val::data));
+                let result = self.fresh(frame, c.span.start, deps);
+                self.data.at_mut(result).hint.get_or_insert_with(|| format!("{}()", m.property.name));
+                return Val::one(result);
             }
         }
         // A method of a workspace class that implements an interface the catalog names a
@@ -5138,9 +5186,9 @@ impl<'a> Run<'_, 'a> {
         }
         frame.inset.insert(ev);
         self.stack = vec![t.box_id.clone()];
-        let was = self.in_event.replace(h.prop.clone());
+        let was = self.deferred.replace(t.box_id.clone());
         self.exec_body(&mut frame, t.def);
-        self.in_event = was;
+        self.deferred = was;
         for (d, from) in std::mem::take(&mut frame.updated) {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }
@@ -5223,7 +5271,9 @@ impl<'a> Run<'_, 'a> {
         }
         frame.inset.extend(&given);
         self.stack = vec![t.box_id.clone()];
+        let was = self.deferred.replace(t.box_id.clone());
         self.exec_body(&mut frame, t.def);
+        self.deferred = was;
         for (d, from) in std::mem::take(&mut frame.updated) {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }

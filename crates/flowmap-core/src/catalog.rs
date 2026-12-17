@@ -162,22 +162,27 @@ impl Catalog {
             }
             Some(v) => return Err(format!("version must be 1, not {v}")),
         }
-        let sinks = c
-            .sink
-            .iter()
-            .map(|s| (s.function.as_str(), vec![("payload", Some(s.payload)), ("target_arg", s.target_arg), ("repeat_arg", s.repeat_arg)]));
-        let points = c.entry_point.iter().filter_map(|p| match p {
-            EntryPoint::Call { function, handler, title, .. } => {
-                Some((function.as_str(), vec![("handler", Some(*handler)), ("title", *title)]))
-            }
-            EntryPoint::File { .. } | EntryPoint::Jsx { .. } => None,
+        let sinks = c.sink.iter().flat_map(|s| {
+            [("payload", Some(s.payload)), ("target_arg", s.target_arg), ("repeat_arg", s.repeat_arg)]
+                .map(|(name, at)| (s.function.as_str(), name, at))
         });
-        for (function, indexes) in sinks.chain(points) {
-            for (name, at) in indexes {
-                if at.is_some_and(|at| at > MAX_ARG) {
-                    return Err(format!("{name} of `{function}` must be at most {MAX_ARG}"));
-                }
+        let points = c.entry_point.iter().flat_map(|p| match p {
+            EntryPoint::Call { function, handler, title, .. } => {
+                let handlers = handler.indexes().iter().map(|at| (function.as_str(), "handler", Some(*at)));
+                handlers.chain([(function.as_str(), "title", *title)]).collect()
             }
+            EntryPoint::File { .. } | EntryPoint::Jsx { .. } => Vec::new(),
+        });
+        for (function, name, at) in sinks.chain(points) {
+            if at.is_some_and(|at| at > MAX_ARG) {
+                return Err(format!("{name} of `{function}` must be at most {MAX_ARG}"));
+            }
+        }
+        if let Some(function) = c.entry_point.iter().find_map(|p| match p {
+            EntryPoint::Call { function, handler, .. } if handler.indexes().is_empty() => Some(function),
+            _ => None,
+        }) {
+            return Err(format!("handler of `{function}` lists no argument"));
         }
         // An actor is one word: the trace format reads it as one (`Trace::parse`).
         let actors = c
@@ -332,7 +337,13 @@ impl Teach {
     #[must_use]
     pub fn covers(&self, module: &str, function: &str) -> bool {
         if let Self::EntryPoint { module: m, function: f, handler, title, actor } = self {
-            let point = EntryPoint::Call { module: m.clone(), function: f.clone(), handler: *handler, title: *title, actor: actor.clone() };
+            let point = EntryPoint::Call {
+                module: m.clone(),
+                function: f.clone(),
+                handler: HandlerArgs::One(*handler),
+                title: *title,
+                actor: actor.clone(),
+            };
             return point.calls(Some(module), &function.split('.').collect::<Vec<_>>());
         }
         let (m, f) = self.key();
@@ -419,12 +430,15 @@ impl Teach {
         all.extend(c.callback.into_iter().map(|x| Self::Callback { module: x.module, function: x.function }));
         all.extend(c.fluent.into_iter().map(|x| Self::Fluent { module: x.module, function: x.function }));
         all.extend(c.ignore.into_iter().map(|x| Self::Ignore { module: x.module, function: x.function }));
-        all.extend(c.entry_point.into_iter().filter_map(|p| match p {
-            EntryPoint::Call { module, function, handler, title, actor } => {
-                Some(Self::EntryPoint { module, function, handler, title, actor })
+        for p in c.entry_point {
+            if let EntryPoint::Call { module, function, handler, title, actor } = p {
+                // The app teaches one argument; a list is written in the catalog file.
+                let [handler] = handler.indexes()[..] else {
+                    return Err(format!("`{function}` lists more than one handler argument: edit it in the catalog file"));
+                };
+                all.push(Self::EntryPoint { module, function, handler, title, actor });
             }
-            EntryPoint::File { .. } | EntryPoint::Jsx { .. } => None,
-        }));
+        }
         match <[Self; 1]>::try_from(all) {
             Ok([one]) => Ok(one),
             Err(all) => Err(format!("write exactly one entry, not {}", all.len())),
@@ -450,8 +464,9 @@ pub enum EntryPoint {
     Call {
         module: String,
         function: String,
-        /// The argument that is the function.
-        handler: usize,
+        /// The argument that is the function, or a list of them: the first listed that is one
+        /// (`scheduleJob(spec, fn)` and `scheduleJob(name, spec, fn)` are `[1, 2]`).
+        handler: HandlerArgs,
         /// The argument whose text titles it; else the key it is the value of, if any.
         #[serde(default)]
         title: Option<usize>,
@@ -462,6 +477,26 @@ pub enum EntryPoint {
     File { files: String, exports: Vec<String>, actor: String },
     /// Event props on DOM elements whose name matches `props` (`on*` is `on` and a capital).
     Jsx { props: String, actor: String },
+}
+
+/// The argument an entry point registers: `handler = 1`, or `handler = [1, 2]` for the first
+/// listed argument that is a function.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum HandlerArgs {
+    One(usize),
+    Any(Vec<usize>),
+}
+
+impl HandlerArgs {
+    /// The arguments it may be, in the order they are tried.
+    #[must_use]
+    pub fn indexes(&self) -> &[usize] {
+        match self {
+            Self::One(i) => std::slice::from_ref(i),
+            Self::Any(v) => v,
+        }
+    }
 }
 
 impl EntryPoint {
@@ -608,14 +643,42 @@ mod tests {
         let call = &c.entry_point[0];
         assert!(call.calls(None, &["t", "procedure", "input", "mutation"]));
         assert!(!call.calls(None, &["mutation"]));
-        let cron =
-            EntryPoint::Call { module: "node-cron".into(), function: "schedule".into(), handler: 1, title: Some(0), actor: "S".into() };
+        let cron = EntryPoint::Call {
+            module: "node-cron".into(),
+            function: "schedule".into(),
+            handler: HandlerArgs::One(1),
+            title: Some(0),
+            actor: "S".into(),
+        };
         assert!(cron.calls(Some("node-cron"), &["schedule"]));
         assert!(!cron.calls(None, &["schedule"]));
         assert!(!cron.calls(Some("cron"), &["schedule"]));
         Catalog::parse("[[entry_point]]\nform = \"call\"\nmodule = \"m\"\nfunction = \"f\"\nhandler = 0\nactor = \"A\"\nextra = 1\n")
             .unwrap_err();
         Catalog::parse("[[entry_point]]\nform = \"cron\"\nactor = \"A\"\n").unwrap_err();
+    }
+
+    #[test]
+    fn an_entry_points_handler_is_one_argument_or_a_list_of_them() {
+        let point = |handler: &str| {
+            Catalog::parse(&format!(
+                "[[entry_point]]\nform = \"call\"\nmodule = \"m\"\nfunction = \"f\"\nhandler = {handler}\nactor = \"A\"\n"
+            ))
+        };
+        let indexes = |c: &Catalog| match &c.entry_point[..] {
+            [EntryPoint::Call { handler, .. }] => handler.indexes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(indexes(&point("1").unwrap()), [1]);
+        assert_eq!(indexes(&point("[1, 2]").unwrap()), [1, 2]);
+        assert!(point("[]").unwrap_err().contains("handler"));
+        assert!(point(&format!("[0, {}]", MAX_ARG + 1)).unwrap_err().contains("handler"));
+        // The app teaches one argument: a list of one reads back as it, a longer one does not.
+        let text = |handler: &str| {
+            format!("[[entry_point]]\nform = \"call\"\nmodule = \"m\"\nfunction = \"f\"\nhandler = {handler}\nactor = \"A\"\n")
+        };
+        assert!(matches!(Teach::parse(&text("[2]")).unwrap(), Teach::EntryPoint { handler: 2, .. }));
+        Teach::parse(&text("[1, 2]")).unwrap_err();
     }
 
     #[test]

@@ -129,6 +129,15 @@ describe("TeachPanel", () => {
     expect(onBack).toHaveBeenCalled();
   });
 
+  it("offers Back, not Save, while a preview is pending", async () => {
+    const { onBack } = setup({ onPreview: () => new Promise<Preview>(() => {}) });
+    await userEvent.click(screen.getByRole("radio", { name: "Nothing that matters" }));
+    await userEvent.click(screen.getByRole("button", { name: "Preview" }));
+    expect(screen.queryByRole("button", { name: "Save to catalog" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
   it("shows nothing, not even an error, for a preview that was let go", async () => {
     let land: (p: Preview | string | null) => void = () => {};
     const { onBack } = setup({

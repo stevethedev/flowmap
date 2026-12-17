@@ -17,13 +17,13 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, BindingIdentifier, BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression,
-    FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement,
-    ObjectProperty, ObjectPropertyKind, Program, Statement, VariableDeclarator,
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, CallExpression, Declaration,
+    ExportDefaultDeclarationKind, Expression, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
+    JSXElementName, JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -140,8 +140,9 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 FnDef::Arrow(a) => &*a.params,
             };
             let made = made_near(ws, i, def, &top);
-            let locals = bound_in(def);
+            let Bound { names: locals, types } = bound_in(def, params);
             let local_fns = made_in(ws, i, def);
+            let shadowed = params_of(params);
             let mut entries = Entries {
                 ws,
                 file: f,
@@ -150,18 +151,13 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 made: &made,
                 locals: &locals,
                 local_fns: &local_fns,
-                shadowed: params_of(params),
+                types: &types,
+                own: shadowed.len(),
+                shadowed,
                 prop: None,
                 out: Vec::new(),
             };
-            match def {
-                FnDef::Func(func) => {
-                    if let Some(b) = &func.body {
-                        entries.visit_function_body(b);
-                    }
-                }
-                FnDef::Arrow(a) => entries.visit_arrow_function_expression(a),
-            }
+            entries.visit_def(def);
             for (start, s) in entries.out {
                 let at = (f.rel.clone(), start);
                 if found.get(&at).is_none_or(|(s, _)| size < *s) {
@@ -789,33 +785,86 @@ fn indexed(f: &workspace::File<'_>) -> BTreeSet<String> {
 }
 
 /// The names a registering function's own body binds, which hide what the file makes under
-/// those names: its declarations and the parameters of functions inside it.
-fn bound_in(def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut bound = Bound(BTreeSet::new());
-    match def {
-        FnDef::Func(func) => {
-            if let Some(b) = &func.body {
-                bound.visit_function_body(b);
-            }
-        }
-        FnDef::Arrow(a) => match &a.body {
-            ArrowFunctionBody::FunctionBody(b) => bound.visit_function_body(b),
-            other => {
-                if let Some(e) = other.as_expression() {
-                    bound.visit_expression(e);
-                }
-            }
-        },
+/// those names, and the written types of its parameters and of what it declares with one
+/// (`jobs: Jobs`, `const jobs: Jobs`).
+fn bound_in(def: &FnDef<'_>, params: &FormalParameters<'_>) -> Bound {
+    let mut bound = match def {
+        FnDef::Func(func) => func.body.as_deref().map(bound_body).unwrap_or_default(),
+        FnDef::Arrow(a) => bound_arrow(a),
+    };
+    for (name, t) in param_types(params) {
+        bound.types.entry(name).or_insert(t);
     }
-    bound.0
+    bound
 }
 
-struct Bound(BTreeSet<String>);
+fn bound_body(body: &FunctionBody<'_>) -> Bound {
+    let mut bound = Bound::default();
+    bound.visit_function_body(body);
+    bound
+}
+
+fn bound_arrow(a: &ArrowFunctionExpression<'_>) -> Bound {
+    match &a.body {
+        ArrowFunctionBody::FunctionBody(b) => bound_body(b),
+        other => {
+            let mut bound = Bound::default();
+            if let Some(e) = other.as_expression() {
+                bound.visit_expression(e);
+            }
+            bound
+        }
+    }
+}
+
+/// The names one function's own scope binds: a function inside it binds its own name there,
+/// and its parameters and body only inside itself.
+#[derive(Default)]
+struct Bound {
+    names: BTreeSet<String>,
+    types: BTreeMap<String, String>,
+}
 
 impl<'a> Visit<'a> for Bound {
     fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
-        self.0.insert(it.name.to_string());
+        self.names.insert(it.name.to_string());
     }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(id) = &it.id
+            && let Some(t) = workspace::type_name(it.type_annotation.as_deref())
+        {
+            self.types.insert(id.name.to_string(), t);
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        match it {
+            Statement::FunctionDeclaration(func) => self.names.extend(func.id.as_ref().map(|id| id.name.to_string())),
+            _ => walk::walk_statement(self, it),
+        }
+    }
+
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        if !matches!(it, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) {
+            walk::walk_expression(self, it);
+        }
+    }
+
+    fn visit_method_definition(&mut self, _: &MethodDefinition<'a>) {}
+}
+
+/// The written types of a function's parameters (`jobs: Jobs`).
+fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
+    params
+        .items
+        .iter()
+        .filter_map(|p| match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => workspace::type_name(p.type_annotation.as_deref()).map(|t| (id.name.to_string(), t)),
+            _ => None,
+        })
+        .collect()
 }
 
 struct Made<'w, 'a> {
@@ -841,31 +890,33 @@ impl Made<'_, '_> {
     }
 
     fn is_fn(&self, e: &Expression<'_>) -> bool {
-        match e.without_parentheses() {
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
-            Expression::CallExpression(c) => {
-                self.is_use_callback(&c.callee) && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|a| self.is_fn(a))
-            }
-            _ => false,
-        }
+        is_fn(&self.ws.files.at(self.file).imports, e)
     }
+}
 
-    /// React's `useCallback` as the file names it: imported (`useCallback as useCb`), through a
-    /// default or namespace import (`React.useCallback`), or bare when nothing is imported by it.
-    fn is_use_callback(&self, callee: &Expression<'_>) -> bool {
-        let react = |i: &workspace::Import| i.module == "react";
-        let imports = &self.ws.files.at(self.file).imports;
-        match callee.without_parentheses() {
-            Expression::Identifier(id) => {
-                imports.get(id.name.as_str()).map_or(id.name == "useCallback", |i| react(i) && i.name == "useCallback")
-            }
-            Expression::StaticMemberExpression(m) => {
-                m.property.name == "useCallback"
-                    && matches!(&m.object, Expression::Identifier(o)
-                        if imports.get(o.name.as_str()).is_some_and(|i| react(i) && (i.name == "default" || i.name == "*")))
-            }
-            _ => false,
+/// A function, or React's `useCallback` of one, as the walk reads the hook (`hook_name`): by the
+/// name the file imports it under (`useCallback as useCb`), or through a default or namespace
+/// import (`React.useCallback`). Another `useCallback` is any call (`hooks.useCallback`).
+fn is_fn(imports: &HashMap<String, workspace::Import>, e: &Expression<'_>) -> bool {
+    match e.without_parentheses() {
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+        Expression::CallExpression(c) => {
+            is_use_callback(imports, &c.callee) && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|a| is_fn(imports, a))
         }
+        _ => false,
+    }
+}
+
+fn is_use_callback(imports: &HashMap<String, workspace::Import>, callee: &Expression<'_>) -> bool {
+    let react = |i: &workspace::Import| i.module == "react";
+    match callee.without_parentheses() {
+        Expression::Identifier(id) => imports.get(id.name.as_str()).is_some_and(|i| react(i) && i.name == "useCallback"),
+        Expression::StaticMemberExpression(m) => {
+            m.property.name == "useCallback"
+                && matches!(&m.object, Expression::Identifier(o)
+                    if imports.get(o.name.as_str()).is_some_and(|i| react(i) && (i.name == "default" || i.name == "*")))
+        }
+        _ => false,
     }
 }
 
@@ -909,7 +960,7 @@ impl<'a> Visit<'a> for Made<'_, '_> {
     }
 
     /// An expression-bodied arrow's body is inside a function too.
-    fn visit_arrow_function_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
         if self.deep {
             walk::walk_arrow_function_expression(self, it);
         }
@@ -926,6 +977,7 @@ pub(crate) fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
 /// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
 fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>) -> Vec<(u32, Suggestion)> {
     let none = BTreeSet::new();
+    let no_types = BTreeMap::new();
     let mut top = Entries {
         ws,
         file: f,
@@ -934,6 +986,8 @@ fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>)
         made: &none,
         locals: &none,
         local_fns: &none,
+        types: &no_types,
+        own: 0,
         shadowed: Vec::new(),
         prop: None,
         out: Vec::new(),
@@ -1016,7 +1070,12 @@ struct Entries<'f, 'a> {
     locals: &'f BTreeSet<String>,
     /// The functions its body makes under a name (`made_in` without the file's).
     local_fns: &'f BTreeSet<String>,
-    /// Parameter names of the functions around the call, which hide a function of that name.
+    /// The written types of the registering function's parameters and locals (`jobs: Jobs`).
+    types: &'f BTreeMap<String, String>,
+    /// How many of `shadowed` are the registering function's own parameters.
+    own: usize,
+    /// Parameter names of the functions around the call, and the names those inside the
+    /// registering function bind, which hide a function or an import of that name.
     shadowed: Vec<String>,
     /// Where the value of the object property being visited starts, and its key.
     prop: Option<(u32, String)>,
@@ -1045,12 +1104,14 @@ fn callee_path(e: &Expression<'_>) -> Option<(String, Vec<String>)> {
 /// root is what it was imported from, `this.field` the module of the field's written type in
 /// `class`, or for a root that is no import (a local, a parameter, a chain's first call) only a
 /// `module = "*"` entry matches. `is_local` says a root is bound where the call is, which hides
-/// an import of its name (`function f(cron) { cron.schedule(…) }`).
+/// an import of its name (`function f(cron) { cron.schedule(…) }`); `type_of` gives a root's
+/// written type (`jobs: Jobs`), which names it as `this.field`'s does.
 pub(crate) fn entry_point_of<'c>(
     ws: &'c Workspace<'_>,
     file: &workspace::File<'_>,
     class: Option<&str>,
     is_local: impl Fn(&str) -> bool,
+    type_of: impl Fn(&str) -> Option<String>,
     callee: &Expression<'_>,
 ) -> Option<(&'c EntryPoint, String)> {
     let (root, rest) = callee_path(callee)?;
@@ -1058,12 +1119,14 @@ pub(crate) fn entry_point_of<'c>(
     let field_type = (root == "this")
         .then(|| class.and_then(|c| file.classes.get(c)).zip(rest.first()))
         .flatten()
-        .and_then(|(c, field)| c.field_types.get(field));
+        .and_then(|(c, field)| c.field_types.get(field))
+        .map(|t| (t.clone(), 1));
+    let typed = field_type.or_else(|| type_of(&root).map(|t| (t, 0)));
     let import = if is_local(&root) { None } else { file.imports.get(&root) };
-    let (module, names): (Option<String>, Vec<String>) = match (field_type, import) {
-        (Some(t), _) => {
-            let module = Some(ws.type_module(file, t)).filter(|m| !m.is_empty());
-            (module, std::iter::once(t.clone()).chain(rest.into_iter().skip(1)).collect())
+    let (module, names): (Option<String>, Vec<String>) = match (typed, import) {
+        (Some((t, skip)), _) => {
+            let module = Some(ws.type_module(file, &t)).filter(|m| !m.is_empty());
+            (module, std::iter::once(t).chain(rest.into_iter().skip(skip)).collect())
         }
         // `import registerJob from "@acme/jobs"; registerJob(…)`: the module's `default`.
         (None, Some(imp)) if imp.name == "default" && rest.is_empty() => (Some(imp.module.clone()), vec!["default".to_owned()]),
@@ -1087,7 +1150,19 @@ pub(crate) fn handler_arg<'x, 'a>(args: &'x [Argument<'a>], i: usize) -> Option<
     args.get(i)?.as_expression()
 }
 
-impl Entries<'_, '_> {
+impl<'a> Entries<'_, 'a> {
+    /// Reads a registering function's body.
+    fn visit_def(&mut self, def: &FnDef<'a>) {
+        match def {
+            FnDef::Func(func) => {
+                if let Some(b) = &func.body {
+                    self.visit_function_body(b);
+                }
+            }
+            FnDef::Arrow(a) => self.visit_arrow_function_expression(a),
+        }
+    }
+
     fn text(&self, e: &Expression<'_>) -> Option<String> {
         match e.without_parentheses() {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
@@ -1105,37 +1180,49 @@ impl Entries<'_, '_> {
     fn call(&mut self, it: &CallExpression<'_>) {
         let class = self.inside.and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
         let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.locals.contains(root);
-        let Some((EntryPoint::Call { handler, title, actor, .. }, last)) = entry_point_of(self.ws, self.file, class, is_local, &it.callee)
+        // A nested function's name of the root hides the registering function's type for it.
+        let type_of = |root: &str| -> Option<String> {
+            let nested = self.shadowed.get(self.own..).unwrap_or_default();
+            if nested.iter().any(|s| s == root) { None } else { self.types.get(root).cloned() }
+        };
+        let Some((EntryPoint::Call { handler, title, actor, .. }, last)) =
+            entry_point_of(self.ws, self.file, class, is_local, type_of, &it.callee)
         else {
             return;
         };
-        let Some(h) = handler_arg(&it.arguments, *handler).map(Expression::without_parentheses) else { return };
+        let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
+        let hidden = |name: &str| self.shadowed.iter().any(|s| s == name);
+        // The first listed argument that is a function: made there (`inline`), the file's
+        // function by a name the registering function does not bind (`named_fn`), or for a
+        // keyed site one it makes (`const run = async () => …`) unless a local that is no
+        // function hides it (`made_fn`).
+        let Some((index, inline, named_fn)) = handler.indexes().iter().find_map(|&i| {
+            let h = handler_arg(&it.arguments, i)?.without_parentheses();
+            let named_fn = match h {
+                Expression::Identifier(id) if !hidden(id.name.as_str()) && !self.locals.contains(id.name.as_str()) => own(id.name.as_str()),
+                _ => None,
+            };
+            let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
+                && (self.local_fns.contains(id.name.as_str()) || (self.made.contains(id.name.as_str()) && !self.locals.contains(id.name.as_str()))));
+            let inline = function_start(h);
+            (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
+        }) else {
+            return;
+        };
         let by_arg = title.and_then(|i| handler_arg(&it.arguments, i)).and_then(|a| self.text(a));
         let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
         let title = by_arg.or(by_key).map_or_else(|| last.clone(), |t| format!("{last} {t}"));
-        let inline = function_start(h);
-        let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
-        let hidden = |name: &str| self.shadowed.iter().any(|s| s == name);
-        // A name the registering function binds hides the file's function of that name.
-        let named_fn = match h {
-            Expression::Identifier(id) if !hidden(id.name.as_str()) && !self.locals.contains(id.name.as_str()) => own(id.name.as_str()),
-            _ => None,
-        };
-        // A keyed site names its handler by the call, so a function the registering function
-        // makes (`const run = async () => …`) is found too, unless a local that is no function hides it.
-        let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
-            && (self.local_fns.contains(id.name.as_str()) || (self.made.contains(id.name.as_str()) && !self.locals.contains(id.name.as_str()))));
         let entry = |entry: String, site: Option<String>| Entry { entry, actor: actor.clone(), event: None, site };
         let rel = &self.file.rel;
         match self.inside {
             Some(f) => {
                 // The key the walk names a site by: the first argument's text, when it is not the
                 // handler and holds no space (`registerJob("rebuild-index", fn)`).
-                let key = (*handler != 0)
+                let key = (index != 0)
                     .then(|| handler_arg(&it.arguments, 0).and_then(|a| self.text(a)))
                     .flatten()
                     .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace));
-                if let Some(k) = key.filter(|_| inline.is_some() || named_fn.is_some() || made_fn) {
+                if let Some(k) = key {
                     self.push(inline.unwrap_or(it.span.start), title, entry(format!("{rel}#{f}"), Some(format!("{rel}:{k}"))));
                 } else if let Some(start) = inline {
                     let site = format!("{rel}:{}", line(self.file.text, start));
@@ -1198,13 +1285,15 @@ impl Entries<'_, '_> {
 impl<'a> Visit<'a> for Entries<'_, 'a> {
     // A function's parameters hide what the file makes under their names, inside it.
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        let params = match it {
-            Expression::ArrowFunctionExpression(a) => Some(&*a.params),
-            Expression::FunctionExpression(func) => Some(&*func.params),
-            _ => None,
+        // And so do the names its own body binds (`const cron = …`), inside it only.
+        let (params, bound) = match it {
+            Expression::ArrowFunctionExpression(a) => (Some(&*a.params), bound_arrow(a).names),
+            Expression::FunctionExpression(func) => (Some(&*func.params), func.body.as_deref().map(bound_body).unwrap_or_default().names),
+            _ => (None, BTreeSet::new()),
         };
         let was = self.shadowed.len();
         self.shadowed.extend(params.map(params_of).unwrap_or_default());
+        self.shadowed.extend(bound);
         walk::walk_expression(self, it);
         self.shadowed.truncate(was);
     }
@@ -1235,13 +1324,11 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         walk::walk_call_expression(self, it);
     }
 
-    // As a declared one, a function bound to a name (`const start = () => …`) inside the
-    // registering function; functions handed to calls and object properties are still read.
+    // As a declared one, a function bound to a name (`const start = () => …`, or kept by
+    // `useCallback`) inside the registering function; functions handed to calls and object
+    // properties are still read.
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        let bound_fn = it
-            .init
-            .as_ref()
-            .is_some_and(|e| matches!(e.without_parentheses(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)));
+        let bound_fn = it.init.as_ref().is_some_and(|e| is_fn(&self.file.imports, e));
         if self.inside.is_none() || !bound_fn {
             walk::walk_variable_declarator(self, it);
         }

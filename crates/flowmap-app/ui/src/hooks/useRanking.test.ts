@@ -73,4 +73,52 @@ describe("useRanking", () => {
     });
     expect(hook.result.current.progress).toEqual({ done: 3, total: 3 });
   });
+
+  it("starts a new ranking only after the last stop reached the backend", async () => {
+    // The backend stops whatever ranking is current: a stop handled after the new start would stop it.
+    const order: string[] = [];
+    let release: (v: null) => void = () => {};
+    const api: RankApi = {
+      rankSuggestions: vi.fn(() => {
+        order.push("rank");
+        return new Promise<null>(() => {});
+      }),
+      stopRanking: vi.fn(() => {
+        order.push("stop");
+        return new Promise<null>((r) => (release = r));
+      }),
+    };
+    const hook = renderHook(({ found }) => useRanking(api, found, true), { initialProps: { found: [1] as readonly unknown[] } });
+    expect(order).toEqual(["rank"]);
+    hook.rerender({ found: [1, 2] });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(order).toEqual(["rank", "stop"]);
+    await act(async () => {
+      release(null);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(order).toEqual(["rank", "stop", "rank"]);
+  });
+
+  it("starts nothing when the panel closed while the last stop was on its way", async () => {
+    let release: (v: null) => void = () => {};
+    const api: RankApi = {
+      rankSuggestions: vi.fn(() => new Promise<null>(() => {})),
+      stopRanking: vi.fn(() => new Promise<null>((r) => (release = r))),
+    };
+    const hook = renderHook(({ found, active }) => useRanking(api, found, active), {
+      initialProps: { found: [1] as readonly unknown[], active: true },
+    });
+    hook.rerender({ found: [1, 2], active: true });
+    hook.rerender({ found: [1, 2], active: false });
+    await act(async () => {
+      release(null);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.rankSuggestions).toHaveBeenCalledOnce();
+  });
 });

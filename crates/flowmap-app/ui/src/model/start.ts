@@ -37,11 +37,13 @@ export interface StartScreen {
   readonly tried: boolean;
   /** Another use case is being analyzed: the analysis on screen is not yet its. */
   readonly busy: boolean;
+  /** An update is being drawn: Rust already holds the new analysis, the canvas still the old one. */
+  readonly redrawing: boolean;
 }
 
-/** Whether a start can begin: on a use case's own view, with no preview, try or analysis in progress. */
+/** Whether a start can begin: on a use case's own view, with no preview, try, analysis or redraw in progress. */
 export function canStartOn(s: StartScreen): boolean {
-  return s.view !== null && !s.inSystem && !s.previewing && !s.tried && !s.busy;
+  return s.view !== null && !s.inSystem && !s.previewing && !s.tried && !s.busy && !s.redrawing;
 }
 
 /** Each function `call` is handed, as a place to start from: the call by its line and narrowest key, since a line can hold two. */

@@ -21,7 +21,7 @@ describe("where a use case can start", () => {
   });
 
   it("is offered only on a use case's own view, at rest", () => {
-    const at = { view: view(), inSystem: false, previewing: false, tried: false, busy: false };
+    const at = { view: view(), inSystem: false, previewing: false, tried: false, busy: false, redrawing: false };
     expect(canStartOn(at)).toBe(true);
     expect(canStartOn({ ...at, view: null })).toBe(false);
     expect(canStartOn({ ...at, inSystem: true })).toBe(false);
@@ -29,6 +29,8 @@ describe("where a use case can start", () => {
     expect(canStartOn({ ...at, tried: true })).toBe(false);
     // Another use case is being analyzed: what is on screen is no longer its analysis.
     expect(canStartOn({ ...at, busy: true })).toBe(false);
+    // An update is being drawn: Rust already holds the new analysis, the canvas the old one.
+    expect(canStartOn({ ...at, redrawing: true })).toBe(false);
   });
 
   it("is each function an unknown call is handed, by its argument", () => {
