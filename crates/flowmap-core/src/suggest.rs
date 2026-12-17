@@ -461,8 +461,13 @@ fn is_fn(e: &Expression<'_>) -> bool {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
         Expression::CallExpression(c) => {
-            matches!(&c.callee, Expression::Identifier(id) if id.name == "useCallback")
-                && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(is_fn)
+            // `useCallback(f)` or `React.useCallback(f)`, as the walk reads the hook (`hook_name`).
+            let hook = match &c.callee {
+                Expression::Identifier(id) => id.name.as_str(),
+                Expression::StaticMemberExpression(m) => m.property.name.as_str(),
+                _ => "",
+            };
+            hook == "useCallback" && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(is_fn)
         }
         _ => false,
     }
@@ -726,7 +731,7 @@ impl<'a> Entries<'_, 'a> {
         // function by a name the registering function does not bind (`named_fn`), or for a
         // keyed site one it makes (`const run = async () => …`) unless a local that is no
         // function hides it (`made_fn`).
-        let Some((index, inline, named_fn, made_fn)) = handler.indexes().iter().find_map(|&i| {
+        let Some((index, inline, named_fn)) = handler.indexes().iter().find_map(|&i| {
             let h = handler_arg(&it.arguments, i)?.without_parentheses();
             let named_fn = match h {
                 Expression::Identifier(id) if !hidden(id.name.as_str()) && !self.locals.contains(id.name.as_str()) => own(id.name.as_str()),
@@ -735,7 +740,7 @@ impl<'a> Entries<'_, 'a> {
             let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
                 && (self.local_fns.contains(id.name.as_str()) || (self.made.contains(id.name.as_str()) && !self.locals.contains(id.name.as_str()))));
             let inline = function_start(h);
-            (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn, made_fn))
+            (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
         }) else {
             return;
         };
@@ -752,7 +757,7 @@ impl<'a> Entries<'_, 'a> {
                     .then(|| handler_arg(&it.arguments, 0).and_then(|a| self.text(a)))
                     .flatten()
                     .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace));
-                if let Some(k) = key.filter(|_| inline.is_some() || named_fn.is_some() || made_fn) {
+                if let Some(k) = key {
                     self.push(inline.unwrap_or(it.span.start), title, entry(format!("{rel}#{f}"), Some(format!("{rel}:{k}"))));
                 } else if let Some(start) = inline {
                     let site = format!("{rel}:{}", line(self.file.text, start));
