@@ -2351,19 +2351,23 @@ impl<'a> Run<'_, 'a> {
             return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
         }
         let name = self.catalog_name(frame, &t.tag, &receiver);
-        let fluent = name.as_ref().is_some_and(|(m, f)| self.ws.catalog.fluent(m, f));
-        let callback = name.as_ref().filter(|(m, f)| self.ws.catalog.callback(m, f)).cloned();
-        // A `[[fluent]]` tag is its receiver (Rule 6.12).
-        if fluent && !receiver.is_empty() {
-            return Val::Data(receiver);
+        let fluent = name.as_ref().and_then(|(m, f)| self.ws.catalog.fluent_entry(m, f)).cloned();
+        let callback = name.as_ref().and_then(|(m, f)| Some((self.ws.catalog.callback_entry(m, f)?.clone(), m.clone(), f.clone())));
+        // A `[[fluent]]` tag is its receiver (Rule 6.12). Each entry applied is recorded by its own key, as for a call.
+        if let Some(entry) = &fluent {
+            self.hit(frame, "fluent", &entry.module, &entry.function, t.span.start);
+            if !receiver.is_empty() {
+                return Val::Data(receiver);
+            }
         }
         // A `[[callback]]` tag runs the functions among its values, given a value of its
         // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
-        if let Some((module, function)) = callback {
+        if let Some((entry, module, function)) = callback {
+            self.hit(frame, "callback", &entry.module, &entry.function, t.span.start);
             if let Some(out) = self.run_callbacks(frame, &module, &function, &args, t.span.start) {
                 return out;
             }
-        } else if !fluent {
+        } else if fluent.is_none() {
             let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
             // A template hands no function: never an entry point's registration (Rule 6.15).
             self.note_unknown(frame, &t.tag, &given, &[], &receiver, t.span.start);
@@ -3915,6 +3919,24 @@ impl<'a> Run<'_, 'a> {
                     self.param_types.insert(cl, (h.module.clone(), h.params.clone()));
                 }
                 return Val::Unknown;
+            }
+            // `new Store().get(p)`: an exchange or callback entry covers the call by type too.
+            if let Some(entry) = self.ws.catalog.exchange_entry(&module, &function).cloned() {
+                self.hit(frame, "exchange", &entry.module, &entry.function, c.span.start);
+                let args = self.eval_args(frame, &c.arguments);
+                return self.ask_actor(frame, &entry.actor, &function, &args, c.span.start);
+            }
+            if let Some(entry) = self.ws.catalog.callback_entry(&module, &function).cloned() {
+                self.hit(frame, "callback", &entry.module, &entry.function, c.span.start);
+                let args = self.eval_args(frame, &c.arguments);
+                if let Some(out) = self.run_callbacks(frame, &module, &function, &args, c.span.start) {
+                    return out;
+                }
+                let mut deps = receiver;
+                deps.extend(args.iter().flat_map(Val::data));
+                let result = self.fresh(frame, c.span.start, deps);
+                self.data.at_mut(result).hint.get_or_insert_with(|| format!("{}()", m.property.name));
+                return Val::one(result);
             }
         }
         if let Some(m) = method {
