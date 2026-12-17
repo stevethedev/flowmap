@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from "react";
+import type { Selection } from "../model/selection";
 import type { Shown, Toggle, View } from "../types";
 
 /** What trying a suggestion needs from the backend. */
@@ -33,7 +34,7 @@ export interface Trying {
 /**
  * Trying a suggested use case before adding it (design: Teaching Flowmap): its diagram takes
  * the canvas, a throwaway Tier 1 run the backend keeps while it is tried, and Back puts the
- * diagram from before back (`clear` empties the canvas when there was none).
+ * diagram from before back (`clear` empties the canvas when there was none) with its selection.
  *
  * Every try, toggle, Back and drop takes a number; an answer that comes back after a newer one
  * was asked for is not shown. `show` lays out first and sets nothing once `isCurrent` says no.
@@ -43,19 +44,23 @@ export function useTrying(
   {
     view,
     open,
+    sel,
+    select,
     show,
     clear,
   }: {
     view: View | null;
     open: readonly string[];
+    sel: Selection;
+    select: (s: Selection) => void;
     show: (v: View, o: readonly string[], isCurrent: () => boolean) => Promise<void>;
     clear: () => void;
   },
 ): Trying {
   const [tried, setTried] = useState<string | null>(null);
-  const latest = useRef({ view, open, tried });
-  latest.current = { view, open, tried };
-  const before = useRef<{ view: View; open: readonly string[] } | null>(null);
+  const latest = useRef({ view, open, sel, tried });
+  latest.current = { view, open, sel, tried };
+  const before = useRef<{ view: View; open: readonly string[]; sel: Selection } | null>(null);
   const seq = useRef(0);
   // The number of the last try started, and of the last Back or drop.
   const lastStart = useRef(0);
@@ -79,6 +84,41 @@ export function useTrying(
     return s;
   }, [api]);
 
+  const back = useCallback(async (): Promise<boolean> => {
+    const n = ++seq.current;
+    lastStop.current = n;
+    starting.current = null;
+    if (!held.current) return true;
+    try {
+      await stop();
+    } catch {
+      // The tried copy is throwaway: the diagram goes back whether or not the backend let it go.
+    }
+    const current = (): boolean => n === seq.current;
+    // A try started meanwhile takes the canvas, and keeps the diagram from before for its own Back;
+    // a drop meanwhile gave the canvas to something else, which must not be cleared.
+    if (!current()) return false;
+    const b = before.current;
+    // Still tried until the diagram from before is back, so the try on screen is never saved.
+    try {
+      if (b) {
+        await show(b.view, b.open, current);
+        if (current()) select(b.sel);
+      } else clear();
+    } catch (e) {
+      // The diagram from before did not draw: the try must not stay on screen as the use case.
+      if (current()) clear();
+      throw e;
+    } finally {
+      if (current()) {
+        before.current = null;
+        held.current = false;
+        setTried(null);
+      }
+    }
+    return current();
+  }, [stop, show, clear, select]);
+
   const start = useCallback(
     async (id: string): Promise<string | null> => {
       const n = ++seq.current;
@@ -98,23 +138,29 @@ export function useTrying(
         }
         const s = await api.trySuggestion(id, [], null);
         if (!current()) return superseded();
-        const { view: v, open: o } = latest.current;
+        const { view: v, open: o, sel: was } = latest.current;
         // The diagram from before the first try, kept only once this try is on screen.
         const first = !held.current;
-        const kept = v ? { view: v, open: o } : null;
+        const kept = v ? { view: v, open: o, sel: was } : null;
         await show(s.view, s.open, current);
         if (!current()) return superseded();
         if (first) before.current = kept;
+        // The try's diagram holds neither the saved use case's items nor an earlier try's; Back puts the first back.
+        select(null);
         held.current = true;
         setTried(id);
         return null;
       } catch (e) {
-        return current() ? String(e) : null;
+        if (!current()) return null;
+        // The backend may hold this try already: with none shown it goes, else the preview ends.
+        if (held.current) void back().catch(() => false);
+        else void stop().catch(() => null);
+        return String(e);
       } finally {
         if (starting.current === n) starting.current = null;
       }
     },
-    [api, show, stop],
+    [api, show, stop, back, select],
   );
 
   const toggle = useCallback(
@@ -132,39 +178,6 @@ export function useTrying(
     },
     [api, show, stop],
   );
-
-  const back = useCallback(async (): Promise<boolean> => {
-    const n = ++seq.current;
-    lastStop.current = n;
-    starting.current = null;
-    if (!held.current) return true;
-    try {
-      await stop();
-    } catch {
-      // The tried copy is throwaway: the diagram goes back whether or not the backend let it go.
-    }
-    const current = (): boolean => n === seq.current;
-    // A try started meanwhile takes the canvas, and keeps the diagram from before for its own Back;
-    // a drop meanwhile gave the canvas to something else, which must not be cleared.
-    if (!current()) return false;
-    const b = before.current;
-    // Still tried until the diagram from before is back, so the try on screen is never saved.
-    try {
-      if (b) await show(b.view, b.open, current);
-      else clear();
-    } catch (e) {
-      // The diagram from before did not draw: the try must not stay on screen as the use case.
-      if (current()) clear();
-      throw e;
-    } finally {
-      if (current()) {
-        before.current = null;
-        held.current = false;
-        setTried(null);
-      }
-    }
-    return current();
-  }, [stop, show, clear]);
 
   const drop = useCallback((): readonly string[] | null => {
     const n = ++seq.current;

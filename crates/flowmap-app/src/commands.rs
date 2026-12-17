@@ -63,7 +63,7 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
     let generation = {
         let mut analyzing = lock(&state.analyzing);
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *analyzing = Some(generation);
+        *analyzing = Some((generation, case.clone()));
         generation
     };
     let _opening = Opening { state: &state, generation };
@@ -320,11 +320,19 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
     if was_shown && o.last_case.is_none() {
         // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing
         // of it. Under the root lock, which `reanalyze` holds while it checks and stores.
+        // Another use case opening is left be: its own generation already superseded any
+        // re-analysis of the removed one, and it is what the webview waits for.
         let root = lock(&state.root);
         {
             let mut analyzing = lock(&state.analyzing);
-            state.generation.fetch_add(1, Ordering::SeqCst);
-            *analyzing = None;
+            let removed = match *took {
+                Took::Removed(id) => Some(id),
+                Took::Started(_) | Took::Repointed(_) | Took::Renamed(..) => None,
+            };
+            if analyzing.as_ref().is_none_or(|(_, case)| Some(case.as_str()) == removed) {
+                state.generation.fetch_add(1, Ordering::SeqCst);
+                *analyzing = None;
+            }
         }
         *lock(&state.analysis) = None;
         drop(root);
@@ -686,48 +694,61 @@ fn all_jobs(state: &App) -> Res<Vec<(String, String, Job)>> {
 }
 
 /// Every use case analyzed at Tier 1, those that read the same folder sharing one parse
-/// (`analyze_many`). One that fails has no model, rather than failing them all.
+/// (`analyze_many`). One that fails has nothing seen, rather than failing them all. Each model
+/// is cut down to what the views across use cases need as soon as it is made (`Seen`).
 fn run_all(jobs: Vec<(String, String, Job)>) -> Vec<Ran> {
-    let mut by_src: std::collections::BTreeMap<&std::path::Path, Vec<(usize, &Job)>> = std::collections::BTreeMap::new();
-    for (i, (_, _, j)) in jobs.iter().enumerate() {
-        by_src.entry(j.src.as_path()).or_default().push((i, j));
+    let mut by_src: std::collections::BTreeMap<&std::path::Path, Vec<(usize, &String, &Job)>> = std::collections::BTreeMap::new();
+    for (i, (id, _, j)) in jobs.iter().enumerate() {
+        by_src.entry(j.src.as_path()).or_default().push((i, id, j));
     }
-    let mut models: std::collections::BTreeMap<usize, Model> = std::collections::BTreeMap::new();
+    let mut seen: std::collections::BTreeMap<usize, Seen> = std::collections::BTreeMap::new();
     for (src, group) in by_src {
-        let Some((_, first)) = group.first() else { continue };
-        let cases: Vec<_> = group.iter().map(|(_, j)| (j.entry.clone(), j.names.clone())).collect();
+        let Some((_, _, first)) = group.first() else { continue };
+        let cases: Vec<_> = group.iter().map(|(_, _, j)| (j.entry.clone(), j.names.clone())).collect();
         if let Ok(results) = flowmap_core::analyze_many(src, &cases, &first.catalog) {
-            for ((i, _), m) in group.iter().zip(results) {
+            for ((i, id, j), m) in group.iter().zip(results) {
                 if let Ok(m) = m {
-                    models.insert(*i, m);
+                    seen.insert(*i, Seen::of(id, &j.source, &m));
                 }
             }
         }
     }
-    jobs.into_iter().enumerate().map(|(i, (id, title, j))| Ran { id, title, source: j.source, model: models.remove(&i) }).collect()
+    jobs.into_iter().enumerate().map(|(i, (id, title, _))| Ran { id, title, seen: seen.remove(&i) }).collect()
 }
 
-/// One use case of `run_all`, with no model when it failed.
+/// One use case of `run_all`, with nothing seen when it failed.
 struct Ran {
     id: String,
     title: String,
-    /// Its source folder, relative to the project.
-    source: String,
-    model: Option<Model>,
+    seen: Option<Seen>,
+}
+
+/// What the views across use cases read of one use case's model, kept instead of the model:
+/// its touches, what it says about the catalog, and whether all its code parsed.
+struct Seen {
+    touches: Vec<flowmap_core::flow::Touch>,
+    facts: teach::Facts,
+    parsed: bool,
+}
+
+impl Seen {
+    fn of(id: &str, source: &str, m: &Model) -> Self {
+        Self { touches: m.touches(), facts: teach::Facts::of(id, source, m), parsed: m.diagnostics.broken.is_empty() }
+    }
 }
 
 /// What the views across use cases need of `models`: what each use case that ran says about the
 /// catalog, whether every one ran over code that all parsed (a file that does not parse hides its
 /// calls, so a count of 0 proves nothing), and each one's part of the system view.
 fn across_of(models: &[Ran]) -> Across {
-    let facts = models.iter().filter_map(|r| r.model.as_ref().map(|m| teach::Facts::of(&r.id, &r.source, m))).collect();
-    let complete = models.iter().all(|r| r.model.as_ref().is_some_and(|m| m.diagnostics.broken.is_empty()));
+    let facts = models.iter().filter_map(|r| r.seen.as_ref().map(|s| s.facts.clone())).collect();
+    let complete = models.iter().all(|r| r.seen.as_ref().is_some_and(|s| s.parsed));
     let cases = models
         .iter()
         .map(|r| flowmap_core::system::Case {
             id: r.id.clone(),
             title: r.title.clone(),
-            touches: r.model.as_ref().map(Model::touches).unwrap_or_default(),
+            touches: r.seen.as_ref().map(|s| s.touches.clone()).unwrap_or_default(),
         })
         .collect();
     Across { facts, complete, cases }
@@ -1114,6 +1135,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removing_the_shown_use_case_leaves_another_one_opening() {
+        let dir = std::env::temp_dir().join(format!("flowmap-app-remove-opening-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config =
+            "[a]\nsource = \"src\"\nentry = \"a.ts#f\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        let state = App::default();
+        *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        // "b" is on screen while "a" opens: removing "b" must not supersede "a".
+        *lock(&state.case) = Some("b".into());
+        let opening = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&state.analyzing) = Some((opening, "a".into()));
+        project::remove_use_case(&dir, "b").unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
+        assert_eq!(opened.last_case, None);
+        assert_eq!(state.generation.load(Ordering::SeqCst), opening);
+        assert_eq!(*lock(&state.analyzing), Some((opening, "a".into())));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
     fn a_removed_use_case_is_no_longer_shown() {
         let dir = std::env::temp_dir().join(format!("flowmap-app-remove-shown-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
@@ -1132,7 +1176,7 @@ mod tests {
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1 });
         let running = state.generation.load(Ordering::SeqCst);
-        *lock(&state.analyzing) = Some(running);
+        *lock(&state.analyzing) = Some((running, "b".into()));
         project::remove_use_case(&dir, "b").unwrap();
         let opened = reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
         assert_eq!(opened.last_case, None);
@@ -1262,7 +1306,7 @@ mod tests {
         std::fs::write(tmp.join("app.ts"), "export function onSubmit(name: string) {\n  return name;\n}\n").unwrap();
         let entry: flowmap_core::Entry = serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap();
         let opts = Options::new(Tier::One, Level::Function);
-        let ran = |model| Ran { id: "a".into(), title: "a".into(), source: ".".into(), model: Some(model) };
+        let ran = |model| Ran { id: "a".into(), title: "a".into(), seen: Some(Seen::of("a", ".", &model)) };
         let clean = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
         assert!(across_of(&[ran(clean)]).complete);
         std::fs::write(tmp.join("draft.ts"), "export const x = {\n  a: (\n}\n").unwrap();
@@ -1279,8 +1323,8 @@ mod tests {
         let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
         let touches = model.touches();
         let unknown = model.unknown_calls().to_vec();
-        let ran = |id: &str, model| Ran { id: id.into(), title: "T".into(), source: "src".into(), model };
-        let a = across_of(&[ran("a", Some(model)), ran("broken", None)]);
+        let ran = |id: &str, seen| Ran { id: id.into(), title: "T".into(), seen };
+        let a = across_of(&[ran("a", Some(Seen::of("a", "src", &model))), ran("broken", None)]);
         assert_eq!(a.facts.iter().map(|f| (f.id.as_str(), f.unknown.clone())).collect::<Vec<_>>(), [("a", unknown)]);
         assert!(!a.complete);
         let cases: Vec<_> = a.cases.iter().map(|c| (c.id.as_str(), c.title.as_str(), c.touches.clone())).collect();

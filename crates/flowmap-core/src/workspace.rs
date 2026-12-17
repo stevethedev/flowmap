@@ -268,6 +268,9 @@ pub(crate) struct File<'a> {
     pub stores: HashSet<String>,
     /// `export { Local as Exported }`: exported name to local name.
     pub exports: HashMap<String, String>,
+    /// The exported names that are types only (`export type { a as B }`, `export { type a as B }`):
+    /// kept in `exports` for naming types, but nothing calls them.
+    pub type_exports: HashSet<String>,
     /// `export { X as Y } from "./m"`: exported name to the file and its name there.
     pub reexports: HashMap<String, (Option<usize>, String)>,
     /// `export * from "./m"`.
@@ -396,6 +399,7 @@ impl<'a> Workspace<'a> {
                 imports: HashMap::new(),
                 stores: HashSet::new(),
                 exports: HashMap::new(),
+                type_exports: HashSet::new(),
                 reexports: HashMap::new(),
                 star_exports: Vec::new(),
                 classes: HashMap::new(),
@@ -807,6 +811,9 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
         }
         Statement::ExportNamedDeclaration(e) => {
             for spec in &e.specifiers {
+                if e.export_kind.is_type() || spec.export_kind.is_type() {
+                    file.type_exports.insert(spec.exported.name().to_string());
+                }
                 file.exports.insert(spec.exported.name().to_string(), spec.local.name().to_string());
             }
         }
