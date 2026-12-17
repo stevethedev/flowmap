@@ -61,13 +61,15 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "query-a | query a | api/pair.ts#makePair | Client | - | api/pair.ts:3",
             "mutation-create-user | mutation createUser | api/router.ts#makeRouter | Client | - | api/router.ts:5",
             "query-users | query users | api/router.ts#makeRouter | Client | - | api/router.ts:6",
-            // One function exported under two method names is one use case, titled by both.
+            // One function exported under two method names is one use case, titled by both; its
+            // type-only exports (`export type { handle as PUT }`) are not routes.
             "get-post-teams | GET, POST /teams | app/teams/route.ts#handle | Client | - | -",
             // A private `PUT` is not a route; `export { remove as DELETE }` is.
             "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
             "delete-users-id | DELETE /users/[id] | app/users/[id]/route.ts#remove | Client | - | -",
-            // A catalog prop that is not `on` and a capital, and a named handler in parentheses.
+            // A catalog prop that is not `on` and a capital, and a named handler in parentheses. Not
+            // found: handlers read from a prop (components/Row.tsx), which the walk does not run.
             "form-form-action | Form form action | components/Form.tsx#Form | User | action | components/Form.tsx:8",
             "form-save-click | Form save Click | components/Form.tsx#Form | User | Click | components/Form.tsx:save",
             "pair-a-click | Pair a Click | components/Pair.tsx#Pair | User | Click | components/Pair.tsx:3",
@@ -82,10 +84,11 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-after-digest-job | registerAfter digest job | jobs/after.ts#startSpaced | Queue | - | jobs/after.ts:25",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
             "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
+            // Kept under a name at the top level too (`task`): the same entry, offered once.
             "schedule-5 | schedule */5 * * * * | jobs/digest.ts#pollInbox | Scheduler | - | -",
-            // Kept under a name at the top level: still found.
-            "schedule-10 | schedule */10 * * * * | jobs/digest.ts#pollInbox | Scheduler | - | -",
             "register-job-local-run | registerJob local-run | jobs/digest.ts#startLocal | Queue | - | jobs/digest.ts:local-run",
+            // Two registrations under one key: the first, which the site runs.
+            "schedule-daily | schedule DAILY | jobs/digest.ts#startTwice | Scheduler | - | jobs/digest.ts:DAILY",
             // node-schedule's named form: the first listed argument that is a function (`handler = [1, 2]`).
             "schedule-job-digest | scheduleJob digest | jobs/named-schedule.ts#startNamed | Scheduler | - | jobs/named-schedule.ts:digest",
             // A `useCallback` that is not React's is any call: what it is handed may run.
@@ -94,6 +97,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
             // A nested function's parameter or local hides the import only inside it.
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
+            // And a block's, a loop's or a catch's only inside it.
+            "schedule-0-7 | schedule 0 7 * * * | jobs/shadowed.ts#startBlock | Scheduler | - | jobs/shadowed.ts:42",
             // A parameter's written type names the module (`jobs: Jobs`).
             "register-after-typed-param | registerAfter typed-param | jobs/typed-param.ts#startTyped | Queue | - | jobs/typed-param.ts:typed-param",
             // Not found: a parameter named as an import (jobs/shadowed.ts), a spread before the
@@ -151,6 +156,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(named.contains("/named"), "{named}");
     let hooks = &traces["schedule-0-8"];
     assert!(hooks.contains("/hooks"), "{hooks}");
+    let twice = &traces["schedule-daily"];
+    assert!(twice.contains("jobs/send.ts#sendDigest") && !twice.contains("/second"), "{twice}");
+    let block = &traces["schedule-0-7"];
+    assert!(block.contains("/block") && !block.contains("/block-local"), "{block}");
 }
 
 #[test]
@@ -229,4 +238,50 @@ fn a_line_site_on_a_call_whose_entry_point_argument_is_no_function_runs_the_func
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(trace.contains("/done"), "{trace}");
+}
+
+#[test]
+fn a_keyed_sites_handler_is_never_a_function_inside_another_argument_of_the_registration() {
+    // `wrap('digest', …)` has the registration's key too, but it is inside argument 1: what it
+    // is handed is not the job, whether made there or named.
+    let catalog = "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n";
+    for inner in ["() => before()", "before"] {
+        let root = PathBuf::from("/project/src");
+        let text = format!(
+            "import {{ registerAfter, wrap }} from '@acme/jobs'\n\n\
+             function before(): Promise<Response> {{\n  return fetch('/before')\n}}\n\n\
+             function digest(): Promise<Response> {{\n  return fetch('/digest')\n}}\n\n\
+             export function start(): void {{\n  registerAfter('digest', wrap('digest', {inner}), () => digest())\n}}\n"
+        );
+        let sources = flowmap_core::Sources::from_files(&root, vec![("jobs.ts".into(), text)]);
+        let entry =
+            flowmap_core::Entry { entry: "jobs.ts#start".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:digest".into()) };
+        let opts = Options { catalog: Catalog::parse(catalog).unwrap(), ..Options::new(Tier::One, Level::Function) };
+        let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("jobs.ts#digest") && !trace.contains("jobs.ts#before"), "{inner}: {trace}");
+    }
+}
+
+#[test]
+fn a_typed_receivers_entry_point_listed_before_a_wildcard_one_names_the_handler() {
+    // Discovery reads `jobs: Jobs` by its type and takes the first entry that matches, the typed
+    // one (argument 2); the walk must not stop at the later `*` entry (argument 1).
+    let root = PathBuf::from("/project/src");
+    let text = "import type { Jobs } from '@acme/jobs'\n\n\
+                function before(): Promise<Response> {\n  return fetch('/before')\n}\n\n\
+                function digest(): Promise<Response> {\n  return fetch('/digest')\n}\n\n\
+                export function start(jobs: Jobs): void {\n  jobs.registerAfter('typed', before, digest)\n}\n";
+    let sources = flowmap_core::Sources::from_files(&root, vec![("jobs.ts".into(), text.into())]);
+    let catalog = Catalog::parse(
+        "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n\n\
+         [[entry_point]]\nform = \"call\"\nmodule = \"*\"\nfunction = \"registerAfter\"\nhandler = 1\ntitle = 0\nactor = \"Queue\"\n",
+    )
+    .unwrap();
+    let entry =
+        flowmap_core::Entry { entry: "jobs.ts#start".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:typed".into()) };
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    assert!(trace.contains("jobs.ts#digest") && !trace.contains("jobs.ts#before"), "{trace}");
 }

@@ -48,3 +48,14 @@ export function startData(): void {
   const pollInbox = { every: 5 }
   registerJob('data-poll', pollInbox)
 }
+
+// Two registrations under one key: the walk runs the first a site names, so only it is offered.
+const DAILY = '0 6 * * *'
+export function startTwice(): void {
+  cron.schedule(DAILY, async () => {
+    await sendDigest()
+  })
+  cron.schedule(DAILY, async () => {
+    await fetch('/second')
+  })
+}

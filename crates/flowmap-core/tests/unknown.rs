@@ -334,3 +334,27 @@ fn entries_that_cover_a_call_by_its_receivers_type_are_recorded() {
     );
     assert_eq!(callback, ["callback pool-sdk Pool.run | main.ts:4"]);
 }
+
+#[test]
+fn an_entry_points_handler_is_read_as_the_value_the_call_is_handed() {
+    // Argument 1 is `cb` as it is when the call runs: null after argument 0 set it, a function
+    // whatever argument 2 then does to it.
+    let rows = unknown_in(
+        "handed-value",
+        &[(
+            "src/main.ts",
+            "import cron from \"node-cron\";\n\n\
+             export function run() {\n  let cb: (() => void) | null = () => {};\n  cron.schedule((cb = null, \"x\"), cb);\n}\n",
+        )],
+    );
+    assert_eq!(rows, ["node-cron schedule"]);
+    let rows = unknown_in(
+        "handed-then-cleared",
+        &[(
+            "src/main.ts",
+            "import cron from \"node-cron\";\n\n\
+             export function run() {\n  let cb: (() => void) | null = () => {};\n  cron.schedule(\"x\", cb, (cb = null));\n}\n",
+        )],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
