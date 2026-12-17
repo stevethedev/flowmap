@@ -144,11 +144,9 @@ export function useTrying(
         const kept = v ? { view: v, open: o, sel: was } : null;
         await show(s.view, s.open, current);
         if (!current()) return superseded();
-        if (first) {
-          before.current = kept;
-          // The try's diagram does not hold the saved use case's items; Back puts them back.
-          select(null);
-        }
+        if (first) before.current = kept;
+        // The try's diagram holds neither the saved use case's items nor an earlier try's; Back puts the first back.
+        select(null);
         held.current = true;
         setTried(id);
         return null;

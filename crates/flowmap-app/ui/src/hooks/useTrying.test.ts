@@ -570,6 +570,8 @@ describe("useTrying", () => {
     await act(async () => {
       await hook.result.current.start("orders");
     });
+    // Nor does the next try's hold what was picked in the one before.
+    expect(hook.result.current.sel).toBeNull();
     await act(async () => {
       await hook.result.current.back();
     });
