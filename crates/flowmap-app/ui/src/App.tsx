@@ -26,6 +26,7 @@ import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
 import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./model/cases";
+import { claim, claimSystem } from "./model/drawing";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -131,8 +132,7 @@ function Workspace(): React.JSX.Element {
       // Now, not at the next render: a system view already on its way must see it was left.
       shown.current = { ...shown.current, useCase: id };
       // A system redraw, or an earlier run, still on its way gives way to this run.
-      const mine = ++drawing.current;
-      const current = (): boolean => drawing.current === mine;
+      const current = claim(drawing);
       const run = ++runs.current;
       setUseCase(id);
       setBusy(true);
@@ -293,15 +293,16 @@ function Workspace(): React.JSX.Element {
 
   // The system view made again, where the camera is: Rust forgets it whenever the settings change.
   const redrawSystem = useCallback(async (): Promise<void> => {
-    // A use case picked meanwhile, or a newer redraw, wins: this view is no longer the one on screen.
-    const mine = ++drawing.current;
-    const left = (): boolean => shown.current.useCase !== SYSTEM_CASE || drawing.current !== mine;
+    // Making the system view clears the use case on screen, so with one shown nothing starts, and
+    // a run of it still on its way keeps the canvas.
+    const current = claimSystem(drawing, () => shown.current.useCase === SYSTEM_CASE);
+    if (current === null) return;
+    // A use case picked meanwhile, or a newer draw, wins: this view is no longer the one on screen.
+    const left = (): boolean => !current();
     try {
-      // Making the system view clears the use case on screen, so one picked meanwhile is left alone.
-      if (left()) return;
       const s = await backend.systemView();
       if (left()) return;
-      await show(s.view, s.open, undefined, true, () => !left());
+      await show(s.view, s.open, undefined, true, current);
       if (left()) return;
       // A reload after a settings error clears it.
       say(systemStatus(s.view));
