@@ -68,6 +68,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
             "delete-users-id | DELETE /users/[id] | app/users/[id]/route.ts#remove | Client | - | -",
+            // An inline DOM handler: what it registers runs on the click only, so is not offered.
+            "deferred-button-click | Deferred button Click | components/Deferred.tsx#Deferred | User | Click | components/Deferred.tsx:9",
             // A catalog prop that is not `on` and a capital, and a named handler in parentheses. Not
             // found: handlers read from a prop (components/Row.tsx, through a local in RowAlias too), which
             // the walk does not run.
@@ -92,6 +94,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-job-local-run | registerJob local-run | jobs/digest.ts#startLocal | Queue | - | jobs/digest.ts:local-run",
             // Two registrations under one key: the first, which the site runs.
             "schedule-daily | schedule DAILY | jobs/digest.ts#startTwice | Scheduler | - | jobs/digest.ts:DAILY",
+            // A local `useCallback` is not React's: what it is handed runs.
+            "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // node-schedule's named form: the first listed argument that is a function (`handler = [1, 2]`).
             "schedule-job-digest | scheduleJob digest | jobs/named-schedule.ts#startNamed | Scheduler | - | jobs/named-schedule.ts:digest",
             // A `useCallback` that is not React's is any call: what it is handed may run.
@@ -107,7 +111,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // Not found: a parameter named as an import (jobs/shadowed.ts), a spread before the
             // handler (jobs/spread.ts), registrations in functions the factory only makes
             // (jobs/factory.ts, `useCallback` too, and `React.useCallback` in jobs/namespaced-callback.ts),
-            // locals hiding a module function (digest.ts, startShadowed and startData), a block's local
+            // locals hiding a module function (digest.ts, startShadowed and startData), a local that is
+            // data under a name a nested function makes a function (digest.ts, startNestedName), a block's local
             // that is no function hiding the function's own (shadowed.ts, startNulled), and a nested
             // function's parameter hiding a block's typed local (typed-param.ts, startHidden). Found: a
             // field's written type (`this.jobs: Jobs`).
