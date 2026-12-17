@@ -283,3 +283,105 @@ fn an_event_entry_runs_no_function_a_key_of_its_site_names() {
     assert!(trace.contains("store.ts#persist") && !trace.contains("store.ts#shutdown"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
 }
+
+/// A factory called with a key and an object makes its function outside any call with that key,
+/// so the key does not name it: walked alone, the factory has no such call around it. It starts
+/// at its own line (Rule 6.16).
+#[test]
+fn a_factory_given_a_key_and_an_object_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-factory-key-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  const cb = makeHandler(\"digest\", {});\n",
+        "  queue.process(\"digest\", cb);\n",
+        "}\n",
+        "export function makeHandler(key: string, opts: object): (job: string) => string {\n",
+        "  return (job: string) => save(key + job);\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
+    let starts: Vec<_> = process.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
+    assert_eq!(starts, [(1, "worker.ts#makeHandler", Some("worker.ts:8"))], "{process:#?}");
+    let started = Entry { entry: "worker.ts#makeHandler".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:8".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// One call reached twice, handed nothing the first time and a function the second: the
+/// function is still offered, once per argument (Rule 6.16).
+#[test]
+fn a_call_reached_again_offers_the_function_a_later_visit_hands() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-visits-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register();\n",
+        "  register(save);\n",
+        "}\n",
+        "export function register(cb?: (a: string) => string): void {\n",
+        "  queue.process(\"digest\", cb);\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
+    let starts: Vec<_> = process.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
+    assert_eq!(starts, [(1, "store.ts#save", None)], "{process:#?}");
+    let started = Entry { entry: "store.ts#save".into(), actor: "Queue".into(), event: None, site: None };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("actor:Queue"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A branch pruned because a caller passed a constant (`register(false)`) is not pruned when
+/// the box is walked as an entry, so a key there may find another branch's function. The
+/// function starts at its line, which finds it either way (Rule 6.16).
+#[test]
+fn a_function_in_a_branch_a_caller_decided_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-decided-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register(false);\n",
+        "}\n",
+        "export function register(flag: boolean): void {\n",
+        "  if (flag) {\n",
+        "    queue.process(\"digest\", (a: string) => erase(a));\n",
+        "  } else {\n",
+        "    queue.process(\"digest\", (b: string) => save(b));\n",
+        "  }\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> =
+        model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+    assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:10".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}

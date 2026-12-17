@@ -81,7 +81,8 @@ struct App {
     /// The generation of the `analyze` opening a use case now, if any. The watcher leaves a
     /// change to it rather than run the use case on screen (`rerun`); it is taken and cleared
     /// under this lock with the generation and the settings epoch, so neither side misses the other.
-    analyzing: Mutex<Option<u64>>,
+    /// The use case it opens goes with it: removing another one leaves it be (`reread`).
+    analyzing: Mutex<Option<(u64, String)>>,
 }
 
 struct Earlier {
@@ -211,7 +212,7 @@ struct Opening<'a> {
 impl Drop for Opening<'_> {
     fn drop(&mut self) {
         let mut analyzing = lock(&self.state.analyzing);
-        if *analyzing == Some(self.generation) {
+        if analyzing.as_ref().is_some_and(|(g, _)| *g == self.generation) {
             *analyzing = None;
         }
     }
@@ -1200,7 +1201,7 @@ mod settings_tests {
         std::fs::create_dir_all(&root).unwrap();
         let state = App::default();
         let old = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *lock(&state.analyzing) = Some(old);
+        *lock(&state.analyzing) = Some((old, "a".into()));
         drop(opened(&state, &root));
         // The old folder's open sees a newer generation, and the new folder's watcher runs at once.
         assert!(!keeps_compiler(old, state.generation.load(Ordering::SeqCst)));

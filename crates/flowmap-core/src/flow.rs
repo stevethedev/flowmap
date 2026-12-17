@@ -543,6 +543,9 @@ struct Run<'w, 'a> {
     deferred: Option<String>,
     /// Functions made while their box ran as a handler (`deferred`), by index into `closures`.
     deferred_closures: HashSet<usize>,
+    /// Boxes, other than the entry, where constants pruned a branch (`prune`): walked as an
+    /// entry they may run another branch, so a key there may find another function (Rule 6.16).
+    decided: HashSet<String>,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
@@ -787,6 +790,7 @@ fn setup<'w, 'a>(
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
         deferred: None,
         deferred_closures: HashSet::new(),
+        decided: HashSet::new(),
         entry_actor: entry.actor.clone(),
         entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
@@ -1778,7 +1782,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             // A branch that constants rule out is pruned (Rule 8.2).
-            Statement::IfStatement(i) => match self.decide(frame, &i.test) {
+            Statement::IfStatement(i) => match self.prune(frame, &i.test) {
                 Some(true) => self.exec(frame, &i.consequent),
                 Some(false) => {
                     if let Some(alt) = &i.alternate {
@@ -2001,6 +2005,16 @@ impl<'a> Run<'_, 'a> {
         v
     }
 
+    /// `decide`, for a branch it prunes: a box other than the entry that pruned one is kept
+    /// (`decided`), since walked as an entry its parameters are unknown and both branches run.
+    fn prune(&mut self, frame: &Frame, test: &Expression<'_>) -> Option<bool> {
+        let d = self.decide(frame, test);
+        if d.is_some() && self.stack.first() != Some(&frame.box_id) {
+            self.decided.insert(frame.box_id.clone());
+        }
+        d
+    }
+
     /// Whether constants decide `test`: `===`, `!==`, `==`, `!=`, `!`, literal booleans.
     fn decide(&mut self, frame: &Frame, test: &Expression<'_>) -> Option<bool> {
         match test {
@@ -2064,8 +2078,11 @@ impl<'a> Run<'_, 'a> {
             .last()
             .filter(|c| c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
             .and_then(|c| c.key.clone());
+        // The key is offered only for a function made inside its call: one a factory makes
+        // (`makeHandler("digest", {})`) has no such call around it when the factory is walked alone.
         if let Some(k) = &by_key
             && !self.start_keys.contains_key(k)
+            && self.call_keys.last().is_some_and(|c| (c.span.start..c.span.end).contains(&start))
         {
             self.start_keys.insert(k.clone(), Some(at));
         }
@@ -2285,7 +2302,7 @@ impl<'a> Run<'_, 'a> {
                 Val::one(self.fresh(frame, b.span.start, deps))
             }
             Expression::ConditionalExpression(c) => {
-                match self.decide(frame, &c.test) {
+                match self.prune(frame, &c.test) {
                     Some(true) => return self.eval(frame, &c.consequent),
                     Some(false) => return self.eval(frame, &c.alternate),
                     None => {}
@@ -2944,14 +2961,22 @@ impl<'a> Run<'_, 'a> {
         let args = args.iter().map(|a| text(*a)).collect();
         let callee = text(callee.span());
         let starts = call.map_or_else(Vec::new, |(c, handed)| self.starts(frame, c, handed));
-        self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
+        // Reached again, the call may be handed a function where it had none: one start per
+        // argument, the first function found keeps it.
+        let u = self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
             site,
             box_id: frame.box_id.clone(),
             keys,
             callee,
             args,
-            starts,
+            starts: Vec::new(),
         });
+        for s in starts {
+            if !u.starts.iter().any(|t| t.arg == s.arg) {
+                u.starts.push(s);
+            }
+        }
+        u.starts.sort_by_key(|s| s.arg);
     }
 
     /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
@@ -2984,7 +3009,9 @@ impl<'a> Run<'_, 'a> {
             (cl.file, cl.def.span_start())
         };
         let keyed = self.call_key(frame, c).map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel)).filter(|k| {
-            alone && matches!(handed.get(first), Some(Some(Val::Closure(i))) if self.start_keys.get(k) == Some(&Some(place(*i))))
+            alone
+                && matches!(handed.get(first), Some(Some(Val::Closure(i)))
+                    if self.start_keys.get(k) == Some(&Some(place(*i))) && !self.decided.contains(&self.closures.at(*i).box_id))
         });
         let mut out = Vec::new();
         for (arg, v) in handed.iter().enumerate() {

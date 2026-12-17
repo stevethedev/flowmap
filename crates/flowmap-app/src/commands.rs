@@ -61,7 +61,7 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
     let generation = {
         let mut analyzing = lock(&state.analyzing);
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *analyzing = Some(generation);
+        *analyzing = Some((generation, case.clone()));
         generation
     };
     let _opening = Opening { state: &state, generation };
@@ -316,11 +316,19 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
     if was_shown && o.last_case.is_none() {
         // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing
         // of it. Under the root lock, which `reanalyze` holds while it checks and stores.
+        // Another use case opening is left be: its own generation already superseded any
+        // re-analysis of the removed one, and it is what the webview waits for.
         let root = lock(&state.root);
         {
             let mut analyzing = lock(&state.analyzing);
-            state.generation.fetch_add(1, Ordering::SeqCst);
-            *analyzing = None;
+            let removed = match *took {
+                Took::Removed(id) => Some(id),
+                Took::Started(_) | Took::Renamed(..) => None,
+            };
+            if analyzing.as_ref().is_none_or(|(_, case)| Some(case.as_str()) == removed) {
+                state.generation.fetch_add(1, Ordering::SeqCst);
+                *analyzing = None;
+            }
         }
         *lock(&state.analysis) = None;
         drop(root);
@@ -957,6 +965,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removing_the_shown_use_case_leaves_another_one_opening() {
+        let dir = std::env::temp_dir().join(format!("flowmap-app-remove-opening-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config =
+            "[a]\nsource = \"src\"\nentry = \"a.ts#f\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        let state = App::default();
+        *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        // "b" is on screen while "a" opens: removing "b" must not supersede "a".
+        *lock(&state.case) = Some("b".into());
+        let opening = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&state.analyzing) = Some((opening, "a".into()));
+        project::remove_use_case(&dir, "b").unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
+        assert_eq!(opened.last_case, None);
+        assert_eq!(state.generation.load(Ordering::SeqCst), opening);
+        assert_eq!(*lock(&state.analyzing), Some((opening, "a".into())));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
     fn a_removed_use_case_is_no_longer_shown() {
         let dir = std::env::temp_dir().join(format!("flowmap-app-remove-shown-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
@@ -975,7 +1006,7 @@ mod tests {
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1 });
         let running = state.generation.load(Ordering::SeqCst);
-        *lock(&state.analyzing) = Some(running);
+        *lock(&state.analyzing) = Some((running, "b".into()));
         project::remove_use_case(&dir, "b").unwrap();
         let opened = reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
         assert_eq!(opened.last_case, None);
