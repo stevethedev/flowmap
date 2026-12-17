@@ -391,3 +391,16 @@ fn a_seam_called_on_what_an_imported_function_returns_is_named_by_its_type() {
     let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("wrap.ts", wrap), ("main.ts", main)];
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
+
+/// A type imported under another name is named by its export, as the package declares it: the
+/// seam still types the client, and its repeatable add is a schedule (Rule 1.20, 6.18).
+#[test]
+fn a_seam_typed_by_an_aliased_import_is_named_by_its_export() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface QueueProvider {\n  createQueue(name: string): QueueClient\n}\n";
+    let main = "import type { QueueProvider as Provider } from '@acme/q'\n\
+                export async function main(provider: Provider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}

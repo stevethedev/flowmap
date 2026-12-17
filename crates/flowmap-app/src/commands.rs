@@ -439,14 +439,25 @@ pub(crate) async fn check_use_cases(state: State<'_, App>) -> Res<Vec<Health>> {
     found.sort_by(|a, b| a.id.cmp(&b.id));
     // A newer check, or another project, may have come since: then this one is not kept.
     let now = state.root();
-    if lock(&state.health).finish(seq, &root, now.as_deref(), found.clone()) {
-        // A repair tried at a place this check no longer offers goes with it.
-        let mut trying = lock(&state.trying);
-        if trying.as_ref().is_some_and(|t| upkeep::stale_repair(&t.id, &found)) {
-            *trying = None;
-        }
-    }
+    publish_check(&state, seq, &root, now.as_deref(), found.clone());
     Ok(found)
+}
+
+/// Keeps what check `seq` of project `root` found, when it is still the newest of the project
+/// open now (`now`), and lets go a repair tried at a place it no longer offers. Health is held
+/// until the try is cleared (health, then trying, as `keep_repair` takes them), so a newer check
+/// cannot finish in between and have its own offered try cleared by this one.
+fn publish_check(state: &App, seq: u64, root: &str, now: Option<&str>, found: Vec<Health>) -> bool {
+    let mut health = lock(&state.health);
+    let mut trying = lock(&state.trying);
+    let let_go = trying.as_ref().is_some_and(|t| upkeep::stale_repair(&t.id, &found));
+    let kept = health.finish(seq, root, now, found);
+    if kept && let_go {
+        *trying = None;
+    }
+    drop(trying);
+    drop(health);
+    kept
 }
 
 /// The use case and the check's word on it, with its job pointed at `entry` and `site`.
@@ -493,8 +504,8 @@ pub(crate) async fn try_repair(state: State<'_, App>, id: String, open: Vec<Stri
 }
 
 /// Keeps repair try `t`, begun at `at`, while the check of project `root` still offers it: the
-/// check is held while it is kept, so one finishing now drops it after (`check_use_cases` takes
-/// health, then trying, and never holds both: no deadlock).
+/// check is held while it is kept, so one finishing now drops it after (`publish_check` takes
+/// health, then trying, as this does: no deadlock).
 fn keep_repair(state: &App, root: Option<&str>, at: u64, t: find::Trying) -> Res<()> {
     let health = lock(&state.health);
     if health.repair(root, &t.id).is_none() {
@@ -1338,6 +1349,46 @@ mod tests {
         let at = find::begin(&state.try_generation);
         keep_repair(&state, Some("/p"), at, find::Trying::run(&id, &job).unwrap()).unwrap();
         assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id));
+    }
+
+    #[test]
+    fn a_published_check_lets_go_only_a_try_it_no_longer_offers() {
+        let state = App::default();
+        let job = Job {
+            src: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src"),
+            source: ".".into(),
+            tsconfig: None,
+            entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
+            name: "src".into(),
+            catalog: flowmap_core::catalog::Catalog::builtin(),
+            names: flowmap_core::flow::Names::default(),
+        };
+        let health = |candidates: Vec<flowmap_core::check::Candidate>| Health {
+            id: "a".into(),
+            entry: "old.ts#onSubmit".into(),
+            site: None,
+            problem: Some("old.ts is not in the folder".into()),
+            candidates,
+            key_site: None,
+        };
+        let offered = flowmap_core::check::Candidate { entry: "app.ts#onSubmit".into(), site: None, why: String::new() };
+        let id = upkeep::repair_id("a", "app.ts#onSubmit", None);
+        let at = find::begin(&state.try_generation);
+        keep_try(&state, at, find::Trying::run(&id, &job).unwrap()).unwrap();
+        // A check that still offers the place keeps the try.
+        let seq = lock(&state.health).begin();
+        assert!(publish_check(&state, seq, "/p", Some("/p"), vec![health(vec![offered.clone()])]));
+        assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id.clone()));
+        // An older check, overtaken by a newer one, is not kept and leaves the try alone.
+        let older = lock(&state.health).begin();
+        let newer = lock(&state.health).begin();
+        assert!(publish_check(&state, newer, "/p", Some("/p"), vec![health(vec![offered])]));
+        assert!(!publish_check(&state, older, "/p", Some("/p"), vec![health(Vec::new())]));
+        assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id));
+        // A check that no longer offers it lets it go.
+        let seq = lock(&state.health).begin();
+        assert!(publish_check(&state, seq, "/p", Some("/p"), vec![health(Vec::new())]));
+        assert!(lock(&state.trying).is_none());
     }
 
     /// A run over the system fixture, with the queue client a sink, as a try would make it.

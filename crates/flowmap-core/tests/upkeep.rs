@@ -100,7 +100,8 @@ fn a_dom_event_named_by_a_prop_is_broken() {
         rows,
         [
             "prop | nothing in components/Row.tsx is handed by onActivate |  | -",
-            "prop-member | nothing in components/Row.tsx is handed by open |  | -",
+            // A site with an event is offered a prop of that name and event in another component.
+            "prop-member | nothing in components/Row.tsx is handed by open | components/Pair.tsx#Opener components/Pair.tsx:open | -",
             "made | ok |  | -",
         ],
         "{rows:#?}"

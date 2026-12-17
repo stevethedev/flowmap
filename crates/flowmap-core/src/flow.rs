@@ -624,6 +624,9 @@ struct Run<'w, 'a> {
     /// schedule to read again as its own.
     setup_store_reads: Vec<Exchange>,
     setup_reads: Option<BTreeSet<D>>,
+    /// The setup's requests to actors it dropped, with the actor lines it declared: a schedule
+    /// keeps those whose answers its add is given (Rule 6.18).
+    setup_asked: (Vec<Exchange>, Vec<String>),
     /// Whether the use case is a schedule the setup made (Rule 6.18).
     scheduled: bool,
     /// Data made at a source site, for their `at` (Rule 2.7).
@@ -869,6 +872,7 @@ fn setup<'w, 'a>(
         setup_given: None,
         setup_params: BTreeSet::new(),
         setup_store_reads: Vec::new(),
+        setup_asked: (Vec::new(), Vec::new()),
         setup_reads: None,
         scheduled: false,
         sites_of: Vec::new(),
@@ -962,11 +966,16 @@ fn setup<'w, 'a>(
         // (Rule 6.2). What the entry's box read from stores while rendering reaches the
         // handler as the render saw it, like its props, so it is given to the box rather
         // than read again. Other render calls stay: slicing keeps those the handler uses.
-        r.actors.clear();
+        let declared = std::mem::take(&mut r.actors);
         // What the setup itself sends out (a server's other handlers, run as functions
         // handed to unseen callees) is not this use case: only what it computes stays, for
-        // the handler to use.
-        r.exchanges.retain(|x| !(x.answerer.starts_with("actor:") || (x.answerer.starts_with("store:") && !x.given.is_empty())));
+        // the handler to use. Its requests to actors are kept aside, for a schedule.
+        let (asked, kept): (Vec<Exchange>, Vec<Exchange>) = std::mem::take(&mut r.exchanges)
+            .into_iter()
+            .filter(|x| !x.answerer.starts_with("store:") || x.given.is_empty())
+            .partition(|x| x.answerer.starts_with("actor:"));
+        r.exchanges = kept;
+        r.setup_asked = (asked.into_iter().filter(|x| !x.got.is_empty()).collect(), declared);
         r.sink_inputs.clear();
         r.delivers.clear();
         r.gaps.clear();
@@ -1027,6 +1036,28 @@ fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
     }
     r.scheduled = true;
     r.actors = vec![format!("actor {} : schedule {site}", entry.actor)];
+    // A request the setup made to an actor is the schedule's when its answer is part of what an
+    // add is given (`const settings = await fetch(…)`); the setup's other requests stay out.
+    let mut feeds = BTreeSet::new();
+    let mut todo: Vec<D> = scheduled.iter().flat_map(|s| s.exchange.given.iter().copied()).collect();
+    while let Some(d) = todo.pop() {
+        if feeds.insert(d) {
+            let datum = r.data.at(d);
+            todo.extend(&datum.deps);
+            todo.extend(datum.part_of.map(|(p, _)| p));
+        }
+    }
+    let (asked, declared) = std::mem::take(&mut r.setup_asked);
+    for x in asked.into_iter().filter(|x| x.got.iter().any(|d| feeds.contains(d))) {
+        let actor = x.answerer.strip_prefix("actor:").unwrap_or(&x.answerer);
+        let line = x.function.as_ref().map(|f| format!("actor {actor} : answers {f}"));
+        for l in declared.iter().filter(|l| line.as_ref() == Some(*l)) {
+            if !r.actors.contains(l) {
+                r.actors.push(l.clone());
+            }
+        }
+        r.exchanges.push(x);
+    }
     r.exchanges.push(Exchange {
         asker: format!("actor:{}", entry.actor),
         answerer: entry.entry.clone(),
@@ -2807,10 +2838,10 @@ impl<'a> Run<'_, 'a> {
             && let Some(class) = &frame.class
             && let Some(t) = file.classes.get(class).and_then(|c| c.field_types.get(&field))
         {
-            let module = self.type_module(frame.file, t);
+            let (module, t) = self.ws.type_name(file, t);
             let mut names: Vec<&str> = rest.to_vec();
             names.reverse();
-            names.insert(0, t);
+            names.insert(0, &t);
             return Some((module, names.join(".")));
         }
         let Expression::Identifier(id) = e else {
@@ -3223,13 +3254,6 @@ impl<'a> Run<'_, 'a> {
         a.as_ref().map_or_else(Ty::default, |a| self.ty_in(file, &a.type_annotation, 0))
     }
 
-    /// The module a type name in `file` comes from, for the catalog: a workspace file's
-    /// package by its `package.json` name, so `../providers.js` in packages/crm is
-    /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
-    fn type_module(&self, file: usize, name: &str) -> String {
-        self.ws.type_module(self.ws.files.at(file), name)
-    }
-
     /// The members an interface or type literal declares, each with its type.
     fn members_ty(&self, file: usize, sigs: &[TSSignature<'_>], depth: u8) -> Ty {
         let mut out = Ty::default();
@@ -3253,11 +3277,7 @@ impl<'a> Run<'_, 'a> {
         match f.types.get(name) {
             Some(TypeDef::Alias(t)) => self.ty_in(file, t, 1),
             Some(TypeDef::Interface(body)) => self.members_ty(file, &body.body, 1),
-            None => Ty {
-                named: Some((self.type_module(file, name), name.to_owned())),
-                class: self.ws.resolve_class(file, name),
-                ..Ty::default()
-            },
+            None => Ty { named: Some(self.ws.type_name(f, name)), class: self.ws.resolve_class(file, name), ..Ty::default() },
         }
     }
 
@@ -3275,11 +3295,7 @@ impl<'a> Run<'_, 'a> {
                     Some(TypeDef::Alias(t)) if depth < 4 => self.ty_in(file, t, depth + 1),
                     Some(TypeDef::Interface(body)) if depth < 4 => members_of(&body.body, depth),
                     Some(_) => Ty::default(),
-                    None => Ty {
-                        named: Some((self.type_module(file, name), name.to_owned())),
-                        class: self.ws.resolve_class(file, name),
-                        ..Ty::default()
-                    },
+                    None => Ty { named: Some(self.ws.type_name(f, name)), class: self.ws.resolve_class(file, name), ..Ty::default() },
                 }
             }
             TSType::TSUnionType(u) => {

@@ -393,6 +393,9 @@ pub(crate) struct Schedules<'w, 'a> {
     /// How many function bodies are being read: a client made at the top level is a store the
     /// walk changes (`Run::store_chain`), not a sink it calls, so only clients a function makes count.
     depth: usize,
+    /// The parameters last read, for the function body that follows them: they hide a client of
+    /// their name made around it.
+    params: Vec<String>,
     pub(crate) out: Vec<(u32, String)>,
 }
 
@@ -436,7 +439,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
         if sinks.is_empty() {
             return Vec::new();
         }
-        let mut v = Self { ws, file, sinks, clients: BTreeMap::new(), named: Vec::new(), depth: 0, out: Vec::new() };
+        let mut v = Self { ws, file, sinks, clients: BTreeMap::new(), named: Vec::new(), depth: 0, params: Vec::new(), out: Vec::new() };
         v.visit_program(program);
         v.out
     }
@@ -701,13 +704,44 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         self.within(named, |v| walk::walk_statement(v, it));
     }
 
-    /// The clients a function makes are its own: the ones around it are back once it is read.
+    /// The clients a function makes are its own, and its parameters hide those around it of
+    /// their names: the ones around it are back once it is read.
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         let around = self.clients.clone();
+        for p in std::mem::take(&mut self.params) {
+            self.clients.remove(&p);
+        }
         self.depth += 1;
         walk::walk_function_body(self, it);
         self.depth -= 1;
         self.clients = around;
+    }
+
+    // An arrow's expression body is its body too: `(q: Other) => q.add(…)`.
+    fn visit_arrow_function_body(&mut self, it: &ArrowFunctionBody<'a>) {
+        if matches!(it, ArrowFunctionBody::FunctionBody(_)) {
+            walk::walk_arrow_function_body(self, it);
+            return;
+        }
+        let around = self.clients.clone();
+        for p in std::mem::take(&mut self.params) {
+            self.clients.remove(&p);
+        }
+        walk::walk_arrow_function_body(self, it);
+        self.clients = around;
+    }
+
+    fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
+        walk::walk_formal_parameters(self, it);
+        self.params = params_of(it);
+    }
+
+    // A type names parameters too, as in a return type read after the function's own: they hide
+    // nothing, and leave the function's for its body.
+    fn visit_ts_type_annotation(&mut self, it: &oxc_ast::ast::TSTypeAnnotation<'a>) {
+        let params = std::mem::take(&mut self.params);
+        walk::walk_ts_type_annotation(self, it);
+        self.params = params;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -1125,8 +1159,8 @@ pub(crate) fn entry_point_of<'c>(
     let import = if is_local(&root) { None } else { file.imports.get(&root) };
     let (module, names): (Option<String>, Vec<String>) = match (typed, import) {
         (Some((t, skip)), _) => {
-            let module = Some(ws.type_module(file, &t)).filter(|m| !m.is_empty());
-            (module, std::iter::once(t).chain(rest.into_iter().skip(skip)).collect())
+            let (module, t) = ws.type_name(file, &t);
+            (Some(module).filter(|m| !m.is_empty()), std::iter::once(t).chain(rest.into_iter().skip(skip)).collect())
         }
         // `import registerJob from "@acme/jobs"; registerJob(…)`: the module's `default`.
         (None, Some(imp)) if imp.name == "default" && rest.is_empty() => (Some(imp.module.clone()), vec!["default".to_owned()]),
@@ -1398,6 +1432,22 @@ mod tests {
                     export function main() {\n  const q = new Queue(\"a\");\n  function later() { const q = new Queue(\"b\"); return q; }\n  \
                     q.add(\"x\", {}, { repeat: { every: 1 } });\n}\n";
         assert_eq!(schedules(&[("main.ts", main)], ""), ["a schedule | main.ts:a:schedule"]);
+    }
+
+    /// A parameter hides a client of its name made around it: `later(q)`'s `q` is what it is
+    /// handed, which the walk binds to the argument, in an arrow's expression body too.
+    #[test]
+    fn a_parameter_hides_the_client_around_it() {
+        let main = |later: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\ninterface Other {{ add(a: string, b: object, c: object): void }}\n\
+                 export function main(other: Other) {{\n  const q = new Queue(\"a\");\n  {later}\n  later(other);\n}}\n"
+            )
+        };
+        let block = main("function later(q: Other) { q.add(\"x\", {}, { repeat: { every: 1 } }); }");
+        assert!(schedules(&[("main.ts", &block)], "").is_empty(), "{block}");
+        let arrow = main("const later = (q: Other) => q.add(\"x\", {}, { repeat: { every: 1 } });");
+        assert!(schedules(&[("main.ts", &arrow)], "").is_empty(), "{arrow}");
     }
 
     /// Two repeatable adds to one queue in one function are one use case: the entry and site

@@ -428,6 +428,15 @@ impl<'a> Workspace<'a> {
         file.imports.get(name).map_or_else(String::new, |i| i.file.and_then(|t| self.package_of(t)).unwrap_or_else(|| i.module.clone()))
     }
 
+    /// A type name in `file`, by `type_module`'s module and the name that module declares it
+    /// under: `import type { QueueProvider as Provider }` names `Provider` `QueueProvider`, so
+    /// the catalog and seams match what the package declares. A default or whole-module import
+    /// keeps the file's name.
+    pub(crate) fn type_name(&self, file: &File<'_>, local: &str) -> (String, String) {
+        let name = file.imports.get(local).filter(|i| i.name != "default" && i.name != "*").map_or(local, |i| i.name.as_str());
+        (self.type_module(file, local), name.to_owned())
+    }
+
     /// The workspace package of the file at `rel`, as `package_of` reads it.
     pub fn package_at(&self, rel: &str) -> Option<String> {
         self.lookup
