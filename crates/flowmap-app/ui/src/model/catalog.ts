@@ -12,7 +12,10 @@ export function isStale(u: CatalogUse, complete: boolean): boolean {
 /** How much an entry is used, in a few words. */
 export function useLabel(u: CatalogUse, complete: boolean): string {
   if (u.calls === null || u.use_cases === null) return "Not counted";
-  if (u.calls === 0) return complete ? "Stale: no call in any use case" : "No call in the use cases that ran";
+  if (u.calls === 0) {
+    if (isStale(u, complete)) return "Stale: no call in any use case";
+    return complete ? "No call in any use case" : "No call in the use cases that ran";
+  }
   return `${plural(u.calls, "call", "calls")} · ${plural(u.use_cases, "use case", "use cases")}`;
 }
 

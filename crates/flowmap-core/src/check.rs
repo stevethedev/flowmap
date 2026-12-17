@@ -319,7 +319,10 @@ impl Visitor<'_, '_, '_> {
     fn block(&mut self, block: &Opens<'_, '_>, read: impl FnOnce(&mut Self)) {
         let imports = &self.names.ws.files.at(self.names.file).imports;
         let depth = self.shadowed.len();
-        let was = self.scopes.last_mut().map(|s| s.enter(block.names(imports), depth));
+        // A parameter or local named `useCallback` hides React's, as discovery reads it (`Scopes::makes_fn`).
+        let param = |n: &str| self.shadowed.iter().any(|(s, _)| s == n);
+        let names = self.scopes.last().map(|s| block.names(&|e| s.makes_fn(imports, &param, e)));
+        let was = names.and_then(|names| self.scopes.last_mut().map(|s| s.enter(names, depth)));
         read(self);
         if let (Some(was), Some(s)) = (was, self.scopes.last_mut()) {
             s.leave(was);

@@ -24,3 +24,19 @@ export function claimSystem(drawing: Counter, onSystem: () => boolean): (() => b
   const current = claim(drawing);
   return () => onSystem() && current();
 }
+
+/** The project and use case on screen. */
+interface Screen {
+  readonly project: unknown;
+  readonly useCase: unknown;
+}
+
+/**
+ * A redraw that takes nothing: current while `newest` says so, no draw has taken the canvas, and the
+ * project and use case on screen are the ones it started on. A use case picked meanwhile wins.
+ */
+export function sameScreen(drawing: Counter, shown: { readonly current: Screen }, newest: () => boolean): () => boolean {
+  const drawn = peek(drawing);
+  const { project, useCase } = shown.current;
+  return () => newest() && drawn() && shown.current.project === project && shown.current.useCase === useCase;
+}

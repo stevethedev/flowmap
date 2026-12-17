@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claim, claimSystem, peek } from "./drawing";
+import { claim, claimSystem, peek, sameScreen } from "./drawing";
 
 describe("claim", () => {
   it("keeps only the newest draw current", () => {
@@ -48,5 +48,37 @@ describe("peek", () => {
     expect(run()).toBe(true);
     claim(drawing);
     expect(still()).toBe(false);
+  });
+});
+
+describe("sameScreen", () => {
+  it("stays current while the redraw is the newest, no draw took the canvas and the same project and use case are on screen", () => {
+    const drawing = { current: 0 };
+    const shown = { current: { project: "a", useCase: "one" } };
+    let newest = true;
+    const current = sameScreen(drawing, shown, () => newest);
+    expect(current()).toBe(true);
+    newest = false;
+    expect(current()).toBe(false);
+  });
+
+  it("gives way to a use case picked while the redraw is on its way", () => {
+    const drawing = { current: 0 };
+    const shown = { current: { project: "a", useCase: "one" } };
+    const current = sameScreen(drawing, shown, () => true);
+    shown.current = { ...shown.current, useCase: "two" };
+    claim(drawing);
+    expect(current()).toBe(false);
+  });
+
+  it("gives way to a draw that took the canvas, or another project, even on the same use case", () => {
+    const drawing = { current: 0 };
+    const shown = { current: { project: "a", useCase: "one" } };
+    const drawn = sameScreen(drawing, shown, () => true);
+    claim(drawing);
+    expect(drawn()).toBe(false);
+    const moved = sameScreen(drawing, shown, () => true);
+    shown.current = { project: "b", useCase: "one" };
+    expect(moved()).toBe(false);
   });
 });

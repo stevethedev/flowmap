@@ -59,3 +59,16 @@ export function startTwice(): void {
     await fetch('/second')
   })
 }
+
+// A local that is data, under the name a nested function makes a function: not offered.
+export function startNestedName(supplied: { run: () => Promise<void> }): void {
+  const job = supplied.run
+  function helper(): void {
+    const job = async () => {
+      await sendDigest()
+    }
+    void job
+  }
+  void helper
+  cron.schedule(DAILY, job)
+}

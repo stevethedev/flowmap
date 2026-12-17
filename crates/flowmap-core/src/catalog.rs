@@ -11,6 +11,10 @@ const BUILTIN: &str = include_str!("catalog.toml");
 /// the project's file must not size anything it likes.
 pub const MAX_ARG: usize = 64;
 
+/// The most `/`-separated parts a files pattern may have: matching one costs its parts times a
+/// path's, and the pattern is read from the project's file.
+pub const MAX_PATTERN: usize = 32;
+
 /// A function from a package that delivers one of its arguments to the actor.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +187,12 @@ impl Catalog {
             _ => None,
         }) {
             return Err(format!("handler of `{function}` lists no argument"));
+        }
+        if let Some(files) = c.entry_point.iter().find_map(|p| match p {
+            EntryPoint::File { files, .. } if files.split('/').count() > MAX_PATTERN => Some(files),
+            _ => None,
+        }) {
+            return Err(format!("files of `{files}` must have at most {MAX_PATTERN} parts"));
         }
         // An actor is one word: the trace format reads it as one (`Trace::parse`).
         let actors = c
@@ -727,6 +737,15 @@ mod tests {
         point(&format!("handler = {MAX_ARG}\ntitle = {MAX_ARG}\n")).unwrap();
         assert!(point(&format!("handler = {}\n", MAX_ARG + 1)).unwrap_err().contains("handler"));
         assert!(point(&format!("handler = 0\ntitle = {}\n", MAX_ARG + 1)).unwrap_err().contains("title"));
+    }
+
+    #[test]
+    fn a_files_pattern_past_the_limit_is_refused() {
+        let point = |files: &str| {
+            Catalog::parse(&format!("[[entry_point]]\nform = \"file\"\nfiles = \"{files}\"\nexports = [\"GET\"]\nactor = \"Client\"\n"))
+        };
+        point(&("a/".repeat(MAX_PATTERN - 1) + "x")).unwrap();
+        assert!(point(&("a/".repeat(MAX_PATTERN) + "x")).unwrap_err().contains("parts"));
     }
 
     #[test]
