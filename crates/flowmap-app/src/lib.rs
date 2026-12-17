@@ -8,6 +8,7 @@ mod commands;
 mod editor;
 mod project;
 mod store;
+mod teach;
 mod updates;
 
 use flowmap_core::diagnostics::Diagnostics;
@@ -20,8 +21,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use store::{SavedView, Store};
+use tauri::async_runtime::Mutex as AsyncMutex;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// A lock on the app's state, also after a command panicked while holding it: one failed
@@ -52,7 +54,12 @@ struct App {
     /// The use cases suggested for it last, by id.
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The system view, until a file in the project or its use cases change.
-    system: Mutex<Option<View>>,
+    system: Mutex<Cache<View>>,
+    /// Every use case walked once, kept as the system view is: their unknown calls (design: Teaching
+    /// Flowmap) and what the system view joins (design: System view).
+    across: Mutex<Cache<Arc<Across>>>,
+    /// Held while `across` is worked out, so overlapping `key_reach` and `system_view` calls run every use case once.
+    across_running: AsyncMutex<()>,
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
@@ -89,10 +96,83 @@ impl App {
         lock(&self.store).as_ref().and_then(|s| f(s).ok())
     }
 
+    /// Drops the system view and the unknown calls across use cases: a file, the settings or a
+    /// name changed, so work already under way stores nothing either. `system` is held until both
+    /// are forgotten: a system view built between the two would read the old walk across use
+    /// cases and keep it under the new epoch. Nothing takes `system` while holding `across`.
+    fn forget_caches(&self) {
+        let mut system = lock(&self.system);
+        lock(&self.across).forget();
+        system.forget();
+    }
+
     fn root(&self) -> Option<String> {
         let p = lock(&self.project);
         p.as_ref().map(|p| p.root.to_string_lossy().into_owned())
     }
+}
+
+/// A value worked out from the project, kept until something changes it. Its epoch goes up with
+/// every `forget`, so a value whose work started before a forget is dropped, not kept stale.
+struct Cache<T> {
+    epoch: u64,
+    value: Option<T>,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self { epoch: 0, value: None }
+    }
+}
+
+impl<T: Clone> Cache<T> {
+    /// The value kept, or the epoch to `put` the one worked out now with.
+    fn get(&self) -> Result<T, u64> {
+        self.value.clone().ok_or(self.epoch)
+    }
+
+    /// Keeps `value` if nothing was forgotten since `epoch`; whether it was kept.
+    fn put(&mut self, epoch: u64, value: T) -> bool {
+        let current = epoch == self.epoch;
+        if current {
+            self.value = Some(value);
+        }
+        current
+    }
+
+    fn forget(&mut self) {
+        self.value = None;
+        self.epoch += 1;
+    }
+}
+
+/// The value `cache` keeps, else the one `work` makes, kept for the next caller. `gate` lets one
+/// caller work at a time: one arriving while the work runs waits, then takes the value it kept.
+async fn cached<T: Clone, F: Future<Output = Res<T>>>(cache: &Mutex<Cache<T>>, gate: &AsyncMutex<()>, work: impl FnOnce() -> F) -> Res<T> {
+    let kept = lock(cache).get();
+    if let Ok(v) = kept {
+        return Ok(v);
+    }
+    let _working = gate.lock().await;
+    let kept = lock(cache).get();
+    let started = match kept {
+        Ok(v) => return Ok(v),
+        Err(epoch) => epoch,
+    };
+    let v = work().await?;
+    lock(cache).put(started, v.clone());
+    Ok(v)
+}
+
+/// Each use case's unknown calls (design: Teaching Flowmap).
+type UnknownLists = Vec<teach::CaseCalls>;
+
+/// What one walk of every use case gives the views across them.
+#[derive(Default)]
+struct Across {
+    lists: UnknownLists,
+    /// Each use case's part of the system view.
+    cases: Vec<flowmap_core::system::Case>,
 }
 
 /// An `analyze` opening a use case: clears `App::analyzing` when it ends, however it ends,
@@ -114,6 +194,8 @@ impl Drop for Opening<'_> {
 /// What one analysis needs, read from the project.
 struct Job {
     src: PathBuf,
+    /// `src` as the use case names it, relative to the project.
+    source: String,
     tsconfig: Option<PathBuf>,
     entry: flowmap_core::Entry,
     name: String,
@@ -241,6 +323,7 @@ fn job(state: &App, case: &str) -> Res<Job> {
     let name = src.file_name().map_or_else(|| p.name.clone(), |n| n.to_string_lossy().into_owned());
     let job = Job {
         src,
+        source: c.source.clone(),
         tsconfig,
         entry: c.entry.clone(),
         name,
@@ -361,13 +444,13 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             // A batch the last project's watcher collected touches none of this one's state.
             let state = app.state::<App>();
             if !changes.is_empty() || reread {
-                // Any change can change any use case: the system view is made again. Cleared under the
+                // Any change can change any use case: the system view is made again. Forgotten under the
                 // root lock, so a folder opened meanwhile keeps its own.
                 let open = lock(&state.root);
                 if !same_root(open.as_deref(), &root) {
                     continue;
                 }
-                *lock(&state.system) = None;
+                state.forget_caches();
                 drop(open);
                 reanalyze(&app, &root, &changes);
             }
@@ -608,10 +691,10 @@ const GAVE_UP: &str = "the project kept changing while this use case opened; ope
 /// The error of a run a newer one replaced; the webview drops it without a word (`isSuperseded`).
 const SUPERSEDED: &str = "superseded by a newer analysis";
 
-/// Forgets what was made from the settings in use: the system view (it joins every use case)
+/// Forgets what was made from the settings in use: the caches across use cases (`forget_caches`)
 /// and the use case at an earlier commit (reused by commit and use case alone).
 fn forget_derived(state: &App) {
-    *lock(&state.system) = None;
+    state.forget_caches();
     *lock(&state.earlier) = None;
 }
 
@@ -657,28 +740,33 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     let opened = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case: case.clone() };
     drop(case);
     drop(guard);
+    // The system view, the per-key reach and the earlier commit were made with the old settings.
     forget_derived(&state);
     drop(app.emit("flowmap://project", opened));
     drop(open);
     true
 }
 
-fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
+/// Re-runs the use case on screen and sends `flowmap://updated`. Gives back whether an update will
+/// redraw the diagram: this run's, when it stored a fresh analysis, or another's, when a use case
+/// opening will run instead or a newer run took over. False when nothing runs, or this run failed
+/// or kept the last good diagram: the caller then draws what it had.
+fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> bool {
     let state = app.state::<App>();
     // The root checked, and the generation taken, under one lock: another folder opened since the
     // batch began has nothing of this run's, not even a newer generation to lose to it.
     let (case, generation, kept) = {
         let open = lock(&state.root);
         if !same_root(open.as_deref(), root) {
-            return;
+            return false;
         }
         let analyzing = lock(&state.analyzing);
         let shown = lock(&state.case).clone();
         let case = match rerun(shown, analyzing.is_some()) {
-            Rerun::Skip => return,
+            Rerun::Skip => return false,
             Rerun::Defer => {
                 state.settings_epoch.fetch_add(1, Ordering::SeqCst);
-                return;
+                return true;
             }
             Rerun::Case(case) => case,
         };
@@ -699,11 +787,12 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
         }
         Err(e) => Err(e),
     };
-    // Another folder opened meanwhile: this run is not about what is on screen.
+    // A newer run draws instead; another folder opened meanwhile has nothing to do with this run.
     let open = lock(&state.root);
     if state.generation.load(Ordering::SeqCst) != generation || !same_root(open.as_deref(), root) {
-        return;
+        return true;
     }
+    let mut stored = false;
     let updated = match result {
         // A file mid-edit: keep the last good diagram, say where (design: Edge cases).
         Ok((analysis, tier)) if !analysis.model.diagnostics.broken.is_empty() && lock(&state.analysis).is_some() => {
@@ -715,12 +804,14 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
         Ok((analysis, tier)) => {
             let d = analysis.model.diagnostics.clone();
             *lock(&state.analysis) = Some(analysis);
+            stored = true;
             Updated { tier, millis: millis(started), problem: None, stale: !d.broken.is_empty(), diagnostics: Some(d) }
         }
         Err(e) => Updated { tier: 0, millis: millis(started), problem: Some(e), diagnostics: None, stale: false },
     };
     drop(app.emit("flowmap://updated", updated));
     drop(open);
+    stored
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -847,6 +938,11 @@ pub fn run() -> tauri::Result<()> {
             commands::reveal,
             commands::commits,
             commands::compare,
+            commands::unknown_calls,
+            commands::entry_toml,
+            commands::preview_entry,
+            commands::key_reach,
+            commands::save_entry,
             commands::code_places,
             commands::open_code,
             commands::editors,
@@ -884,6 +980,11 @@ mod bindings {
             flowmap_core::compare::BoxChange::decl(&cfg),
             flowmap_core::compare::ExchangeChange::decl(&cfg),
             flowmap_core::compare::Comparison::decl(&cfg),
+            flowmap_core::unknown::Key::decl(&cfg),
+            flowmap_core::unknown::UnknownCall::decl(&cfg),
+            flowmap_core::catalog::Teach::decl(&cfg),
+            teach::Preview::decl(&cfg),
+            teach::Reach::decl(&cfg),
             flowmap_core::history::Commit::decl(&cfg),
             CodeTarget::decl(&cfg),
             EditorChoice::decl(&cfg),
@@ -958,6 +1059,45 @@ mod watch_tests {
 }
 
 #[cfg(test)]
+mod cache_tests {
+    use super::{AsyncMutex, AtomicU64, Cache, Mutex, Ordering, cached};
+
+    #[test]
+    fn a_value_worked_out_before_a_forget_is_dropped() {
+        let mut c: Cache<u8> = Cache::default();
+        let started = c.get().unwrap_err();
+        c.forget();
+        assert!(!c.put(started, 1));
+        assert_eq!(c.get(), Err(1));
+        assert!(c.put(1, 2));
+        assert_eq!(c.get(), Ok(2));
+        c.forget();
+        assert_eq!(c.get(), Err(2));
+    }
+
+    #[test]
+    fn a_caller_arriving_while_the_work_runs_waits_for_it_and_takes_its_value() {
+        let shared = std::sync::Arc::new((Mutex::new(Cache::<u32>::default()), AsyncMutex::new(()), AtomicU64::new(0)));
+        let call = || {
+            let s = std::sync::Arc::clone(&shared);
+            tauri::async_runtime::spawn(async move {
+                cached(&s.0, &s.1, || async {
+                    s.2.fetch_add(1, Ordering::SeqCst);
+                    let slow = || std::thread::sleep(std::time::Duration::from_millis(150));
+                    tauri::async_runtime::spawn_blocking(slow).await.map_err(|e| e.to_string())?;
+                    Ok(7)
+                })
+                .await
+            })
+        };
+        let (a, b) = (call(), call());
+        let (a, b) = tauri::async_runtime::block_on(async { (a.await.unwrap(), b.await.unwrap()) });
+        assert_eq!((a, b), (Ok(7), Ok(7)));
+        assert_eq!(shared.2.load(Ordering::SeqCst), 1, "the second caller ran the work again");
+    }
+}
+
+#[cfg(test)]
 mod settings_tests {
     use super::*;
     use std::path::Path;
@@ -1003,16 +1143,18 @@ mod settings_tests {
     }
 
     #[test]
-    fn new_settings_forget_the_system_view_and_the_earlier_commit() {
+    fn new_settings_forget_the_caches_and_the_earlier_commit() {
         let state = App::default();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
         let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
         let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
-        *lock(&state.system) = Some(flowmap_core::view::view(&model, &tree, &BTreeSet::new()));
+        assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
+        assert!(lock(&state.across).put(0, Arc::new(Across::default())));
         *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1 }, now: None });
         forget_derived(&state);
-        assert!(lock(&state.system).is_none());
+        assert_eq!(lock(&state.system).get().map(drop), Err(1));
+        assert_eq!(lock(&state.across).get().map(drop), Err(1));
         assert!(lock(&state.earlier).is_none());
     }
 
@@ -1045,9 +1187,14 @@ mod settings_tests {
         // As `system_view` begins: it reads the last project from here on.
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let epoch = state.settings_epoch.load(Ordering::SeqCst);
-        *lock(&state.system) = Some(flowmap_core::system::system(&[]));
+        assert!(lock(&state.system).put(0, flowmap_core::system::system(&[])));
+        assert!(lock(&state.across).put(0, Arc::new(Across::default())));
         replace_project(&state, None);
-        assert!(lock(&state.system).is_none());
+        assert_eq!(lock(&state.system).get().map(drop), Err(1));
+        // The reach and the system cases were worked out from the last project too.
+        assert_eq!(lock(&state.across).get().map(drop), Err(1));
+        // A walk of every use case begun before stores nothing.
+        assert!(!lock(&state.across).put(0, Arc::new(Across::default())));
         assert!(!fresh(generation, state.generation.load(Ordering::SeqCst), epoch, state.settings_epoch.load(Ordering::SeqCst)));
     }
 

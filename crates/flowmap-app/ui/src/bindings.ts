@@ -69,6 +69,52 @@ changed: Array<string>,
  */
 inside: Array<string>, };
 
+export type Key = { module: string, function: string, };
+
+export type UnknownCall = { 
+/**
+ * `rel:line` of the call.
+ */
+site: string, 
+/**
+ * The box that makes the call.
+ */
+box_id: string, 
+/**
+ * The keys an entry could take, narrowest first; the first is the call's exact name.
+ */
+keys: Array<Key>, 
+/**
+ * What is called, as written: `this.#client.responses.create`.
+ */
+callee: string, 
+/**
+ * Each argument as written, in order; an entry's `payload` is an index into these.
+ */
+args: Array<string>, };
+
+export type Teach = { "kind": "sink", module: string, function: string, payload: number, actor: string | null, target_arg: number | null, } | { "kind": "exchange", module: string, function: string, actor: string, } | { "kind": "callback", module: string, function: string, } | { "kind": "fluent", module: string, function: string, } | { "kind": "ignore", module: string, function: string, };
+
+export type Preview = { 
+/**
+ * The view with the entry, for the boxes asked for.
+ */
+view: View, 
+/**
+ * What the entry changes in it.
+ */
+comparison: Comparison, 
+/**
+ * Whether the call the person started from is no longer unknown.
+ */
+covers_origin: boolean, 
+/**
+ * Unknown calls in this use case the entry covers.
+ */
+matched_here: number, gaps_before: number, gaps_after: number, };
+
+export type Reach = { calls: number, files: number, use_cases: number, };
+
 export type Commit = { 
 /**
  * The full id, to ask for its files by.

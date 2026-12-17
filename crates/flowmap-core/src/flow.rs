@@ -11,7 +11,7 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryOperator,
     BindingPattern, CallExpression, ChainElement, Expression, ForStatementLeft, JSXAttribute, JSXAttributeItem, JSXAttributeName,
     JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span, Statement,
-    TSSignature, TSType, TSTypeAnnotation, TSTypeName, UnaryOperator, VariableDeclaration,
+    TSSignature, TSType, TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, UnaryOperator, VariableDeclaration,
 };
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2251,42 +2251,7 @@ impl<'a> Run<'_, 'a> {
                 last
             }
             Expression::AssignmentExpression(a) => self.assign(frame, a),
-            // ``client.$executeRaw`UPDATE … ${patch}` ``: a call given the template's values.
-            Expression::TaggedTemplateExpression(t) => {
-                let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
-                if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
-                    return self.ask_actor(frame, &actor, &function, &args, t.span.start);
-                }
-                let receiver = self.receiver_data(frame, &t.tag);
-                let name = self.catalog_name(frame, &t.tag, &receiver);
-                let fluent = name.as_ref().is_some_and(|(m, f)| self.ws.catalog.fluent(m, f));
-                let callback = name.as_ref().filter(|(m, f)| self.ws.catalog.callback(m, f)).cloned();
-                // A `[[fluent]]` tag is its receiver (Rule 6.12).
-                if fluent && !receiver.is_empty() {
-                    return Val::Data(receiver);
-                }
-                // A `[[callback]]` tag runs the functions among its values, given a value of its
-                // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
-                if let Some((module, function)) = callback {
-                    if let Some(out) = self.run_callbacks(frame, &module, &function, &args, t.span.start) {
-                        return out;
-                    }
-                } else if !fluent {
-                    self.note_unknown(frame, &t.tag, &receiver, t.span.start);
-                }
-                // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
-                let deps = args.iter().flat_map(Val::data).collect();
-                let d = self.fresh(frame, t.span.start, deps);
-                let tag = match &t.tag {
-                    Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
-                    Expression::Identifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                };
-                if let Some(tag) = tag {
-                    self.data.at_mut(d).hint.get_or_insert_with(|| format!("{tag}()"));
-                }
-                Val::one(d)
-            }
+            Expression::TaggedTemplateExpression(t) => self.tagged(frame, t),
             // `res?.setHeader(…)`, `req?.cookies?.uid`: read as the plain call or access.
             Expression::ChainExpression(ch) => match &ch.expression {
                 ChainElement::CallExpression(c) => self.call(frame, c),
@@ -2303,6 +2268,59 @@ impl<'a> Run<'_, 'a> {
             },
             _ => Val::Unknown,
         }
+    }
+
+    /// ``client.$executeRaw`UPDATE … ${patch}` ``: a call given the template's values. Every exchange
+    /// made while it runs was made at the template, as in `call`.
+    fn tagged(&mut self, frame: &mut Frame, t: &'a TaggedTemplateExpression<'a>) -> Val {
+        let was = self.cur.replace((frame.file, t.span.start));
+        let v = self.tagged_here(frame, t);
+        self.cur = was;
+        v
+    }
+
+    fn tagged_here(&mut self, frame: &mut Frame, t: &'a TaggedTemplateExpression<'a>) -> Val {
+        let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
+        let receiver = self.receiver_data(frame, &t.tag);
+        // Tried in a call's order (`call_inner`): sink, callback, then an actor that answers.
+        // ``sql`INSERT … ${row}` ``, a tag the catalog names a sink: sent out like a call (Rule 6.9).
+        if let Some((sk, function)) = self.sink(frame, &t.tag) {
+            // The value a sink's `target_arg` picks names where it goes (Rule 6.14).
+            self.sink_target = sk.target_arg.map(|i| self.expr_name(frame, t.quasi.expressions.get(i)));
+            return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
+        }
+        let name = self.catalog_name(frame, &t.tag, &receiver);
+        let fluent = name.as_ref().is_some_and(|(m, f)| self.ws.catalog.fluent(m, f));
+        let callback = name.as_ref().filter(|(m, f)| self.ws.catalog.callback(m, f)).cloned();
+        // A `[[callback]]` tag runs the functions among its values, given a value of its
+        // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
+        if let Some((module, function)) = &callback {
+            if let Some(out) = self.run_callbacks(frame, module, function, &args, t.span.start) {
+                return out;
+            }
+        } else if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
+            return self.ask_actor(frame, &actor, &function, &args, t.span.start);
+        }
+        // A `[[fluent]]` tag is its receiver (Rule 6.12).
+        if fluent && !receiver.is_empty() {
+            return Val::Data(receiver);
+        }
+        if callback.is_none() && !fluent {
+            let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
+            self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start);
+        }
+        // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
+        let deps = args.iter().flat_map(Val::data).collect();
+        let d = self.fresh(frame, t.span.start, deps);
+        let tag = match &t.tag {
+            Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            self.data.at_mut(d).hint.get_or_insert_with(|| format!("{tag}()"));
+        }
+        Val::one(d)
     }
 
     fn assign(&mut self, frame: &mut Frame, a: &'a AssignmentExpression<'a>) -> Val {
@@ -2696,8 +2714,12 @@ impl<'a> Run<'_, 'a> {
     /// What an argument names, for a sink's target: a string as written, or the name it was
     /// read by (`QueueName.SocialIngestionFilter`, or a parameter given it) (Rule 6.14).
     fn arg_name(&self, frame: &Frame, args: &[Argument<'_>], i: Option<usize>) -> Option<String> {
-        let e = args.get(i?)?.as_expression()?;
-        match e.without_parentheses() {
+        self.expr_name(frame, args.get(i?).and_then(Argument::as_expression))
+    }
+
+    /// What an expression names, for a sink's target: a string as written, or the name it was read by.
+    fn expr_name(&self, frame: &Frame, e: Option<&Expression<'_>>) -> Option<String> {
+        match e?.without_parentheses() {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
             other => self.path_of(frame, other),
         }
@@ -2817,7 +2839,8 @@ impl<'a> Run<'_, 'a> {
     /// Lists a call to an outside package that no catalog entry covers, unless the catalog
     /// dismisses it. Globals, workspace modules and methods of the code's own values are not
     /// listed (design: Teaching Flowmap).
-    fn note_unknown(&mut self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>, start: u32) {
+    /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
+    fn note_unknown(&mut self, frame: &Frame, callee: &Expression<'_>, args: &[Span], receiver: &BTreeSet<D>, start: u32) {
         let Some((module, function)) = self.catalog_name(frame, callee, receiver) else {
             return;
         };
@@ -2835,10 +2858,17 @@ impl<'a> Run<'_, 'a> {
             return;
         };
         let site = self.line_of(frame.file, start);
+        // As written, on one line, so a person can point at an argument (design: Teaching Flowmap).
+        let file = self.ws.files.at(frame.file);
+        let text = |span: Span| crate::unknown::one_line(file.source(span));
+        let args = args.iter().map(|a| text(*a)).collect();
+        let callee = text(callee.span());
         self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
             site,
             box_id: frame.box_id.clone(),
             keys,
+            callee,
+            args,
         });
     }
 
@@ -3816,7 +3846,16 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
         }
-        self.note_unknown(frame, &c.callee, &receiver, c.span.start);
+        // `api.get(…)`, api a default or namespace import the catalog says returns itself: the
+        // arguments run and the call gives back its receiver, which may be nothing known (Rule 6.12).
+        if let Some((module, function)) = self.boundary_name(frame, &c.callee)
+            && self.ws.catalog.fluent(&module, &function)
+        {
+            self.eval_args(frame, &c.arguments);
+            return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
+        }
+        let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
+        self.note_unknown(frame, &c.callee, &given, &receiver, c.span.start);
         let args = self.eval_args(frame, &c.arguments);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();

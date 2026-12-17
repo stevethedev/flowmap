@@ -7,6 +7,7 @@ import { Outline } from "./components/Outline";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
+import { TeachPanel } from "./components/panels/TeachPanel";
 import type { ExportFormat } from "./components/ExportMenu";
 import { SidePanel } from "./components/SidePanel";
 import { StatusStrip, type Status } from "./components/StatusStrip";
@@ -18,6 +19,7 @@ import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
 import { usePanel } from "./hooks/usePanel";
 import { useSaveView } from "./hooks/useSaveView";
+import { useTeaching } from "./hooks/useTeaching";
 import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
@@ -25,12 +27,13 @@ import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./model/case
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
-import { markOf, type Selection, type Trace } from "./model/selection";
+import { actorsOf } from "./model/teach";
+import { markOf, shownTrace, type Selection, type Trace } from "./model/selection";
 import type { BoxKind, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach";
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
@@ -109,6 +112,17 @@ function Workspace(): React.JSX.Element {
   // Bumped by each run alone: the newest run, not one it overtook, says when it is no longer busy.
   const runs = useRef(0);
 
+  // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
+  const showKept = useCallback((v: View, o: readonly string[], current?: () => boolean) => show(v, o, undefined, true, current), [show]);
+  const teach = useTeaching(backend, {
+    view,
+    open,
+    show: showKept,
+    enabled: useCase !== "" && !inSystem,
+    scope: useCase,
+    visible: panel === "teach" && side.panel.shown,
+  });
+
   const runCase = useCallback(
     async (id: string) => {
       // Now, not at the next render: a system view already on its way must see it was left.
@@ -116,6 +130,13 @@ function Workspace(): React.JSX.Element {
       // A system redraw, or an earlier run, still on its way gives way to this run.
       const mine = ++drawing.current;
       const current = (): boolean => drawing.current === mine;
+      // The diagram back before the switch: a failed one leaves it up, not an unsaved preview with no Back.
+      // Callers do not wait for the run, so a failed redraw must not reject: the preview is let go
+      // either way, and this run draws over whatever it left.
+      if (teach.previewing) {
+        await teach.back(current).catch(() => undefined);
+        if (!current()) return;
+      }
       const run = ++runs.current;
       setUseCase(id);
       setBusy(true);
@@ -151,7 +172,7 @@ function Workspace(): React.JSX.Element {
         if (runs.current === run) setBusy(false);
       }
     },
-    [show, restoreNext, say, fail],
+    [show, restoreNext, say, fail, teach.previewing, teach.back],
   );
 
   const opened = useCallback(
@@ -160,6 +181,8 @@ function Workspace(): React.JSX.Element {
       setProject(p);
       setView(null);
       say(p.problem ?? "");
+      // The preview goes with the old project: no later run puts that project's diagram back.
+      teach.drop();
       const first = p.cases.at(0);
       if (first) {
         void runCase(p.last_case ?? first.id);
@@ -169,7 +192,7 @@ function Workspace(): React.JSX.Element {
       shown.current = { project: p, useCase: "" };
       setUseCase("");
     },
-    [runCase, say],
+    [runCase, say, teach.drop],
   );
 
   const started = useRef(false);
@@ -212,7 +235,10 @@ function Workspace(): React.JSX.Element {
     },
   };
 
-  // A saved file re-analyzes the use case on screen; redraw it with the same boxes open.
+  // A saved file re-analyzes the use case on screen; redraw it with the same boxes open. A
+  // preview on screen gives way to it.
+  const dropPreview = useRef(teach.drop);
+  dropPreview.current = teach.drop;
   const latest = useRef({ open, trace, view });
   latest.current = { open, trace, view };
   useEffect(() => {
@@ -229,6 +255,7 @@ function Workspace(): React.JSX.Element {
         return;
       }
       setStale(null);
+      dropPreview.current();
       try {
         const s = await backend.refresh(latest.current.open);
         const before = latest.current.view;
@@ -299,8 +326,11 @@ function Workspace(): React.JSX.Element {
     };
   }, [show, runCase, say, fail]);
 
-  const toggle = useCallback(
+  /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
+  const toggleBox = useCallback(
     async (id: string, opening: boolean) => {
+      // A preview is a picture of what an entry would do: its boxes do not open.
+      if (teach.previewing) return;
       // In the system view a use case opens as its own diagram.
       if (id.startsWith(CASE_PREFIX)) {
         if (opening) void runCase(id.slice(CASE_PREFIX.length));
@@ -314,7 +344,7 @@ function Workspace(): React.JSX.Element {
         fail(e);
       }
     },
-    [open, show, runCase, fail],
+    [open, show, runCase, fail, teach.previewing],
   );
 
   const pickDatum = useCallback(
@@ -336,6 +366,8 @@ function Workspace(): React.JSX.Element {
 
   const rename = useCallback(
     async (datum: string, name: string) => {
+      // A preview is not the analysis: a rename would redraw the real diagram under it.
+      if (teach.previewing) return "Go back from the preview to rename.";
       try {
         const r = await backend.rename(open, datum, name);
         await show(r.shown.view, r.shown.open, undefined, true);
@@ -346,7 +378,7 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [open, show],
+    [open, show, teach.previewing],
   );
 
   const boxOf = useMemo(() => new Map((view?.boxes ?? []).map((b) => [b.id, b])), [view]);
@@ -363,6 +395,8 @@ function Workspace(): React.JSX.Element {
   const kindOf = useCallback((id: string) => kindOfId(id, kinds.current), []);
   const jump = useCallback(
     async (h: Hit) => {
+      // A preview is not the analysis: a hit would reveal the real diagram under it.
+      if (teach.previewing) return;
       try {
         if (inSystem) {
           setSel({ kind: "box", id: h.box });
@@ -377,27 +411,28 @@ function Workspace(): React.JSX.Element {
         fail(e);
       }
     },
-    [inSystem, open, show, frameNow, fail],
+    [inSystem, open, show, frameNow, fail, teach.previewing],
   );
 
   const ui: Ui = useMemo(() => {
     const at = new Map((view?.names ?? []).map((n) => [n.datum, n.at]));
+    const onScreen = shownTrace(trace, teach.previewing);
     return {
       ...boxFacts(view),
-      trace,
-      canTrace: !inSystem,
-      mark: (d) => markOf(trace, d),
+      trace: onScreen,
+      canTrace: !inSystem && !teach.previewing,
+      mark: (d) => markOf(onScreen, d),
       pickDatum,
-      toggle,
+      toggle: toggleBox,
       madeAt: (d) => at.get(d) ?? null,
       changed,
       rename,
       selectedBox: sel?.kind === "box" ? sel.id : null,
       selectedExchange: sel?.kind === "exchange" ? sel.id : null,
-      since: comparing.since,
+      since: teach.since ?? comparing.since,
       open,
     };
-  }, [view, trace, inSystem, pickDatum, toggle, changed, rename, sel, comparing.since, open]);
+  }, [view, trace, inSystem, pickDatum, toggleBox, changed, rename, sel, comparing.since, open, teach.previewing, teach.since]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {
@@ -458,7 +493,7 @@ function Workspace(): React.JSX.Element {
         useCase={useCase}
         busy={busy}
         onPickCase={(id) => void runCase(id)}
-        search={view ? { find, kindOf, onJump: (h) => void jump(h) } : null}
+        search={view && !teach.previewing ? { find, kindOf, onJump: (h) => void jump(h) } : null}
         mode={view ? mode : null}
         onMode={setMode}
         comparing={view && !inSystem ? comparing : null}
@@ -468,7 +503,7 @@ function Workspace(): React.JSX.Element {
         }}
         sideShown={side.panel.shown}
         onSide={side.toggleShown}
-        canExport={view !== null && !inSystem}
+        canExport={view !== null && !inSystem && !teach.previewing}
         onExport={(f) => void exportAs(f)}
         onFindUseCases={() => void findUseCases()}
         onOpenFolder={openFolder}
@@ -482,13 +517,13 @@ function Workspace(): React.JSX.Element {
           onKeyDown={(e) => {
             if (e.key === "Enter" && sel?.kind === "box" && !keepsItsKeys(e.target)) {
               const b = boxOf.get(sel.id);
-              if (b && b.children > 0) void toggle(b.id, !b.open);
+              if (b && b.children > 0) void toggleBox(b.id, !b.open);
             }
             if (e.key === "Escape") setTrace(null);
           }}
         >
           {view && mode === "outline" ? (
-            <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggle(id, o)} />
+            <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggleBox(id, o)} />
           ) : view ? (
             <Canvas view={view} scope={useCase} placed={placed} routes={routes} onSelect={setSel} onMoveEnd={saveSoon} />
           ) : (
@@ -514,7 +549,47 @@ function Workspace(): React.JSX.Element {
             {panel === "suggest" ? (
               <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={backToInspector} />
             ) : panel === "diagnostics" && diag ? (
-              <DiagnosticsPanel diag={diag} view={view} stale={stale} onClose={backToInspector} />
+              <DiagnosticsPanel
+                diag={diag}
+                view={view}
+                stale={stale}
+                unknown={teach.unknown}
+                onTeach={(c) => {
+                  teach.start(c);
+                  openPanel("teach");
+                }}
+                onClose={backToInspector}
+              />
+            ) : panel === "teach" && teach.teaching ? (
+              <TeachPanel
+                key={`${teach.teaching.site} ${teach.teaching.callee}`}
+                call={teach.teaching}
+                actors={actorsOf(view)}
+                previewing={teach.previewing}
+                toToml={(e) => backend.entryToml(e, teach.teaching?.site ?? "")}
+                reach={backend.keyReach}
+                onPreview={async (toml) => {
+                  const p = await teach.preview(toml);
+                  if (p && typeof p !== "string") say("Preview, not saved");
+                  return p;
+                }}
+                onSave={async (toml) => {
+                  const e = await teach.save(toml);
+                  if (typeof e === "string") return e;
+                  say("Saved to .flowmap/catalog.toml");
+                  // A save superseded by another call taught leaves that call's panel where it is.
+                  if (e.current) setPanel("diagnostics");
+                  return null;
+                }}
+                onBack={() => {
+                  void teach.back();
+                  say("");
+                }}
+                onClose={() => {
+                  void teach.stop();
+                  setPanel("diagnostics");
+                }}
+              />
             ) : view ? (
               <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
             ) : (

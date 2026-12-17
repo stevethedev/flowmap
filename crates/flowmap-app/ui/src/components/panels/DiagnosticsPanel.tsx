@@ -1,15 +1,20 @@
-import type { Diagnostics, View } from "../../types";
+import type { Diagnostics, UnknownCall, View } from "../../types";
 
 /** What the run says about itself (design: Edge cases, "Trust"). */
 export function DiagnosticsPanel({
   diag,
   view,
   stale,
+  unknown,
+  onTeach,
   onClose,
 }: {
   diag: Diagnostics;
   view: View | null;
   stale: string | null;
+  /** Calls out of the workspace no catalog entry covers, once read (design: Teaching Flowmap). */
+  unknown: readonly UnknownCall[] | null;
+  onTeach: (call: UnknownCall) => void;
   onClose: () => void;
 }): React.JSX.Element {
   const total = diag.stages.reduce((n, s) => n + s.millis, 0);
@@ -75,6 +80,38 @@ export function DiagnosticsPanel({
               <code>{g.text}</code>
             </li>
           ))}
+        </ul>
+      )}
+      <h3>
+        Calls Flowmap cannot see into <small>{unknown?.length ?? ""}</small>
+      </h3>
+      {unknown === null ? (
+        <p className="ev">Reading…</p>
+      ) : unknown.length === 0 ? (
+        <p className="ev">None: every call out of the workspace is in the catalog.</p>
+      ) : (
+        <ul className="suggestions">
+          {unknown.map((u) => {
+            const key = u.keys.at(0);
+            const name = key ? `${key.module} ${key.function}` : u.callee;
+            return (
+              <li key={`${u.site} ${name}`}>
+                <div className="what">
+                  <strong>{name}</strong>
+                  <small>{u.site}</small>
+                </div>
+                <button
+                  className="act small"
+                  aria-label={`Teach ${name}`}
+                  onClick={() => {
+                    onTeach(u);
+                  }}
+                >
+                  Teach
+                </button>
+              </li>
+            );
+          })}
         </ul>
       )}
     </aside>

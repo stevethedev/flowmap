@@ -4,8 +4,9 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sinceOf } from "../../model/since";
 import { commit, comparison } from "../../model/test-data";
-import type { SuggestedUseCase } from "../../types";
+import type { Diagnostics, SuggestedUseCase, UnknownCall } from "../../types";
 import { DataSet } from "../DataSet";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { fakeUi, renderInUi } from "../test-ui";
 import { RenameDatum } from "./RenameDatum";
 import { SinceSummary } from "./SinceSummary";
@@ -111,5 +112,31 @@ describe("SinceSummary", () => {
     const gone = screen.getAllByText(/oldFn|A → B/);
     expect(gone.map((g) => g.textContent)).toEqual(["oldFn function", "A → BExchange {x} For {y}"]);
     expect(within(gone[1]).getByText("Exchange {x} For {y}")).toBeTruthy();
+  });
+});
+
+describe("DiagnosticsPanel", () => {
+  const diag: Diagnostics = { files: 3, broken: [], imports: 2, resolved: 2, unresolved: [], packages: 1, stages: [] };
+  const call = (site: string, fn: string): UnknownCall => ({
+    site,
+    box_id: "b",
+    keys: [{ module: "openai", function: fn }],
+    callee: "client.go",
+    args: [],
+  });
+
+  it("lists the calls Flowmap cannot see into, each with a way to teach it", async () => {
+    const onTeach = vi.fn();
+    const unknown = [call("a.ts:3", "OpenAI.responses.create"), call("a.ts:9", "OpenAI.files.list")];
+    render(<DiagnosticsPanel diag={diag} view={null} stale={null} unknown={unknown} onTeach={onTeach} onClose={() => {}} />);
+    expect(screen.getByRole("heading", { name: "Calls Flowmap cannot see into 2" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Teach openai OpenAI.files.list" }));
+    expect(onTeach).toHaveBeenCalledWith(unknown[1]);
+  });
+
+  it("says when there are none", () => {
+    render(<DiagnosticsPanel diag={diag} view={null} stale={null} unknown={[]} onTeach={() => {}} onClose={() => {}} />);
+    expect(screen.getByRole("heading", { name: "Calls Flowmap cannot see into 0" })).toBeTruthy();
+    expect(screen.getByText("None: every call out of the workspace is in the catalog.")).toBeTruthy();
   });
 });

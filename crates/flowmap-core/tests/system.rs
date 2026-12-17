@@ -95,6 +95,76 @@ fn stage_events_with_one_setup_read_as_each_alone() {
 }
 
 #[test]
+fn a_tagged_template_sink_goes_to_the_queue_its_value_names_from_its_own_line() {
+    let src = [
+        "import { Queue } from \"bullmq\";",
+        "",
+        "export function main(job: { id: string }) {",
+        "  const q = new Queue(\"fallback\");",
+        "  q.dispatch`${\"social-score\"} ${job}`;",
+        "  console.log(",
+        "    q.dispatch`${pick()} ${job}`,",
+        "  );",
+        "}",
+        "",
+        "function pick(): string {",
+        "  return \"x\";",
+        "}",
+        "",
+    ]
+    .join("\n");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".into(), src)]);
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin().with(
+        Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\ntarget_arg = 0\nactor = \"Queue\"\n").unwrap(),
+    );
+    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
+    // The interpolation a sink's `target_arg` picks names the queue; one that names nothing is
+    // nowhere known, not the receiver's queue (Rule 6.14).
+    let targets: Vec<Option<String>> = model.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
+    assert_eq!(targets, [Some("social-score".to_owned()), None], "{targets:#?}");
+    // Each template is a call at its own line, alone or inside another call (Rule 6.9).
+    let all = |b: &str| b.to_owned();
+    assert_eq!(model.calls_between(&all, "main.ts#main", "actor:Queue"), ["main.ts:5", "main.ts:7"]);
+}
+
+#[test]
+fn a_tag_tries_the_catalog_in_a_calls_order_sink_then_callback_then_actor() {
+    // One key with two entries: a tag is what the same call would be (Rule 6.9).
+    let src = [
+        "import { client, pool } from \"db-sdk\";",
+        "",
+        "export function main(job: { id: string }) {",
+        "  client.write(job);",
+        "  client.write`${job}`;",
+        "  pool.run(() => job.id);",
+        "  pool.run`${() => job.id}`;",
+        "}",
+        "",
+    ]
+    .join("\n");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".into(), src)]);
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin().with(
+        Catalog::parse(concat!(
+            "[[sink]]\nmodule = \"db-sdk\"\nfunction = \"client.write\"\npayload = 0\nactor = \"Queue\"\n",
+            "[[exchange]]\nmodule = \"db-sdk\"\nfunction = \"client.write\"\nactor = \"Store\"\n",
+            "[[callback]]\nmodule = \"db-sdk\"\nfunction = \"pool.run\"\n",
+            "[[exchange]]\nmodule = \"db-sdk\"\nfunction = \"pool.run\"\nactor = \"Store\"\n",
+        ))
+        .unwrap(),
+    );
+    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
+    let all = |b: &str| b.to_owned();
+    assert_eq!(model.calls_between(&all, "main.ts#main", "actor:Queue"), ["main.ts:4", "main.ts:5"]);
+    assert!(model.calls_between(&all, "main.ts#main", "actor:Store").is_empty());
+}
+
+#[test]
 fn queue_clients_made_alike_keep_their_own_queues_when_a_walk_is_reused() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/queue-names/src");
     let mut opts = Options::new(Tier::One, Level::Function);

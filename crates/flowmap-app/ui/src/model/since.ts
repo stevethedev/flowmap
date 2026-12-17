@@ -9,9 +9,12 @@ export interface ExchangeSince {
   readonly was: { readonly given: readonly string[]; readonly got: readonly string[] } | null;
 }
 
+/** What a view is marked against: an earlier commit, or the diagram before a taught entry. */
+export type Against = Pick<Commit, "short" | "title">;
+
 /** What differs from an earlier commit, by box and by exchange (design: Comparing commits). */
 export interface Since {
-  readonly commit: Commit;
+  readonly commit: Against;
   readonly boxes: ReadonlyMap<string, BoxSince>;
   /** By `xkey`. */
   readonly exchanges: ReadonlyMap<string, ExchangeSince>;
@@ -26,7 +29,7 @@ export function xkey(asker: string, answerer: string, given: readonly string[], 
   return `${asker}>${answerer}:${given.join(",")}=>${got.join(",")}`;
 }
 
-export function sinceOf(commit: Commit, cmp: Comparison): Since {
+export function sinceOf(commit: Against, cmp: Comparison): Since {
   const boxes = new Map<string, BoxSince>();
   for (const b of cmp.boxes) if (b.change === "added") boxes.set(b.id, "added");
   for (const id of cmp.changed) boxes.set(id, "changed");

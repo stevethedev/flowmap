@@ -7,13 +7,18 @@ import type {
   Comparison,
   DatumPath,
   Hit,
+  Key,
   Line,
   Opened,
   Placed,
+  Preview,
+  Reach,
   Renamed,
   SavedView,
   Shown,
   SuggestedUseCase,
+  Teach,
+  UnknownCall,
   Updated,
   UpdateOffer,
   UpdateProgress,
@@ -43,6 +48,17 @@ export const backend = {
   commits: (): Promise<Commit[]> => invoke<Commit[]>("commits"),
   /** What differs in the use case on screen since commit `rev`, for these open boxes. */
   compare: (rev: string, open: readonly string[]): Promise<Comparison> => invoke<Comparison>("compare", { rev, open }),
+  /** Calls in the use case on screen that leave the workspace with no catalog entry (design: Teaching Flowmap). */
+  unknownCalls: (): Promise<UnknownCall[]> => invoke<UnknownCall[]>("unknown_calls"),
+  /** The catalog text an entry is written as, after a comment naming `site`. */
+  entryToml: (entry: Teach, site: string): Promise<string> => invoke<string>("entry_toml", { entry, site }),
+  /** The use case on screen with the entry `toml` holds, against it without; nothing is written. */
+  previewEntry: (toml: string, site: string, origin: Key, open: readonly string[]): Promise<Preview> =>
+    invoke<Preview>("preview_entry", { toml, site, origin, open }),
+  /** For each key, the unknown calls across every use case an entry with it would cover. */
+  keyReach: (keys: Key[]): Promise<Reach[]> => invoke<Reach[]>("key_reach", { keys }),
+  /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. True when an update will redraw the diagram: that run's, or a run that took over. */
+  saveEntry: (toml: string, site: string): Promise<boolean> => invoke<boolean>("save_entry", { toml, site }),
   /** Boxes and data of the use case whose names hold `query`, best first. */
   search: (query: string): Promise<Hit[]> => invoke<Hit[]>("search", { query }),
   /** The view with every container of box `id` opened too, so it shows. */
