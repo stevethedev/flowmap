@@ -46,10 +46,8 @@ type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog";
  * What a redraw after a saved file let go: whether a try or a preview, and the boxes open and the
  * selection before a try (undefined: no try went, the selection stays).
  */
-interface Dropped {
+interface Dropped extends Leftover {
   readonly dropped: boolean;
-  readonly open: readonly string[] | null;
-  readonly sel: Selection | undefined;
 }
 
 /** A dropped try's or preview's diagram still on screen: the boxes to redraw with, the selection to put back. */
@@ -550,9 +548,11 @@ function Workspace(): React.JSX.Element {
           frameNow(h.box);
           return;
         }
+        // A try, use case or project drawn meanwhile took the canvas: this layout must not land over it.
+        const drawn = peek(drawing);
+        const project0 = shown.current.project;
+        const ours = (): boolean => drawn() && shown.current.project === project0 && !tryOwns();
         const s = await backend.reveal(open, h.box);
-        // A try started meanwhile took the canvas: this layout must not land over it.
-        const ours = (): boolean => !tryOwns();
         await show(s.view, s.open, h.box, false, ours);
         if (!ours()) return;
         setSel({ kind: "box", id: h.box });
@@ -633,17 +633,19 @@ function Workspace(): React.JSX.Element {
     // A peek, not a claim: a run in flight is not cancelled by opening the panel.
     const drawn = peek(drawing);
     const project0 = shown.current.project;
-    const still = (): boolean => drawn() && shown.current.project === project0;
+    const sameProject = (): boolean => shown.current.project === project0;
+    const still = (): boolean => drawn() && sameProject();
     // A preview gives way first, one still being drawn too: a tried suggestion's boxes must open.
     await backFromPreview(still);
     if (!still()) return;
     openPanel("suggest");
     setSuggested(null);
+    // Once the panel is open, the suggestions are the project's: another use case drawn meanwhile keeps them.
     try {
       const found = await backend.suggestUseCases();
-      if (still()) setSuggested(found);
+      if (sameProject()) setSuggested(found);
     } catch (e) {
-      if (!still()) return;
+      if (!sameProject()) return;
       setPanel("inspector");
       fail(e);
     }
