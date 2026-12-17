@@ -2281,10 +2281,8 @@ impl<'a> Run<'_, 'a> {
 
     fn tagged_here(&mut self, frame: &mut Frame, t: &'a TaggedTemplateExpression<'a>) -> Val {
         let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
-        if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
-            return self.ask_actor(frame, &actor, &function, &args, t.span.start);
-        }
         let receiver = self.receiver_data(frame, &t.tag);
+        // Tried in a call's order (`call_inner`): sink, callback, then an actor that answers.
         // ``sql`INSERT … ${row}` ``, a tag the catalog names a sink: sent out like a call (Rule 6.9).
         if let Some((sk, function)) = self.sink(frame, &t.tag) {
             // The value a sink's `target_arg` picks names where it goes (Rule 6.14).
@@ -2294,17 +2292,20 @@ impl<'a> Run<'_, 'a> {
         let name = self.catalog_name(frame, &t.tag, &receiver);
         let fluent = name.as_ref().is_some_and(|(m, f)| self.ws.catalog.fluent(m, f));
         let callback = name.as_ref().filter(|(m, f)| self.ws.catalog.callback(m, f)).cloned();
+        // A `[[callback]]` tag runs the functions among its values, given a value of its
+        // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
+        if let Some((module, function)) = &callback {
+            if let Some(out) = self.run_callbacks(frame, module, function, &args, t.span.start) {
+                return out;
+            }
+        } else if let Some((actor, function)) = self.answering_actor(frame, &t.tag) {
+            return self.ask_actor(frame, &actor, &function, &args, t.span.start);
+        }
         // A `[[fluent]]` tag is its receiver (Rule 6.12).
         if fluent && !receiver.is_empty() {
             return Val::Data(receiver);
         }
-        // A `[[callback]]` tag runs the functions among its values, given a value of its
-        // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
-        if let Some((module, function)) = callback {
-            if let Some(out) = self.run_callbacks(frame, &module, &function, &args, t.span.start) {
-                return out;
-            }
-        } else if !fluent {
+        if callback.is_none() && !fluent {
             let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
             self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start);
         }

@@ -104,6 +104,25 @@ describe("useTeaching", () => {
     expect(hook.result.current.previewing).toBe(false);
   });
 
+  it("drop then Back in the same tick draws nothing: another project's diagram does not come back", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    show.mockClear();
+    const { drop, back } = hook.result.current;
+    await act(async () => {
+      drop();
+      await back(() => true);
+    });
+    expect(show).not.toHaveBeenCalled();
+    expect(hook.result.current.previewing).toBe(false);
+  });
+
   it("does not read the calls again while a preview is on screen", async () => {
     const a = api();
     const { hook } = setup(a);
