@@ -276,7 +276,11 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
 fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
-    let catalog = lock(&state.project).as_ref().map_or_else(flowmap_core::catalog::Catalog::builtin, |p| p.catalog.clone());
+    let held = lock(&state.project).as_ref().map(|p| p.catalog.clone());
+    let catalog = match held {
+        Some(c) => c,
+        None => project::catalog_of(&root).map_err(|e| e.to_string())?,
+    };
     let name = root.file_name().map_or_else(|| "project".to_owned(), |n| n.to_string_lossy().into_owned());
     Ok(Job {
         src: root,
@@ -509,7 +513,8 @@ async fn across(state: &App) -> Res<(Arc<Across>, u64)> {
 
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
 /// Flowmap's own, each with the calls and use cases it was applied in across every use case.
-/// `complete` is false when a use case did not run or read a file that does not parse, so a count of 0 does not prove an entry stale.
+/// `complete` is false when a use case did not run or read a file that does not parse, or the settings on disk did not
+/// read, so a count of 0 does not prove an entry stale.
 #[tauri::command]
 pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -521,7 +526,7 @@ pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
         rows = project::catalog_rows(&root).map_err(|e| e.to_string())?;
     }
     rows.extend(project::builtin_rows());
-    Ok(CatalogList { entries: teach::uses(rows, &a.facts), complete: a.complete })
+    Ok(teach::listed(rows, &a.facts, a.complete, state.settings_failed.load(Ordering::SeqCst)))
 }
 
 /// Removes the project's entry `kind` number `index`, if it still reads as `expect` (its row's text), then

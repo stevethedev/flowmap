@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Selection } from "../model/selection";
 import { box, view } from "../model/test-data";
 import type { Shown, Toggle, View } from "../types";
-import { useTrying, type TryApi, type Trying } from "./useTrying";
+import { useTrying, type Dropped, type TryApi, type Trying } from "./useTrying";
 
 const before = view({ boxes: [box("a.ts#f")] });
 const tried = (open: string[]): Shown => ({ view: view({ boxes: [box("src/")] }), open });
@@ -256,7 +256,7 @@ describe("useTrying", () => {
 
   it("lets go of the try when the person tried and the drop said so", async () => {
     const { hook } = setup();
-    let none: readonly string[] | null = [];
+    let none: Dropped = { open: [], sel: null };
     act(() => {
       none = hook.result.current.drop();
     });
@@ -264,7 +264,7 @@ describe("useTrying", () => {
     await act(async () => {
       await hook.result.current.start("users");
     });
-    let dropped: readonly string[] | null = null;
+    let dropped: Dropped = null;
     act(() => {
       dropped = hook.result.current.drop();
     });
@@ -358,11 +358,29 @@ describe("useTrying", () => {
     await act(async () => {
       await hook.result.current.toggle("src/", true);
     });
-    let kept: readonly string[] | null = null;
+    let kept: Dropped = null;
     act(() => {
       kept = hook.result.current.drop();
     });
-    expect(kept).toEqual(["."]);
+    expect(kept).toEqual({ open: ["."], sel: null });
+  });
+
+  it("gives back, when dropped, the selection from before the try, not the try's own", async () => {
+    const { hook } = setup();
+    act(() => {
+      hook.result.current.setSel({ kind: "box", id: "a.ts#f" });
+    });
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    act(() => {
+      hook.result.current.setSel({ kind: "box", id: "src/" });
+    });
+    let kept: Dropped = null;
+    act(() => {
+      kept = hook.result.current.drop();
+    });
+    expect(kept).toEqual({ open: ["."], sel: { kind: "box", id: "a.ts#f" } });
   });
 
   it("gives back no boxes when dropped with nothing shown before the try", async () => {
@@ -370,11 +388,11 @@ describe("useTrying", () => {
     await act(async () => {
       await hook.result.current.start("users");
     });
-    let kept: readonly string[] | null = null;
+    let kept: Dropped = null;
     act(() => {
       kept = hook.result.current.drop();
     });
-    expect(kept).toEqual([]);
+    expect(kept).toEqual({ open: [], sel: null });
   });
   it("opens no box in the old try while a newer try is pending", async () => {
     const { api, hook } = setup();
@@ -528,14 +546,14 @@ describe("useTrying", () => {
   });
   it("lets the try go when dropped before its diagram is rendered as tried", async () => {
     const { api, hook } = setup();
-    let kept: readonly string[] | null = null;
+    let kept: Dropped = null;
     await act(async () => {
       const h = hook.result.current;
       await h.start("users");
       // Same tick as the try was shown: `tried` is set, but not rendered yet.
       kept = h.drop();
     });
-    expect(kept).toEqual(["."]);
+    expect(kept).toEqual({ open: ["."], sel: null });
     expect(api.stopTrying).toHaveBeenCalled();
     expect(hook.result.current.tried).toBeNull();
     expect(hook.result.current.owns()).toBe(false);

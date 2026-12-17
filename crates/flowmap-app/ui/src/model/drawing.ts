@@ -9,6 +9,12 @@ export function claim(drawing: Counter): () => boolean {
   return () => drawing.current === mine;
 }
 
+/** A guard that takes nothing: true until a draw takes the canvas. For a step that must not cancel the draw in flight. */
+export function peek(drawing: Counter): () => boolean {
+  const seen = drawing.current;
+  return () => drawing.current === seen;
+}
+
 /**
  * A redraw of the system view: while it is on screen, it takes the canvas like any draw; otherwise it
  * starts nothing (`null`) and takes nothing.

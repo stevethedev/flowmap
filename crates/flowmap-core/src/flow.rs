@@ -486,6 +486,18 @@ impl Clone for TsgoSlot<'_> {
     }
 }
 
+/// A catalog entry applied at byte `start` of file `file`: named by its line once the walk is done
+/// (`finish`), so a file with many covered calls is not read again for each.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HitAt {
+    file: usize,
+    start: u32,
+    kind: &'static str,
+    module: String,
+    function: String,
+    box_id: String,
+}
+
 #[derive(Clone)]
 struct Run<'w, 'a> {
     ws: &'w Workspace<'a>,
@@ -499,7 +511,7 @@ struct Run<'w, 'a> {
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
-    hits: BTreeSet<crate::catalog::Hit>,
+    hits: BTreeSet<HitAt>,
     data: Arena<Datum>,
     intern: HashMap<Origin, D>,
     closures: Arena<Closure<'a>>,
@@ -942,12 +954,26 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
     }
     // Where each file's lines start, found once: a big file has thousands of places to name.
     let mut newlines: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut line_at = |file: usize, start: u32| {
+    // `rel:line` of byte `start`, counted as `Run::line_of` does (an offset past the end is on the last line).
+    let mut line = |file: usize, start: u32| {
         let f = ws.files.at(file);
-        // Some sites are synthetic (past the end of the text): they have no line.
-        f.text.get(..start as usize)?;
         let nl = newlines.entry(file).or_insert_with(|| f.text.match_indices('\n').map(|(i, _)| i).collect());
-        Some(format!("{}:{}", f.rel, nl.partition_point(|i| *i < start as usize) + 1))
+        format!("{}:{}", f.rel, nl.partition_point(|i| *i < start as usize) + 1)
+    };
+    let hits: BTreeSet<crate::catalog::Hit> = std::mem::take(&mut r.hits)
+        .into_iter()
+        .map(|h| crate::catalog::Hit {
+            site: line(h.file, h.start),
+            kind: h.kind.to_owned(),
+            module: h.module,
+            function: h.function,
+            box_id: h.box_id,
+        })
+        .collect();
+    let mut line_at = |file: usize, start: u32| {
+        // Some sites are synthetic (past the end of the text): they have no line.
+        ws.files.at(file).text.get(..start as usize)?;
+        Some(line(file, start))
     };
     for (d, file, start) in std::mem::take(&mut r.sites_of) {
         if let Some(at) = line_at(file, start) {
@@ -993,7 +1019,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         called: r.called,
         gaps: r.gaps,
         unknown: r.unknown.into_values().collect(),
-        hits: r.hits.into_iter().collect(),
+        hits: hits.into_iter().collect(),
         data: r.data,
         exchanges: r.exchanges,
         actors: r.actors,
@@ -2342,11 +2368,8 @@ impl<'a> Run<'_, 'a> {
 
     fn tagged_here(&mut self, frame: &mut Frame, t: &'a TaggedTemplateExpression<'a>) -> Val {
         let args: Vec<Val> = t.quasi.expressions.iter().map(|x| self.eval(frame, x)).collect();
-        if let Some((entry, function)) = self.answering_actor(frame, &t.tag) {
-            self.hit(frame, "exchange", &entry.module, &entry.function, t.span.start);
-            return self.ask_actor(frame, &entry.actor, &function, &args, t.span.start);
-        }
         let receiver = self.receiver_data(frame, &t.tag);
+        // Tried in a call's order (`call_inner`): sink, callback, then an actor that answers.
         // ``sql`INSERT … ${row}` ``, a tag the catalog names a sink: sent out like a call (Rule 6.9).
         if let Some((sk, function)) = self.sink(frame, &t.tag) {
             // The value a sink's `target_arg` picks names where it goes (Rule 6.14).
@@ -2357,21 +2380,26 @@ impl<'a> Run<'_, 'a> {
         let name = self.catalog_name(frame, &t.tag, &receiver);
         let fluent = name.as_ref().and_then(|(m, f)| self.ws.catalog.fluent_entry(m, f)).cloned();
         let callback = name.as_ref().and_then(|(m, f)| Some((self.ws.catalog.callback_entry(m, f)?.clone(), m.clone(), f.clone())));
-        // A `[[fluent]]` tag is its receiver (Rule 6.12). Each entry applied is recorded by its own key, as for a call.
+        // A `[[callback]]` tag runs the functions among its values, given a value of its
+        // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
+        // Each entry applied is recorded by its own key, as for a call.
+        if let Some((entry, module, function)) = &callback {
+            self.hit(frame, "callback", &entry.module, &entry.function, t.span.start);
+            if let Some(out) = self.run_callbacks(frame, module, function, &args, t.span.start) {
+                return out;
+            }
+        } else if let Some((entry, function)) = self.answering_actor(frame, &t.tag) {
+            self.hit(frame, "exchange", &entry.module, &entry.function, t.span.start);
+            return self.ask_actor(frame, &entry.actor, &function, &args, t.span.start);
+        }
+        // A `[[fluent]]` tag is its receiver (Rule 6.12).
         if let Some(entry) = &fluent {
             self.hit(frame, "fluent", &entry.module, &entry.function, t.span.start);
             if !receiver.is_empty() {
                 return Val::Data(receiver);
             }
         }
-        // A `[[callback]]` tag runs the functions among its values, given a value of its
-        // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
-        if let Some((entry, module, function)) = callback {
-            self.hit(frame, "callback", &entry.module, &entry.function, t.span.start);
-            if let Some(out) = self.run_callbacks(frame, &module, &function, &args, t.span.start) {
-                return out;
-            }
-        } else if fluent.is_none() {
+        if callback.is_none() && fluent.is_none() {
             let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
             // A template hands no function: never an entry point's registration (Rule 6.15).
             self.note_unknown(frame, &t.tag, name, &given, None, t.span.start);
@@ -3052,11 +3080,11 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Notes that the catalog entry `kind` `module` `function` was applied at `start`.
-    fn hit(&mut self, frame: &Frame, kind: &str, module: &str, function: &str, start: u32) {
-        let site = self.line_of(frame.file, start);
-        self.hits.insert(crate::catalog::Hit {
-            site,
-            kind: kind.to_owned(),
+    fn hit(&mut self, frame: &Frame, kind: &'static str, module: &str, function: &str, start: u32) {
+        self.hits.insert(HitAt {
+            file: frame.file,
+            start,
+            kind,
             module: module.to_owned(),
             function: function.to_owned(),
             box_id: frame.box_id.clone(),

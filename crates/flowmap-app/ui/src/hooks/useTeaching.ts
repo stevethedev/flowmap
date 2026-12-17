@@ -31,7 +31,7 @@ export interface Teaching {
   readonly preview: (toml: string) => Promise<Preview | string | null>;
   /** Puts the diagram back; with `current`, only while it still holds (a run that overtook it is not drawn over). */
   readonly back: (current?: () => boolean) => Promise<void>;
-  /** Lets the preview go without redrawing: a re-analysis has put the diagram back already. */
+  /** Lets the preview go without redrawing: a re-analysis has put the diagram back already, or another project replaces it. */
   readonly drop: () => void;
   /** Saved, and whether this call is still the one taught; or why it was not saved. */
   readonly save: (toml: string) => Promise<Saved | string>;
@@ -226,6 +226,8 @@ export function useTeaching(
   const drop = useCallback((): void => {
     request.current += 1;
     drawing.current = null;
+    // Now, not at the next render: a Back in the same tick (another project opening) finds nothing to put back.
+    latest.current = { ...latest.current, shown: null };
     setShown(null);
   }, []);
 
