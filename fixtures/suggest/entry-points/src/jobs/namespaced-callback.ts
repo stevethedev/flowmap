@@ -10,3 +10,13 @@ export function useNamespacedStarter(): () => void {
   }, [])
   return start
 }
+
+// A `useCallback` that is not React's is any call: the function it is handed may run.
+export function startWithHooks(hooks: { useCallback(run: () => void, deps: unknown[]): () => void }): () => void {
+  const start = hooks.useCallback(() => {
+    cron.schedule('0 8 * * *', async () => {
+      await fetch('/hooks')
+    })
+  }, [])
+  return start
+}

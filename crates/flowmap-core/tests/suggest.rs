@@ -88,6 +88,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-job-local-run | registerJob local-run | jobs/digest.ts#startLocal | Queue | - | jobs/digest.ts:local-run",
             // node-schedule's named form: the first listed argument that is a function (`handler = [1, 2]`).
             "schedule-job-digest | scheduleJob digest | jobs/named-schedule.ts#startNamed | Scheduler | - | jobs/named-schedule.ts:digest",
+            // A `useCallback` that is not React's is any call: what it is handed may run.
+            "schedule-0-8 | schedule 0 8 * * * | jobs/namespaced-callback.ts#startWithHooks | Scheduler | - | jobs/namespaced-callback.ts:17",
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
             // A nested function's parameter or local hides the import only inside it.
@@ -147,6 +149,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(typed.contains("jobs/typed-param.ts#digest") && !typed.contains("jobs/typed-param.ts#before"), "{typed}");
     let named = &traces["schedule-job-digest"];
     assert!(named.contains("/named"), "{named}");
+    let hooks = &traces["schedule-0-8"];
+    assert!(hooks.contains("/hooks"), "{hooks}");
 }
 
 #[test]

@@ -21,7 +21,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -108,9 +108,9 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 FnDef::Func(func) => &*func.params,
                 FnDef::Arrow(a) => &*a.params,
             };
-            let made = made_in(&top, def);
+            let made = made_in(f, &top, def);
             let Bound { names: locals, types } = bound_in(def, params);
-            let local_fns = made_in(&BTreeSet::new(), def);
+            let local_fns = made_in(f, &BTreeSet::new(), def);
             let shadowed = params_of(params);
             let mut entries = Entries {
                 ws,
@@ -342,14 +342,15 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
 /// `const x = () => …`, `const x = useCallback(() => …)`, `function x() {}` or `{ x: () => … }`
 /// outside a function's body.
 fn made_fns(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> {
-    let mut made = Made { names: f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect(), top: true };
+    let names = f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect();
+    let mut made = Made { names, top: true, imports: &f.imports };
     made.visit_program(program);
     made.names
 }
 
 /// What one registering function can name a handler by: `top`, and the functions its own body makes.
-fn made_in(top: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut made = Made { names: top.clone(), top: false };
+fn made_in(f: &workspace::File<'_>, top: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut made = Made { names: top.clone(), top: false, imports: &f.imports };
     match def {
         FnDef::Func(func) => {
             if let Some(b) = &func.body {
@@ -451,32 +452,37 @@ fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
 }
 
 /// Names functions are made under; with `top`, outside any function's body only.
-struct Made {
+struct Made<'f> {
     names: BTreeSet<String>,
     top: bool,
+    /// The file's imports, which say a `useCallback` is React's (`is_fn`).
+    imports: &'f HashMap<String, workspace::Import>,
 }
 
-/// A function, or `useCallback` of one.
-fn is_fn(e: &Expression<'_>) -> bool {
+/// A function, or React's `useCallback` of one (`useCallback(f)`, `React.useCallback(f)`), as
+/// the walk reads the hook (`hook_name`); another `useCallback` is any call.
+fn is_fn(imports: &HashMap<String, workspace::Import>, e: &Expression<'_>) -> bool {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
         Expression::CallExpression(c) => {
-            // `useCallback(f)` or `React.useCallback(f)`, as the walk reads the hook (`hook_name`).
+            let react = |name: &str| imports.get(name).filter(|i| i.module == "react");
             let hook = match &c.callee {
-                Expression::Identifier(id) => id.name.as_str(),
-                Expression::StaticMemberExpression(m) => m.property.name.as_str(),
-                _ => "",
+                Expression::Identifier(id) => react(&id.name).is_some_and(|i| i.name == "useCallback"),
+                Expression::StaticMemberExpression(m) => {
+                    m.property.name == "useCallback" && matches!(&m.object, Expression::Identifier(o) if react(&o.name).is_some())
+                }
+                _ => false,
             };
-            hook == "useCallback" && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(is_fn)
+            hook && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|f| is_fn(imports, f))
         }
         _ => false,
     }
 }
 
-impl<'a> Visit<'a> for Made {
+impl<'a> Visit<'a> for Made<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
-            && is_fn(init)
+            && is_fn(self.imports, init)
         {
             self.names.insert(id.name.to_string());
         }
@@ -484,7 +490,7 @@ impl<'a> Visit<'a> for Made {
     }
 
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
-        if is_fn(&it.value)
+        if is_fn(self.imports, &it.value)
             && let Some(k) = crate::flow::key_text(&it.key)
         {
             self.names.insert(k);
@@ -852,7 +858,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     // `useCallback`) inside the registering function; functions handed to calls and object
     // properties are still read.
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        let bound_fn = it.init.as_ref().is_some_and(is_fn);
+        let bound_fn = it.init.as_ref().is_some_and(|e| is_fn(&self.file.imports, e));
         if self.inside.is_none() || !bound_fn {
             walk::walk_variable_declarator(self, it);
         }
