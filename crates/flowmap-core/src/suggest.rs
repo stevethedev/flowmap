@@ -593,6 +593,24 @@ impl<'w, 'a> Schedules<'w, 'a> {
         }
     }
 
+    /// `context.dispatch("digest", job, { repeat })` on a value the function was handed or
+    /// binds, `receiver`: a sink the catalog names by its method alone names its queue by an
+    /// argument, as the walk finds it when no sink fits a client (`flow::Run::sink`, Rule 6.14).
+    fn on_handed(&self, receiver: &Expression<'_>, it: &CallExpression<'_>, method: &str) -> Option<String> {
+        let mut root = receiver;
+        while let Expression::StaticMemberExpression(inner) = root {
+            root = &inner.object;
+        }
+        let Expression::Identifier(id) = root.without_parentheses() else {
+            return None;
+        };
+        if !self.is_bound(id.name.as_str()) {
+            return None;
+        }
+        let s = self.sinks.iter().find(|s| s.module == "*" && s.class.is_empty() && names(s.method, method))?;
+        s.target_arg.and_then(|_| self.scheduled(s, it, None))
+    }
+
     /// The queue a call scheduled by sink `s` adds to, when its options repeat and the sink has an
     /// actor: the one the sink names by an argument, else `made_for`, the client's.
     fn scheduled(&self, s: &ScheduleSink<'_>, it: &CallExpression<'_>, made_for: Option<&String>) -> Option<String> {
@@ -807,27 +825,12 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                 o => self.made_for(o),
             };
             let method = m.property.name.as_str();
-            let queue = client.and_then(|c| {
-                let s = self.sinks.iter().find(|s| names(s.method, method) && self.client_fits(&c, s))?;
-                self.scheduled(s, it, c.queue.as_ref())
-            });
-            // `context.dispatch("digest", job, { repeat })` on a value the function was handed or
-            // binds: a sink the catalog names by its method alone names its queue by an argument,
-            // as the walk finds it (`flow::Run::sink`, Rule 6.14).
-            let queue = queue.or_else(|| {
-                let mut root = &m.object;
-                while let Expression::StaticMemberExpression(inner) = root {
-                    root = &inner.object;
-                }
-                let Expression::Identifier(id) = root.without_parentheses() else {
-                    return None;
-                };
-                if !self.is_bound(id.name.as_str()) {
-                    return None;
-                }
-                let s = self.sinks.iter().find(|s| s.module == "*" && s.class.is_empty() && names(s.method, method))?;
-                s.target_arg.and_then(|_| self.scheduled(s, it, None))
-            });
+            let typed = client.and_then(|c| self.sinks.iter().find(|s| names(s.method, method) && self.client_fits(&c, s)).map(|s| (s, c)));
+            // A sink fitting the client decides; else one named by the method alone (`on_handed`).
+            let queue = match typed {
+                Some((s, c)) => self.scheduled(s, it, c.queue.as_ref()),
+                None => self.on_handed(&m.object, it, method),
+            };
             if let Some(q) = queue.filter(|_| self.runs(it.span.start)) {
                 self.out.push((it.span.start, q));
             }
@@ -909,6 +912,16 @@ fn bound_in(def: &FnDef<'_>, params: &FormalParameters<'_>) -> Bound {
         bound.types.entry(name).or_insert(t);
     }
     bound
+}
+
+/// The names a function expression or an arrow binds in its own body, which hide the file's
+/// inside it (`Entries::visit_expression`); nothing for any other expression.
+pub(crate) fn bound_by(e: &Expression<'_>) -> BTreeSet<String> {
+    match e {
+        Expression::ArrowFunctionExpression(a) => bound_arrow(a).names,
+        Expression::FunctionExpression(func) => func.body.as_deref().map(bound_body).unwrap_or_default().names,
+        _ => BTreeSet::new(),
+    }
 }
 
 fn bound_body(body: &FunctionBody<'_>) -> Bound {
@@ -1983,6 +1996,10 @@ mod tests {
                       context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
         assert!(schedules(&[("main.ts", handed)], &format!("{wild}{wild_repeat}")).is_empty());
         assert_eq!(schedules(&[("main.ts", handed)], &format!("{wild_repeat}{wild}")), ["digest schedule | main.ts:digest:schedule"]);
+        // A client's sink decides before any `module = "*"` one, as `Run::sink` looks: one that
+        // fits and makes no schedule leaves none for a wildcard of the method to make.
+        let wild_add = "[[sink]]\nmodule = \"*\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        assert!(schedules(&files, &format!("{any}{wild_add}")).is_empty());
     }
 
     /// A parameter hides an imported function of its name: `options()` there is not the helper

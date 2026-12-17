@@ -299,14 +299,18 @@ impl Visitor<'_, '_, '_> {
         self.other_args.iter().any(|(a, b)| *a <= at && at < *b)
     }
 
+    /// The indexed function that is `arrow` or has `body`.
+    fn def_of(&self, arrow: Option<Span>, body: Option<Span>) -> Option<&FnDef<'_>> {
+        self.names.ws.files.at(self.names.file).fns.values().find(|d| match d {
+            FnDef::Arrow(a) => Some(a.span) == arrow,
+            FnDef::Func(f) => f.body.as_ref().map(|b| b.span) == body && body.is_some(),
+        })
+    }
+
     /// Reads an indexed function with what it binds: the one that is `arrow` or has `body`.
     fn indexed(&mut self, arrow: Option<Span>, body: Option<Span>, read: impl FnOnce(&mut Self)) {
         let ws = self.names.ws;
-        let def = ws.files.at(self.names.file).fns.values().find(|d| match d {
-            FnDef::Arrow(a) => Some(a.span) == arrow,
-            FnDef::Func(f) => f.body.as_ref().map(|b| b.span) == body && body.is_some(),
-        });
-        let Some(def) = def else {
+        let Some(def) = self.def_of(arrow, body) else {
             read(self);
             return;
         };
@@ -502,11 +506,23 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         self.shadowed.truncate(was);
     }
 
+    // A function that is not indexed hides the file's names its own body binds, inside it, as
+    // discovery reads it (`suggest::bound_by`): `const save = props.onSave` in a cell renderer.
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        if let Expression::FunctionExpression(f) = it {
-            self.made(f.span.start, None);
+        let indexed = match it {
+            Expression::FunctionExpression(f) => {
+                self.made(f.span.start, None);
+                self.def_of(None, f.body.as_ref().map(|b| b.span)).is_some()
+            }
+            Expression::ArrowFunctionExpression(a) => self.def_of(Some(a.span), None).is_some(),
+            _ => true,
+        };
+        let was = self.shadowed.len();
+        if !indexed {
+            self.shadowed.extend(crate::suggest::bound_by(it).into_iter().map(|n| (n, None)));
         }
         walk::walk_expression(self, it);
+        self.shadowed.truncate(was);
     }
 
     fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
@@ -1040,6 +1056,11 @@ mod tests {
         let free = text.replace("const save = props.onSave;", "");
         let h = health_of(&[("Row.tsx", &free)], "Row.tsx#Row", "Row.tsx:save", Some("Click"));
         assert_eq!(h.problem, None, "{h:?}");
+        // So in a function the component makes, which binds the name in its own body.
+        let nested = "function save() {}\nexport function Row(props) {\n  const cell = () => {\n    const save = props.onSave;\n    \
+                      return <button onClick={save} />;\n  };\n  return cell();\n}\n";
+        let h = health_of(&[("Row.tsx", nested)], "Row.tsx#Row", "Row.tsx:save", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
     }
 
     /// A broken site with an event is offered only props of that name and event, never a call
