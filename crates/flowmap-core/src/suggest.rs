@@ -826,11 +826,12 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             };
             let method = m.property.name.as_str();
             let typed = client.and_then(|c| self.sinks.iter().find(|s| names(s.method, method) && self.client_fits(&c, s)).map(|s| (s, c)));
-            // A sink fitting the client decides; else one named by the method alone (`on_handed`).
-            let queue = match typed {
-                Some((s, c)) => self.scheduled(s, it, c.queue.as_ref()),
-                None => self.on_handed(&m.object, it, method),
-            };
+            // A sink fitting a client of a known type decides; else one named by the method alone
+            // (`on_handed`) may: a client a call made fits every sink, which the walk may not find.
+            let decides = typed.as_ref().is_some_and(|(_, c)| c.made_by.is_some() || c.class.is_some());
+            let queue = typed
+                .and_then(|(s, c)| self.scheduled(s, it, c.queue.as_ref()))
+                .or_else(|| if decides { None } else { self.on_handed(&m.object, it, method) });
             if let Some(q) = queue.filter(|_| self.runs(it.span.start)) {
                 self.out.push((it.span.start, q));
             }
@@ -1996,10 +1997,16 @@ mod tests {
                       context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
         assert!(schedules(&[("main.ts", handed)], &format!("{wild}{wild_repeat}")).is_empty());
         assert_eq!(schedules(&[("main.ts", handed)], &format!("{wild_repeat}{wild}")), ["digest schedule | main.ts:digest:schedule"]);
-        // A client's sink decides before any `module = "*"` one, as `Run::sink` looks: one that
-        // fits and makes no schedule leaves none for a wildcard of the method to make.
+        // The sink of a client made by `new` decides before any `module = "*"` one, as `Run::sink`
+        // looks: one that fits and makes no schedule leaves none for a wildcard of the method to make.
         let wild_add = "[[sink]]\nmodule = \"*\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
         assert!(schedules(&files, &format!("{any}{wild_add}")).is_empty());
+        // A client of no known type fits every sink: which one the walk finds is not known, so a
+        // wildcard of the method is still tried.
+        let other = "[[sink]]\nmodule = \"@acme/other\"\nfunction = \"Other.dispatch\"\npayload = 1\nactor = \"Queue\"\n";
+        let untyped = "export function main(provider: any) {\n  const q = provider.createQueue(\"digest\");\n  \
+                       q.dispatch(\"digest\", {}, { repeat: 1 });\n}\n";
+        assert_eq!(schedules(&[("main.ts", untyped)], &format!("{other}{wild_repeat}")), ["digest schedule | main.ts:digest:schedule"]);
     }
 
     /// A parameter hides an imported function of its name: `options()` there is not the helper
