@@ -869,7 +869,7 @@ impl<'a> Entries<'_, 'a> {
                 _ => None,
             };
             let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
-                && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.local_fns.contains(id.name.as_str()) || self.made.contains(id.name.as_str())));
+                && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.contains(id.name.as_str())));
             let inline = function_start(h);
             (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
         }) else {
