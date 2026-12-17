@@ -264,3 +264,65 @@ fn entries_that_cover_a_call_by_its_receivers_type_are_recorded() {
     );
     assert_eq!(callback, ["callback pool-sdk Pool.run | main.ts:4"]);
 }
+
+#[test]
+fn a_class_new_names_through_a_namespace_import_types_its_instance() {
+    // `new stores.Store()`: the class is a member of the module object, named as its member calls are.
+    let files = [(
+        "src/main.ts",
+        "import * as stores from \"store-sdk\";\n\nexport function run(p: string) {\n  const s = new stores.Store();\n  return s.get(p);\n}\n",
+    )];
+    let (rows, asked) = walk_with("namespace-new", &files, "");
+    assert_eq!(rows, ["store-sdk Store.get"]);
+    assert!(asked.is_empty(), "{asked:?}");
+    let (rows, asked) =
+        walk_with("namespace-new-covered", &files, "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.get\"\nactor = \"Store\"\n");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.get"]);
+}
+
+#[test]
+fn a_typed_entry_covers_a_method_named_like_a_mutator() {
+    // `set` is a built-in mutator name; the entry by type comes first.
+    let files = [(
+        "src/main.ts",
+        "import { Store } from \"store-sdk\";\n\nexport function run(k: string, v: string) {\n  new Store().set(k, v);\n}\n",
+    )];
+    let (rows, asked) =
+        walk_with("typed-mutator", &files, "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.set\"\nactor = \"Store\"\n");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.set"]);
+    let sink = "[[sink]]\nmodule = \"store-sdk\"\nfunction = \"Store.set\"\npayload = 1\nactor = \"Store\"\n";
+    let (rows, asked) = walk_with("typed-mutator-sink", &files, sink);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.set"]);
+}
+
+#[test]
+fn new_of_a_member_of_a_global_or_a_local_gives_no_type() {
+    // `new window.Store()` is a global's member; `new c.Store()` a member of a local, even one with a type.
+    let global = [("src/main.ts", "export function run(p: string) {\n  const s = new window.Store();\n  return s.get(p);\n}\n")];
+    let (rows, asked) =
+        walk_with("global-new", &global, "[[exchange]]\nmodule = \"globalThis\"\nfunction = \"window.Store.get\"\nactor = \"Store\"\n");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(asked.is_empty(), "{asked:?}");
+    let local = [(
+        "src/main.ts",
+        "import { Client } from \"store-sdk\";\n\nexport function run(p: string) {\n  const c = new Client();\n  const s = new c.Store();\n  return s.get(p);\n}\n",
+    )];
+    let (rows, asked) = walk_with("local-new", &local, "");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(asked.is_empty(), "{asked:?}");
+}
+
+#[test]
+fn new_of_a_member_of_an_unresolved_relative_import_gives_no_type() {
+    let files = [(
+        "src/main.ts",
+        "import * as stores from \"./gone\";\n\nexport function run(p: string) {\n  const s = new stores.Store();\n  return s.get(p);\n}\n",
+    )];
+    let (rows, asked) =
+        walk_with("relative-new", &files, "[[exchange]]\nmodule = \"./gone\"\nfunction = \"Store.get\"\nactor = \"Store\"\n");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(asked.is_empty(), "{asked:?}");
+}

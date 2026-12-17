@@ -133,6 +133,13 @@ function Workspace(): React.JSX.Element {
       shown.current = { ...shown.current, useCase: id };
       // A system redraw, or an earlier run, still on its way gives way to this run.
       const current = claim(drawing);
+      // The diagram back before the switch: a failed one leaves it up, not an unsaved preview with no Back.
+      // Callers do not wait for the run, so a failed redraw must not reject: the preview is let go
+      // either way, and this run draws over whatever it left.
+      if (teach.previewing) {
+        await teach.back(current).catch(() => undefined);
+        if (!current()) return;
+      }
       const run = ++runs.current;
       setUseCase(id);
       setBusy(true);
@@ -168,7 +175,7 @@ function Workspace(): React.JSX.Element {
         if (runs.current === run) setBusy(false);
       }
     },
-    [show, restoreNext, say, fail],
+    [show, restoreNext, say, fail, teach.previewing, teach.back],
   );
 
   // Bumped each time a project opens: the catalog panel drops what it read for the one before.
