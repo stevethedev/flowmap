@@ -1109,7 +1109,6 @@ pub(crate) enum Opens<'x, 'a> {
 }
 
 impl Opens<'_, '_> {
-    /// The names it binds.
     /// The names it binds; `is_fn` says whether a value makes a function there (`Scopes::makes_fn`).
     pub(crate) fn names(&self, is_fn: &dyn Fn(&Expression<'_>) -> bool) -> Vec<Scoped> {
         match self {

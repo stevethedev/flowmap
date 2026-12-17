@@ -293,8 +293,8 @@ fn a_seam_method_an_interface_inherits_is_listed() {
 }
 
 /// A seam's interface exported under another name (`export type { Provider as QueueProvider }`,
-/// or re-exported so from `./types`) is found where it is declared, and the call is listed by
-/// the public name, the catalog's (Rule 1.20).
+/// re-exported so from `./types`, or imported from there and exported so) is found where it is
+/// declared, and the call is listed by the public name, the catalog's (Rule 1.20).
 #[test]
 fn a_seam_exported_under_another_name_is_listed_by_its_public_name() {
     let root = PathBuf::from("/project/src");
@@ -304,12 +304,18 @@ fn a_seam_exported_under_another_name_is_listed_by_its_public_name() {
                 export async function main(provider: QueueProvider) {\n  provider.createQueue('mail')\n}\n";
     let local = format!("{provider}export type {{ Provider as QueueProvider }}\n");
     let types = format!("export {provider}");
-    let layouts: [Vec<(&str, &str)>; 2] = [
+    let layouts: [Vec<(&str, &str)>; 3] = [
         vec![("packages/q/package.json", package), ("packages/q/src/index.ts", &local), ("main.ts", main)],
         vec![
             ("packages/q/package.json", package),
             ("packages/q/src/types.ts", &types),
             ("packages/q/src/index.ts", "export type { Provider as QueueProvider } from './types'\n"),
+            ("main.ts", main),
+        ],
+        vec![
+            ("packages/q/package.json", package),
+            ("packages/q/src/types.ts", &types),
+            ("packages/q/src/index.ts", "import type { Provider } from './types'\nexport type { Provider as QueueProvider }\n"),
             ("main.ts", main),
         ],
     ];

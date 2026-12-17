@@ -590,9 +590,9 @@ impl<'a> Workspace<'a> {
                     return None;
                 }
                 // Exported under another name (`export { Provider as QueueProvider }`, from `./types`
-                // too): found where it is declared; the call keeps the public name.
+                // too, or imported from there first): found where it is declared; the call keeps the public name.
                 let (t, local) = self.follow_by(i, first, 0, &declares)?;
-                declares(self.files.at(t), &local).then_some((t, local))
+                self.type_at(t, &local)
             })
             .find_map(|start| {
                 let mut at = Some(start);
