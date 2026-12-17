@@ -35,9 +35,17 @@ export interface Saved {
   readonly current: boolean;
 }
 
-/** The same call read again: same line, callee and arguments, so an argument index still means the same thing. */
+/**
+ * The same call read again: same line, callee, arguments and keys, so an argument index still means the same thing
+ * and the draft's key is still one of the call's.
+ */
 const sameCall = (a: UnknownCall, b: UnknownCall): boolean =>
-  a.site === b.site && a.callee === b.callee && a.args.length === b.args.length && a.args.every((x, i) => x === b.args[i]);
+  a.site === b.site &&
+  a.callee === b.callee &&
+  a.args.length === b.args.length &&
+  a.args.every((x, i) => x === b.args[i]) &&
+  a.keys.length === b.keys.length &&
+  a.keys.every((k, i) => k.module === b.keys[i]?.module && k.function === b.keys[i]?.function);
 
 /** What the preview is marked against, in the words a line's tooltip uses. */
 const WITHOUT = { short: "without the entry", title: "The diagram before this entry" };

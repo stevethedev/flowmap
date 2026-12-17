@@ -130,6 +130,11 @@ function Workspace(): React.JSX.Element {
       // A system redraw, or an earlier run, still on its way gives way to this run.
       const mine = ++drawing.current;
       const current = (): boolean => drawing.current === mine;
+      // The diagram back before the switch: a failed one leaves it up, not an unsaved preview with no Back.
+      if (teach.previewing) {
+        await teach.back();
+        if (!current()) return;
+      }
       const run = ++runs.current;
       setUseCase(id);
       setBusy(true);
@@ -165,7 +170,7 @@ function Workspace(): React.JSX.Element {
         if (runs.current === run) setBusy(false);
       }
     },
-    [show, restoreNext, say, fail],
+    [show, restoreNext, say, fail, teach.previewing, teach.back],
   );
 
   const opened = useCallback(

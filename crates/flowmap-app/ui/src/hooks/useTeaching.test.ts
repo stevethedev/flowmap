@@ -458,7 +458,7 @@ describe("useTeaching", () => {
     });
   });
 
-  it("lets go of the call when an update changes its arguments or takes it away", async () => {
+  it("lets go of the call when an update changes its arguments, its keys or takes it away", async () => {
     const a = api();
     const { hook } = setup(a);
     act(() => {
@@ -466,6 +466,14 @@ describe("useTeaching", () => {
     });
     vi.mocked(a.unknownCalls).mockResolvedValue([{ ...call, args: ["other", "req"] }]);
     hook.rerender({ v: view({ boxes: [box("f")] }), scope: "case-a" });
+    await waitFor(() => {
+      expect(hook.result.current.teaching).toBeNull();
+    });
+    act(() => {
+      hook.result.current.start(call);
+    });
+    vi.mocked(a.unknownCalls).mockResolvedValue([{ ...call, keys: [{ module: "@acme/openai", function: "OpenAI.responses.create" }] }]);
+    hook.rerender({ v: view({ boxes: [box("h")] }), scope: "case-a" });
     await waitFor(() => {
       expect(hook.result.current.teaching).toBeNull();
     });

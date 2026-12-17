@@ -303,34 +303,47 @@ fn all_jobs(state: &App) -> Res<Vec<(String, String, Job)>> {
 }
 
 /// Every use case analyzed at Tier 1, those that read the same folder sharing one parse
-/// (`analyze_many`). One that fails has no model, rather than failing them all.
+/// (`analyze_many`). One that fails has nothing seen, rather than failing them all. Each model
+/// is cut down to what the views across use cases need as soon as it is made (`Seen`).
 fn run_all(jobs: Vec<(String, String, Job)>) -> Vec<Ran> {
     let mut by_src: std::collections::BTreeMap<&std::path::Path, Vec<(usize, &Job)>> = std::collections::BTreeMap::new();
     for (i, (_, _, j)) in jobs.iter().enumerate() {
         by_src.entry(j.src.as_path()).or_default().push((i, j));
     }
-    let mut models: std::collections::BTreeMap<usize, Model> = std::collections::BTreeMap::new();
+    let mut seen: std::collections::BTreeMap<usize, Seen> = std::collections::BTreeMap::new();
     for (src, group) in by_src {
         let Some((_, first)) = group.first() else { continue };
         let cases: Vec<_> = group.iter().map(|(_, j)| (j.entry.clone(), j.names.clone())).collect();
         if let Ok(results) = flowmap_core::analyze_many(src, &cases, &first.catalog) {
             for ((i, _), m) in group.iter().zip(results) {
                 if let Ok(m) = m {
-                    models.insert(*i, m);
+                    seen.insert(*i, Seen::of(&m));
                 }
             }
         }
     }
-    jobs.into_iter().enumerate().map(|(i, (id, title, j))| Ran { id, title, source: j.source, model: models.remove(&i) }).collect()
+    jobs.into_iter().enumerate().map(|(i, (id, title, j))| Ran { id, title, source: j.source, seen: seen.remove(&i) }).collect()
 }
 
-/// One use case of `run_all`, with no model when it failed.
+/// One use case of `run_all`, with nothing seen when it failed.
 struct Ran {
     id: String,
     title: String,
     /// Its source folder, relative to the project.
     source: String,
-    model: Option<Model>,
+    seen: Option<Seen>,
+}
+
+/// What the views across use cases read of one use case's model, kept instead of the model.
+struct Seen {
+    touches: Vec<flowmap_core::flow::Touch>,
+    calls: Vec<UnknownCall>,
+}
+
+impl Seen {
+    fn of(m: &Model) -> Self {
+        Self { touches: m.touches(), calls: m.unknown_calls().to_vec() }
+    }
 }
 
 /// Every use case walked at Tier 1, kept until a file or the settings change; callers arriving
@@ -351,7 +364,7 @@ fn across_of(models: &[Ran]) -> Across {
         .map(|r| flowmap_core::system::Case {
             id: r.id.clone(),
             title: r.title.clone(),
-            touches: r.model.as_ref().map(Model::touches).unwrap_or_default(),
+            touches: r.seen.as_ref().map(|s| s.touches.clone()).unwrap_or_default(),
         })
         .collect();
     Across { lists: unknown_lists(models), cases }
@@ -361,8 +374,8 @@ fn unknown_lists(models: &[Ran]) -> UnknownLists {
     models
         .iter()
         .filter_map(|r| {
-            let m = r.model.as_ref()?;
-            Some(teach::CaseCalls { id: r.id.clone(), source: r.source.clone(), calls: m.unknown_calls().to_vec() })
+            let s = r.seen.as_ref()?;
+            Some(teach::CaseCalls { id: r.id.clone(), source: r.source.clone(), calls: s.calls.clone() })
         })
         .collect()
 }
@@ -632,8 +645,8 @@ mod tests {
         let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
         let touches = model.touches();
         let unknown = model.unknown_calls().to_vec();
-        let ran = |id: &str, model| Ran { id: id.into(), title: "T".into(), source: "src".into(), model };
-        let a = across_of(&[ran("a", Some(model)), ran("broken", None)]);
+        let ran = |id: &str, seen| Ran { id: id.into(), title: "T".into(), source: "src".into(), seen };
+        let a = across_of(&[ran("a", Some(Seen::of(&model))), ran("broken", None)]);
         assert_eq!(a.lists.iter().map(|c| (c.id.as_str(), c.calls.clone())).collect::<Vec<_>>(), [("a", unknown)]);
         let cases: Vec<_> = a.cases.iter().map(|c| (c.id.as_str(), c.title.as_str(), c.touches.clone())).collect();
         assert_eq!(cases, [("a", "T", touches), ("broken", "T", Vec::new())]);
