@@ -2735,7 +2735,8 @@ impl<'a> Run<'_, 'a> {
         covered.then_some((module, function))
     }
 
-    /// The target a typed sink names by its argument (Rule 6.14), read before the arguments run.
+    /// The target a typed sink names by its argument (Rule 6.14), read without running anything: a typed
+    /// method reads it before its arguments run, a mutator-named one after (they ran to find the store).
     #[expect(clippy::option_option, reason = "as `sink_target`: None, no sink call; Some(None), one naming no target")]
     fn typed_sink_target(&self, frame: &Frame, c: &CallExpression<'_>, module: &str, function: &str) -> Option<Option<String>> {
         let target_arg = self.ws.catalog.sink(module, function)?.target_arg;
@@ -2791,6 +2792,8 @@ impl<'a> Run<'_, 'a> {
         if let Some(out) = self.run_callbacks(frame, module, function, args, c.span.start) {
             return out;
         }
+        // Only a callback entry is left (`typed_entry` found one): its functions gave nothing back,
+        // so the call is covered and the asker makes the result from what it handed over.
         let mut deps = receiver;
         deps.extend(args.iter().flat_map(Val::data));
         let result = self.fresh(frame, c.span.start, deps);
