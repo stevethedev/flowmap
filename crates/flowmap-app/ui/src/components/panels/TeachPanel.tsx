@@ -302,18 +302,16 @@ export function TeachPanel({
             {editing ? "Save changes" : "Save to catalog"}
           </button>
         )}
-        {(current || pending === "preview") && (
-          <>
-            <button
-              className="act ghost"
-              onClick={() => {
-                setShown(null);
-                onBack();
-              }}
-            >
-              Back
-            </button>
-          </>
+        {(current !== null || pending === "preview") && (
+          <button
+            className="act ghost"
+            onClick={() => {
+              setShown(null);
+              onBack();
+            }}
+          >
+            Back
+          </button>
         )}
       </p>
     </aside>
