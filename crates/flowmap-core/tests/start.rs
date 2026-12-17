@@ -167,6 +167,33 @@ fn a_function_in_an_object_argument_starts_by_the_call_key() {
     drop(std::fs::remove_dir_all(dir));
 }
 
+/// An object argument with two functions names neither: which one runs is not known, so
+/// neither is offered (Rule 6.16).
+#[test]
+fn an_object_argument_with_two_functions_offers_no_start() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-object-two-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+    let worker = concat!(
+        "import * as router from \"routerish\";\n",
+        "import { save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  router.route({\n",
+        "    url: \"/jobs\",\n",
+        "    before: (job: string) => save(job),\n",
+        "    handler: (job: string) => save(job),\n",
+        "  });\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let model = analyze_model(&dir, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let route = model.unknown_calls().iter().find(|u| u.callee == "router.route").unwrap();
+    assert!(route.starts.is_empty(), "{route:#?}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// A function made while the component renders, handed in a click handler, is found by its
 /// line from the component's entry: it is offered, and it analyzes (Rule 6.16).
 #[test]
