@@ -34,6 +34,7 @@ describe("useLabel", () => {
     expect(useLabel(use({}, 3, 2), true)).toBe("3 calls · 2 use cases");
     expect(useLabel(use({}, 0, 0), true)).toBe("Stale: no call in any use case");
     expect(useLabel(use({}, 0, 0), false)).toBe("No call in the use cases that ran");
+    expect(useLabel(use({ builtin: true }, 0, 0), true)).toBe("No call in any use case");
     expect(useLabel(use({ kind: "mutator" }, null, null), true)).toBe("Not counted");
   });
 });
