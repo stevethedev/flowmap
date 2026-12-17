@@ -104,9 +104,26 @@ describe("useTeaching", () => {
     await act(async () => {
       await hook.result.current.back();
     });
-    expect(show).toHaveBeenLastCalledWith(before, ["f"]);
+    expect(show).toHaveBeenLastCalledWith(before, ["f"], undefined);
     expect(hook.result.current.since).toBeNull();
     // Find use cases waits on Back, so a tried suggestion's boxes open afterwards.
+    expect(hook.result.current.previewing).toBe(false);
+  });
+
+  it("hands Back's guard to the redraw, so a run that overtook it is not drawn over", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    const current = (): boolean => false;
+    await act(async () => {
+      await hook.result.current.back(current);
+    });
+    expect(show).toHaveBeenLastCalledWith(before, ["f"], current);
     expect(hook.result.current.previewing).toBe(false);
   });
 
@@ -391,7 +408,7 @@ describe("useTeaching", () => {
       await back;
     });
     expect(got).toBeNull();
-    expect(show).toHaveBeenLastCalledWith(before, ["f"]);
+    expect(show).toHaveBeenLastCalledWith(before, ["f"], undefined);
     expect(hook.result.current.previewing).toBe(false);
   });
 
@@ -495,7 +512,7 @@ describe("useTeaching", () => {
       await Promise.resolve();
     });
     await waitFor(() => {
-      expect(show).toHaveBeenCalledWith(before, ["f"]);
+      expect(show).toHaveBeenCalledWith(before, ["f"], undefined);
     });
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBeNull();
@@ -518,7 +535,7 @@ describe("useTeaching", () => {
     });
   });
 
-  it("lets go of the call when an update changes its arguments or takes it away", async () => {
+  it("lets go of the call when an update changes its arguments, its keys or takes it away", async () => {
     const a = api();
     const { hook } = setup(a);
     act(() => {
@@ -526,6 +543,14 @@ describe("useTeaching", () => {
     });
     vi.mocked(a.unknownCalls).mockResolvedValue([{ ...call, args: ["other", "req"] }]);
     hook.rerender({ v: view({ boxes: [box("f")] }), scope: "case-a" });
+    await waitFor(() => {
+      expect(hook.result.current.teaching).toBeNull();
+    });
+    act(() => {
+      hook.result.current.start(call);
+    });
+    vi.mocked(a.unknownCalls).mockResolvedValue([{ ...call, keys: [{ module: "@acme/openai", function: "OpenAI.responses.create" }] }]);
+    hook.rerender({ v: view({ boxes: [box("h")] }), scope: "case-a" });
     await waitFor(() => {
       expect(hook.result.current.teaching).toBeNull();
     });

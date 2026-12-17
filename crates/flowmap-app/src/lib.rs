@@ -106,10 +106,13 @@ impl App {
     }
 
     /// Drops the system view and the unknown calls across use cases: a file, the settings or a
-    /// name changed, so work already under way stores nothing either.
+    /// name changed, so work already under way stores nothing either. `system` is held until both
+    /// are forgotten: a system view built between the two would read the old walk across use
+    /// cases and keep it under the new epoch. Nothing takes `system` while holding `across`.
     fn forget_caches(&self) {
-        lock(&self.system).forget();
+        let mut system = lock(&self.system);
         lock(&self.across).forget();
+        system.forget();
     }
 
     fn root(&self) -> Option<String> {

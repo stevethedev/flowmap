@@ -24,3 +24,22 @@ export function startHelper(): void {
     await fetch('/helper')
   })
 }
+
+// A block's own names hide the import only inside the block: a loop's and a catch's too.
+export function startBlock(): void {
+  {
+    const cron = { schedule: (_when: string, run: () => void) => run() }
+    cron.schedule('0 6 * * *', () => {
+      void fetch('/block-local')
+    })
+  }
+  for (const cron of [1]) void cron
+  try {
+    void 0
+  } catch (cron) {
+    void cron
+  }
+  cron.schedule('0 7 * * *', async () => {
+    await fetch('/block')
+  })
+}

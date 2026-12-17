@@ -2078,35 +2078,42 @@ impl<'a> Run<'_, 'a> {
             .last()
             .filter(|c| c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
             .and_then(|c| c.key.clone());
+        // Never one inside another argument of a registration around it, however deep
+        // (`wrap(() => before())`), by line or by key (`wrap("x", …)` in `registerAfter("x", …)`):
+        // one the handler makes is its own.
+        let outside = self.outside_other_args(frame.file, start);
         // The key is offered only for a function made inside its call: one a factory makes
         // (`makeHandler("digest", {})`) has no such call around it when the factory is walked alone.
         if let Some(k) = &by_key
+            && outside
             && !self.start_keys.contains_key(k)
             && self.call_keys.last().is_some_and(|c| (c.span.start..c.span.end).contains(&start))
         {
             self.start_keys.insert(k.clone(), Some(at));
         }
-        // On a line, any function but one inside another argument of a registration around it,
-        // however deep (`wrap(() => before())`): one the handler makes is its own.
-        let by_line = self.call_keys.iter().all(|c| {
-            c.file != frame.file
-                || c.handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(c.span.start..c.span.end).contains(&start))
-        });
         // What a line site can find, in the order the walk makes it (`first_on_line`).
-        if by_line {
+        if outside {
             let order = self.made.len();
             self.made.entry(at).or_insert(order);
         }
         if self.site_handler
-            && let Some(s) = by_line
-                .then(|| self.site_match(&self.line_of(frame.file, def.span_start())))
-                .flatten()
-                .or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
+            && outside
+            && let Some(s) =
+                self.site_match(&self.line_of(frame.file, start)).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
             && self.handler_sites.insert(s.clone())
         {
             self.handlers.push(Handler { closure: c, prop: String::new(), site: s, named: None });
         }
         Val::Closure(c)
+    }
+
+    /// Whether what starts at `start` in `file` is outside every other argument of the call entry
+    /// point registrations around it: in the handler a registration names, or in no registration
+    /// (Rule 6.15). One the handler makes is its own.
+    fn outside_other_args(&self, file: usize, start: u32) -> bool {
+        self.call_keys.iter().all(|c| {
+            c.file != file || c.handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(c.span.start..c.span.end).contains(&start))
+        })
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per kind of expression; the rules for each sit side by side")]
@@ -2742,7 +2749,22 @@ impl<'a> Run<'_, 'a> {
     /// The class `new` names when it is an outside package's import, as the catalog names it:
     /// `(module, export)`, a default or namespace import by its local name (Rule 1.15).
     fn outside_class(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
-        let Expression::Identifier(id) = callee.without_parentheses() else {
+        let callee = callee.without_parentheses();
+        if let Expression::StaticMemberExpression(_) = callee {
+            // `new stores.Store()`, `new sdk.Store()`: a member of an import, named as its member calls are.
+            let mut root = callee;
+            while let Expression::StaticMemberExpression(m) = root {
+                root = &m.object;
+            }
+            let Expression::Identifier(id) = root else {
+                return None;
+            };
+            if frame.locals.contains_key(id.name.as_str()) {
+                return None;
+            }
+            return self.boundary_name(frame, callee).filter(|(module, _)| module != "globalThis" && !module.starts_with(['.', '/']));
+        }
+        let Expression::Identifier(id) = callee else {
             return None;
         };
         let local = id.name.as_str();
@@ -2826,12 +2848,21 @@ impl<'a> Run<'_, 'a> {
         }
         let file = self.ws.files.at(frame.file);
         let is_local = |root: &str| frame.locals.contains_key(root);
-        if let Some((p, _)) = crate::suggest::entry_point_of(self.ws, file, frame.class.as_deref(), is_local, |_| None, callee) {
+        let read = crate::suggest::entry_point_of(self.ws, file, frame.class.as_deref(), is_local, |_| None, callee).map(|(p, _)| p);
+        // Discovery reads a typed receiver by its type: a `module = "*"` entry is the one only
+        // when it comes before every entry that type matches, in the catalog's order.
+        if let Some(p) = read
+            && !matches!(p, EntryPoint::Call { module, .. } if module == "*")
+        {
             return handler(p);
         }
-        let (module, function) = self.boundary_name(frame, callee)?;
-        let path: Vec<&str> = function.split('.').collect();
-        self.ws.catalog.entry_point.iter().filter(|p| p.calls(Some(&module), &path)).find_map(handler)
+        let typed = self.boundary_name(frame, callee).and_then(|(module, function)| {
+            let path: Vec<&str> = function.split('.').collect();
+            self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
+        });
+        let at = |p: &&EntryPoint| self.ws.catalog.entry_point.iter().position(|q| std::ptr::eq(q, *p));
+        // On a tie (the same entry) the first, discovery's.
+        handler([read, typed].into_iter().flatten().min_by_key(at)?)
     }
 
     /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
@@ -2896,6 +2927,94 @@ impl<'a> Run<'_, 'a> {
         ran.then_some(Val::Data(out))
     }
 
+    /// The entry a method of `receiver` falls under by the receiver's type: `(module, "Type.method")`
+    /// when a fluent, sink, handler, exchange or callback entry names it (Rule 6.12).
+    fn typed_entry(&self, receiver: &BTreeSet<D>, method: &str) -> Option<(String, String)> {
+        let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
+        let function = format!("{ty}.{method}");
+        let cat = &self.ws.catalog;
+        let covered = cat.fluent(&module, &function)
+            || cat.sink(&module, &function).is_some()
+            || cat.handler(&module, &function).is_some()
+            || cat.actor(&module, &function).is_some()
+            || cat.callback(&module, &function);
+        covered.then_some((module, function))
+    }
+
+    /// The target a typed sink names by its argument (Rule 6.14), read without running anything: a typed
+    /// method reads it before its arguments run, a mutator-named one after (they ran to find the store).
+    #[expect(clippy::option_option, reason = "as `sink_target`: None, no sink call; Some(None), one naming no target")]
+    fn typed_sink_target(&self, frame: &Frame, c: &CallExpression<'_>, module: &str, function: &str) -> Option<Option<String>> {
+        let target_arg = self.ws.catalog.sink(module, function)?.target_arg;
+        target_arg.map(|_| self.arg_name(frame, &c.arguments, target_arg))
+    }
+
+    /// A call `typed_entry` covers, its receiver and arguments already evaluated.
+    #[expect(clippy::option_option, reason = "`named` becomes `sink_target`, which tells no sink call from one naming no target")]
+    fn typed_call(
+        &mut self,
+        frame: &mut Frame,
+        c: &'a CallExpression<'a>,
+        (module, function): (&str, &str),
+        receiver: BTreeSet<D>,
+        args: &[Val],
+        named: Option<Option<String>>,
+    ) -> Val {
+        if let Some(entry) = self.ws.catalog.fluent_entry(module, function).cloned() {
+            self.hit(frame, "fluent", &entry.module, &entry.function, c.span.start);
+            return Val::Data(receiver);
+        }
+        if let Some(sk) = self.ws.catalog.sink(module, function).cloned() {
+            self.hit(frame, "sink", &sk.module, &sk.function, c.span.start);
+            self.sink_target = named;
+            return self.sink_call(frame, &sk, function, args, c.span.start, &receiver);
+        }
+        if let Some(h) = self.ws.catalog.handler(module, function).cloned() {
+            self.hit(frame, "handler", &h.module, &h.function, c.span.start);
+            // The handler is called later, by the framework: here it only learns its
+            // parameters' types, and does not run as part of the setup.
+            let mut fns = Vec::new();
+            for a in args {
+                match (a, &h.option) {
+                    (Val::Closure(cl), None) => fns.push(*cl),
+                    (Val::Group(items, ..), Some(key)) => {
+                        for (k, v) in items {
+                            if k == key
+                                && let Val::Closure(cl) = v
+                            {
+                                fns.push(*cl);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cl in fns {
+                self.param_types.insert(cl, (h.module.clone(), h.params.clone()));
+            }
+            return Val::Unknown;
+        }
+        // `new Store().get(p)`: an exchange or callback entry covers the call by type too.
+        if let Some(entry) = self.ws.catalog.exchange_entry(module, function).cloned() {
+            self.hit(frame, "exchange", &entry.module, &entry.function, c.span.start);
+            return self.ask_actor(frame, &entry.actor, function, args, c.span.start);
+        }
+        if let Some(entry) = self.ws.catalog.callback_entry(module, function).cloned() {
+            self.hit(frame, "callback", &entry.module, &entry.function, c.span.start);
+        }
+        if let Some(out) = self.run_callbacks(frame, module, function, args, c.span.start) {
+            return out;
+        }
+        // Only a callback entry is left (`typed_entry` found one), and the call was handed no function
+        // to run: it is still covered, and the asker makes the result from what it handed over.
+        let mut deps = receiver;
+        deps.extend(args.iter().flat_map(Val::data));
+        let result = self.fresh(frame, c.span.start, deps);
+        let method = function.rsplit('.').next().unwrap_or(function);
+        self.data.at_mut(result).hint.get_or_insert_with(|| format!("{method}()"));
+        Val::one(result)
+    }
+
     /// How the catalog names a call to `callee` on `receiver`: by what it names (`boundary_name`), else
     /// by the receiver's type and the method (`reply.code`, reply a `FastifyReply`).
     fn catalog_name(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String)> {
@@ -2941,12 +3060,15 @@ impl<'a> Run<'_, 'a> {
         }
         // A call that registers a use case's start is known: Find use cases lists what it
         // registers (Rule 6.15). Only when it is handed a function where the entry point says:
-        // `db.query(sql)` matches tRPC's `*.query` but registers nothing.
+        // `db.query(sql)` matches tRPC's `*.query` but registers nothing. Read as the value the
+        // call was handed, after its arguments ran: `schedule("x", cb, (cb = null))` hands `cb`.
         let path: Vec<&str> = function.split('.').collect();
         // The first entry that matches, as discovery takes it (`suggest::entry_point_of`).
-        let handed: &[Argument<'_>] = call.map_or(&[], |(c, _)| &c.arguments);
         if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
-            && handler.indexes().iter().any(|&i| self.hands_fn(frame, handed, i))
+            && let Some((c, vals)) = call
+            && handler.indexes().iter().any(|&i| {
+                crate::suggest::handler_arg(&c.arguments, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_)))
+            })
         {
             return;
         }
@@ -3746,7 +3868,10 @@ impl<'a> Run<'_, 'a> {
         let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
-        if let Some(k) = &key {
+        // Not a call inside another argument of a registration around it (`wrap("x", before)`).
+        if let Some(k) = &key
+            && self.outside_other_args(frame.file, c.span.start)
+        {
             let site = self.site_match(k).filter(|s| self.site_handler && !self.handler_sites.contains(s));
             let unclaimed = !self.start_keys.contains_key(k);
             // Read without running anything, so the setup is the same whichever sites it
@@ -4005,6 +4130,11 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
             let target = self.eval(frame, &m.object).data();
+            // `new Store().set(k, v)`: an entry by the receiver's type comes before the mutator name.
+            if let Some((module, function)) = self.typed_entry(&target, m.property.name.as_str()) {
+                let named = self.typed_sink_target(frame, c, &module, &function);
+                return self.typed_call(frame, c, (&module, &function), target, &args, named);
+            }
             self.mutate(frame, target.clone(), &written);
             return Val::Data(target);
         }
@@ -4047,65 +4177,11 @@ impl<'a> Run<'_, 'a> {
         // A method of a value whose type the catalog knows, whatever expression gave the
         // value: `reply.code(201).send(result)` (Rule 6.12).
         if let Some(m) = method
-            && let Some((module, ty)) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())
+            && let Some((module, function)) = self.typed_entry(&receiver, m.property.name.as_str())
         {
-            let function = format!("{ty}.{}", m.property.name);
-            if let Some(entry) = self.ws.catalog.fluent_entry(&module, &function).cloned() {
-                self.hit(frame, "fluent", &entry.module, &entry.function, c.span.start);
-                self.eval_args(frame, &c.arguments);
-                return Val::Data(receiver);
-            }
-            if let Some(sk) = self.ws.catalog.sink(&module, &function).cloned() {
-                self.hit(frame, "sink", &sk.module, &sk.function, c.span.start);
-                let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
-                let args = self.eval_args(frame, &c.arguments);
-                self.sink_target = named;
-                return self.sink_call(frame, &sk, &function, &args, c.span.start, &receiver);
-            }
-            if let Some(h) = self.ws.catalog.handler(&module, &function).cloned() {
-                self.hit(frame, "handler", &h.module, &h.function, c.span.start);
-                // The handler is called later, by the framework: here it only learns its
-                // parameters' types, and does not run as part of the setup.
-                let args = self.eval_args(frame, &c.arguments);
-                let mut fns = Vec::new();
-                for a in &args {
-                    match (a, &h.option) {
-                        (Val::Closure(cl), None) => fns.push(*cl),
-                        (Val::Group(items, ..), Some(key)) => {
-                            for (k, v) in items {
-                                if k == key
-                                    && let Val::Closure(cl) = v
-                                {
-                                    fns.push(*cl);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                for cl in fns {
-                    self.param_types.insert(cl, (h.module.clone(), h.params.clone()));
-                }
-                return Val::Unknown;
-            }
-            // `new Store().get(p)`: an exchange or callback entry covers the call by type too.
-            if let Some(entry) = self.ws.catalog.exchange_entry(&module, &function).cloned() {
-                self.hit(frame, "exchange", &entry.module, &entry.function, c.span.start);
-                let args = self.eval_args(frame, &c.arguments);
-                return self.ask_actor(frame, &entry.actor, &function, &args, c.span.start);
-            }
-            if let Some(entry) = self.ws.catalog.callback_entry(&module, &function).cloned() {
-                self.hit(frame, "callback", &entry.module, &entry.function, c.span.start);
-                let args = self.eval_args(frame, &c.arguments);
-                if let Some(out) = self.run_callbacks(frame, &module, &function, &args, c.span.start) {
-                    return out;
-                }
-                let mut deps = receiver;
-                deps.extend(args.iter().flat_map(Val::data));
-                let result = self.fresh(frame, c.span.start, deps);
-                self.data.at_mut(result).hint.get_or_insert_with(|| format!("{}()", m.property.name));
-                return Val::one(result);
-            }
+            let named = self.typed_sink_target(frame, c, &module, &function);
+            let args = self.eval_args(frame, &c.arguments);
+            return self.typed_call(frame, c, (&module, &function), receiver, &args, named);
         }
         if let Some(m) = method {
             // `canvas.getContext("2d")` is a part of the canvas.
