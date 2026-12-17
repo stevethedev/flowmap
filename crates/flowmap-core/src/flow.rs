@@ -2792,8 +2792,8 @@ impl<'a> Run<'_, 'a> {
         if let Some(out) = self.run_callbacks(frame, module, function, args, c.span.start) {
             return out;
         }
-        // Only a callback entry is left (`typed_entry` found one): its functions gave nothing back,
-        // so the call is covered and the asker makes the result from what it handed over.
+        // Only a callback entry is left (`typed_entry` found one), and the call was handed no function
+        // to run: it is still covered, and the asker makes the result from what it handed over.
         let mut deps = receiver;
         deps.extend(args.iter().flat_map(Val::data));
         let result = self.fresh(frame, c.span.start, deps);
