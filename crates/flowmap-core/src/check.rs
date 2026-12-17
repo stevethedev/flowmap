@@ -275,13 +275,20 @@ impl Visitor<'_, '_, '_> {
         self.nested -= usize::from(nested);
     }
 
-    /// Whether a member chain's root is a parameter of a function around: `actions` of `actions.remove`.
+    /// Whether a member chain's root is a parameter of a function around: `actions` of `actions.remove`,
+    /// through calls too (`actions.get().remove`), as discovery reads it (`suggest::callee_path`).
     fn root_shadowed(&self, e: &Expression<'_>) -> bool {
         match e.without_parentheses() {
             Expression::Identifier(id) => self.shadowed.iter().any(|s| s == id.name.as_str()),
             Expression::StaticMemberExpression(m) => self.root_shadowed(&m.object),
+            Expression::CallExpression(c) => self.root_shadowed(&c.callee),
             _ => false,
         }
+    }
+
+    /// Whether `at` is inside an argument of a call entry point other than its handler.
+    fn in_other_arg(&self, at: u32) -> bool {
+        self.other_args.iter().any(|(a, b)| *a <= at && at < *b)
     }
 
     fn line(&self, at: u32) -> usize {
@@ -291,7 +298,7 @@ impl Visitor<'_, '_, '_> {
     /// A function made at `at`, when no call it is handed to has said so first. It is made in
     /// the function around it, not in itself: `export const main = () => {…}` starts `main`'s span.
     fn made(&mut self, at: u32, key: Option<String>) {
-        if self.other_args.iter().any(|(a, b)| *a <= at && at < *b) {
+        if self.in_other_arg(at) {
             return;
         }
         let inside = self.spans.iter().find(|(a, b, _)| *a < at && at < *b).map(|(_, _, n)| (*n).to_owned());
@@ -340,6 +347,8 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         };
         // A key belongs to the first call with it that is handed a function, made there or not
         // (`queue.consume("mail", cb)`): a later call's function keeps its line (Rule 6.16).
+        // Inside an entry point's other argument, a keyed call names nothing the walk runs.
+        let key = key.filter(|_| !self.in_other_arg(it.span.start));
         let first = key.as_ref().is_some_and(|k| !self.out.keys.contains_key(k));
         if let Some(k) = key.as_ref().filter(|_| handed > 0) {
             let inside = self.inside(it.span.start).unwrap_or_default();
@@ -902,6 +911,9 @@ mod tests {
             let job = given(before, "jobs.ts:7");
             assert_eq!((job.problem.as_deref(), job.key_site.as_deref()), (None, Some("jobs.ts:daily")), "{before}: {job:?}");
         }
+        // A keyed call inside another argument names no site by its key either.
+        let inner = given("wrap(\"inner\", () => 1)", "jobs.ts:inner");
+        assert!(inner.problem.is_some(), "{inner:?}");
     }
 
     /// A JSX handler read from a parameter or prop, as a member too (`actions.remove`), is the
@@ -911,6 +923,9 @@ mod tests {
         let text = "export function Row({ actions }) {\n  const handlers = { remove: () => 1 };\n  \
                     return <button onClick={actions.remove} />;\n}\n";
         let h = health_of(&[("Row.tsx", text)], "Row.tsx#Row", "Row.tsx:remove", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+        let through = text.replace("actions.remove", "actions.get().remove");
+        let h = health_of(&[("Row.tsx", &through)], "Row.tsx#Row", "Row.tsx:remove", Some("Click"));
         assert!(h.problem.is_some(), "{h:?}");
         let own = text.replace("actions.remove", "handlers.remove");
         let h = health_of(&[("Row.tsx", &own)], "Row.tsx#Row", "Row.tsx:remove", Some("Click"));

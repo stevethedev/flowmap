@@ -1054,11 +1054,11 @@ fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
     let (asked, declared) = std::mem::take(&mut r.setup_asked);
     for x in asked.into_iter().filter(|x| x.got.iter().any(|d| feeds.contains(d))) {
         let actor = x.answerer.strip_prefix("actor:").unwrap_or(&x.answerer);
-        let line = x.function.as_ref().map(|f| format!("actor {actor} : answers {f}"));
-        for l in declared.iter().filter(|l| line.as_ref() == Some(*l)) {
-            if !r.actors.contains(l) {
-                r.actors.push(l.clone());
-            }
+        if let Some(line) = x.function.as_ref().map(|f| format!("actor {actor} : answers {f}"))
+            && declared.contains(&line)
+            && !r.actors.contains(&line)
+        {
+            r.actors.push(line);
         }
         r.exchanges.push(x);
     }

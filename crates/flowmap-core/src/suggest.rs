@@ -422,6 +422,17 @@ struct Client {
 }
 
 impl<'w, 'a> Schedules<'w, 'a> {
+    /// Reads a function's body with the parameters last read hiding the clients of their names
+    /// around it, which are back afterwards.
+    fn in_params_scope(&mut self, read: impl FnOnce(&mut Self)) {
+        let around = self.clients.clone();
+        for p in std::mem::take(&mut self.params) {
+            self.clients.remove(&p);
+        }
+        read(self);
+        self.clients = around;
+    }
+
     pub(crate) fn of(ws: &'w Workspace<'a>, file: usize, program: &Program<'_>) -> Vec<(u32, String)> {
         let sinks: Vec<ScheduleSink<'w>> = ws
             .catalog
@@ -705,28 +716,20 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     /// The clients a function makes are its own, and its parameters hide those around it of
     /// their names: the ones around it are back once it is read.
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
-        let around = self.clients.clone();
-        for p in std::mem::take(&mut self.params) {
-            self.clients.remove(&p);
-        }
-        self.depth += 1;
-        walk::walk_function_body(self, it);
-        self.depth -= 1;
-        self.clients = around;
+        self.in_params_scope(|v| {
+            v.depth += 1;
+            walk::walk_function_body(v, it);
+            v.depth -= 1;
+        });
     }
 
     // An arrow's expression body is its body too: `(q: Other) => q.add(…)`.
     fn visit_arrow_function_body(&mut self, it: &ArrowFunctionBody<'a>) {
         if matches!(it, ArrowFunctionBody::FunctionBody(_)) {
             walk::walk_arrow_function_body(self, it);
-            return;
+        } else {
+            self.in_params_scope(|v| walk::walk_arrow_function_body(v, it));
         }
-        let around = self.clients.clone();
-        for p in std::mem::take(&mut self.params) {
-            self.clients.remove(&p);
-        }
-        walk::walk_arrow_function_body(self, it);
-        self.clients = around;
     }
 
     fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
