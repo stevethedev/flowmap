@@ -11,8 +11,8 @@ use crate::store::{SavedView, Store};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Shown, Step,
-    SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job, settled,
-    step, tsc, watch, write_atomic,
+    SuggestedUseCase, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled, step,
+    store_compiler, tsc, watch, write_atomic,
 };
 use flowmap_core::flow::Model;
 use flowmap_core::tsgo::FileChanges;
@@ -69,24 +69,12 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         let tsc = tsc.clone();
         // Opening a use case starts the compiler afresh: files outside the watched folder
         // may have changed since the last one. A newer analysis may own the slot by now: leave it.
-        {
-            let mut slot = lock(&state.compiler);
-            if !keeps_compiler(generation, state.generation.load(Ordering::SeqCst)) {
-                return Err(SUPERSEDED.into());
-            }
-            *slot = None;
-        }
+        store_compiler(&state, generation, None)?;
         let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
             .await
             .map_err(|e| e.to_string())?;
         // A newer analysis owns the compiler slot now: never store into it, nor clear it for a retry.
-        {
-            let mut slot = lock(&state.compiler);
-            if !keeps_compiler(generation, state.generation.load(Ordering::SeqCst)) {
-                return Err(SUPERSEDED.into());
-            }
-            *slot = compiler;
-        }
+        store_compiler(&state, generation, compiler)?;
         tries += 1;
         // Checked under the watcher's lock, which is held until the use case is on record: a
         // change the watcher leaves to this run moves the epoch first.

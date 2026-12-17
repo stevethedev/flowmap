@@ -160,12 +160,8 @@ fn tsc(app: &AppHandle) -> Option<PathBuf> {
 
 fn opened(state: &App, root: &std::path::Path) -> Opened {
     // A use case of the last project still opening is superseded: it stores nothing here, and
-    // this project's watcher does not wait for it. Under the lock `analyze` checks the generation by.
-    {
-        let mut analyzing = lock(&state.analyzing);
-        state.generation.fetch_add(1, Ordering::SeqCst);
-        *analyzing = None;
-    }
+    // this project's watcher does not wait for it.
+    supersede(state);
     // The last project's watcher and use case go with it: a batch it collected is not this one's.
     *lock(&state.watcher) = None;
     *lock(&state.case) = None;
@@ -198,12 +194,28 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
 /// or system view begun before, which may have read the last project, is superseded: it is not kept.
 fn replace_project(state: &App, project: Option<Project>) {
     *lock(&state.project) = project;
-    {
-        let mut analyzing = lock(&state.analyzing);
-        state.generation.fetch_add(1, Ordering::SeqCst);
-        *analyzing = None;
-    }
+    supersede(state);
     forget_derived(state);
+}
+
+/// Begins a new generation with no use case opening: every run begun before stores nothing.
+/// Under the lock `analyze` checks the generation by.
+fn supersede(state: &App) {
+    let mut analyzing = lock(&state.analyzing);
+    state.generation.fetch_add(1, Ordering::SeqCst);
+    *analyzing = None;
+}
+
+/// Puts `compiler` in the slot (`None` clears it) when the run that took generation `ours` is
+/// still the newest. Else a newer run owns the slot: it is left alone and the run is superseded.
+fn store_compiler(state: &App, ours: u64, compiler: Option<Compiler>) -> Res<()> {
+    let mut slot = lock(&state.compiler);
+    if !keeps_compiler(ours, state.generation.load(Ordering::SeqCst)) {
+        return Err(SUPERSEDED.into());
+    }
+    *slot = compiler;
+    drop(slot);
+    Ok(())
 }
 
 /// Opens the folder at `root` and watches it, so settings made or edited by hand are read
@@ -681,12 +693,8 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) {
     let result = match job(&state, &case) {
         Ok(j) => {
             let (result, compiler) = run_job(j, tsc(app).as_deref(), kept, changes);
-            // A newer run owns the slot: this one's compiler is dropped.
-            let mut slot = lock(&state.compiler);
-            if keeps_compiler(generation, state.generation.load(Ordering::SeqCst)) {
-                *slot = compiler;
-            }
-            drop(slot);
+            // A newer run owns the slot: this one's compiler is dropped, and the check below drops its result.
+            drop(store_compiler(&state, generation, compiler));
             result
         }
         Err(e) => Err(e),
@@ -1020,6 +1028,15 @@ mod settings_tests {
     fn a_run_keeps_its_compiler_only_while_it_is_the_newest() {
         assert!(keeps_compiler(3, 3));
         assert!(!keeps_compiler(3, 4));
+    }
+
+    #[test]
+    fn only_the_newest_run_stores_a_compiler() {
+        let state = App::default();
+        let old = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(store_compiler(&state, old, None), Ok(()));
+        supersede(&state);
+        assert_eq!(store_compiler(&state, old, None), Err(SUPERSEDED.into()));
     }
 
     #[test]
