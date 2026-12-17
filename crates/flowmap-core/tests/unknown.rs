@@ -106,12 +106,16 @@ fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
 
 /// As `unknown_in`, with `catalog` (TOML) beside the built-in catalog.
 fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
-    model_with(name, files, catalog)
-        .unknown_calls()
-        .iter()
-        .filter_map(|u| u.keys.first())
-        .map(|k| format!("{} {}", k.module, k.function))
-        .collect()
+    walk_with(name, files, catalog).0
+}
+
+/// The unknown calls, and the actors asked (`actor function`), of `run` in `main.ts`.
+fn walk_with(name: &str, files: &[(&str, &str)], catalog: &str) -> (Vec<String>, Vec<String>) {
+    let model = model_with(name, files, catalog);
+    let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
+    let asked =
+        model.touches().iter().filter(|t| !t.from_actor).map(|t| format!("{} {}", t.actor, t.function.as_deref().unwrap_or(""))).collect();
+    (rows, asked)
 }
 
 /// The catalog entries the same run applies, as `kind module function | site`.
@@ -208,4 +212,55 @@ fn a_tag_a_callback_entry_covers_is_recorded() {
         "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
     );
     assert_eq!(hits, ["callback styled-lite div | main.ts:4"]);
+}
+
+#[test]
+fn a_method_an_exchange_entry_covers_by_type_asks_its_actor() {
+    // The receiver is a value made by `new`, so the call has no boundary name, only a type (Rule 6.12).
+    let (rows, asked) = walk_with(
+        "typed-exchange",
+        &[(
+            "src/main.ts",
+            "import { Store } from \"store-sdk\";\n\nexport async function run(p: string) {\n  return new Store().get(p);\n}\n",
+        )],
+        "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.get\"\nactor = \"Store\"\n",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.get"]);
+}
+
+#[test]
+fn a_method_a_callback_entry_covers_by_type_runs_its_function_and_is_not_listed() {
+    let rows = unknown_with(
+        "typed-callback",
+        &[(
+            "src/main.ts",
+            "import { Pool } from \"pool-sdk\";\nimport { kebabCase } from \"lodash-es\";\n\n\
+             export function run(s: string) {\n  return new Pool().run(() => kebabCase(s));\n}\n",
+        )],
+        "[[callback]]\nmodule = \"pool-sdk\"\nfunction = \"Pool.run\"\n",
+    );
+    assert_eq!(rows, ["lodash-es kebabCase"]);
+}
+
+#[test]
+fn entries_that_cover_a_call_by_its_receivers_type_are_recorded() {
+    let exchange = hits_with(
+        "typed-exchange-hit",
+        &[(
+            "src/main.ts",
+            "import { Store } from \"store-sdk\";\n\nexport async function run(p: string) {\n  return new Store().get(p);\n}\n",
+        )],
+        "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.*\"\nactor = \"Store\"\n",
+    );
+    assert_eq!(exchange, ["exchange store-sdk Store.* | main.ts:4"]);
+    let callback = hits_with(
+        "typed-callback-hit",
+        &[(
+            "src/main.ts",
+            "import { Pool } from \"pool-sdk\";\n\nexport function run(s: string) {\n  return new Pool().run(() => s);\n}\n",
+        )],
+        "[[callback]]\nmodule = \"pool-sdk\"\nfunction = \"Pool.run\"\n",
+    );
+    assert_eq!(callback, ["callback pool-sdk Pool.run | main.ts:4"]);
 }

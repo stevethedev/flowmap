@@ -7,14 +7,13 @@
 )]
 #![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
 
-use crate::Across;
 use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
-    Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Shown, Step,
-    SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job, settled,
-    step, tsc, watch, write_atomic,
+    Across, Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Shown, Step,
+    SuggestedUseCase, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled, step,
+    store_compiler, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -24,6 +23,7 @@ use flowmap_core::view::{self, Path as DatumPath, Tree};
 use flowmap_core::{Level, Options, Tier};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
@@ -72,19 +72,13 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         let job = job(&state, &case)?;
         let tsc = tsc.clone();
         // Opening a use case starts the compiler afresh: files outside the watched folder
-        // may have changed since the last one.
-        *lock(&state.compiler) = None;
+        // may have changed since the last one. A newer analysis may own the slot by now: leave it.
+        store_compiler(&state, generation, None)?;
         let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
             .await
             .map_err(|e| e.to_string())?;
         // A newer analysis owns the compiler slot now: never store into it, nor clear it for a retry.
-        {
-            let mut slot = lock(&state.compiler);
-            if !keeps_compiler(generation, state.generation.load(Ordering::SeqCst)) {
-                return Err(SUPERSEDED.into());
-            }
-            *slot = compiler;
-        }
+        store_compiler(&state, generation, compiler)?;
         tries += 1;
         // Checked under the watcher's lock, which is held until the use case is on record: a
         // change the watcher leaves to this run moves the epoch first.
@@ -282,19 +276,7 @@ pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Sh
         Ok(v) => return Ok(Shown { view: v, open: Vec::new() }),
         Err(epoch) => epoch,
     };
-    let across = lock(&state.across).epoch();
-    let jobs = all_jobs(&state)?;
-    let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-    lock(&state.across).put(across, facts(&models));
-    let cases: Vec<_> = models
-        .iter()
-        .map(|r| flowmap_core::system::Case {
-            id: r.id.clone(),
-            title: r.title.clone(),
-            touches: r.model.as_ref().map(Model::touches).unwrap_or_default(),
-        })
-        .collect();
-    let view = flowmap_core::system::system(&cases);
+    let view = flowmap_core::system::system(&across(&state).await?.0.cases);
     {
         let mut slot = lock(&state.system);
         if !fresh(generation, state.generation.load(Ordering::SeqCst), epoch, state.settings_epoch.load(Ordering::SeqCst)) {
@@ -351,11 +333,21 @@ struct Ran {
     model: Option<Model>,
 }
 
-/// What each use case that ran says about the catalog, and whether every one ran over code
-/// that all parsed: a file that does not parse hides its calls, so a count of 0 proves nothing.
-fn facts(models: &[Ran]) -> Across {
+/// What the views across use cases need of `models`: what each use case that ran says about the
+/// catalog, whether every one ran over code that all parsed (a file that does not parse hides its
+/// calls, so a count of 0 proves nothing), and each one's part of the system view.
+fn across_of(models: &[Ran]) -> Across {
     let facts = models.iter().filter_map(|r| r.model.as_ref().map(|m| teach::Facts::of(&r.id, &r.source, m))).collect();
-    Across { facts, complete: models.iter().all(|r| r.model.as_ref().is_some_and(|m| m.diagnostics.broken.is_empty())) }
+    let complete = models.iter().all(|r| r.model.as_ref().is_some_and(|m| m.diagnostics.broken.is_empty()));
+    let cases = models
+        .iter()
+        .map(|r| flowmap_core::system::Case {
+            id: r.id.clone(),
+            title: r.title.clone(),
+            touches: r.model.as_ref().map(Model::touches).unwrap_or_default(),
+        })
+        .collect();
+    Across { facts, complete, cases }
 }
 
 /// Calls in the use case on screen that leave the workspace with no catalog entry
@@ -392,13 +384,13 @@ pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<
     Ok(teach::reach(&across(&state).await?.0.facts, &keys))
 }
 
-/// Every use case's facts, run once and kept until a file or the settings change, with the
-/// epoch they are kept at. Facts a change made old while they ran are worked out again.
-async fn across(state: &App) -> Res<(Across, u64)> {
+/// Every use case walked at Tier 1, kept until a file or the settings change, with the epoch it
+/// is kept at; callers arriving while the walk runs wait for it, and a walk a change made old is done again.
+async fn across(state: &App) -> Res<(Arc<Across>, u64)> {
     crate::kept(&state.across, &state.across_running, || async {
         let jobs = all_jobs(state)?;
         let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-        Ok(facts(&models))
+        Ok(Arc::new(across_of(&models)))
     })
     .await
 }
@@ -715,11 +707,26 @@ mod tests {
         let opts = Options::new(Tier::One, Level::Function);
         let ran = |model| Ran { id: "a".into(), title: "a".into(), source: ".".into(), model: Some(model) };
         let clean = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
-        assert!(facts(&[ran(clean)]).complete);
+        assert!(across_of(&[ran(clean)]).complete);
         std::fs::write(tmp.join("draft.ts"), "export const x = {\n  a: (\n}\n").unwrap();
         let broken = flowmap_core::analyze_model(&tmp, &entry, &opts).unwrap();
         drop(std::fs::remove_dir_all(&tmp));
         assert_eq!(broken.diagnostics.broken.len(), 1);
-        assert!(!facts(&[ran(broken)]).complete);
+        assert!(!across_of(&[ran(broken)]).complete);
+    }
+
+    #[test]
+    fn one_walk_of_every_use_case_gives_both_the_unknown_calls_and_the_system_cases() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+        let entry = flowmap_core::Entry::load(&dir.join("use-case.json")).unwrap();
+        let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let touches = model.touches();
+        let unknown = model.unknown_calls().to_vec();
+        let ran = |id: &str, model| Ran { id: id.into(), title: "T".into(), source: "src".into(), model };
+        let a = across_of(&[ran("a", Some(model)), ran("broken", None)]);
+        assert_eq!(a.facts.iter().map(|f| (f.id.as_str(), f.unknown.clone())).collect::<Vec<_>>(), [("a", unknown)]);
+        assert!(!a.complete);
+        let cases: Vec<_> = a.cases.iter().map(|c| (c.id.as_str(), c.title.as_str(), c.touches.clone())).collect();
+        assert_eq!(cases, [("a", "T", touches), ("broken", "T", Vec::new())]);
     }
 }

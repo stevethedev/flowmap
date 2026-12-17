@@ -3786,6 +3786,24 @@ impl<'a> Run<'_, 'a> {
                 }
                 return Val::Unknown;
             }
+            // `new Store().get(p)`: an exchange or callback entry covers the call by type too.
+            if let Some(entry) = self.ws.catalog.exchange_entry(&module, &function).cloned() {
+                self.hit(frame, "exchange", &entry.module, &entry.function, c.span.start);
+                let args = self.eval_args(frame, &c.arguments);
+                return self.ask_actor(frame, &entry.actor, &function, &args, c.span.start);
+            }
+            if let Some(entry) = self.ws.catalog.callback_entry(&module, &function).cloned() {
+                self.hit(frame, "callback", &entry.module, &entry.function, c.span.start);
+                let args = self.eval_args(frame, &c.arguments);
+                if let Some(out) = self.run_callbacks(frame, &module, &function, &args, c.span.start) {
+                    return out;
+                }
+                let mut deps = receiver;
+                deps.extend(args.iter().flat_map(Val::data));
+                let result = self.fresh(frame, c.span.start, deps);
+                self.data.at_mut(result).hint.get_or_insert_with(|| format!("{}()", m.property.name));
+                return Val::one(result);
+            }
         }
         if let Some(m) = method {
             // `canvas.getContext("2d")` is a part of the canvas.

@@ -112,6 +112,8 @@ function Workspace(): React.JSX.Element {
   shown.current = { project, useCase };
   // Bumped by each run and each system redraw after a settings change: only the newest one is drawn.
   const drawing = useRef(0);
+  // Bumped by each run alone: the newest run, not one it overtook, says when it is no longer busy.
+  const runs = useRef(0);
 
   // A preview keeps the camera and the boxes open where they are (design: Teaching Flowmap).
   const showKept = useCallback((v: View, o: readonly string[], current?: () => boolean) => show(v, o, undefined, true, current), [show]);
@@ -128,15 +130,18 @@ function Workspace(): React.JSX.Element {
     async (id: string) => {
       // Now, not at the next render: a system view already on its way must see it was left.
       shown.current = { ...shown.current, useCase: id };
-      // A system redraw still on its way gives way to this run, the system view's included.
-      drawing.current += 1;
+      // A system redraw, or an earlier run, still on its way gives way to this run.
+      const mine = ++drawing.current;
+      const current = (): boolean => drawing.current === mine;
+      const run = ++runs.current;
       setUseCase(id);
       setBusy(true);
       say("Analyzing…");
       try {
         if (id === SYSTEM_CASE) {
           const s = await backend.systemView();
-          await show(s.view, s.open);
+          await show(s.view, s.open, undefined, false, current);
+          if (!current()) return;
           setSel(null);
           setDiag(null);
           setStale(null);
@@ -144,9 +149,12 @@ function Workspace(): React.JSX.Element {
           return;
         }
         const a = await backend.analyze(id);
+        // Overtaken: the newer run restores its own camera.
+        if (!current()) return;
         // Back where this use case was left: camera and selection (design: Persistence).
         restoreNext(asCamera(parseJson(a.saved?.camera)));
-        await show(a.view, a.open);
+        await show(a.view, a.open, undefined, false, current);
+        if (!current()) return;
         setSel(asSelection(parseJson(a.saved?.selection)));
         say(`Tier ${a.tier} · ${a.millis} ms`);
         setDiag(a.diagnostics);
@@ -154,10 +162,10 @@ function Workspace(): React.JSX.Element {
         setStale(b ? `${b.file}:${b.line} does not parse (${b.message}); the diagram may be incomplete` : null);
       } catch (e) {
         // A newer run replaced this one and draws its own result.
-        if (isSuperseded(e)) return;
+        if (isSuperseded(e) || !current()) return;
         fail(e);
       } finally {
-        setBusy(false);
+        if (runs.current === run) setBusy(false);
       }
     },
     [show, restoreNext, say, fail],
