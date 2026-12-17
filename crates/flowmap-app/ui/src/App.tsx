@@ -131,8 +131,10 @@ function Workspace(): React.JSX.Element {
       const mine = ++drawing.current;
       const current = (): boolean => drawing.current === mine;
       // The diagram back before the switch: a failed one leaves it up, not an unsaved preview with no Back.
+      // Callers do not wait for the run, so a failed redraw must not reject: the preview is let go
+      // either way, and this run draws over whatever it left.
       if (teach.previewing) {
-        await teach.back();
+        await teach.back().catch(() => undefined);
         if (!current()) return;
       }
       const run = ++runs.current;
