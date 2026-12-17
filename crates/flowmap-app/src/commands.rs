@@ -7,10 +7,10 @@
 )]
 #![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
 
-use crate::UnknownLists;
 use crate::store::{SavedView, Store};
 use crate::teach::{self, Preview, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
+use crate::{Across, UnknownLists};
 use crate::{
     Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Renamed, Res, SUPERSEDED, Shown, Step,
     SuggestedUseCase, editor, forget_derived, fresh, job, keeps_compiler, lock, millis, open_watching, places, project, run_job, settled,
@@ -24,6 +24,7 @@ use flowmap_core::view::{self, Path as DatumPath, Tree};
 use flowmap_core::{Level, Options, Tier};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
@@ -282,19 +283,7 @@ pub(crate) async fn system_view(app: AppHandle, state: State<'_, App>) -> Res<Sh
         Ok(v) => return Ok(Shown { view: v, open: Vec::new() }),
         Err(epoch) => epoch,
     };
-    let across = lock(&state.across).epoch();
-    let jobs = all_jobs(&state)?;
-    let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-    lock(&state.across).put(across, unknown_lists(&models));
-    let cases: Vec<_> = models
-        .iter()
-        .map(|r| flowmap_core::system::Case {
-            id: r.id.clone(),
-            title: r.title.clone(),
-            touches: r.model.as_ref().map(Model::touches).unwrap_or_default(),
-        })
-        .collect();
-    let view = flowmap_core::system::system(&cases);
+    let view = flowmap_core::system::system(&across(&state).await?.cases);
     {
         let mut slot = lock(&state.system);
         if !fresh(generation, state.generation.load(Ordering::SeqCst), epoch, state.settings_epoch.load(Ordering::SeqCst)) {
@@ -351,6 +340,30 @@ struct Ran {
     model: Option<Model>,
 }
 
+/// Every use case walked at Tier 1, kept until a file or the settings change; callers arriving
+/// while the walk runs wait for it (`cached`).
+async fn across(state: &App) -> Res<Arc<Across>> {
+    crate::cached(&state.across, &state.across_running, || async {
+        let jobs = all_jobs(state)?;
+        let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
+        Ok(Arc::new(across_of(&models)))
+    })
+    .await
+}
+
+/// What the views across use cases need of `models`.
+fn across_of(models: &[Ran]) -> Across {
+    let cases = models
+        .iter()
+        .map(|r| flowmap_core::system::Case {
+            id: r.id.clone(),
+            title: r.title.clone(),
+            touches: r.model.as_ref().map(Model::touches).unwrap_or_default(),
+        })
+        .collect();
+    Across { lists: unknown_lists(models), cases }
+}
+
 fn unknown_lists(models: &[Ran]) -> UnknownLists {
     models
         .iter()
@@ -392,13 +405,7 @@ pub(crate) async fn preview_entry(state: State<'_, App>, toml: String, site: Str
 /// The use cases are analyzed once, then kept until a file or the settings change.
 #[tauri::command]
 pub(crate) async fn key_reach(state: State<'_, App>, keys: Vec<Key>) -> Res<Vec<Reach>> {
-    let lists = crate::cached(&state.across, &state.across_running, || async {
-        let jobs = all_jobs(&state)?;
-        let models = tauri::async_runtime::spawn_blocking(move || run_all(jobs)).await.map_err(|e| e.to_string())?;
-        Ok(unknown_lists(&models))
-    })
-    .await?;
-    Ok(teach::reach(&lists, &keys))
+    Ok(teach::reach(&across(&state).await?.lists, &keys))
 }
 
 /// Writes the entry `toml` holds to `.flowmap/catalog.toml`, after a comment naming `site`,
@@ -619,4 +626,23 @@ pub(crate) async fn install_update(app: AppHandle, state: State<'_, App>, versio
         .await
         .map_err(|e| e.to_string())?;
     app.restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_walk_of_every_use_case_gives_both_the_unknown_calls_and_the_system_cases() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+        let entry = flowmap_core::Entry::load(&dir.join("use-case.json")).unwrap();
+        let model = flowmap_core::analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let touches = model.touches();
+        let unknown = model.unknown_calls().to_vec();
+        let ran = |id: &str, model| Ran { id: id.into(), title: "T".into(), source: "src".into(), model };
+        let a = across_of(&[ran("a", Some(model)), ran("broken", None)]);
+        assert_eq!(a.lists.iter().map(|c| (c.id.as_str(), c.calls.clone())).collect::<Vec<_>>(), [("a", unknown)]);
+        let cases: Vec<_> = a.cases.iter().map(|c| (c.id.as_str(), c.title.as_str(), c.touches.clone())).collect();
+        assert_eq!(cases, [("a", "T", touches), ("broken", "T", Vec::new())]);
+    }
 }

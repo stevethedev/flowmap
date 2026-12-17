@@ -41,7 +41,9 @@ export function TeachPanel({
   const [edited, setEdited] = useState<string | null>(null);
   const [shown, setShown] = useState<{ toml: string; preview: Preview } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [working, setWorking] = useState(false);
+  // A preview or a save under way; a pending preview can still be let go with Back.
+  const [pending, setPending] = useState<"preview" | "save" | null>(null);
+  const working = pending !== null;
 
   const made = useMemo(() => entryOf(form, call), [form, call]);
   const choice = EFFECTS.find((e) => e.id === form.effect);
@@ -95,22 +97,22 @@ export function TeachPanel({
   };
 
   const preview = async (): Promise<void> => {
-    setWorking(true);
+    setPending("preview");
     try {
       const p = await onPreview(toml);
       if (typeof p === "string") setError(p);
       else if (p) setShown({ toml, preview: p });
     } finally {
-      setWorking(false);
+      setPending(null);
     }
   };
   const save = async (): Promise<void> => {
-    setWorking(true);
+    setPending("save");
     try {
       const e = await onSave(toml);
       if (e) setError(e);
     } finally {
-      setWorking(false);
+      setPending(null);
     }
   };
 
@@ -268,20 +270,20 @@ export function TeachPanel({
           Preview
         </button>
         {current && (
-          <>
-            <button className="act" disabled={working || blocked !== null} onClick={() => void save()}>
-              Save to catalog
-            </button>
-            <button
-              className="act ghost"
-              onClick={() => {
-                setShown(null);
-                onBack();
-              }}
-            >
-              Back
-            </button>
-          </>
+          <button className="act" disabled={working || blocked !== null} onClick={() => void save()}>
+            Save to catalog
+          </button>
+        )}
+        {(current || pending === "preview") && (
+          <button
+            className="act ghost"
+            onClick={() => {
+              setShown(null);
+              onBack();
+            }}
+          >
+            Back
+          </button>
         )}
       </p>
     </aside>

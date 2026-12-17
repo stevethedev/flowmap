@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use store::{SavedView, Store};
 use tauri::async_runtime::Mutex as AsyncMutex;
 use tauri::{AppHandle, Emitter, Manager};
@@ -55,9 +55,10 @@ struct App {
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The system view, until a file in the project or its use cases change.
     system: Mutex<Cache<View>>,
-    /// Each use case's unknown calls, by id, kept as the system view is (design: Teaching Flowmap).
-    across: Mutex<Cache<UnknownLists>>,
-    /// Held while `across` is worked out, so overlapping `key_reach` calls run every use case once.
+    /// Every use case walked once, kept as the system view is: their unknown calls (design: Teaching
+    /// Flowmap) and what the system view joins (design: System view).
+    across: Mutex<Cache<Arc<Across>>>,
+    /// Held while `across` is worked out, so overlapping `key_reach` and `system_view` calls run every use case once.
     across_running: AsyncMutex<()>,
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
@@ -127,11 +128,6 @@ impl<T: Clone> Cache<T> {
         self.value.clone().ok_or(self.epoch)
     }
 
-    /// The epoch now, for work that starts before reading the value.
-    const fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
     /// Keeps `value` if nothing was forgotten since `epoch`; whether it was kept.
     fn put(&mut self, epoch: u64, value: T) -> bool {
         let current = epoch == self.epoch;
@@ -167,6 +163,14 @@ async fn cached<T: Clone, F: Future<Output = Res<T>>>(cache: &Mutex<Cache<T>>, g
 
 /// Each use case's unknown calls (design: Teaching Flowmap).
 type UnknownLists = Vec<teach::CaseCalls>;
+
+/// What one walk of every use case gives the views across them.
+#[derive(Default)]
+struct Across {
+    lists: UnknownLists,
+    /// Each use case's part of the system view.
+    cases: Vec<flowmap_core::system::Case>,
+}
 
 /// An `analyze` opening a use case: clears `App::analyzing` when it ends, however it ends,
 /// unless a newer one took it.
@@ -1045,7 +1049,6 @@ mod cache_tests {
         assert_eq!(c.get(), Err(1));
         assert!(c.put(1, 2));
         assert_eq!(c.get(), Ok(2));
-        assert_eq!(c.epoch(), 1);
         c.forget();
         assert_eq!(c.get(), Err(2));
     }
@@ -1125,7 +1128,7 @@ mod settings_tests {
         let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
-        assert!(lock(&state.across).put(0, Vec::new()));
+        assert!(lock(&state.across).put(0, Arc::new(Across::default())));
         *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1 }, now: None });
         forget_derived(&state);
         assert_eq!(lock(&state.system).get().map(drop), Err(1));

@@ -7,7 +7,7 @@ use flowmap_core::compare::Comparison;
 use flowmap_core::flow::Model;
 use flowmap_core::unknown::{Key, UnknownCall};
 use flowmap_core::view::{self, Tree, View};
-use flowmap_core::{Level, Options, Tier};
+use flowmap_core::{Level, Options, Sources, Tier};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -35,11 +35,18 @@ pub(crate) struct Reach {
 }
 
 /// Both sides at Tier 1, as Compare reads them: no compiler takes an in-memory catalog,
-/// and a preview must not disturb the one kept for the use case on screen.
+/// and a preview must not disturb the one kept for the use case on screen. The folder is read
+/// once, so a save while it runs cannot pass for the entry's doing.
 pub(crate) fn preview(job: &Job, teach: &Teach, open: &BTreeSet<String>, origin: (&str, &Key)) -> Result<Preview, String> {
+    let sources = Sources::load(&job.src).map_err(|e| e.to_string())?;
+    preview_of(&sources, job, teach, open, origin)
+}
+
+/// `preview` of `sources`, read from `job.src`.
+fn preview_of(sources: &Sources, job: &Job, teach: &Teach, open: &BTreeSet<String>, origin: (&str, &Key)) -> Result<Preview, String> {
     let run = |catalog: Catalog| -> Result<(Model, Tree), String> {
         let opts = Options { catalog, names: job.names.clone(), ..Options::new(Tier::One, Level::Function) };
-        let m = flowmap_core::analyze_model(&job.src, &job.entry, &opts).map_err(|e| e.to_string())?;
+        let m = flowmap_core::analyze_sources(sources, &job.src, &job.entry, &opts).map_err(|e| e.to_string())?;
         let tree = Tree::from_trace(&m.trace_at(Level::Function), &job.name);
         Ok((m, tree))
     };
@@ -137,6 +144,21 @@ mod tests {
         assert_eq!(p.matched_here, 1);
         assert!(p.view.boxes.iter().any(|b| b.id == "actor:OpenAI"), "{:?}", p.view.boxes);
         assert!(p.comparison.boxes.iter().any(|b| b.id == "actor:OpenAI"), "{:?}", p.comparison);
+    }
+
+    #[test]
+    fn both_sides_of_a_preview_read_one_snapshot_of_the_sources() {
+        // The sources held in memory, the folder gone from disk: a side reading the disk again fails.
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project/src");
+        let files = ["stage.ts", "format.ts"].map(|f| (f.to_owned(), std::fs::read_to_string(dir.join(f)).unwrap()));
+        let gone = std::env::temp_dir().join(format!("flowmap-teach-snapshot-{}", std::process::id()));
+        let sources = Sources::from_files(&gone, files.to_vec());
+        let job = Job { src: gone, ..job() };
+        let teach = Teach::Exchange { module: "openai".into(), function: "OpenAI.*.*".into(), actor: "OpenAI".into() };
+        let origin = key("openai", "OpenAI.responses.create");
+        let p = preview_of(&sources, &job, &teach, &BTreeSet::new(), ("stage.ts:25", &origin)).unwrap();
+        assert!(p.covers_origin);
+        assert_eq!(p.matched_here, 1);
     }
 
     #[test]
