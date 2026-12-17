@@ -274,17 +274,34 @@ pub(crate) fn replace_catalog_entry(root: &Path, kind: &str, index: usize, expec
     rewrite_catalog_entry(root, kind, index, expect, Some(entry))
 }
 
+/// Writes an inline array (`sink = [{ … }]`) at `key` out as `[[sink]]` sections, which read the same. False when
+/// `key` holds something other than tables, which is left as it was; true when it is missing.
+fn as_sections(doc: &mut toml_edit::DocumentMut, key: &str) -> bool {
+    let Some(item) = doc.get_mut(key) else { return true };
+    if item.is_array_of_tables() {
+        return true;
+    }
+    match std::mem::take(item).into_array_of_tables() {
+        Ok(tables) => {
+            *item = toml_edit::Item::ArrayOfTables(tables);
+            true
+        }
+        Err(other) => {
+            *item = other;
+            false
+        }
+    }
+}
+
 fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &str, entry: Option<&str>) -> Result<(), ProjectError> {
     let path = settings_dir(root, false)?.join(CATALOG);
     let changed = || ProjectError::Config(format!("{CATALOG} changed on disk; look again"));
     let text = read_config(&path)?.ok_or_else(changed)?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
-    let item = doc.get_mut(kind).ok_or_else(changed)?;
-    // An inline array (`sink = [{ … }]`) is written out as `[[sink]]` sections, which read the same.
-    if !item.is_array_of_tables() {
-        *item = toml_edit::Item::ArrayOfTables(std::mem::take(item).into_array_of_tables().map_err(|_not_tables| changed())?);
+    if !as_sections(&mut doc, kind) {
+        return Err(changed());
     }
-    let tables = item.as_array_of_tables_mut().ok_or_else(changed)?;
+    let tables = doc.get_mut(kind).and_then(toml_edit::Item::as_array_of_tables_mut).ok_or_else(changed)?;
     let table = tables.get(index).ok_or_else(changed)?;
     // By its whole text, not its key: entries may share one (every `[[mutator]]` has none).
     if entry_text(kind, table).trim() != expect {
@@ -293,6 +310,13 @@ fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &str, en
     tables.remove(index);
     if tables.is_empty() {
         doc.remove(kind);
+    }
+    // The new entry's own `[[kind]]` would redefine a kind written inline: that kind goes to sections too. An entry
+    // that does not parse is left to `Catalog::parse` below, which says why.
+    if let Some(Ok(new)) = entry.map(str::parse::<toml_edit::DocumentMut>) {
+        for (key, _) in new.iter() {
+            as_sections(&mut doc, key);
+        }
     }
     let mut text = doc.to_string();
     if let Some(entry) = entry {
@@ -604,6 +628,20 @@ mod tests {
         replace_catalog_entry(&dir, "sink", 0, &rows[0].text, good).unwrap();
         let kinds: Vec<String> = catalog_rows(&dir).unwrap().into_iter().map(|r| r.kind).collect();
         assert_eq!(kinds, ["ignore", "exchange"]);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_entry_replaced_by_a_kind_written_inline_joins_that_kind() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let inline = "exchange = [{ module = \"a\", function = \"b\", actor = \"A\" }]\n\n[[sink]]\nmodule = \"sms\"\nfunction = \"text\"\npayload = 0\n";
+        std::fs::write(dir.join(CATALOG), inline).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let good = "[[exchange]]\nmodule = \"sms\"\nfunction = \"text\"\nactor = \"Phone\"\n";
+        replace_catalog_entry(&dir, "sink", 0, &rows[1].text, good).unwrap();
+        let brief: Vec<(String, String)> = catalog_rows(&dir).unwrap().into_iter().map(|r| (r.kind, r.module)).collect();
+        assert_eq!(brief, [("exchange".to_owned(), "a".to_owned()), ("exchange".to_owned(), "sms".to_owned())]);
         drop(std::fs::remove_dir_all(dir));
     }
 
