@@ -83,8 +83,25 @@ describe("useTeaching", () => {
     await act(async () => {
       await hook.result.current.back();
     });
-    expect(show).toHaveBeenLastCalledWith(before, ["f"]);
+    expect(show).toHaveBeenLastCalledWith(before, ["f"], undefined);
     expect(hook.result.current.since).toBeNull();
+  });
+
+  it("hands Back's guard to the redraw, so a run that overtook it is not drawn over", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    const current = (): boolean => false;
+    await act(async () => {
+      await hook.result.current.back(current);
+    });
+    expect(show).toHaveBeenLastCalledWith(before, ["f"], current);
+    expect(hook.result.current.previewing).toBe(false);
   });
 
   it("does not read the calls again while a preview is on screen", async () => {
@@ -331,7 +348,7 @@ describe("useTeaching", () => {
       await back;
     });
     expect(got).toBeNull();
-    expect(show).toHaveBeenLastCalledWith(before, ["f"]);
+    expect(show).toHaveBeenLastCalledWith(before, ["f"], undefined);
     expect(hook.result.current.previewing).toBe(false);
   });
 
@@ -435,7 +452,7 @@ describe("useTeaching", () => {
       await Promise.resolve();
     });
     await waitFor(() => {
-      expect(show).toHaveBeenCalledWith(before, ["f"]);
+      expect(show).toHaveBeenCalledWith(before, ["f"], undefined);
     });
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBeNull();

@@ -134,7 +134,7 @@ function Workspace(): React.JSX.Element {
       // Callers do not wait for the run, so a failed redraw must not reject: the preview is let go
       // either way, and this run draws over whatever it left.
       if (teach.previewing) {
-        await teach.back().catch(() => undefined);
+        await teach.back(current).catch(() => undefined);
         if (!current()) return;
       }
       const run = ++runs.current;

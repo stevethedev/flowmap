@@ -23,7 +23,8 @@ export interface Teaching {
   readonly since: Since | null;
   /** The preview, why there is none, or null when it was let go before it landed. */
   readonly preview: (toml: string) => Promise<Preview | string | null>;
-  readonly back: () => Promise<void>;
+  /** Puts the diagram back; with `current`, only while it still holds (a run that overtook it is not drawn over). */
+  readonly back: (current?: () => boolean) => Promise<void>;
   /** Lets the preview go without redrawing: a re-analysis has put the diagram back already. */
   readonly drop: () => void;
   /** Saved, and whether this call is still the one taught; or why it was not saved. */
@@ -139,24 +140,27 @@ export function useTeaching(
     };
   }, [api, view, enabled, letGo]);
 
-  const back = useCallback(async (): Promise<void> => {
-    // A preview still pending is let go too: it would show what Back took away.
-    request.current += 1;
-    const s = latest.current.shown;
-    if (s) {
-      setShown(null);
-      await show(s.before.view, s.before.open);
-      return;
-    }
-    const d = drawing.current;
-    if (!d) return;
-    drawing.current = null;
-    try {
-      await d.drawn;
-    } finally {
-      await show(d.before.view, d.before.open);
-    }
-  }, [show]);
+  const back = useCallback(
+    async (current?: () => boolean): Promise<void> => {
+      // A preview still pending is let go too: it would show what Back took away.
+      request.current += 1;
+      const s = latest.current.shown;
+      if (s) {
+        setShown(null);
+        await show(s.before.view, s.before.open, current);
+        return;
+      }
+      const d = drawing.current;
+      if (!d) return;
+      drawing.current = null;
+      try {
+        await d.drawn;
+      } finally {
+        await show(d.before.view, d.before.open, current);
+      }
+    },
+    [show],
+  );
 
   const preview = useCallback(
     async (toml: string): Promise<Preview | string | null> => {
