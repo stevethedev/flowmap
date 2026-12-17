@@ -581,13 +581,21 @@ impl<'a> Workspace<'a> {
         let [first, fields @ .., method] = names.as_slice() else {
             return None;
         };
+        let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
         (0..self.files.len())
-            .filter(|&i| {
+            .filter_map(|i| {
                 let f = self.files.at(i);
-                (f.classes.contains_key(*first) || f.types.contains_key(*first)) && self.package_of(i).as_deref() == Some(module)
+                let exported = declares(f, first) || f.exports.contains_key(*first) || f.reexports.contains_key(*first);
+                if !exported || self.package_of(i).as_deref() != Some(module) {
+                    return None;
+                }
+                // Exported under another name (`export { Provider as QueueProvider }`, from `./types`
+                // too): found where it is declared; the call keeps the public name.
+                let (t, local) = self.follow_by(i, first, 0, &declares)?;
+                declares(self.files.at(t), &local).then_some((t, local))
             })
-            .find_map(|i| {
-                let mut at = Some((i, (*first).to_owned()));
+            .find_map(|start| {
+                let mut at = Some(start);
                 for field in fields {
                     at = at.and_then(|(f, t)| self.field_type(f, &t, field));
                 }

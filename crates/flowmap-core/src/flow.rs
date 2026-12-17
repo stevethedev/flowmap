@@ -3311,7 +3311,9 @@ impl<'a> Run<'_, 'a> {
                 _ => break,
             };
         }
-        let by_type = !matches!(root, Expression::Identifier(id) if self.ws.files.at(frame.file).imports.contains_key(id.name.as_str()));
+        // A parameter or local of the import's name hides it: `main(provider: QueueProvider)` was named by its type.
+        let by_type = !matches!(root, Expression::Identifier(id)
+            if !frame.locals.contains_key(id.name.as_str()) && self.ws.files.at(frame.file).imports.contains_key(id.name.as_str()));
         Some((module, function, by_type))
     }
 

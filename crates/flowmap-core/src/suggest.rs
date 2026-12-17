@@ -143,7 +143,6 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             };
             let made = made_near(ws, i, def, &top);
             let Bound { names: locals, types, .. } = bound_in(def, params);
-            let local_fns = made_in(ws, i, def);
             let shadowed = params_of(params);
             let mut entries = Entries {
                 ws,
@@ -151,12 +150,10 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 points,
                 inside: Some(name.as_str()),
                 made: &made,
-                locals: &locals,
-                local_fns: &local_fns,
+                scopes: Scopes { locals, local_fns: made_in(ws, i, def), scoped: Vec::new() },
                 types: &types,
                 own: shadowed.len(),
                 shadowed,
-                scoped: Vec::new(),
                 prop: None,
                 out: Vec::new(),
             };
@@ -380,7 +377,7 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
 pub(crate) struct Schedules<'w, 'a> {
     ws: &'w Workspace<'a>,
     file: usize,
-    /// The sinks with an options argument, each tried in turn.
+    /// The catalog's sinks in its order: the first that fits a call decides, as the walk's lookup does.
     sinks: Vec<ScheduleSink<'w>>,
     /// Locals made for a queue, by name, in the function being read: the queue, and the module
     /// and class of a client made by `new`.
@@ -405,7 +402,10 @@ struct ScheduleSink<'w> {
     /// The class, `Queue` of `Queue.add`, and the method.
     class: &'w str,
     method: &'w str,
-    repeat_arg: usize,
+    /// The options argument, whose `repeat` makes an add a schedule.
+    repeat_arg: Option<usize>,
+    /// Whether it names its own actor: the walk keeps a schedule only then (`flow::Run::sink_call`).
+    actor: bool,
     /// The argument that names the queue, when the sink names one (`target_arg`); else the
     /// queue is the one its client was made for.
     target_arg: Option<usize>,
@@ -448,14 +448,19 @@ impl<'w, 'a> Schedules<'w, 'a> {
             .catalog
             .sink
             .iter()
-            .filter_map(|s| {
+            .map(|s| {
                 let (class, method) = s.function.rsplit_once('.').unwrap_or(("", s.function.as_str()));
-                // The walk keeps a schedule only for a sink with its own actor (`flow::Run::sink_call`).
-                s.actor.as_ref()?;
-                Some(ScheduleSink { module: &s.module, class, method, repeat_arg: s.repeat_arg?, target_arg: s.target_arg })
+                ScheduleSink {
+                    module: &s.module,
+                    class,
+                    method,
+                    repeat_arg: s.repeat_arg,
+                    actor: s.actor.is_some(),
+                    target_arg: s.target_arg,
+                }
             })
             .collect();
-        if sinks.is_empty() {
+        if !sinks.iter().any(|s| s.actor && s.repeat_arg.is_some()) {
             return Vec::new();
         }
         let mut v = Self {
@@ -586,6 +591,16 @@ impl<'w, 'a> Schedules<'w, 'a> {
         }
     }
 
+    /// The queue a call scheduled by sink `s` adds to, when its options repeat and the sink has an
+    /// actor: the one the sink names by an argument, else `made_for`, the client's.
+    fn scheduled(&self, s: &ScheduleSink<'_>, it: &CallExpression<'_>, made_for: Option<&String>) -> Option<String> {
+        let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
+        if !s.actor || !s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e)) {
+            return None;
+        }
+        s.target_arg.map_or_else(|| made_for.cloned(), |t| arg(t).and_then(|e| self.queue_of(e)))
+    }
+
     /// Whether options repeat: `{ repeat: … }`, or a call to a workspace function whose returned
     /// object has a `repeat` key of its own.
     fn repeats(&self, options: &Expression<'_>) -> bool {
@@ -595,6 +610,10 @@ impl<'w, 'a> Schedules<'w, 'a> {
                 let Expression::Identifier(id) = call.callee.without_parentheses() else {
                     return false;
                 };
+                // A parameter or local of the helper's name hides it: the walk calls that.
+                if self.is_bound(id.name.as_str()) {
+                    return false;
+                }
                 self.ws
                     .resolve(self.file, id.name.as_str())
                     .and_then(|(file, name)| self.ws.files.at(file).fns.get(&name))
@@ -787,19 +806,8 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             };
             let method = m.property.name.as_str();
             let queue = client.and_then(|c| {
-                self.sinks.iter().find_map(|s| {
-                    let fits = names(s.method, method)
-                        && self.client_fits(&c, s)
-                        && it.arguments.get(s.repeat_arg).and_then(|a| a.as_expression()).is_some_and(|e| self.repeats(e));
-                    if !fits {
-                        return None;
-                    }
-                    // The queue a sink names by an argument, else the one the client was made for.
-                    match s.target_arg {
-                        Some(t) => it.arguments.get(t).and_then(|a| a.as_expression()).and_then(|e| self.queue_of(e)),
-                        None => c.queue.clone(),
-                    }
-                })
+                let s = self.sinks.iter().find(|s| names(s.method, method) && self.client_fits(&c, s))?;
+                self.scheduled(s, it, c.queue.as_ref())
             });
             // `context.dispatch("digest", job, { repeat })` on a value the function was handed or
             // binds: a sink the catalog names by its method alone names its queue by an argument,
@@ -815,14 +823,8 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                 if !self.is_bound(id.name.as_str()) {
                     return None;
                 }
-                let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
-                self.sinks.iter().find_map(|s| {
-                    let fits = s.module == "*"
-                        && s.class.is_empty()
-                        && names(s.method, method)
-                        && arg(s.repeat_arg).is_some_and(|e| self.repeats(e));
-                    fits.then(|| arg(s.target_arg?).and_then(|e| self.queue_of(e))).flatten()
-                })
+                let s = self.sinks.iter().find(|s| s.module == "*" && s.class.is_empty() && names(s.method, method))?;
+                s.target_arg.and_then(|_| self.scheduled(s, it, None))
             });
             if let Some(q) = queue.filter(|_| self.runs(it.span.start)) {
                 self.out.push((it.span.start, q));
@@ -1014,7 +1016,89 @@ pub(crate) fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, Str
 
 /// A name a block binds, its written type when there is one (`const jobs: Jobs`), and whether
 /// it is made a function there (`is_fn`).
-type Scoped = (String, Option<String>, bool);
+pub(crate) type Scoped = (String, Option<String>, bool);
+
+/// What a registering function binds where a visit is, which hides what the file makes under
+/// those names: discovery (`Entries`) and upkeep (`check`) read a handler's name by it alike.
+#[derive(Default)]
+pub(crate) struct Scopes {
+    /// The names its body binds (`bound_in`).
+    locals: BTreeSet<String>,
+    /// The functions its body makes under a name (`made_in` without the file's).
+    local_fns: BTreeSet<String>,
+    /// The names the blocks around bind, with their written types and whether each is made a
+    /// function: like `locals`, in that block only (`{ const cron = … }`). Each keeps how many
+    /// parameters were around where its block began: a parameter of the same name past those is
+    /// deeper, and hides it.
+    scoped: Vec<(String, Option<String>, bool, usize)>,
+}
+
+impl Scopes {
+    /// What function `def` of `file` binds in its body, before any block.
+    pub(crate) fn of(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>) -> Self {
+        let params = match def {
+            FnDef::Func(func) => &*func.params,
+            FnDef::Arrow(a) => &*a.params,
+        };
+        Self { locals: bound_in(def, params).names, local_fns: made_in(ws, file, def), scoped: Vec::new() }
+    }
+
+    /// Whether `name` is bound where the visit is: in the body, or in a block around it.
+    fn local(&self, name: &str) -> bool {
+        self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
+    }
+
+    /// For a name bound where the visit is, whether it is made a function: the nearest block's
+    /// binding decides (`{ const job = null }`), else the body's.
+    pub(crate) fn local_fn(&self, name: &str) -> Option<bool> {
+        if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
+            return Some(*made);
+        }
+        self.locals.contains(name).then(|| self.local_fns.contains(name))
+    }
+
+    /// Starts a block that binds `names`, `depth` parameters deep; `leave` takes what this returns.
+    pub(crate) fn enter(&mut self, names: Vec<Scoped>, depth: usize) -> usize {
+        let was = self.scoped.len();
+        self.scoped.extend(names.into_iter().map(|(n, t, f)| (n, t, f, depth)));
+        was
+    }
+
+    pub(crate) fn leave(&mut self, was: usize) {
+        self.scoped.truncate(was);
+    }
+}
+
+/// A statement that binds names for what it holds: a block, a loop head, a `catch`, a `switch`.
+pub(crate) enum Opens<'x, 'a> {
+    Block(&'x BlockStatement<'a>),
+    For(&'x ForStatement<'a>),
+    ForIn(&'x ForInStatement<'a>),
+    ForOf(&'x ForOfStatement<'a>),
+    Catch(&'x CatchClause<'a>),
+    Switch(&'x SwitchStatement<'a>),
+}
+
+impl Opens<'_, '_> {
+    /// The names it binds.
+    pub(crate) fn names(&self, imports: &HashMap<String, workspace::Import>) -> Vec<Scoped> {
+        match self {
+            Self::Block(b) => lexical(imports, &b.body),
+            Self::For(f) => match &f.init {
+                Some(ForStatementInit::VariableDeclaration(d)) => block_declared(imports, d),
+                _ => Vec::new(),
+            },
+            Self::ForIn(ForInStatement { left, .. }) | Self::ForOf(ForOfStatement { left, .. }) => match left {
+                ForStatementLeft::VariableDeclaration(d) => block_declared(imports, d),
+                _ => Vec::new(),
+            },
+            Self::Catch(c) => {
+                c.param.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| (id.name.to_string(), None, false)).collect()
+            }
+            Self::Switch(s) => s.cases.iter().flat_map(|c| lexical(imports, &c.consequent)).collect(),
+        }
+    }
+}
 
 /// The names a block's own declarations bind (`let`, `const`, classes, functions).
 fn lexical(imports: &HashMap<String, workspace::Import>, stmts: &[Statement<'_>]) -> Vec<Scoped> {
@@ -1166,12 +1250,10 @@ fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>)
         points: &ws.catalog.entry_point,
         inside: None,
         made: &none,
-        locals: &none,
-        local_fns: &none,
+        scopes: Scopes::default(),
         types: &no_types,
         own: 0,
         shadowed: Vec::new(),
-        scoped: Vec::new(),
         prop: None,
         out: Vec::new(),
     };
@@ -1250,19 +1332,12 @@ struct Entries<'f, 'a> {
     inside: Option<&'f str>,
     /// The names the registering function can name a handler by: made in it or at the file's top level (`made_near`).
     made: &'f BTreeSet<String>,
-    /// The names the registering function's body binds (`bound_in`), which hide the file's own.
-    locals: &'f BTreeSet<String>,
-    /// The functions its body makes under a name (`made_in` without the file's).
-    local_fns: &'f BTreeSet<String>,
+    /// What the registering function binds where the visit is, which hides the file's own.
+    scopes: Scopes,
     /// The written types of the registering function's parameters and locals (`jobs: Jobs`).
     types: &'f BTreeMap<String, String>,
     /// How many of `shadowed` are the registering function's own parameters.
     own: usize,
-    /// The names the blocks around the call bind, with their written types and whether each is
-    /// made a function: like `locals`, in that block only (`{ const cron = … }`). Each keeps how many
-    /// of `shadowed` there were where its block began: a parameter of the same name past those is
-    /// deeper, and hides it.
-    scoped: Vec<(String, Option<String>, bool, usize)>,
     /// Parameter names of the functions around the call, and the names those inside the
     /// registering function bind, which hide a function or an import of that name.
     shadowed: Vec<String>,
@@ -1361,28 +1436,19 @@ impl<'a> Entries<'_, 'a> {
         }
     }
 
-    /// Whether the registering function binds `name` where the visit is: in its body, or in a
-    /// block around it.
     fn local(&self, name: &str) -> bool {
-        self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
+        self.scopes.local(name)
     }
 
-    /// For a name the registering function binds where the visit is, whether it makes it a
-    /// function: the nearest block's binding decides (`{ const job = null }`), else its body's.
     fn local_fn(&self, name: &str) -> Option<bool> {
-        if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
-            return Some(*made);
-        }
-        self.locals.contains(name).then(|| self.local_fns.contains(name))
+        self.scopes.local_fn(name)
     }
 
-    /// Visits what a block binds `names` in.
-    fn scope(&mut self, names: Vec<Scoped>, visit: impl FnOnce(&mut Self)) {
-        let was = self.scoped.len();
-        let depth = self.shadowed.len();
-        self.scoped.extend(names.into_iter().map(|(n, t, f)| (n, t, f, depth)));
+    /// Visits what a block binds in.
+    fn scope(&mut self, block: &Opens<'_, '_>, visit: impl FnOnce(&mut Self)) {
+        let was = self.scopes.enter(block.names(&self.file.imports), self.shadowed.len());
         visit(self);
-        self.scoped.truncate(was);
+        self.scopes.leave(was);
     }
 
     fn push(&mut self, start: u32, title: String, entry: Entry) {
@@ -1395,7 +1461,7 @@ impl<'a> Entries<'_, 'a> {
         let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.local(root);
         // A block's or a nested function's name of the root hides the registering function's type for it.
         let type_of = |root: &str| -> Option<String> {
-            if let Some((_, t, _, depth)) = self.scoped.iter().rev().find(|(n, ..)| n == root)
+            if let Some((_, t, _, depth)) = self.scopes.scoped.iter().rev().find(|(n, ..)| n == root)
                 && !self.shadowed.get(*depth..).unwrap_or_default().iter().any(|s| s == root)
             {
                 return t.clone();
@@ -1555,42 +1621,27 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     // A block's names, a loop head's and a `catch`'s hide the file's own inside it only.
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
-        self.scope(lexical(&self.file.imports, &it.body), |e| walk::walk_block_statement(e, it));
+        self.scope(&Opens::Block(it), |e| walk::walk_block_statement(e, it));
     }
 
     fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
-        let names = match &it.init {
-            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(&self.file.imports, d),
-            _ => Vec::new(),
-        };
-        self.scope(names, |e| walk::walk_for_statement(e, it));
+        self.scope(&Opens::For(it), |e| walk::walk_for_statement(e, it));
     }
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
-        let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(&self.file.imports, d),
-            _ => Vec::new(),
-        };
-        self.scope(names, |e| walk::walk_for_in_statement(e, it));
+        self.scope(&Opens::ForIn(it), |e| walk::walk_for_in_statement(e, it));
     }
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
-        let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(&self.file.imports, d),
-            _ => Vec::new(),
-        };
-        self.scope(names, |e| walk::walk_for_of_statement(e, it));
+        self.scope(&Opens::ForOf(it), |e| walk::walk_for_of_statement(e, it));
     }
 
     fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
-        let names =
-            it.param.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| (id.name.to_string(), None, false)).collect();
-        self.scope(names, |e| walk::walk_catch_clause(e, it));
+        self.scope(&Opens::Catch(it), |e| walk::walk_catch_clause(e, it));
     }
 
     fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
-        let names = it.cases.iter().flat_map(|c| lexical(&self.file.imports, &c.consequent)).collect();
-        self.scope(names, |e| walk::walk_switch_statement(e, it));
+        self.scope(&Opens::Switch(it), |e| walk::walk_switch_statement(e, it));
     }
 
     // As a declared one, a function bound to a name (`const start = () => …`, or kept by
@@ -1836,6 +1887,50 @@ mod tests {
         assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
         let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
         assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+    }
+
+    /// The first sink that fits a call decides, as the walk's lookup does (`Catalog::sink`): a
+    /// `QueueClient.*` with no options argument before `QueueClient.add` makes no schedule.
+    #[test]
+    fn the_first_matching_sink_decides_a_schedule() {
+        let any = "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"QueueClient.*\"\npayload = 1\nactor = \"Queue\"\n";
+        let add = "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n";
+        let main = "import type { QueueClient } from \"@acme/queue\";\n\
+                    class LocalQueueClient implements QueueClient {\n  constructor(readonly name: string) {}\n  \
+                    add(job: string, data: object, options: object): void {}\n}\n\
+                    export function main() {\n  const q = new LocalQueueClient(\"digest\");\n  q.add(\"x\", {}, { repeat: 1 });\n}\n";
+        let package = "{ \"name\": \"@acme/queue\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(job: string, data: object, options: object): void;\n}\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", index)];
+        assert!(schedules(&files, &format!("{any}{add}")).is_empty());
+        let catalog = format!("{add}{any}");
+        assert_eq!(schedules(&files, &catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&files, &catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+        // On a value the function was handed, a `module = "*"` sink with no options argument first decides too.
+        let wild = "[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\n";
+        let wild_repeat = format!("{wild}repeat_arg = 2\n");
+        let handed = "export function main(context: { dispatch(q: string, job: object, o: object): void }) {\n  \
+                      context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
+        assert!(schedules(&[("main.ts", handed)], &format!("{wild}{wild_repeat}")).is_empty());
+        assert_eq!(schedules(&[("main.ts", handed)], &format!("{wild_repeat}{wild}")), ["digest schedule | main.ts:digest:schedule"]);
+    }
+
+    /// A parameter hides an imported function of its name: `options()` there is not the helper
+    /// whose object repeats, as the walk calls it.
+    #[test]
+    fn a_parameter_hides_an_imported_repeat_helper() {
+        let opts = "export function options() {\n  return { repeat: { every: 1 } };\n}\n";
+        let main = |params: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ options }} from \"./opts\";\n\
+                 export function main({params}) {{\n  const q = new Queue(\"mail\");\n  q.add(\"x\", {{}}, options());\n}}\n"
+            )
+        };
+        let hidden = main("options: () => object");
+        assert!(schedules(&[("main.ts", &hidden), ("opts.ts", opts)], "").is_empty(), "{hidden}");
+        let free = main("");
+        assert_eq!(schedules(&[("main.ts", &free), ("opts.ts", opts)], ""), ["mail schedule | main.ts:mail:schedule"]);
     }
 
     /// A parameter or local hides an imported class of its name, and a namespace import's root:

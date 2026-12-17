@@ -6,15 +6,16 @@
 
 use crate::catalog::Catalog;
 use crate::flow::call_key_in;
-use crate::suggest::def_span;
-use crate::workspace::{File, Workspace};
+use crate::suggest::{Opens, def_span};
+use crate::workspace::{File, FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionBody, ArrowFunctionExpression, BindingPattern, CallExpression, Expression, FormalParameters, FunctionBody, JSXAttribute,
-    JSXAttributeName, JSXAttributeValue, ObjectPropertyKind, Statement, TSTypeAnnotation, VariableDeclarator,
+    ArrowFunctionBody, ArrowFunctionExpression, BindingPattern, BlockStatement, CallExpression, CatchClause, Expression, ForInStatement,
+    ForOfStatement, ForStatement, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName, JSXAttributeValue, ObjectPropertyKind,
+    Statement, SwitchStatement, TSTypeAnnotation, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -203,6 +204,7 @@ impl Places {
             names,
             shadowed: Vec::new(),
             params: Vec::new(),
+            scopes: Vec::new(),
             nested: 0,
             other_args: Vec::new(),
             out: Self::default(),
@@ -239,6 +241,9 @@ struct Visitor<'t, 'n, 'a> {
     shadowed: Vec<(String, Option<String>)>,
     /// The parameters last read, for the function body that follows them.
     params: Vec<(String, Option<String>)>,
+    /// What each indexed function around binds where the visit is, innermost last, as discovery
+    /// reads it: a name it binds to data is that data to the walk, whatever the file makes.
+    scopes: Vec<crate::suggest::Scopes>,
     /// How many functions made by name, and not indexed, are around: `function later() {…}` in `main`.
     nested: usize,
     /// The spans of the call entry points' arguments around other than their handlers: the walk
@@ -292,6 +297,33 @@ impl Visitor<'_, '_, '_> {
     /// Whether `at` is inside an argument of a call entry point other than its handler.
     fn in_other_arg(&self, at: u32) -> bool {
         self.other_args.iter().any(|(a, b)| *a <= at && at < *b)
+    }
+
+    /// Reads an indexed function with what it binds: the one that is `arrow` or has `body`.
+    fn indexed(&mut self, arrow: Option<Span>, body: Option<Span>, read: impl FnOnce(&mut Self)) {
+        let ws = self.names.ws;
+        let def = ws.files.at(self.names.file).fns.values().find(|d| match d {
+            FnDef::Arrow(a) => Some(a.span) == arrow,
+            FnDef::Func(f) => f.body.as_ref().map(|b| b.span) == body && body.is_some(),
+        });
+        let Some(def) = def else {
+            read(self);
+            return;
+        };
+        self.scopes.push(crate::suggest::Scopes::of(ws, self.names.file, def));
+        read(self);
+        self.scopes.pop();
+    }
+
+    /// Reads what a block binds in.
+    fn block(&mut self, block: &Opens<'_, '_>, read: impl FnOnce(&mut Self)) {
+        let imports = &self.names.ws.files.at(self.names.file).imports;
+        let depth = self.shadowed.len();
+        let was = self.scopes.last_mut().map(|s| s.enter(block.names(imports), depth));
+        read(self);
+        if let (Some(was), Some(s)) = (was, self.scopes.last_mut()) {
+            s.leave(was);
+        }
     }
 
     fn line(&self, at: u32) -> usize {
@@ -392,7 +424,31 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
 
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
         self.made(it.span.start, None);
-        walk::walk_arrow_function_expression(self, it);
+        self.indexed(Some(it.span), None, |v| walk::walk_arrow_function_expression(v, it));
+    }
+
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        self.block(&Opens::Block(it), |v| walk::walk_block_statement(v, it));
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        self.block(&Opens::For(it), |v| walk::walk_for_statement(v, it));
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.block(&Opens::ForIn(it), |v| walk::walk_for_in_statement(v, it));
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.block(&Opens::ForOf(it), |v| walk::walk_for_of_statement(v, it));
+    }
+
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        self.block(&Opens::Catch(it), |v| walk::walk_catch_clause(v, it));
+    }
+
+    fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
+        self.block(&Opens::Switch(it), |v| walk::walk_switch_statement(v, it));
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
@@ -427,7 +483,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         let was = self.shadowed.len();
         self.shadowed.append(&mut self.params);
-        walk::walk_function_body(self, it);
+        self.indexed(None, Some(it.span), |v| walk::walk_function_body(v, it));
         self.shadowed.truncate(was);
     }
 
@@ -462,6 +518,8 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             let handed = match c.expression.as_expression().map(Expression::without_parentheses) {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
                 Some(Expression::Identifier(id)) if self.shadowed.iter().any(|(s, _)| s == id.name.as_str()) => None,
+                // A name the component binds to data (`const save = props.onSave`) is that data.
+                Some(Expression::Identifier(id)) if self.scopes.last().and_then(|s| s.local_fn(id.name.as_str())) == Some(false) => None,
                 Some(Expression::Identifier(id)) => Some(Some(id.name.to_string())),
                 // `handlers.remove` is named `remove`, as the walk names it; read from a parameter
                 // (`actions.remove` of a prop), it is the renderer's, as discovery reads it.
@@ -957,6 +1015,27 @@ mod tests {
         assert!(h.problem.is_some(), "{h:?}");
         let own = text.replace("actions.remove", "handlers.remove");
         let h = health_of(&[("Row.tsx", &own)], "Row.tsx#Row", "Row.tsx:remove", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+    }
+
+    /// A DOM event handed a name the component binds to data, in its body or a block, is that
+    /// data to the walk, whatever the file makes under the name: discovery skips it, so it is broken.
+    #[test]
+    fn a_dom_event_site_on_a_local_bound_to_data_is_broken() {
+        let text = "function save() {}\nexport function Row(props) {\n  const save = props.onSave;\n  \
+                    return <button onClick={save} />;\n}\n";
+        let h = health_of(&[("Row.tsx", text)], "Row.tsx#Row", "Row.tsx:save", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+        let block = "function save() {}\nexport function Row(props) {\n  {\n    const save = props.onSave;\n    \
+                     return <button onClick={save} />;\n  }\n}\n";
+        let h = health_of(&[("Row.tsx", block)], "Row.tsx#Row", "Row.tsx:save", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+        // Bound to a function there, or not bound at all, it still finds the file's.
+        let made = text.replace("props.onSave", "() => 1");
+        let h = health_of(&[("Row.tsx", &made)], "Row.tsx#Row", "Row.tsx:save", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+        let free = text.replace("const save = props.onSave;", "");
+        let h = health_of(&[("Row.tsx", &free)], "Row.tsx#Row", "Row.tsx:save", Some("Click"));
         assert_eq!(h.problem, None, "{h:?}");
     }
 

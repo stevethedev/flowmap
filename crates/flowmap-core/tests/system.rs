@@ -440,6 +440,39 @@ fn a_seam_method_an_interface_inherits_types_its_result() {
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
 
+/// A seam's interface exported under another name is found where it is declared: its
+/// `createQueue` types the client, and the repeatable add is a schedule (Rule 1.20, 6.18).
+#[test]
+fn a_seam_exported_under_another_name_types_its_result() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let types = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface Provider {\n  createQueue(name: string): QueueClient\n}\n";
+    let index = "export type { QueueClient, Provider as QueueProvider } from './types'\n";
+    let main = "import type { QueueProvider } from '@acme/q'\n\
+                export async function main(provider: QueueProvider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files =
+        [("packages/q/package.json", package), ("packages/q/src/types.ts", types), ("packages/q/src/index.ts", index), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
+/// A parameter typed by a seam's interface hides an import of its name: its `createQueue` still
+/// types the client, and the repeatable add is a schedule (Rule 1.20, 6.18).
+#[test]
+fn a_seam_on_a_parameter_hiding_an_import_types_its_result() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface QueueProvider {\n  createQueue(name: string): QueueClient\n}\n";
+    let main = "import type { QueueProvider } from '@acme/q'\nimport { provider } from './other'\n\
+                export async function main(provider: QueueProvider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files = [
+        ("packages/q/package.json", package),
+        ("packages/q/src/index.ts", index),
+        ("other.ts", "export const provider = {}\n"),
+        ("main.ts", main),
+    ];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
 /// A type imported under another name is named by its export, as the package declares it: the
 /// seam still types the client, and its repeatable add is a schedule (Rule 1.20, 6.18).
 #[test]
