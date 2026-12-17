@@ -1010,33 +1010,38 @@ pub(crate) fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, Str
         .collect()
 }
 
-/// The names a block's own declarations bind (`let`, `const`, classes, functions), with a
-/// written type when there is one (`const jobs: Jobs`).
-fn lexical(stmts: &[Statement<'_>]) -> Vec<(String, Option<String>)> {
+/// A name a block binds, its written type when there is one (`const jobs: Jobs`), and whether
+/// it is made a function there (`is_fn`).
+type Scoped = (String, Option<String>, bool);
+
+/// The names a block's own declarations bind (`let`, `const`, classes, functions).
+fn lexical(imports: &HashMap<String, workspace::Import>, stmts: &[Statement<'_>]) -> Vec<Scoped> {
     stmts
         .iter()
         .flat_map(|st| match st {
-            Statement::VariableDeclaration(d) => block_declared(d),
-            Statement::ClassDeclaration(c) => c.id.iter().map(|id| (id.name.to_string(), None)).collect(),
-            Statement::FunctionDeclaration(f) => f.id.iter().map(|id| (id.name.to_string(), None)).collect(),
+            Statement::VariableDeclaration(d) => block_declared(imports, d),
+            Statement::ClassDeclaration(c) => c.id.iter().map(|id| (id.name.to_string(), None, false)).collect(),
+            Statement::FunctionDeclaration(f) => f.id.iter().map(|id| (id.name.to_string(), None, true)).collect(),
             _ => Vec::new(),
         })
         .collect()
 }
 
 /// What a `let` or `const` binds, for the block it is in; nothing for a `var`, the function's.
-fn block_declared(d: &VariableDeclaration<'_>) -> Vec<(String, Option<String>)> {
+fn block_declared(imports: &HashMap<String, workspace::Import>, d: &VariableDeclaration<'_>) -> Vec<Scoped> {
     if d.kind == VariableDeclarationKind::Var {
         return Vec::new();
     }
     d.declarations
         .iter()
         .flat_map(|v| {
-            let t = match &v.id {
-                BindingPattern::BindingIdentifier(_) => workspace::type_name(v.type_annotation.as_deref()),
-                _ => None,
+            let (t, made) = match &v.id {
+                BindingPattern::BindingIdentifier(_) => {
+                    (workspace::type_name(v.type_annotation.as_deref()), v.init.as_ref().is_some_and(|i| is_fn(imports, i)))
+                }
+                _ => (None, false),
             };
-            v.id.get_binding_identifiers().into_iter().map(move |id| (id.name.to_string(), t.clone()))
+            v.id.get_binding_identifiers().into_iter().map(move |id| (id.name.to_string(), t.clone(), made))
         })
         .collect()
 }
@@ -1251,10 +1256,11 @@ struct Entries<'f, 'a> {
     types: &'f BTreeMap<String, String>,
     /// How many of `shadowed` are the registering function's own parameters.
     own: usize,
-    /// The names the blocks around the call bind, with their written types: like `locals`, in
-    /// that block only (`{ const cron = … }`). Each keeps how many of `shadowed` there were where its
-    /// block began: a parameter of the same name past those is deeper, and hides it.
-    scoped: Vec<(String, Option<String>, usize)>,
+    /// The names the blocks around the call bind, with their written types and whether each is
+    /// made a function: like `locals`, in that block only (`{ const cron = … }`). Each keeps how many
+    /// of `shadowed` there were where its block began: a parameter of the same name past those is
+    /// deeper, and hides it.
+    scoped: Vec<(String, Option<String>, bool, usize)>,
     /// Parameter names of the functions around the call, and the names those inside the
     /// registering function bind, which hide a function or an import of that name.
     shadowed: Vec<String>,
@@ -1359,11 +1365,20 @@ impl<'a> Entries<'_, 'a> {
         self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
     }
 
+    /// For a name the registering function binds where the visit is, whether it makes it a
+    /// function: the nearest block's binding decides (`{ const job = null }`), else its body's.
+    fn local_fn(&self, name: &str) -> Option<bool> {
+        if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
+            return Some(*made);
+        }
+        self.locals.contains(name).then(|| self.local_fns.contains(name))
+    }
+
     /// Visits what a block binds `names` in.
-    fn scope(&mut self, names: Vec<(String, Option<String>)>, visit: impl FnOnce(&mut Self)) {
+    fn scope(&mut self, names: Vec<Scoped>, visit: impl FnOnce(&mut Self)) {
         let was = self.scoped.len();
         let depth = self.shadowed.len();
-        self.scoped.extend(names.into_iter().map(|(n, t)| (n, t, depth)));
+        self.scoped.extend(names.into_iter().map(|(n, t, f)| (n, t, f, depth)));
         visit(self);
         self.scoped.truncate(was);
     }
@@ -1378,7 +1393,7 @@ impl<'a> Entries<'_, 'a> {
         let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.local(root);
         // A block's or a nested function's name of the root hides the registering function's type for it.
         let type_of = |root: &str| -> Option<String> {
-            if let Some((_, t, depth)) = self.scoped.iter().rev().find(|(n, ..)| n == root)
+            if let Some((_, t, _, depth)) = self.scoped.iter().rev().find(|(n, ..)| n == root)
                 && !self.shadowed.get(*depth..).unwrap_or_default().iter().any(|s| s == root)
             {
                 return t.clone();
@@ -1404,7 +1419,7 @@ impl<'a> Entries<'_, 'a> {
                 _ => None,
             };
             let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
-                && (self.local_fns.contains(id.name.as_str()) || (self.made.contains(id.name.as_str()) && !self.local(id.name.as_str()))));
+                && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.contains(id.name.as_str())));
             let inline = function_start(h);
             (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
         }) else {
@@ -1458,6 +1473,12 @@ impl<'a> Entries<'_, 'a> {
             // Read from a parameter (a prop, `actions.remove`, or a nested function's): the caller's
             // function, which the walk does not run.
             if callee_path(e).is_some_and(|(root, _)| self.shadowed.contains(&root)) {
+                continue;
+            }
+            // A local it binds and does not make a function (`const remove = actions.remove`): data to the walk.
+            if let Expression::Identifier(id) = e.without_parentheses()
+                && self.local_fn(id.name.as_str()) == Some(false)
+            {
                 continue;
             }
             let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
@@ -1532,12 +1553,12 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     // A block's names, a loop head's and a `catch`'s hide the file's own inside it only.
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
-        self.scope(lexical(&it.body), |e| walk::walk_block_statement(e, it));
+        self.scope(lexical(&self.file.imports, &it.body), |e| walk::walk_block_statement(e, it));
     }
 
     fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
         let names = match &it.init {
-            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(d),
+            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(&self.file.imports, d),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_statement(e, it));
@@ -1545,7 +1566,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
         let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(d),
+            ForStatementLeft::VariableDeclaration(d) => block_declared(&self.file.imports, d),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_in_statement(e, it));
@@ -1553,19 +1574,20 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
         let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(d),
+            ForStatementLeft::VariableDeclaration(d) => block_declared(&self.file.imports, d),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_of_statement(e, it));
     }
 
     fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
-        let names = it.param.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| (id.name.to_string(), None)).collect();
+        let names =
+            it.param.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| (id.name.to_string(), None, false)).collect();
         self.scope(names, |e| walk::walk_catch_clause(e, it));
     }
 
     fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
-        let names = it.cases.iter().flat_map(|c| lexical(&c.consequent)).collect();
+        let names = it.cases.iter().flat_map(|c| lexical(&self.file.imports, &c.consequent)).collect();
         self.scope(names, |e| walk::walk_switch_statement(e, it));
     }
 

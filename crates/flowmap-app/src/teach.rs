@@ -212,6 +212,13 @@ pub(crate) fn uses(rows: Vec<CatalogRow>, facts: &[Facts]) -> Vec<CatalogUse> {
         .collect()
 }
 
+/// The panel's list of `rows` with their use across `facts`. It is complete only when every use case
+/// ran over code that all parsed (`walked`) and the settings on disk read: while they do not, the facts
+/// were worked out with the catalog kept from before, and an entry the disk holds may show 0 uses.
+pub(crate) fn listed(rows: Vec<CatalogRow>, facts: &[Facts], walked: bool, settings_failed: bool) -> CatalogList {
+    CatalogList { entries: uses(rows, facts), complete: walked && !settings_failed }
+}
+
 /// `site` (`file:line` within `source`) relative to the project, so use cases reading
 /// different folders do not mix their files up, and two reading one file agree on it.
 fn project_site(source: &str, site: &str) -> String {
@@ -599,6 +606,18 @@ mod tests {
         assert_eq!(calls(&facts(("packages/a/src", "x.ts:1"), ("packages/b/src", "x.ts:1"))), [Some(2)]);
         // One file read from the project root and from its own folder is one call.
         assert_eq!(calls(&facts((".", "src/x.ts:1"), ("src", "x.ts:1"))), [Some(1)]);
+    }
+
+    #[test]
+    fn the_list_is_incomplete_while_the_settings_on_disk_did_not_read() {
+        let facts = [Facts { id: "a".into(), source: ".".into(), unknown: Vec::new(), hits: Vec::new() }];
+        let rows = || vec![row("sink", "OpenAI.send", false)];
+        assert!(listed(rows(), &facts, true, false).complete);
+        // The facts were worked out with the settings kept from before: a count of 0 proves nothing.
+        let kept = listed(rows(), &facts, true, true);
+        assert!(!kept.complete);
+        assert_eq!(kept.entries.iter().map(|u| u.calls).collect::<Vec<_>>(), [Some(0)]);
+        assert!(!listed(rows(), &facts, false, false).complete);
     }
 
     #[test]

@@ -233,8 +233,13 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
 #[tauri::command]
 pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
-    // The project's own entry points find its own registrations.
-    let catalog = lock(&state.project).as_ref().map_or_else(flowmap_core::catalog::Catalog::builtin, |p| p.catalog.clone());
+    // The project's own entry points find its own registrations, read from the folder when no
+    // project is open yet (a catalog before any use case, `project::catalog_of`).
+    let held = lock(&state.project).as_ref().map(|p| p.catalog.clone());
+    let catalog = match held {
+        Some(c) => c,
+        None => project::catalog_of(&root).map_err(|e| e.to_string())?,
+    };
     let found = tauri::async_runtime::spawn_blocking(move || flowmap_core::suggest::suggest_with(&root, &catalog))
         .await
         .map_err(|e| e.to_string())?
@@ -318,28 +323,37 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
     let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
     drop(guard);
     if was_shown && o.last_case.is_none() {
-        // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing
-        // of it. Under the root lock, which `reanalyze` holds while it checks and stores.
-        // Another use case opening is left be: its own generation already superseded any
-        // re-analysis of the removed one, and it is what the webview waits for.
-        let root = lock(&state.root);
-        {
-            let mut analyzing = lock(&state.analyzing);
-            let removed = match *took {
-                Took::Removed(id) => Some(id),
-                Took::Started(_) | Took::Repointed(_) | Took::Renamed(..) => None,
-            };
-            if analyzing.as_ref().is_none_or(|(_, case)| Some(case.as_str()) == removed) {
-                state.generation.fetch_add(1, Ordering::SeqCst);
-                *analyzing = None;
-            }
-        }
-        *lock(&state.analysis) = None;
-        drop(root);
+        // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing of it.
+        let removed = match *took {
+            Took::Removed(id) => Some(id),
+            Took::Started(_) | Took::Repointed(_) | Took::Renamed(..) => None,
+        };
+        forget_removed(state, removed);
     }
     // The system view, the per-key reach and the earlier commit were made with the old use cases.
     forget_derived(state);
     Ok(o)
+}
+
+/// Forgets the analysis of a use case no longer shown, under the root lock, which `reanalyze`
+/// holds while it checks and stores. Another use case opening is left be: its own generation
+/// already superseded any re-analysis of the removed one, and it is what the webview waits for.
+/// One that finished opening since (`analyze` stores its analysis and case under `analyzing`,
+/// held here too) is on screen now, and its analysis stays.
+fn forget_removed(state: &App, removed: Option<&str>) {
+    let root = lock(&state.root);
+    let mut analyzing = lock(&state.analyzing);
+    // Released before `analysis` is locked: `export` holds that one and then locks the case.
+    let shown = lock(&state.case).is_some();
+    if !shown {
+        if analyzing.as_ref().is_none_or(|(_, case)| Some(case.as_str()) == removed) {
+            state.generation.fetch_add(1, Ordering::SeqCst);
+            *analyzing = None;
+        }
+        *lock(&state.analysis) = None;
+    }
+    drop(analyzing);
+    drop(root);
 }
 
 /// The use case that would start at a function's box or at a function an unknown call is
@@ -570,7 +584,11 @@ pub(crate) fn decline_key_site(state: State<'_, App>, case: String) -> Res<()> {
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
 fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
-    let catalog = lock(&state.project).as_ref().map_or_else(flowmap_core::catalog::Catalog::builtin, |p| p.catalog.clone());
+    let held = lock(&state.project).as_ref().map(|p| p.catalog.clone());
+    let catalog = match held {
+        Some(c) => c,
+        None => project::catalog_of(&root).map_err(|e| e.to_string())?,
+    };
     let name = root.file_name().map_or_else(|| "project".to_owned(), |n| n.to_string_lossy().into_owned());
     Ok(Job {
         src: root,
@@ -801,7 +819,8 @@ async fn across(state: &App) -> Res<(Arc<Across>, u64)> {
 
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
 /// Flowmap's own, each with the calls and use cases it was applied in across every use case.
-/// `complete` is false when a use case did not run or read a file that does not parse, so a count of 0 does not prove an entry stale.
+/// `complete` is false when a use case did not run or read a file that does not parse, or the settings on disk did not
+/// read, so a count of 0 does not prove an entry stale.
 #[tauri::command]
 pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -813,7 +832,7 @@ pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
         rows = project::catalog_rows(&root).map_err(|e| e.to_string())?;
     }
     rows.extend(project::builtin_rows());
-    Ok(CatalogList { entries: teach::uses(rows, &a.facts), complete: a.complete })
+    Ok(teach::listed(rows, &a.facts, a.complete, state.settings_failed.load(Ordering::SeqCst)))
 }
 
 /// Removes the project's entry `kind` number `index`, if it still reads as `expect` (its row's text), then
@@ -1155,6 +1174,22 @@ mod tests {
         assert_eq!(state.generation.load(Ordering::SeqCst), opening);
         assert_eq!(*lock(&state.analyzing), Some((opening, "a".into())));
         drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_opened_before_the_cleanup_keeps_its_analysis() {
+        // "a" was removed and "b" finished opening before the cleanup ran: "b" stays analyzed.
+        let state = App::default();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1 });
+        *lock(&state.case) = Some("b".into());
+        let generation = state.generation.load(Ordering::SeqCst);
+        forget_removed(&state, Some("a"));
+        assert!(lock(&state.analysis).is_some());
+        assert_eq!(state.generation.load(Ordering::SeqCst), generation);
     }
 
     #[test]

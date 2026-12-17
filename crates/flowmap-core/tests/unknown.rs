@@ -515,3 +515,18 @@ fn new_of_a_member_of_an_unresolved_relative_import_gives_no_type() {
     assert!(rows.is_empty(), "{rows:?}");
     assert!(asked.is_empty(), "{asked:?}");
 }
+
+#[test]
+fn an_unknown_call_is_named_by_its_receiver_before_the_arguments_run() {
+    // `client.request((client = new B()))`: the receiver is read first, so this is A's call.
+    let files = [(
+        "src/main.ts",
+        "import { A } from \"a-sdk\";\nimport { B } from \"b-sdk\";\n\n\
+         export function run() {\n  let client: A | B = new A();\n  return client.request((client = new B()));\n}\n",
+    )];
+    let rows = unknown_with("receiver-first", &files, "");
+    assert_eq!(rows, ["a-sdk A.request"]);
+    // A dismissal of B's `request` does not hide it.
+    let rows = unknown_with("receiver-first-ignored", &files, "[[ignore]]\nmodule = \"b-sdk\"\nfunction = \"B.request\"\n");
+    assert_eq!(rows, ["a-sdk A.request"]);
+}
