@@ -815,10 +815,12 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                 if !self.is_bound(id.name.as_str()) {
                     return None;
                 }
+                let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
                 self.sinks.iter().find_map(|s| {
-                    let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
-                    let fits =
-                        s.module == "*" && s.class.is_empty() && s.method == method && arg(s.repeat_arg).is_some_and(|e| self.repeats(e));
+                    let fits = s.module == "*"
+                        && s.class.is_empty()
+                        && names(s.method, method)
+                        && arg(s.repeat_arg).is_some_and(|e| self.repeats(e));
                     fits.then(|| arg(s.target_arg?).and_then(|e| self.queue_of(e))).flatten()
                 })
             });
@@ -1866,6 +1868,9 @@ mod tests {
         let main = "export function main(context: { dispatch(q: string, job: object, o: object): void }) {\n  \
                     context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
         assert_eq!(schedules(&[("main.ts", main)], catalog), ["digest schedule | main.ts:digest:schedule"]);
+        // Its method matches with `*` as the catalog's lookup does.
+        let any = catalog.replace("\"dispatch\"", "\"*\"");
+        assert_eq!(schedules(&[("main.ts", main)], &any), ["digest schedule | main.ts:digest:schedule"]);
         let (problem, to) = schedule_runs(&[("main.ts", main)], catalog, "main.ts#main", "main.ts:digest:schedule");
         assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
         // A global's or an import's dispatch is no value the code was handed.
