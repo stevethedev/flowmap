@@ -559,9 +559,10 @@ struct Run<'w, 'a> {
     /// cases: walked as an entry they may run another branch, so a key there may find another
     /// function (Rule 6.16).
     decided: HashSet<String>,
-    /// What those decisions skipped, by file: a function made there, walked as an entry, may be
-    /// the first on a line that the function this walk made there shares (Rule 6.16).
-    pruned: Vec<(usize, Span)>,
+    /// What those decisions skipped (file, start, end), once each however often the walk passes:
+    /// a function made there, walked as an entry, may be the first on a line that the function
+    /// this walk made there shares (Rule 6.16).
+    pruned: BTreeSet<(usize, u32, u32)>,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
@@ -807,7 +808,7 @@ fn setup<'w, 'a>(
         deferred: None,
         deferred_closures: HashSet::new(),
         decided: HashSet::new(),
-        pruned: Vec::new(),
+        pruned: BTreeSet::new(),
         entry_actor: entry.actor.clone(),
         entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
@@ -2056,7 +2057,7 @@ impl<'a> Run<'_, 'a> {
     fn mark_decided(&mut self, frame: &Frame, skipped: Span) {
         if self.stack.first() != Some(&frame.box_id) {
             self.decided.insert(frame.box_id.clone());
-            self.pruned.push((frame.file, skipped));
+            self.pruned.insert((frame.file, skipped.start, skipped.end));
         }
     }
 
@@ -3224,7 +3225,7 @@ impl<'a> Run<'_, 'a> {
         self.decided.contains(&cl.box_id)
             && self
                 .line_bounds(cl.file, cl.def.span_start())
-                .is_some_and(|(from, to)| self.pruned.iter().any(|(file, span)| *file == cl.file && span.start <= to && from <= span.end))
+                .is_some_and(|(from, to)| self.pruned.range((cl.file, 0, 0)..=(cl.file, to, u32::MAX)).any(|&(_, _, end)| from <= end))
     }
 
     /// The start and end of the line holding byte `start` of `file`.
