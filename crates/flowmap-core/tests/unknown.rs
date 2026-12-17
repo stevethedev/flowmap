@@ -137,6 +137,24 @@ fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
 
 /// As `unknown_in`, with `catalog` (TOML) beside the built-in catalog.
 fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
+    walk_with(name, files, catalog).0
+}
+
+/// The unknown calls, and the actors asked (`actor function`), of `run` in `main.ts`.
+fn walk_with(name: &str, files: &[(&str, &str)], catalog: &str) -> (Vec<String>, Vec<String>) {
+    let model = model_with(name, files, catalog);
+    let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
+    let asked =
+        model.touches().iter().filter(|t| !t.from_actor).map(|t| format!("{} {}", t.actor, t.function.as_deref().unwrap_or(""))).collect();
+    (rows, asked)
+}
+
+/// The catalog entries the same run applies, as `kind module function | site`.
+fn hits_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
+    model_with(name, files, catalog).catalog_hits().iter().map(|h| format!("{} {} {} | {}", h.kind, h.module, h.function, h.site)).collect()
+}
+
+fn model_with(name: &str, files: &[(&str, &str)], catalog: &str) -> flowmap_core::flow::Model {
     let root = std::env::temp_dir().join(format!("flowmap-unknown-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     for (path, text) in files {
@@ -149,9 +167,8 @@ fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String
     let entry = Entry::load(&entry_file).unwrap();
     let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
     let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
-    let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
     drop(std::fs::remove_dir_all(&root));
-    rows
+    model
 }
 
 #[test]
@@ -194,6 +211,19 @@ fn a_call_is_known_only_by_the_first_entry_point_it_matches() {
 }
 
 #[test]
+fn a_named_node_schedule_job_is_known_by_its_later_handler() {
+    // `scheduleJob(name, spec, fn)`: the built-in lists arguments 1 and 2, and 2 is the job.
+    let rows = unknown_in(
+        "named-schedule",
+        &[(
+            "src/main.ts",
+            "import schedule from \"node-schedule\";\n\nexport function run() {\n  schedule.scheduleJob(\"digest\", \"0 9 * * *\", () => {});\n}\n",
+        )],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
 fn a_spread_before_an_entry_points_handler_leaves_the_call_listed() {
     // Which argument is node-cron's job is not known past `...when`.
     let rows = unknown_in(
@@ -229,4 +259,78 @@ fn a_tag_a_callback_entry_covers_runs_its_functions_and_is_not_listed() {
         "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
     );
     assert_eq!(rows, ["lodash-es kebabCase"]);
+}
+
+#[test]
+fn a_tag_a_fluent_entry_covers_is_recorded_by_the_entry_s_own_key() {
+    let hits = hits_with(
+        "fluent-tag-hit",
+        &[("src/main.ts", "import { db } from \"db-sdk\";\n\nexport function run(id: string) {\n  return db.sql`SELECT ${id}`;\n}\n")],
+        "[[fluent]]\nmodule = \"db-sdk\"\nfunction = \"db.*\"\n",
+    );
+    assert_eq!(hits, ["fluent db-sdk db.* | main.ts:4"]);
+}
+
+#[test]
+fn a_tag_a_callback_entry_covers_is_recorded() {
+    let hits = hits_with(
+        "callback-tag-hit",
+        &[(
+            "src/main.ts",
+            "import styled from \"styled-lite\";\n\nexport function run() {\n  return styled.div`color: ${(p: { c: string }) => p.c}`;\n}\n",
+        )],
+        "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
+    );
+    assert_eq!(hits, ["callback styled-lite div | main.ts:4"]);
+}
+
+#[test]
+fn a_method_an_exchange_entry_covers_by_type_asks_its_actor() {
+    // The receiver is a value made by `new`, so the call has no boundary name, only a type (Rule 6.12).
+    let (rows, asked) = walk_with(
+        "typed-exchange",
+        &[(
+            "src/main.ts",
+            "import { Store } from \"store-sdk\";\n\nexport async function run(p: string) {\n  return new Store().get(p);\n}\n",
+        )],
+        "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.get\"\nactor = \"Store\"\n",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.get"]);
+}
+
+#[test]
+fn a_method_a_callback_entry_covers_by_type_runs_its_function_and_is_not_listed() {
+    let rows = unknown_with(
+        "typed-callback",
+        &[(
+            "src/main.ts",
+            "import { Pool } from \"pool-sdk\";\nimport { kebabCase } from \"lodash-es\";\n\n\
+             export function run(s: string) {\n  return new Pool().run(() => kebabCase(s));\n}\n",
+        )],
+        "[[callback]]\nmodule = \"pool-sdk\"\nfunction = \"Pool.run\"\n",
+    );
+    assert_eq!(rows, ["lodash-es kebabCase"]);
+}
+
+#[test]
+fn entries_that_cover_a_call_by_its_receivers_type_are_recorded() {
+    let exchange = hits_with(
+        "typed-exchange-hit",
+        &[(
+            "src/main.ts",
+            "import { Store } from \"store-sdk\";\n\nexport async function run(p: string) {\n  return new Store().get(p);\n}\n",
+        )],
+        "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.*\"\nactor = \"Store\"\n",
+    );
+    assert_eq!(exchange, ["exchange store-sdk Store.* | main.ts:4"]);
+    let callback = hits_with(
+        "typed-callback-hit",
+        &[(
+            "src/main.ts",
+            "import { Pool } from \"pool-sdk\";\n\nexport function run(s: string) {\n  return new Pool().run(() => s);\n}\n",
+        )],
+        "[[callback]]\nmodule = \"pool-sdk\"\nfunction = \"Pool.run\"\n",
+    );
+    assert_eq!(callback, ["callback pool-sdk Pool.run | main.ts:4"]);
 }

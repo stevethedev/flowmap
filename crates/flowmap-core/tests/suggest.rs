@@ -86,12 +86,21 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // Kept under a name at the top level: still found.
             "schedule-10 | schedule */10 * * * * | jobs/digest.ts#pollInbox | Scheduler | - | -",
             "register-job-local-run | registerJob local-run | jobs/digest.ts#startLocal | Queue | - | jobs/digest.ts:local-run",
+            // node-schedule's named form: the first listed argument that is a function (`handler = [1, 2]`).
+            "schedule-job-digest | scheduleJob digest | jobs/named-schedule.ts#startNamed | Scheduler | - | jobs/named-schedule.ts:digest",
+            // A `useCallback` that is not React's is any call: what it is handed may run.
+            "schedule-0-8 | schedule 0 8 * * * | jobs/namespaced-callback.ts#startWithHooks | Scheduler | - | jobs/namespaced-callback.ts:17",
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
+            // A nested function's parameter or local hides the import only inside it.
+            "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
+            // A parameter's written type names the module (`jobs: Jobs`).
+            "register-after-typed-param | registerAfter typed-param | jobs/typed-param.ts#startTyped | Queue | - | jobs/typed-param.ts:typed-param",
             // Not found: a parameter named as an import (jobs/shadowed.ts), a spread before the
             // handler (jobs/spread.ts), registrations in functions the factory only makes
-            // (jobs/factory.ts), and locals hiding a module function (digest.ts, startShadowed and
-            // startData). Found: a field's written type (`this.jobs: Jobs`).
+            // (jobs/factory.ts, `useCallback` too, and `React.useCallback` in jobs/namespaced-callback.ts),
+            // and locals hiding a module function (digest.ts, startShadowed and startData). Found: a
+            // field's written type (`this.jobs: Jobs`).
             "register-after-typed | registerAfter typed | jobs/worker.ts#Worker.start | Queue | - | jobs/worker.ts:typed",
             // An anonymous `export default function`.
             "default-ping-ts | default /ping.ts | pages/api/ping.ts#default | Client | - | -",
@@ -139,6 +148,12 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // A typed field's registration runs argument 2, as the walk reads it.
     let typed = &traces["register-after-typed"];
     assert!(typed.contains("jobs/worker.ts#digest") && !typed.contains("jobs/worker.ts#before"), "{typed}");
+    let typed = &traces["register-after-typed-param"];
+    assert!(typed.contains("jobs/typed-param.ts#digest") && !typed.contains("jobs/typed-param.ts#before"), "{typed}");
+    let named = &traces["schedule-job-digest"];
+    assert!(named.contains("/named"), "{named}");
+    let hooks = &traces["schedule-0-8"];
+    assert!(hooks.contains("/hooks"), "{hooks}");
 }
 
 #[test]
@@ -203,4 +218,18 @@ fn a_line_sites_handler_is_the_named_argument_even_through_a_nested_call() {
     let trace = m.trace_at(Level::Function).to_string();
     // The function handed to `wrap` is inside another argument of the registration: not the job.
     assert!(trace.contains("jobs.ts#digest") && !trace.contains("jobs.ts#before"), "{trace}");
+}
+
+#[test]
+fn a_line_site_on_a_call_whose_entry_point_argument_is_no_function_runs_the_function_handed() {
+    // `*.query` (handler 0) matches `db.query`, but argument 0 is `sql`: the call registers
+    // nothing, so the site names the function on its line, as before entry points (Rule 6.10).
+    let root = PathBuf::from("/project/src");
+    let text = "export function start(db: { query(sql: string, done: () => void): void }, sql: string): void {\n\
+                \x20 db.query(sql, () => {\n    void fetch('/done')\n  })\n}\n";
+    let sources = flowmap_core::Sources::from_files(&root, vec![("db.ts".into(), text.into())]);
+    let entry = flowmap_core::Entry { entry: "db.ts#start".into(), actor: "Client".into(), event: None, site: Some("db.ts:2".into()) };
+    let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    assert!(trace.contains("/done"), "{trace}");
 }
