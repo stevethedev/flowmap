@@ -154,7 +154,7 @@ describe("useTrying", () => {
     });
     let release: (v: null) => void = () => {};
     vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
-    let pending: Promise<void> = Promise.resolve();
+    let pending: Promise<boolean> = Promise.resolve(true);
     act(() => {
       pending = hook.result.current.back();
     });
@@ -210,7 +210,7 @@ describe("useTrying", () => {
     });
     let release: (v: null) => void = () => {};
     vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
-    let pending: Promise<void> = Promise.resolve();
+    let pending: Promise<boolean> = Promise.resolve(true);
     let started: Promise<string | null> = Promise.resolve(null);
     act(() => {
       pending = hook.result.current.back();
@@ -236,7 +236,7 @@ describe("useTrying", () => {
     });
     let release: (v: null) => void = () => {};
     vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
-    let pending: Promise<void> = Promise.resolve();
+    let pending: Promise<boolean> = Promise.resolve(true);
     act(() => {
       pending = hook.result.current.back();
     });
@@ -297,7 +297,7 @@ describe("useTrying", () => {
     });
     let laid: () => void = () => {};
     show.mockReturnValueOnce(new Promise<void>((r) => (laid = r)));
-    let pending: Promise<void> = Promise.resolve();
+    let pending: Promise<boolean> = Promise.resolve(true);
     act(() => {
       pending = hook.result.current.back();
     });
@@ -404,7 +404,7 @@ describe("useTrying", () => {
     });
     let release: (v: null) => void = () => {};
     vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
-    let pending: Promise<void> = Promise.resolve();
+    let pending: Promise<boolean> = Promise.resolve(true);
     act(() => {
       pending = hook.result.current.back();
     });
@@ -417,5 +417,111 @@ describe("useTrying", () => {
       await pending;
     });
     expect(clear).not.toHaveBeenCalled();
+  });
+
+  it("owns the canvas from the moment a try starts, until Back or a drop", async () => {
+    const { api, hook } = setup();
+    expect(hook.result.current.owns()).toBe(false);
+    let resolve: (s: Shown) => void = () => {};
+    vi.mocked(api.trySuggestion).mockReturnValueOnce(new Promise<Shown>((r) => (resolve = r)));
+    let pending: Promise<string | null> = Promise.resolve(null);
+    act(() => {
+      pending = hook.result.current.start("users");
+    });
+    // Not yet tried, but a toggle of the saved use case must not land over the try.
+    expect(hook.result.current.tried).toBeNull();
+    expect(hook.result.current.owns()).toBe(true);
+    await act(async () => {
+      resolve(tried([]));
+      await pending;
+    });
+    expect(hook.result.current.owns()).toBe(true);
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    expect(hook.result.current.owns()).toBe(false);
+    await act(async () => {
+      await hook.result.current.start("orders");
+    });
+    act(() => {
+      hook.result.current.drop();
+    });
+    expect(hook.result.current.owns()).toBe(false);
+  });
+
+  it("owns nothing once a pending try is dropped, before its answer comes", () => {
+    const { api, hook } = setup();
+    vi.mocked(api.trySuggestion).mockReturnValueOnce(new Promise<Shown>(() => {}));
+    act(() => {
+      void hook.result.current.start("users");
+    });
+    act(() => {
+      hook.result.current.drop();
+    });
+    // Another use case took the canvas: its boxes open again.
+    expect(hook.result.current.owns()).toBe(false);
+  });
+
+  it("owns nothing after a try that could not run", async () => {
+    const { api, hook } = setup();
+    vi.mocked(api.trySuggestion).mockRejectedValueOnce("entry not found");
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    expect(hook.result.current.owns()).toBe(false);
+  });
+
+  it("Back says it was superseded when a drop comes while it waits", async () => {
+    const { api, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    let release: (v: null) => void = () => {};
+    vi.mocked(api.stopTrying).mockReturnValueOnce(new Promise<null>((r) => (release = r)));
+    let pending: Promise<boolean> = Promise.resolve(true);
+    act(() => {
+      pending = hook.result.current.back();
+    });
+    act(() => {
+      hook.result.current.drop();
+    });
+    let done: boolean | null = null;
+    await act(async () => {
+      release(null);
+      done = await pending;
+    });
+    expect(done).toBe(false);
+  });
+
+  it("Back says it went through, also when nothing was tried", async () => {
+    const { hook } = setup();
+    let done: boolean | null = null;
+    await act(async () => {
+      done = await hook.result.current.back();
+    });
+    expect(done).toBe(true);
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    await act(async () => {
+      done = await hook.result.current.back();
+    });
+    expect(done).toBe(true);
+  });
+
+  it("clears the canvas when the diagram from before fails to draw on Back", async () => {
+    const { show, clear, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    show.mockRejectedValueOnce(new Error("layout failed"));
+    let error: unknown = null;
+    await act(async () => {
+      await hook.result.current.back().catch((e: unknown) => (error = e));
+    });
+    // The try must not stay on screen once it is no longer tried: it would be saved as the use case.
+    expect(error).toEqual(new Error("layout failed"));
+    expect(clear).toHaveBeenCalled();
+    expect(hook.result.current.tried).toBeNull();
   });
 });

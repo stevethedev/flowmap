@@ -303,15 +303,21 @@ pub(crate) async fn try_suggestion(state: State<'_, App>, id: String, open: Vec<
     if let Some((view, open)) = kept {
         return Ok(Shown { open, view });
     }
-    let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
-    let j = suggestion_job(&state, &s)?;
-    let at = find::begin(&state.try_generation);
+    let (at, j) = try_job(&state, &id)?;
     let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
     let (view, open) = t.view(&open, toggle.as_ref());
     if !find::install_if_current(&state.trying, &state.try_generation, at, t) {
         return Err("the try was let go".into());
     }
     Ok(Shown { open, view })
+}
+
+/// Starts a try of suggestion `id`: its number, then its job. The number comes first, so a folder
+/// opened while the suggestion is read (`opened` stops tries) overtakes this try, not the next one.
+fn try_job(state: &App, id: &str) -> Res<(u64, Job)> {
+    let at = find::begin(&state.try_generation);
+    let s = lock(&state.suggestions).iter().find(|s| s.id == id).cloned().ok_or("no such suggestion")?;
+    Ok((at, suggestion_job(state, &s)?))
 }
 
 /// Lets go of the suggestion being tried, and of one still running.
@@ -861,6 +867,20 @@ mod tests {
             names: flowmap_core::flow::Names::default(),
         };
         find::Trying::run(entry, &job).unwrap()
+    }
+
+    #[test]
+    fn a_try_begins_before_its_suggestion_is_read() {
+        let state = App::default();
+        // Reading fails here (no suggestions): the try has begun all the same, so a stop that
+        // came while it read is newer than it, and a finished run of it is not kept.
+        let before = state.try_generation.load(Ordering::SeqCst);
+        assert!(try_job(&state, "users").is_err());
+        assert_eq!(state.try_generation.load(Ordering::SeqCst), before + 1);
+        let at = before + 1;
+        find::stop(&state.trying, &state.try_generation);
+        assert!(!find::install_if_current(&state.trying, &state.try_generation, at, tried("decide.ts#onDecide", "Client")));
+        assert!(lock(&state.trying).is_none());
     }
 
     #[test]

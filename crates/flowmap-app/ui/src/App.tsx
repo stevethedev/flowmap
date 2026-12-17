@@ -428,7 +428,7 @@ function Workspace(): React.JSX.Element {
   }, [runCase, say, redrawSystem, rereadCatalog, dropTry]);
 
   /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
-  const { tried, toggle: toggleTried } = trying;
+  const { tried, toggle: toggleTried, owns: tryOwns } = trying;
   const toggleBox = useCallback(
     async (id: string, opening: boolean) => {
       // A suggestion being tried opens its boxes in its own diagram, not the use case's.
@@ -440,6 +440,8 @@ function Workspace(): React.JSX.Element {
         }
         return;
       }
+      // A try on its way holds the canvas already: the saved use case's boxes wait for Back.
+      if (tryOwns()) return;
       // A preview is a picture of what an entry would do: its boxes do not open.
       if (teach.previewing) return;
       // In the system view a use case opens as its own diagram.
@@ -449,13 +451,15 @@ function Workspace(): React.JSX.Element {
       }
       try {
         const s = await backend.toggle(open, id, opening);
-        await show(s.view, s.open, opening ? id : undefined);
-        setSel({ kind: "box", id });
+        // A try started meanwhile took the canvas: this layout must not land over it.
+        const ours = (): boolean => !tryOwns();
+        await show(s.view, s.open, opening ? id : undefined, false, ours);
+        if (ours()) setSel({ kind: "box", id });
       } catch (e) {
         fail(e);
       }
     },
-    [open, show, runCase, fail, teach.previewing, tried, toggleTried],
+    [open, show, runCase, fail, teach.previewing, tried, toggleTried, tryOwns],
   );
 
   const pickDatum = useCallback(
@@ -648,7 +652,8 @@ function Workspace(): React.JSX.Element {
   // Back also lets go of a try still on its way, which would otherwise land under the preview.
   const startTeaching = async (call: UnknownCall, row?: CatalogRow): Promise<void> => {
     try {
-      await trying.back();
+      // Superseded: a use case or project switch took the canvas, and teaching was reset for it.
+      if (!(await trying.back())) return;
     } catch (e) {
       fail(e);
       return;

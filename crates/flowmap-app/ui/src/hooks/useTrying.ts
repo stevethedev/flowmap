@@ -13,13 +13,21 @@ export interface Trying {
   /** Shows a suggestion's diagram; null, or why it could not run. */
   readonly start: (id: string) => Promise<string | null>;
   readonly toggle: (id: string, opening: boolean) => Promise<void>;
-  /** Puts back the diagram from before the first try, or an empty canvas when there was none. */
-  readonly back: () => Promise<void>;
+  /**
+   * Puts back the diagram from before the first try, or an empty canvas when there was none.
+   * False when a newer try or a drop took the canvas meanwhile: the caller's next step is stale.
+   */
+  readonly back: () => Promise<boolean>;
   /**
    * Lets the try go without redrawing: something else has taken the canvas. Null when nothing was
    * tried, else the boxes open before the try (none when nothing was shown), for the redraw.
    */
   readonly drop: () => readonly string[] | null;
+  /**
+   * Whether a try holds the canvas: from the moment it starts (before `tried` is set) until Back or
+   * a drop. The saved use case's boxes do not open meanwhile, and its layouts in flight are dropped.
+   */
+  readonly owns: () => boolean;
 }
 
 /**
@@ -54,6 +62,8 @@ export function useTrying(
   const lastStop = useRef(0);
   // The try being started, until it is shown or given up: no box opens in the one before meanwhile.
   const starting = useRef<number | null>(null);
+  // `tried`, kept ahead of renders for `owns`.
+  const held = useRef(false);
   // The last let-go sent to the backend: a try waits for it, or it would let the new try go.
   const stopping = useRef<Promise<unknown> | null>(null);
   const stop = useCallback((): Promise<null> => {
@@ -95,6 +105,7 @@ export function useTrying(
         await show(s.view, s.open, current);
         if (!current()) return superseded();
         if (first) before.current = kept;
+        held.current = true;
         setTried(id);
         return null;
       } catch (e) {
@@ -121,10 +132,11 @@ export function useTrying(
     [api, show, stop],
   );
 
-  const back = useCallback(async (): Promise<void> => {
+  const back = useCallback(async (): Promise<boolean> => {
     const n = ++seq.current;
     lastStop.current = n;
-    if (latest.current.tried === null) return;
+    starting.current = null;
+    if (latest.current.tried === null) return true;
     try {
       await stop();
     } catch {
@@ -133,18 +145,24 @@ export function useTrying(
     const current = (): boolean => n === seq.current;
     // A try started meanwhile takes the canvas, and keeps the diagram from before for its own Back;
     // a drop meanwhile gave the canvas to something else, which must not be cleared.
-    if (!current()) return;
+    if (!current()) return false;
     const b = before.current;
     // Still tried until the diagram from before is back, so the try on screen is never saved.
     try {
       if (b) await show(b.view, b.open, current);
       else clear();
+    } catch (e) {
+      // The diagram from before did not draw: the try must not stay on screen as the use case.
+      if (current()) clear();
+      throw e;
     } finally {
       if (current()) {
         before.current = null;
+        held.current = false;
         setTried(null);
       }
     }
+    return current();
   }, [stop, show, clear]);
 
   const drop = useCallback((): readonly string[] | null => {
@@ -152,11 +170,15 @@ export function useTrying(
     lastStop.current = n;
     const kept = before.current;
     before.current = null;
+    starting.current = null;
+    held.current = false;
     if (latest.current.tried === null) return null;
     setTried(null);
     void stop().catch(() => null);
     return kept?.open ?? [];
   }, [stop]);
 
-  return { tried, start, toggle, back, drop };
+  const owns = useCallback((): boolean => starting.current !== null || held.current, []);
+
+  return { tried, start, toggle, back, drop, owns };
 }
