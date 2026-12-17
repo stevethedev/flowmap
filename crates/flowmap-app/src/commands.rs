@@ -68,8 +68,14 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         let job = job(&state, &case)?;
         let tsc = tsc.clone();
         // Opening a use case starts the compiler afresh: files outside the watched folder
-        // may have changed since the last one.
-        *lock(&state.compiler) = None;
+        // may have changed since the last one. A newer analysis may own the slot by now: leave it.
+        {
+            let mut slot = lock(&state.compiler);
+            if !keeps_compiler(generation, state.generation.load(Ordering::SeqCst)) {
+                return Err(SUPERSEDED.into());
+            }
+            *slot = None;
+        }
         let (result, compiler) = tauri::async_runtime::spawn_blocking(move || run_job(job, tsc.as_deref(), None, &FileChanges::default()))
             .await
             .map_err(|e| e.to_string())?;

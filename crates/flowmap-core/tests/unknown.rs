@@ -72,6 +72,11 @@ fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
 
 /// As `unknown_in`, with `catalog` (TOML) beside the built-in catalog.
 fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
+    walk_with(name, files, catalog).0
+}
+
+/// The unknown calls, and the actors asked (`actor function`), of `run` in `main.ts`.
+fn walk_with(name: &str, files: &[(&str, &str)], catalog: &str) -> (Vec<String>, Vec<String>) {
     let root = std::env::temp_dir().join(format!("flowmap-unknown-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     for (path, text) in files {
@@ -85,8 +90,10 @@ fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String
     let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
     let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
     let rows = model.unknown_calls().iter().map(|u| format!("{} {}", u.keys[0].module, u.keys[0].function)).collect();
+    let asked =
+        model.touches().iter().filter(|t| !t.from_actor).map(|t| format!("{} {}", t.actor, t.function.as_deref().unwrap_or(""))).collect();
     drop(std::fs::remove_dir_all(&root));
-    rows
+    (rows, asked)
 }
 
 #[test]
@@ -136,6 +143,35 @@ fn a_tag_a_callback_entry_covers_runs_its_functions_and_is_not_listed() {
              export function run() {\n  return styled.div`color: ${(p: { c: string }) => kebabCase(p.c)}`;\n}\n",
         )],
         "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
+    );
+    assert_eq!(rows, ["lodash-es kebabCase"]);
+}
+
+#[test]
+fn a_method_an_exchange_entry_covers_by_type_asks_its_actor() {
+    // The receiver is a value made by `new`, so the call has no boundary name, only a type (Rule 6.12).
+    let (rows, asked) = walk_with(
+        "typed-exchange",
+        &[(
+            "src/main.ts",
+            "import { Store } from \"store-sdk\";\n\nexport async function run(p: string) {\n  return new Store().get(p);\n}\n",
+        )],
+        "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.get\"\nactor = \"Store\"\n",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(asked, ["Store Store.get"]);
+}
+
+#[test]
+fn a_method_a_callback_entry_covers_by_type_runs_its_function_and_is_not_listed() {
+    let rows = unknown_with(
+        "typed-callback",
+        &[(
+            "src/main.ts",
+            "import { Pool } from \"pool-sdk\";\nimport { kebabCase } from \"lodash-es\";\n\n\
+             export function run(s: string) {\n  return new Pool().run(() => kebabCase(s));\n}\n",
+        )],
+        "[[callback]]\nmodule = \"pool-sdk\"\nfunction = \"Pool.run\"\n",
     );
     assert_eq!(rows, ["lodash-es kebabCase"]);
 }

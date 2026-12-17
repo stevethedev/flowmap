@@ -173,18 +173,17 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *lock(&state.analysis) = None;
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
-    forget_derived(state);
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
             state.with_store(|s| s.opened(&key));
             let last_case = state.with_store(|s| s.last_case(&key)).flatten().filter(|c| p.cases.contains_key(c));
             let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
-            *lock(&state.project) = Some(p);
+            replace_project(state, Some(p));
             o
         }
         Err(e) => {
-            *lock(&state.project) = None;
+            replace_project(state, None);
             Opened {
                 name: root.file_name().map_or_else(|| "folder".into(), |n| n.to_string_lossy().into_owned()),
                 cases: Vec::new(),
@@ -193,6 +192,18 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
             }
         }
     }
+}
+
+/// Puts `project` in place of the last one, then forgets what was made from that one. A run
+/// or system view begun before, which may have read the last project, is superseded: it is not kept.
+fn replace_project(state: &App, project: Option<Project>) {
+    *lock(&state.project) = project;
+    {
+        let mut analyzing = lock(&state.analyzing);
+        state.generation.fetch_add(1, Ordering::SeqCst);
+        *analyzing = None;
+    }
+    forget_derived(state);
 }
 
 /// Opens the folder at `root` and watches it, so settings made or edited by hand are read
@@ -1009,6 +1020,18 @@ mod settings_tests {
     fn a_run_keeps_its_compiler_only_while_it_is_the_newest() {
         assert!(keeps_compiler(3, 3));
         assert!(!keeps_compiler(3, 4));
+    }
+
+    #[test]
+    fn a_system_view_begun_before_the_project_is_replaced_is_not_kept() {
+        let state = App::default();
+        // As `system_view` begins: it reads the last project from here on.
+        let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = state.settings_epoch.load(Ordering::SeqCst);
+        *lock(&state.system) = Some(flowmap_core::system::system(&[]));
+        replace_project(&state, None);
+        assert!(lock(&state.system).is_none());
+        assert!(!fresh(generation, state.generation.load(Ordering::SeqCst), epoch, state.settings_epoch.load(Ordering::SeqCst)));
     }
 
     #[test]
