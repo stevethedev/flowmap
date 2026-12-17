@@ -531,6 +531,12 @@ function Workspace(): React.JSX.Element {
     openPanel("catalog");
     readCatalog();
   }, [openPanel, readCatalog]);
+  // Out of the Teach panel: an edited entry goes back to the catalog, which skipped its re-reads
+  // while the entry was open and so is read again; a taught call goes back to Diagnostics.
+  const leaveTeaching = (edited: boolean): void => {
+    if (edited) showCatalog();
+    else setPanel("diagnostics");
+  };
   const removeEntry = useCallback(
     async (row: CatalogRow): Promise<string | null> => {
       try {
@@ -657,10 +663,7 @@ function Workspace(): React.JSX.Element {
                   say("Saved to .flowmap/catalog.toml");
                   if (inSystem) void redrawSystem();
                   // A save superseded by another call taught leaves that call's panel where it is.
-                  if (e.current) {
-                    if (edited) showCatalog();
-                    else setPanel("diagnostics");
-                  }
+                  if (e.current) leaveTeaching(edited);
                   return null;
                 }}
                 onBack={() => {
@@ -670,9 +673,7 @@ function Workspace(): React.JSX.Element {
                 onClose={() => {
                   const edited = teach.editing !== null;
                   void teach.stop();
-                  // The catalog skipped its re-reads while the entry was open: read it again.
-                  if (edited) showCatalog();
-                  else setPanel("diagnostics");
+                  leaveTeaching(edited);
                 }}
               />
             ) : view ? (
