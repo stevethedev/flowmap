@@ -523,9 +523,12 @@ function Workspace(): React.JSX.Element {
       if (trying.tried !== null || tryOwns()) return "Go back from the try to rename.";
       try {
         const r = await backend.rename(open, datum, name);
-        await show(r.shown.view, r.shown.open, undefined, true);
+        // A try started meanwhile took the canvas: the renamed use case waits for Back.
+        const ours = (): boolean => !tryOwns();
+        await show(r.shown.view, r.shown.open, undefined, true, ours);
         const label = r.label ?? datum;
-        setTrace({ datum: label, path: await backend.datumPath(r.shown.open, label) });
+        const path = await backend.datumPath(r.shown.open, label);
+        if (ours()) setTrace({ datum: label, path });
         return null;
       } catch (e) {
         return String(e);
