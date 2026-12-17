@@ -80,8 +80,8 @@ export function useTeaching(
   const [editing, setEditing] = useState<CatalogRow | null>(null);
   const [shown, setShown] = useState<{ since: Since; before: { view: View; open: readonly string[] } } | null>(null);
   const previewing = shown !== null;
-  const latest = useRef({ view, open, shown, teaching });
-  latest.current = { view, open, shown, teaching };
+  const latest = useRef({ view, open, shown, teaching, editing });
+  latest.current = { view, open, shown, teaching, editing };
   // Bumped whenever what a pending preview was asked for is let go: one that lands after shows nothing.
   const request = useRef(0);
   // A preview being drawn, and the diagram it covers: Back pressed meanwhile puts that back once it is drawn.
@@ -122,6 +122,9 @@ export function useTeaching(
       (u) => {
         if (!live) return;
         setUnknown(u);
+        // An entry being edited stands for its own call, never one this list holds: it stays, and Save's
+        // check against the file catches an entry that changed meanwhile.
+        if (latest.current.editing) return;
         // The call taught, as this analysis has it: its reach is counted again, and a call whose
         // arguments moved or that went away is let go, since a draft's argument index would point elsewhere.
         const t = latest.current.teaching;

@@ -2298,19 +2298,23 @@ impl<'a> Run<'_, 'a> {
             return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
         }
         let name = self.catalog_name(frame, &t.tag, &receiver);
-        let fluent = name.as_ref().is_some_and(|(m, f)| self.ws.catalog.fluent(m, f));
-        let callback = name.as_ref().filter(|(m, f)| self.ws.catalog.callback(m, f)).cloned();
-        // A `[[fluent]]` tag is its receiver (Rule 6.12).
-        if fluent && !receiver.is_empty() {
-            return Val::Data(receiver);
+        let fluent = name.as_ref().and_then(|(m, f)| self.ws.catalog.fluent_entry(m, f)).cloned();
+        let callback = name.as_ref().and_then(|(m, f)| Some((self.ws.catalog.callback_entry(m, f)?.clone(), m.clone(), f.clone())));
+        // A `[[fluent]]` tag is its receiver (Rule 6.12). Each entry applied is recorded by its own key, as for a call.
+        if let Some(entry) = &fluent {
+            self.hit(frame, "fluent", &entry.module, &entry.function, t.span.start);
+            if !receiver.is_empty() {
+                return Val::Data(receiver);
+            }
         }
         // A `[[callback]]` tag runs the functions among its values, given a value of its
         // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
-        if let Some((module, function)) = callback {
+        if let Some((entry, module, function)) = callback {
+            self.hit(frame, "callback", &entry.module, &entry.function, t.span.start);
             if let Some(out) = self.run_callbacks(frame, &module, &function, &args, t.span.start) {
                 return out;
             }
-        } else if !fluent {
+        } else if fluent.is_none() {
             let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
             self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start);
         }

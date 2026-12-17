@@ -106,6 +106,20 @@ fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
 
 /// As `unknown_in`, with `catalog` (TOML) beside the built-in catalog.
 fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
+    model_with(name, files, catalog)
+        .unknown_calls()
+        .iter()
+        .filter_map(|u| u.keys.first())
+        .map(|k| format!("{} {}", k.module, k.function))
+        .collect()
+}
+
+/// The catalog entries the same run applies, as `kind module function | site`.
+fn hits_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
+    model_with(name, files, catalog).catalog_hits().iter().map(|h| format!("{} {} {} | {}", h.kind, h.module, h.function, h.site)).collect()
+}
+
+fn model_with(name: &str, files: &[(&str, &str)], catalog: &str) -> flowmap_core::flow::Model {
     let root = std::env::temp_dir().join(format!("flowmap-unknown-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     for (path, text) in files {
@@ -118,9 +132,8 @@ fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String
     let entry = Entry::load(&entry_file).unwrap();
     let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
     let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
-    let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
     drop(std::fs::remove_dir_all(&root));
-    rows
+    model
 }
 
 #[test]
@@ -172,4 +185,27 @@ fn a_tag_a_callback_entry_covers_runs_its_functions_and_is_not_listed() {
         "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
     );
     assert_eq!(rows, ["lodash-es kebabCase"]);
+}
+
+#[test]
+fn a_tag_a_fluent_entry_covers_is_recorded_by_the_entry_s_own_key() {
+    let hits = hits_with(
+        "fluent-tag-hit",
+        &[("src/main.ts", "import { db } from \"db-sdk\";\n\nexport function run(id: string) {\n  return db.sql`SELECT ${id}`;\n}\n")],
+        "[[fluent]]\nmodule = \"db-sdk\"\nfunction = \"db.*\"\n",
+    );
+    assert_eq!(hits, ["fluent db-sdk db.* | main.ts:4"]);
+}
+
+#[test]
+fn a_tag_a_callback_entry_covers_is_recorded() {
+    let hits = hits_with(
+        "callback-tag-hit",
+        &[(
+            "src/main.ts",
+            "import styled from \"styled-lite\";\n\nexport function run() {\n  return styled.div`color: ${(p: { c: string }) => p.c}`;\n}\n",
+        )],
+        "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
+    );
+    assert_eq!(hits, ["callback styled-lite div | main.ts:4"]);
 }
