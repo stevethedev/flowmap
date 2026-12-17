@@ -62,7 +62,7 @@ export function useTrying(
   const lastStop = useRef(0);
   // The try being started, until it is shown or given up: no box opens in the one before meanwhile.
   const starting = useRef<number | null>(null);
-  // `tried`, kept ahead of renders for `owns`.
+  // `tried`, kept ahead of renders: Back, a drop or a try in the same tick as the last one see it.
   const held = useRef(false);
   // The last let-go sent to the backend: a try waits for it, or it would let the new try go.
   const stopping = useRef<Promise<unknown> | null>(null);
@@ -98,9 +98,9 @@ export function useTrying(
         }
         const s = await api.trySuggestion(id, [], null);
         if (!current()) return superseded();
-        const { view: v, open: o, tried: t } = latest.current;
+        const { view: v, open: o } = latest.current;
         // The diagram from before the first try, kept only once this try is on screen.
-        const first = t === null;
+        const first = !held.current;
         const kept = v ? { view: v, open: o } : null;
         await show(s.view, s.open, current);
         if (!current()) return superseded();
@@ -136,7 +136,7 @@ export function useTrying(
     const n = ++seq.current;
     lastStop.current = n;
     starting.current = null;
-    if (latest.current.tried === null) return true;
+    if (!held.current) return true;
     try {
       await stop();
     } catch {
@@ -171,8 +171,8 @@ export function useTrying(
     const kept = before.current;
     before.current = null;
     starting.current = null;
+    if (!held.current) return null;
     held.current = false;
-    if (latest.current.tried === null) return null;
     setTried(null);
     void stop().catch(() => null);
     return kept?.open ?? [];

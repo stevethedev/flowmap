@@ -524,4 +524,31 @@ describe("useTrying", () => {
     expect(clear).toHaveBeenCalled();
     expect(hook.result.current.tried).toBeNull();
   });
+  it("lets the try go when dropped before its diagram is rendered as tried", async () => {
+    const { api, hook } = setup();
+    let kept: readonly string[] | null = null;
+    await act(async () => {
+      const h = hook.result.current;
+      await h.start("users");
+      // Same tick as the try was shown: `tried` is set, but not rendered yet.
+      kept = h.drop();
+    });
+    expect(kept).toEqual(["."]);
+    expect(api.stopTrying).toHaveBeenCalled();
+    expect(hook.result.current.tried).toBeNull();
+    expect(hook.result.current.owns()).toBe(false);
+  });
+
+  it("puts the diagram back on a Back that comes before the try is rendered as tried", async () => {
+    const { api, show, hook } = setup();
+    await act(async () => {
+      const h = hook.result.current;
+      await h.start("users");
+      await h.back();
+    });
+    expect(api.stopTrying).toHaveBeenCalled();
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
+    expect(hook.result.current.tried).toBeNull();
+    expect(hook.result.current.owns()).toBe(false);
+  });
 });
