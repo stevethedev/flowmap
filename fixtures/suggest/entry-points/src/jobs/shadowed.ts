@@ -43,3 +43,15 @@ export function startBlock(): void {
     await fetch('/block')
   })
 }
+
+// A block's local that is no function hides the function's own of that name: not offered.
+export function startNulled(): void {
+  const job = async () => {
+    await fetch('/nulled')
+  }
+  {
+    const job = null
+    cron.schedule('nulled', job)
+  }
+  void job
+}

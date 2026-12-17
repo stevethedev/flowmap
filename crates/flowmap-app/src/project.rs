@@ -6,6 +6,7 @@ use flowmap_core::Entry;
 use flowmap_core::catalog::{Catalog, Teach};
 use flowmap_core::flow::Names;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -310,7 +311,15 @@ fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
     let mut rows = Vec::new();
     for (kind, item) in doc.iter() {
-        let Some(tables) = item.as_array_of_tables() else { continue };
+        // `sink = [{ … }]` reads as `[[sink]]` does. Such a key comes before every `[[…]]` header, so its
+        // entries, which have no place of their own, go first.
+        let (tables, inline) = match item.as_array_of_tables() {
+            Some(tables) => (Cow::Borrowed(tables), false),
+            None => match item.clone().into_array_of_tables() {
+                Ok(tables) => (Cow::Owned(tables), true),
+                Err(_not_tables) => continue,
+            },
+        };
         for (index, table) in tables.iter().enumerate() {
             let (module, function) = key_of(table);
             let text = entry_text(kind, table);
@@ -323,7 +332,8 @@ fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
                 text: text.trim().to_owned(),
                 builtin,
             };
-            rows.push((table.position().unwrap_or(isize::MAX), row));
+            let at = if inline { isize::MIN.saturating_add_unsigned(rows.len()) } else { table.position().unwrap_or(isize::MAX) };
+            rows.push((at, row));
         }
     }
     rows.sort_by_key(|(at, _)| *at);
@@ -362,7 +372,12 @@ fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &str, en
     let changed = || ProjectError::Config(format!("{CATALOG} changed on disk; look again"));
     let text = read_config(&path)?.ok_or_else(changed)?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
-    let tables = doc.get_mut(kind).and_then(toml_edit::Item::as_array_of_tables_mut).ok_or_else(changed)?;
+    let item = doc.get_mut(kind).ok_or_else(changed)?;
+    // An inline array (`sink = [{ … }]`) is written out as `[[sink]]` sections, which read the same.
+    if !item.is_array_of_tables() {
+        *item = toml_edit::Item::ArrayOfTables(std::mem::take(item).into_array_of_tables().map_err(|_not_tables| changed())?);
+    }
+    let tables = item.as_array_of_tables_mut().ok_or_else(changed)?;
     let table = tables.get(index).ok_or_else(changed)?;
     // By its whole text, not its key: entries may share one (every `[[mutator]]` has none).
     if entry_text(kind, table).trim() != expect {
@@ -424,6 +439,15 @@ pub(crate) fn is_config(root: &Path, path: &Path) -> bool {
     path.parent() == Some(root.join(".flowmap").as_path()) && path.extension().is_some_and(|e| e == "toml")
 }
 
+/// The catalog a folder at `root` reads: the built-ins and its own `catalog.toml`, if it has one.
+/// A folder with a catalog and no use cases yet has no `Project`, and still reads its catalog.
+pub(crate) fn catalog_of(root: &Path) -> Result<Catalog, ProjectError> {
+    Ok(match read_config(&root.join(CATALOG))? {
+        Some(t) => Catalog::builtin().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
+        None => Catalog::builtin(),
+    })
+}
+
 impl Project {
     /// Whether `other`, the same project read again, has the same use cases, catalog and names.
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
@@ -449,10 +473,7 @@ impl Project {
         }
         let cases: BTreeMap<String, UseCase> =
             toml::Value::Table(table).try_into().map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
-        let catalog = match read_config(&root.join(CATALOG))? {
-            Some(t) => Catalog::builtin().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
-            None => Catalog::builtin(),
-        };
+        let catalog = catalog_of(&root)?;
         let names = match read_config(&root.join(NAMES))? {
             Some(t) => read_names(&t)?,
             None => BTreeMap::new(),
@@ -791,6 +812,28 @@ mod tests {
     }
 
     #[test]
+    fn entries_in_an_inline_array_are_listed_first_and_can_be_removed_or_replaced() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let inline = "sink = [{ module = \"mailer\", function = \"send\", payload = 0 }, { module = \"sms\", function = \"text\", payload = 0 }]\n\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n";
+        std::fs::write(dir.join(CATALOG), inline).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let brief: Vec<(&str, usize, &str, bool)> =
+            rows.iter().map(|r| (r.kind.as_str(), r.index, r.module.as_str(), r.teach.is_some())).collect();
+        assert_eq!(brief, [("sink", 0, "mailer", true), ("sink", 1, "sms", true), ("ignore", 0, "clsx", true)]);
+        remove_catalog_entry(&dir, "sink", 0, &rows[0].text).unwrap();
+        let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        let catalog = Catalog::parse(&text).unwrap();
+        assert!(!text.contains("mailer") && text.contains("sms") && catalog.ignored("clsx", "default"), "{text}");
+        let rows = catalog_rows(&dir).unwrap();
+        let good = "[[exchange]]\nmodule = \"sms\"\nfunction = \"text\"\nactor = \"Phone\"\n";
+        replace_catalog_entry(&dir, "sink", 0, &rows[0].text, good).unwrap();
+        let kinds: Vec<String> = catalog_rows(&dir).unwrap().into_iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, ["ignore", "exchange"]);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
     fn an_entry_is_removed_with_its_comment_and_the_rest_kept_as_written() {
         let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
         let (dir, _) = project(case);
@@ -837,6 +880,23 @@ mod tests {
         assert_eq!((rows[0].module.as_str(), rows[0].function.as_str()), ("", ""));
         remove_catalog_entry(&dir, "mutator", 0, &rows[0].text).unwrap();
         assert!(catalog_rows(&dir).unwrap().is_empty());
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_catalog_is_read_in_a_folder_with_no_use_cases_yet() {
+        let (dir, _) = project("");
+        std::fs::remove_file(dir.join(CONFIG)).unwrap();
+        assert!(matches!(Project::open(&dir), Err(ProjectError::NoConfig)));
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let catalog = catalog_of(&dir).unwrap();
+        assert!(catalog.ignored("clsx", "default"));
+        assert!(catalog.handler("fastify", "FastifyInstance.get").is_some());
+        std::fs::write(dir.join(CATALOG), "[[sink]]\nmodule = \"mailer\"\nfunction = \"send\"\n").unwrap();
+        let Err(ProjectError::Config(why)) = catalog_of(&dir) else { panic!("a catalog that does not parse is an error") };
+        assert!(why.starts_with(".flowmap/catalog.toml: "), "{why}");
+        std::fs::remove_file(dir.join(CATALOG)).unwrap();
+        assert_eq!(catalog_of(&dir).unwrap(), Catalog::builtin());
         drop(std::fs::remove_dir_all(dir));
     }
 

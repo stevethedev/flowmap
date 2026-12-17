@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claim, claimSystem } from "./drawing";
+import { claim, claimSystem, peek } from "./drawing";
 
 describe("claim", () => {
   it("keeps only the newest draw current", () => {
@@ -36,5 +36,17 @@ describe("claimSystem", () => {
     const redraw = claimSystem(drawing, () => true);
     claim(drawing);
     expect(redraw?.()).toBe(false);
+  });
+});
+
+describe("peek", () => {
+  it("stays current until a draw takes the canvas, and takes it from no draw itself", () => {
+    const drawing = { current: 0 };
+    const run = claim(drawing);
+    const still = peek(drawing);
+    expect(still()).toBe(true);
+    expect(run()).toBe(true);
+    claim(drawing);
+    expect(still()).toBe(false);
   });
 });
