@@ -2037,20 +2037,18 @@ impl<'a> Run<'_, 'a> {
         // A call entry point names only the argument it says is the handler, by key or by line, so
         // `registerAfter("x", () => before(), () => job())` names the second function.
         let start = def.span_start();
-        // Never one inside another argument of a registration around it, however deep
-        // (`wrap(() => before())`), by line or by key (`wrap("x", …)` in `registerAfter("x", …)`).
-        let ours = self.outside_other_args(frame.file, start);
         let by_key = self
             .call_keys
             .last()
-            .filter(|c| ours && c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
+            .filter(|c| c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
             .and_then(|c| c.key.as_ref())
             .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        // Never one inside another argument of a registration around it, however deep
+        // (`wrap(() => before())`), by line or by key (`wrap("x", …)` in `registerAfter("x", …)`).
         if self.site_handler
-            && let Some(s) = ours
-                .then(|| self.site_match(&self.line_of(frame.file, def.span_start())))
-                .flatten()
-                .or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
+            && self.outside_other_args(frame.file, start)
+            && let Some(s) =
+                self.site_match(&self.line_of(frame.file, start)).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
             && self.handler_sites.insert(s.clone())
         {
             self.handlers.push(Handler { closure: c, prop: String::new(), site: s, named: None });
@@ -2811,18 +2809,9 @@ impl<'a> Run<'_, 'a> {
             let path: Vec<&str> = function.split('.').collect();
             self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
         });
-        let at = |p: &EntryPoint| self.ws.catalog.entry_point.iter().position(|q| std::ptr::eq(q, p));
-        let first = match (read, typed) {
-            (Some(r), Some(t)) => {
-                if at(t) < at(r) {
-                    t
-                } else {
-                    r
-                }
-            }
-            (r, t) => r.or(t)?,
-        };
-        handler(first)
+        let at = |p: &&EntryPoint| self.ws.catalog.entry_point.iter().position(|q| std::ptr::eq(q, *p));
+        // On a tie (the same entry) the first, discovery's.
+        handler([read, typed].into_iter().flatten().min_by_key(at)?)
     }
 
     /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).

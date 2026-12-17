@@ -702,8 +702,9 @@ struct Entries<'f, 'a> {
     /// How many of `shadowed` are the registering function's own parameters.
     own: usize,
     /// The names the blocks around the call bind, with their written types: like `locals`, in
-    /// that block only (`{ const cron = … }`).
-    scoped: Vec<(String, Option<String>)>,
+    /// that block only (`{ const cron = … }`). Each keeps how many of `shadowed` there were where its
+    /// block began: a parameter of the same name past those is deeper, and hides it.
+    scoped: Vec<(String, Option<String>, usize)>,
     /// Parameter names of the functions around the call, and the names those inside the
     /// registering function bind, which hide a function or an import of that name.
     shadowed: Vec<String>,
@@ -805,13 +806,14 @@ impl<'a> Entries<'_, 'a> {
     /// Whether the registering function binds `name` where the visit is: in its body, or in a
     /// block around it.
     fn local(&self, name: &str) -> bool {
-        self.locals.contains(name) || self.scoped.iter().any(|(n, _)| n == name)
+        self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
     }
 
     /// Visits what a block binds `names` in.
     fn scope(&mut self, names: Vec<(String, Option<String>)>, visit: impl FnOnce(&mut Self)) {
         let was = self.scoped.len();
-        self.scoped.extend(names);
+        let depth = self.shadowed.len();
+        self.scoped.extend(names.into_iter().map(|(n, t)| (n, t, depth)));
         visit(self);
         self.scoped.truncate(was);
     }
@@ -826,7 +828,9 @@ impl<'a> Entries<'_, 'a> {
         let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.local(root);
         // A block's or a nested function's name of the root hides the registering function's type for it.
         let type_of = |root: &str| -> Option<String> {
-            if let Some((_, t)) = self.scoped.iter().rev().find(|(n, _)| n == root) {
+            if let Some((_, t, depth)) = self.scoped.iter().rev().find(|(n, ..)| n == root)
+                && !self.shadowed.get(*depth..).unwrap_or_default().iter().any(|s| s == root)
+            {
                 return t.clone();
             }
             let nested = self.shadowed.get(self.own..).unwrap_or_default();

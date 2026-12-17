@@ -104,7 +104,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // Not found: a parameter named as an import (jobs/shadowed.ts), a spread before the
             // handler (jobs/spread.ts), registrations in functions the factory only makes
             // (jobs/factory.ts, `useCallback` too, and `React.useCallback` in jobs/namespaced-callback.ts),
-            // and locals hiding a module function (digest.ts, startShadowed and startData). Found: a
+            // locals hiding a module function (digest.ts, startShadowed and startData), and a nested
+            // function's parameter hiding a block's typed local (typed-param.ts, startHidden). Found: a
             // field's written type (`this.jobs: Jobs`).
             "register-after-typed | registerAfter typed | jobs/worker.ts#Worker.start | Queue | - | jobs/worker.ts:typed",
             // An anonymous `export default function`.
