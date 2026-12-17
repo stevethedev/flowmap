@@ -511,7 +511,8 @@ async fn across(state: &App) -> Res<(Arc<Across>, u64)> {
 
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
 /// Flowmap's own, each with the calls and use cases it was applied in across every use case.
-/// `complete` is false when a use case did not run or read a file that does not parse, so a count of 0 does not prove an entry stale.
+/// `complete` is false when a use case did not run or read a file that does not parse, or the settings on disk did not
+/// read, so a count of 0 does not prove an entry stale.
 #[tauri::command]
 pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -523,7 +524,7 @@ pub(crate) async fn catalog_entries(state: State<'_, App>) -> Res<CatalogList> {
         rows = project::catalog_rows(&root).map_err(|e| e.to_string())?;
     }
     rows.extend(project::builtin_rows());
-    Ok(CatalogList { entries: teach::uses(rows, &a.facts), complete: a.complete })
+    Ok(teach::listed(rows, &a.facts, a.complete, state.settings_failed.load(Ordering::SeqCst)))
 }
 
 /// Removes the project's entry `kind` number `index`, if it still reads as `expect` (its row's text), then

@@ -255,6 +255,8 @@ function Workspace(): React.JSX.Element {
       setView(null);
       leftover.current = null;
       say(p.problem ?? "");
+      // The preview goes with the old project: no later run puts that project's diagram back.
+      teach.drop();
       const first = p.cases.at(0);
       if (first) {
         void runCase(p.last_case ?? first.id);
@@ -264,7 +266,7 @@ function Workspace(): React.JSX.Element {
       shown.current = { project: p, useCase: "" };
       setUseCase("");
     },
-    [runCase, say, dropTry, resetTeaching],
+    [runCase, say, dropTry, resetTeaching, teach.drop],
   );
 
   const started = useRef(false);
