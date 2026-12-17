@@ -2,6 +2,7 @@
 import { act, renderHook, type RenderHookResult } from "@testing-library/react";
 import { useCallback, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
+import type { Selection } from "../model/selection";
 import { box, view } from "../model/test-data";
 import type { Shown, Toggle, View } from "../types";
 import { useTrying, type TryApi, type Trying } from "./useTrying";
@@ -18,7 +19,7 @@ function setup(initial: View | null = before): {
   api: TryApi;
   show: ReturnType<typeof vi.fn>;
   clear: ReturnType<typeof vi.fn>;
-  hook: RenderHookResult<Trying, unknown>;
+  hook: RenderHookResult<Trying & { sel: Selection; setSel: (s: Selection) => void }, unknown>;
 } {
   const api: TryApi = {
     trySuggestion: vi.fn((_id: string, open: readonly string[], _toggle: Toggle | null) => Promise.resolve(tried([...open]))),
@@ -29,12 +30,13 @@ function setup(initial: View | null = before): {
   // As the app does: what is shown becomes the view and the open boxes the hook is given.
   const hook = renderHook(() => {
     const [on, setOn] = useState<{ view: View | null; open: readonly string[] }>({ view: initial, open: ["."] });
+    const [sel, setSel] = useState<Selection>(null);
     // As the app's show does: after the layout, nothing is set once the answer is no longer current.
     const shown = useCallback(async (v: View, o: readonly string[], isCurrent: () => boolean): Promise<void> => {
       await show(v, o, isCurrent);
       if (isCurrent()) setOn({ view: v, open: o });
     }, []);
-    return useTrying(api, { view: on.view, open: on.open, show: shown, clear });
+    return { ...useTrying(api, { view: on.view, open: on.open, sel, select: setSel, show: shown, clear }), sel, setSel };
   });
   return { api, show, clear, hook };
 }
@@ -547,6 +549,62 @@ describe("useTrying", () => {
       await h.back();
     });
     expect(api.stopTrying).toHaveBeenCalled();
+    expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
+    expect(hook.result.current.tried).toBeNull();
+    expect(hook.result.current.owns()).toBe(false);
+  });
+
+  it("puts back the selection from before the try on Back, and starts the try with none", async () => {
+    const { hook } = setup();
+    act(() => {
+      hook.result.current.setSel({ kind: "box", id: "a.ts#f" });
+    });
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    // The try's diagram does not hold the saved use case's box.
+    expect(hook.result.current.sel).toBeNull();
+    act(() => {
+      hook.result.current.setSel({ kind: "box", id: "src/" });
+    });
+    await act(async () => {
+      await hook.result.current.start("orders");
+    });
+    await act(async () => {
+      await hook.result.current.back();
+    });
+    // What was picked in a try is not saved to the use case: the selection from before comes back.
+    expect(hook.result.current.sel).toEqual({ kind: "box", id: "a.ts#f" });
+  });
+
+  it("lets the backend's copy go when a first try's diagram fails to lay out", async () => {
+    const { api, show, hook } = setup();
+    show.mockRejectedValueOnce(new Error("layout failed"));
+    let got: string | null = null;
+    await act(async () => {
+      got = await hook.result.current.start("users");
+    });
+    // The backend kept the run before the layout failed: the Inspector must not ask about it.
+    expect(got).toBe("Error: layout failed");
+    expect(api.stopTrying).toHaveBeenCalledOnce();
+    expect(hook.result.current.tried).toBeNull();
+    expect(hook.result.current.owns()).toBe(false);
+  });
+
+  it("ends the preview when a replacing try fails to lay out", async () => {
+    const { api, show, hook } = setup();
+    await act(async () => {
+      await hook.result.current.start("users");
+    });
+    show.mockRejectedValueOnce(new Error("layout failed"));
+    let got: string | null = null;
+    await act(async () => {
+      got = await hook.result.current.start("orders");
+      await ticks();
+    });
+    // The backend holds the new try while the old one is on screen: Back puts the diagram from before back.
+    expect(got).toBe("Error: layout failed");
+    expect(api.stopTrying).toHaveBeenCalledOnce();
     expect(show).toHaveBeenLastCalledWith(before, ["."], expect.any(Function));
     expect(hook.result.current.tried).toBeNull();
     expect(hook.result.current.owns()).toBe(false);

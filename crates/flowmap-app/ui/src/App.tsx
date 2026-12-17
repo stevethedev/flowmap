@@ -148,8 +148,9 @@ function Workspace(): React.JSX.Element {
     (v: View, o: readonly string[], isCurrent: () => boolean) => show(v, o, undefined, false, isCurrent),
     [show],
   );
-  const trying = useTrying(backend, { view, open, show: showTried, clear: clearCanvas });
+  const trying = useTrying(backend, { view, open, sel, select: setSel, show: showTried, clear: clearCanvas });
   const dropTry = trying.drop;
+  const tryBack = trying.back;
   // A tried suggestion is not the saved use case: nothing compares it, and its boxes get no marks.
   const comparing = useComparison(project, view, open, comparable({ useCase, inSystem, tried: trying.tried }), fail);
   // What is saved is the use case's own view, never a try or a preview on top of it, nor what is
@@ -612,18 +613,19 @@ function Workspace(): React.JSX.Element {
     async (ids: string[]) => {
       try {
         const p = await backend.addUseCases(ids);
-        dropTry();
         setPanel("inspector");
         setProject(p);
         say(p.problem ?? (ids.length > 1 ? `Added ${String(ids.length)} use cases` : ""));
         const first = ids.at(0);
+        // runCase lets a try go (and clears its diagram if the run fails); with no run, the diagram from before comes back.
         if (first !== undefined && p.cases.some((c) => c.id === first)) void runCase(first);
+        else void tryBack().catch(fail);
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [runCase, say, dropTry],
+    [runCase, say, tryBack, fail],
   );
   const ranking = useRanking(backend, suggested, panel === "suggest" && side.panel.shown);
   const backToInspector = (): void => {
@@ -749,7 +751,7 @@ function Workspace(): React.JSX.Element {
                 }}
                 onAdd={addUseCases}
                 onOpen={(id) => {
-                  trying.drop();
+                  // runCase lets the try go, and clears its diagram if the run fails.
                   setPanel("inspector");
                   void runCase(id);
                 }}
