@@ -110,10 +110,11 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 FnDef::Func(func) => &*func.params,
                 FnDef::Arrow(a) => &*a.params,
             };
-            let made = made_in(f, &top, def);
             let Bound { names: locals, types, .. } = bound_in(def, params);
-            let local_fns = made_in(f, &BTreeSet::new(), def);
             let shadowed = params_of(params);
+            let hidden = locals.iter().cloned().chain(shadowed.iter().cloned()).collect();
+            let local_fns = made_in(f, &hidden, def);
+            let made: BTreeSet<String> = top.union(&local_fns).cloned().collect();
             let mut entries = Entries {
                 ws,
                 file: f,
@@ -342,21 +343,31 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
 /// outside a function's body.
 fn made_fns(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> {
     let names = f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect();
-    let mut made = Made { names, top: true, imports: &f.imports };
+    let none = BTreeSet::new();
+    let mut made = Made { names, imports: &f.imports, hidden: &none };
     made.visit_program(program);
     made.names
 }
 
-/// What one registering function can name a handler by: `top`, and the functions its own body makes.
-fn made_in(f: &workspace::File<'_>, top: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut made = Made { names: top.clone(), top: false, imports: &f.imports };
+/// The functions one registering function's own body makes under a name, not a nested
+/// function's (`function helper() { const job = () => … }`). `hidden` are the names it binds,
+/// which hide React's `useCallback` (`is_fn`).
+fn made_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut made = Made { names: BTreeSet::new(), imports: &f.imports, hidden };
     match def {
         FnDef::Func(func) => {
             if let Some(b) = &func.body {
-                made.visit_function_body(b);
+                walk::walk_function_body(&mut made, b);
             }
         }
-        FnDef::Arrow(a) => made.visit_arrow_function_expression(a),
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(&mut made, b),
+            other => {
+                if let Some(e) = other.as_expression() {
+                    made.visit_expression(e);
+                }
+            }
+        },
     }
     made.names
 }
@@ -504,11 +515,11 @@ fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
 type Scoped = (String, Option<String>, bool);
 
 /// The names a block's own declarations bind (`let`, `const`, classes, functions).
-fn lexical(imports: &HashMap<String, workspace::Import>, stmts: &[Statement<'_>]) -> Vec<Scoped> {
+fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, stmts: &[Statement<'_>]) -> Vec<Scoped> {
     stmts
         .iter()
         .flat_map(|st| match st {
-            Statement::VariableDeclaration(d) => block_declared(imports, d),
+            Statement::VariableDeclaration(d) => block_declared(is_fn, d),
             Statement::ClassDeclaration(c) => c.id.iter().map(|id| (id.name.to_string(), None, false)).collect(),
             Statement::FunctionDeclaration(f) => f.id.iter().map(|id| (id.name.to_string(), None, true)).collect(),
             _ => Vec::new(),
@@ -517,7 +528,7 @@ fn lexical(imports: &HashMap<String, workspace::Import>, stmts: &[Statement<'_>]
 }
 
 /// What a `let` or `const` binds, for the block it is in; nothing for a `var`, the function's.
-fn block_declared(imports: &HashMap<String, workspace::Import>, d: &VariableDeclaration<'_>) -> Vec<Scoped> {
+fn block_declared(is_fn: &dyn Fn(&Expression<'_>) -> bool, d: &VariableDeclaration<'_>) -> Vec<Scoped> {
     if d.kind == VariableDeclarationKind::Var {
         return Vec::new();
     }
@@ -526,7 +537,7 @@ fn block_declared(imports: &HashMap<String, workspace::Import>, d: &VariableDecl
         .flat_map(|v| {
             let (t, made) = match &v.id {
                 BindingPattern::BindingIdentifier(_) => {
-                    (workspace::type_name(v.type_annotation.as_deref()), v.init.as_ref().is_some_and(|i| is_fn(imports, i)))
+                    (workspace::type_name(v.type_annotation.as_deref()), v.init.as_ref().is_some_and(is_fn))
                 }
                 _ => (None, false),
             };
@@ -541,38 +552,46 @@ fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
     params.items.iter().map(|p| &p.pattern).chain(rest).flat_map(|p| p.get_binding_identifiers()).map(|id| id.name.to_string()).collect()
 }
 
-/// Names functions are made under; with `top`, outside any function's body only.
+/// Names functions are made under, outside any function's body the visit enters.
 struct Made<'f> {
     names: BTreeSet<String>,
-    top: bool,
     /// The file's imports, which say a `useCallback` is React's (`is_fn`).
     imports: &'f HashMap<String, workspace::Import>,
+    /// Names bound where the visit is, which hide an imported `useCallback`.
+    hidden: &'f BTreeSet<String>,
 }
 
 /// A function, or React's `useCallback` of one (`useCallback(f)`, `React.useCallback(f)`), as
-/// the walk reads the hook (`hook_name`); another `useCallback` is any call.
-fn is_fn(imports: &HashMap<String, workspace::Import>, e: &Expression<'_>) -> bool {
+/// the walk reads the hook (`hook_name`); another `useCallback` is any call, and so is an imported
+/// one a local `hidden` names hides (`const useCallback = …` inside a function).
+fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> bool, e: &Expression<'_>) -> bool {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
         Expression::CallExpression(c) => {
             let react = |name: &str| imports.get(name).filter(|i| i.module == "react");
             let hook = match &c.callee {
-                Expression::Identifier(id) => react(&id.name).is_some_and(|i| i.name == "useCallback"),
+                Expression::Identifier(id) => !hidden(&id.name) && react(&id.name).is_some_and(|i| i.name == "useCallback"),
                 Expression::StaticMemberExpression(m) => {
                     m.property.name == "useCallback" && matches!(&m.object, Expression::Identifier(o) if react(&o.name).is_some())
                 }
                 _ => false,
             };
-            hook && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|f| is_fn(imports, f))
+            hook && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|f| is_fn(imports, hidden, f))
         }
         _ => false,
+    }
+}
+
+impl Made<'_> {
+    fn makes_fn(&self, e: &Expression<'_>) -> bool {
+        is_fn(self.imports, &|n| self.hidden.contains(n), e)
     }
 }
 
 impl<'a> Visit<'a> for Made<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
-            && is_fn(self.imports, init)
+            && self.makes_fn(init)
         {
             self.names.insert(id.name.to_string());
         }
@@ -580,7 +599,7 @@ impl<'a> Visit<'a> for Made<'_> {
     }
 
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
-        if is_fn(self.imports, &it.value)
+        if self.makes_fn(&it.value)
             && let Some(k) = crate::flow::key_text(&it.key)
         {
             self.names.insert(k);
@@ -597,11 +616,7 @@ impl<'a> Visit<'a> for Made<'_> {
         walk::walk_statement(self, it);
     }
 
-    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
-        if !self.top {
-            walk::walk_function_body(self, it);
-        }
-    }
+    fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
 }
 
 /// Registrations at the top level (Rule 6.15): only a named handler, its own entry, wherever the
@@ -697,11 +712,11 @@ struct Entries<'f, 'a> {
     file: &'f workspace::File<'a>,
     points: &'f [EntryPoint],
     inside: Option<&'f str>,
-    /// The names the registering function can name a handler by (`made_in`).
+    /// The names the registering function can name a handler by: the file's (`made_fns`) and its own (`made_in`).
     made: &'f BTreeSet<String>,
     /// The names the registering function's body binds (`bound_in`), which hide the file's own.
     locals: &'f BTreeSet<String>,
-    /// The functions its body makes under a name (`made_in` without the file's).
+    /// The functions its body makes under a name (`made_in`).
     local_fns: &'f BTreeSet<String>,
     /// The written types of the registering function's parameters and locals (`jobs: Jobs`).
     types: &'f BTreeMap<String, String>,
@@ -816,6 +831,11 @@ impl<'a> Entries<'_, 'a> {
         self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
     }
 
+    /// Whether `e` makes a function (`is_fn`), React's `useCallback` hidden where the visit binds the name.
+    fn makes_fn(&self, e: &Expression<'_>) -> bool {
+        is_fn(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n) || self.local(n), e)
+    }
+
     /// For a name the registering function binds where the visit is, whether it makes it a
     /// function: the nearest block's binding decides (`{ const job = null }`), else its body's.
     fn local_fn(&self, name: &str) -> Option<bool> {
@@ -906,19 +926,22 @@ impl<'a> Entries<'_, 'a> {
         }
     }
 
+    /// The actor of the entry point a DOM element's prop names, if one does. The catalog lists
+    /// built-ins first: a project's own entry for the prop wins.
+    fn dom_actor(&self, prop: &str) -> Option<String> {
+        self.points.iter().rev().find_map(|p| match p {
+            EntryPoint::Jsx { props, actor } if crate::catalog::prop_matches(props, prop) => Some(actor.clone()),
+            _ => None,
+        })
+    }
+
     fn dom(&mut self, it: &JSXOpeningElement<'_>) {
         let (Some(component), JSXElementName::Identifier(tag)) = (self.inside, &it.name) else { return };
         for item in &it.attributes {
             let JSXAttributeItem::Attribute(attr) = item else { continue };
             let JSXAttributeName::Identifier(name) = &attr.name else { continue };
             let prop = name.name.as_str();
-            // The catalog lists built-ins first: a project's own entry for the prop wins.
-            let Some(actor) = self.points.iter().rev().find_map(|p| match p {
-                EntryPoint::Jsx { props, actor } if crate::catalog::prop_matches(props, prop) => Some(actor.clone()),
-                _ => None,
-            }) else {
-                continue;
-            };
+            let Some(actor) = self.dom_actor(prop) else { continue };
             let Some(JSXAttributeValue::ExpressionContainer(value)) = &attr.value else { continue };
             let Some(e) = value.expression.as_expression() else { continue };
             // Read from a parameter (a prop, `actions.remove`, or a nested function's): the caller's
@@ -993,12 +1016,12 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     // A block's names, a loop head's and a `catch`'s hide the file's own inside it only.
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
-        self.scope(lexical(&self.file.imports, &it.body), |e| walk::walk_block_statement(e, it));
+        self.scope(lexical(&|e| self.makes_fn(e), &it.body), |e| walk::walk_block_statement(e, it));
     }
 
     fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
         let names = match &it.init {
-            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(&self.file.imports, d),
+            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(&|e| self.makes_fn(e), d),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_statement(e, it));
@@ -1006,7 +1029,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
         let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(&self.file.imports, d),
+            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_in_statement(e, it));
@@ -1014,7 +1037,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
         let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(&self.file.imports, d),
+            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_of_statement(e, it));
@@ -1027,7 +1050,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
-        let names = it.cases.iter().flat_map(|c| lexical(&self.file.imports, &c.consequent)).collect();
+        let names = it.cases.iter().flat_map(|c| lexical(&|e| self.makes_fn(e), &c.consequent)).collect();
         self.scope(names, |e| walk::walk_switch_statement(e, it));
     }
 
@@ -1035,7 +1058,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     // `useCallback`) inside the registering function; functions handed to calls and object
     // properties are still read.
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        let bound_fn = it.init.as_ref().is_some_and(|e| is_fn(&self.file.imports, e));
+        let bound_fn = it.init.as_ref().is_some_and(|e| self.makes_fn(e));
         if self.inside.is_none() || !bound_fn {
             walk::walk_variable_declarator(self, it);
         }
@@ -1048,9 +1071,31 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         self.prop = was;
     }
 
+    // An inline function a DOM element's event prop holds runs on its event only, which no
+    // other entry's site wants: what it registers is not read. A component's props are, since
+    // the walk may call them (`<Job onDone={() => …} />`).
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
         self.dom(it);
-        walk::walk_jsx_opening_element(self, it);
+        if !matches!(it.name, JSXElementName::Identifier(_)) {
+            walk::walk_jsx_opening_element(self, it);
+            return;
+        }
+        self.visit_jsx_element_name(&it.name);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for item in &it.attributes {
+            if let JSXAttributeItem::Attribute(attr) = item
+                && let JSXAttributeName::Identifier(name) = &attr.name
+                && let Some(JSXAttributeValue::ExpressionContainer(value)) = &attr.value
+                && let Some(e) = value.expression.as_expression()
+                && matches!(e.without_parentheses(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+                && self.dom_actor(name.name.as_str()).is_some()
+            {
+                continue;
+            }
+            self.visit_jsx_attribute_item(item);
+        }
     }
 }
 
