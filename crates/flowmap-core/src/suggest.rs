@@ -113,8 +113,8 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             let Bound { names: locals, types, .. } = bound_in(def, params);
             let shadowed = params_of(params);
             let hidden = locals.iter().cloned().chain(shadowed.iter().cloned()).collect();
-            let made = made_in(f, &top, &hidden, def);
-            let local_fns = made_in(f, &BTreeSet::new(), &hidden, def);
+            let local_fns = made_in(f, &hidden, def);
+            let made: BTreeSet<String> = top.union(&local_fns).cloned().collect();
             let mut entries = Entries {
                 ws,
                 file: f,
@@ -348,11 +348,11 @@ fn made_fns(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> 
     made.names
 }
 
-/// What one registering function can name a handler by: `top`, and the functions its own body
-/// makes, not a nested function's (`function helper() { const job = () => … }`). `hidden` are the
-/// names it binds, which hide React's `useCallback` (`is_fn`).
-fn made_in(f: &workspace::File<'_>, top: &BTreeSet<String>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut made = Made { names: top.clone(), imports: &f.imports, hidden };
+/// The functions one registering function's own body makes under a name, not a nested
+/// function's (`function helper() { const job = () => … }`). `hidden` are the names it binds,
+/// which hide React's `useCallback` (`is_fn`).
+fn made_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut made = Made { names: BTreeSet::new(), imports: &f.imports, hidden };
     match def {
         FnDef::Func(func) => {
             if let Some(b) = &func.body {
@@ -581,10 +581,16 @@ fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> 
     }
 }
 
+impl Made<'_> {
+    fn makes_fn(&self, e: &Expression<'_>) -> bool {
+        is_fn(self.imports, &|n| self.hidden.contains(n), e)
+    }
+}
+
 impl<'a> Visit<'a> for Made<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
-            && is_fn(self.imports, &|n| self.hidden.contains(n), init)
+            && self.makes_fn(init)
         {
             self.names.insert(id.name.to_string());
         }
@@ -592,7 +598,7 @@ impl<'a> Visit<'a> for Made<'_> {
     }
 
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
-        if is_fn(self.imports, &|n| self.hidden.contains(n), &it.value)
+        if self.makes_fn(&it.value)
             && let Some(k) = crate::flow::key_text(&it.key)
         {
             self.names.insert(k);
@@ -705,11 +711,11 @@ struct Entries<'f, 'a> {
     file: &'f workspace::File<'a>,
     points: &'f [EntryPoint],
     inside: Option<&'f str>,
-    /// The names the registering function can name a handler by (`made_in`).
+    /// The names the registering function can name a handler by: the file's (`made_fns`) and its own (`made_in`).
     made: &'f BTreeSet<String>,
     /// The names the registering function's body binds (`bound_in`), which hide the file's own.
     locals: &'f BTreeSet<String>,
-    /// The functions its body makes under a name (`made_in` without the file's).
+    /// The functions its body makes under a name (`made_in`).
     local_fns: &'f BTreeSet<String>,
     /// The written types of the registering function's parameters and locals (`jobs: Jobs`).
     types: &'f BTreeMap<String, String>,
