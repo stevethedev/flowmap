@@ -502,7 +502,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
             return Some(Later::Whole);
         }
         // A React hook's functions run when React calls them, which the walk does not (it makes
-        // them only), except `useMemo`'s, which runs while rendering, and the ones it returns.
+        // them only), except `useMemo`'s, which runs while rendering, and those `useCallback`,
+        // `memo` and `forwardRef` hand back for the code to call (read above and by `registered`).
         let hook = workspace::react_hook(&self.ws.files.at(self.file).imports, &|n| self.is_bound(n), &it.callee);
         if hook.is_some_and(|h| h != "useMemo" && h != "useCallback" && !WRAPPERS.contains(&h.as_str())) {
             return Some(Later::Fns);
