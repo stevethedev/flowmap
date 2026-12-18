@@ -64,9 +64,16 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "delete-users-id | DELETE /users/[id] | app/users/[id]/route.ts#remove | Client | - | -",
             // An inline DOM handler: what it registers runs on the click only, so is not offered.
             "deferred-button-click | Deferred button Click | components/Deferred.tsx#Deferred | User | Click | components/Deferred.tsx:9",
+            // Nor a route one registers (`GET /later-click`).
+            "deferred-route-button-click | DeferredRoute button Click | components/Deferred.tsx#DeferredRoute | User | Click | components/Deferred.tsx:22",
+            // A React hook's callback runs when React calls it: what it registers is not offered, but
+            // `useMemo`'s runs while rendering (not `effect`, `GET /effect` or `layout`).
+            "schedule-memo | schedule memo | components/Effect.tsx#Effect | Scheduler | - | components/Effect.tsx:memo",
             // A catalog prop not `on` and a capital, a named handler in parentheses; never one read from a prop (Row.tsx, RowAlias).
             "form-form-action | Form form action | components/Form.tsx#Form | User | action | components/Form.tsx:8",
             "form-save-click | Form save Click | components/Form.tsx#Form | User | Click | components/Form.tsx:save",
+            // Not found: an element's inline handler on a line where a component is handed one for the
+            // same prop first (components/Covered.tsx), which the line site would run.
             // A named and an inline handler on one line: each its own use case.
             "mixed-save-click | Mixed save Click | components/Mixed.tsx#Mixed | User | Click | components/Mixed.tsx:save",
             "mixed-b-click | Mixed b Click | components/Mixed.tsx#Mixed | User | Click | components/Mixed.tsx:7",
@@ -100,6 +107,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-daily | schedule DAILY | jobs/digest.ts#startTwice | Scheduler | - | jobs/digest.ts:DAILY",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
+            // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
+            "register-job-daily | registerJob daily | jobs/mixed-actors.ts#startMixedActors | Queue | - | jobs/mixed-actors.ts:daily",
             // node-schedule's named form: the first listed argument that is a function (`handler = [1, 2]`).
             "schedule-job-digest | scheduleJob digest | jobs/named-schedule.ts#startNamed | Scheduler | - | jobs/named-schedule.ts:digest",
             // A `useCallback` that is not React's is any call: what it is handed may run.
@@ -188,6 +197,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // What an inline DOM handler registers runs later, not on the click.
     let deferred = &traces["deferred-button-click"];
     assert!(!deferred.contains("/deferred"), "{deferred}");
+    let memo = &traces["schedule-memo"];
+    assert!(memo.contains("/memo-job") && !memo.contains("/effect-job"), "{memo}");
+    let daily = &traces["register-job-daily"];
+    assert!(daily.contains("/queued") && !daily.contains("/scheduled"), "{daily}");
     // A line site is the inline handler's; the named one on its line is matched by its name only.
     let inline = &traces["mixed-b-click"];
     assert!(inline.contains("/inline") && !inline.contains("/save"), "{inline}");

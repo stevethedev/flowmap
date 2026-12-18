@@ -1581,6 +1581,21 @@ impl<'a> Visit<'a> for Mutated<'_> {
 /// React wrappers whose first argument is the component itself (Rule 7.1).
 pub(crate) const WRAPPERS: [&str; 2] = ["memo", "forwardRef"];
 
+/// The React function `callee` names: one imported from `react` and called by its name
+/// (`useEffect`), unless a local `hidden` names hides it there, or a member of React (`React.useEffect`).
+/// The walk reads hooks by it (Rule 7.2), and finding use cases does too (Rule 6.15).
+pub(crate) fn react_hook(imports: &HashMap<String, Import>, hidden: &dyn Fn(&str) -> bool, callee: &Expression<'_>) -> Option<String> {
+    let react = |name: &str| imports.get(name).filter(|i| i.module == "react");
+    match callee {
+        Expression::Identifier(id) if !hidden(id.name.as_str()) => react(id.name.as_str()).map(|i| i.name.clone()),
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(o) if react(o.name.as_str()).is_some() => Some(m.property.name.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn unwrap_wrapper<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
     let Expression::CallExpression(c) = e else {
         return e;

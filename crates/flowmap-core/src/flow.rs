@@ -9,10 +9,11 @@
 
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryOperator,
-    BindingPattern, CallExpression, ChainElement, Expression, ForStatementLeft, JSXAttribute, JSXAttributeItem, JSXAttributeName,
-    JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span, Statement,
-    TSSignature, TSType, TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, UnaryOperator, VariableDeclaration,
+    BindingPattern, CallExpression, ChainElement, Expression, ForStatementLeft, FunctionBody, JSXAttribute, JSXAttributeItem,
+    JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span,
+    Statement, SwitchCase, TSSignature, TSType, TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, UnaryOperator, VariableDeclaration,
 };
+use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use std::path::Path;
@@ -760,6 +761,47 @@ fn first_handed_fn(listed: &[usize], written: &[Argument<'_>], vals: &[Val]) -> 
 }
 
 /// After an undecided branch: a local holds what either side left in it.
+/// A branch constants may skip (`if`, `switch` case, conditional): its span, and whether it
+/// holds a function the walk could make (Rule 6.16).
+trait Branch: GetSpan {
+    fn visit(&self, v: &mut HoldsFn);
+    fn holds_fn(&self) -> bool {
+        let mut v = HoldsFn(false);
+        self.visit(&mut v);
+        v.0
+    }
+}
+
+impl Branch for Statement<'_> {
+    fn visit(&self, v: &mut HoldsFn) {
+        v.visit_statement(self);
+    }
+}
+
+impl Branch for Expression<'_> {
+    fn visit(&self, v: &mut HoldsFn) {
+        v.visit_expression(self);
+    }
+}
+
+impl Branch for SwitchCase<'_> {
+    fn visit(&self, v: &mut HoldsFn) {
+        v.visit_switch_case(self);
+    }
+}
+
+/// Whether a visited node holds a function or arrow (each has a body).
+struct HoldsFn(bool);
+
+impl<'a> Visit<'a> for HoldsFn {
+    fn visit_function_body(&mut self, _: &FunctionBody<'a>) {
+        self.0 = true;
+    }
+    fn visit_arrow_function_body(&mut self, _: &ArrowFunctionBody<'a>) {
+        self.0 = true;
+    }
+}
+
 fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
     for (k, v) in other {
         match into.get_mut(&k) {
@@ -2012,7 +2054,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             // A branch that constants rule out is pruned (Rule 8.2).
-            Statement::IfStatement(i) => match self.prune(frame, &i.test, i.consequent.span(), i.alternate.as_ref().map(GetSpan::span)) {
+            Statement::IfStatement(i) => match self.prune(frame, &i.test, &i.consequent, i.alternate.as_ref()) {
                 Some(true) => self.exec(frame, &i.consequent),
                 Some(false) => {
                     if let Some(alt) = &i.alternate {
@@ -2057,7 +2099,7 @@ impl<'a> Run<'_, 'a> {
                     running |= matches;
                     if !running {
                         // Constants skipped the case (Rule 8.2).
-                        self.mark_decided(frame, case.span);
+                        self.mark_decided(frame, case);
                         continue;
                     }
                     let pushed = value.is_none() && case.test.is_some();
@@ -2240,7 +2282,7 @@ impl<'a> Run<'_, 'a> {
     /// `decide`, for a branch it prunes: a box other than the entry that pruned one is kept
     /// (`decided`), since walked as an entry its parameters are unknown and both branches run.
     /// `yes` and `no` are the branches, so the one pruned is kept too (`pruned`).
-    fn prune(&mut self, frame: &Frame, test: &Expression<'_>, yes: Span, no: Option<Span>) -> Option<bool> {
+    fn prune<B: Branch>(&mut self, frame: &Frame, test: &Expression<'_>, yes: &B, no: Option<&B>) -> Option<bool> {
         let d = self.decide(frame, test);
         match d {
             Some(true) => no.into_iter().for_each(|s| self.mark_decided(frame, s)),
@@ -2253,14 +2295,18 @@ impl<'a> Run<'_, 'a> {
     /// Notes that constants skipped `skipped` in `frame`'s box, unless that box is the entry,
     /// which runs alike when walked on its own. The boxes on the stack above it, the entry's
     /// own aside, are decided too: walked as an entry, the constant they passed down is unknown
-    /// (Rule 6.16).
-    fn mark_decided(&mut self, frame: &Frame, skipped: Span) {
+    /// (Rule 6.16). Only a skipped branch holding a function is kept in `pruned`: one with none
+    /// cannot be the first function on its line.
+    fn mark_decided<B: Branch>(&mut self, frame: &Frame, skipped: &B) {
         if let Some((entry, above)) = self.stack.split_first()
             && *entry != frame.box_id
         {
             self.decided.extend(above.iter().filter(|b| *b != entry).cloned());
             self.decided.insert(frame.box_id.clone());
-            self.pruned.insert((frame.file, skipped.start, skipped.end));
+            if skipped.holds_fn() {
+                let span = skipped.span();
+                self.pruned.insert((frame.file, span.start, span.end));
+            }
         }
     }
 
@@ -2574,7 +2620,7 @@ impl<'a> Run<'_, 'a> {
                 Val::one(self.fresh(frame, b.span.start, deps))
             }
             Expression::ConditionalExpression(c) => {
-                match self.prune(frame, &c.test, c.consequent.span(), Some(c.alternate.span())) {
+                match self.prune(frame, &c.test, &c.consequent, Some(&c.alternate)) {
                     Some(true) => return self.eval(frame, &c.consequent),
                     Some(false) => return self.eval(frame, &c.alternate),
                     None => {}
@@ -2922,19 +2968,7 @@ impl<'a> Run<'_, 'a> {
 
     /// The name of a React hook or wrapper when `callee` is one imported from `react`.
     fn hook_name(&self, frame: &Frame, callee: &Expression<'_>) -> Option<String> {
-        let file = self.ws.files.at(frame.file);
-        match callee {
-            Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
-                file.imports.get(id.name.as_str()).filter(|i| i.module == "react").map(|i| i.name.clone())
-            }
-            Expression::StaticMemberExpression(m) => match &m.object {
-                Expression::Identifier(o) if file.imports.get(o.name.as_str()).is_some_and(|i| i.module == "react") => {
-                    Some(m.property.name.to_string())
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        crate::workspace::react_hook(&self.ws.files.at(frame.file).imports, &|n| frame.locals.contains_key(n), callee)
     }
 
     /// How the catalog would name `callee`: `(module, function)` for an imported function,
@@ -5414,7 +5448,12 @@ impl<'a> Run<'_, 'a> {
                     return Val::Closure(*c);
                 }
                 self.closures.push(Closure { def, file, box_id, env });
-                Val::Closure(self.closures.len() - 1)
+                let made = self.closures.len() - 1;
+                // Made again, it still runs only after its maker returned (Rule 6.16).
+                if self.deferred_closures.contains(c) {
+                    self.deferred_closures.insert(made);
+                }
+                Val::Closure(made)
             }
             other => other.clone(),
         }

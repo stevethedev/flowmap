@@ -242,6 +242,8 @@ struct Analysis {
     model: Model,
     tree: Tree,
     tier: u8,
+    /// The folder analyzed (`Job::src`): a start beside it is written only to the project holding it.
+    src: PathBuf,
     /// The use case as read for this analysis (`Job::like`): a start beside it takes its folder.
     like: Option<project::UseCase>,
 }
@@ -415,7 +417,7 @@ fn run_job(
     };
     let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
     let tier = if tier == Tier::Two { 2 } else { 1 };
-    (Ok((Analysis { model, tree, tier, like: job.like }, tier)), compiler)
+    (Ok((Analysis { model, tree, tier, src: job.src, like: job.like }, tier)), compiler)
 }
 
 fn millis(started: std::time::Instant) -> u32 {
@@ -1270,7 +1272,7 @@ mod settings_tests {
         assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
         assert!(lock(&state.across).put(0, Arc::new(Across { facts: Vec::new(), complete: true, cases: Vec::new() })));
         *lock(&state.earlier) =
-            Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1, like: None }, now: None });
+            Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1, src, like: None }, now: None });
         let health = flowmap_core::check::Health {
             id: "c".into(),
             entry: "app.ts#onSubmit".into(),

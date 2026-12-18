@@ -523,6 +523,46 @@ fn a_line_a_caller_decided_with_a_pruned_function_offers_no_start() {
     }
 }
 
+/// A line a caller's constant decided, where the pruned branch makes no function, still finds
+/// the line's own function first when the box runs as an entry: it starts there (Rule 6.16).
+#[test]
+fn a_line_a_caller_decided_with_a_pruned_branch_making_no_function_starts_there() {
+    for (name, body) in [
+        ("if", "  if (flag) erase(\"skip\"); queue.process(\"digest\", (b: string) => save(b));\n"),
+        ("switch", "  switch (flag) { case true: erase(\"skip\"); } queue.process(\"digest\", (b: string) => save(b));\n"),
+        ("ternary", "  const x = flag ? erase(\"skip\") : x0; queue.process(\"digest\", (b: string) => save(b));\n"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("flowmap-start-decided-plain-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+        std::fs::write(dir.join("store.ts"), store).unwrap();
+        let worker = [
+            "import * as queue from \"bullish\";\n",
+            "import { erase, save } from \"./store\";\n",
+            "export function main(): void {\n",
+            "  register(false);\n",
+            "}\n",
+            "export function register(flag: boolean, x0?: string): void {\n",
+            body,
+            "}\n",
+        ]
+        .concat();
+        std::fs::write(dir.join("worker.ts"), worker).unwrap();
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let opts = Options::new(Tier::One, Level::Function);
+        let model = analyze_model(&dir, &entry, &opts).unwrap();
+        let starts: Vec<_> =
+            model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+        assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:7".to_owned()))], "{name}: {:#?}", model.unknown_calls());
+        let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:7".into()) };
+        let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+        assert!(trace.contains("store.ts#save"), "{name}: {trace}");
+        drop(std::fs::remove_dir_all(dir));
+    }
+}
+
 /// A branch a callee pruned because its caller passed a constant (`register(false)` hands
 /// `flag` to `helper`) is not pruned when the caller is walked as an entry, so a key there may
 /// find the callee's function first. The caller is decided too, and its function starts at its
@@ -618,6 +658,56 @@ fn a_function_made_in_a_returned_closure_offers_no_start() {
         }
         drop(std::fs::remove_dir_all(dir));
     }
+}
+
+/// A function made in a returned closure (`factory`'s) stays one that offers no start when a
+/// later call reuses the walk that made it (Rule 5.1) and makes it again for other captures:
+/// both calls reach `g` through the same last three calls, with arguments made alike (Rule 6.16).
+#[test]
+fn a_function_a_reused_walk_makes_again_in_a_returned_closure_offers_no_start() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-reused-returned-closure-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { save } from \"./store\";\n",
+        "type Doc = { v: string };\n",
+        "type Cb = (j: string) => string;\n",
+        "function w1(x: Doc, f: (x: Doc) => Cb): Cb { return w2(x, f); }\n",
+        "function w2(x: Doc, f: (x: Doc) => Cb): Cb { return w3(x, f); }\n",
+        "function w3(x: Doc, f: (x: Doc) => Cb): Cb { return w4(x, f); }\n",
+        "function w4(x: Doc, f: (x: Doc) => Cb): Cb { return f(x); }\n",
+        "function make(seed: string): Doc { return { v: seed }; }\n",
+        "function factory(dep: Doc): () => Cb {\n",
+        "  return () =>\n",
+        "    (j: string) => save(j + dep.v);\n",
+        "}\n",
+        "function g(dep: Doc): Cb {\n",
+        "  const r = factory(dep);\n",
+        "  return r();\n",
+        "}\n",
+        "export function main(seed: string): void {\n",
+        "  const a = make(seed);\n",
+        "  const b = make(seed);\n",
+        "  queue.process(\"one\", w1(a, g));\n",
+        "  queue.process(\"two\", w1(b, g));\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let process: Vec<_> = model.unknown_calls().iter().filter(|u| u.callee == "queue.process").collect();
+    assert_eq!(process.len(), 2, "{:#?}", model.unknown_calls());
+    assert!(process.iter().all(|u| u.starts.is_empty()), "{process:#?}");
+    for u in model.unknown_calls() {
+        for s in &u.starts {
+            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+            assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
+        }
+    }
+    drop(std::fs::remove_dir_all(dir));
 }
 
 /// A function made by a closure the entry made (`register`) but called from another
