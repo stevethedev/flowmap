@@ -1339,26 +1339,32 @@ fn def_params<'d>(def: &FnDef<'d>) -> &'d FormalParameters<'d> {
 fn made_in(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: &BTreeSet<String>) -> MadeFns {
     let hidden: BTreeSet<String> = locals.iter().cloned().chain(params_of(def_params(def))).collect();
     let mut made = Made { ws, file, out: MadeFns::default(), deep: false, hidden: &hidden };
-    match def {
-        FnDef::Func(func) => {
-            if let Some(b) = &func.body {
-                walk::walk_function_body(&mut made, b);
-            }
-        }
-        FnDef::Arrow(a) => match &a.body {
-            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(&mut made, b),
-            other => {
-                if let Some(e) = other.as_expression() {
-                    made.visit_expression(e);
-                }
-            }
-        },
-    }
+    walk_own_body(&mut made, def);
     made.out
 }
 
 fn indexed(f: &workspace::File<'_>) -> BTreeSet<String> {
     f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect()
+}
+
+/// Walks a function's body (an arrow's expression, if that is its body) without visiting the
+/// function itself, so a visitor that skips nested functions still reads this one.
+fn walk_own_body<'a>(v: &mut impl Visit<'a>, def: &FnDef<'a>) {
+    match def {
+        FnDef::Func(func) => {
+            if let Some(b) = &func.body {
+                walk::walk_function_body(v, b);
+            }
+        }
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(v, b),
+            other => {
+                if let Some(e) = other.as_expression() {
+                    v.visit_expression(e);
+                }
+            }
+        },
+    }
 }
 
 /// The names a registering function's own body binds, which hide what the file makes under
@@ -1935,21 +1941,7 @@ struct Entries<'f, 'a> {
 /// which may never run.
 fn called_in(def: &FnDef<'_>) -> BTreeSet<String> {
     let mut c = Called(BTreeSet::new());
-    match def {
-        FnDef::Func(func) => {
-            if let Some(b) = &func.body {
-                walk::walk_function_body(&mut c, b);
-            }
-        }
-        FnDef::Arrow(a) => match &a.body {
-            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(&mut c, b),
-            other => {
-                if let Some(e) = other.as_expression() {
-                    c.visit_expression(e);
-                }
-            }
-        },
-    }
+    walk_own_body(&mut c, def);
     c.0
 }
 

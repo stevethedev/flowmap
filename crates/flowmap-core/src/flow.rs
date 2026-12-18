@@ -5498,7 +5498,8 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// Runs one event handler as its own use case, actor User (Rule 6.2).
+    /// Runs one event handler as its own use case (Rule 6.2): the User's, unless the entry or a
+    /// jsx entry point names another actor (Rule 6.15).
     fn run_handler(&mut self, h: &Handler) {
         self.case += 1;
         let Some(t) = self.target(Val::Closure(h.closure)) else {
