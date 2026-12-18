@@ -7,11 +7,12 @@
 //! components, hooks and callback props (Rule 7). Event handlers met on the way become their
 //! own use cases. Then writes the trace.
 
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryOperator,
-    BindingPattern, CallExpression, ChainElement, Expression, ForStatementLeft, FunctionBody, JSXAttribute, JSXAttributeItem,
-    JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span,
-    Statement, SwitchCase, TSSignature, TSType, TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, UnaryOperator, VariableDeclaration,
+    BindingPattern, CallExpression, ChainElement, Expression, ForStatementLeft, JSXAttribute, JSXAttributeItem, JSXAttributeName,
+    JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span, Statement, SwitchCase,
+    TSSignature, TSType, TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, UnaryOperator, VariableDeclaration,
 };
 use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
@@ -568,10 +569,10 @@ struct Run<'w, 'a> {
     /// How many times `decided` was extended: a walk that moved it decided its callers, and a
     /// reuse of it decides the callers it has then (`Summary::decides`).
     decisions: usize,
-    /// What those decisions skipped (file, start, end), once each however often the walk passes:
-    /// a function made there, walked as an entry, may be the first on a line that the function
-    /// this walk made there shares (Rule 6.16).
-    pruned: BTreeSet<(usize, u32, u32)>,
+    /// Where the functions those decisions skipped start (file, start), once each however often
+    /// the walk passes: walked as an entry, one may be the first on a line that the function this
+    /// walk made there shares (Rule 6.16).
+    pruned: BTreeSet<(usize, u32)>,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
@@ -694,12 +695,12 @@ fn first_handed_fn(listed: &[usize], written: &[Argument<'_>], vals: &[Val]) -> 
         .find(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
 }
 
-/// A branch constants may skip (`if`, `switch` case, conditional): its span, and whether it
-/// holds a function the walk could make (Rule 6.16).
-trait Branch: GetSpan {
+/// A branch constants may skip (`if`, `switch` case, conditional), and where the functions the
+/// walk could make in it start (Rule 6.16).
+trait Branch {
     fn visit(&self, v: &mut HoldsFn);
-    fn holds_fn(&self) -> bool {
-        let mut v = HoldsFn(false);
+    fn fn_starts(&self) -> Vec<u32> {
+        let mut v = HoldsFn(Vec::new());
         self.visit(&mut v);
         v.0
     }
@@ -723,15 +724,16 @@ impl Branch for SwitchCase<'_> {
     }
 }
 
-/// Whether a visited node holds a function or arrow (each has a body).
-struct HoldsFn(bool);
+/// Where the functions and arrows inside a visited node start, nested ones too.
+struct HoldsFn(Vec<u32>);
 
 impl<'a> Visit<'a> for HoldsFn {
-    fn visit_function_body(&mut self, _: &FunctionBody<'a>) {
-        self.0 = true;
-    }
-    fn visit_arrow_function_body(&mut self, _: &ArrowFunctionBody<'a>) {
-        self.0 = true;
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        match kind {
+            AstKind::Function(f) => self.0.push(f.span.start),
+            AstKind::ArrowFunctionExpression(a) => self.0.push(a.span.start),
+            _ => {}
+        }
     }
 }
 
@@ -2134,12 +2136,11 @@ impl<'a> Run<'_, 'a> {
     /// Notes that constants skipped `skipped` in `frame`'s box, unless that box is the entry,
     /// which runs alike when walked on its own. The boxes on the stack above it, the entry's
     /// own aside, are decided too: walked as an entry, the constant they passed down is unknown
-    /// (Rule 6.16). Only a skipped branch holding a function is kept in `pruned`: one with none
-    /// cannot be the first function on its line.
+    /// (Rule 6.16). Where the skipped branch's functions start is kept in `pruned`: only a line
+    /// one starts on can find it first.
     fn mark_decided<B: Branch>(&mut self, frame: &Frame, skipped: &B) {
-        if self.decide_callers(&frame.box_id) && skipped.holds_fn() {
-            let span = skipped.span();
-            self.pruned.insert((frame.file, span.start, span.end));
+        if self.decide_callers(&frame.box_id) {
+            self.pruned.extend(skipped.fn_starts().into_iter().map(|start| (frame.file, start)));
         }
     }
 
@@ -3314,14 +3315,15 @@ impl<'a> Run<'_, 'a> {
         self.made.range((file, from)..(file, to)).min_by_key(|(_, order)| **order).map(|(made, _)| *made) == Some(at)
     }
 
-    /// Whether closure `i`'s box was decided and a branch it skipped shares the closure's line:
-    /// walked as an entry, that branch runs and its function may be the first there (Rule 6.16).
+    /// Whether closure `i`'s box was decided and a function a branch it skipped starts on the
+    /// closure's line: walked as an entry, that branch runs and its function may be the first there
+    /// (Rule 6.16).
     fn shares_pruned_line(&self, i: usize) -> bool {
         let cl = self.closures.at(i);
         self.decided.contains(&cl.box_id)
             && self
                 .line_bounds(cl.file, cl.def.span_start())
-                .is_some_and(|(from, to)| self.pruned.range((cl.file, 0, 0)..=(cl.file, to, u32::MAX)).any(|&(_, _, end)| from <= end))
+                .is_some_and(|(from, to)| self.pruned.range((cl.file, from)..(cl.file, to)).next().is_some())
     }
 
     /// The start and end of the line holding byte `start` of `file`.

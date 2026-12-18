@@ -563,6 +563,40 @@ fn a_line_a_caller_decided_with_a_pruned_branch_making_no_function_starts_there(
     }
 }
 
+/// A pruned branch counts only where its functions start: one that ends on a later line, beside
+/// the line's own function, leaves that function first there, so it starts at its line (Rule 6.16).
+#[test]
+fn a_line_a_pruned_branch_only_ends_on_starts_there() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-decided-ends-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register(false);\n",
+        "}\n",
+        "export function register(flag: boolean): void {\n",
+        "  if (flag) {\n",
+        "    queue.process(\"digest\", (a: string) => erase(a));\n",
+        "  } queue.later((b: string) => save(b));\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> =
+        model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+    assert_eq!(starts, [(0, "worker.ts#register".to_owned(), Some("worker.ts:9".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// A branch a callee pruned because its caller passed a constant (`register(false)` hands
 /// `flag` to `helper`) is not pruned when the caller is walked as an entry, so a key there may
 /// find the callee's function first. The caller is decided too, and its function starts at its
