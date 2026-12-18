@@ -17,3 +17,17 @@ export function startBeforeNested(): void {
     () => digest(),
   )
 }
+
+// The same key inside and around: the walk collects the outer registration's handler for the
+// site first, so that one is offered.
+export function startNestedSameKey(): void {
+  registerAfter(
+    'same',
+    () => {
+      registerJob('same', async () => {
+        await fetch('/same-inner')
+      })
+    },
+    () => digest(),
+  )
+}

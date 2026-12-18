@@ -1582,14 +1582,14 @@ impl<'a> Visit<'a> for Mutated<'_> {
 pub(crate) const WRAPPERS: [&str; 2] = ["memo", "forwardRef"];
 
 /// The React function `callee` names: one imported from `react` and called by its name
-/// (`useEffect`), unless a local `hidden` names hides it there, or a member of React (`React.useEffect`).
+/// (`useEffect`), or a member of React (`React.useEffect`), unless a local `hidden` names hides the name there.
 /// The walk reads hooks by it (Rule 7.2), and finding use cases does too (Rule 6.15).
 pub(crate) fn react_hook(imports: &HashMap<String, Import>, hidden: &dyn Fn(&str) -> bool, callee: &Expression<'_>) -> Option<String> {
     let react = |name: &str| imports.get(name).filter(|i| i.module == "react");
     match callee {
         Expression::Identifier(id) if !hidden(id.name.as_str()) => react(id.name.as_str()).map(|i| i.name.clone()),
         Expression::StaticMemberExpression(m) => match &m.object {
-            Expression::Identifier(o) if react(o.name.as_str()).is_some() => Some(m.property.name.to_string()),
+            Expression::Identifier(o) if !hidden(o.name.as_str()) && react(o.name.as_str()).is_some() => Some(m.property.name.to_string()),
             _ => None,
         },
         _ => None,

@@ -602,6 +602,9 @@ struct Run<'w, 'a> {
     /// cases, and the boxes that called them there: walked as an entry they may run another branch,
     /// so a key there may find another function (Rule 6.16).
     decided: HashSet<String>,
+    /// How many times `decided` was extended: a walk that moved it decided its callers, and a
+    /// reuse of it decides the callers it has then (`Summary::decides`).
+    decisions: usize,
     /// What those decisions skipped (file, start, end), once each however often the walk passes:
     /// a function made there, walked as an entry, may be the first on a line that the function
     /// this walk made there shares (Rule 6.16).
@@ -934,6 +937,7 @@ fn setup<'w, 'a>(
         deferred_closures: HashSet::new(),
         live: HashMap::new(),
         decided: HashSet::new(),
+        decisions: 0,
         pruned: BTreeSet::new(),
         entry_actor: entry.actor.clone(),
         entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
@@ -2298,16 +2302,24 @@ impl<'a> Run<'_, 'a> {
     /// (Rule 6.16). Only a skipped branch holding a function is kept in `pruned`: one with none
     /// cannot be the first function on its line.
     fn mark_decided<B: Branch>(&mut self, frame: &Frame, skipped: &B) {
-        if let Some((entry, above)) = self.stack.split_first()
-            && *entry != frame.box_id
-        {
-            self.decided.extend(above.iter().filter(|b| *b != entry).cloned());
-            self.decided.insert(frame.box_id.clone());
-            if skipped.holds_fn() {
-                let span = skipped.span();
-                self.pruned.insert((frame.file, span.start, span.end));
-            }
+        if self.decide_callers(&frame.box_id) && skipped.holds_fn() {
+            let span = skipped.span();
+            self.pruned.insert((frame.file, span.start, span.end));
         }
+    }
+
+    /// Marks `at` and the boxes on the stack above it, the entry aside, decided; false when `at`
+    /// is the entry. A reused walk that decided (`Summary::decides`) decides the callers it has
+    /// now (Rule 6.16).
+    fn decide_callers(&mut self, at: &str) -> bool {
+        let Some((entry, above)) = self.stack.split_first() else { return false };
+        if entry == at {
+            return false;
+        }
+        self.decided.extend(above.iter().filter(|b| *b != entry).cloned());
+        self.decided.insert(at.to_owned());
+        self.decisions = self.decisions.wrapping_add(1);
+        true
     }
 
     /// Whether constants decide `test`: `===`, `!==`, `==`, `!=`, `!`, literal booleans.
@@ -3134,12 +3146,6 @@ impl<'a> Run<'_, 'a> {
         let at = |p: &&EntryPoint| self.ws.catalog.entry_point.iter().position(|q| std::ptr::eq(q, *p));
         // On a tie (the same entry) the first, discovery's.
         handler([read, typed].into_iter().flatten().min_by_key(at)?)
-    }
-
-    /// The argument of a call that an entry point registers (`entry_point_handler`): the first it
-    /// lists that is written there and gave a function when the call ran (Rule 6.15).
-    fn registered_arg(&self, frame: &Frame, callee: &Expression<'_>, written: &[Argument<'_>], vals: &[Val]) -> Option<usize> {
-        first_handed_fn(self.entry_point_handler(frame, callee)?, written, vals)
     }
 
     /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
@@ -4627,14 +4633,16 @@ impl<'a> Run<'_, 'a> {
             self.eval_args(frame, &c.arguments);
             return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
         }
-        // Named before the arguments run, which may rebind the receiver's name.
+        // Named before the arguments run, which may rebind the receiver's name; so is the
+        // argument an entry point registers.
         let named = self.call_name(frame, &c.callee, &receiver);
+        let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
         let noted = self.note_unknown(frame, &c.callee, named, &given, c.span.start, Some((c, &args)));
         // The function an entry point registers, as discovery reads the call (a `module = "*"`
         // entry on a receiver with no catalog name too), else by the catalog's name for it.
-        let registered = self.registered_arg(frame, &c.callee, &c.arguments, &args).or(noted);
+        let registered = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args)).or(noted);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));
@@ -4864,6 +4872,9 @@ impl<'a> Run<'_, 'a> {
                 self.read_parts.truncate(parts_from);
             }
             let result = self.replay(s, map, &mut callee);
+            if s.decides {
+                self.decide_callers(&t.box_id);
+            }
             callee.ret = vec![result];
             callee.made_below = s.made_below.clone();
             callee.made_below.insert(s.born);
@@ -4893,6 +4904,7 @@ impl<'a> Run<'_, 'a> {
             if self.recording > 0 {
                 self.entered.push(summary::box_hash(&t.box_id));
             }
+            let decisions = self.decisions;
             let outer_deepest = std::mem::replace(&mut self.deepest, entry_len);
             let outer_inline = self.deepest_inline.take();
             self.stack.push(t.box_id.clone());
@@ -4935,6 +4947,7 @@ impl<'a> Run<'_, 'a> {
                     queues: summary::first_seen(self.read_queues.get(queues..).unwrap_or_default()),
                     reach,
                     made: Box::default(),
+                    decides: self.decisions != decisions,
                 };
                 fresh = Some((key, summary));
             }

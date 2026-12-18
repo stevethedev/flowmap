@@ -710,6 +710,49 @@ fn a_function_a_reused_walk_makes_again_in_a_returned_closure_offers_no_start() 
     drop(std::fs::remove_dir_all(dir));
 }
 
+/// A callee that pruned a branch (`w4`, given `off` from the top) decides its callers even
+/// when a later call reuses its walk (Rule 5.1): `keep` reaches `w4` through the same last
+/// three calls as `digest`, so `w4` is not walked again, yet `keep` is decided too and its
+/// function starts at its line, not by a key `w4`'s skipped function would claim (Rule 6.16).
+#[test]
+fn a_caller_a_reused_walk_decided_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-reused-decided-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  const off = false;\n",
+        "  digest(off); keep(off);\n",
+        "}\n",
+        "function digest(flag: boolean): void { w1(flag); }\n",
+        "export function keep(flag: boolean): void {\n",
+        "  w1(flag);\n",
+        "  queue.process(\"digest\", (b: string) => save(b));\n",
+        "}\n",
+        "function w1(flag: boolean): void { w2(flag); }\n",
+        "function w2(flag: boolean): void { w3(flag); }\n",
+        "function w3(flag: boolean): void { w4(flag); }\n",
+        "function w4(flag: boolean): void {\n",
+        "  if (flag) queue.process(\"digest\", (a: string) => erase(a));\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> =
+        model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+    assert_eq!(starts, [(1, "worker.ts#keep".to_owned(), Some("worker.ts:10".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#keep".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// A function made by a closure the entry made (`register`) but called from another
 /// component's click handler (`Child`'s) runs only while that handler does, after the entry's
 /// own body has returned: no start is offered for it, and every start offered analyzes

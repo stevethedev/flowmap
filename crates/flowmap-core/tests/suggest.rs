@@ -98,6 +98,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // A registration inside the argument that runs first: offered, and the nearest registration decides.
             "register-job-inner | registerJob inner | jobs/before-nested.ts#startBeforeNested | Queue | - | jobs/before-nested.ts:inner",
             "register-after-outer | registerAfter outer | jobs/before-nested.ts#startBeforeNested | Queue | - | jobs/before-nested.ts:outer",
+            // One key inside and around: the outer registration, which the walk collects for the site first.
+            "register-after-same | registerAfter same | jobs/before-nested.ts#startNestedSameKey | Queue | - | jobs/before-nested.ts:same",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
             "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
             // Kept under a name at the top level too (`task`): the same entry, offered once.
@@ -113,11 +115,15 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-job-digest | scheduleJob digest | jobs/named-schedule.ts#startNamed | Scheduler | - | jobs/named-schedule.ts:digest",
             // A `useCallback` that is not React's is any call: what it is handed may run.
             "schedule-0-8 | schedule 0 8 * * * | jobs/namespaced-callback.ts#startWithHooks | Scheduler | - | jobs/namespaced-callback.ts:17",
+            // Nor is `React.useCallback` where a parameter named `React` hides the import.
+            "schedule-0-6 | schedule 0 6 * * * | jobs/namespaced-callback.ts#startShadowedReact | Scheduler | - | jobs/namespaced-callback.ts:27",
             // Not `inner`: it is inside the outer registration's handler, which runs later (jobs/nested.ts).
             "schedule-outer | schedule outer | jobs/nested.ts#startNested | Scheduler | - | jobs/nested.ts:outer",
             // Nor a route inside a scheduled handler (`GET /later`): only the schedule.
             "schedule-routes | schedule routes | jobs/nested.ts#startRoutesLater | Scheduler | - | jobs/nested.ts:routes",
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
+            // A private field's written type (`this.#jobs: Jobs`).
+            "register-after-private | registerAfter private | jobs/private-field.ts#PrivateWorker.start | Queue | - | jobs/private-field.ts:private",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
             // A nested function's parameter or local hides the import only inside it.
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
@@ -190,6 +196,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(typed.contains("jobs/typed-param.ts#digest") && !typed.contains("jobs/typed-param.ts#before"), "{typed}");
     assert!(traces["schedule-job-digest"].contains("/named"), "{}", traces["schedule-job-digest"]);
     assert!(traces["schedule-0-8"].contains("/hooks"), "{}", traces["schedule-0-8"]);
+    assert!(traces["schedule-0-6"].contains("/shadowed-react"), "{}", traces["schedule-0-6"]);
     let twice = &traces["schedule-daily"];
     assert!(twice.contains("jobs/send.ts#sendDigest") && !twice.contains("/second"), "{twice}");
     let block = &traces["schedule-0-7"];
@@ -216,6 +223,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(inner.contains("/inner") && !inner.contains("/outer"), "{inner}");
     let outer = &traces["register-after-outer"];
     assert!(outer.contains("/outer") && !outer.contains("/inner"), "{outer}");
+    let one_key = &traces["register-after-same"];
+    assert!(one_key.contains("/outer") && !one_key.contains("/same-inner"), "{one_key}");
+    let private = &traces["register-after-private"];
+    assert!(private.contains("jobs/private-field.ts#digest") && !private.contains("jobs/private-field.ts#before"), "{private}");
     let aliased = &traces["register-after-aliased"];
     assert!(aliased.contains("jobs/send.ts#sendDigest") && !aliased.contains("jobs/aliased.ts#before"), "{aliased}");
 }

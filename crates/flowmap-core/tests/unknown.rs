@@ -592,3 +592,20 @@ fn an_unknown_call_is_named_by_its_receiver_before_the_arguments_run() {
     let rows = unknown_with("receiver-first-ignored", &files, "[[ignore]]\nmodule = \"b-sdk\"\nfunction = \"B.request\"\n");
     assert_eq!(rows, ["a-sdk A.request"]);
 }
+
+#[test]
+fn an_entry_points_handler_is_read_from_the_receiver_before_the_arguments_run() {
+    // `client.register(job, (client = new B(), before))`: A's entry registers argument 0, so the
+    // job waits and `before` runs here, even though the arguments leave a B in `client`.
+    let files = [(
+        "src/main.ts",
+        "import { A } from \"a-sdk\";\nimport { B } from \"b-sdk\";\nimport { doJob } from \"job-sdk\";\n\
+         import { doBefore } from \"before-sdk\";\n\n\
+         function before() {\n  doBefore();\n}\n\n\
+         export function run() {\n  let client: A | B = new A();\n  client.register(() => doJob(), (client = new B(), before));\n}\n",
+    )];
+    let points = "[[entry_point]]\nform = \"call\"\nmodule = \"a-sdk\"\nfunction = \"A.register\"\nhandler = 0\nactor = \"Queue\"\n\n\
+                  [[entry_point]]\nform = \"call\"\nmodule = \"b-sdk\"\nfunction = \"B.register\"\nhandler = 1\nactor = \"Queue\"\n";
+    let rows = unknown_with("handler-receiver-first", &files, points);
+    assert_eq!(rows, ["before-sdk doBefore"]);
+}
