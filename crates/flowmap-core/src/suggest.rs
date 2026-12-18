@@ -736,11 +736,13 @@ impl<'w, 'a> Schedules<'w, 'a> {
     }
 
     /// Whether options repeat: `{ repeat: … }`, a `const` local holding one (`repeat_locals`), or
-    /// a call to a workspace function whose returned object has a `repeat` key of its own.
+    /// a call to a workspace function whose returned object has a `repeat` key of its own, awaited or not.
     fn repeats(&self, options: &Expression<'_>) -> bool {
         match options.without_parentheses() {
             Expression::ObjectExpression(o) => has_repeat(o),
             Expression::Identifier(id) => self.repeat_locals.contains(id.name.as_str()),
+            // `await options()`, as the walk reads it: what is awaited.
+            Expression::AwaitExpression(a) => self.repeats(&a.argument),
             Expression::CallExpression(call) => {
                 let Expression::Identifier(id) = call.callee.without_parentheses() else {
                     return false;
@@ -2488,6 +2490,23 @@ mod tests {
         assert_eq!(schedules(&files, catalog), ["mail schedule | main.ts:mail:schedule"]);
         let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:mail:schedule");
         assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+    }
+
+    /// Options an async helper returns repeat when awaited, inline or through a `const`, as the
+    /// walk reads `await` (Rule 6.18).
+    #[test]
+    fn awaited_repeating_options_are_a_schedule() {
+        let opts = "export async function options() {\n  return { repeat: { every: 1 } };\n}\n";
+        for body in ["q.add(\"x\", {}, await options());", "const o = await options();\n  q.add(\"x\", {}, o);"] {
+            let main = format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ options }} from \"./opts\";\n\
+                 export async function main() {{\n  const q = new Queue(\"mail\");\n  {body}\n}}\n"
+            );
+            let files = [("main.ts", main.as_str()), ("opts.ts", opts)];
+            assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{main}");
+            let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{main}");
+        }
     }
 
     /// A parameter hides an imported function of its name: `options()` there is not the helper

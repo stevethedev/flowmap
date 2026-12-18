@@ -673,6 +673,9 @@ struct Run<'w, 'a> {
     /// The schedules the setup made that a wanted site names: kept when the setup's own
     /// effects are dropped, as the use case itself (Rule 6.18).
     schedules: Vec<Scheduled>,
+    /// How many repeating adds the walk has met, wanted or not: a walk that met one is not
+    /// reused, since a later call's add may name a wanted site this one did not (Rule 6.18).
+    repeating_adds: usize,
     /// What walks of boxes gave their callers, for later calls like them (Rule 5.1).
     summaries: HashMap<summary::Digest, std::sync::Arc<summary::Summary>>,
     /// For exchanges with a queue named by its receiver, that receiver (Rule 6.14): a reuse
@@ -969,6 +972,7 @@ fn setup<'w, 'a>(
         delivers: BTreeMap::new(),
         made_by: HashMap::new(),
         schedules: Vec::new(),
+        repeating_adds: 0,
         summaries: HashMap::new(),
         receivers: HashMap::new(),
         cuts: Vec::new(),
@@ -2558,8 +2562,9 @@ impl<'a> Run<'_, 'a> {
                     self.data.at_mut(d).ty.named = Some(named);
                 }
                 // Made for the name it was given, which names the queue a sink on it goes to
-                // (Rule 6.18): `new Queue("reports")`, `new BullMQQueueClient(name, …)`.
-                if let Some(p) = n.arguments.first().and_then(|a| a.as_expression()).and_then(|e| self.path_of(frame, e)) {
+                // (Rule 6.18): `new Queue("reports")`, `new BullMQQueueClient(name, …)`; a string whole,
+                // in kebab case, so `new Queue("daily digest")` is `daily-digest`.
+                if let Some(p) = self.expr_name(frame, n.arguments.first().and_then(|a| a.as_expression())) {
                     self.made_by.insert(d, p);
                 }
                 if class.is_some() {
@@ -3951,8 +3956,9 @@ impl<'a> Run<'_, 'a> {
             .and_then(|i| args.get(i))
             .filter(|v| self.repeats(v))
             .and(target.as_ref())
-            .map(|q| format!("{}:{q}:schedule", self.ws.files.at(frame.file).rel))
-            .and_then(|site| self.site_match(&site));
+            .map(|q| format!("{}:{q}:schedule", self.ws.files.at(frame.file).rel));
+        self.repeating_adds += usize::from(schedule.is_some());
+        let schedule = schedule.and_then(|site| self.site_match(&site));
         // A queue named by a store the receiver is: the walk depends on what the store holds now,
         // whether its field was written from a key or from a value (Rule 6.14), and on how the
         // store dispatches, since the sink was found by it and the store was not read through
@@ -4026,12 +4032,12 @@ impl<'a> Run<'_, 'a> {
         })
     }
 
-    /// A sink the catalog names on an interface workspace class `class` implements.
+    /// A sink the catalog names on an interface workspace class `class` implements: the first
+    /// in catalog order among them, as finding use cases takes it.
     fn interface_sink(&self, file: usize, class: &str, method: &str) -> Option<(Sink, String)> {
-        self.ws.implemented(file, class).into_iter().find_map(|(module, ty)| {
-            let function = format!("{ty}.{method}");
-            self.ws.catalog.sink(&module, &function).map(|s| (s.clone(), function))
-        })
+        let calls: Vec<(String, String)> =
+            self.ws.implemented(file, class).into_iter().map(|(module, ty)| (module, format!("{ty}.{method}"))).collect();
+        self.ws.catalog.first_sink(&calls).map(|(s, function)| (s.clone(), function.to_owned()))
     }
 
     /// A call to a catalog sink: what it delivers, to its actor when it names one (Rule 6.3).
@@ -4048,11 +4054,9 @@ impl<'a> Run<'_, 'a> {
     fn repeats(&self, v: &Val) -> bool {
         match v {
             Val::Group(items, ..) => items.iter().any(|(k, _)| k == "repeat"),
-            // An object a function returned keeps its keys; one read in parts, its parts.
-            Val::Data(ds) => ds.iter().any(|d| {
-                self.data.at(*d).fields.iter().any(|(k, _)| k == "repeat")
-                    || self.intern.contains_key(&Origin::Part(*d, "repeat".to_owned()))
-            }),
+            // An object a function returned keeps its keys, only those it was written with:
+            // reading `repeat` from one that lacks it is no repeat.
+            Val::Data(ds) => ds.iter().any(|d| self.data.at(*d).fields.iter().any(|(k, _)| k == "repeat")),
             _ => false,
         }
     }
@@ -4660,7 +4664,7 @@ impl<'a> Run<'_, 'a> {
             let x = self.data.at_mut(result);
             x.ty.named = Some((package, public));
             x.ty.class = class;
-            if let Some(p) = c.arguments.first().and_then(|a| a.as_expression()).and_then(|e| self.path_of(frame, e)) {
+            if let Some(p) = self.expr_name(frame, c.arguments.first().and_then(|a| a.as_expression())) {
                 self.made_by.insert(result, p);
             }
         }
@@ -4894,7 +4898,7 @@ impl<'a> Run<'_, 'a> {
             let entry_len = self.stack.len();
             let outer_cuts = std::mem::take(&mut self.cuts);
             let outer_limited = std::mem::take(&mut self.limited);
-            let handlers = self.handlers.len();
+            let (handlers, repeating) = (self.handlers.len(), self.repeating_adds);
             let (exchanges, journal, entered, read, parts, queues) =
                 (self.exchanges.len(), self.journal.len(), self.entered.len(), self.read_stores.len(), parts_from, self.read_queues.len());
             self.recording += usize::from(key.is_some());
@@ -4925,8 +4929,9 @@ impl<'a> Run<'_, 'a> {
             cuts.retain(|(at, _)| *at < entry_len);
             let limited = self.limited;
             self.limited |= outer_limited;
-            // A walk that handed out handlers runs them once (Rule 6.10): it is not reused.
-            if let Some(key) = key.filter(|_| !limited && self.handlers.len() == handlers) {
+            // A walk that handed out handlers runs them once (Rule 6.10), and a repeating add it met is
+            // a schedule no reuse gives again (Rule 6.18): neither is reused.
+            if let Some(key) = key.filter(|_| !limited && self.handlers.len() == handlers && self.repeating_adds == repeating) {
                 let summary = summary::Summary {
                     args: args.to_vec(),
                     env,

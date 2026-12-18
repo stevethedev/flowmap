@@ -228,6 +228,15 @@ impl Catalog {
         self.sink.iter().find(|s| module_is(&s.module, module) && matches(&s.function, function))
     }
 
+    /// The first sink, in catalog order, that names any of `calls` (module and function), with the
+    /// call it names: what a class implementing several interfaces is a client of (Rule 6.18).
+    #[must_use]
+    pub fn first_sink<'c>(&self, calls: &'c [(String, String)]) -> Option<(&Sink, &'c str)> {
+        self.sink
+            .iter()
+            .find_map(|s| calls.iter().find(|(m, f)| module_is(&s.module, m) && matches(&s.function, f)).map(|(_, f)| (s, f.as_str())))
+    }
+
     /// The actor that answers `module`'s `function`, if the catalog names one.
     #[must_use]
     pub fn actor(&self, module: &str, function: &str) -> Option<&str> {

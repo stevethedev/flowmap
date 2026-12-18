@@ -1159,8 +1159,11 @@ function Workspace(): React.JSX.Element {
                     });
                 }}
                 onDecline={async (id) => {
+                  // Another project opened meanwhile has its own use cases, maybe of the same id.
+                  const mine = begun({ runs, projects: opens });
                   try {
                     await backend.declineKeySite(id);
+                    if (!mine.project()) return null;
                     setHealth((all) => all.map((h) => (h.id === id ? { ...h, key_site: null } : h)));
                     return null;
                   } catch (e) {

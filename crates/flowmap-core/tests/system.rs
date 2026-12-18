@@ -618,3 +618,66 @@ fn a_seam_typed_by_an_aliased_import_is_named_by_its_export() {
     let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", main)];
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
+
+/// A walk that made a schedule is not reused (Rule 5.1): a schedule is no effect a reuse gives
+/// again, so the second client, made alike through the same calls, would lose its own (Rule 6.18).
+#[test]
+fn a_walk_that_made_a_schedule_is_not_reused() {
+    let main = "import { Queue } from 'bullmq'\n\
+                function w1(x: Queue, f: (q: Queue) => unknown): unknown { return w2(x, f) }\n\
+                function w2(x: Queue, f: (q: Queue) => unknown): unknown { return w3(x, f) }\n\
+                function w3(x: Queue, f: (q: Queue) => unknown): unknown { return w4(x, f) }\n\
+                function w4(x: Queue, f: (q: Queue) => unknown): unknown { return f(x) }\n\
+                function make(seed: string): Queue { return new Queue(seed) }\n\
+                function every(q: Queue) { return q.add('tick', {}, { repeat: { every: 1000 } }) }\n\
+                export async function main(seed: string) {\n  const alphaQueue = make(seed)\n  const betaQueue = make(seed)\n  \
+                await w1(alphaQueue, every)\n  await w1(betaQueue, every)\n}\n";
+    let files = [("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, "", "main.ts:alpha:schedule"), [Some("alpha".to_owned())]);
+    assert_eq!(scheduled_targets(&files, "", "main.ts:beta:schedule"), [Some("beta".to_owned())]);
+}
+
+/// A class implementing two interfaces takes the sink the catalog lists first among them, as
+/// finding use cases does: `B.add`, which repeats, before `A.add` (Rule 6.18).
+#[test]
+fn an_adapter_of_two_interfaces_takes_the_catalogs_first_sink() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface A {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface B {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n";
+    let main = "import type { A, B } from '@acme/q'\nclass Mem implements A, B {\n  constructor(readonly name: string) {}\n  \
+                async add(name: string, data: object, options?: object): Promise<void> {}\n}\n\
+                export async function main() {\n  const q = new Mem('mail')\n  await q.add('x', {}, { repeat: 1 })\n}\n";
+    let catalog = "[[sink]]\nmodule = \"@acme/q\"\nfunction = \"B.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n\n\
+                   [[sink]]\nmodule = \"@acme/q\"\nfunction = \"A.add\"\npayload = 1\nactor = \"Queue\"\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, catalog, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
+/// Only the keys an options object was written with say it repeats: one a helper returns
+/// without `repeat`, read for one, is a one-off add, not part of the schedule (Rule 6.18).
+#[test]
+fn options_read_for_a_repeat_they_lack_do_not_repeat() {
+    let main = "import { Queue } from 'bullmq'\n\
+                function defaults() { return { jobId: 'x' } }\n\
+                function enqueue(q: Queue, opts: { jobId: string, repeat?: object }) {\n  const { repeat } = opts\n  \
+                return q.add('once', {}, opts)\n}\n\
+                export async function main() {\n  const q = new Queue('mail')\n  \
+                await q.add('tick', {}, { repeat: { every: 1000 } })\n  await enqueue(q, defaults())\n}\n";
+    assert_eq!(scheduled_targets(&[("main.ts", main)], "", "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
+/// A queue named by a string with spaces is named by it whole, in kebab case, as finding use
+/// cases names it: by `new` and by a seam (Rule 6.18).
+#[test]
+fn a_queue_named_with_spaces_is_named_in_kebab_case() {
+    let main = "import { Queue } from 'bullmq'\n\
+                export async function main() {\n  await new Queue('daily digest').add('tick', {}, { repeat: { every: 1000 } })\n}\n";
+    assert_eq!(scheduled_targets(&[("main.ts", main)], "", "main.ts:daily-digest:schedule"), [Some("daily-digest".to_owned())]);
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface QueueProvider {\n  createQueue(name: string): QueueClient\n}\n";
+    let seam = "import type { QueueProvider } from '@acme/q'\nexport async function main(provider: QueueProvider) {\n  \
+                await provider.createQueue('daily digest').add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", seam)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:daily-digest:schedule"), [Some("daily-digest".to_owned())]);
+}
