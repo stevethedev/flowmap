@@ -2795,19 +2795,7 @@ impl<'a> Run<'_, 'a> {
 
     /// The name of a React hook or wrapper when `callee` is one imported from `react`.
     fn hook_name(&self, frame: &Frame, callee: &Expression<'_>) -> Option<String> {
-        let file = self.ws.files.at(frame.file);
-        match callee {
-            Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
-                file.imports.get(id.name.as_str()).filter(|i| i.module == "react").map(|i| i.name.clone())
-            }
-            Expression::StaticMemberExpression(m) => match &m.object {
-                Expression::Identifier(o) if file.imports.get(o.name.as_str()).is_some_and(|i| i.module == "react") => {
-                    Some(m.property.name.to_string())
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        crate::workspace::react_hook(&self.ws.files.at(frame.file).imports, &|n| frame.locals.contains_key(n), callee)
     }
 
     /// How the catalog would name `callee`: `(module, function)` for an imported function,

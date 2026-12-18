@@ -133,6 +133,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 prop: None,
                 out: Vec::new(),
                 deferred: Vec::new(),
+                covered: BTreeSet::new(),
             };
             entries.visit_def(def);
             deferred.append(&mut entries.deferred);
@@ -178,9 +179,15 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
     // Two suggestions with one entry are one use case, and the walk collects only the first
     // function a site names: two inline handlers on one line, two registrations under one key
     // (`cron.schedule(DAILY, …)` twice), or one named handler registered twice. A later one would
-    // run the first, so it is not offered.
+    // run the first, so it is not offered. A site without an event is collected whatever its actor
+    // (`registerJob('daily', …)` and `scheduleJob('daily', …)`); a DOM event's prop and a named
+    // handler's own entry are run per actor.
     let mut entries = BTreeSet::new();
-    out.retain(|s| entries.insert((s.entry.entry.clone(), s.entry.actor.clone(), s.entry.event.clone(), s.entry.site.clone())));
+    out.retain(|s| {
+        let e = &s.entry;
+        let actor = (e.event.is_some() || e.site.is_none()).then(|| e.actor.clone());
+        entries.insert((e.entry.clone(), actor, e.event.clone(), e.site.clone()))
+    });
     // Ids are unique: a second `get-users` is `get-users-2`.
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for s in &mut out {
@@ -584,14 +591,7 @@ fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> 
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
         Expression::CallExpression(c) => {
-            let react = |name: &str| imports.get(name).filter(|i| i.module == "react");
-            let hook = match &c.callee {
-                Expression::Identifier(id) => !hidden(&id.name) && react(&id.name).is_some_and(|i| i.name == "useCallback"),
-                Expression::StaticMemberExpression(m) => {
-                    m.property.name == "useCallback" && matches!(&m.object, Expression::Identifier(o) if react(&o.name).is_some())
-                }
-                _ => false,
-            };
+            let hook = workspace::react_hook(imports, hidden, &c.callee).is_some_and(|h| h == "useCallback");
             hook && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|f| is_fn(imports, hidden, f))
         }
         _ => false,
@@ -650,6 +650,7 @@ fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>)
         prop: None,
         out: Vec::new(),
         deferred: Vec::new(),
+        covered: BTreeSet::new(),
     };
     top.visit_program(program);
     (top.out, top.deferred)
@@ -746,8 +747,12 @@ struct Entries<'f, 'a> {
     prop: Option<(u32, String)>,
     /// Where each starts, and the suggestion, its id not yet made unique.
     out: Vec<(u32, Suggestion)>,
-    /// The spans of the inline handlers registrations defer (`cron.schedule(x, () => …)`).
+    /// The spans of the inline handlers registrations defer (`cron.schedule(x, () => …)`), and of
+    /// those React hooks and DOM elements' event props hold.
     deferred: Vec<Span>,
+    /// The line and prop of each inline handler a component is handed for an entry-point prop
+    /// (`<Widget onClick={() => …} />`): its line site runs that one, so an element's later on the line is not offered.
+    covered: BTreeSet<(usize, String)>,
 }
 
 /// A callee's root name and the dotted names after it, calls in a chain skipped.
@@ -851,6 +856,11 @@ impl<'a> Entries<'_, 'a> {
         is_fn(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n) || self.local(n), e)
     }
 
+    /// The React hook `callee` calls, as the walk reads it, unless a name bound where the visit is hides it.
+    fn react_hook(&self, callee: &Expression<'_>) -> Option<String> {
+        workspace::react_hook(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n) || self.local(n), callee)
+    }
+
     /// For a name the registering function binds where the visit is, whether it makes it a
     /// function: the nearest block's binding decides (`{ const job = null }`), else its body's.
     fn local_fn(&self, name: &str) -> Option<bool> {
@@ -952,6 +962,18 @@ impl<'a> Entries<'_, 'a> {
         })
     }
 
+    /// The line, prop and span of an inline function an entry-point prop holds, on any element: a
+    /// line site matches it (`covered`).
+    fn inline_handler(&self, item: &JSXAttributeItem<'_>) -> Option<(usize, String, oxc_span::Span)> {
+        let JSXAttributeItem::Attribute(attr) = item else { return None };
+        let (JSXAttributeName::Identifier(name), Some(JSXAttributeValue::ExpressionContainer(value))) = (&attr.name, &attr.value) else {
+            return None;
+        };
+        let e = value.expression.as_expression().filter(|e| function_start(e).is_some())?;
+        self.dom_actor(name.name.as_str())?;
+        Some((line(self.file.text, attr.span.start), name.name.to_string(), e.span()))
+    }
+
     fn dom(&mut self, it: &JSXOpeningElement<'_>) {
         let (Some(component), JSXElementName::Identifier(tag)) = (self.inside, &it.name) else { return };
         for item in &it.attributes {
@@ -978,7 +1000,12 @@ impl<'a> Entries<'_, 'a> {
                 Expression::Identifier(id) => (format!("{rel}:{}", id.name), id.name.to_string()),
                 Expression::StaticMemberExpression(m) => (format!("{rel}:{}", m.property.name), m.property.name.to_string()),
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
-                    (format!("{rel}:{}", line(self.file.text, attr.span.start)), tag.name.to_string())
+                    let at = line(self.file.text, attr.span.start);
+                    // A component handed one for the prop earlier on the line: the line site runs that one.
+                    if self.covered.contains(&(at, prop.to_owned())) {
+                        continue;
+                    }
+                    (format!("{rel}:{at}"), tag.name.to_string())
                 }
                 _ => continue,
             };
@@ -1027,12 +1054,25 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        let Some(handler) = self.call(it) else {
+        let deferred: Vec<usize> = match self.call(it) {
+            Some(handler) => vec![handler],
+            // A React hook's functions run when React calls them, which the walk does not (it makes
+            // them only), except `useMemo`'s, which runs while rendering.
+            None if self.react_hook(&it.callee).is_some_and(|h| h != "useMemo") => it
+                .arguments
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.as_expression().and_then(function_start).is_some())
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
+        if deferred.is_empty() {
             walk::walk_call_expression(self, it);
             return;
-        };
-        // The registered inline handler's body is skipped; the callee and other arguments are read.
-        if let Some(a) = it.arguments.get(handler) {
+        }
+        // A deferred inline function's body is skipped; the callee and other arguments are read.
+        for a in deferred.iter().filter_map(|&i| it.arguments.get(i)) {
             self.deferred.push((a.span().start, a.span().end));
         }
         self.visit_expression(&it.callee);
@@ -1040,7 +1080,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             self.visit_ts_type_parameter_instantiation(t);
         }
         for (i, a) in it.arguments.iter().enumerate() {
-            if i != handler {
+            if !deferred.contains(&i) {
                 self.visit_argument(a);
             }
         }
@@ -1109,6 +1149,8 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
         self.dom(it);
         if !matches!(it.name, JSXElementName::Identifier(_)) {
+            let held: Vec<_> = it.attributes.iter().filter_map(|i| self.inline_handler(i)).map(|(at, prop, _)| (at, prop)).collect();
+            self.covered.extend(held);
             walk::walk_jsx_opening_element(self, it);
             return;
         }
@@ -1117,13 +1159,9 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             self.visit_ts_type_parameter_instantiation(t);
         }
         for item in &it.attributes {
-            if let JSXAttributeItem::Attribute(attr) = item
-                && let JSXAttributeName::Identifier(name) = &attr.name
-                && let Some(JSXAttributeValue::ExpressionContainer(value)) = &attr.value
-                && let Some(e) = value.expression.as_expression()
-                && matches!(e.without_parentheses(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
-                && self.dom_actor(name.name.as_str()).is_some()
-            {
+            // What it registers runs on the event, later: a route or stage event in it is not offered either.
+            if let Some((.., span)) = self.inline_handler(item) {
+                self.deferred.push((span.start, span.end));
                 continue;
             }
             self.visit_jsx_attribute_item(item);
