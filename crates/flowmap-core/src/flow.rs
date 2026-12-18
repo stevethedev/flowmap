@@ -2192,11 +2192,20 @@ impl<'a> Run<'_, 'a> {
 
     /// Whether what starts at `start` in `file` is outside every other argument of the call entry
     /// point registrations around it: in the handler a registration names, or in no registration
-    /// (Rule 6.15). One the handler makes is its own.
+    /// (Rule 6.15). The nearest registration that holds it decides: one the handler makes is its
+    /// own, and one made in an argument that runs first (`registerAfter("x", () => { registerJob("y", …) }, …)`)
+    /// is held to its own handler, not the outer one's.
     fn outside_other_args(&self, file: usize, start: u32) -> bool {
-        self.call_keys.iter().all(|c| {
-            c.file != file || c.handler.is_none_or(|h| (h.start..h.end).contains(&start) || !(c.span.start..c.span.end).contains(&start))
-        })
+        for c in self.call_keys.iter().rev().filter(|c| c.file == file) {
+            let Some(h) = c.handler else { continue };
+            if (h.start..h.end).contains(&start) {
+                return true;
+            }
+            if (c.span.start..c.span.end).contains(&start) {
+                return false;
+            }
+        }
+        true
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per kind of expression; the rules for each sit side by side")]
@@ -3977,11 +3986,14 @@ impl<'a> Run<'_, 'a> {
         let listed = if may_hand { self.entry_point_handler(frame, &c.callee) } else { None };
         let handler_arg = listed.and_then(|all| all.iter().copied().find(|&i| self.hands_fn(frame, &c.arguments, i)));
         let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
+        // Pushed first, so a registration's own handler is held to it, not to one around it.
+        let handler_span = handler_expr.map(|e| e.without_parentheses().span());
+        self.call_keys.push(CallAt { key: key.clone(), handler: handler_span, span: c.span, file: frame.file });
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         // Not a call inside another argument of a registration around it (`wrap("x", before)`).
         if let Some(k) = &key
-            && self.outside_other_args(frame.file, c.span.start)
+            && self.outside_other_args(frame.file, handler_span.map_or(c.span.start, |h| h.start))
         {
             let site = self.site_match(k).filter(|s| self.site_handler && !self.handler_sites.contains(s));
             let unclaimed = !self.start_keys.contains_key(k);
@@ -4009,8 +4021,6 @@ impl<'a> Run<'_, 'a> {
                 }
             }
         }
-        let handler_span = handler_expr.map(|e| e.without_parentheses().span());
-        self.call_keys.push(CallAt { key, handler: handler_span, span: c.span, file: frame.file });
         self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
         self.call_keys.pop();
