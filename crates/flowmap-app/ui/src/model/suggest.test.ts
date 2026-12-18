@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Rank, SuggestedUseCase } from "../types";
-import { groupName, groups, progressLabel, rankLabel } from "./suggest";
+import { groupName, groups, progressLabel, rankLabel, stillChosen } from "./suggest";
 
 const s = (id: string, over: Partial<SuggestedUseCase> = {}): SuggestedUseCase => ({
   id,
@@ -61,5 +61,13 @@ describe("progressLabel", () => {
     expect(progressLabel({ done: 37, total: 215 })).toBe("Analyzing 37/215");
     expect(progressLabel({ done: 215, total: 215 })).toBeNull();
     expect(progressLabel(null)).toBeNull();
+  });
+});
+
+describe("stillChosen", () => {
+  it("keeps the chosen ids still found and not added, in the order chosen", () => {
+    const found = [s("a"), s("b", { added: "b-case" }), s("c")];
+    expect(stillChosen(["c", "b", "gone", "a"], found)).toEqual(["c", "a"]);
+    expect(stillChosen(["a"], null)).toEqual([]);
   });
 });

@@ -97,6 +97,31 @@ describe("SuggestionsPanel", () => {
     expect(onAdd).toHaveBeenCalledWith(["pay", "email"]);
   });
 
+  it("adds only the chosen still found and not added since", async () => {
+    const onAdd = vi.fn((_ids: string[]) => Promise.resolve(null));
+    const panel = (list: SuggestedUseCase[]): React.JSX.Element => (
+      <SuggestionsPanel
+        found={list}
+        ranks={new Map()}
+        progress={null}
+        tried={null}
+        busy={false}
+        onTry={vi.fn()}
+        onBack={vi.fn()}
+        onAdd={onAdd}
+        onOpen={vi.fn()}
+        onClose={() => {}}
+      />
+    );
+    const { rerender } = render(panel(found));
+    await userEvent.click(screen.getByRole("checkbox", { name: "Choose POST /pay" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: "Choose Send email" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: "Choose GET /health" }));
+    rerender(panel(found.filter((x) => x.id !== "health").map((x) => (x.id === "pay" ? { ...x, added: "post-pay" } : x))));
+    await userEvent.click(screen.getByRole("button", { name: "Add 1 chosen" }));
+    expect(onAdd).toHaveBeenCalledWith(["email"]);
+  });
+
   it("tries one before adding it, and says what failed", async () => {
     const { onTry, onAdd } = setup();
     onTry.mockResolvedValueOnce("entry api/pay.ts#f not found");
