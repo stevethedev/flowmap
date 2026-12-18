@@ -65,7 +65,7 @@ export function makeObject(): { start: () => void } {
 
 declare function register(jobs: { run: () => void }): void
 
-// A function it calls at once and one it hands a call run: offered. Not one an object handed to a call holds.
+// Called at once, handed to a call, or a call an object property holds: offered. Not a function an object handed to a call holds.
 export function startNow(): void {
   ;(() => {
     cron.schedule('0 15 * * *', async () => {
@@ -84,4 +84,10 @@ export function startNow(): void {
       })
     },
   })
+  const held = {
+    nightly: cron.schedule('0 19 * * *', async () => {
+      await fetch('/held-call')
+    }),
+  }
+  void held
 }

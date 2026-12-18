@@ -114,9 +114,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-daily | schedule DAILY | jobs/digest.ts#startTwice | Scheduler | - | jobs/digest.ts:DAILY",
             // Not in a function the factory returns, an arrow's body makes or an object holds, even one handed to a
             // call (makeReturned, makeArrow, makeHolder, makeObject, `0 17` in startNow): the walk only makes those. One
-            // it calls at once or hands a call runs, and is offered.
+            // it calls at once or hands a call runs, and is offered; so is a call an object property holds (`held`).
             "schedule-0-15 | schedule 0 15 * * * | jobs/factory.ts#startNow | Scheduler | - | jobs/factory.ts:71",
             "schedule-0-16 | schedule 0 16 * * * | jobs/factory.ts#startNow | Scheduler | - | jobs/factory.ts:76",
+            "schedule-0-19 | schedule 0 19 * * * | jobs/factory.ts#startNow | Scheduler | - | jobs/factory.ts:88",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -223,7 +224,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(inline.contains("/inline") && !inline.contains("/save"), "{inline}");
     let save = &traces["mixed-save-click"];
     assert!(save.contains("/save") && !save.contains("/inline"), "{save}");
-    for (id, path) in [("schedule-0-15", "/now"), ("schedule-0-16", "/each")] {
+    for (id, path) in [("schedule-0-15", "/now"), ("schedule-0-16", "/each"), ("schedule-0-19", "/held-call")] {
         assert!(traces[id].contains(path), "{id}: {}", traces[id]);
     }
     let typed = &traces["schedule-0-3"];
