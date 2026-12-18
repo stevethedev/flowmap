@@ -546,6 +546,9 @@ struct Run<'w, 'a> {
     called: BTreeSet<D>,
     /// `(box, kind and detail)`.
     gaps: BTreeSet<(String, String)>,
+    /// The gap of each call the walk could not follow, by the opaque datum it returned: a
+    /// schedule keeps those whose result its add is given (Rule 6.18).
+    gap_data: BTreeMap<D, (String, String)>,
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
     /// Each call key (`file:KEY`) and the function the walk would find by it: the first one a
@@ -659,6 +662,8 @@ struct Run<'w, 'a> {
     /// The setup's store writes it dropped, with what each store datum was written from: a
     /// schedule keeps those that feed its add (Rule 6.18).
     setup_writes: (Vec<Exchange>, StoreUpdates),
+    /// The setup's gaps of calls it could not follow, by the datum each returned (`gap_data`).
+    setup_gaps: BTreeMap<D, (String, String)>,
     /// Whether the use case is a schedule the setup made (Rule 6.18).
     scheduled: bool,
     /// Data made at a source site, for their `at` (Rule 2.7).
@@ -912,6 +917,7 @@ fn setup<'w, 'a>(
         wanted,
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
+        gap_data: BTreeMap::new(),
         unknown: BTreeMap::new(),
         start_keys: HashMap::new(),
         made: BTreeMap::new(),
@@ -963,6 +969,7 @@ fn setup<'w, 'a>(
         setup_store_reads: Vec::new(),
         setup_asked: (Vec::new(), Vec::new()),
         setup_writes: (Vec::new(), BTreeMap::new()),
+        setup_gaps: BTreeMap::new(),
         setup_reads: None,
         scheduled: false,
         sites_of: Vec::new(),
@@ -1071,6 +1078,7 @@ fn setup<'w, 'a>(
         r.sink_inputs.clear();
         r.delivers.clear();
         r.gaps.clear();
+        r.setup_gaps = std::mem::take(&mut r.gap_data);
         let entry_box = entry.entry.clone();
         r.setup_params.clone_from(&given);
         let mut store_reads = Vec::new();
@@ -1150,6 +1158,8 @@ fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
         }
     }
     r.store_updates.extend(store_updates.into_iter().filter(|((_, d), _)| feeds.contains(d)));
+    let gaps = std::mem::take(&mut r.setup_gaps);
+    r.gaps.extend(gaps.into_iter().filter(|(d, _)| feeds.contains(d)).map(|(_, g)| g));
     r.exchanges.extend(writes.into_iter().filter(|x| x.written.is_some_and(|d| feeds.contains(&d))));
     let (asked, declared) = std::mem::take(&mut r.setup_asked);
     for x in asked.into_iter().filter(|x| x.got.iter().any(|d| feeds.contains(d))) {
@@ -3796,7 +3806,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         if unknown || !called {
-            self.dispatch_gap(frame, c);
+            drop(self.dispatch_gap(frame, c));
         }
         if !called {
             // `this.#limit(() => this.#createResponse(…))`: a function handed to a callee the
@@ -3828,11 +3838,20 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Writes a dynamic-dispatch gap for call `c` in the asker's box (Rule 9.4).
-    fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression<'_>) {
+    fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression<'_>) -> (String, String) {
         let text = self.ws.files.at(frame.file).source(c.span);
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let site = self.line_of(frame.file, c.span.start);
-        self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
+        let gap = (frame.box_id.clone(), format!("dynamic-dispatch {site} {text}"));
+        self.gaps.insert(gap.clone());
+        gap
+    }
+
+    /// The opaque result of a call the walk could not follow, its gap kept by it (`gap_data`).
+    fn opaque_of_gap(&mut self, frame: &Frame, start: u32, gap: (String, String)) -> D {
+        let d = self.opaque(frame, start);
+        self.gap_data.insert(d, gap);
+        d
     }
 
     /// A method call on an object whose class the walk knows (Rule 1.11): a method, a getter
@@ -3856,8 +3875,8 @@ impl<'a> Run<'_, 'a> {
                     let made = self.invoke(frame, t, &[]);
                     self.quiet = false;
                     let Some(t) = self.target(made) else {
-                        self.dispatch_gap(frame, c);
-                        return Some(Val::one(self.opaque(frame, c.span.start)));
+                        let gap = self.dispatch_gap(frame, c);
+                        return Some(Val::one(self.opaque_of_gap(frame, c.span.start, gap)));
                     };
                     self.call_at = at;
                     return Some(self.invoke(frame, t, &args));
@@ -3916,7 +3935,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         if unknown {
-            self.dispatch_gap(frame, c);
+            drop(self.dispatch_gap(frame, c));
         }
         if !called {
             return Some(Val::one(self.opaque(frame, c.span.start)));
@@ -4398,9 +4417,10 @@ impl<'a> Run<'_, 'a> {
                 return self.invoke(frame, t, &args);
             }
             let site = self.line_of(frame.file, id.span.start);
-            self.gaps.insert((frame.box_id.clone(), format!("unresolved-call {} {site}", id.name)));
+            let gap = (frame.box_id.clone(), format!("unresolved-call {} {site}", id.name));
+            self.gaps.insert(gap.clone());
             // Its result is unknown, not made by anyone (Rule 9.3).
-            return Val::one(self.opaque(frame, c.span.start));
+            return Val::one(self.opaque_of_gap(frame, c.span.start, gap));
         }
         // `(async () => { … })()`: the function runs here, in this box.
         if let callee @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) = c.callee.without_parentheses() {
@@ -4427,8 +4447,9 @@ impl<'a> Run<'_, 'a> {
             let text = self.ws.files.at(frame.file).source(c.span);
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let site = self.line_of(frame.file, c.span.start);
-            self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
-            return Val::one(self.opaque(frame, c.span.start));
+            let gap = (frame.box_id.clone(), format!("dynamic-dispatch {site} {text}"));
+            self.gaps.insert(gap.clone());
+            return Val::one(self.opaque_of_gap(frame, c.span.start, gap));
         }
         // `super(…)`: the superclass's constructor.
         if let Expression::Super(_) = &c.callee {

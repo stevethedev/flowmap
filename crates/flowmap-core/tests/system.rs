@@ -681,3 +681,20 @@ fn a_queue_named_with_spaces_is_named_in_kebab_case() {
     let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", seam)];
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:daily-digest:schedule"), [Some("daily-digest".to_owned())]);
 }
+
+/// A schedule keeps the gap of an unresolved call that makes what its add is given, and only
+/// that one: the setup's other gaps are not the schedule's. The payload stays unbalanced, and the
+/// call's gap explains it (Rule 6.18, 9.3).
+#[test]
+fn a_schedule_keeps_the_gap_of_an_unresolved_call_its_add_is_given() {
+    let main = "import { Queue } from 'bullmq'\n\
+                export async function main(build: () => object, other: () => object) {\n  const q = new Queue('mail')\n  \
+                other()\n  await q.add('tick', build(), { repeat: { every: 1000 } })\n}\n";
+    let root = PathBuf::from("/project/src");
+    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".to_owned(), main.to_owned())]);
+    let opts = Options::new(Tier::One, Level::Function);
+    let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some("main.ts:mail:schedule".into()) };
+    let trace = flowmap_core::analyze_sources(&sources, &root, &e, &opts).unwrap().trace_at(Level::Function).to_string();
+    let gaps: Vec<&str> = trace.lines().filter(|l| l.starts_with("gap ")).collect();
+    assert_eq!(gaps, ["gap main.ts#main : unbalanced {_}", "gap main.ts#main : unresolved-call build main.ts:5"], "{trace}");
+}

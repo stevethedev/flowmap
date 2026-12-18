@@ -211,32 +211,47 @@ pub(crate) fn rename_use_case(root: &Path, id: &str, title: &str) -> Result<(), 
     edit_use_cases(root, id, |doc| {
         // `[digest]` or `digest = { … }`: both read as a use case.
         if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) {
-            // A new value has no decor: the old one's keeps a comment after the title.
-            if let Some(v) = t.get_mut("title").and_then(toml_edit::Item::as_value_mut) {
-                let decor = v.decor().clone();
-                *v = title.into();
-                *v.decor_mut() = decor;
-            } else {
-                t.insert("title", toml_edit::value(title));
-            }
+            set_keeping_decor(t, "title", title);
         }
+        Ok(())
     })
 }
 
-/// Points use case `id` at `entry` and `site` (none: no site), the rest as written.
-pub(crate) fn repoint_use_case(root: &Path, id: &str, entry: &str, site: Option<&str>) -> Result<(), ProjectError> {
+/// Sets `key` of `t` to `value`. A new value has no decor: the old one's keeps a comment after it.
+fn set_keeping_decor(t: &mut dyn toml_edit::TableLike, key: &str, value: &str) {
+    if let Some(v) = t.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        let decor = v.decor().clone();
+        *v = value.into();
+        *v.decor_mut() = decor;
+    } else {
+        t.insert(key, toml_edit::value(value));
+    }
+}
+
+/// Points use case `id` at `entry` and `site` (none: no site), the rest as written. `was` is the
+/// entry and site the person's check saw: when the file says otherwise now (a hand repair saved
+/// since), nothing is written.
+pub(crate) fn repoint_use_case(
+    root: &Path,
+    id: &str,
+    was: (&str, Option<&str>),
+    entry: &str,
+    site: Option<&str>,
+) -> Result<(), ProjectError> {
     edit_use_cases(root, id, |doc| {
-        if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) {
-            t.insert("entry", toml_edit::value(entry));
-            match site {
-                Some(s) => {
-                    t.insert("site", toml_edit::value(s));
-                }
-                None => {
-                    t.remove("site");
-                }
+        let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) else { return Ok(()) };
+        let on_disk = (t.get("entry").and_then(toml_edit::Item::as_str), t.get("site").and_then(toml_edit::Item::as_str));
+        if on_disk != (Some(was.0), was.1) {
+            return Err(ProjectError::Config(format!("{CONFIG}: use case `{id}` changed since it was checked; look again")));
+        }
+        set_keeping_decor(t, "entry", entry);
+        match site {
+            Some(s) => set_keeping_decor(t, "site", s),
+            None => {
+                t.remove("site");
             }
         }
+        Ok(())
     })
 }
 
@@ -244,12 +259,17 @@ pub(crate) fn repoint_use_case(root: &Path, id: &str, entry: &str, site: Option<
 pub(crate) fn remove_use_case(root: &Path, id: &str) -> Result<(), ProjectError> {
     edit_use_cases(root, id, |doc| {
         doc.remove(id);
+        Ok(())
     })
 }
 
 /// Changes `use-cases.toml` where use case `id` is, in one write; nothing when `id` is not there.
 /// `.flowmap` may not be a link.
-fn edit_use_cases(root: &Path, id: &str, edit: impl FnOnce(&mut toml_edit::DocumentMut)) -> Result<(), ProjectError> {
+fn edit_use_cases(
+    root: &Path,
+    id: &str,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), ProjectError>,
+) -> Result<(), ProjectError> {
     let path = settings_dir(root, false)?.join(CONFIG);
     let gone = || ProjectError::Config(format!("{CONFIG}: no use case `{id}`; look again"));
     let text = read_config(&path)?.ok_or_else(gone)?;
@@ -257,7 +277,7 @@ fn edit_use_cases(root: &Path, id: &str, edit: impl FnOnce(&mut toml_edit::Docum
     if !doc.get(id).is_some_and(toml_edit::Item::is_table_like) {
         return Err(gone());
     }
-    edit(&mut doc);
+    edit(&mut doc)?;
     let text = doc.to_string();
     toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
     write_config(&path, CONFIG, &text)
@@ -742,17 +762,33 @@ mod tests {
 
     #[test]
     fn a_use_case_is_re_pointed_with_its_site_set_or_dropped() {
-        let config = "# Nightly.\n[digest]\ntitle = \"Digest\"\nsource = \"src\"\nentry = \"jobs.ts#main\"\nactor = \"Queue\"\nsite = \"jobs.ts:12\"\n";
+        let config = "# Nightly.\n[digest]\ntitle = \"Digest\"\nsource = \"src\"\nentry = \"jobs.ts#main\" # moved in May\n\
+                      actor = \"Queue\"\nsite = \"jobs.ts:12\" # line site\n";
         let (dir, _) = project(config);
-        repoint_use_case(&dir, "digest", "jobs.ts#main", Some("jobs.ts:digest")).unwrap();
+        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#main", Some("jobs.ts:digest")).unwrap();
         let c = &Project::open(&dir).unwrap().cases["digest"];
         assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("jobs.ts#main", Some("jobs.ts:digest")));
-        repoint_use_case(&dir, "digest", "now/jobs.ts#run", None).unwrap();
+        // A comment after a value stays with the new one.
+        let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        assert!(text.contains("entry = \"jobs.ts#main\" # moved in May\n"), "{text}");
+        assert!(text.contains("site = \"jobs.ts:digest\" # line site\n"), "{text}");
+        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:digest")), "now/jobs.ts#run", None).unwrap();
         let c = &Project::open(&dir).unwrap().cases["digest"];
         assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("now/jobs.ts#run", None));
         let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
         assert!(text.starts_with("# Nightly.\n[digest]\ntitle = \"Digest\""), "{text}");
-        repoint_use_case(&dir, "gone", "a.ts#x", None).unwrap_err();
+        repoint_use_case(&dir, "gone", ("a.ts#x", None), "a.ts#x", None).unwrap_err();
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_re_point_refuses_a_use_case_changed_on_disk() {
+        let config = "[digest]\nsource = \"src\"\nentry = \"jobs.ts#fixed\"\nactor = \"Queue\"\nsite = \"jobs.ts:12\"\n";
+        let (dir, _) = project(config);
+        // What was checked said `jobs.ts#main`; a hand repair on disk since says otherwise.
+        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#run", None).unwrap_err();
+        repoint_use_case(&dir, "digest", ("jobs.ts#fixed", None), "jobs.ts#run", None).unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), config);
         drop(std::fs::remove_dir_all(dir));
     }
 
@@ -761,10 +797,10 @@ mod tests {
         let config =
             "digest = { title = \"Digest\", source = \"src\", entry = \"jobs.ts#main\", actor = \"Queue\", site = \"jobs.ts:12\" }\n";
         let (dir, _) = project(config);
-        repoint_use_case(&dir, "digest", "jobs.ts#main", Some("jobs.ts:digest")).unwrap();
+        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#main", Some("jobs.ts:digest")).unwrap();
         let c = &Project::open(&dir).unwrap().cases["digest"];
         assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("jobs.ts#main", Some("jobs.ts:digest")));
-        repoint_use_case(&dir, "digest", "now/jobs.ts#run", None).unwrap();
+        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:digest")), "now/jobs.ts#run", None).unwrap();
         let c = &Project::open(&dir).unwrap().cases["digest"];
         assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("now/jobs.ts#run", None));
         drop(std::fs::remove_dir_all(dir));

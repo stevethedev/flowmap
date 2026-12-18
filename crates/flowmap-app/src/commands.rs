@@ -555,26 +555,34 @@ fn keep_try(state: &App, at: u64, t: find::Trying) -> Res<()> {
 #[tauri::command]
 pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint) -> Res<Opened> {
     let h = health_of(&state, &case)?;
-    let (root, entry, same_folder) = {
+    let (root, was, same_folder, folder) = {
         let guard = lock(&state.project);
         let p = guard.as_ref().ok_or("no project is open")?;
         let c = p.cases.get(&case).ok_or("no such use case")?;
         let shown = lock(&state.case).clone().and_then(|s| p.cases.get(&s).map(|sc| sc.source == c.source));
-        let out = (p.root.clone(), c.entry.entry.clone(), shown == Some(true));
+        let was = (c.entry.entry.clone(), c.entry.site.clone());
+        let out = (p.root.clone(), was, shown == Some(true), p.inside(&c.source).ok());
         drop(guard);
         out
     };
     let (entry, site) = {
         let guard = lock(&state.analysis);
-        let tree = guard.as_ref().filter(|_| same_folder).map(|a| &a.tree);
-        let t = upkeep::target(&h, &entry, &to, tree);
+        let tree = shown_tree(guard.as_ref().filter(|_| same_folder), folder.as_deref());
+        let t = upkeep::target(&h, &was.0, &to, tree);
         drop(guard);
         t?
     };
-    project::repoint_use_case(&root, &case, &entry, site.as_deref()).map_err(|e| e.to_string())?;
+    // What is on disk must still say what was checked: a hand repair saved since is not overwritten.
+    project::repoint_use_case(&root, &case, (&was.0, was.1.as_deref()), &entry, site.as_deref()).map_err(|e| e.to_string())?;
     // A repair try still running is let go too: it no longer stands for anything.
     find::stop(&state.trying, &state.try_generation);
     reread(&state, &root, &Took::Repointed(&case))
+}
+
+/// The tree on screen when it is of `folder`: after a failed run the last diagram stays up, and
+/// may be of the folder the use case named before.
+fn shown_tree<'a>(a: Option<&'a Analysis>, folder: Option<&std::path::Path>) -> Option<&'a Tree> {
+    a.filter(|a| folder == Some(a.src.as_path())).map(|a| &a.tree)
 }
 
 /// The person turned down a use case's key site: it is not offered again.
@@ -1373,7 +1381,7 @@ mod tests {
         let (dir, state) = installed("repointed");
         let config = "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
         std::fs::write(dir.join(project::CONFIG), config).unwrap();
-        project::repoint_use_case(&dir, "b", "c.ts#h", Some("c.ts:3")).unwrap();
+        project::repoint_use_case(&dir, "b", ("b.ts#g", None), "c.ts#h", Some("c.ts:3")).unwrap();
         reread(&state, &root_of(&state), &Took::Repointed("b")).unwrap();
         let guard = lock(&state.project);
         let p = guard.as_ref().unwrap();
@@ -1568,6 +1576,17 @@ mod tests {
         find::stop(&state.trying, &state.try_generation);
         assert!(!find::install_if_current(&state.trying, &state.try_generation, at, tried("decide.ts#onDecide", "Client")));
         assert!(lock(&state.trying).is_none());
+    }
+
+    #[test]
+    fn a_box_on_screen_points_a_use_case_only_from_the_folder_it_was_analyzed_in() {
+        let saved = tried("deliver.ts#DeliveryStage.handle", "Queue");
+        let a = Analysis { model: saved.model, tree: saved.tree, tier: 1, src: PathBuf::from("/p/src"), like: None };
+        assert!(shown_tree(Some(&a), Some(std::path::Path::new("/p/src"))).is_some());
+        // The use case's folder changed and its run failed: the diagram up is of the old folder.
+        assert!(shown_tree(Some(&a), Some(std::path::Path::new("/p/web"))).is_none());
+        assert!(shown_tree(Some(&a), None).is_none());
+        assert!(shown_tree(None, Some(std::path::Path::new("/p/src"))).is_none());
     }
 
     #[test]
