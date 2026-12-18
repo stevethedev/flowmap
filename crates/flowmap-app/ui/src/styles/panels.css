@@ -374,3 +374,13 @@ aside p {
   font: var(--t-sm) var(--mono);
   overflow-wrap: anywhere;
 }
+/* Find use cases: the suggestion being tried, and each row's reach (design: Teaching Flowmap). */
+.suggest .trying {
+  border-left: 3px solid var(--select);
+  padding: 4px 0 4px 8px;
+  margin: 8px 0;
+}
+.suggestions .what small.reach {
+  font-family: var(--sans);
+  color: var(--ink);
+}

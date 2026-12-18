@@ -53,6 +53,38 @@ fn here() -> String {
     ".".into()
 }
 
+impl UseCase {
+    /// The use case's entry and site from the project's root, so two use cases match only when
+    /// they name the same function and handler, whatever their `source`.
+    pub(crate) fn root_key(&self) -> String {
+        root_key(&self.source, &self.entry)
+    }
+}
+
+/// `entry`'s `file#function` and site `file:…`, their files joined to `source` and written from
+/// the project's root (no `.` or `..` parts, `/` between parts).
+pub(crate) fn root_key(source: &str, entry: &Entry) -> String {
+    let rooted = |file: &str| {
+        let mut parts = Vec::new();
+        for c in Path::new(source).join(file).components() {
+            match c {
+                Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        parts.join("/")
+    };
+    let joined = |text: &str, sep: char| match text.split_once(sep) {
+        Some((file, rest)) => format!("{}{sep}{rest}", rooted(file)),
+        None => rooted(text),
+    };
+    let site = entry.site.as_deref().map(|s| joined(s, ':'));
+    format!("{}|{site:?}", joined(&entry.entry, '#'))
+}
+
 #[derive(Clone, Debug, Serialize, ts_rs::TS)]
 pub(crate) struct UseCaseSummary {
     pub id: String,
@@ -96,8 +128,17 @@ impl From<std::fmt::Error> for ProjectError {
 }
 
 /// A config file's text: `None` when it is absent. It must be a plain file (a symlink
-/// could point anywhere) of at most 256 KB.
+/// could point anywhere) of at most 256 KB, in a `.flowmap/` that is a plain folder too: a
+/// missing folder is no file, a link or anything else there is an error.
 fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
+    let Some(folder) = path.parent() else {
+        return Err(ProjectError::Config(format!("{}: not in a settings folder", path.display())));
+    };
+    match std::fs::symlink_metadata(folder) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(ProjectError::Config(".flowmap: must be a plain folder".into())),
+        Err(_) => return Ok(None),
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(None);
     };
@@ -120,26 +161,33 @@ fn write_config(path: &Path, name: &str, text: &str) -> Result<(), ProjectError>
     crate::write_atomic(path, text).map_err(|e| ProjectError::Io(format!("{name}: {e}")))
 }
 
-/// Adds a use case table to `use-cases.toml`, creating `.flowmap/` and the file if needed.
-/// The new table goes after what is there, so the person's comments and order stay; the
-/// file is written through a temporary file and a rename. `.flowmap` may not be a link.
-pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), ProjectError> {
+/// Adds use case tables, each `(id, table)`, to `use-cases.toml` in one write.
+///
+/// `.flowmap/` and the file are made if needed. The new tables go after what is there, so the
+/// person's comments and order stay; the file is written through a temporary file and a
+/// rename. `.flowmap` may not be a link. When any id is already a use case, or comes twice,
+/// nothing is written.
+pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(), ProjectError> {
     let root = settings_root(root)?;
     let path = root.join(CONFIG);
     let mut text = read_config(&path)?.unwrap_or_default();
-    if text.is_empty() {
-        write!(text, "version = {FORMAT}\n\n")?;
+    let mut ids: std::collections::BTreeSet<String> = if text.is_empty() {
+        writeln!(text, "version = {FORMAT}")?;
+        std::collections::BTreeSet::new()
     } else {
         let existing: toml::Table = toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
-        if existing.contains_key(id) {
+        existing.keys().cloned().collect()
+    };
+    for (id, table) in tables {
+        if !ids.insert((*id).to_owned()) {
             return Err(ProjectError::Config(format!("{CONFIG}: `{id}` is already a use case")));
         }
         if !text.ends_with('\n') {
             text.push('\n');
         }
         text.push('\n');
+        text.push_str(table);
     }
-    text.push_str(table);
     // What is written must still read back.
     toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
     write_config(&path, CONFIG, &text)
@@ -370,6 +418,15 @@ pub(crate) fn is_config(root: &Path, path: &Path) -> bool {
     path.parent() == Some(root.join(".flowmap").as_path()) && path.extension().is_some_and(|e| e == "toml")
 }
 
+/// The catalog a folder at `root` reads: the built-ins and its own `catalog.toml`, if it has one.
+/// A folder with a catalog and no use cases yet has no `Project`, and still reads its catalog.
+pub(crate) fn catalog_of(root: &Path) -> Result<Catalog, ProjectError> {
+    Ok(match read_config(&root.join(CATALOG))? {
+        Some(t) => Catalog::builtin().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
+        None => Catalog::builtin(),
+    })
+}
+
 impl Project {
     /// Whether `other`, the same project read again, has the same use cases, catalog and names.
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
@@ -395,10 +452,7 @@ impl Project {
         }
         let cases: BTreeMap<String, UseCase> =
             toml::Value::Table(table).try_into().map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
-        let catalog = match read_config(&root.join(CATALOG))? {
-            Some(t) => Catalog::builtin().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
-            None => Catalog::builtin(),
-        };
+        let catalog = catalog_of(&root)?;
         let names = match read_config(&root.join(NAMES))? {
             Some(t) => read_names(&t)?,
             None => BTreeMap::new(),
@@ -476,6 +530,25 @@ mod tests {
     }
 
     #[test]
+    fn a_use_case_is_keyed_from_the_project_root() {
+        let case = |source: &str, entry: &str, site: Option<&str>| UseCase {
+            title: None,
+            source: source.into(),
+            tsconfig: None,
+            entry: Entry { entry: entry.into(), actor: "Client".into(), event: None, site: site.map(Into::into) },
+        };
+        let a = case("apps/a", "routes.ts#handler", Some("routes.ts:12"));
+        let b = case("apps/b", "routes.ts#handler", Some("routes.ts:12"));
+        assert_ne!(a.root_key(), b.root_key());
+        let here = case(".", "apps/a/routes.ts#handler", Some("apps/a/routes.ts:12"));
+        let dot = case("./apps/a", "./routes.ts#handler", Some("./routes.ts:12"));
+        assert_eq!(here.root_key(), a.root_key());
+        assert_eq!(dot.root_key(), a.root_key());
+        let up = case("apps/b/../a", "routes.ts#handler", Some("routes.ts:12"));
+        assert_eq!(up.root_key(), a.root_key());
+    }
+
+    #[test]
     fn reads_use_cases_and_refuses_paths_outside() {
         let (dir, p) = project("[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\nevent = \"Click\"\n");
         let p = p.unwrap();
@@ -498,14 +571,34 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let table = "[stage]\nsource = \"src\"\nentry = \"a.ts#S.handle\"\nactor = \"Queue\"\n";
-        append_use_case(&dir, "stage", table).unwrap();
+        append_use_cases(&dir, &[("stage", table)]).unwrap();
         let p = Project::open(&dir).unwrap();
         assert_eq!(p.cases["stage"].entry.actor, "Queue");
         // A second table keeps the first, and the same id twice is refused.
         let more = "[route]\nsource = \"src\"\nentry = \"r.ts#routes\"\nactor = \"Client\"\nsite = \"r.ts:/x\"\n";
-        append_use_case(&dir, "route", more).unwrap();
+        append_use_cases(&dir, &[("route", more)]).unwrap();
         assert_eq!(Project::open(&dir).unwrap().cases.len(), 2);
-        append_use_case(&dir, "route", more).unwrap_err();
+        append_use_cases(&dir, &[("route", more)]).unwrap_err();
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn several_use_cases_are_added_in_one_write_or_none_are() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("flowmap-app-bulk-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let table = |id: &str| format!("[{id}]\nsource = \"src\"\nentry = \"a.ts#{id}\"\nactor = \"Client\"\n");
+        let (a, b) = (table("a"), table("b"));
+        append_use_cases(&dir, &[("a", a.as_str()), ("b", b.as_str())]).unwrap();
+        assert_eq!(Project::open(&dir).unwrap().cases.len(), 2);
+        // One already there, or the same id twice: nothing is written.
+        let c = table("c");
+        let before = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        append_use_cases(&dir, &[("c", c.as_str()), ("a", a.as_str())]).unwrap_err();
+        append_use_cases(&dir, &[("c", c.as_str()), ("c", c.as_str())]).unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), before);
         drop(std::fs::remove_dir_all(dir));
     }
 
@@ -583,6 +676,30 @@ mod tests {
         remove_catalog_entry(&dir, "ignore", 0, clsx).unwrap_err();
         replace_catalog_entry(&dir, "ignore", 0, clsx, "[[ignore]]\nmodule = \"a\"\nfunction = \"b\"\n").unwrap_err();
         assert_eq!(std::fs::read_to_string(outside.join("catalog.toml")).unwrap(), OURS);
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(outside));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_settings_folder_is_never_read_through() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project("");
+        let outside = dir.with_extension("outside-read");
+        drop(std::fs::remove_dir_all(&outside));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("catalog.toml"), OURS).unwrap();
+        std::fs::write(outside.join("use-cases.toml"), case).unwrap();
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".flowmap")).unwrap();
+        let Err(ProjectError::Config(why)) = catalog_of(&dir) else { panic!("a linked .flowmap is refused") };
+        assert_eq!(why, ".flowmap: must be a plain folder");
+        assert!(matches!(Project::open(&dir), Err(ProjectError::Config(_))));
+        std::fs::remove_file(dir.join(".flowmap")).unwrap();
+        std::fs::write(dir.join(".flowmap"), "").unwrap();
+        assert!(matches!(catalog_of(&dir), Err(ProjectError::Config(_))), "a file named .flowmap is refused");
+        std::fs::remove_file(dir.join(".flowmap")).unwrap();
+        assert_eq!(catalog_of(&dir).unwrap(), Catalog::builtin(), "no .flowmap reads the built-ins");
         drop(std::fs::remove_dir_all(dir));
         drop(std::fs::remove_dir_all(outside));
     }
@@ -673,6 +790,23 @@ mod tests {
         assert_eq!((rows[0].module.as_str(), rows[0].function.as_str()), ("", ""));
         remove_catalog_entry(&dir, "mutator", 0, &rows[0].text).unwrap();
         assert!(catalog_rows(&dir).unwrap().is_empty());
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_catalog_is_read_in_a_folder_with_no_use_cases_yet() {
+        let (dir, _) = project("");
+        std::fs::remove_file(dir.join(CONFIG)).unwrap();
+        assert!(matches!(Project::open(&dir), Err(ProjectError::NoConfig)));
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let catalog = catalog_of(&dir).unwrap();
+        assert!(catalog.ignored("clsx", "default"));
+        assert!(catalog.handler("fastify", "FastifyInstance.get").is_some());
+        std::fs::write(dir.join(CATALOG), "[[sink]]\nmodule = \"mailer\"\nfunction = \"send\"\n").unwrap();
+        let Err(ProjectError::Config(why)) = catalog_of(&dir) else { panic!("a catalog that does not parse is an error") };
+        assert!(why.starts_with(".flowmap/catalog.toml: "), "{why}");
+        std::fs::remove_file(dir.join(CATALOG)).unwrap();
+        assert_eq!(catalog_of(&dir).unwrap(), Catalog::builtin());
         drop(std::fs::remove_dir_all(dir));
     }
 

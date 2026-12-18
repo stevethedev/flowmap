@@ -104,6 +104,8 @@ describe("useTeaching", () => {
     });
     expect(show).toHaveBeenLastCalledWith(before, ["f"], undefined);
     expect(hook.result.current.since).toBeNull();
+    // Find use cases waits on Back, so a tried suggestion's boxes open afterwards.
+    expect(hook.result.current.previewing).toBe(false);
   });
 
   it("hands Back's guard to the redraw, so a run that overtook it is not drawn over", async () => {

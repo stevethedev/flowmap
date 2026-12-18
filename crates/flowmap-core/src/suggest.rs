@@ -28,6 +28,8 @@ pub struct Suggestion {
     pub entry: Entry,
     /// `file:line` of what was found, for sorting and for the person to look at.
     pub at: String,
+    /// The workspace package the entry is in, for grouping (Rule 1.14); none outside one.
+    pub package: Option<String>,
 }
 
 impl Suggestion {
@@ -110,6 +112,7 @@ fn find(ws: &Workspace<'_>) -> Vec<Suggestion> {
                             site: Some(format!("{}:{key}", f.rel)),
                         },
                         at: format!("{}:{}", f.rel, line(f.text, start)),
+                        package: None,
                     };
                     found.insert((f.rel.clone(), start), (size, s));
                 }
@@ -120,6 +123,8 @@ fn find(ws: &Workspace<'_>) -> Vec<Suggestion> {
     // Ids are unique: a second `get-users` is `get-users-2`.
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for s in &mut out {
+        let rel = s.entry.entry.split_once('#').map_or(s.entry.entry.as_str(), |(f, _)| f);
+        s.package = ws.package_at(rel);
         let n = seen.entry(s.id.clone()).or_default();
         *n += 1;
         if *n > 1 {
@@ -171,6 +176,7 @@ fn stage(f: &workspace::File<'_>, name: &str, def: &FnDef<'_>) -> Option<Suggest
         title: class.to_owned(),
         entry: Entry { entry: format!("{}#{name}", f.rel), actor: "Queue".into(), event: None, site: None },
         at: format!("{}:{}", f.rel, line(f.text, start)),
+        package: None,
     })
 }
 

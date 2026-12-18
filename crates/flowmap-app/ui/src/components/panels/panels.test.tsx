@@ -4,13 +4,12 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sinceOf } from "../../model/since";
 import { commit, comparison } from "../../model/test-data";
-import type { Diagnostics, SuggestedUseCase, UnknownCall } from "../../types";
+import type { Diagnostics, UnknownCall } from "../../types";
 import { DataSet } from "../DataSet";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { fakeUi, renderInUi } from "../test-ui";
 import { RenameDatum } from "./RenameDatum";
 import { SinceSummary } from "./SinceSummary";
-import { SuggestionsPanel } from "./SuggestionsPanel";
 
 afterEach(cleanup);
 
@@ -66,35 +65,6 @@ describe("RenameDatum", () => {
     await userEvent.click(screen.getByRole("button", { name: "Rename" }));
     await userEvent.click(screen.getByRole("button", { name: "Use the code's name" }));
     expect(ui.rename).toHaveBeenCalledWith("user", "");
-  });
-});
-
-describe("SuggestionsPanel", () => {
-  const found: SuggestedUseCase[] = [
-    { id: "r1", title: "POST /pay", entry: "routes.ts#pay", actor: "Client", site: null, at: "routes.ts:4" },
-    { id: "q1", title: "Send email", entry: "email.ts#handle", actor: "Queue", site: null, at: "email.ts:9" },
-  ];
-
-  it("groups routes and queue stages, and filters them", async () => {
-    render(<SuggestionsPanel found={found} onAdd={() => Promise.resolve(null)} onClose={() => {}} />);
-    expect(screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(["Routes 1", "Queue stages 1"]);
-    await userEvent.type(screen.getByLabelText("Filter"), "email");
-    expect(screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(["Queue stages 1"]);
-  });
-
-  it("adds one, and shows the error if it fails", async () => {
-    const onAdd = vi.fn(() => Promise.resolve("could not write .flowmap/use-cases.toml"));
-    render(<SuggestionsPanel found={found} onAdd={onAdd} onClose={() => {}} />);
-    await userEvent.click(screen.getByRole("button", { name: "Add POST /pay" }));
-    expect(onAdd).toHaveBeenCalledWith("r1");
-    expect((await screen.findByRole("alert")).textContent).toBe("could not write .flowmap/use-cases.toml");
-  });
-
-  it("says it is reading, then that there is nothing", () => {
-    const { rerender } = render(<SuggestionsPanel found={null} onAdd={() => Promise.resolve(null)} onClose={() => {}} />);
-    expect(screen.getByRole("status").textContent).toBe("Reading the code…");
-    rerender(<SuggestionsPanel found={[]} onAdd={() => Promise.resolve(null)} onClose={() => {}} />);
-    expect(screen.getByText(/No routes or queue stages found/)).toBeTruthy();
   });
 });
 

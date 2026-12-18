@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claim, claimSystem } from "./drawing";
+import { claim, claimSystem, peek, sameScreen, savePaused } from "./drawing";
 
 describe("claim", () => {
   it("keeps only the newest draw current", () => {
@@ -36,5 +36,62 @@ describe("claimSystem", () => {
     const redraw = claimSystem(drawing, () => true);
     claim(drawing);
     expect(redraw?.()).toBe(false);
+  });
+});
+
+describe("peek", () => {
+  it("stays current until a draw takes the canvas, and takes it from no draw itself", () => {
+    const drawing = { current: 0 };
+    const run = claim(drawing);
+    const still = peek(drawing);
+    expect(still()).toBe(true);
+    expect(run()).toBe(true);
+    claim(drawing);
+    expect(still()).toBe(false);
+  });
+});
+
+describe("sameScreen", () => {
+  it("stays current while the redraw is the newest, no draw took the canvas and the same project and use case are on screen", () => {
+    const drawing = { current: 0 };
+    const shown = { current: { project: "a", useCase: "one" } };
+    let newest = true;
+    const current = sameScreen(drawing, shown, () => newest);
+    expect(current()).toBe(true);
+    newest = false;
+    expect(current()).toBe(false);
+  });
+
+  it("gives way to a use case picked while the redraw is on its way", () => {
+    const drawing = { current: 0 };
+    const shown = { current: { project: "a", useCase: "one" } };
+    const current = sameScreen(drawing, shown, () => true);
+    shown.current = { ...shown.current, useCase: "two" };
+    claim(drawing);
+    expect(current()).toBe(false);
+  });
+
+  it("gives way to a draw that took the canvas, or another project, even on the same use case", () => {
+    const drawing = { current: 0 };
+    const shown = { current: { project: "a", useCase: "one" } };
+    const drawn = sameScreen(drawing, shown, () => true);
+    claim(drawing);
+    expect(drawn()).toBe(false);
+    const moved = sameScreen(drawing, shown, () => true);
+    shown.current = { project: "b", useCase: "one" };
+    expect(moved()).toBe(false);
+  });
+});
+
+describe("savePaused", () => {
+  const calm = { tried: false, previewing: false, busy: false, redrawing: false, redrawingSystem: false, leftover: false };
+
+  it("lets saving go only when nothing else is on screen or on its way", () => {
+    expect(savePaused(calm)).toBe(false);
+    for (const k of Object.keys(calm) as (keyof typeof calm)[]) expect(savePaused({ ...calm, [k]: true })).toBe(true);
+  });
+
+  it("holds while a dropped try's diagram is still on screen, after every redraw settled", () => {
+    expect(savePaused({ ...calm, leftover: true })).toBe(true);
   });
 });

@@ -267,6 +267,34 @@ pub fn analyze_many(
     cases: &[(Entry, flow::Names)],
     catalog: &catalog::Catalog,
 ) -> Result<Vec<Result<flow::Model, AnalyzeError>>, AnalyzeError> {
+    let walked: std::sync::Mutex<Vec<(usize, Result<flow::Model, AnalyzeError>)>> = std::sync::Mutex::new(Vec::new());
+    let go = std::sync::atomic::AtomicBool::new(false);
+    analyze_each(src, cases, catalog, &go, &|i, m| walked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, m)))?;
+    let mut walked = walked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    walked.sort_by_key(|(i, _)| *i);
+    debug_assert!(walked.iter().map(|(i, _)| *i).eq(0..cases.len()), "each case is in exactly one job");
+    Ok(walked.into_iter().map(|(_, m)| m).collect())
+}
+
+/// As `analyze_many`, each result handed to `done` as soon as it is walked.
+///
+/// `done` gets the result's index in `cases`, from whichever thread walked it (design: Teaching
+/// Flowmap, ranking use cases). Once `stop` is set, the walks not yet started are skipped.
+///
+/// # Errors
+///
+/// `AnalyzeError::Io` when `src` cannot be read.
+///
+/// # Panics
+///
+/// If a walk thread panics.
+pub fn analyze_each(
+    src: &Path,
+    cases: &[(Entry, flow::Names)],
+    catalog: &catalog::Catalog,
+    stop: &std::sync::atomic::AtomicBool,
+    done: &(dyn Fn(usize, Result<flow::Model, AnalyzeError>) + Sync),
+) -> Result<(), AnalyzeError> {
     type Job<'c> = Vec<(usize, &'c (Entry, flow::Names))>;
     let sources = Sources::load(src)?;
     let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
@@ -275,8 +303,7 @@ pub fn analyze_many(
     // when there are many. At most four copies, to bound memory.
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(4).min(cases.len().div_ceil(8)).max(1);
     // Use cases that are sites of one entry and actor (a worker's stage events) share one
-    // setup: a job is one such group, or one use case on its own. Each case keeps its index,
-    // so the results come back in the order of `cases`.
+    // setup: a job is one such group, or one use case on its own. Each case keeps its index.
     let mut groups: arena::Arena<Job<'_>> = arena::Arena::new();
     let mut by_entry: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
     for (i, case) in cases.iter().enumerate() {
@@ -292,6 +319,9 @@ pub fn analyze_many(
         }
     }
     let walk_share = |share: &[&Job<'_>]| {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
         let mut broken = Vec::new();
         let programs = workspace::parse(&sources, &allocs, &mut broken);
@@ -299,26 +329,37 @@ pub fn analyze_many(
         // Each model says which files did not parse, as a single run's does: a diagram made
         // without them is not trusted. No stage times: the parse is shared.
         let diagnostics = diagnose(&ws, broken, Vec::new());
-        let mut out = Vec::new();
         for job in share {
-            let models = if let [(_, (entry, _))] = job.as_slice() {
-                vec![flow::run(&ws, entry, &root, None)]
-            } else {
-                let entries: Vec<Entry> = job.iter().map(|(_, (e, _))| e.clone()).collect();
-                flow::run_sites(&ws, &entries, &root)
-            };
-            for ((i, (_, names)), m) in job.iter().zip(models) {
-                out.push((
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let hand_on = |(i, (_, names)): &(usize, &(Entry, flow::Names)), m: Result<flow::Model, AnalyzeError>| {
+                done(
                     *i,
                     m.map(|mut m| {
                         m.rename(names);
                         m.diagnostics = diagnostics.clone();
                         m
                     }),
-                ));
+                );
+            };
+            if let [one @ (_, (entry, _))] = job.as_slice() {
+                hand_on(one, flow::run(&ws, entry, &root, None));
+            } else {
+                // Each site is handed on as it is run, so progress does not wait for the group.
+                let entries: Vec<Entry> = job.iter().map(|(_, (e, _))| e.clone()).collect();
+                flow::run_sites_each(&ws, &entries, &root, &mut |k, m| {
+                    if let Some(case) = job.get(k) {
+                        hand_on(case, m);
+                    }
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    }
+                });
             }
         }
-        out
     };
     // Largest jobs first, each to the thread with the least work so far.
     let mut order: Vec<&Job<'_>> = groups.iter().collect();
@@ -331,18 +372,20 @@ pub fn analyze_many(
             share.push(g);
         }
     }
-    let mut walked: Vec<(usize, Result<flow::Model, AnalyzeError>)> = if threads == 1 {
-        shares.iter().flat_map(|(_, share)| walk_share(share)).collect()
+    if threads == 1 {
+        for (_, share) in &shares {
+            walk_share(share);
+        }
     } else {
         std::thread::scope(|scope| {
-            #[expect(clippy::needless_collect, reason = "every thread starts before the first join, so the walks run side by side")]
+            // Every thread starts before the first join, so the walks run side by side.
             let handles: Vec<_> = shares.iter().map(|(_, share)| scope.spawn(|| walk_share(share))).collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
-        })
-    };
-    walked.sort_by_key(|(i, _)| *i);
-    debug_assert!(walked.iter().map(|(i, _)| *i).eq(0..cases.len()), "each case is in exactly one job");
-    Ok(walked.into_iter().map(|(_, m)| m).collect())
+            for h in handles {
+                h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            }
+        });
+    }
+    Ok(())
 }
 
 /// The analysis, and the compiler it started when none was kept.

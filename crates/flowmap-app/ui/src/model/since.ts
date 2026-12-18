@@ -58,3 +58,19 @@ export function sinceSentence(cmp: Comparison): string {
   const inside = cmp.inside.length > 0 ? `, ${plural(cmp.inside.length, "closed box", "closed boxes")} changed inside` : "";
   return `${boxes}, ${exchanges}, ${gone} gone${inside}.`;
 }
+
+/**
+ * Whether the view on screen is a use case's own diagram, so it can be compared with a commit: not the
+ * system view, and not a suggestion tried on top of it (its boxes are not the saved use case's).
+ */
+export function comparable(on: { readonly useCase: string; readonly inSystem: boolean; readonly tried: string | null }): boolean {
+  return on.useCase !== "" && !on.inSystem && on.tried === null;
+}
+
+/**
+ * Whether boxes wear the marks for calls Flowmap cannot see into: those come from the use case as
+ * analyzed, so not on a preview of a taught entry nor on a tried suggestion.
+ */
+export function marksUnknown(on: { readonly previewing: boolean; readonly tried: string | null }): boolean {
+  return !on.previewing && on.tried === null;
+}

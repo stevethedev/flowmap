@@ -6,6 +6,7 @@
 
 mod commands;
 mod editor;
+mod find;
 mod project;
 mod store;
 mod teach;
@@ -53,6 +54,12 @@ struct App {
     root: Mutex<Option<PathBuf>>,
     /// The use cases suggested for it last, by id.
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
+    /// The suggestion being tried before it is added (design: Teaching Flowmap).
+    trying: Mutex<Option<find::Trying>>,
+    /// Bumped by each fresh try, `stop_trying` and opening a folder: a try that finishes after is not kept.
+    try_generation: AtomicU64,
+    /// Set to stop the ranking under way; each ranking gets a new one.
+    ranking: Mutex<Arc<AtomicBool>>,
     /// The system view, until a file in the project or its use cases change.
     system: Mutex<Cache<View>>,
     /// Every use case walked once, kept as the system view is: their unknown calls and catalog hits
@@ -272,6 +279,8 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     *lock(&state.analysis) = None;
     *lock(&state.root) = root.canonicalize().ok();
     lock(&state.suggestions).clear();
+    find::stop(&state.trying, &state.try_generation);
+    lock(&state.ranking).store(true, Ordering::SeqCst);
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
@@ -892,18 +901,35 @@ struct SuggestedUseCase {
     site: Option<String>,
     /// `file:line` of what was found.
     at: String,
+    /// The workspace package it is in, for grouping.
+    package: Option<String>,
+    /// The use case already added for it, by id: the row opens it rather than adding it.
+    added: Option<String>,
 }
 
-fn places(a: &Analysis, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
+/// One suggestion ranked (design: Teaching Flowmap): what it reaches, or why it did not run,
+/// and how many of the `total` are done.
+#[derive(Clone, Serialize, ts_rs::TS)]
+struct Ranked {
+    id: String,
+    rank: Option<find::Rank>,
+    error: Option<String>,
+    #[ts(type = "number")]
+    done: usize,
+    #[ts(type = "number")]
+    total: usize,
+}
+
+fn places(model: &Model, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
     match target {
-        CodeTarget::Box { id } => a.model.code_of(id).into_iter().collect(),
+        CodeTarget::Box { id } => model.code_of(id).into_iter().collect(),
         CodeTarget::Line { asker, answerer } => {
             let set: BTreeSet<String> = open.into_iter().collect();
             let fold = |b: &str| Tree::fold(b, &set);
-            let mut v = a.model.calls_between(&fold, asker, answerer);
+            let mut v = model.calls_between(&fold, asker, answerer);
             // A line from an actor to the entry: the entry where it is written.
             if v.is_empty() && asker.starts_with("actor:") {
-                v.extend(a.model.code_of(answerer));
+                v.extend(model.code_of(answerer));
             }
             v
         }
@@ -953,7 +979,11 @@ pub fn run() -> tauri::Result<()> {
             commands::datum_path,
             commands::rename,
             commands::suggest_use_cases,
-            commands::add_use_case,
+            commands::add_use_cases,
+            commands::try_suggestion,
+            commands::stop_trying,
+            commands::rank_suggestions,
+            commands::stop_ranking,
             commands::system_view,
             commands::search,
             commands::reveal,
@@ -1025,6 +1055,9 @@ mod bindings {
             Shown::decl(&cfg),
             Renamed::decl(&cfg),
             SuggestedUseCase::decl(&cfg),
+            find::Rank::decl(&cfg),
+            find::Toggle::decl(&cfg),
+            Ranked::decl(&cfg),
             Updated::decl(&cfg),
             Diagnostics::decl(&cfg),
             flowmap_core::diagnostics::Broken::decl(&cfg),

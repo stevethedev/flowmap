@@ -22,6 +22,9 @@ fn routes_stages_and_stage_events_are_found_and_tests_are_not() {
         ],
         "{rows:#?}"
     );
+    // Each names the workspace package it is in, for grouping; none outside one.
+    let packages: Vec<Option<&str>> = found.iter().map(|s| s.package.as_deref()).collect();
+    assert_eq!(packages, [Some("@shop/routes"), Some("@shop/routes"), None, None, None]);
     // A suggestion is a use-cases.toml table the app can append as it is.
     let toml = found[0].to_toml("src").unwrap();
     assert!(toml.starts_with("[\"decision-route\"]\n"), "{toml}");
