@@ -217,6 +217,16 @@ impl Catalog {
         self
     }
 
+    /// The actor of the jsx entry point that names a DOM element's prop (Rule 6.15). Built-ins are
+    /// listed first: a project's own entry for the prop wins.
+    #[must_use]
+    pub fn jsx_actor(&self, prop: &str) -> Option<&str> {
+        self.entry_point.iter().rev().find_map(|p| match p {
+            EntryPoint::Jsx { props, actor } if prop_matches(props, prop) => Some(actor.as_str()),
+            _ => None,
+        })
+    }
+
     #[must_use]
     pub fn sink(&self, module: &str, function: &str) -> Option<&Sink> {
         self.sink.iter().find(|s| module_is(&s.module, module) && matches(&s.function, function))
@@ -805,5 +815,9 @@ mod tests {
         assert_eq!(c.sink("./save", "download").map(|s| s.payload), Some(1));
         assert!(c.mutates("draw"));
         Catalog::parse("[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n").unwrap_err();
+        // A project's jsx entry point beats the built-in `on*` for its prop.
+        assert_eq!(c.jsx_actor("onDoubleClick"), Some("User"));
+        let c = c.with(Catalog::parse("[[entry_point]]\nform = \"jsx\"\nprops = \"onDoubleClick\"\nactor = \"Operator\"\n").unwrap());
+        assert_eq!((c.jsx_actor("onDoubleClick"), c.jsx_actor("onClick"), c.jsx_actor("value")), (Some("Operator"), Some("User"), None));
     }
 }
