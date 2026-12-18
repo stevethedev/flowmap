@@ -24,6 +24,11 @@ export interface SuggestionGroup {
   readonly rows: readonly SuggestedUseCase[];
 }
 
+/** The chosen ids still found and not added since (a reread may have added or dropped one), in the order chosen. */
+export function stillChosen(chosen: readonly string[], found: readonly SuggestedUseCase[] | null): string[] {
+  return chosen.filter((id) => found?.some((s) => s.id === id && s.added === null) ?? false);
+}
+
 /** Groups by name; in each, ranked rows by what they reach, then those not ranked yet, then small flows. */
 export function groups(found: readonly SuggestedUseCase[], ranks: ReadonlyMap<string, Rank>): SuggestionGroup[] {
   const tier = (s: SuggestedUseCase): number => {
