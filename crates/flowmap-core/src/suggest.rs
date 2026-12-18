@@ -386,22 +386,28 @@ fn made_fns(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> 
 /// which hide React's `useCallback` (`is_fn`).
 fn made_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
     let mut made = Made { names: BTreeSet::new(), imports: &f.imports, hidden };
+    walk_own_body(&mut made, def);
+    made.names
+}
+
+/// Walks a function's body (an arrow's expression, if that is its body) without visiting the
+/// function itself, so a visitor that skips nested functions still reads this one.
+fn walk_own_body<'a>(v: &mut impl Visit<'a>, def: &FnDef<'a>) {
     match def {
         FnDef::Func(func) => {
             if let Some(b) = &func.body {
-                walk::walk_function_body(&mut made, b);
+                walk::walk_function_body(v, b);
             }
         }
         FnDef::Arrow(a) => match &a.body {
-            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(&mut made, b),
+            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(v, b),
             other => {
                 if let Some(e) = other.as_expression() {
-                    made.visit_expression(e);
+                    v.visit_expression(e);
                 }
             }
         },
     }
-    made.names
 }
 
 /// The names a registering function's own body binds, which hide what the file makes under
@@ -782,21 +788,7 @@ struct Entries<'f, 'a> {
 /// which may never run.
 fn called_in(def: &FnDef<'_>) -> BTreeSet<String> {
     let mut c = Called(BTreeSet::new());
-    match def {
-        FnDef::Func(func) => {
-            if let Some(b) = &func.body {
-                walk::walk_function_body(&mut c, b);
-            }
-        }
-        FnDef::Arrow(a) => match &a.body {
-            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(&mut c, b),
-            other => {
-                if let Some(e) = other.as_expression() {
-                    c.visit_expression(e);
-                }
-            }
-        },
-    }
+    walk_own_body(&mut c, def);
     c.0
 }
 
