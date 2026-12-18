@@ -2851,12 +2851,6 @@ impl<'a> Run<'_, 'a> {
         handler([read, typed].into_iter().flatten().min_by_key(at)?)
     }
 
-    /// The argument of a call that an entry point registers (`entry_point_handler`): the first it
-    /// lists that is written there and gave a function when the call ran (Rule 6.15).
-    fn registered_arg(&self, frame: &Frame, callee: &Expression<'_>, written: &[Argument<'_>], vals: &[Val]) -> Option<usize> {
-        first_handed_fn(self.entry_point_handler(frame, callee)?, written, vals)
-    }
-
     /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
     fn hands_fn(&self, frame: &Frame, args: &[Argument<'_>], i: usize) -> bool {
         crate::suggest::handler_arg(args, i)
@@ -4089,14 +4083,16 @@ impl<'a> Run<'_, 'a> {
             self.eval_args(frame, &c.arguments);
             return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
         }
-        // Named before the arguments run, which may rebind the receiver's name.
+        // Named before the arguments run, which may rebind the receiver's name; so is the
+        // argument an entry point registers.
         let named = self.catalog_name(frame, &c.callee, &receiver);
+        let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
         let noted = self.note_unknown(frame, &c.callee, named, &given, Some((&c.arguments, &args)), c.span.start);
         // The function an entry point registers, as discovery reads the call (a `module = "*"`
         // entry on a receiver with no catalog name too), else by the catalog's name for it.
-        let registered = self.registered_arg(frame, &c.callee, &c.arguments, &args).or(noted);
+        let registered = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args)).or(noted);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));
