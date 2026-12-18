@@ -26,3 +26,62 @@ export function useStarter(): () => void {
   }, [])
   return start
 }
+
+// Nor in a function it returns, an arrow's body makes, or an object holds that no call is handed.
+export function makeReturned(): () => void {
+  return () => {
+    cron.schedule('0 12 * * *', async () => {
+      await fetch('/returned')
+    })
+  }
+}
+
+export const makeArrow = (): (() => void) => () => {
+  cron.schedule('0 14 * * *', async () => {
+    await fetch('/arrow')
+  })
+}
+
+export function makeHolder(): { daily: () => void } {
+  const jobs = {
+    daily: () => {
+      cron.schedule('0 13 * * *', async () => {
+        await fetch('/held')
+      })
+    },
+  }
+  return jobs
+}
+
+export function makeObject(): { start: () => void } {
+  return {
+    start: () => {
+      cron.schedule('0 18 * * *', async () => {
+        await fetch('/object')
+      })
+    },
+  }
+}
+
+declare function register(jobs: { run: () => void }): void
+
+// A function it calls at once and one it hands a call run: offered. Not one an object handed to a call holds.
+export function startNow(): void {
+  ;(() => {
+    cron.schedule('0 15 * * *', async () => {
+      await fetch('/now')
+    })
+  })()
+  ;['a'].forEach(() => {
+    cron.schedule('0 16 * * *', async () => {
+      await fetch('/each')
+    })
+  })
+  register({
+    run: () => {
+      cron.schedule('0 17 * * *', async () => {
+        await fetch('/handed')
+      })
+    },
+  })
+}

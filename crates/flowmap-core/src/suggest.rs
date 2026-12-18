@@ -18,8 +18,8 @@ use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause,
     Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
     ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, Statement, SwitchStatement, TSInterfaceDeclaration,
-    TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement, Statement, SwitchStatement,
+    TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -1058,6 +1058,20 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         self.shadowed.truncate(was);
     }
 
+    // As a bound one, a function the registering function returns is only made: the walk never runs
+    // it (`return () => cron.schedule(…)`), nor one an arrow's body makes (`() => () => …`).
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        if self.inside.is_none() || !it.argument.as_ref().is_some_and(|e| self.makes_fn(e)) {
+            walk::walk_return_statement(self, it);
+        }
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        if self.inside.is_none() || !it.get_expression().is_some_and(|e| self.makes_fn(e)) {
+            walk::walk_arrow_function_expression(self, it);
+        }
+    }
+
     fn visit_statement(&mut self, it: &Statement<'a>) {
         // A function the registering function declares runs only if it is called: what it
         // registers is not this entry's (the walk would not collect it).
@@ -1153,8 +1167,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     // As a declared one, a function bound to a name (`const start = () => …`, or kept by
-    // `useCallback`) inside the registering function; functions handed to calls and object
-    // properties are still read.
+    // `useCallback`) inside the registering function; functions handed to calls are still read.
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         let bound_fn = it.init.as_ref().is_some_and(|e| self.makes_fn(e));
         if self.inside.is_none() || !bound_fn {
@@ -1162,7 +1175,12 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         }
     }
 
+    // A function an object property holds is only made where the object is, even one handed to a
+    // call (`register({ run: () => … })`): the walk does not run it there.
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        if self.inside.is_some() && self.makes_fn(&it.value) {
+            return;
+        }
         let was = self.prop.take();
         self.prop = crate::flow::key_text(&it.key).map(|k| (it.value.span().start, k));
         walk::walk_object_property(self, it);
