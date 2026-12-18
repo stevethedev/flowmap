@@ -610,7 +610,7 @@ impl<'a> Workspace<'a> {
                 }
                 // Exported under another name (`export { Provider as QueueProvider }`, from `./types`
                 // too, or imported from there first): found where it is declared; the call keeps the public name.
-                let (t, local) = self.follow_by(i, first, 0, &declares)?;
+                let (t, local) = self.follow_by(i, first, 0, &reaches_type)?;
                 self.type_at(t, &local)
             })
             .find_map(|start| {
@@ -651,7 +651,7 @@ impl<'a> Workspace<'a> {
 
     /// Where a type name used in `file` is declared: in the file, or in the file it imports
     /// it from, through barrels that import it and export it again (`import type { A } from
-    /// "./types"; export type { A }`), at most 8 steps.
+    /// "./types"; export type { A }`), behind `export * from "./barrel"` too, at most 8 steps.
     fn type_at(&self, file: usize, name: &str) -> Option<(usize, String)> {
         // Behind `export * from "./types"` an interface is defined as a type, not a value.
         let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
@@ -666,7 +666,7 @@ impl<'a> Workspace<'a> {
                 return None;
             }
             let imp = f.imports.get(&at.1)?;
-            at = self.follow_by(imp.file?, &imp.name, 0, &declares)?;
+            at = self.follow_by(imp.file?, &imp.name, 0, &reaches_type)?;
         }
         None
     }
@@ -674,19 +674,24 @@ impl<'a> Workspace<'a> {
     /// The name a type declared as `t` in `tf` is exported under by its package, for the
     /// catalog: `export { Client as QueueClient }` names `Client` `QueueClient`. The package's
     /// entry is looked in first, then its other files; a type exported under no other name keeps `t`,
-    /// and so does one the entry names `t` in an export (`export { Client, Client as Legacy }`).
+    /// and so does one the entry names `t` in an export (`export { Client, Client as Legacy }`,
+    /// `export interface Client`, or `export *` from a file that exports it so).
     pub(crate) fn public_type_name(&self, tf: usize, t: &str) -> String {
         let Some(package) = self.package_of(tf) else {
             return t.to_owned();
         };
-        let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
         let is_it = |i: usize, e: &str| {
-            self.follow_by(i, e, 0, &declares).and_then(|(file, local)| self.type_at(file, &local)) == Some((tf, t.to_owned()))
+            self.follow_by(i, e, 0, &reaches_type).and_then(|(file, local)| self.type_at(file, &local)) == Some((tf, t.to_owned()))
         };
         let entry = resolve_specifier(&self.files.at(tf).rel, &package, &self.lookup);
+        // Its own name exported by the entry, or by a file the entry's `export *` reaches.
+        let exports_own = |f: &File<'_>| f.exports.contains_key(t) || f.reexports.contains_key(t);
         let named_own = |i: usize| {
             let f = self.files.at(i);
-            (f.exports.contains_key(t) || f.reexports.contains_key(t)) && is_it(i, t)
+            let starred = || {
+                f.star_exports.iter().any(|&s| self.follow_by(s, t, 1, &reaches_type).is_some_and(|(sf, _)| exports_own(self.files.at(sf))))
+            };
+            (exports_own(f) || starred()) && is_it(i, t)
         };
         if entry.is_some_and(named_own) {
             return t.to_owned();
@@ -773,20 +778,45 @@ impl<'a> Workspace<'a> {
     /// The interfaces a class or its superclasses implement, each by the package of the file
     /// that declares it and the name the package exports it under (`public_type_name`):
     /// `BullMQProvider implements QueueProvider` is `("@outreach/queue", "QueueProvider")`.
+    /// Then what those extend (`ExtendedClient extends QueueClient`), nearest first, at most 16.
     pub(crate) fn implemented(&self, file: usize, class: &str) -> Vec<(String, String)> {
-        let mut out = Vec::new();
+        let mut found: Vec<(usize, String)> = Vec::new();
         let (mut f, mut c) = (file, class.to_owned());
         for _ in 0..16 {
             for name in self.files.at(f).classes.get(&c).map(|i| i.implements.as_slice()).unwrap_or_default() {
-                if let Some((tf, t)) = self.type_at(f, name)
-                    && let Some(package) = self.package_of(tf)
+                if let Some(at) = self.type_at(f, name)
+                    && !found.contains(&at)
                 {
-                    out.push((package, self.public_type_name(tf, &t)));
+                    found.push(at);
                 }
             }
             match self.superclass(f, &c) {
                 Some(next) => (f, c) = next,
                 None => break,
+            }
+        }
+        let direct = found.len();
+        let mut next = 0;
+        while let Some((f, t)) = found.get(next).cloned() {
+            next += 1;
+            let Some(TypeDef::Interface(i)) = self.files.at(f).types.get(&t) else { continue };
+            for h in &i.extends {
+                if let TSTypeName::IdentifierReference(id) = &h.type_name
+                    && let Some(at) = self.type_at(f, id.name.as_str())
+                    && found.len() < direct + 16
+                    && !found.contains(&at)
+                {
+                    found.push(at);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (tf, t) in found {
+            if let Some(package) = self.package_of(tf) {
+                let named = (package, self.public_type_name(tf, &t));
+                if !out.contains(&named) {
+                    out.push(named);
+                }
             }
         }
         out
@@ -918,7 +948,23 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
                 file.exports.insert(spec.exported.name().to_string(), spec.local.name().to_string());
             }
         }
-        Statement::ExportDeclaration(e) => index_declaration(file, &e.declaration),
+        Statement::ExportDeclaration(e) => {
+            index_declaration(file, &e.declaration);
+            // `export interface QueueClient`: exported under its own name, as `export { QueueClient }`
+            // says; a type is named by it (`public_type_name`), never called.
+            let (name, is_type) = match &e.declaration {
+                Declaration::TSInterfaceDeclaration(i) => (Some(&i.id.name), true),
+                Declaration::TSTypeAliasDeclaration(t) => (Some(&t.id.name), true),
+                Declaration::ClassDeclaration(c) => (c.id.as_ref().map(|id| &id.name), false),
+                _ => (None, false),
+            };
+            if let Some(name) = name {
+                if is_type {
+                    file.type_exports.insert(name.to_string());
+                }
+                file.exports.insert(name.to_string(), name.to_string());
+            }
+        }
         // `export default function f`, `export default class C`, `export default x`: the
         // module's default export is that name.
         Statement::ExportDefaultDeclaration(e) => match &e.declaration {
@@ -1097,6 +1143,12 @@ fn index_assignment<'a>(file: &mut File<'a>, a: &'a AssignmentExpression<'a>) {
     if names.iter().any(|n| export_of(n).as_deref() == Some("*")) {
         file.exports.insert("*".to_owned(), first);
     }
+}
+
+/// For a type lookup through `follow_by`: a file that declares a type or class of the name, or
+/// imports it from a workspace file, which `type_at` then follows (a barrel behind `export *`).
+fn reaches_type(f: &File<'_>, n: &str) -> bool {
+    f.types.contains_key(n) || f.classes.contains_key(n) || f.imports.get(n).is_some_and(|i| i.file.is_some())
 }
 
 fn index_declaration<'a>(file: &mut File<'a>, decl: &'a Declaration<'a>) {

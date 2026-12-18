@@ -278,6 +278,29 @@ fn an_adapter_of_an_interface_a_barrel_imports_and_exports_uses_its_sink() {
     let files =
         [("packages/q/package.json", package), ("packages/q/src/types.ts", types), ("packages/q/src/index.ts", index), ("main.ts", main)];
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+    // Behind the entry's `export * from './barrel'` too: the barrel declares nothing, but imports it.
+    let files = [
+        ("packages/q/package.json", package),
+        ("packages/q/src/types.ts", types),
+        ("packages/q/src/barrel.ts", index),
+        ("packages/q/src/index.ts", "export * from './barrel'\n"),
+        ("main.ts", main),
+    ];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
+/// An adapter implementing an interface that extends the catalog's (`ExtendedClient extends
+/// QueueClient`) is a client of the catalog's interface too (Rule 6.18).
+#[test]
+fn an_adapter_of_an_interface_extending_the_catalogs_uses_its_sink() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface ExtendedClient extends QueueClient {}\n";
+    let main = "import type { ExtendedClient } from '@acme/q'\nclass Mem implements ExtendedClient {\n  constructor(readonly name: string) {}\n  \
+                async add(name: string, data: object, options?: object): Promise<void> {}\n}\n\
+                export async function main() {\n  const q = new Mem('mail')\n  await q.add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
 
 /// An interface the package exports under another name (`export { Client as QueueClient }`)
@@ -320,6 +343,25 @@ fn an_interface_exported_under_its_own_name_and_an_alias_keeps_its_own() {
         ("packages/q/package.json", package),
         ("packages/q/src/types.ts", types.as_str()),
         ("packages/q/src/index.ts", index),
+        ("packages/q/src/legacy.ts", legacy),
+        ("main.ts", adapter),
+    ];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+    // Exported where it is declared (`export interface QueueClient`), or by the entry's
+    // `export * from './types'`, it keeps its own name though another file aliases it.
+    let legacy = "export { QueueClient as LegacyClient } from './index'\n";
+    let files = [
+        ("packages/q/package.json", package),
+        ("packages/q/src/index.ts", types.as_str()),
+        ("packages/q/src/legacy.ts", legacy),
+        ("main.ts", adapter),
+    ];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+    let legacy = "export { QueueClient as LegacyClient } from './types'\n";
+    let files = [
+        ("packages/q/package.json", package),
+        ("packages/q/src/types.ts", types.as_str()),
+        ("packages/q/src/index.ts", "export * from './types'\n"),
         ("packages/q/src/legacy.ts", legacy),
         ("main.ts", adapter),
     ];

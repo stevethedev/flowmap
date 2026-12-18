@@ -390,12 +390,19 @@ pub(crate) struct Schedules<'w, 'a> {
     /// How many function bodies are being read: a client made at the top level is a store the
     /// walk changes (`Run::store_chain`), not a sink it calls, so only clients a function makes count.
     depth: usize,
-    /// The parameters last read, for the function body that follows them: they hide a client of
-    /// their name made around it.
-    params: Vec<String>,
-    /// The names the functions being read bind, parameters and locals: they hide an import of
-    /// their name (`main(Queue: Other)`), and are values a `module = "*"` sink may be called on.
-    bound: Vec<String>,
+    /// The parameters last read, for the function body that follows them, each with its written
+    /// type: they hide a client of their name made around it.
+    params: Vec<(String, Option<String>)>,
+    /// The names the functions being read bind, parameters and locals, innermost last, each with
+    /// its written type when it is a parameter or a block's (`jobs: Jobs`): they hide an import of
+    /// their name (`main(Queue: Other)`), are values a `module = "*"` sink may be called on, and
+    /// type a call entry point's receiver (`registered`).
+    bound: Vec<(String, Option<String>)>,
+    /// The `const` locals of the functions being read whose options repeat as written there
+    /// (`const opts = { repeat }`): `q.add(…, opts)` repeats, as the walk reads the value.
+    repeat_locals: BTreeSet<String>,
+    /// Whether the declarators being read are a `const` declaration's.
+    in_const: bool,
     /// How many functions being read the walk does not run in setup: one a DOM element's event
     /// prop holds, or one handed to a `useCallback` bound to no name. Adds in them are no schedules.
     deferred: usize,
@@ -437,32 +444,54 @@ impl<'w, 'a> Schedules<'w, 'a> {
     /// around it, which are back afterwards.
     fn in_params_scope(&mut self, read: impl FnOnce(&mut Self)) {
         let around = self.clients.clone();
+        let repeat_locals = self.repeat_locals.clone();
         let was = self.bound.len();
         for p in std::mem::take(&mut self.params) {
-            self.clients.remove(&p);
+            self.clients.remove(&p.0);
+            self.repeat_locals.remove(&p.0);
             self.bound.push(p);
         }
         read(self);
         self.bound.truncate(was);
         self.clients = around;
+        self.repeat_locals = repeat_locals;
     }
 
     fn is_bound(&self, name: &str) -> bool {
-        self.bound.iter().any(|b| b == name)
+        self.bound.iter().any(|(b, _)| b == name)
     }
 
-    /// Reads with `deferred` counting one more function the walk does not run in setup.
-    fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
-        self.deferred += 1;
-        read(self);
-        self.deferred -= 1;
+    /// What call `it` hands that the walk does not run in setup, with `named_callbacks` the
+    /// `useCallback` calls bound to a name where the visit is (`named_callback`).
+    fn later_with(&self, it: &CallExpression<'_>, named_callbacks: &BTreeSet<u32>) -> Option<Later> {
+        if self.is_use_callback(&it.callee) && !named_callbacks.contains(&it.span.start) {
+            return Some(Later::Whole);
+        }
+        self.registered(it).map(Later::Arg)
+    }
+
+    /// `const save = useCallback(() => …)`: the function runs when `save()` is called, as the
+    /// walk's hook returns it (`hook_name`). The call's start and the function.
+    fn named_callback<'x, 'b>(&self, init: &'x Expression<'b>) -> Option<(u32, &'x Expression<'b>)> {
+        let Expression::CallExpression(c) = init.without_parentheses() else {
+            return None;
+        };
+        if !self.is_use_callback(&c.callee) {
+            return None;
+        }
+        let f = c.arguments.first()?.as_expression()?.without_parentheses();
+        function_start(f).map(|_| (c.span.start, f))
     }
 
     /// The argument of a call an entry point names that it registers: the first of its handler
-    /// arguments that is a function made in the call.
+    /// arguments that is a function made in the call. The call is named as the walk names it
+    /// (`Run::entry_point_handler`), and as upkeep does: `this.jobs` by the field's written type in
+    /// the class around, a bound root by the innermost binding's type (an untyped one hides an outer).
     fn registered(&self, it: &CallExpression<'_>) -> Option<usize> {
         let file = self.ws.files.at(self.file);
-        let (point, _) = entry_point_of(self.ws, file, None, |n| self.is_bound(n), |_| None, &it.callee)?;
+        let class = innermost_fn(file, it.span.start).and_then(|(name, _)| name.rsplit_once('.')).map(|(c, _)| c);
+        let type_of = |root: &str| self.bound.iter().rev().find(|(b, _)| b == root).and_then(|(_, t)| t.clone());
+        let (point, _) = entry_point_of(self.ws, file, class, |n| self.is_bound(n), type_of, &it.callee)?;
         let EntryPoint::Call { handler, .. } = point else {
             return None;
         };
@@ -503,6 +532,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
             depth: 0,
             params: Vec::new(),
             bound: Vec::new(),
+            repeat_locals: BTreeSet::new(),
+            in_const: false,
             deferred: 0,
             named_callbacks: BTreeSet::new(),
             out: Vec::new(),
@@ -601,7 +632,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
         if inner.is_empty() {
             return true;
         }
-        let mut callees = Callees::default();
+        let mut callees = Callees { rules: self, calls: BTreeMap::new(), named: Vec::new(), deferred: 0, named_callbacks: BTreeSet::new() };
         match def {
             FnDef::Func(func) => {
                 if let Some(body) = &func.body {
@@ -652,11 +683,12 @@ impl<'w, 'a> Schedules<'w, 'a> {
         s.target_arg.map_or_else(|| made_for.cloned(), |t| arg(t).and_then(|e| self.queue_of(e)))
     }
 
-    /// Whether options repeat: `{ repeat: … }`, or a call to a workspace function whose returned
-    /// object has a `repeat` key of its own.
+    /// Whether options repeat: `{ repeat: … }`, a `const` local holding one (`repeat_locals`), or
+    /// a call to a workspace function whose returned object has a `repeat` key of its own.
     fn repeats(&self, options: &Expression<'_>) -> bool {
         match options.without_parentheses() {
             Expression::ObjectExpression(o) => has_repeat(o),
+            Expression::Identifier(id) => self.repeat_locals.contains(id.name.as_str()),
             Expression::CallExpression(call) => {
                 let Expression::Identifier(id) = call.callee.without_parentheses() else {
                     return false;
@@ -727,14 +759,19 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
 
 /// The names a function calls by name, `later()`, by the named function made in it that makes
 /// each call (none for its own body; an inline callback's calls are its holder's, Rule 1.17).
-#[derive(Default)]
-struct Callees {
+/// Calls in what the walk does not run in setup are not made (`Setup`, by `rules`).
+struct Callees<'s, 'w, 'a> {
+    rules: &'s Schedules<'w, 'a>,
     calls: BTreeMap<Option<String>, BTreeSet<String>>,
-    /// The named functions being read, innermost last.
+    /// The named functions being read, innermost last: `const save = useCallback(fn)` too.
     named: Vec<String>,
+    /// How many functions being read the walk does not run in setup.
+    deferred: usize,
+    /// Where each `useCallback` call bound to a name starts.
+    named_callbacks: BTreeSet<u32>,
 }
 
-impl Callees {
+impl Callees<'_, '_, '_> {
     /// The names called when the function runs: its own calls, and those of each named function
     /// they reach.
     fn reached(&self) -> BTreeSet<String> {
@@ -758,12 +795,18 @@ impl Callees {
     }
 }
 
-impl<'a> Visit<'a> for Callees {
+impl<'a> Visit<'a> for Callees<'_, '_, '_> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let Expression::Identifier(id) = it.callee.without_parentheses() {
+        if let Expression::Identifier(id) = it.callee.without_parentheses()
+            && self.deferred == 0
+        {
             self.calls.entry(self.named.last().cloned()).or_default().insert(id.name.to_string());
         }
-        walk::walk_call_expression(self, it);
+        self.visit_setup_call(it);
+    }
+
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        self.visit_setup_jsx(it);
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
@@ -779,13 +822,35 @@ impl<'a> Visit<'a> for Callees {
             (BindingPattern::BindingIdentifier(id), Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))) => {
                 Some(id.name.to_string())
             }
+            (BindingPattern::BindingIdentifier(id), Some(init)) => self.rules.named_callback(init).map(|(call, _)| {
+                self.named_callbacks.insert(call);
+                id.name.to_string()
+            }),
             _ => None,
         };
         self.within(named, |v| walk::walk_variable_declarator(v, it));
     }
 }
 
+impl Setup<'_> for Callees<'_, '_, '_> {
+    fn later(&self, it: &CallExpression<'_>) -> Option<Later> {
+        self.rules.later_with(it, &self.named_callbacks)
+    }
+
+    fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
+        self.deferred += 1;
+        read(self);
+        self.deferred -= 1;
+    }
+}
+
 impl<'a> Visit<'a> for Schedules<'_, 'a> {
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        let was = std::mem::replace(&mut self.in_const, it.kind == VariableDeclarationKind::Const);
+        walk::walk_variable_declaration(self, it);
+        self.in_const = was;
+    }
+
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let BindingPattern::BindingIdentifier(id) = &it.id
             && self.depth > 0
@@ -793,26 +858,32 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         {
             self.clients.insert(id.name.to_string(), c);
         }
-        // A local is bound until its function's body is read (`in_params_scope`).
+        // A local is bound until its function's body is read (`in_params_scope`); one of a name
+        // hides options of that name around it unless it is a `const` whose own options repeat.
         if self.depth > 0 {
-            self.bound.extend(it.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
+            for id in it.id.get_binding_identifiers() {
+                self.repeat_locals.remove(id.name.as_str());
+            }
+            if let BindingPattern::BindingIdentifier(id) = &it.id
+                && self.in_const
+                && it.init.as_ref().is_some_and(|e| self.repeats(e))
+            {
+                self.repeat_locals.insert(id.name.to_string());
+            }
+            let ty = match &it.id {
+                BindingPattern::BindingIdentifier(_) => workspace::type_name(it.type_annotation.as_deref()),
+                _ => None,
+            };
+            self.bound.extend(it.id.get_binding_identifiers().iter().map(|id| (id.name.to_string(), ty.clone())));
         }
         let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
             (BindingPattern::BindingIdentifier(id), Some(e)) if function_start(e).is_some() => {
                 Some((id.name.to_string(), (e.span().start, e.span().end)))
             }
-            // `const save = useCallback(() => …)`: the function runs when `save()` is called, as the
-            // walk's hook returns it (`hook_name`).
-            (BindingPattern::BindingIdentifier(id), Some(Expression::CallExpression(c))) if self.is_use_callback(&c.callee) => c
-                .arguments
-                .first()
-                .and_then(|a| a.as_expression())
-                .map(Expression::without_parentheses)
-                .filter(|e| function_start(e).is_some())
-                .map(|e| {
-                    self.named_callbacks.insert(c.span.start);
-                    (id.name.to_string(), (e.span().start, e.span().end))
-                }),
+            (BindingPattern::BindingIdentifier(id), Some(init)) => self.named_callback(init).map(|(call, e)| {
+                self.named_callbacks.insert(call);
+                (id.name.to_string(), (e.span().start, e.span().end))
+            }),
             _ => None,
         };
         self.within(named, |v| walk::walk_variable_declarator(v, it));
@@ -831,7 +902,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     /// declares, hoisted ones before they are written (`function options() {}`).
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         self.in_params_scope(|v| {
-            v.bound.extend(bound_body(it).names);
+            v.bound.extend(bound_body(it).names.into_iter().map(|n| (n, None)));
             v.depth += 1;
             walk::walk_function_body(v, it);
             v.depth -= 1;
@@ -841,32 +912,13 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     // A block's own functions and classes hide too, until it ends.
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
         let was = self.bound.len();
-        self.bound.extend(lexical(&|_| false, &it.body).into_iter().map(|(name, _, _)| name));
+        self.bound.extend(lexical(&|_| false, &it.body).into_iter().map(|(name, ty, _)| (name, ty)));
         walk::walk_block_statement(self, it);
         self.bound.truncate(was);
     }
 
-    // A function a DOM element's event prop holds runs on its event, not in setup.
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
-        if !matches!(it.name, JSXElementName::Identifier(_)) {
-            walk::walk_jsx_opening_element(self, it);
-            return;
-        }
-        self.visit_jsx_element_name(&it.name);
-        if let Some(t) = &it.type_arguments {
-            self.visit_ts_type_parameter_instantiation(t);
-        }
-        for item in &it.attributes {
-            let deferred = matches!(item, JSXAttributeItem::Attribute(attr)
-                if matches!(&attr.name, JSXAttributeName::Identifier(n) if n.name.starts_with("on"))
-                    && matches!(&attr.value, Some(JSXAttributeValue::ExpressionContainer(c))
-                        if c.expression.as_expression().and_then(function_start).is_some()));
-            if deferred {
-                self.deferring(|v| v.visit_jsx_attribute_item(item));
-            } else {
-                self.visit_jsx_attribute_item(item);
-            }
-        }
+        self.visit_setup_jsx(it);
     }
 
     // An arrow's expression body is its body too: `(q: Other) => q.add(…)`.
@@ -880,7 +932,8 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
 
     fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
         walk::walk_formal_parameters(self, it);
-        self.params = params_of(it);
+        let types = param_types(it);
+        self.params = params_of(it).into_iter().map(|n| (n.clone(), types.get(&n).cloned())).collect();
     }
 
     // A type names parameters too, as in a return type read after the function's own: they hide
@@ -911,27 +964,78 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                 self.out.push((it.span.start, q));
             }
         }
-        // `useCallback(() => …)` bound to no name: the walk never calls its function in setup.
-        if self.is_use_callback(&it.callee) && !self.named_callbacks.contains(&it.span.start) {
-            self.deferring(|v| walk::walk_call_expression(v, it));
-            return;
-        }
-        // A function an entry point registers runs later, as its own use case (Rule 6.15, as
-        // `flow::Run::note_unknown` finds it): the first of its handler arguments made here.
-        let registered = self.registered(it);
-        if registered.is_none() {
-            walk::walk_call_expression(self, it);
-            return;
-        }
+        self.visit_setup_call(it);
+    }
+}
+
+impl<'a> Setup<'a> for Schedules<'_, 'a> {
+    fn later(&self, it: &CallExpression<'_>) -> Option<Later> {
+        self.later_with(it, &self.named_callbacks)
+    }
+
+    fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
+        self.deferred += 1;
+        read(self);
+        self.deferred -= 1;
+    }
+}
+
+/// What a call hands that the walk does not run in setup.
+#[derive(Clone, Copy)]
+enum Later {
+    /// `useCallback(() => …)` bound to no name: the walk never calls its function in setup.
+    Whole,
+    /// The argument a call entry point registers (`Schedules::registered`): it runs later, as its
+    /// own use case (Rule 6.15, as `flow::Run::note_unknown` finds it).
+    Arg(usize),
+}
+
+/// The rules a visit of a function's setup defers by, as the walk runs it: what a call hands
+/// that runs later (`Later`), and a function a DOM element's event prop holds. `Schedules` reads
+/// adds by them, and `Callees` the named functions an add's holder calls, so both skip alike.
+trait Setup<'a>: Visit<'a> + Sized {
+    fn later(&self, it: &CallExpression<'_>) -> Option<Later>;
+
+    /// Reads with one more function around that the walk does not run in setup.
+    fn deferring(&mut self, read: impl FnOnce(&mut Self));
+
+    fn visit_setup_call(&mut self, it: &CallExpression<'a>) {
+        let registered = match self.later(it) {
+            None => return walk::walk_call_expression(self, it),
+            Some(Later::Whole) => return self.deferring(|v| walk::walk_call_expression(v, it)),
+            Some(Later::Arg(i)) => i,
+        };
         self.visit_expression(&it.callee);
         if let Some(t) = &it.type_arguments {
             self.visit_ts_type_parameter_instantiation(t);
         }
         for (i, arg) in it.arguments.iter().enumerate() {
-            if Some(i) == registered {
+            if i == registered {
                 self.deferring(|v| v.visit_argument(arg));
             } else {
                 self.visit_argument(arg);
+            }
+        }
+    }
+
+    // A function a DOM element's event prop holds runs on its event, not in setup.
+    fn visit_setup_jsx(&mut self, it: &JSXOpeningElement<'a>) {
+        if !matches!(it.name, JSXElementName::Identifier(_)) {
+            return walk::walk_jsx_opening_element(self, it);
+        }
+        self.visit_jsx_element_name(&it.name);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for item in &it.attributes {
+            let deferred = matches!(item, JSXAttributeItem::Attribute(attr)
+                if matches!(&attr.name, JSXAttributeName::Identifier(n) if n.name.starts_with("on"))
+                    && matches!(&attr.value, Some(JSXAttributeValue::ExpressionContainer(c))
+                        if c.expression.as_expression().and_then(function_start).is_some()));
+            if deferred {
+                self.deferring(|v| v.visit_jsx_attribute_item(item));
+            } else {
+                self.visit_jsx_attribute_item(item);
             }
         }
     }
@@ -2215,6 +2319,81 @@ mod tests {
         // Argument 0 is no handler: a function there is run where the call is.
         let other = main(&format!("(() => {add})(), () => undefined"));
         assert_eq!(adds(&other), ["mail schedule | main.ts:mail:schedule"]);
+    }
+
+    /// Options a local `const` holds repeat as the walk reads the value: `const opts = { repeat };
+    /// q.add(…, opts)` is a schedule. A parameter of its name around the add hides it.
+    #[test]
+    fn options_a_local_const_holds_repeat() {
+        let main = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n  \
+                 const opts = {{ repeat: {{ every: 1000 }} }};\n{body}\n}}\n"
+            )
+        };
+        let local = main("  q.add(\"x\", {}, opts);");
+        let files = [("main.ts", local.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+        let hidden = main("  const later = (opts: object) => q.add(\"x\", {}, opts);\n  later({});");
+        assert!(schedules(&[("main.ts", &hidden)], "").is_empty(), "{hidden}");
+    }
+
+    /// A handler an entry point registers on a typed receiver (`jobs: Jobs`, `this.jobs` of a
+    /// field typed `Jobs`) runs later too, as the walk names the call by the type: an add in it
+    /// is no schedule. An untyped receiver of that name is no `Jobs`.
+    #[test]
+    fn an_add_in_a_handler_registered_on_a_typed_receiver_is_no_schedule() {
+        let catalog = "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.registerAfter\"\nhandler = 1\nactor = \"Queue\"\n";
+        let head = "import { Queue } from \"bullmq\";\nimport type { Jobs } from \"@acme/jobs\";\n";
+        let add = "q.add(\"x\", {}, { repeat: 1 })";
+        let adds = |text: &str| -> Vec<String> {
+            schedules(&[("main.ts", text)], catalog).into_iter().filter(|s| s.ends_with(":schedule")).collect()
+        };
+        let param = format!(
+            "{head}export function main(jobs: Jobs) {{\n  const q = new Queue(\"mail\");\n  jobs.registerAfter(\"x\", () => {add});\n}}\n"
+        );
+        assert_eq!(adds(&param), Vec::<String>::new(), "{param}");
+        let field = format!(
+            "{head}export class Worker {{\n  private jobs: Jobs;\n  start() {{\n    const q = new Queue(\"mail\");\n    \
+             this.jobs.registerAfter(\"x\", () => {add});\n  }}\n}}\n"
+        );
+        assert_eq!(adds(&field), Vec::<String>::new(), "{field}");
+        let untyped = param.replace("main(jobs: Jobs)", "main(jobs)");
+        assert_eq!(adds(&untyped), ["mail schedule | main.ts:mail:schedule"]);
+    }
+
+    /// A named function the setup reaches only through what it does not run (a handler an entry
+    /// point registers, an element's inline event prop, a `useCallback` bound to no name or never
+    /// called) does not run in setup: its add is no schedule. Called directly, or through a
+    /// `useCallback` the component calls by name, it runs.
+    #[test]
+    fn an_add_reached_only_through_a_deferred_function_is_no_schedule() {
+        let page = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ useCallback }} from \"react\";\nimport cron from \"node-cron\";\n\
+                 export function Page() {{\n  const q = new Queue(\"mail\");\n  \
+                 const enqueue = () => q.add(\"x\", {{}}, {{ repeat: {{ every: 1 }} }});\n{body}\n}}\n"
+            )
+        };
+        let adds =
+            |text: &str| -> Vec<String> { schedules(&[("Page.tsx", text)], "").into_iter().filter(|s| s.ends_with(":schedule")).collect() };
+        for body in [
+            "  cron.schedule(\"* * * * *\", () => enqueue());\n  return null;",
+            "  return <button onClick={() => enqueue()}>x</button>;",
+            "  const save = useCallback(() => enqueue(), []);\n  return <button>x</button>;",
+            "  return <button onClick={useCallback(() => enqueue(), [])}>x</button>;",
+        ] {
+            let text = page(body);
+            assert_eq!(adds(&text), Vec::<String>::new(), "{text}");
+        }
+        for body in ["  enqueue();\n  return null;", "  const save = useCallback(() => enqueue(), []);\n  save();\n  return null;"] {
+            let text = page(body);
+            assert_eq!(adds(&text), ["mail schedule | Page.tsx:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("Page.tsx", &text)], "", "Page.tsx#Page", "Page.tsx:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
     }
 
     /// A parameter or local hides an imported class of its name, and a namespace import's root:

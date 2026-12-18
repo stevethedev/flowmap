@@ -86,7 +86,8 @@ impl Checks {
         self.begun
     }
 
-    /// Another project opened: what was found is forgotten, and a check under way is not kept.
+    /// Another project opened, or its settings changed: what was found is forgotten, and a check
+    /// under way is not kept.
     pub(crate) fn clear(&mut self) {
         self.begun += 1;
         self.root = None;
