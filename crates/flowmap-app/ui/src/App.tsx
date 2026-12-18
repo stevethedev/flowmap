@@ -819,6 +819,8 @@ function Workspace(): React.JSX.Element {
         const r = await backend.startUseCase(from, expect, title, actor);
         if (opens.current !== p0) return null;
         setProject(r.opened);
+        // Switched to the system view meanwhile: it may have been made from the cases before this edit.
+        if (shown.current.useCase === SYSTEM_CASE) void redrawSystem();
         say(`Added ${title} to .flowmap/use-cases.toml`);
         if (runs.current !== n) return null;
         setStarting(null);
@@ -829,7 +831,7 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [runCase, say, trying.owns],
+    [runCase, say, trying.owns, redrawSystem],
   );
   const renameCase = useCallback(
     async (title: string): Promise<string | null> => {
@@ -839,13 +841,15 @@ function Workspace(): React.JSX.Element {
         const p = await backend.renameUseCase(useCase, title);
         if (opens.current !== p0) return null;
         setProject(p);
+        // Switched to the system view meanwhile: it may have been made from the cases before this edit.
+        if (shown.current.useCase === SYSTEM_CASE) void redrawSystem();
         say(`Renamed to ${title}`);
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [useCase, say],
+    [useCase, say, redrawSystem],
   );
   const removeCase = useCallback(
     async (id: string): Promise<string | null> => {
@@ -861,12 +865,16 @@ function Workspace(): React.JSX.Element {
         const p = await backend.removeUseCase(id);
         if (opens.current !== p0) return null;
         setProject(p);
+        // Switched to the system view meanwhile: it may have been made from the cases before this edit.
+        const redrawn = shown.current.useCase === SYSTEM_CASE;
+        if (redrawn) void redrawSystem();
         setPanel("inspector");
         say("Removed from .flowmap/use-cases.toml");
         if (runs.current !== n) return null;
         const next = afterRemove(before, p.cases, useCase, inSystem);
-        if (next.kind === "system") void redrawSystem();
-        else if (next.kind === "run") void runCase(next.id);
+        if (next.kind === "system") {
+          if (!redrawn) void redrawSystem();
+        } else if (next.kind === "run") void runCase(next.id);
         else if (next.kind === "none") {
           setUseCase("");
           setView(null);

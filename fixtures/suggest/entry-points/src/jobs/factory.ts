@@ -120,3 +120,17 @@ export function startCalled(): void {
   jobs.run()
   go()
 }
+
+// A function it makes under a name and hands a registration runs later, as that registration's use case:
+// a route it registers is not this function's (`GET /later`).
+export function startLater(app: { get(path: string, run: () => unknown): void }): void {
+  const later = () => app.get('/later', async () => fetch('/later'))
+  cron.schedule('later-routes', later)
+}
+
+function pollInbox(): void {
+  void fetch('/poll')
+}
+
+// Nor at the top level, in a function an arrow's body makes.
+export const makeNamedStarter = () => () => cron.schedule('0 15 * * *', pollInbox)

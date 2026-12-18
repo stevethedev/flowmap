@@ -69,7 +69,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // A React hook's callback runs when React calls it: what it registers is not offered, but
             // `useMemo`'s runs while rendering (not `effect`, `GET /effect` or `layout`).
             "schedule-memo | schedule memo | components/Effect.tsx#Effect | Scheduler | - | components/Effect.tsx:memo",
-            // A catalog prop not `on` and a capital, a named handler in parentheses; never one read from a prop (Row.tsx, RowAlias).
+            // A catalog prop not `on` and a capital, a named handler in parentheses; never one read from a prop (Row.tsx, RowAlias),
+            // nor a value that is no function the code makes (RowOther).
             "form-form-action | Form form action | components/Form.tsx#Form | User | action | components/Form.tsx:8",
             "form-save-click | Form save Click | components/Form.tsx#Form | User | Click | components/Form.tsx:save",
             // Not found: an element's inline handler on a line where a component is handed one for the
@@ -81,6 +82,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "opener-open-click | Opener open Click | components/Pair.tsx#Opener | User | Click | components/Pair.tsx:open",
             "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
             "row-remove-click | Row remove Click | components/Row.tsx#Row | User | Click | components/Row.tsx:remove",
+            // A function an object the component makes holds (`handlers.save`).
+            "row-held-save-click | RowHeld save Click | components/Row.tsx#RowHeld | User | Click | components/Row.tsx:save",
             "saver-save-all-click | Saver saveAll Click | components/Saver.tsx#Saver | User | Click | components/Saver.tsx:saveAll",
             "saver-save-one-click | Saver saveOne Click | components/Saver.tsx#Saver | User | Click | components/Saver.tsx:saveOne",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
@@ -118,6 +121,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-0-20 | schedule 0 20 * * * | jobs/factory.ts#startCalled | Scheduler | - | jobs/factory.ts:98",
             "schedule-0-21 | schedule 0 21 * * * | jobs/factory.ts#startCalled | Scheduler | - | jobs/factory.ts:104",
             "schedule-0-22 | schedule 0 22 * * * | jobs/factory.ts#startCalled | Scheduler | - | jobs/factory.ts:115",
+            // A function it makes and hands a registration runs as that one's use case: not a route it registers
+            // (`GET /later`). Nor a top-level registration in a function an arrow's body makes (makeNamedStarter).
+            "schedule-later-routes | schedule later-routes | jobs/factory.ts#startLater | Scheduler | - | jobs/factory.ts:later-routes",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -136,7 +142,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // A private field's written type (`this.#jobs: Jobs`).
             "register-after-private | registerAfter private | jobs/private-field.ts#PrivateWorker.start | Queue | - | jobs/private-field.ts:private",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
-            // A nested function's parameter or local hides the import only inside it.
+            // A nested function's parameter or local hides the import only inside it (and startNestedLocal's `go`).
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
             // And a block's, a loop's or a catch's only inside it.
             "schedule-0-7 | schedule 0 7 * * * | jobs/shadowed.ts#startBlock | Scheduler | - | jobs/shadowed.ts:42",
@@ -452,4 +458,16 @@ fn a_dom_events_actor_without_a_site_is_its_entry_points() {
         !trace.contains("actor User : dom-event") && !trace.contains("actor:User -> components/Review.tsx#Review : {DoubleClick}"),
         "{trace}"
     );
+}
+
+#[test]
+fn two_inline_dom_handlers_on_one_line_are_each_given_their_own_event() {
+    // One line, two props: each handler is given its own event, not the first's.
+    let root = PathBuf::from("/project/src");
+    let text = "export function App() {\n  return <input onClick={() => fetch('/a')} onBlur={() => fetch('/b')} />\n}\n";
+    let sources = flowmap_core::Sources::from_files(&root, vec![("App.tsx".into(), text.into())]);
+    let entry = flowmap_core::Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    assert!(trace.contains("actor:User -> App.tsx#App : {Click}") && trace.contains("actor:User -> App.tsx#App : {Blur}"), "{trace}");
 }
