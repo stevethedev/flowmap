@@ -151,13 +151,15 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             let mut made = MadeFns { names: scopes.local_fns.clone(), keys: scopes.local_keys.clone() };
             made.extend(&top);
             let shadowed = params_of(params);
+            let called = called_in(def);
             let mut entries = Entries {
                 ws,
                 file: f,
-                points,
                 inside: Some(name.as_str()),
                 made: &made,
                 scopes,
+                called: &called,
+                holder: None,
                 own: shadowed.len(),
                 shadowed,
                 prop: None,
@@ -1752,13 +1754,15 @@ type Span = (u32, u32);
 /// Also the spans of the inline handlers they defer.
 fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>) -> (Vec<(u32, u32, Suggestion)>, Vec<Span>) {
     let none = MadeFns::default();
+    let no_calls = BTreeSet::new();
     let mut top = Entries {
         ws,
         file: f,
-        points: &ws.catalog.entry_point,
         inside: None,
         made: &none,
         scopes: Scopes::default(),
+        called: &no_calls,
+        holder: None,
         own: 0,
         shadowed: Vec::new(),
         prop: None,
@@ -1837,13 +1841,17 @@ fn files(f: &workspace::File<'_>, program: &Program<'_>, points: &[EntryPoint]) 
 struct Entries<'f, 'a> {
     ws: &'f Workspace<'a>,
     file: &'f workspace::File<'a>,
-    points: &'f [EntryPoint],
     inside: Option<&'f str>,
     /// The names the registering function can name a handler by: made in it or at the file's top level (`made_near`).
     made: &'f MadeFns,
     /// What the registering function binds where the visit is, which hides the file's own, and
     /// the written types of its parameters and locals (`jobs: Jobs`).
     scopes: Scopes,
+    /// The dotted callees its body calls outside the functions it makes (`called_in`): a function it
+    /// makes under one of them runs (`run()`, `jobs.run()`).
+    called: &'f BTreeSet<String>,
+    /// The dotted name of the object literal being visited, when a name holds it (`const jobs = { … }`).
+    holder: Option<String>,
     /// How many of `shadowed` are the registering function's own parameters.
     own: usize,
     /// Parameter names of the functions around the call, and the names those inside the
@@ -1860,6 +1868,43 @@ struct Entries<'f, 'a> {
     /// The line and prop of each inline handler a component is handed for an entry-point prop
     /// (`<Widget onClick={() => …} />`): its line site runs that one, so an element's later on the line is not offered.
     covered: BTreeSet<(usize, String)>,
+}
+
+/// The dotted callees a function's body calls (`run`, `jobs.run`), outside the functions it makes,
+/// which may never run.
+fn called_in(def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut c = Called(BTreeSet::new());
+    match def {
+        FnDef::Func(func) => {
+            if let Some(b) = &func.body {
+                walk::walk_function_body(&mut c, b);
+            }
+        }
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(&mut c, b),
+            other => {
+                if let Some(e) = other.as_expression() {
+                    c.visit_expression(e);
+                }
+            }
+        },
+    }
+    c.0
+}
+
+struct Called(BTreeSet<String>);
+
+impl<'a> Visit<'a> for Called {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Some((root, rest)) = callee_path(&it.callee) {
+            self.0.insert(std::iter::once(root).chain(rest).collect::<Vec<_>>().join("."));
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
 }
 
 /// A callee's root name and the dotted names after it, calls in a chain skipped.
@@ -2056,13 +2101,9 @@ impl<'a> Entries<'_, 'a> {
         inline.map(|_| index)
     }
 
-    /// The actor of the entry point a DOM element's prop names, if one does. The catalog lists
-    /// built-ins first: a project's own entry for the prop wins.
+    /// The actor of the entry point a DOM element's prop names, if one does (`Catalog::jsx_actor`).
     fn dom_actor(&self, prop: &str) -> Option<String> {
-        self.points.iter().rev().find_map(|p| match p {
-            EntryPoint::Jsx { props, actor } if crate::catalog::prop_matches(props, prop) => Some(actor.clone()),
-            _ => None,
-        })
+        self.ws.catalog.jsx_actor(prop).map(str::to_owned)
     }
 
     /// The line, prop and span of an inline function an entry-point prop holds, on any element: a
@@ -2157,8 +2198,11 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
         // A function the registering function declares runs only if it is called: what it
-        // registers is not this entry's (the walk would not collect it).
-        if self.inside.is_some() && matches!(it, Statement::FunctionDeclaration(_)) {
+        // registers otherwise is not this entry's (the walk would not collect it).
+        if self.inside.is_some()
+            && let Statement::FunctionDeclaration(func) = it
+            && !func.id.as_ref().is_some_and(|id| self.called.contains(id.name.as_str()))
+        {
             return;
         }
         let was = self.shadowed.len();
@@ -2236,23 +2280,38 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     // As a declared one, a function bound to a name (`const start = () => …`, or kept by
     // `useCallback`) inside the registering function; functions handed to calls are still read.
+    // One it calls by that name runs (`run()`).
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let name = match &it.id {
+            BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+            _ => None,
+        };
         let bound_fn = it.init.as_ref().is_some_and(|e| self.makes_fn(e));
-        if self.inside.is_none() || !bound_fn {
-            walk::walk_variable_declarator(self, it);
+        if self.inside.is_some() && bound_fn && !name.as_ref().is_some_and(|n| self.called.contains(n)) {
+            return;
         }
+        let object = it.init.as_ref().is_some_and(|e| matches!(e.without_parentheses(), Expression::ObjectExpression(_)));
+        let was = std::mem::replace(&mut self.holder, name.filter(|_| object));
+        walk::walk_variable_declarator(self, it);
+        self.holder = was;
     }
 
     // A function an object property holds is only made where the object is, even one handed to a
-    // call (`register({ run: () => … })`): the walk does not run it there.
+    // call (`register({ run: () => … })`): the walk does not run it there, unless the registering
+    // function calls it through the name that holds the object (`jobs.run()`).
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
-        if self.inside.is_some() && self.makes_fn(&it.value) {
+        let key = crate::flow::key_text(&it.key);
+        let path = self.holder.as_ref().zip(key.as_ref()).map(|(h, k)| format!("{h}.{k}"));
+        if self.inside.is_some() && self.makes_fn(&it.value) && !path.as_ref().is_some_and(|p| self.called.contains(p)) {
             return;
         }
+        let object = matches!(it.value.without_parentheses(), Expression::ObjectExpression(_));
+        let was_holder = std::mem::replace(&mut self.holder, path.filter(|_| object));
         let was = self.prop.take();
-        self.prop = crate::flow::key_text(&it.key).map(|k| (it.value.span().start, k));
+        self.prop = key.map(|k| (it.value.span().start, k));
         walk::walk_object_property(self, it);
         self.prop = was;
+        self.holder = was_holder;
     }
 
     // An inline function a DOM element's event prop holds runs on its event only, which no

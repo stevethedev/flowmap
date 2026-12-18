@@ -113,6 +113,11 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-0-15 | schedule 0 15 * * * | jobs/factory.ts#startNow | Scheduler | - | jobs/factory.ts:71",
             "schedule-0-16 | schedule 0 16 * * * | jobs/factory.ts#startNow | Scheduler | - | jobs/factory.ts:76",
             "schedule-0-19 | schedule 0 19 * * * | jobs/factory.ts#startNow | Scheduler | - | jobs/factory.ts:88",
+            // One it makes under a name, holds in an object or declares, and calls, runs too (startCalled); not
+            // one an object holds that nothing calls (`0 23`).
+            "schedule-0-20 | schedule 0 20 * * * | jobs/factory.ts#startCalled | Scheduler | - | jobs/factory.ts:98",
+            "schedule-0-21 | schedule 0 21 * * * | jobs/factory.ts#startCalled | Scheduler | - | jobs/factory.ts:104",
+            "schedule-0-22 | schedule 0 22 * * * | jobs/factory.ts#startCalled | Scheduler | - | jobs/factory.ts:115",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -178,6 +183,11 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // A line site is held to the argument the entry point names too, when the call has no key.
     let spaced = &traces["register-after-digest-job"];
     assert!(spaced.contains("jobs/send.ts#sendDigest") && !spaced.contains("jobs/after.ts#before"), "{spaced}");
+    // A called function's registration is the one its site runs.
+    for (id, path) in [("schedule-0-20", "/bound-run"), ("schedule-0-21", "/obj-run"), ("schedule-0-22", "/declared")] {
+        let t = &traces[id];
+        assert!(t.contains(path) && !t.contains("/idle"), "{id}: {t}");
+    }
     // And a receiver the code was handed (`module = "*"`), as discovery matched it.
     let late = &traces["enqueue-after-late"];
     assert!(late.contains("jobs/registry.ts#digest") && !late.contains("jobs/registry.ts#before"), "{late}");
@@ -420,4 +430,26 @@ fn a_wildcard_entry_points_handler_on_an_untyped_receiver_does_not_run_in_the_re
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(!trace.contains("/users"), "{trace}");
+}
+
+#[test]
+fn a_dom_events_actor_without_a_site_is_its_entry_points() {
+    // The fixture's catalog names `onDoubleClick`'s actor Operator: run without a site, the
+    // component's handler is still the Operator's, as the suggested site use case says.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let entry = flowmap_core::Entry { entry: "components/Review.tsx#Review".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    assert!(
+        trace.contains("actor Operator : dom-event onDoubleClick")
+            && trace.contains("actor:Operator -> components/Review.tsx#Review : {DoubleClick}"),
+        "{trace}"
+    );
+    // The entry's own actor still gets what it renders.
+    assert!(
+        !trace.contains("actor User : dom-event") && !trace.contains("actor:User -> components/Review.tsx#Review : {DoubleClick}"),
+        "{trace}"
+    );
 }

@@ -91,3 +91,32 @@ export function startNow(): void {
   }
   void held
 }
+
+// A function it makes under a name, holds in an object or declares, and calls: offered. Not one an object holds that nothing calls.
+export function startCalled(): void {
+  const run = () => {
+    cron.schedule('0 20 * * *', async () => {
+      await fetch('/bound-run')
+    })
+  }
+  const jobs = {
+    run: () => {
+      cron.schedule('0 21 * * *', async () => {
+        await fetch('/obj-run')
+      })
+    },
+    idle: () => {
+      cron.schedule('0 23 * * *', async () => {
+        await fetch('/idle')
+      })
+    },
+  }
+  function go(): void {
+    cron.schedule('0 22 * * *', async () => {
+      await fetch('/declared')
+    })
+  }
+  run()
+  jobs.run()
+  go()
+}
