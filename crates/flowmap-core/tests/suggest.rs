@@ -106,6 +106,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-job-digest | scheduleJob digest | jobs/named-schedule.ts#startNamed | Scheduler | - | jobs/named-schedule.ts:digest",
             // A `useCallback` that is not React's is any call: what it is handed may run.
             "schedule-0-8 | schedule 0 8 * * * | jobs/namespaced-callback.ts#startWithHooks | Scheduler | - | jobs/namespaced-callback.ts:17",
+            // Not `inner`: it is inside the outer registration's handler, which runs later (jobs/nested.ts).
+            "schedule-outer | schedule outer | jobs/nested.ts#startNested | Scheduler | - | jobs/nested.ts:outer",
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
             // A nested function's parameter or local hides the import only inside it.
@@ -191,6 +193,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(save.contains("/save") && !save.contains("/inline"), "{save}");
     let typed = &traces["schedule-0-3"];
     assert!(typed.contains("/typed-name"), "{typed}");
+    // The outer handler runs; the inner registration's handler runs later still.
+    let outer = &traces["schedule-outer"];
+    assert!(!outer.contains("/later"), "{outer}");
     let aliased = &traces["register-after-aliased"];
     assert!(aliased.contains("jobs/send.ts#sendDigest") && !aliased.contains("jobs/aliased.ts#before"), "{aliased}");
 }
@@ -317,4 +322,26 @@ fn a_typed_receivers_entry_point_listed_before_a_wildcard_one_names_the_handler(
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(trace.contains("jobs.ts#digest") && !trace.contains("jobs.ts#before"), "{trace}");
+}
+
+#[test]
+fn a_wildcard_entry_points_handler_on_an_untyped_receiver_does_not_run_in_the_registering_use_case() {
+    // `registry: any` has no catalog name, but `*.enqueueAfter` names argument 2: the job runs
+    // later, as its own use case, so a run of `startRegistry` without the site does not walk it.
+    // Argument 1 (`before`) is no handler and still runs.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let entry = flowmap_core::Entry { entry: "jobs/registry.ts#startRegistry".into(), actor: "Queue".into(), event: None, site: None };
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    assert!(trace.contains("jobs/registry.ts#before") && !trace.contains("jobs/registry.ts#digest"), "{trace}");
+    // A tRPC procedure on a parameter (`t: any`, built-in `*.query`) is not run by the router either.
+    let root = PathBuf::from("/project/src");
+    let text = "export function makeRouter(t: any) {\n  return t.router({ users: t.procedure.query(() => fetch('/users')) })\n}\n";
+    let sources = flowmap_core::Sources::from_files(&root, vec![("router.ts".into(), text.into())]);
+    let entry = flowmap_core::Entry { entry: "router.ts#makeRouter".into(), actor: "Client".into(), event: None, site: None };
+    let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    assert!(!trace.contains("/users"), "{trace}");
 }
