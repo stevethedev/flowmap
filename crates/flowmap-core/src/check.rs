@@ -276,8 +276,9 @@ impl Visitor<'_, '_, '_> {
         let outside = crate::suggest::Scopes::default();
         let (scope, own) = self.scopes.last().map_or((&outside, 0), |(s, own)| (s, *own));
         let is_local = |root: &str| self.shadowed.iter().any(|(s, _)| s == root) || scope.local(root);
-        // As discovery types it (`Scopes::type_of`): a block's or the body's written type, or the
-        // nearest parameter's; one with no written type hides an outer one's.
+        // As the walk types it, by the rule discovery shares (`Scopes::type_of`): a block's or the
+        // body's written type, or the nearest parameter's; one with no written type hides an outer
+        // one's. Discovery reads no nested function's parameter types (`Entries::call`); the walk does.
         let params: Vec<(&str, Option<&str>)> = self.shadowed.iter().map(|(n, t)| (n.as_str(), t.as_deref())).collect();
         let type_of = |root: &str| scope.type_of(root, &params, own);
         let (crate::catalog::EntryPoint::Call { handler, .. }, _) =
@@ -521,10 +522,11 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         // The walk hoists the functions a body declares and finds a line site on their lines
         // (`flow::Run::hoist`), before its first statement runs; a block's or the top level's are
-        // made in no function it runs.
+        // made in no function it runs, nor is one in a function no indexed one holds.
         for st in &it.statements {
             if let Statement::FunctionDeclaration(func) = st
                 && func.body.is_some()
+                && self.spans.iter().any(|(a, b, _)| *a < func.span.start && func.span.start < *b)
             {
                 self.made(func.span.start, None);
             }
