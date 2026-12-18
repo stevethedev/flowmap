@@ -90,6 +90,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
             // A function an object the component makes holds (`handlers.save`).
             "row-held-save-click | RowHeld save Click | components/Row.tsx#RowHeld | User | Click | components/Row.tsx:save",
+            "row-paren-save-click | RowParen save Click | components/Row.tsx#RowParen | User | Click | components/Row.tsx:save",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
@@ -190,6 +191,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // A line site is held to the argument the entry point names too, when the call has no key.
     let spaced = &traces["register-after-digest-job"];
     assert!(spaced.contains("jobs/send.ts#sendDigest") && !spaced.contains("jobs/after.ts#before"), "{spaced}");
+    // A function an object in parentheses holds is the one its site runs.
+    let paren = &traces["row-paren-save-click"];
+    assert!(paren.contains("/paren-save"), "{paren}");
     // A called function's registration is the one its site runs.
     for (id, path) in [("schedule-0-20", "/bound-run"), ("schedule-0-21", "/obj-run"), ("schedule-0-22", "/declared")] {
         let t = &traces[id];

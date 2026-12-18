@@ -422,12 +422,12 @@ fn made_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) 
 /// The dotted paths of the functions object literals hold that one registering function's own body
 /// binds to a name (`const handlers = { save: () => … }` holds `handlers.save`), not a nested function's.
 fn held_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut held = Held { paths: BTreeSet::new(), holder: None, imports: &f.imports, hidden };
+    let mut held = HeldPaths { paths: BTreeSet::new(), holder: None, imports: &f.imports, hidden };
     walk_own_body(&mut held, def);
     held.paths
 }
 
-struct Held<'f> {
+struct HeldPaths<'f> {
     paths: BTreeSet<String>,
     /// The dotted name of the object literal being visited, when a name holds it.
     holder: Option<String>,
@@ -435,9 +435,9 @@ struct Held<'f> {
     hidden: &'f BTreeSet<String>,
 }
 
-impl<'a> Visit<'a> for Held<'_> {
+impl<'a> Visit<'a> for HeldPaths<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        let name = match (&it.id, &it.init) {
+        let name = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
             (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(_))) => Some(id.name.to_string()),
             _ => None,
         };
@@ -1209,8 +1209,9 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         }
     }
 
-    // At the top level an arrow's body is its own too, an expression body as a block one
-    // (`const make = () => () => cron.schedule(…)`): `find` scans each indexed function.
+    // At the top level an arrow's body is not read, as a function's is not (`visit_function_body`),
+    // an expression body too (`const make = () => () => cron.schedule(…)`): `find` scans each
+    // indexed function. Inside, one that only makes a function is only made.
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
         if self.inside.is_some() && !it.get_expression().is_some_and(|e| self.makes_fn(e)) {
             walk::walk_arrow_function_expression(self, it);
