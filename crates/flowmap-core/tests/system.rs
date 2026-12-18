@@ -514,6 +514,36 @@ fn a_helper_adding_two_schedules_keeps_both_when_its_walk_could_be_reused() {
     assert_eq!(scheduled_targets(&files, "", "main.ts:beta:schedule"), [Some("beta".to_owned())]);
 }
 
+/// A queue named by a dotted string keeps its whole name: `billing.digest` and `marketing.digest`
+/// are two schedules, not one `digest` (Rule 6.18).
+#[test]
+fn dotted_queue_names_are_kept_whole() {
+    let main = "import { Queue } from 'bullmq'\n\
+                export async function main() {\n\
+                \x20 await new Queue('billing.digest').add('tick', {}, { repeat: { every: 1000 } })\n\
+                \x20 await new Queue('marketing.digest').add('tick', {}, { repeat: { every: 1000 } })\n}\n";
+    let files = [("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, "", "main.ts:billing-digest:schedule"), [Some("billing-digest".to_owned())]);
+    assert_eq!(scheduled_targets(&files, "", "main.ts:marketing-digest:schedule"), [Some("marketing-digest".to_owned())]);
+}
+
+/// A sink's target given as a dotted string is named whole, as a stage's dotted `name` is (Rule 6.14).
+#[test]
+fn a_dotted_sink_target_is_named_whole() {
+    let main = "export async function main(context: { dispatch(q: string, job: unknown): Promise<void> }) {\n\
+                \x20 await context.dispatch('billing.digest', { id: 1 })\n}\n";
+    let root = PathBuf::from("/project/src");
+    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".into(), main.into())]);
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin().with(
+        Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\ntarget_arg = 0\nactor = \"Queue\"\n").unwrap(),
+    );
+    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
+    let targets: Vec<Option<String>> = model.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
+    assert_eq!(targets, [Some("billing-digest".to_owned())]);
+}
+
 /// A chain that starts at an imported workspace function, `wrap(provider).createQueue(…)`, is
 /// named by the type of what the function returns: the seam types the client, and its
 /// repeatable add is a schedule (Rule 1.20, 6.18).

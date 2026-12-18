@@ -417,6 +417,9 @@ pub(crate) struct Schedules<'w, 'a> {
     /// runs when called by that name.
     named_callbacks: BTreeSet<u32>,
     pub(crate) out: Vec<(u32, String)>,
+    /// Where repeatable adds start whose queue the lookup cannot name: one on a client a function
+    /// was handed (`every(q: Queue)`), which the walk names by its callers (Rule 6.18).
+    unnamed: Vec<u32>,
 }
 
 struct ScheduleSink<'w> {
@@ -511,6 +514,11 @@ impl<'w, 'a> Schedules<'w, 'a> {
     }
 
     pub(crate) fn of(ws: &'w Workspace<'a>, file: usize, program: &Program<'_>) -> Vec<(u32, String)> {
+        Self::read(ws, file, program).0
+    }
+
+    /// `of`, and where the repeatable adds start whose queue the lookup cannot name (`unnamed`).
+    pub(crate) fn read(ws: &'w Workspace<'a>, file: usize, program: &Program<'_>) -> (Vec<(u32, String)>, Vec<u32>) {
         let sinks: Vec<ScheduleSink<'w>> = ws
             .catalog
             .sink
@@ -528,7 +536,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             })
             .collect();
         if !sinks.iter().any(|s| s.actor && s.repeat_arg.is_some()) {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut v = Self {
             ws,
@@ -544,9 +552,10 @@ impl<'w, 'a> Schedules<'w, 'a> {
             deferred: 0,
             named_callbacks: BTreeSet::new(),
             out: Vec::new(),
+            unnamed: Vec::new(),
         };
         v.visit_program(program);
-        v.out
+        (v.out, v.unnamed)
     }
 
     /// The client `e` makes: for its first argument, a name or an enum member.
@@ -577,12 +586,12 @@ impl<'w, 'a> Schedules<'w, 'a> {
         Some(Client { queue, made_by, class })
     }
 
-    /// The queue an argument names: a string, or an enum member read as its value, as the walk
-    /// names it (`flow::queue_name`).
+    /// The queue an argument names: a string whole, or an enum member read as its value, as the walk
+    /// names them (`flow::kebab_name`, `flow::queue_name`).
     fn queue_of(&self, e: &Expression<'_>) -> Option<String> {
         let text = self.ws.files.at(self.file).text;
         match e.without_parentheses() {
-            Expression::StringLiteral(sl) => sl.value.as_str().filter(|v| !v.is_empty()).map(|v| crate::flow::queue_name(self.ws, v)),
+            Expression::StringLiteral(sl) => sl.value.as_str().filter(|v| !v.is_empty()).map(crate::flow::kebab_name),
             Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Identifier(_)) => {
                 text.get(m.span.start as usize..m.span.end as usize).map(|p| crate::flow::queue_name(self.ws, p))
             }
@@ -688,6 +697,13 @@ impl<'w, 'a> Schedules<'w, 'a> {
             return None;
         }
         s.target_arg.map_or_else(|| made_for.cloned(), |t| arg(t).and_then(|e| self.queue_of(e)))
+    }
+
+    /// Whether `it` is an add some sink of `method` with an actor would schedule, its options repeating,
+    /// whatever its client: what `unnamed` holds when the queue is not known.
+    fn repeatable(&self, it: &CallExpression<'_>, method: &str) -> bool {
+        let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
+        self.sinks.iter().any(|s| names(s.method, method) && s.actor && s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e)))
     }
 
     /// Whether options repeat: `{ repeat: … }`, a `const` local holding one (`repeat_locals`), or
@@ -977,8 +993,12 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                     .or_else(|| self.on_handed(&m.object, it, method)),
                 None => self.on_handed(&m.object, it, method),
             };
-            if let Some(q) = queue.filter(|_| self.deferred == 0 && self.runs(it.span.start)) {
-                self.out.push((it.span.start, q));
+            if self.deferred == 0 && self.runs(it.span.start) {
+                match queue {
+                    Some(q) => self.out.push((it.span.start, q)),
+                    None if self.repeatable(it, method) => self.unnamed.push(it.span.start),
+                    None => {}
+                }
             }
         }
         self.visit_setup_call(it);
@@ -2698,5 +2718,23 @@ mod tests {
         let s = super::Suggestion { id: "save".into(), title: "Save".into(), entry, at: "App.tsx:3".into(), package: None };
         let toml = s.to_toml("src").unwrap();
         assert!(toml.contains("event = \"Click\"\n"), "{toml}");
+    }
+
+    /// A queue named by a dotted string keeps its whole name, as the walk and a stage's `name` do:
+    /// two queues ending alike are two schedules, each healthy and sending to its own queue (Rule 6.18).
+    #[test]
+    fn dotted_queue_names_are_two_schedules() {
+        let main = "import { Queue } from \"bullmq\";\n\
+                    export async function main() {\n\
+                    \x20 await new Queue(\"billing.digest\").add(\"tick\", {}, { repeat: { every: 1000 } });\n\
+                    \x20 await new Queue(\"marketing.digest\").add(\"tick\", {}, { repeat: { every: 1000 } });\n}\n";
+        let files = [("main.ts", main)];
+        assert_eq!(
+            schedules(&files, ""),
+            ["billing-digest schedule | main.ts:billing-digest:schedule", "marketing-digest schedule | main.ts:marketing-digest:schedule"]
+        );
+        for q in ["billing-digest", "marketing-digest"] {
+            assert_eq!(schedule_runs(&files, "", "main.ts#main", &format!("main.ts:{q}:schedule")), (None, vec![Some(q.to_owned())]));
+        }
     }
 }

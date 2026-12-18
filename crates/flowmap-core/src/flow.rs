@@ -3144,10 +3144,11 @@ impl<'a> Run<'_, 'a> {
         self.expr_name(frame, args.get(i?).and_then(Argument::as_expression))
     }
 
-    /// What an expression names, for a sink's target: a string as written, or the name it was read by.
+    /// What an expression names, for a sink's target: a string whole, in kebab case (`"billing.digest"` is
+    /// `billing-digest`), or the name it was read by.
     fn expr_name(&self, frame: &Frame, e: Option<&Expression<'_>>) -> Option<String> {
         match e?.without_parentheses() {
-            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+            Expression::StringLiteral(s) => s.value.as_str().map(kebab_name),
             other => self.path_of(frame, other),
         }
     }
@@ -4028,9 +4029,10 @@ impl<'a> Run<'_, 'a> {
                 _ => m.property.name.to_string(),
             }),
             Expression::Identifier(id) => self.param_paths.get(&(frame.box_id.clone(), id.name.to_string())).cloned(),
-            // `target: "social-ingestion-engagement-score"`: the name as written.
+            // `target: "social-ingestion-engagement-score"`: the name as written, whole and in kebab case, so
+            // `"billing.digest"` is `billing-digest`, not a member path's last name.
             Expression::StringLiteral(sl) => {
-                sl.value.as_str().filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)).map(str::to_owned)
+                sl.value.as_str().filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)).map(kebab_name)
             }
             _ => None,
         }

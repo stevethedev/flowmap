@@ -93,6 +93,9 @@ struct Places {
     /// in, its event, and the name it is given by (none for one made inline). The walk finds a
     /// line site with an event by its attribute's line (`flow::site_match`).
     jsx_lines: BTreeSet<(usize, String, String, Option<String>)>,
+    /// Whether the file has a repeatable add whose queue the lookup cannot name (`suggest::Schedules::read`):
+    /// a missing `<queue>:schedule` key is then unsettled, not broken.
+    unnamed_schedules: bool,
 }
 
 /// The names a file's calls may hand a function by, for a lookup without a walk.
@@ -232,10 +235,12 @@ impl Places {
             n.as_ref().is_none_or(|n| made_near(inside, n, members.contains(&(*line, inside.clone(), ev.clone(), n.clone()))))
         });
         // A repeatable job is found by `<queue>:schedule` in the function that adds it.
-        for (start, queue) in crate::suggest::Schedules::of(names.ws, names.file, program) {
+        let (scheduled, unnamed) = crate::suggest::Schedules::read(names.ws, names.file, program);
+        for (start, queue) in scheduled {
             let inside = v.inside(start).unwrap_or_default();
             v.out.keys.entry(format!("{queue}:schedule")).or_default().insert(inside);
         }
+        v.out.unnamed_schedules = !unnamed.is_empty();
         v.out
     }
 }
@@ -693,7 +698,9 @@ impl Lookup<'_, '_> {
         } else {
             p.is_some_and(|p| p.keys.contains_key(at) || p.jsx_in(name, at, None)) || self.ws.files.at(sf).fns.contains_key(at)
         };
-        if !found {
+        // A schedule on a client only the walk can name may be any of the file's unnamed ones.
+        let unsettled = event.is_none() && at.ends_with(":schedule") && p.is_some_and(|p| p.unnamed_schedules);
+        if !found && !unsettled {
             h.problem = Some(format!("nothing in {srel} is handed by {at}"));
             h.candidates = event.map_or_else(|| self.same_key(sf, at), |event| self.same_prop(at, event));
         }
@@ -1263,6 +1270,27 @@ mod tests {
             assert_eq!(sites(&h), [("jobs.ts#main", Some("jobs.ts:daily"))], "{text}: {h:?}");
             let h = health_with(&[("jobs.ts", text)], &catalog, "jobs.ts#main", job, None);
             assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, Some("jobs.ts:daily")), "{text}: {h:?}");
+        }
+    }
+
+    /// A repeatable add on a client the lookup cannot name (a helper's parameter, named by its
+    /// callers) leaves a missing `<queue>:schedule` key unsettled, not broken; a file whose
+    /// repeatable adds are all named, or that has none, still is (Rule 6.17, 6.18).
+    #[test]
+    fn a_schedule_on_a_client_the_lookup_cannot_name_is_not_broken() {
+        let main = |every: &str, own: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nfunction every(q: Queue) {{\n  return q.add(\"tick\", {{}}, {every});\n}}\n\
+                 export async function main() {{\n  await every(new Queue(\"alpha\"));\n{own}}}\n"
+            )
+        };
+        let helper = main("{ repeat: { every: 1000 } }", "");
+        let h = health(&[("main.ts", &helper)], "main.ts#main", "main.ts:alpha:schedule");
+        assert_eq!((h.problem.as_deref(), sites(&h)), (None, vec![]), "{h:?}");
+        let gamma = "  await new Queue(\"gamma\").add(\"tick\", {}, { repeat: { every: 1000 } });\n";
+        for text in [main("{}", ""), main("{}", gamma)] {
+            let h = health(&[("main.ts", &text)], "main.ts#main", "main.ts:alpha:schedule");
+            assert_eq!(h.problem.as_deref(), Some("nothing in main.ts is handed by alpha:schedule"), "{text}: {h:?}");
         }
     }
 }
