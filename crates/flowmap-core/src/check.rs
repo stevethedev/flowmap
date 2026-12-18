@@ -6,7 +6,7 @@
 
 use crate::catalog::Catalog;
 use crate::flow::call_key_in;
-use crate::suggest::{Opens, def_span};
+use crate::suggest::{MadeFns, Opens, def_span};
 use crate::workspace::{File, FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
@@ -60,9 +60,9 @@ pub(crate) fn check_sources(sources: &workspace::Sources, cases: &[(String, Entr
     let mut broken = Vec::new();
     let programs = workspace::parse(sources, &allocs, &mut broken);
     let ws = Workspace::index(sources, &programs, catalog);
-    let made: Vec<BTreeSet<String>> = programs.iter().enumerate().map(|(i, p)| crate::suggest::made_fns(&ws, i, p)).collect();
-    // The names any file makes a function under: `handlers.done` is a function some file made.
-    let all: BTreeSet<&str> = made.iter().flatten().map(String::as_str).collect();
+    let made: Vec<MadeFns> = programs.iter().enumerate().map(|(i, p)| crate::suggest::made_fns(&ws, i, p)).collect();
+    // The names any file makes a function under, object keys too: `handlers.done` is a function some file made.
+    let all: BTreeSet<&str> = made.iter().flat_map(|m| m.names.iter().chain(&m.keys)).map(String::as_str).collect();
     let places: Vec<Places> = ws
         .files
         .iter()
@@ -100,8 +100,8 @@ struct Names<'n, 'a> {
     ws: &'n Workspace<'a>,
     file: usize,
     /// The names the file makes functions under (`suggest::made_fns`).
-    made: &'n BTreeSet<String>,
-    /// The names any file makes functions under.
+    made: &'n MadeFns,
+    /// The names any file makes functions under, and its objects' keys that hold one.
     all: &'n BTreeSet<&'n str>,
     /// The names the file binds to what a call returns, which may be a function: `const h = make()`.
     results: &'n BTreeSet<String>,
@@ -138,14 +138,14 @@ impl Names<'_, '_> {
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
             Expression::Identifier(id) => {
                 let n = id.name.as_str();
-                self.made.contains(n)
+                self.made.named(n)
                     || self.results.contains(n)
                     || self.ws.resolve(self.file, n).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name))
             }
             Expression::StaticMemberExpression(m) => {
                 let name = m.property.name.as_str();
                 match m.object.without_parentheses() {
-                    Expression::ThisExpression(_) => self.made.contains(name),
+                    Expression::ThisExpression(_) => self.made.named(name),
                     Expression::Identifier(_) | Expression::StaticMemberExpression(_) => self.all.contains(name),
                     _ => false,
                 }
@@ -208,22 +208,29 @@ impl Places {
             scopes: Vec::new(),
             nested: 0,
             other_args: Vec::new(),
+            members: BTreeSet::new(),
             out: Self::default(),
         };
         v.visit_program(program);
         // A DOM event is named by a function its component makes, or the file's top level does,
         // not by a prop it was handed nor by what another component makes (`suggest::made_near`).
         let top = crate::suggest::made_at_top(names.ws, names.file, program);
-        let mut near: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut made_near = |inside: &String, n: &String| {
-            near.entry(inside.clone())
-                .or_insert_with(|| {
-                    f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(names.ws, names.file, def, &top))
-                })
-                .contains(n)
+        // The last name of a member path may be an object's key (`handlers.remove`); a bare name may not.
+        let mut near: BTreeMap<String, MadeFns> = BTreeMap::new();
+        let mut made_near = |inside: &String, n: &String, member: bool| {
+            let m = near.entry(inside.clone()).or_insert_with(|| {
+                f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(names.ws, names.file, def, &top))
+            });
+            if member { m.member(n) } else { m.named(n) }
         };
-        v.out.jsx.retain(|(inside, n, _)| made_near(inside, n));
-        v.out.jsx_lines.retain(|(_, inside, _, n)| n.as_ref().is_none_or(|n| made_near(inside, n)));
+        let members = std::mem::take(&mut v.members);
+        v.out.jsx.retain(|(inside, n, ev)| {
+            let member = members.iter().any(|(_, i, e, m)| i == inside && e == ev && m == n);
+            made_near(inside, n, member)
+        });
+        v.out.jsx_lines.retain(|(line, inside, ev, n)| {
+            n.as_ref().is_none_or(|n| made_near(inside, n, members.contains(&(*line, inside.clone(), ev.clone(), n.clone()))))
+        });
         // A repeatable job is found by `<queue>:schedule` in the function that adds it.
         for (start, queue) in crate::suggest::Schedules::of(names.ws, names.file, program) {
             let inside = v.inside(start).unwrap_or_default();
@@ -248,9 +255,13 @@ struct Visitor<'t, 'n, 'a> {
     scopes: Vec<(crate::suggest::Scopes, usize)>,
     /// How many functions made by name, and not indexed, are around: `function later() {…}` in `main`.
     nested: usize,
-    /// The spans of the call entry points' arguments around other than their handlers: the walk
-    /// runs none of the functions made in them, however deep (Rule 6.15).
-    other_args: Vec<(u32, u32)>,
+    /// The call entry points around, each with its handler's argument: the walk runs none of the
+    /// functions made in its other arguments, however deep, unless a registration nearer holds
+    /// them as its handler (Rule 6.15, `in_other_arg`).
+    other_args: Vec<(Span, Span)>,
+    /// The JSX attributes handed a member path (`handlers.remove`), as `Places::jsx_lines` holds
+    /// them: its last name may be an object's key (`suggest::MadeFns::member`).
+    members: BTreeSet<(usize, String, String, String)>,
     out: Places,
 }
 
@@ -302,9 +313,20 @@ impl Visitor<'_, '_, '_> {
         }
     }
 
-    /// Whether `at` is inside an argument of a call entry point other than its handler.
+    /// Whether `at` is inside an argument of a call entry point other than its handler. The
+    /// nearest registration that holds it decides, as the walk reads it (`flow::Run::outside_other_args`):
+    /// one made in an argument that runs first (`registerAfter("x", () => { registerJob("y", …) }, …)`)
+    /// is held to its own handler.
     fn in_other_arg(&self, at: u32) -> bool {
-        self.other_args.iter().any(|(a, b)| *a <= at && at < *b)
+        for (call, handler) in self.other_args.iter().rev() {
+            if handler.start <= at && at < handler.end {
+                return false;
+            }
+            if call.start <= at && at < call.end {
+                return true;
+            }
+        }
+        false
     }
 
     /// The indexed function that is `arrow` or has `body`.
@@ -398,7 +420,13 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         // A key belongs to the first call with it that is handed a function, made there or not
         // (`queue.consume("mail", cb)`): a later call's function keeps its line (Rule 6.16).
         // Inside an entry point's other argument, a keyed call names nothing the walk runs.
-        let key = key.filter(|_| !self.in_other_arg(it.span.start));
+        // Its own handler is held to this registration, the nearest around it (`flow::Run::outside_other_args`).
+        let was = self.other_args.len();
+        let handler_arg = handler.and_then(|h| it.arguments.get(h));
+        if let Some(h) = handler_arg {
+            self.other_args.push((it.span, h.span()));
+        }
+        let key = key.filter(|_| !self.in_other_arg(handler_arg.map_or(it.span.start, |h| h.span().start)));
         let first = key.as_ref().is_some_and(|k| !self.out.keys.contains_key(k));
         if let Some(k) = key.as_ref().filter(|_| handed > 0) {
             let inside = self.inside(it.span.start).unwrap_or_default();
@@ -428,10 +456,6 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 }
                 _ => {}
             }
-        }
-        let was = self.other_args.len();
-        if let Some(h) = handler {
-            self.other_args.extend(it.arguments.iter().enumerate().filter(|(i, _)| *i != h).map(|(_, a)| (a.span().start, a.span().end)));
         }
         walk::walk_call_expression(self, it);
         self.other_args.truncate(was);
@@ -561,7 +585,10 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 // `handlers.remove` is named `remove`, as the walk names it; read from a parameter
                 // (`actions.remove` of a prop), it is the renderer's, as discovery reads it.
                 Some(Expression::StaticMemberExpression(m)) if self.root_shadowed(&m.object) => None,
-                Some(Expression::StaticMemberExpression(m)) => Some(Some(m.property.name.to_string())),
+                Some(Expression::StaticMemberExpression(m)) => {
+                    self.members.insert((line, inside.clone(), event.clone(), m.property.name.to_string()));
+                    Some(Some(m.property.name.to_string()))
+                }
                 // A DOM event's inline handler is found by the line of its attribute.
                 Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) => {
                     self.made(it.span.start, None);

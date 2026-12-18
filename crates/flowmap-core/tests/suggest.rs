@@ -88,6 +88,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-after-digest-job | registerAfter digest job | jobs/after.ts#startSpaced | Queue | - | jobs/after.ts:25",
             // A written type that is a local alias, followed to the import it names.
             "register-after-aliased | registerAfter aliased | jobs/aliased.ts#startAliased | Queue | - | jobs/aliased.ts:aliased",
+            // A registration inside the argument that runs first: offered, and the nearest registration decides.
+            "register-job-inner | registerJob inner | jobs/before-nested.ts#startBeforeNested | Queue | - | jobs/before-nested.ts:inner",
+            "register-after-outer | registerAfter outer | jobs/before-nested.ts#startBeforeNested | Queue | - | jobs/before-nested.ts:outer",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
             "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
             // Kept under a name at the top level too (`task`): the same entry, offered once.
@@ -103,6 +106,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-0-8 | schedule 0 8 * * * | jobs/namespaced-callback.ts#startWithHooks | Scheduler | - | jobs/namespaced-callback.ts:17",
             // Not `inner`: it is inside the outer registration's handler, which runs later (jobs/nested.ts).
             "schedule-outer | schedule outer | jobs/nested.ts#startNested | Scheduler | - | jobs/nested.ts:outer",
+            // Nor a route inside a scheduled handler (`GET /later`): only the schedule.
+            "schedule-routes | schedule routes | jobs/nested.ts#startRoutesLater | Scheduler | - | jobs/nested.ts:routes",
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
             // A nested function's parameter or local hides the import only inside it.
@@ -117,7 +122,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // handler (jobs/spread.ts), registrations in functions the factory only makes
             // (jobs/factory.ts, `useCallback` too, and `React.useCallback` in jobs/namespaced-callback.ts),
             // locals hiding a module function (digest.ts, startShadowed and startData), a local that is
-            // data under a name a nested function makes a function (digest.ts, startNestedName), a block's local
+            // data under a name a nested function makes a function (digest.ts, startNestedName), a local that is
+            // data under an object's key that names a function (digest.ts, startObjectKey), a block's local
             // that is no function hiding the function's own (shadowed.ts, startNulled), and a nested
             // function's parameter hiding a block's typed local (typed-param.ts, startHidden). Found: a
             // field's written type (`this.jobs: Jobs`).
@@ -192,6 +198,11 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // The outer handler runs; the inner registration's handler runs later still.
     let outer = &traces["schedule-outer"];
     assert!(!outer.contains("/later"), "{outer}");
+    // A registration in the argument that runs first is held to its own handler, not the outer one's.
+    let inner = &traces["register-job-inner"];
+    assert!(inner.contains("/inner") && !inner.contains("/outer"), "{inner}");
+    let outer = &traces["register-after-outer"];
+    assert!(outer.contains("/outer") && !outer.contains("/inner"), "{outer}");
     let aliased = &traces["register-after-aliased"];
     assert!(aliased.contains("jobs/send.ts#sendDigest") && !aliased.contains("jobs/aliased.ts#before"), "{aliased}");
 }

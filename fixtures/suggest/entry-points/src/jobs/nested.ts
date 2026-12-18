@@ -9,3 +9,10 @@ export function startNested(): void {
     })
   })
 }
+
+// A route registered inside a scheduled handler runs later too: not offered.
+export function startRoutesLater(app: { get(path: string, handler: () => Promise<Response>): void }): void {
+  cron.schedule('routes', () => {
+    app.get('/later', async () => fetch('/later'))
+  })
+}

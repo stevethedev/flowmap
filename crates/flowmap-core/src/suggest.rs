@@ -130,9 +130,12 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
         schedules(ws, (i, f), program, &mut found);
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
-        for (start, s) in top_level(ws, f, program).into_iter().chain(files(f, program, points)) {
+        let mut deferred = Vec::new();
+        for (start, s) in top_level(ws, f, program, &mut deferred).into_iter().chain(files(f, program, points)) {
             found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
         }
+        // Routes and stage events, held until every registration's deferred handler is known.
+        let mut later = Vec::new();
         let top = made_at_top(ws, i, program);
         for (name, def) in &f.fns {
             let span = def_span(def);
@@ -143,7 +146,8 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             };
             let scopes = Scopes::with_locals(ws, i, def, bound_in(def, params));
             // The file's top level and its own body, walked once (`made_in`).
-            let made: BTreeSet<String> = top.union(&scopes.local_fns).cloned().collect();
+            let mut made = MadeFns { names: scopes.local_fns.clone(), keys: scopes.local_keys.clone() };
+            made.extend(&top);
             let shadowed = params_of(params);
             let mut entries = Entries {
                 ws,
@@ -156,8 +160,10 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 shadowed,
                 prop: None,
                 out: Vec::new(),
+                deferred: Vec::new(),
             };
             entries.visit_def(def);
+            deferred.append(&mut entries.deferred);
             for (start, s) in entries.out {
                 let at = (f.rel.clone(), start);
                 if found.get(&at).is_none_or(|(s, _)| size < *s) {
@@ -183,24 +189,16 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                     }
                 },
             }
-            for (start, title, key, actor) in routes.out {
-                let size = span.1 - span.0;
-                let at = (f.rel.clone(), start);
-                if found.get(&at).is_none_or(|(s, _)| size < *s) {
-                    let s = Suggestion {
-                        id: slug(&key),
-                        title,
-                        entry: Entry {
-                            entry: format!("{}#{name}", f.rel),
-                            actor: actor.into(),
-                            event: None,
-                            site: Some(format!("{}:{key}", f.rel)),
-                        },
-                        at: format!("{}:{}", f.rel, line(f.text, start)),
-                        package: None,
-                    };
-                    found.insert(at, (size, s));
-                }
+            later.extend(routes.out.into_iter().map(|r| (name, span, r)));
+        }
+        // One inside a registration's inline handler runs only when that handler does, later, so
+        // setup never meets it (Rule 6.15). File-wide: the handler is deferred in every walk.
+        later.retain(|(_, _, (start, ..))| !deferred.iter().any(|&(a, b)| (a..b).contains(start)));
+        for (name, span, (start, title, key, actor)) in later {
+            let size = span.1 - span.0;
+            let at = (f.rel.clone(), start);
+            if found.get(&at).is_none_or(|(s, _)| size < *s) {
+                found.insert(at, (size, route_suggestion(f, name, start, title, &key, actor)));
             }
         }
     }
@@ -223,6 +221,17 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
         }
     }
     out
+}
+
+/// A route or stage event `Routes` found in `name`, its handler starting at `start`.
+fn route_suggestion(f: &workspace::File<'_>, name: &str, start: u32, title: String, key: &str, actor: &str) -> Suggestion {
+    Suggestion {
+        id: slug(key),
+        title,
+        entry: Entry { entry: format!("{}#{name}", f.rel), actor: actor.into(), event: None, site: Some(format!("{}:{key}", f.rel)) },
+        at: format!("{}:{}", f.rel, line(f.text, start)),
+        package: None,
+    }
 }
 
 /// Tests register routes and stages of their own: `*.test.ts`, `*.spec.ts`, and anything
@@ -1058,26 +1067,28 @@ trait Setup<'a>: Visit<'a> + Sized {
 /// The names a file makes functions under, by which a DOM event's handler is named (Rule 6.15):
 /// its indexed functions (a method by its own name), and any `const x = () => …`,
 /// `const x = useCallback(() => …)` (by the name the file imports React's hook under),
-/// `function x() {}` or `{ x: () => … }` in it, and `const { x } = make()` of a workspace function.
-pub(crate) fn made_fns(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> BTreeSet<String> {
+/// `function x() {}` in it, and `const { x } = make()` of a workspace function. An object's key
+/// binds no name a bare handler could be (`{ run: () => … }`), but names the last of a member
+/// path (`handlers.run`): `MadeFns::keys`.
+pub(crate) fn made_fns(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> MadeFns {
     let none = BTreeSet::new();
-    let mut made = Made { ws, file, names: indexed(ws.files.at(file)), deep: true, hidden: &none };
+    let mut made = Made { ws, file, out: MadeFns { names: indexed(ws.files.at(file)), keys: BTreeSet::new() }, deep: true, hidden: &none };
     made.visit_program(program);
-    made.names
+    made.out
 }
 
 /// The names made at a file's top level, not inside a function: its indexed functions too.
-pub(crate) fn made_at_top(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> BTreeSet<String> {
+pub(crate) fn made_at_top(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> MadeFns {
     let none = BTreeSet::new();
-    let mut made = Made { ws, file, names: indexed(ws.files.at(file)), deep: false, hidden: &none };
+    let mut made = Made { ws, file, out: MadeFns { names: indexed(ws.files.at(file)), keys: BTreeSet::new() }, deep: false, hidden: &none };
     made.visit_program(program);
-    made.names
+    made.out
 }
 
 /// The names a DOM event's handler may have in the component `def`: made in its own body or at the top level.
-pub(crate) fn made_near(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, top: &BTreeSet<String>) -> BTreeSet<String> {
+pub(crate) fn made_near(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, top: &MadeFns) -> MadeFns {
     let mut made = made_in(ws, file, def, &bound_in(def, def_params(def)).names);
-    made.extend(top.iter().cloned());
+    made.extend(top);
     made
 }
 
@@ -1091,9 +1102,9 @@ fn def_params<'d>(def: &FnDef<'d>) -> &'d FormalParameters<'d> {
 /// The functions one function's own body makes under a name, not a nested function's
 /// (`function helper() { const job = () => … }`). `locals` (`bound_in`) and its parameters are
 /// the names it binds, which hide React's `useCallback` (`is_fn`).
-fn made_in(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: &BTreeSet<String>) -> BTreeSet<String> {
+fn made_in(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: &BTreeSet<String>) -> MadeFns {
     let hidden: BTreeSet<String> = locals.iter().cloned().chain(params_of(def_params(def))).collect();
-    let mut made = Made { ws, file, names: BTreeSet::new(), deep: false, hidden: &hidden };
+    let mut made = Made { ws, file, out: MadeFns::default(), deep: false, hidden: &hidden };
     match def {
         FnDef::Func(func) => {
             if let Some(b) = &func.body {
@@ -1109,7 +1120,7 @@ fn made_in(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: &BTreeSet<S
             }
         },
     }
-    made.names
+    made.out
 }
 
 fn indexed(f: &workspace::File<'_>) -> BTreeSet<String> {
@@ -1284,6 +1295,8 @@ pub(crate) struct Scopes {
     locals: BTreeSet<String>,
     /// The functions its own body makes under a name (`made_in`), not a nested function's.
     local_fns: BTreeSet<String>,
+    /// The object keys its own body makes functions under (`MadeFns::keys`), for member paths.
+    local_keys: BTreeSet<String>,
     /// The names the blocks around bind, with their written types and whether each is made a
     /// function: like `locals`, in that block only (`{ const cron = … }`). Each keeps how many
     /// parameters were around where its block began: a parameter of the same name past those is
@@ -1301,8 +1314,8 @@ impl Scopes {
 
     /// As `of`, with what its body binds (`bound_in`) already read.
     fn with_locals(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, bound: Bound) -> Self {
-        let local_fns = made_in(ws, file, def, &bound.names);
-        Self { locals: bound.names, local_fns, scoped: Vec::new(), types: bound.types }
+        let MadeFns { names: local_fns, keys: local_keys } = made_in(ws, file, def, &bound.names);
+        Self { locals: bound.names, local_fns, local_keys, scoped: Vec::new(), types: bound.types }
     }
 
     /// The written type of `root` where the visit is, as discovery and upkeep read a call on it
@@ -1425,11 +1438,38 @@ fn block_declared(is_fn: &dyn Fn(&Expression<'_>) -> bool, d: &VariableDeclarati
         .collect()
 }
 
+/// The names functions are made under (`made_fns`), as a handler may name them.
+#[derive(Clone, Default)]
+pub(crate) struct MadeFns {
+    /// Names a bare handler may be (`save`): a binding, a function declaration, an indexed function.
+    pub(crate) names: BTreeSet<String>,
+    /// Object keys that hold a function (`{ remove: () => … }`): only the last name of a member
+    /// path (`handlers.remove`) may be one, since the walk reads a bare `remove` as unbound.
+    pub(crate) keys: BTreeSet<String>,
+}
+
+impl MadeFns {
+    /// Whether a bare handler `n` names a function made here.
+    pub(crate) fn named(&self, n: &str) -> bool {
+        self.names.contains(n)
+    }
+
+    /// Whether a member path ending in `n` (`handlers.remove`) names a function made here.
+    pub(crate) fn member(&self, n: &str) -> bool {
+        self.names.contains(n) || self.keys.contains(n)
+    }
+
+    fn extend(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().cloned());
+        self.keys.extend(other.keys.iter().cloned());
+    }
+}
+
 /// Names functions are made under; with `top`, outside any function's body only.
 struct Made<'w, 'a> {
     ws: &'w Workspace<'a>,
     file: usize,
-    names: BTreeSet<String>,
+    out: MadeFns,
     /// Whether functions made in functions count: not for the top level alone, nor for one
     /// function's own body (`made_in`).
     deep: bool,
@@ -1495,12 +1535,12 @@ impl<'a> Visit<'a> for Made<'_, '_> {
         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
             && self.is_fn(init)
         {
-            self.names.insert(id.name.to_string());
+            self.out.names.insert(id.name.to_string());
         }
         if let (BindingPattern::ObjectPattern(_), Some(init)) = (&it.id, &it.init)
             && self.calls_workspace(init)
         {
-            self.names.extend(it.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
+            self.out.names.extend(it.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -1509,7 +1549,7 @@ impl<'a> Visit<'a> for Made<'_, '_> {
         if self.is_fn(&it.value)
             && let Some(k) = crate::flow::key_text(&it.key)
         {
-            self.names.insert(k);
+            self.out.keys.insert(k);
         }
         walk::walk_object_property(self, it);
     }
@@ -1518,7 +1558,7 @@ impl<'a> Visit<'a> for Made<'_, '_> {
         if let Statement::FunctionDeclaration(func) = it
             && let Some(id) = &func.id
         {
-            self.names.insert(id.name.to_string());
+            self.out.names.insert(id.name.to_string());
         }
         walk::walk_statement(self, it);
     }
@@ -1545,8 +1585,9 @@ pub(crate) fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
 
 /// Registrations at the top level (Rule 6.15): only a named handler, its own entry, wherever the
 /// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
-fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>) -> Vec<(u32, Suggestion)> {
-    let none = BTreeSet::new();
+/// The inline handlers they defer are added to `deferred`.
+fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>, deferred: &mut Vec<(u32, u32)>) -> Vec<(u32, Suggestion)> {
+    let none = MadeFns::default();
     let mut top = Entries {
         ws,
         file: f,
@@ -1558,8 +1599,10 @@ fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>)
         shadowed: Vec::new(),
         prop: None,
         out: Vec::new(),
+        deferred: Vec::new(),
     };
     top.visit_program(program);
+    deferred.append(&mut top.deferred);
     top.out
 }
 
@@ -1633,7 +1676,7 @@ struct Entries<'f, 'a> {
     points: &'f [EntryPoint],
     inside: Option<&'f str>,
     /// The names the registering function can name a handler by: made in it or at the file's top level (`made_near`).
-    made: &'f BTreeSet<String>,
+    made: &'f MadeFns,
     /// What the registering function binds where the visit is, which hides the file's own, and
     /// the written types of its parameters and locals (`jobs: Jobs`).
     scopes: Scopes,
@@ -1646,6 +1689,8 @@ struct Entries<'f, 'a> {
     prop: Option<(u32, String)>,
     /// Where each starts, and the suggestion, its id not yet made unique.
     out: Vec<(u32, Suggestion)>,
+    /// The spans of the inline handlers registrations defer (`cron.schedule(x, () => …)`).
+    deferred: Vec<(u32, u32)>,
 }
 
 /// A callee's root name and the dotted names after it, calls in a chain skipped.
@@ -1792,7 +1837,7 @@ impl<'a> Entries<'_, 'a> {
                 _ => None,
             };
             let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
-                && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.contains(id.name.as_str())));
+                && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.named(id.name.as_str())));
             let inline = function_start(h);
             (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
         })?;
@@ -1860,18 +1905,13 @@ impl<'a> Entries<'_, 'a> {
             let rel = &self.file.rel;
             // A name the file makes no function under is a prop or a value the component was
             // handed: whoever renders it makes the function, so the walk has nothing to run.
-            let named = |n: &str| self.made.contains(n).then(|| (format!("{rel}:{n}"), n.to_owned()));
+            let named = |n: &str| (format!("{rel}:{n}"), n.to_owned());
             let (site, what) = match e.without_parentheses() {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
                 Expression::Identifier(id) if self.shadowed.iter().any(|s| s == id.name.as_str()) => continue,
-                Expression::Identifier(id) => {
-                    let Some(n) = named(id.name.as_str()) else { continue };
-                    n
-                }
-                Expression::StaticMemberExpression(m) => {
-                    let Some(n) = named(m.property.name.as_str()) else { continue };
-                    n
-                }
+                Expression::Identifier(id) if self.made.named(id.name.as_str()) => named(id.name.as_str()),
+                // The last name of a member path may be an object's key (`handlers.remove`), as the walk reads it.
+                Expression::StaticMemberExpression(m) if self.made.member(m.property.name.as_str()) => named(m.property.name.as_str()),
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
                     (format!("{rel}:{}", line(self.file.text, attr.span.start)), tag.name.to_string())
                 }
@@ -1927,6 +1967,9 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             return;
         };
         // The registered inline handler's body is skipped; the callee and other arguments are read.
+        if let Some(a) = it.arguments.get(deferred) {
+            self.deferred.push((a.span().start, a.span().end));
+        }
         self.visit_expression(&it.callee);
         if let Some(t) = &it.type_arguments {
             self.visit_ts_type_parameter_instantiation(t);
@@ -2605,6 +2648,23 @@ mod tests {
         let button = "function save() {\n  return \"saved\";\n}\n\
                       export function Button({ save }: { save: () => void }) {\n  return <button onClick={save}>x</button>;\n}\n";
         let (found, problem) = dom_events(&[("Button.tsx", button)], "Button.tsx#Button", "Button.tsx:save");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+    }
+
+    /// An object's key names the last of a member path (`handlers.remove`), as the walk reads it,
+    /// but no bare handler: `onClick={remove}` is unbound there.
+    #[test]
+    fn an_object_key_names_a_member_path_handler_only() {
+        let row = |handed: &str| {
+            format!(
+                "export function Row() {{\n  const handlers = {{ remove: () => \"removed\" }};\n  return <button onClick={{{handed}}} />;\n}}\n"
+            )
+        };
+        let (found, problem) = dom_events(&[("Row.tsx", &row("handlers.remove"))], "Row.tsx#Row", "Row.tsx:remove");
+        assert_eq!(found, ["row-remove-click | Row.tsx:remove"], "{found:?}");
+        assert_eq!(problem, None);
+        let (found, problem) = dom_events(&[("Row.tsx", &row("remove"))], "Row.tsx#Row", "Row.tsx:remove");
         assert!(found.is_empty(), "{found:?}");
         assert!(problem.is_some());
     }

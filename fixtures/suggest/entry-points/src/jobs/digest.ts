@@ -72,3 +72,15 @@ export function startNestedName(supplied: { run: () => Promise<void> }): void {
   void helper
   cron.schedule(DAILY, job)
 }
+
+// An object's key that names a function binds no name: `run` here is data, not offered.
+export function startObjectKey(supplied: { run: () => Promise<void> }): void {
+  const run = supplied.run
+  const actions = {
+    run: async () => {
+      await sendDigest()
+    },
+  }
+  void actions
+  registerJob('object-key', run)
+}
