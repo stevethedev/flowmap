@@ -20,8 +20,9 @@ use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause,
     Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
     ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement, Statement, SwitchStatement,
-    TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    JSXOpeningElement, MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement, Statement,
+    SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -438,6 +439,8 @@ pub(crate) struct Schedules<'w, 'a> {
     /// Where each `useCallback` call bound to a name starts: `named` holds its function, which
     /// runs when called by that name.
     named_callbacks: BTreeSet<u32>,
+    /// Objects bound to no name (`Setup::loose`).
+    loose: BTreeSet<u32>,
     pub(crate) out: Vec<(u32, String)>,
     /// Where repeatable adds start whose queue the lookup cannot name: one on a client a function
     /// was handed (`every(q: Queue)`), which the walk names by its callers (Rule 6.18).
@@ -580,6 +583,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             in_const: false,
             deferred: 0,
             named_callbacks: BTreeSet::new(),
+            loose: BTreeSet::new(),
             out: Vec::new(),
             unnamed: Vec::new(),
         };
@@ -677,7 +681,14 @@ impl<'w, 'a> Schedules<'w, 'a> {
         if inner.is_empty() {
             return true;
         }
-        let mut callees = Callees { rules: self, calls: BTreeMap::new(), named: Vec::new(), deferred: 0, named_callbacks: BTreeSet::new() };
+        let mut callees = Callees {
+            rules: self,
+            calls: BTreeMap::new(),
+            named: Vec::new(),
+            deferred: 0,
+            named_callbacks: BTreeSet::new(),
+            loose: BTreeSet::new(),
+        };
         match def {
             FnDef::Func(func) => {
                 if let Some(body) = &func.body {
@@ -767,7 +778,7 @@ fn names(pattern: &str, name: &str) -> bool {
 }
 
 /// Whether an object has a `repeat` key of its own.
-fn has_repeat(o: &oxc_ast::ast::ObjectExpression<'_>) -> bool {
+fn has_repeat(o: &ObjectExpression<'_>) -> bool {
     o.properties
         .iter()
         .any(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if crate::flow::key_text(&p.key).as_deref() == Some("repeat")))
@@ -823,6 +834,7 @@ struct Callees<'s, 'w, 'a> {
     deferred: usize,
     /// Where each `useCallback` call bound to a name starts.
     named_callbacks: BTreeSet<u32>,
+    loose: BTreeSet<u32>,
 }
 
 impl Callees<'_, '_, '_> {
@@ -850,6 +862,19 @@ impl Callees<'_, '_, '_> {
 }
 
 impl<'a> Visit<'a> for Callees<'_, '_, '_> {
+    // What the setup only makes (returns, an arrow's body, a loose object's property) makes no call in it.
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        self.made_there(it.argument.as_ref(), |v| walk::walk_return_statement(v, it));
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.made_there(it.get_expression(), |v| walk::walk_arrow_function_expression(v, it));
+    }
+
+    fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
+        self.visit_setup_object(it);
+    }
+
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Expression::Identifier(id) = it.callee.without_parentheses()
             && self.deferred == 0
@@ -894,9 +919,30 @@ impl Setup<'_> for Callees<'_, '_, '_> {
     fn deferred(&mut self) -> &mut usize {
         &mut self.deferred
     }
+
+    fn file(&self) -> &workspace::File<'_> {
+        self.rules.ws.files.at(self.rules.file)
+    }
+
+    fn loose(&mut self) -> &mut BTreeSet<u32> {
+        &mut self.loose
+    }
 }
 
 impl<'a> Visit<'a> for Schedules<'_, 'a> {
+    // An add in what the setup only makes (returns, an arrow's body, a loose object's property) is no schedule.
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        self.made_there(it.argument.as_ref(), |v| walk::walk_return_statement(v, it));
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.made_there(it.get_expression(), |v| walk::walk_arrow_function_expression(v, it));
+    }
+
+    fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
+        self.visit_setup_object(it);
+    }
+
     fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
         let was = std::mem::replace(&mut self.in_const, it.kind == VariableDeclarationKind::Const);
         walk::walk_variable_declaration(self, it);
@@ -1044,6 +1090,14 @@ impl<'a> Setup<'a> for Schedules<'_, 'a> {
     fn deferred(&mut self) -> &mut usize {
         &mut self.deferred
     }
+
+    fn file(&self) -> &workspace::File<'_> {
+        self.ws.files.at(self.file)
+    }
+
+    fn loose(&mut self) -> &mut BTreeSet<u32> {
+        &mut self.loose
+    }
 }
 
 /// What a call hands that the walk does not run in setup.
@@ -1068,6 +1122,53 @@ trait Setup<'a>: Visit<'a> + Sized {
     /// How many functions being read the walk does not run in setup.
     fn deferred(&mut self) -> &mut usize;
 
+    /// The file being read.
+    fn file(&self) -> &workspace::File<'_>;
+
+    /// Where the objects start that are made where the visit is and bound to no name: returned,
+    /// an arrow's body or a call's argument (`register({ run: () => … })`). Nothing can call a
+    /// function of theirs through a name later in setup (`jobs.run()`), so the walk does not.
+    fn loose(&mut self) -> &mut BTreeSet<u32>;
+
+    /// Whether `e` is a function made inline that is not itself an indexed function: returned,
+    /// an arrow's body or a loose object's property, it is only made, and the walk does not run
+    /// it there (as `Entries` reads registrations, Rule 6.15).
+    fn only_made(&self, e: &Expression<'_>) -> bool {
+        function_start(e).is_some_and(|start| !self.file().fns.values().any(|d| def_span(d).0 == start))
+    }
+
+    /// Reads `read`, where `made` is returned or an arrow's body: as a function the walk does not
+    /// run in setup when it is one only made, and with it `loose` when it is an object.
+    fn made_there(&mut self, made: Option<&Expression<'_>>, read: impl FnOnce(&mut Self)) {
+        self.note_loose(made);
+        if made.is_some_and(|e| self.only_made(e)) {
+            self.deferring(read);
+        } else {
+            read(self);
+        }
+    }
+
+    fn note_loose(&mut self, e: Option<&Expression<'_>>) {
+        if let Some(Expression::ObjectExpression(o)) = e.map(Expression::without_parentheses) {
+            self.loose().insert(o.span.start);
+        }
+    }
+
+    /// An object: a loose one's functions are only made.
+    fn visit_setup_object(&mut self, it: &ObjectExpression<'a>) {
+        if !self.loose().remove(&it.span.start) {
+            return walk::walk_object_expression(self, it);
+        }
+        for p in &it.properties {
+            match p {
+                ObjectPropertyKind::ObjectProperty(prop) if self.only_made(&prop.value) => {
+                    self.deferring(|v| v.visit_object_property(prop));
+                }
+                _ => self.visit_object_property_kind(p),
+            }
+        }
+    }
+
     /// Reads with one more function around that the walk does not run in setup.
     fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
         *self.deferred() += 1;
@@ -1076,6 +1177,9 @@ trait Setup<'a>: Visit<'a> + Sized {
     }
 
     fn visit_setup_call(&mut self, it: &CallExpression<'a>) {
+        for arg in &it.arguments {
+            self.note_loose(arg.as_expression());
+        }
         let later = match self.later(it) {
             None => return walk::walk_call_expression(self, it),
             Some(Later::Whole) => return self.deferring(|v| walk::walk_call_expression(v, it)),
@@ -2716,6 +2820,50 @@ mod tests {
             let text = page(body);
             assert_eq!(adds(&text), ["mail schedule | Page.tsx:mail:schedule"], "{text}");
             let (problem, to) = schedule_runs(&[("Page.tsx", &text)], "", "Page.tsx#Page", "Page.tsx:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+    }
+
+    /// A function the setup returns, an arrow's body makes or a property of an object bound to no
+    /// name holds is only made: the walk does not run it there, even an object handed to a call (as
+    /// `Entries` reads registrations, Rule 6.15). An add in it is no schedule, nor one a named
+    /// function makes that only such a function calls. One called at once or handed a call runs, and
+    /// so does one called through the name its object is bound to.
+    #[test]
+    fn an_add_in_a_function_the_setup_only_makes_is_no_schedule() {
+        let main = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\ndeclare function register(o: object): void;\nexport function main() {{\n  \
+                 const q = new Queue(\"mail\");\n  const enqueue = () => q.add(\"x\", {{}}, {{ repeat: {{ every: 1 }} }});\n{body}\n}}\n"
+            )
+        };
+        let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
+        for body in [
+            format!("  return () => {{ {add}; }};"),
+            format!("  const f = () => () => {{ {add}; }};\n  f();"),
+            format!("  register({{ run: () => {{ {add}; }} }});"),
+            format!("  return {{ run() {{ {add}; }} }};"),
+            "  return () => enqueue();".to_owned(),
+            "  register({ run: () => enqueue() });".to_owned(),
+        ] {
+            let text = main(&body);
+            let files = [("main.ts", text.as_str())];
+            assert!(schedules(&files, "").is_empty(), "{text}");
+            let (_, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert_ne!(to, [Some("mail".to_owned())], "the walk does not run it either: {text}");
+        }
+        for body in [
+            format!("  (() => {{ {add}; }})();"),
+            format!("  ['a'].forEach(() => {{ {add}; }});"),
+            format!("  register(() => {{ {add}; }});"),
+            "  register(() => enqueue());".to_owned(),
+            // An object bound to a name may be called through it, as the walk does.
+            format!("  const jobs = {{ run: () => {{ {add}; }} }};\n  jobs.run();"),
+        ] {
+            let text = main(&body);
+            let files = [("main.ts", text.as_str())];
+            assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
             assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
         }
     }
