@@ -115,6 +115,36 @@ matched_here: number, gaps_before: number, gaps_after: number, };
 
 export type Reach = { calls: number, files: number, use_cases: number, };
 
+export type CatalogHit = { 
+/**
+ * `rel:line` of the call.
+ */
+site: string, 
+/**
+ * The entry's table: `sink`, `exchange`, `callback`, `fluent`, `handler` or `ignore`.
+ */
+kind: string, module: string, 
+/**
+ * The entry's function as written, `*` and all.
+ */
+function: string, 
+/**
+ * The box that makes the call.
+ */
+box_id: string, };
+
+export type CatalogRow = { kind: string, index: number, module: string, function: string, teach: Teach | null, text: string, 
+/**
+ * Flowmap's own entry: shown, never edited.
+ */
+builtin: boolean, };
+
+export type CatalogUse = { row: CatalogRow, calls: number | null, use_cases: number | null, };
+
+export type CatalogList = { entries: Array<CatalogUse>, complete: boolean, };
+
+export type Provenance = { hit: CatalogHit, builtin: boolean, };
+
 export type Commit = { 
 /**
  * The full id, to ask for its files by.

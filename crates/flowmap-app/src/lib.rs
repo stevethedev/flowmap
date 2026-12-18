@@ -55,10 +55,10 @@ struct App {
     suggestions: Mutex<Vec<flowmap_core::suggest::Suggestion>>,
     /// The system view, until a file in the project or its use cases change.
     system: Mutex<Cache<View>>,
-    /// Every use case walked once, kept as the system view is: their unknown calls (design: Teaching
-    /// Flowmap) and what the system view joins (design: System view).
+    /// Every use case walked once, kept as the system view is: their unknown calls and catalog hits
+    /// (design: Teaching Flowmap) and what the system view joins (design: System view).
     across: Mutex<Cache<Arc<Across>>>,
-    /// Held while `across` is worked out, so overlapping `key_reach` and `system_view` calls run every use case once.
+    /// Held while `across` is worked out, so overlapping `key_reach`, `catalog_entries` and `system_view` calls run every use case once.
     across_running: AsyncMutex<()>,
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
@@ -131,6 +131,11 @@ impl<T: Clone> Cache<T> {
         self.value.clone().ok_or(self.epoch)
     }
 
+    /// The epoch now, for work that starts before reading the value.
+    const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Keeps `value` if nothing was forgotten since `epoch`; whether it was kept.
     fn put(&mut self, epoch: u64, value: T) -> bool {
         let current = epoch == self.epoch;
@@ -164,14 +169,30 @@ async fn cached<T: Clone, F: Future<Output = Res<T>>>(cache: &Mutex<Cache<T>>, g
     Ok(v)
 }
 
-/// Each use case's unknown calls (design: Teaching Flowmap).
-type UnknownLists = Vec<teach::CaseCalls>;
+/// What `cached` gives, with the epoch it is kept at. When a forget drops it before it is kept,
+/// it is worked out again (three tries): work a change made old is not handed out.
+async fn kept<T: Clone + Send, F: Future<Output = Res<T>> + Send>(
+    cache: &Mutex<Cache<T>>,
+    gate: &AsyncMutex<()>,
+    work: impl Fn() -> F + Send + Sync,
+) -> Res<(T, u64)> {
+    for _ in 0..3 {
+        cached(cache, gate, &work).await?;
+        let c = lock(cache);
+        if let Ok(v) = c.get() {
+            return Ok((v, c.epoch()));
+        }
+    }
+    Err(SUPERSEDED.into())
+}
 
-/// What one walk of every use case gives the views across them.
+/// What one walk of every use case gives the views across them: what each run says about the
+/// catalog (`teach::Facts`), whether each ran (design: Teaching Flowmap), and each use case's part
+/// of the system view (design: System view).
 #[derive(Default)]
 struct Across {
-    lists: UnknownLists,
-    /// Each use case's part of the system view.
+    facts: Vec<teach::Facts>,
+    complete: bool,
     cases: Vec<flowmap_core::system::Case>,
 }
 
@@ -942,6 +963,10 @@ pub fn run() -> tauri::Result<()> {
             commands::entry_toml,
             commands::preview_entry,
             commands::key_reach,
+            commands::catalog_entries,
+            commands::remove_entry,
+            commands::replace_entry,
+            commands::provenance,
             commands::save_entry,
             commands::code_places,
             commands::open_code,
@@ -985,6 +1010,11 @@ mod bindings {
             flowmap_core::catalog::Teach::decl(&cfg),
             teach::Preview::decl(&cfg),
             teach::Reach::decl(&cfg),
+            flowmap_core::catalog::Hit::decl(&cfg),
+            project::CatalogRow::decl(&cfg),
+            teach::CatalogUse::decl(&cfg),
+            teach::CatalogList::decl(&cfg),
+            teach::Provenance::decl(&cfg),
             flowmap_core::history::Commit::decl(&cfg),
             CodeTarget::decl(&cfg),
             EditorChoice::decl(&cfg),
@@ -1060,7 +1090,7 @@ mod watch_tests {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::{AsyncMutex, AtomicU64, Cache, Mutex, Ordering, cached};
+    use super::{AsyncMutex, AtomicU64, Cache, Mutex, Ordering, cached, kept, lock};
 
     #[test]
     fn a_value_worked_out_before_a_forget_is_dropped() {
@@ -1073,6 +1103,21 @@ mod cache_tests {
         assert_eq!(c.get(), Ok(2));
         c.forget();
         assert_eq!(c.get(), Err(2));
+    }
+
+    #[test]
+    fn work_a_forget_made_old_while_it_ran_is_done_again() {
+        let (cache, gate, runs) = (Mutex::new(Cache::<u64>::default()), AsyncMutex::new(()), AtomicU64::new(0));
+        let work = || async {
+            let run = runs.fetch_add(1, Ordering::SeqCst) + 1;
+            if run == 1 {
+                lock(&cache).forget();
+            }
+            Ok(run)
+        };
+        let got = tauri::async_runtime::block_on(kept(&cache, &gate, work));
+        assert_eq!(got, Ok((2, 1)), "the value made before the forget was handed out");
+        assert_eq!(lock(&cache).get(), Ok(2));
     }
 
     #[test]
@@ -1150,7 +1195,7 @@ mod settings_tests {
         let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
-        assert!(lock(&state.across).put(0, Arc::new(Across::default())));
+        assert!(lock(&state.across).put(0, Arc::new(Across { facts: Vec::new(), complete: true, cases: Vec::new() })));
         *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1 }, now: None });
         forget_derived(&state);
         assert_eq!(lock(&state.system).get().map(drop), Err(1));

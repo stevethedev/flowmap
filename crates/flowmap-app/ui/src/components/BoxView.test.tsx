@@ -92,3 +92,16 @@ describe("a closed box's gap corner at Overview", () => {
     expect(el.querySelector(".gap-mark")?.textContent).toBe("1 gap");
   });
 });
+
+describe("a box that makes calls Flowmap cannot see into", () => {
+  it("carries a mark saying how many, in the head beside its name", () => {
+    const el = renderBox(box("f"), null, { unknownOf: new Map([["f", 2]]) });
+    const mark = el.querySelector(".unknown-mark");
+    expect(mark?.getAttribute("title")).toBe("2 calls Flowmap cannot see into: Diagnostics lists them to teach");
+    expect(mark?.textContent).toContain("2 calls Flowmap cannot see into");
+  });
+
+  it("has none when it makes none", () => {
+    expect(renderBox(box("f")).querySelector(".unknown-mark")).toBeNull();
+  });
+});

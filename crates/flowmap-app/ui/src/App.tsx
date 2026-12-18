@@ -4,6 +4,7 @@ import { backend } from "./backend";
 import { Canvas } from "./components/Canvas";
 import { EmptyState } from "./components/EmptyState";
 import { Outline } from "./components/Outline";
+import { CatalogPanel } from "./components/panels/CatalogPanel";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
@@ -15,6 +16,7 @@ import { SYSTEM_CASE, TopBar, type Mode, type UpdateItems } from "./components/T
 import { UpdateBanner } from "./components/UpdateBanner";
 import { checkReport, useAppUpdate, type UpdateApi } from "./hooks/useAppUpdate";
 import { useCamera } from "./hooks/useCamera";
+import { useCatalog } from "./hooks/useCatalog";
 import { useChangePulse } from "./hooks/useChangePulse";
 import { useComparison } from "./hooks/useComparison";
 import { usePanel } from "./hooks/usePanel";
@@ -24,16 +26,18 @@ import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
 import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./model/cases";
+import { claim, claimSystem } from "./model/drawing";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
-import { actorsOf } from "./model/teach";
+import { callOf, formOf } from "./model/catalog";
+import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, shownTrace, type Selection, type Trace } from "./model/selection";
-import type { BoxKind, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
+import type { BoxKind, CatalogRow, Diagnostics, Hit, Opened, SuggestedUseCase, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics" | "teach";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog";
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
@@ -128,8 +132,7 @@ function Workspace(): React.JSX.Element {
       // Now, not at the next render: a system view already on its way must see it was left.
       shown.current = { ...shown.current, useCase: id };
       // A system redraw, or an earlier run, still on its way gives way to this run.
-      const mine = ++drawing.current;
-      const current = (): boolean => drawing.current === mine;
+      const current = claim(drawing);
       // The diagram back before the switch: a failed one leaves it up, not an unsaved preview with no Back.
       // Callers do not wait for the run, so a failed redraw must not reject: the preview is let go
       // either way, and this run draws over whatever it left.
@@ -175,10 +178,27 @@ function Workspace(): React.JSX.Element {
     [show, restoreNext, say, fail, teach.previewing, teach.back],
   );
 
+  // Bumped each time a project opens: the catalog panel drops what it read for the one before.
+  const [projectKey, setProjectKey] = useState(0);
+  const { reset: resetTeaching } = teach;
+  // The catalog panel (design: Teaching Flowmap): read when it opens, after each change to it,
+  // and, while it is on screen, after each re-analysis or settings change (the counts move).
+  const { list: catalog, refresh: readCatalog } = useCatalog(backend.catalogEntries, projectKey);
+  // Read by the backend's listeners, so they need not subscribe again when the panel changes.
+  const panelNow = useRef(panel);
+  panelNow.current = panel;
+  const rereadCatalog = useCallback((): void => {
+    if (panelNow.current === "catalog") readCatalog();
+  }, [readCatalog]);
   const opened = useCallback(
     (p: Opened | null) => {
       if (!p) return;
       setProject(p);
+      setProjectKey((k) => k + 1);
+      // The catalog and a teaching in progress were the old project's. Nothing is redrawn: the
+      // old project's diagram goes.
+      setPanel("inspector");
+      resetTeaching();
       setView(null);
       say(p.problem ?? "");
       // The preview goes with the old project: no later run puts that project's diagram back.
@@ -192,7 +212,7 @@ function Workspace(): React.JSX.Element {
       shown.current = { project: p, useCase: "" };
       setUseCase("");
     },
-    [runCase, say, teach.drop],
+    [runCase, say, resetTeaching, teach.drop],
   );
 
   const started = useRef(false);
@@ -244,6 +264,7 @@ function Workspace(): React.JSX.Element {
   useEffect(() => {
     const onUpdate = async (u: Updated): Promise<void> => {
       if (u.diagnostics) setDiag(u.diagnostics);
+      rereadCatalog();
       // A file mid-edit: the last good diagram stays, marked stale (design: Edge cases).
       if (u.stale && u.problem) {
         setStale(u.problem);
@@ -277,8 +298,29 @@ function Workspace(): React.JSX.Element {
         f();
       });
     };
-  }, [show, pulse, say, fail]);
+  }, [show, pulse, say, fail, rereadCatalog]);
 
+  // The system view made again, where the camera is: Rust forgets it whenever the settings change.
+  const redrawSystem = useCallback(async (): Promise<void> => {
+    // Making the system view clears the use case on screen, so with one shown nothing starts, and
+    // a run of it still on its way keeps the canvas.
+    const current = claimSystem(drawing, () => shown.current.useCase === SYSTEM_CASE);
+    if (current === null) return;
+    // A use case picked meanwhile, or a newer draw, wins: this view is no longer the one on screen.
+    const left = (): boolean => !current();
+    try {
+      const s = await backend.systemView();
+      if (left()) return;
+      await show(s.view, s.open, undefined, true, current);
+      if (left()) return;
+      // A reload after a settings error clears it.
+      say(systemStatus(s.view));
+    } catch (e) {
+      // A newer run or newer settings replaced it; their own redraw follows.
+      if (isSuperseded(e) || left()) return;
+      fail(e);
+    }
+  }, [show, say, fail]);
   // Settings edited on disk: the use cases may differ. A use case still there follows in the
   // re-run's update; one removed or renamed gives way to its neighbour; with none shown, the first
   // one added runs; the system view is made again (design: Teaching Flowmap).
@@ -289,22 +331,9 @@ function Workspace(): React.JSX.Element {
       // Kept now, not at the next render: another event may come first.
       shown.current = { project: p, useCase: next };
       setProject(p);
+      rereadCatalog();
       if (id === SYSTEM_CASE) {
-        // A use case picked meanwhile, or a newer redraw, wins: this view is no longer the one on screen.
-        const mine = ++drawing.current;
-        const left = (): boolean => shown.current.useCase !== SYSTEM_CASE || drawing.current !== mine;
-        try {
-          const s = await backend.systemView();
-          if (left()) return;
-          await show(s.view, s.open, undefined, true, () => !left());
-          if (left()) return;
-          // A reload after a settings error clears it.
-          say(systemStatus(s.view));
-        } catch (e) {
-          // A newer run or newer settings replaced it; their own redraw follows.
-          if (isSuperseded(e) || left()) return;
-          fail(e);
-        }
+        await redrawSystem();
         return;
       }
       if (next !== "") {
@@ -324,7 +353,7 @@ function Workspace(): React.JSX.Element {
         f();
       });
     };
-  }, [show, runCase, say, fail]);
+  }, [runCase, say, redrawSystem, rereadCatalog]);
 
   /** Opens or closes a box: the one way every view (canvas, Enter, Outline) does it. */
   const toggleBox = useCallback(
@@ -431,8 +460,24 @@ function Workspace(): React.JSX.Element {
       selectedExchange: sel?.kind === "exchange" ? sel.id : null,
       since: teach.since ?? comparing.since,
       open,
+      // A preview shows what an entry would change; the marks are for the diagram as analyzed.
+      unknownOf: teach.previewing ? new Map() : unknownOf(teach.unknown, view),
     };
-  }, [view, trace, inSystem, pickDatum, toggleBox, changed, rename, sel, comparing.since, open, teach.previewing, teach.since]);
+  }, [
+    view,
+    trace,
+    inSystem,
+    pickDatum,
+    toggleBox,
+    changed,
+    rename,
+    sel,
+    comparing.since,
+    open,
+    teach.previewing,
+    teach.since,
+    teach.unknown,
+  ]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
   const exportAs = async (format: ExportFormat): Promise<void> => {
@@ -483,6 +528,32 @@ function Workspace(): React.JSX.Element {
   const backToInspector = (): void => {
     setPanel("inspector");
   };
+
+  const showCatalog = useCallback((): void => {
+    openPanel("catalog");
+    readCatalog();
+  }, [openPanel, readCatalog]);
+  // Out of the Teach panel: an edited entry goes back to the catalog, which skipped its re-reads
+  // while the entry was open and so is read again; a taught call goes back to Diagnostics.
+  const leaveTeaching = (edited: boolean): void => {
+    if (edited) showCatalog();
+    else setPanel("diagnostics");
+  };
+  const removeEntry = useCallback(
+    async (row: CatalogRow): Promise<string | null> => {
+      try {
+        await backend.removeEntry(row.kind, row.index, row.text);
+        say(`Removed ${row.module} ${row.function} from .flowmap/catalog.toml`);
+        readCatalog();
+        // Re-running the use case on screen does not draw the system view: it is made again here.
+        if (inSystem) void redrawSystem();
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [readCatalog, say, inSystem, redrawSystem],
+  );
   // Diagnostics is on screen only while the side panel is: the toolbar's pressed state says so.
   const diagnosticsShown = panel === "diagnostics" && side.panel.shown;
 
@@ -506,6 +577,7 @@ function Workspace(): React.JSX.Element {
         canExport={view !== null && !inSystem && !teach.previewing}
         onExport={(f) => void exportAs(f)}
         onFindUseCases={() => void findUseCases()}
+        onCatalog={showCatalog}
         onOpenFolder={openFolder}
         updates={updateItems}
       />
@@ -548,6 +620,17 @@ function Workspace(): React.JSX.Element {
           <SidePanel width={side.panel.width} onWidth={side.setWidth}>
             {panel === "suggest" ? (
               <SuggestionsPanel found={suggested} onAdd={addUseCase} onClose={backToInspector} />
+            ) : panel === "catalog" ? (
+              <CatalogPanel
+                list={catalog}
+                onEdit={(row) => {
+                  if (!row.teach) return;
+                  teach.start(callOf(row), row);
+                  openPanel("teach");
+                }}
+                onRemove={removeEntry}
+                onClose={backToInspector}
+              />
             ) : panel === "diagnostics" && diag ? (
               <DiagnosticsPanel
                 diag={diag}
@@ -562,8 +645,10 @@ function Workspace(): React.JSX.Element {
               />
             ) : panel === "teach" && teach.teaching ? (
               <TeachPanel
-                key={`${teach.teaching.site} ${teach.teaching.callee}`}
+                key={`${teach.teaching.site} ${teach.teaching.callee} ${teach.editing ? "edit" : "teach"}`}
                 call={teach.teaching}
+                initial={teach.editing?.teach ? formOf(teach.editing.teach) : undefined}
+                editing={teach.editing !== null}
                 actors={actorsOf(view)}
                 previewing={teach.previewing}
                 toToml={(e) => backend.entryToml(e, teach.teaching?.site ?? "")}
@@ -574,11 +659,13 @@ function Workspace(): React.JSX.Element {
                   return p;
                 }}
                 onSave={async (toml) => {
+                  const edited = teach.editing !== null;
                   const e = await teach.save(toml);
                   if (typeof e === "string") return e;
                   say("Saved to .flowmap/catalog.toml");
+                  if (inSystem) void redrawSystem();
                   // A save superseded by another call taught leaves that call's panel where it is.
-                  if (e.current) setPanel("diagnostics");
+                  if (e.current) leaveTeaching(edited);
                   return null;
                 }}
                 onBack={() => {
@@ -586,8 +673,9 @@ function Workspace(): React.JSX.Element {
                   say("");
                 }}
                 onClose={() => {
+                  const edited = teach.editing !== null;
                   void teach.stop();
-                  setPanel("diagnostics");
+                  leaveTeaching(edited);
                 }}
               />
             ) : view ? (

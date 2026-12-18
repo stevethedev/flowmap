@@ -3,9 +3,10 @@
 //! something inside it, and nothing from it is executed.
 
 use flowmap_core::Entry;
-use flowmap_core::catalog::Catalog;
+use flowmap_core::catalog::{Catalog, Teach};
 use flowmap_core::flow::Names;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -146,6 +147,13 @@ pub(crate) fn append_use_case(root: &Path, id: &str, table: &str) -> Result<(), 
 
 /// The project root, canonical, with a plain `.flowmap/` folder in it, made if missing.
 fn settings_root(root: &Path) -> Result<PathBuf, ProjectError> {
+    settings_dir(root, true)
+}
+
+/// The project root, canonical, when `.flowmap/` in it is a plain folder and not a link
+/// (a committed link could point anywhere, and a write through it would land there).
+/// With `create`, a missing `.flowmap/` is made; without, it is an error.
+pub(crate) fn settings_dir(root: &Path, create: bool) -> Result<PathBuf, ProjectError> {
     let root = root.canonicalize().map_err(|e| ProjectError::Io(format!("{}: {e}", root.display())))?;
     let dir = root.join(".flowmap");
     match std::fs::symlink_metadata(&dir) {
@@ -154,7 +162,8 @@ fn settings_root(root: &Path) -> Result<PathBuf, ProjectError> {
             return Err(ProjectError::Config(".flowmap: must be a plain folder".into()));
         }
         #[expect(clippy::create_dir, reason = "only .flowmap itself: the project root exists, and nothing above it is made")]
-        Err(_) => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
+        Err(_) if create => std::fs::create_dir(&dir).map_err(|e| ProjectError::Io(format!(".flowmap: {e}")))?,
+        Err(e) => return Err(ProjectError::Io(format!(".flowmap: {e}"))),
     }
     Ok(root)
 }
@@ -175,6 +184,148 @@ pub(crate) fn append_catalog(root: &Path, entry: &str) -> Result<(), ProjectErro
         text.push('\n');
     }
     text.push_str(entry);
+    Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
+    write_config(&path, CATALOG, &text)
+}
+
+/// One entry of a catalog as the app lists it (design: Teaching Flowmap, the catalog panel):
+/// its table kind and place among that kind's tables, the key it matches, what Teach would
+/// make of it (handlers and mutators are not taught), and its text with its comment.
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
+pub(crate) struct CatalogRow {
+    pub kind: String,
+    #[ts(type = "number")]
+    pub index: usize,
+    pub module: String,
+    pub function: String,
+    pub teach: Option<Teach>,
+    pub text: String,
+    /// Flowmap's own entry: shown, never edited.
+    pub builtin: bool,
+}
+
+/// One entry written alone, comment and all, as a row shows it.
+fn entry_text(kind: &str, table: &toml_edit::Table) -> String {
+    let mut one = toml_edit::DocumentMut::new();
+    let mut alone = toml_edit::ArrayOfTables::new();
+    alone.push(table.clone());
+    one.insert(kind, toml_edit::Item::ArrayOfTables(alone));
+    one.to_string()
+}
+
+/// The rows of a catalog's text, in the order they are written.
+fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
+    let mut rows = Vec::new();
+    for (kind, item) in doc.iter() {
+        // `sink = [{ … }]` reads as `[[sink]]` does. Such a key comes before every `[[…]]` header, so its
+        // entries, which have no place of their own, go first.
+        let (tables, inline) = match item.as_array_of_tables() {
+            Some(tables) => (Cow::Borrowed(tables), false),
+            None => match item.clone().into_array_of_tables() {
+                Ok(tables) => (Cow::Owned(tables), true),
+                Err(_not_tables) => continue,
+            },
+        };
+        for (index, table) in tables.iter().enumerate() {
+            let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str).unwrap_or_default().to_owned();
+            let text = entry_text(kind, table);
+            let row = CatalogRow {
+                kind: kind.to_owned(),
+                index,
+                module: field("module"),
+                function: field("function"),
+                teach: Teach::parse(&text).ok(),
+                text: text.trim().to_owned(),
+                builtin,
+            };
+            let at = if inline { isize::MIN.saturating_add_unsigned(rows.len()) } else { table.position().unwrap_or(isize::MAX) };
+            rows.push((at, row));
+        }
+    }
+    rows.sort_by_key(|(at, _)| *at);
+    Ok(rows.into_iter().map(|(_, r)| r).collect())
+}
+
+/// The project's own catalog entries; none when it has no `catalog.toml`. A file that does
+/// not read as a catalog is an error, as it is when the project is read: its entries never ran.
+pub(crate) fn catalog_rows(root: &Path) -> Result<Vec<CatalogRow>, ProjectError> {
+    let Some(text) = read_config(&root.join(CATALOG))? else { return Ok(Vec::new()) };
+    Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
+    rows_of(&text, false)
+}
+
+/// Flowmap's built-in entries, as rows.
+pub(crate) fn builtin_rows() -> Vec<CatalogRow> {
+    rows_of(Catalog::builtin_text(), true).unwrap_or_default()
+}
+
+/// Removes one entry from `catalog.toml`, with the comment written above it; the rest
+/// keeps its comments and order. `expect` is the entry's text as the person saw it (`CatalogRow::text`):
+/// when the entry at that place no longer reads so, the file changed since it was listed, and nothing is removed.
+pub(crate) fn remove_catalog_entry(root: &Path, kind: &str, index: usize, expect: &str) -> Result<(), ProjectError> {
+    rewrite_catalog_entry(root, kind, index, expect, None)
+}
+
+/// Edits one entry: it is removed as `remove_catalog_entry` does and `entry` (one entry's
+/// text, comment and all) goes after the rest, in one write. When the result does not read
+/// as a catalog, the file is left as it was.
+pub(crate) fn replace_catalog_entry(root: &Path, kind: &str, index: usize, expect: &str, entry: &str) -> Result<(), ProjectError> {
+    rewrite_catalog_entry(root, kind, index, expect, Some(entry))
+}
+
+/// Writes an inline array (`sink = [{ … }]`) at `key` out as `[[sink]]` sections, which read the same. False when
+/// `key` holds something other than tables, which is left as it was; true when it is missing.
+fn as_sections(doc: &mut toml_edit::DocumentMut, key: &str) -> bool {
+    let Some(item) = doc.get_mut(key) else { return true };
+    if item.is_array_of_tables() {
+        return true;
+    }
+    match std::mem::take(item).into_array_of_tables() {
+        Ok(tables) => {
+            *item = toml_edit::Item::ArrayOfTables(tables);
+            true
+        }
+        Err(other) => {
+            *item = other;
+            false
+        }
+    }
+}
+
+fn rewrite_catalog_entry(root: &Path, kind: &str, index: usize, expect: &str, entry: Option<&str>) -> Result<(), ProjectError> {
+    let path = settings_dir(root, false)?.join(CATALOG);
+    let changed = || ProjectError::Config(format!("{CATALOG} changed on disk; look again"));
+    let text = read_config(&path)?.ok_or_else(changed)?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
+    if !as_sections(&mut doc, kind) {
+        return Err(changed());
+    }
+    let tables = doc.get_mut(kind).and_then(toml_edit::Item::as_array_of_tables_mut).ok_or_else(changed)?;
+    let table = tables.get(index).ok_or_else(changed)?;
+    // By its whole text, not its key: entries may share one (every `[[mutator]]` has none).
+    if entry_text(kind, table).trim() != expect {
+        return Err(changed());
+    }
+    tables.remove(index);
+    if tables.is_empty() {
+        doc.remove(kind);
+    }
+    // The new entry's own `[[kind]]` would redefine a kind written inline: that kind goes to sections too. An entry
+    // that does not parse is left to `Catalog::parse` below, which says why.
+    if let Some(Ok(new)) = entry.map(str::parse::<toml_edit::DocumentMut>) {
+        for (key, _) in new.iter() {
+            as_sections(&mut doc, key);
+        }
+    }
+    let mut text = doc.to_string();
+    if let Some(entry) = entry {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(entry);
+    }
     Catalog::parse(&text).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?;
     write_config(&path, CATALOG, &text)
 }
@@ -411,6 +562,164 @@ mod tests {
         // An entry that would not read back is not written.
         append_catalog(&dir, "[[sink]]\nmodule = \"x\"\n").unwrap_err();
         assert_eq!(std::fs::read_to_string(dir.join(CATALOG)).unwrap(), text);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    const OURS: &str = "version = 1\n\n# Our own: the email client.\n[[sink]]\nmodule = \"mailer\"\nfunction = \"send\"\npayload = 0\nactor = \"Mail\"\n\n\
+                        # Taught at a.ts:3\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n\n\
+                        [[handler]]\nmodule = \"fastify\"\nfunction = \"FastifyInstance.get\"\nparams = [\"FastifyRequest\"]\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_settings_folder_is_never_written_through() {
+        let (dir, _) = project("");
+        let outside = dir.with_extension("outside");
+        drop(std::fs::remove_dir_all(&outside));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("catalog.toml"), OURS).unwrap();
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".flowmap")).unwrap();
+        let clsx = "[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"";
+        remove_catalog_entry(&dir, "ignore", 0, clsx).unwrap_err();
+        replace_catalog_entry(&dir, "ignore", 0, clsx, "[[ignore]]\nmodule = \"a\"\nfunction = \"b\"\n").unwrap_err();
+        assert_eq!(std::fs::read_to_string(outside.join("catalog.toml")).unwrap(), OURS);
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(outside));
+    }
+
+    #[test]
+    fn the_project_catalog_is_listed_entry_by_entry() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let brief: Vec<(String, usize, String, String, bool)> =
+            rows.iter().map(|r| (r.kind.clone(), r.index, r.module.clone(), r.function.clone(), r.teach.is_some())).collect();
+        assert_eq!(
+            brief,
+            [
+                ("sink".into(), 0, "mailer".into(), "send".into(), true),
+                ("ignore".into(), 0, "clsx".into(), "default".into(), true),
+                ("handler".into(), 0, "fastify".into(), "FastifyInstance.get".into(), false),
+            ]
+        );
+        assert!(rows[0].text.contains("# Our own: the email client."), "{}", rows[0].text);
+        assert!(rows.iter().all(|r| !r.builtin));
+        assert!(builtin_rows().iter().all(|r| r.builtin) && builtin_rows().iter().any(|r| r.module == "fastify"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn entries_in_an_inline_array_are_listed_first_and_can_be_removed_or_replaced() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let inline = "sink = [{ module = \"mailer\", function = \"send\", payload = 0 }, { module = \"sms\", function = \"text\", payload = 0 }]\n\n[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n";
+        std::fs::write(dir.join(CATALOG), inline).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let brief: Vec<(&str, usize, &str, bool)> =
+            rows.iter().map(|r| (r.kind.as_str(), r.index, r.module.as_str(), r.teach.is_some())).collect();
+        assert_eq!(brief, [("sink", 0, "mailer", true), ("sink", 1, "sms", true), ("ignore", 0, "clsx", true)]);
+        remove_catalog_entry(&dir, "sink", 0, &rows[0].text).unwrap();
+        let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        let catalog = Catalog::parse(&text).unwrap();
+        assert!(!text.contains("mailer") && text.contains("sms") && catalog.ignored("clsx", "default"), "{text}");
+        let rows = catalog_rows(&dir).unwrap();
+        let good = "[[exchange]]\nmodule = \"sms\"\nfunction = \"text\"\nactor = \"Phone\"\n";
+        replace_catalog_entry(&dir, "sink", 0, &rows[0].text, good).unwrap();
+        let kinds: Vec<String> = catalog_rows(&dir).unwrap().into_iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, ["ignore", "exchange"]);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_entry_replaced_by_a_kind_written_inline_joins_that_kind() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let inline = "exchange = [{ module = \"a\", function = \"b\", actor = \"A\" }]\n\n[[sink]]\nmodule = \"sms\"\nfunction = \"text\"\npayload = 0\n";
+        std::fs::write(dir.join(CATALOG), inline).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let good = "[[exchange]]\nmodule = \"sms\"\nfunction = \"text\"\nactor = \"Phone\"\n";
+        replace_catalog_entry(&dir, "sink", 0, &rows[1].text, good).unwrap();
+        let brief: Vec<(String, String)> = catalog_rows(&dir).unwrap().into_iter().map(|r| (r.kind, r.module)).collect();
+        assert_eq!(brief, [("exchange".to_owned(), "a".to_owned()), ("exchange".to_owned(), "sms".to_owned())]);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_entry_is_removed_with_its_comment_and_the_rest_kept_as_written() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let clsx = &rows[1].text;
+        // The file changed since it was listed: nothing is removed.
+        let wrong = clsx.replace("default", "other");
+        remove_catalog_entry(&dir, "ignore", 0, &wrong).unwrap_err();
+        remove_catalog_entry(&dir, "ignore", 0, clsx).unwrap();
+        let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        assert!(!text.contains("clsx") && !text.contains("Taught at a.ts:3"), "{text}");
+        assert!(text.contains("# Our own: the email client.\n[[sink]]"), "{text}");
+        assert!(text.contains("[[handler]]"), "{text}");
+        assert!(!Project::open(&dir).unwrap().catalog.ignored("clsx", "default"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_entry_without_a_module_or_function_is_removed_by_its_text() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), "[[mutator]]\nmethods = [\"draw\"]\n").unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        assert_eq!((rows[0].module.as_str(), rows[0].function.as_str()), ("", ""));
+        remove_catalog_entry(&dir, "mutator", 0, &rows[0].text).unwrap();
+        assert!(catalog_rows(&dir).unwrap().is_empty());
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_catalog_that_does_not_read_as_one_is_not_listed() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        for bad in ["version = 2\n", "[[sink]]\nmodule = \"mailer\"\nfunction = \"send\"\n"] {
+            std::fs::write(dir.join(CATALOG), bad).unwrap();
+            assert!(catalog_rows(&dir).is_err(), "{bad}");
+        }
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_entry_written_ahead_of_the_one_listed_is_not_removed_in_its_place() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), "[[mutator]]\nmethods = [\"draw\"]\n\n[[mutator]]\nmethods = [\"fill\"]\n").unwrap();
+        let listed = catalog_rows(&dir).unwrap();
+        let ahead = "[[mutator]]\nmethods = [\"stroke\"]\n\n[[mutator]]\nmethods = [\"draw\"]\n\n[[mutator]]\nmethods = [\"fill\"]\n";
+        std::fs::write(dir.join(CATALOG), ahead).unwrap();
+        remove_catalog_entry(&dir, "mutator", 0, &listed[0].text).unwrap_err();
+        replace_catalog_entry(&dir, "mutator", 0, &listed[0].text, "[[ignore]]\nmodule = \"a\"\nfunction = \"b\"\n").unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CATALOG)).unwrap(), ahead);
+        remove_catalog_entry(&dir, "mutator", 1, &listed[0].text).unwrap();
+        assert!(!std::fs::read_to_string(dir.join(CATALOG)).unwrap().contains("draw"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_edit_replaces_the_entry_in_one_write_or_not_at_all() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        std::fs::write(dir.join(CATALOG), OURS).unwrap();
+        let listed = catalog_rows(&dir).unwrap();
+        let mailer = &listed[0].text;
+        let bad = "[[sink]]\nmodule = \"mailer\"\n";
+        replace_catalog_entry(&dir, "sink", 0, mailer, bad).unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CATALOG)).unwrap(), OURS);
+        let good = "# Taught at a.ts:9\n[[exchange]]\nmodule = \"mailer\"\nfunction = \"send\"\nactor = \"Mail\"\n";
+        replace_catalog_entry(&dir, "sink", 0, mailer, good).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["ignore", "handler", "exchange"]);
+        let text = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        assert!(!text.contains("Our own") && text.contains("# Taught at a.ts:9\n[[exchange]]"), "{text}");
         drop(std::fs::remove_dir_all(dir));
     }
 

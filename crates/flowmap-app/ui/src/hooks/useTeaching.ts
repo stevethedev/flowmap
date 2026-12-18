@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { sinceOf, type Since } from "../model/since";
-import type { Key, Preview, UnknownCall, View } from "../types";
+import type { CatalogRow, Key, Preview, UnknownCall, View } from "../types";
 
 /** What teaching needs from the backend. */
 export interface TeachApi {
@@ -8,6 +8,8 @@ export interface TeachApi {
   readonly previewEntry: (toml: string, site: string, origin: Key, open: readonly string[]) => Promise<Preview>;
   /** Whether the re-run it starts stored a fresh analysis, whose update redraws the diagram. */
   readonly saveEntry: (toml: string, site: string) => Promise<boolean>;
+  /** As `saveEntry`, for an entry put in place of one the project has, if it still reads as `expect` (its row's text). */
+  readonly replaceEntry: (kind: string, index: number, expect: string, toml: string, site: string) => Promise<boolean>;
 }
 
 export interface Teaching {
@@ -15,8 +17,12 @@ export interface Teaching {
   readonly unknown: readonly UnknownCall[] | null;
   /** The call being taught, if one is. */
   readonly teaching: UnknownCall | null;
-  readonly start: (call: UnknownCall) => void;
+  /** The catalog entry being edited, when Teach was opened from the catalog rather than a call. */
+  readonly editing: CatalogRow | null;
+  readonly start: (call: UnknownCall, editing?: CatalogRow) => void;
   readonly stop: () => Promise<void>;
+  /** Lets go of the call and its preview without redrawing: the diagram under it is going away. */
+  readonly reset: () => void;
   /** Whether the canvas shows a preview rather than the analysis. */
   readonly previewing: boolean;
   /** The preview's marks against the diagram without the entry. */
@@ -80,10 +86,11 @@ export function useTeaching(
 ): Teaching {
   const [unknown, setUnknown] = useState<readonly UnknownCall[] | null>(null);
   const [teaching, setTeaching] = useState<UnknownCall | null>(null);
+  const [editing, setEditing] = useState<CatalogRow | null>(null);
   const [shown, setShown] = useState<{ since: Since; before: { view: View; open: readonly string[] } } | null>(null);
   const previewing = shown !== null;
-  const latest = useRef({ view, open, shown, teaching });
-  latest.current = { view, open, shown, teaching };
+  const latest = useRef({ view, open, shown, teaching, editing });
+  latest.current = { view, open, shown, teaching, editing };
   // Bumped whenever what a pending preview was asked for is let go: one that lands after shows nothing.
   const request = useRef(0);
   // A preview being drawn, and the diagram it covers: Back pressed meanwhile puts that back once it is drawn.
@@ -97,6 +104,7 @@ export function useTeaching(
     request.current += 1;
     drawing.current = null;
     setTeaching(null);
+    setEditing(null);
     setShown(null);
   }, []);
   const forget = useCallback((): void => {
@@ -123,6 +131,9 @@ export function useTeaching(
       (u) => {
         if (!live) return;
         setUnknown(u);
+        // An entry being edited stands for its own call, never one this list holds: it stays, and Save's
+        // check against the file catches an entry that changed meanwhile.
+        if (latest.current.editing) return;
         // The call taught, as this analysis has it: its reach is counted again, and a call whose
         // arguments moved or that went away is let go, since a draft's argument index would point elsewhere.
         const t = latest.current.teaching;
@@ -197,7 +208,9 @@ export function useTeaching(
       if (!teaching) return "Pick a call to teach first.";
       const mine = session.current;
       try {
-        const redrawn = await api.saveEntry(toml, teaching.site);
+        const redrawn = editing
+          ? await api.replaceEntry(editing.kind, editing.index, editing.text, toml, teaching.site)
+          : await api.saveEntry(toml, teaching.site);
         if (mine !== session.current) return { current: false };
         const s = latest.current.shown;
         forget();
@@ -207,7 +220,7 @@ export function useTeaching(
         return String(e);
       }
     },
-    [api, teaching, forget, show],
+    [api, teaching, editing, forget, show],
   );
 
   const drop = useCallback((): void => {
@@ -218,15 +231,17 @@ export function useTeaching(
     setShown(null);
   }, []);
 
-  const start = useCallback((call: UnknownCall): void => {
+  const start = useCallback((call: UnknownCall, row?: CatalogRow): void => {
     request.current += 1;
     session.current += 1;
     setTeaching(call);
+    setEditing(row ?? null);
   }, []);
   const stop = useCallback(async (): Promise<void> => {
     request.current += 1;
     session.current += 1;
     setTeaching(null);
+    setEditing(null);
     await back();
   }, [back]);
 
@@ -236,5 +251,5 @@ export function useTeaching(
     if (!visible && taught) void stop();
   }, [visible, taught, stop]);
 
-  return { unknown, teaching, start, stop, previewing, since: shown?.since ?? null, preview, back, drop, save };
+  return { unknown, teaching, editing, start, stop, reset: forget, previewing, since: shown?.since ?? null, preview, back, drop, save };
 }

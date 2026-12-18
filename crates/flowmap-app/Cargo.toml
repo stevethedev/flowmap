@@ -17,6 +17,8 @@ serde_json.workspace = true
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2.9"
 toml = "1"
+# Edits a table of `.flowmap/catalog.toml` and keeps the rest as written (design: Teaching Flowmap).
+toml_edit = "0.25"
 notify = "8"
 ignore = "0.4"
 rusqlite = { version = "0.43", features = ["bundled"] }

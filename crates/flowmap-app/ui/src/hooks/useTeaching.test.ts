@@ -2,7 +2,7 @@
 import { act, renderHook, waitFor, type RenderHookResult } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { box, comparison, view } from "../model/test-data";
-import type { Preview, UnknownCall, View } from "../types";
+import type { CatalogRow, Preview, UnknownCall, View } from "../types";
 import { useTeaching, type TeachApi, type Teaching } from "./useTeaching";
 
 const call: UnknownCall = {
@@ -23,11 +23,30 @@ const preview: Preview = {
   gaps_after: 0,
 };
 
+const row: CatalogRow = {
+  kind: "ignore",
+  index: 2,
+  module: "clsx",
+  function: "default",
+  teach: { kind: "ignore", module: "clsx", function: "default" },
+  text: '[[ignore]]\nmodule = "clsx"\nfunction = "default"',
+  builtin: false,
+};
+// An entry opened from the Catalog panel: its call is the entry's own, never one the analysis lists.
+const edited: UnknownCall = {
+  site: "a.ts:3",
+  box_id: "",
+  keys: [{ module: "clsx", function: "default" }],
+  callee: "clsx default",
+  args: [],
+};
+
 function api(over: Partial<TeachApi> = {}): TeachApi {
   return {
     unknownCalls: vi.fn(() => Promise.resolve([call])),
     previewEntry: vi.fn(() => Promise.resolve(preview)),
     saveEntry: vi.fn(() => Promise.resolve(true)),
+    replaceEntry: vi.fn(() => Promise.resolve(true)),
     ...over,
   };
 }
@@ -192,6 +211,43 @@ describe("useTeaching", () => {
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBe(call);
     expect(show).not.toHaveBeenCalled();
+  });
+
+  it("resets without redrawing the diagram the preview was over", async () => {
+    let resolve: (p: Preview) => void = () => {};
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    vi.mocked(a.previewEntry).mockImplementationOnce(
+      () =>
+        new Promise<Preview>((r) => {
+          resolve = r;
+        }),
+    );
+    let pending: Promise<Preview | string | null> = Promise.resolve("");
+    act(() => {
+      pending = hook.result.current.preview("[[ignore]]");
+    });
+    show.mockClear();
+    act(() => {
+      hook.result.current.reset();
+    });
+    let landed: Preview | string | null = "";
+    await act(async () => {
+      resolve(preview);
+      landed = await pending;
+    });
+    // Let go before it landed: no preview and no error.
+    expect(landed).toBeNull();
+    expect(show).not.toHaveBeenCalled();
+    expect(hook.result.current.teaching).toBeNull();
+    expect(hook.result.current.editing).toBeNull();
+    expect(hook.result.current.previewing).toBe(false);
   });
 
   it("lets go of the call and the preview when the analysis goes away", async () => {
@@ -617,5 +673,56 @@ describe("useTeaching", () => {
       expect(await hook.result.current.preview("")).toBe("Error: write exactly one entry, not 0");
       expect(await hook.result.current.save("")).toBe("Error: catalog.toml: bad");
     });
+  });
+
+  it("saves an edited entry in place of the one it started from", async () => {
+    const a = api();
+    const { hook } = setup(a);
+    act(() => {
+      hook.result.current.start({ ...call, site: "a.ts:3" }, row);
+    });
+    expect(hook.result.current.editing).toBe(row);
+    await act(async () => {
+      await hook.result.current.save("[[fluent]]");
+    });
+    expect(a.saveEntry).not.toHaveBeenCalled();
+    expect(a.replaceEntry).toHaveBeenCalledWith("ignore", 2, row.text, "[[fluent]]", "a.ts:3");
+    expect(hook.result.current.editing).toBeNull();
+    expect(hook.result.current.teaching).toBeNull();
+  });
+
+  it("keeps an entry being edited when an update reads calls its own call is not among", async () => {
+    const a = api();
+    const { hook } = setup(a);
+    await waitFor(() => {
+      expect(a.unknownCalls).toHaveBeenCalledTimes(1);
+    });
+    act(() => {
+      hook.result.current.start(edited, row);
+    });
+    vi.mocked(a.unknownCalls).mockResolvedValue([]);
+    hook.rerender({ v: view({ boxes: [box("f")] }), scope: "case-a" });
+    await waitFor(() => {
+      expect(a.unknownCalls).toHaveBeenCalledTimes(2);
+    });
+    await act(() => Promise.resolve());
+    expect(hook.result.current.teaching).toBe(edited);
+    expect(hook.result.current.editing).toBe(row);
+  });
+
+  it("keeps an entry being edited when a read pending as Edit opened lands", async () => {
+    let land: (u: UnknownCall[]) => void = () => undefined;
+    const a = api({ unknownCalls: vi.fn(() => new Promise<UnknownCall[]>((r) => (land = r))) });
+    const { hook } = setup(a);
+    act(() => {
+      hook.result.current.start(edited, row);
+    });
+    await act(async () => {
+      land([call]);
+      await Promise.resolve();
+    });
+    expect(hook.result.current.unknown).toEqual([call]);
+    expect(hook.result.current.teaching).toBe(edited);
+    expect(hook.result.current.editing).toBe(row);
   });
 });

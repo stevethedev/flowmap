@@ -39,6 +39,7 @@ function renderBar(over: Partial<Props> = {}): void {
       canExport
       onExport={() => {}}
       onFindUseCases={() => {}}
+      onCatalog={() => {}}
       onOpenFolder={() => {}}
       {...over}
     />,
@@ -122,7 +123,8 @@ describe("TopBar's other controls", () => {
   it("opens a folder or finds use cases from the project's menu", async () => {
     const onOpenFolder = vi.fn<() => void>();
     const onFindUseCases = vi.fn<() => void>();
-    renderBar({ onOpenFolder, onFindUseCases });
+    const onCatalog = vi.fn<() => void>();
+    renderBar({ onOpenFolder, onFindUseCases, onCatalog });
     const projectMenu = screen.getByRole("button", { name: "Project: shop" });
     expect(projectMenu.getAttribute("aria-haspopup")).toBe("menu");
     expect(projectMenu.textContent).toBe("shop");
@@ -132,13 +134,16 @@ describe("TopBar's other controls", () => {
       within(menu)
         .getAllByRole("menuitem")
         .map((i) => i.textContent),
-    ).toEqual(["Open folder…", "Find use cases"]);
+    ).toEqual(["Open folder…", "Find use cases", "Catalog"]);
     await userEvent.keyboard("{ArrowDown}{Enter}");
     expect(onFindUseCases).toHaveBeenCalledOnce();
     expect(document.activeElement).toBe(projectMenu);
     await userEvent.click(projectMenu);
     await userEvent.click(screen.getByRole("menuitem", { name: "Open folder…" }));
     expect(onOpenFolder).toHaveBeenCalledOnce();
+    await userEvent.click(projectMenu);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Catalog" }));
+    expect(onCatalog).toHaveBeenCalledOnce();
   });
 
   it("offers Open folder as a button with no folder open, and no More menu with nothing in it", async () => {

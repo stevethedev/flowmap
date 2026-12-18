@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { EFFECTS, emptyForm, entryOf, previewLines, saveBlock, scopeLabel, type TeachForm } from "../../model/teach";
+import { EFFECTS, emptyForm, entryOf, previewLines, saveBlock, scopeLabel, sendsBack, type TeachForm } from "../../model/teach";
 import type { Key, Preview, Reach, Teach, UnknownCall } from "../../types";
 
 /**
@@ -9,6 +9,8 @@ import type { Key, Preview, Reach, Teach, UnknownCall } from "../../types";
  */
 export function TeachPanel({
   call,
+  initial,
+  editing = false,
   actors,
   previewing,
   toToml,
@@ -19,6 +21,10 @@ export function TeachPanel({
   onClose,
 }: {
   call: UnknownCall;
+  /** The choices to start from: an entry's own, when one is edited. */
+  initial?: TeachForm;
+  /** Editing an entry of the catalog: Save replaces it, and needs no preview. */
+  editing?: boolean;
   /** Actors the view names, offered as the one the call reaches. */
   actors: readonly string[];
   /** Whether a preview is on the canvas; one let go elsewhere (an update, another use case) is not. */
@@ -33,7 +39,7 @@ export function TeachPanel({
   onBack: () => void;
   onClose: () => void;
 }): React.JSX.Element {
-  const [form, setForm] = useState<TeachForm>(() => emptyForm(call));
+  const [form, setForm] = useState<TeachForm>(() => initial ?? emptyForm(call));
   // Not yet counted (undefined), or could not be (null).
   const [reaches, setReaches] = useState<readonly Reach[] | null | undefined>(undefined);
   // The TOML for an entry, kept with the entry it was made from.
@@ -50,6 +56,8 @@ export function TeachPanel({
   const toml = edited ?? ("entry" in made && generated?.entry === made.entry ? generated.text : "");
 
   useEffect(() => {
+    // An entry's own calls are no longer unknown, so they are not counted while editing it.
+    if (editing) return;
     let live = true;
     reach([...call.keys]).then(
       (r) => {
@@ -62,7 +70,7 @@ export function TeachPanel({
     return (): void => {
       live = false;
     };
-  }, [call, reach]);
+  }, [call, reach, editing]);
 
   useEffect(() => {
     if (!("entry" in made)) return;
@@ -117,13 +125,17 @@ export function TeachPanel({
   };
 
   const current = previewing && shown && shown.toml === toml ? shown.preview : null;
-  const blocked = saveBlock(current);
+  const blocked = editing ? null : saveBlock(current);
   const problem = edited === null && "problem" in made ? made.problem : null;
 
   return (
-    <aside className="teach" aria-label="Teach Flowmap a call">
-      <h2>Teach Flowmap a call</h2>
-      <p className="kind">Flowmap cannot see into this call. Say what it does; nothing is written until you save.</p>
+    <aside className="teach" aria-label={editing ? "Edit a catalog entry" : "Teach Flowmap a call"}>
+      <h2>{editing ? "Edit a catalog entry" : "Teach Flowmap a call"}</h2>
+      <p className="kind">
+        {editing
+          ? "Change what the entry says; it is replaced when you save."
+          : "Flowmap cannot see into this call. Say what it does; nothing is written until you save."}
+      </p>
       <p>
         <button className="act ghost" onClick={onClose}>
           Back to the inspector
@@ -171,7 +183,20 @@ export function TeachPanel({
         ))}
       </fieldset>
 
-      {choice?.actor && (
+      {choice?.id === "sends" && (
+        <label className="choice">
+          <input
+            type="checkbox"
+            checked={form.ownActor === true}
+            onChange={(e) => {
+              update({ ownActor: e.target.checked });
+            }}
+          />
+          Back to whoever started the use case
+        </label>
+      )}
+
+      {choice?.actor && !sendsBack(form) && (
         <p>
           <label htmlFor="teach-actor">Who it reaches</label>
           <input
@@ -205,11 +230,11 @@ export function TeachPanel({
                 update({ key: k });
               }}
             />
-            {scopeLabel(k, reaches?.[i] ?? null)}
+            {scopeLabel(k, editing ? null : (reaches?.[i] ?? null))}
           </label>
         ))}
-        {reaches === undefined && <small className="kind">Counting calls across use cases…</small>}
-        {reaches === null && <small className="kind">Calls in other use cases could not be counted.</small>}
+        {!editing && reaches === undefined && <small className="kind">Counting calls across use cases…</small>}
+        {!editing && reaches === null && <small className="kind">Calls in other use cases could not be counted.</small>}
       </fieldset>
 
       {problem && <p className="kind">{problem}</p>}
@@ -266,15 +291,18 @@ export function TeachPanel({
       )}
 
       <p className="teach-actions">
-        <button className="act" disabled={working || toml.trim() === ""} onClick={() => void preview()}>
-          Preview
-        </button>
-        {current && (
-          <button className="act" disabled={working || blocked !== null} onClick={() => void save()}>
-            Save to catalog
+        {/* While editing, the project's catalog (the entry being edited in it) would win in a preview. */}
+        {!editing && (
+          <button className="act" disabled={working || toml.trim() === ""} onClick={() => void preview()}>
+            Preview
           </button>
         )}
-        {(current || pending === "preview") && (
+        {(current !== null || editing) && (
+          <button className="act" disabled={working || blocked !== null || toml.trim() === ""} onClick={() => void save()}>
+            {editing ? "Save changes" : "Save to catalog"}
+          </button>
+        )}
+        {(current !== null || pending === "preview") && (
           <button
             className="act ghost"
             onClick={() => {

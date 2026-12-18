@@ -296,6 +296,9 @@ pub fn analyze_many(
         let mut broken = Vec::new();
         let programs = workspace::parse(&sources, &allocs, &mut broken);
         let ws = workspace::Workspace::index(&sources, &programs, catalog);
+        // Each model says which files did not parse, as a single run's does: a diagram made
+        // without them is not trusted. No stage times: the parse is shared.
+        let diagnostics = diagnose(&ws, broken, Vec::new());
         let mut out = Vec::new();
         for job in share {
             let models = if let [(_, (entry, _))] = job.as_slice() {
@@ -309,6 +312,7 @@ pub fn analyze_many(
                     *i,
                     m.map(|mut m| {
                         m.rename(names);
+                        m.diagnostics = diagnostics.clone();
                         m
                     }),
                 ));

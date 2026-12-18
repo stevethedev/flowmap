@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Key, Preview, UnknownCall } from "../types";
-import { EFFECTS, actorsOf, emptyForm, entryOf, previewLines, saveBlock, scopeLabel } from "./teach";
+import { EFFECTS, actorsOf, emptyForm, entryOf, holderOf, previewLines, saveBlock, scopeLabel, unknownOf } from "./teach";
 import { box, comparison, view } from "./test-data";
 
 const openai: Key = { module: "openai", function: "OpenAI.responses.create" };
@@ -126,5 +126,29 @@ describe("actorsOf", () => {
       boxes: [box("actor:Queue", { kind: "actor", label: "Queue" }), box("actor:Database", { kind: "actor", label: "Database" }), box("f")],
     });
     expect(actorsOf(v)).toEqual(["Database", "Queue"]);
+  });
+});
+
+describe("holderOf", () => {
+  it("is the deepest box on screen that holds a box of the code", () => {
+    const shown = new Set([".", "a/", "a/b/c.ts", "actor:User"]);
+    expect(holderOf("a/b/c.ts#f", shown)).toBe("a/b/c.ts");
+    expect(holderOf("a/x.ts#g", new Set([".", "a/"]))).toBe("a/");
+    expect(holderOf("store:c.ts#S.x", new Set(["."]))).toBe(".");
+    expect(holderOf("a/b/c.ts#f", new Set(["a/b/c.ts#f", "a/b/c.ts"]))).toBe("a/b/c.ts#f");
+    expect(holderOf("z.ts#f", new Set(["actor:User"]))).toBeNull();
+  });
+});
+
+describe("unknownOf", () => {
+  it("counts the calls Flowmap cannot see into by the box on screen that makes them", () => {
+    const v = view({ boxes: [box("."), box("a/b/c.ts"), box("d.ts#g")] });
+    const at = (box_id: string, site: string): UnknownCall => ({ ...call, box_id, site });
+    const m = unknownOf([at("a/b/c.ts#f", "c.ts:1"), at("a/b/c.ts#h", "c.ts:9"), at("d.ts#g", "d.ts:2")], v);
+    expect([...m]).toEqual([
+      ["a/b/c.ts", 2],
+      ["d.ts#g", 1],
+    ]);
+    expect(unknownOf(null, v).size).toBe(0);
   });
 });

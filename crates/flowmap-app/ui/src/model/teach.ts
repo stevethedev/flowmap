@@ -27,14 +27,23 @@ export const EFFECTS: readonly EffectChoice[] = [
 export interface TeachForm {
   readonly effect: Effect | null;
   readonly actor: string;
+  /** A sink that sends back to the use case's own actor (the one that started it), so it names none. */
+  readonly ownActor?: boolean;
   /** The argument it sends, by index into the call's arguments. */
   readonly arg: number | null;
   /** Where the entry applies: one of the call's keys. */
   readonly key: Key;
+  /** A sink's fields the form does not ask for, kept as the entry had them when it is edited. */
+  readonly targetArg?: number | null;
 }
 
 export function emptyForm(call: UnknownCall): TeachForm {
   return { effect: null, actor: "", arg: null, key: call.keys[0] ?? { module: "", function: "" } };
+}
+
+/** Whether the form is a sink sending back to the use case's own actor, so it names none. */
+export function sendsBack(form: TeachForm): boolean {
+  return form.effect === "sends" && form.ownActor === true;
 }
 
 /** One word, as the trace holds actors: letters, digits and `_`. */
@@ -45,12 +54,22 @@ export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | 
   const choice = EFFECTS.find((e) => e.id === form.effect);
   if (!choice) return { problem: "Pick what the call does." };
   const actor = form.actor.trim();
-  if (choice.actor && !ONE_WORD.test(actor)) return { problem: "Name who it reaches, in one word: OpenAI, Database." };
+  const ownActor = sendsBack(form);
+  if (choice.actor && !ownActor && !ONE_WORD.test(actor)) return { problem: "Name who it reaches, in one word: OpenAI, Database." };
   const { module, function: fn } = form.key;
   switch (choice.id) {
     case "sends":
       if (form.arg === null || form.arg < 0 || form.arg >= call.args.length) return { problem: "Click the argument it sends." };
-      return { entry: { kind: "sink", module, function: fn, payload: form.arg, actor, target_arg: null } };
+      return {
+        entry: {
+          kind: "sink",
+          module,
+          function: fn,
+          payload: form.arg,
+          actor: ownActor ? null : actor,
+          target_arg: form.targetArg ?? null,
+        },
+      };
     case "asks":
     case "store":
       return { entry: { kind: "exchange", module, function: fn, actor } };
@@ -114,4 +133,39 @@ export function saveBlock(p: Preview | null): string | null {
 /** The actors the view names, to offer as the one a call reaches. */
 export function actorsOf(v: View | null): string[] {
   return [...new Set((v?.boxes ?? []).filter((b) => b.kind === "actor").map((b) => b.label))].sort();
+}
+
+/** The boxes that hold a box of the code, deepest first, as its id names them (the core's `view::chain`). */
+function holders(id: string): string[] {
+  if (id.startsWith("actor:")) return [id];
+  const path = id.startsWith("store:") ? id.slice("store:".length) : id;
+  const hash = path.indexOf("#");
+  const file = hash < 0 ? path : path.slice(0, hash);
+  const folderOnly = file.endsWith("/");
+  const dirs = file.replace(/\/+$/, "").split("/");
+  const out = ["."];
+  let folder = "";
+  for (const d of dirs.slice(0, folderOnly ? dirs.length : dirs.length - 1)) {
+    folder += `${d}/`;
+    out.push(folder);
+  }
+  if (!folderOnly && file !== "") out.push(file);
+  if (hash >= 0) out.push(id);
+  return out.reverse();
+}
+
+/** The deepest box on screen that holds `id`, or null when none does. */
+export function holderOf(id: string, shown: ReadonlySet<string>): string | null {
+  return holders(id).find((h) => shown.has(h)) ?? null;
+}
+
+/** How many calls Flowmap cannot see into each box on screen makes, itself or inside. */
+export function unknownOf(calls: readonly UnknownCall[] | null, v: View | null): Map<string, number> {
+  const shown = new Set((v?.boxes ?? []).map((b) => b.id));
+  const out = new Map<string, number>();
+  for (const c of calls ?? []) {
+    const h = holderOf(c.box_id, shown);
+    if (h !== null) out.set(h, (out.get(h) ?? 0) + 1);
+  }
+  return out;
 }

@@ -340,3 +340,37 @@ aside p {
   gap: 8px;
   margin-top: 12px;
 }
+
+/* The catalog (design: Teaching Flowmap): stale entries keep a red rule, as stale diagrams do. */
+.catalog .filters {
+  border: none;
+  margin: 8px 0;
+  padding: 0;
+  display: flex;
+  gap: 12px;
+}
+.catalog .filters legend {
+  font-size: var(--t-sm);
+  color: var(--mute);
+  float: left;
+  margin-right: 4px;
+}
+.catalog h4 {
+  margin: 12px 0 4px;
+  font: var(--t-sm) var(--mono);
+  color: var(--mute);
+}
+.catalog li.stale {
+  border-left: 3px solid var(--red);
+  padding-left: 6px;
+}
+.catalog details summary small {
+  color: var(--mute);
+}
+.from-catalog {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  font: var(--t-sm) var(--mono);
+  overflow-wrap: anywhere;
+}

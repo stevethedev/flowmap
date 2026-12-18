@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { comparison, view } from "../../model/test-data";
 import type { Key, Preview, Reach, Teach, UnknownCall } from "../../types";
+import { formOf } from "../../model/catalog";
 import { TeachPanel } from "./TeachPanel";
 
 afterEach(cleanup);
@@ -216,5 +217,85 @@ describe("TeachPanel", () => {
     await userEvent.click(screen.getByRole("radio", { name: "Nothing that matters" }));
     await userEvent.click(screen.getByRole("button", { name: "Preview" }));
     expect((await screen.findByRole("alert")).textContent).toBe("write exactly one entry, not 0");
+  });
+
+  it("edits an entry: its choices filled in, and saved without a preview", async () => {
+    const onSave = vi.fn(() => Promise.resolve(null));
+    const teach: Teach = { kind: "exchange", module: "openai", function: "OpenAI.*.*", actor: "OpenAI" };
+    render(
+      <TeachPanel
+        call={{ ...call, keys: [{ module: "openai", function: "OpenAI.*.*" }] }}
+        initial={formOf(teach)}
+        editing
+        actors={[]}
+        previewing={false}
+        toToml={(e: Teach) => Promise.resolve(`[[${e.kind}]]\nfunction = "${e.function}"\n`)}
+        reach={() => Promise.resolve([])}
+        onPreview={() => Promise.resolve(preview())}
+        onSave={onSave}
+        onBack={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "Edit a catalog entry" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Asks someone and gets an answer" })).toHaveProperty("checked", true);
+    expect(screen.getByLabelText("Who it reaches")).toHaveProperty("value", "OpenAI");
+    await userEvent.click(await screen.findByRole("button", { name: "Save changes" }));
+    expect(onSave).toHaveBeenCalledWith('[[exchange]]\nfunction = "OpenAI.*.*"\n');
+    // The project's catalog, the entry being edited in it, would win in a preview: none is offered.
+    expect(screen.queryByRole("button", { name: "Preview" })).toBeNull();
+  });
+
+  it("counts no calls while editing: an entry's own calls are no longer unknown", async () => {
+    const reach = vi.fn((keys: Key[]) => Promise.resolve(keys.map((): Reach => ({ calls: 0, files: 0, use_cases: 0 }))));
+    const teach: Teach = { kind: "exchange", module: "openai", function: "OpenAI.*.*", actor: "OpenAI" };
+    render(
+      <TeachPanel
+        call={{ ...call, keys: [{ module: "openai", function: "OpenAI.*.*" }] }}
+        initial={formOf(teach)}
+        editing
+        actors={[]}
+        previewing={false}
+        toToml={(e: Teach) => Promise.resolve(`[[${e.kind}]]\nfunction = "${e.function}"\n`)}
+        reach={reach}
+        onPreview={() => Promise.resolve(preview())}
+        onSave={() => Promise.resolve(null)}
+        onBack={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByRole("button", { name: "Save changes" });
+    expect(reach).not.toHaveBeenCalled();
+    expect(screen.getByText("Every OpenAI.*.*")).toBeTruthy();
+    expect(screen.queryByText(/0 calls/)).toBeNull();
+    expect(screen.queryByText(/Counting calls|could not be counted/)).toBeNull();
+  });
+
+  it("lets a sink send back to the use case's own actor, naming none", async () => {
+    const toToml = vi.fn((e: Teach) => Promise.resolve(`[[${e.kind}]]\n`));
+    const teach: Teach = { kind: "sink", module: "fastify", function: "FastifyReply.send", payload: 0, actor: null, target_arg: null };
+    render(
+      <TeachPanel
+        call={{ ...call, keys: [{ module: "fastify", function: "FastifyReply.send" }] }}
+        initial={formOf(teach)}
+        editing
+        actors={[]}
+        previewing={false}
+        toToml={toToml}
+        reach={() => Promise.resolve([])}
+        onPreview={() => Promise.resolve(preview())}
+        onSave={() => Promise.resolve(null)}
+        onBack={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    const own = screen.getByRole("checkbox", { name: "Back to whoever started the use case" });
+    expect(own).toHaveProperty("checked", true);
+    expect(screen.queryByLabelText("Who it reaches")).toBeNull();
+    await screen.findByRole("button", { name: "Save changes" });
+    expect(toToml).toHaveBeenLastCalledWith(teach);
+    await userEvent.click(own);
+    expect(screen.getByLabelText("Who it reaches")).toBeTruthy();
+    expect(screen.getByText("Name who it reaches, in one word: OpenAI, Database.")).toBeTruthy();
   });
 });

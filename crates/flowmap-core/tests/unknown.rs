@@ -69,6 +69,35 @@ fn a_dismissed_call_is_listed_without_its_entry() {
     assert!(keys.contains(&key("slugify-lite", "slugify")), "{keys:?}");
 }
 
+#[test]
+fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+    let entry = Entry::load(&dir.join("use-case.json")).unwrap();
+    let mut opts = Options::new(Tier::One, Level::Function);
+    let taught = Catalog::parse(
+        "[[exchange]]\nmodule = \"openai\"\nfunction = \"OpenAI.*.*\"\nactor = \"OpenAI\"\n\n\
+         [[ignore]]\nmodule = \"slugify-lite\"\nfunction = \"slugify\"\n\n\
+         [[fluent]]\nmodule = \"nothing-calls-this\"\nfunction = \"A.b\"\n\n\
+         [[fluent]]\nmodule = \"rest-api\"\nfunction = \"get\"\n\n\
+         [[sink]]\nmodule = \"sql-tag\"\nfunction = \"sql\"\npayload = 0\nactor = \"Database\"\n",
+    )
+    .unwrap();
+    opts.catalog = Catalog::builtin().with(taught);
+    let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let rows: Vec<String> =
+        model.catalog_hits().iter().map(|h| format!("{} {} {} | {} | {}", h.kind, h.module, h.function, h.site, h.box_id)).collect();
+    assert_eq!(
+        rows,
+        [
+            "exchange openai OpenAI.*.* | stage.ts:25 | stage.ts#SummaryStage.handle",
+            "ignore slugify-lite slugify | stage.ts:28 | stage.ts#SummaryStage.handle",
+            "fluent rest-api get | stage.ts:30 | stage.ts#SummaryStage.handle",
+            "sink sql-tag sql | stage.ts:31 | stage.ts#SummaryStage.handle",
+        ],
+        "{rows:#?}"
+    );
+}
+
 /// The unknown calls of `run` in `src/main.ts` of a project made of `files`, at Tier 1 with the
 /// built-in catalog.
 fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
@@ -82,6 +111,19 @@ fn unknown_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String
 
 /// The unknown calls, and the actors asked (`actor function`), of `run` in `main.ts`.
 fn walk_with(name: &str, files: &[(&str, &str)], catalog: &str) -> (Vec<String>, Vec<String>) {
+    let model = model_with(name, files, catalog);
+    let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
+    let asked =
+        model.touches().iter().filter(|t| !t.from_actor).map(|t| format!("{} {}", t.actor, t.function.as_deref().unwrap_or(""))).collect();
+    (rows, asked)
+}
+
+/// The catalog entries the same run applies, as `kind module function | site`.
+fn hits_with(name: &str, files: &[(&str, &str)], catalog: &str) -> Vec<String> {
+    model_with(name, files, catalog).catalog_hits().iter().map(|h| format!("{} {} {} | {}", h.kind, h.module, h.function, h.site)).collect()
+}
+
+fn model_with(name: &str, files: &[(&str, &str)], catalog: &str) -> flowmap_core::flow::Model {
     let root = std::env::temp_dir().join(format!("flowmap-unknown-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     for (path, text) in files {
@@ -94,11 +136,8 @@ fn walk_with(name: &str, files: &[(&str, &str)], catalog: &str) -> (Vec<String>,
     let entry = Entry::load(&entry_file).unwrap();
     let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
     let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
-    let rows = model.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{} {}", k.module, k.function)).collect();
-    let asked =
-        model.touches().iter().filter(|t| !t.from_actor).map(|t| format!("{} {}", t.actor, t.function.as_deref().unwrap_or(""))).collect();
     drop(std::fs::remove_dir_all(&root));
-    (rows, asked)
+    model
 }
 
 #[test]
@@ -153,6 +192,29 @@ fn a_tag_a_callback_entry_covers_runs_its_functions_and_is_not_listed() {
 }
 
 #[test]
+fn a_tag_a_fluent_entry_covers_is_recorded_by_the_entry_s_own_key() {
+    let hits = hits_with(
+        "fluent-tag-hit",
+        &[("src/main.ts", "import { db } from \"db-sdk\";\n\nexport function run(id: string) {\n  return db.sql`SELECT ${id}`;\n}\n")],
+        "[[fluent]]\nmodule = \"db-sdk\"\nfunction = \"db.*\"\n",
+    );
+    assert_eq!(hits, ["fluent db-sdk db.* | main.ts:4"]);
+}
+
+#[test]
+fn a_tag_a_callback_entry_covers_is_recorded() {
+    let hits = hits_with(
+        "callback-tag-hit",
+        &[(
+            "src/main.ts",
+            "import styled from \"styled-lite\";\n\nexport function run() {\n  return styled.div`color: ${(p: { c: string }) => p.c}`;\n}\n",
+        )],
+        "[[callback]]\nmodule = \"styled-lite\"\nfunction = \"div\"\n",
+    );
+    assert_eq!(hits, ["callback styled-lite div | main.ts:4"]);
+}
+
+#[test]
 fn a_method_an_exchange_entry_covers_by_type_asks_its_actor() {
     // The receiver is a value made by `new`, so the call has no boundary name, only a type (Rule 6.12).
     let (rows, asked) = walk_with(
@@ -179,6 +241,28 @@ fn a_method_a_callback_entry_covers_by_type_runs_its_function_and_is_not_listed(
         "[[callback]]\nmodule = \"pool-sdk\"\nfunction = \"Pool.run\"\n",
     );
     assert_eq!(rows, ["lodash-es kebabCase"]);
+}
+
+#[test]
+fn entries_that_cover_a_call_by_its_receivers_type_are_recorded() {
+    let exchange = hits_with(
+        "typed-exchange-hit",
+        &[(
+            "src/main.ts",
+            "import { Store } from \"store-sdk\";\n\nexport async function run(p: string) {\n  return new Store().get(p);\n}\n",
+        )],
+        "[[exchange]]\nmodule = \"store-sdk\"\nfunction = \"Store.*\"\nactor = \"Store\"\n",
+    );
+    assert_eq!(exchange, ["exchange store-sdk Store.* | main.ts:4"]);
+    let callback = hits_with(
+        "typed-callback-hit",
+        &[(
+            "src/main.ts",
+            "import { Pool } from \"pool-sdk\";\n\nexport function run(s: string) {\n  return new Pool().run(() => s);\n}\n",
+        )],
+        "[[callback]]\nmodule = \"pool-sdk\"\nfunction = \"Pool.run\"\n",
+    );
+    assert_eq!(callback, ["callback pool-sdk Pool.run | main.ts:4"]);
 }
 
 #[test]
