@@ -783,6 +783,11 @@ function Workspace(): React.JSX.Element {
     },
     [readCatalog, say, inSystem, redrawSystem],
   );
+  // After a use case is added, renamed or removed: a system view switched to meanwhile may have
+  // been made from the cases before the edit.
+  const redrawIfSystem = useCallback((): void => {
+    if (shown.current.useCase === SYSTEM_CASE) void redrawSystem();
+  }, [redrawSystem]);
   const shownStart = draftFor(starting, useCase);
   // A try on its way owns the canvas before it is drawn (`tried` is set only then): a start
   // would draft from the saved use case's analysis under the try's diagram.
@@ -819,8 +824,7 @@ function Workspace(): React.JSX.Element {
         const r = await backend.startUseCase(from, expect, title, actor);
         if (opens.current !== p0) return null;
         setProject(r.opened);
-        // Switched to the system view meanwhile: it may have been made from the cases before this edit.
-        if (shown.current.useCase === SYSTEM_CASE) void redrawSystem();
+        redrawIfSystem();
         say(`Added ${title} to .flowmap/use-cases.toml`);
         if (runs.current !== n) return null;
         setStarting(null);
@@ -831,7 +835,7 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [runCase, say, trying.owns, redrawSystem],
+    [runCase, say, trying.owns, redrawIfSystem],
   );
   const renameCase = useCallback(
     async (title: string): Promise<string | null> => {
@@ -841,15 +845,14 @@ function Workspace(): React.JSX.Element {
         const p = await backend.renameUseCase(useCase, title);
         if (opens.current !== p0) return null;
         setProject(p);
-        // Switched to the system view meanwhile: it may have been made from the cases before this edit.
-        if (shown.current.useCase === SYSTEM_CASE) void redrawSystem();
+        redrawIfSystem();
         say(`Renamed to ${title}`);
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    [useCase, say, redrawSystem],
+    [useCase, say, redrawIfSystem],
   );
   const removeCase = useCallback(
     async (id: string): Promise<string | null> => {

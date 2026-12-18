@@ -36,3 +36,9 @@ export function RowHeld() {
   const handlers = { save: () => fetch('/held-save') }
   return <button onClick={handlers.save}>Save</button>
 }
+
+// The same, the object in parentheses: offered.
+export function RowParen() {
+  const handlers = ({ save: () => fetch('/paren-save') })
+  return <button onClick={handlers.save}>Save</button>
+}

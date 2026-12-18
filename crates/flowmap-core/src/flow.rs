@@ -775,36 +775,36 @@ fn first_handed_fn(listed: &[usize], written: &[Argument<'_>], vals: &[Val]) -> 
 /// A branch constants may skip (`if`, `switch` case, conditional), and where the functions the
 /// walk could make in it start (Rule 6.16).
 trait Branch {
-    fn visit(&self, v: &mut HoldsFn);
+    fn visit(&self, v: &mut FnStarts);
     fn fn_starts(&self) -> Vec<u32> {
-        let mut v = HoldsFn(Vec::new());
+        let mut v = FnStarts(Vec::new());
         self.visit(&mut v);
         v.0
     }
 }
 
 impl Branch for Statement<'_> {
-    fn visit(&self, v: &mut HoldsFn) {
+    fn visit(&self, v: &mut FnStarts) {
         v.visit_statement(self);
     }
 }
 
 impl Branch for Expression<'_> {
-    fn visit(&self, v: &mut HoldsFn) {
+    fn visit(&self, v: &mut FnStarts) {
         v.visit_expression(self);
     }
 }
 
 impl Branch for SwitchCase<'_> {
-    fn visit(&self, v: &mut HoldsFn) {
+    fn visit(&self, v: &mut FnStarts) {
         v.visit_switch_case(self);
     }
 }
 
 /// Where the functions and arrows inside a visited node start, nested ones too.
-struct HoldsFn(Vec<u32>);
+struct FnStarts(Vec<u32>);
 
-impl<'a> Visit<'a> for HoldsFn {
+impl<'a> Visit<'a> for FnStarts {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         match kind {
             AstKind::Function(f) => self.0.push(f.span.start),
