@@ -55,3 +55,18 @@ export function startNulled(): void {
   }
   void job
 }
+
+// A name in a type is no local: `cron` in a function type does not hide the import.
+export function startTypedName(): void {
+  interface Options {
+    run(cron: string): void
+  }
+  type Named = (cron: string) => string
+  const format: (cron: string) => string = (v) => v
+  const named: Named = format
+  const options: Options | undefined = undefined
+  void [format, named, options]
+  cron.schedule('0 3 * * *', async () => {
+    await fetch('/typed-name')
+  })
+}

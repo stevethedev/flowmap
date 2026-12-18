@@ -18,8 +18,8 @@ use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause,
     Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
     ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, Statement, SwitchStatement, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator,
+    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, Statement, SwitchStatement, TSInterfaceDeclaration,
+    TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -438,6 +438,14 @@ impl<'a> Visit<'a> for Bound {
         }
     }
 
+    // Names in types bind no value: `(cron: string) => string` hides no import, nor does
+    // `interface Options { run(cron: string): void }` or `type cron = …`. Enums are values.
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+
+    fn visit_ts_type_alias_declaration(&mut self, _: &TSTypeAliasDeclaration<'a>) {}
+
+    fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
+
     fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
         let was = std::mem::replace(&mut self.var, it.kind == VariableDeclarationKind::Var);
         walk::walk_variable_declaration(self, it);
@@ -774,7 +782,8 @@ pub(crate) fn entry_point_of<'c>(
         .flatten()
         .and_then(|(c, field)| c.field_types.get(field))
         .map(|t| (t.clone(), 1));
-    let typed = field_type.or_else(|| type_of(&root).map(|t| (t, 0)));
+    // A local alias reads as the type it names (`type Registry = Jobs`), as the walk's `ty_in` does.
+    let typed = field_type.or_else(|| type_of(&root).map(|t| (t, 0))).map(|(t, skip)| (file.alias_target(&t), skip));
     let import = if is_local(&root) { None } else { file.imports.get(&root) };
     let (module, names): (Option<String>, Vec<String>) = match (typed, import) {
         (Some((t, skip)), _) => {

@@ -40,3 +40,24 @@ export function sameScreen(drawing: Counter, shown: { readonly current: Screen }
   const { project, useCase } = shown.current;
   return () => newest() && drawn() && shown.current.project === project && shown.current.useCase === useCase;
 }
+
+/** What holds the saving of the view on screen: each is a diagram that is not the use case's own, or one still on its way. */
+export interface SaveHolds {
+  /** A suggestion tried before it is added is on the canvas. */
+  readonly tried: boolean;
+  /** A catalog entry's preview is on the canvas. */
+  readonly previewing: boolean;
+  /** A use case is analyzed. */
+  readonly busy: boolean;
+  /** A saved file's redraw is on its way. */
+  readonly redrawing: boolean;
+  /** The system view is made again. */
+  readonly redrawingSystem: boolean;
+  /** A dropped try's or preview's diagram is still on screen, until the use case's own is drawn. */
+  readonly leftover: boolean;
+}
+
+/** Whether saving the view waits: the use case's own diagram is saved, never a try's or a preview's. */
+export function savePaused(holds: SaveHolds): boolean {
+  return holds.tried || holds.previewing || holds.busy || holds.redrawing || holds.redrawingSystem || holds.leftover;
+}
