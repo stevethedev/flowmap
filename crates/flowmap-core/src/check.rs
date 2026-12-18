@@ -81,6 +81,9 @@ struct Places {
     /// By line: the function made there, the indexed function it is made in, and the key of
     /// the call it is handed to.
     made: BTreeMap<usize, (Option<String>, Option<String>)>,
+    /// Lines where functions are made in different indexed functions: the line's key is the
+    /// first one's, which the walk running another never meets, so no key names them.
+    crowded: BTreeSet<usize>,
     /// By key: the indexed functions a call with that key is made in.
     keys: BTreeMap<String, BTreeSet<String>>,
     /// By key: how many calls with it are handed a function, and whether one of them is in a
@@ -171,9 +174,10 @@ impl Names<'_, '_> {
 impl Places {
     /// Whether key `k` finds the function made at `line`: its calls are made in one function, and
     /// of the functions made for a call with that key this is the first, since the walk finds a
-    /// key site at the first and a later one keeps its line (Rule 6.16).
+    /// key site at the first and a later one keeps its line (Rule 6.16), and no other function makes one on the line.
     fn key_names(&self, line: usize, k: &str) -> bool {
-        self.keys.get(k).is_some_and(|ins| ins.len() == 1)
+        !self.crowded.contains(&line)
+            && self.keys.get(k).is_some_and(|ins| ins.len() == 1)
             && !self.unordered(k)
             && self.made.iter().find(|(_, (_, key))| key.as_deref() == Some(k)).is_some_and(|(first, _)| *first == line)
     }
@@ -379,7 +383,16 @@ impl Visitor<'_, '_, '_> {
             return;
         }
         let inside = self.spans.iter().find(|(a, b, _)| *a < at && at < *b).map(|(_, _, n)| (*n).to_owned());
-        self.out.made.entry(self.line(at)).or_insert((inside, key));
+        let line = self.line(at);
+        match self.out.made.get(&line) {
+            Some((first, _)) if *first != inside => {
+                self.out.crowded.insert(line);
+            }
+            Some(_) => {}
+            None => {
+                self.out.made.insert(line, (inside, key));
+            }
+        }
     }
 }
 
@@ -707,8 +720,8 @@ impl Lookup<'_, '_> {
         h
     }
 
-    /// The same function in another file; a key site goes with it when that file has the key. A
-    /// site that does not carry (a line, or a key that file does not hand) gives that function's
+    /// The same function in another file; a key site goes with it when its call is made in that function there. A
+    /// site that does not carry (a line, or a key that function does not hand) gives that function's
     /// own sites there, as `renamed_method` does: never the function without one.
     fn same_name(&self, rel: &str, name: &str, site: Option<&str>, event: Option<&str>) -> Vec<Candidate> {
         let key = site.and_then(|s| s.split_once(':')).map(|(_, k)| k).filter(|k| k.parse::<usize>().is_err());
@@ -722,7 +735,10 @@ impl Lookup<'_, '_> {
             .flat_map(|(i, (f, p))| {
                 let entry = format!("{}#{name}", f.rel);
                 let carried = key
-                    .filter(|k| (event.is_none() && p.keys.contains_key(*k) && !p.unordered(k)) || p.jsx_in(name, k, event))
+                    .filter(|k| {
+                        (event.is_none() && p.keys.get(*k).is_some_and(|ins| ins.contains(name)) && !p.unordered(k))
+                            || p.jsx_in(name, k, event)
+                    })
                     .map(|k| format!("{}:{k}", f.rel));
                 match (site, carried) {
                     (Some(_), None) => event.map_or_else(|| self.made_in(i, &f.rel, name, &entry), |ev| self.props_in(i, name, ev, &entry)),
@@ -1032,6 +1048,32 @@ mod tests {
         let sites: Vec<Option<&str>> = lost.candidates.iter().map(|c| c.site.as_deref()).collect();
         // `later`, declared on line 3, is made there too: the walk hoists it and runs it for that site.
         assert_eq!(sites, [Some("jobs/main.ts:3"), Some("jobs/main.ts:4"), Some("jobs/main.ts:6")], "{lost:?}");
+    }
+
+    /// Functions made on one line in different functions: the line's key is the first one's,
+    /// which the walk running the other never meets, so no key is offered there, and a lost
+    /// site is offered the line.
+    #[test]
+    fn a_line_shared_by_two_functions_offers_no_key() {
+        let text = "import * as q from \"bullish\";\nfunction a() { q.process(\"x\", () => 1); } \
+                    export function b() { q.process(\"y\", () => 2); }\n";
+        let files = [("jobs.ts", text)];
+        for entry in ["jobs.ts#a", "jobs.ts#b"] {
+            let h = health(&files, entry, "jobs.ts:2");
+            assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, None), "{h:?}");
+        }
+        let lost = health(&files, "jobs.ts#a", "jobs.ts:40");
+        assert_eq!(sites(&lost), [("jobs.ts#a", Some("jobs.ts:2"))], "{lost:?}");
+    }
+
+    /// A moved function carries its key site only when the key's call is made in it: a key
+    /// another function of that file registers is not reached by the walk running this one.
+    #[test]
+    fn a_moved_function_carries_only_its_own_key() {
+        let new = "import * as q from \"bullish\";\nexport function main() { q.process(\"weekly\", () => 1); }\n\
+                   function other() { q.process(\"digest\", () => 2); }\n";
+        let h = health(&[("new.ts", new)], "old.ts#main", "old.ts:digest");
+        assert_eq!(sites(&h), [("new.ts#main", Some("new.ts:weekly"))], "{h:?}");
     }
 
     /// A keyed registration moved to another file while its entry stayed: the same key there is

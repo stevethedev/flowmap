@@ -14,7 +14,7 @@
 //!   is `<queue>:schedule`: the setup that adds it, which the Scheduler starts.
 
 use crate::catalog::{Catalog, EntryPoint};
-use crate::workspace::{FnDef, Workspace};
+use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause,
@@ -483,6 +483,12 @@ impl<'w, 'a> Schedules<'w, 'a> {
     fn later_with(&self, it: &CallExpression<'_>, named_callbacks: &BTreeSet<u32>) -> Option<Later> {
         if self.is_use_callback(&it.callee) && !named_callbacks.contains(&it.span.start) {
             return Some(Later::Whole);
+        }
+        // A React hook's functions run when React calls them, which the walk does not (it makes
+        // them only), except `useMemo`'s, which runs while rendering, and the ones it returns.
+        let hook = workspace::react_hook(&self.ws.files.at(self.file).imports, &|n| self.is_bound(n), &it.callee);
+        if hook.is_some_and(|h| h != "useMemo" && h != "useCallback" && !WRAPPERS.contains(&h.as_str())) {
+            return Some(Later::Fns);
         }
         self.registered(it).map(Later::Arg)
     }
@@ -1030,6 +1036,9 @@ enum Later {
     /// The argument a call entry point registers (`Schedules::registered`): it runs later, as its
     /// own use case (Rule 6.15, as `flow::Run::note_unknown` finds it).
     Arg(usize),
+    /// The functions made in a React hook's arguments (`useEffect(() => …)`): React runs them,
+    /// the walk does not. Its other arguments are read (`useEffect(makeEffect(q), [])`).
+    Fns,
 }
 
 /// The rules a visit of a function's setup defers by, as the walk runs it: what a call hands
@@ -1049,17 +1058,21 @@ trait Setup<'a>: Visit<'a> + Sized {
     }
 
     fn visit_setup_call(&mut self, it: &CallExpression<'a>) {
-        let registered = match self.later(it) {
+        let later = match self.later(it) {
             None => return walk::walk_call_expression(self, it),
             Some(Later::Whole) => return self.deferring(|v| walk::walk_call_expression(v, it)),
-            Some(Later::Arg(i)) => i,
+            Some(later) => later,
         };
         self.visit_expression(&it.callee);
         if let Some(t) = &it.type_arguments {
             self.visit_ts_type_parameter_instantiation(t);
         }
         for (i, arg) in it.arguments.iter().enumerate() {
-            if i == registered {
+            let deferred = match later {
+                Later::Arg(registered) => i == registered,
+                Later::Fns | Later::Whole => arg.as_expression().and_then(function_start).is_some(),
+            };
+            if deferred {
                 self.deferring(|v| v.visit_argument(arg));
             } else {
                 self.visit_argument(arg);
@@ -1104,11 +1117,15 @@ pub(crate) fn made_fns(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -
     made.out
 }
 
-/// The names made at a file's top level, not inside a function: its indexed functions too.
+/// The names made at a file's top level, not inside a function: its indexed functions too, and the
+/// workspace functions it imports, which the walk runs as its own (as `check::Names::hands_fn` reads them).
 pub(crate) fn made_at_top(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> MadeFns {
     let none = BTreeSet::new();
     let mut made = Made { ws, file, out: MadeFns { names: indexed(ws.files.at(file)), keys: BTreeSet::new() }, deep: false, hidden: &none };
     made.visit_program(program);
+    let imported =
+        ws.files.at(file).imports.keys().filter(|n| ws.resolve(file, n).is_some_and(|(f, name)| ws.files.at(f).fns.contains_key(&name)));
+    made.out.names.extend(imported.cloned());
     made.out
 }
 
@@ -2481,8 +2498,8 @@ mod tests {
     fn an_add_in_a_deferred_function_is_no_schedule() {
         let page = |body: &str| {
             format!(
-                "import {{ Queue }} from \"bullmq\";\nimport {{ useCallback }} from \"react\";\nexport function Page() {{\n  \
-                 const q = new Queue(\"mail\");\n{body}\n}}\n"
+                "import {{ Queue }} from \"bullmq\";\nimport {{ useCallback, useEffect, useLayoutEffect, useMemo }} from \"react\";\n\
+                 export function Page() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n"
             )
         };
         let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
@@ -2490,10 +2507,19 @@ mod tests {
             format!("  return <button onClick={{() => {add}}}>x</button>;"),
             format!("  const save = useCallback(() => {add}, []);\n  return <button>x</button>;"),
             format!("  return <button onClick={{useCallback(() => {add}, [])}}>x</button>;"),
+            // A React hook's functions run when React calls them, which the walk does not, except `useMemo`'s.
+            format!("  useEffect(() => {{ {add}; }}, []);\n  return <button>x</button>;"),
+            format!("  useLayoutEffect(() => {{ {add}; }}, []);\n  return <button>x</button>;"),
+            format!("  function every() {{ {add}; }}\n  useEffect(() => every(), []);\n  return <button>x</button>;"),
         ] {
             let text = page(&body);
             assert!(schedules(&[("Page.tsx", &text)], "").is_empty(), "{text}");
         }
+        let memo = page(&format!("  const v = useMemo(() => {add}, []);\n  return <button>{{v}}</button>;"));
+        let files = [("Page.tsx", memo.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | Page.tsx:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, "", "Page.tsx#Page", "Page.tsx:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
         let called = page(&format!("  const save = useCallback(() => {add}, []);\n  save();\n  return <button>x</button>;"));
         let files = [("Page.tsx", called.as_str())];
         assert_eq!(schedules(&files, ""), ["mail schedule | Page.tsx:mail:schedule"]);
@@ -2746,6 +2772,47 @@ mod tests {
         // A parameter of the hook's name hides the import: the walk calls the parameter.
         let hidden = ours.replace("export function Page()", "export function Page(useMarker: () => { mark: string })");
         let (found, problem) = dom_events(&[("useMarker.ts", hook), ("Page.tsx", hidden.as_str())], "Page.tsx#Page", "Page.tsx:mark");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+    }
+
+    /// A workspace function the file imports names a DOM event's handler, as the walk runs it
+    /// (`flow::Run::eval_jsx`); an imported value that is no function does not, nor does a
+    /// parameter of its name.
+    #[test]
+    fn an_imported_workspace_function_names_a_dom_event() {
+        let actions = "export function save() {\n  return \"saved\";\n}\nexport const label = \"x\";\n";
+        let page = |handed: &str| {
+            format!(
+                "import {{ save, label }} from \"./actions\";\nexport function Component() {{\n  \
+                 return <button onClick={{{handed}}}>{{label}}</button>;\n}}\n"
+            )
+        };
+        let ours = page("save");
+        let files = [("actions.ts", actions), ("Component.tsx", ours.as_str())];
+        let (found, problem) = dom_events(&files, "Component.tsx#Component", "Component.tsx:save");
+        assert_eq!(found, ["component-save-click | Component.tsx:save"]);
+        assert_eq!(problem, None);
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let e = crate::Entry {
+            entry: "Component.tsx#Component".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("Component.tsx:save".into()),
+        };
+        let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
+        crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
+        let data = page("label");
+        let (found, problem) =
+            dom_events(&[("actions.ts", actions), ("Component.tsx", &data)], "Component.tsx#Component", "Component.tsx:label");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+        let hidden = ours.replace("export function Component()", "export function Component({ save }: { save: () => void })");
+        let (found, problem) =
+            dom_events(&[("actions.ts", actions), ("Component.tsx", &hidden)], "Component.tsx#Component", "Component.tsx:save");
         assert!(found.is_empty(), "{found:?}");
         assert!(problem.is_some());
     }
