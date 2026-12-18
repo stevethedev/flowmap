@@ -416,7 +416,7 @@ fn a_dom_events_actor_without_a_site_is_its_entry_points() {
             && trace.contains("actor:Operator -> components/Review.tsx#Review : {DoubleClick}"),
         "{trace}"
     );
-    // The entry's own actor still gets what it renders.
+    // Not the entry's own actor.
     assert!(
         !trace.contains("actor User : dom-event") && !trace.contains("actor:User -> components/Review.tsx#Review : {DoubleClick}"),
         "{trace}"
