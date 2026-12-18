@@ -272,15 +272,14 @@ impl Visitor<'_, '_, '_> {
         let file = ws.files.at(self.names.file);
         let class = self.inside(it.span.start);
         let class = class.as_deref().and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
-        let scope = self.scopes.last();
-        let is_local = |root: &str| self.shadowed.iter().any(|(s, _)| s == root) || scope.is_some_and(|(s, _)| s.local(root));
+        // Outside an indexed function no body binds anything: only the parameters around type a root.
+        let outside = crate::suggest::Scopes::default();
+        let (scope, own) = self.scopes.last().map_or((&outside, 0), |(s, own)| (s, *own));
+        let is_local = |root: &str| self.shadowed.iter().any(|(s, _)| s == root) || scope.local(root);
         // As discovery types it (`Scopes::type_of`): a block's or the body's written type, or the
         // nearest parameter's; one with no written type hides an outer one's.
         let params: Vec<(&str, Option<&str>)> = self.shadowed.iter().map(|(n, t)| (n.as_str(), t.as_deref())).collect();
-        let type_of = |root: &str| match scope {
-            Some((s, own)) => s.type_of(root, &params, *own),
-            None => params.iter().rev().find(|(n, _)| *n == root).and_then(|(_, t)| t.map(str::to_owned)),
-        };
+        let type_of = |root: &str| scope.type_of(root, &params, own);
         let (crate::catalog::EntryPoint::Call { handler, .. }, _) =
             crate::suggest::entry_point_of(ws, file, class, is_local, type_of, &it.callee)?
         else {
@@ -492,15 +491,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let start = match it {
-            Statement::FunctionDeclaration(func) => {
-                // The walk hoists a function declared in a body and finds a line site on its line
-                // (`flow::Run::hoist`); a top-level one is made in no function it runs.
-                let at = func.span.start;
-                if func.body.is_some() && self.spans.iter().any(|(a, b, _)| *a < at && at < *b) {
-                    self.made(at, None);
-                }
-                Some(at)
-            }
+            Statement::FunctionDeclaration(func) => Some(func.span.start),
             _ => None,
         };
         self.nest(start, |v| walk::walk_statement(v, it));
@@ -528,6 +519,16 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     }
 
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        // The walk hoists the functions a body declares and finds a line site on their lines
+        // (`flow::Run::hoist`), before its first statement runs; a block's or the top level's are
+        // made in no function it runs.
+        for st in &it.statements {
+            if let Statement::FunctionDeclaration(func) = st
+                && func.body.is_some()
+            {
+                self.made(func.span.start, None);
+            }
+        }
         let was = self.shadowed.len();
         self.shadowed.append(&mut self.params);
         self.indexed(None, Some(it.span), |v| walk::walk_function_body(v, it));
@@ -1126,6 +1127,32 @@ mod tests {
         assert!(h.problem.is_some(), "{h:?}");
     }
 
+    /// An object's key names the last of a member path (`handlers.remove`), as the walk reads it,
+    /// but no bare name: `onClick={remove}` or `queue.process("digest", remove)` is unbound there,
+    /// as discovery reads it (suggest.rs `an_object_key_names_a_member_path_handler_only`).
+    #[test]
+    fn an_object_key_names_a_member_path_handler_only() {
+        let row = |handed: &str| {
+            format!(
+                "export function Row() {{\n  const handlers = {{ remove: () => \"removed\" }};\n  return <button onClick={{{handed}}} />;\n}}\n"
+            )
+        };
+        let h = health_of(&[("Row.tsx", &row("handlers.remove"))], "Row.tsx#Row", "Row.tsx:remove", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+        let h = health_of(&[("Row.tsx", &row("remove"))], "Row.tsx#Row", "Row.tsx:remove", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+        let keyed = |handed: &str| {
+            format!(
+                "import * as queue from \"bullish\";\nexport function main(): void {{\n  \
+                 const handlers = {{ remove: (job: string) => job }};\n  queue.process(\"digest\", {handed});\n}}\n"
+            )
+        };
+        let h = health(&[("main.ts", &keyed("handlers.remove"))], "main.ts#main", "main.ts:digest");
+        assert_eq!(h.problem, None, "{h:?}");
+        let h = health(&[("main.ts", &keyed("remove"))], "main.ts#main", "main.ts:digest");
+        assert!(h.problem.is_some(), "{h:?}");
+    }
+
     /// A broken site with an event is offered only props of that name and event, never a call
     /// key of the same text.
     #[test]
@@ -1199,9 +1226,18 @@ mod tests {
         assert_eq!(h.problem, None, "{h:?}");
         let lost = health(&[("main.ts", text)], "main.ts#main", "main.ts:40");
         assert_eq!(sites(&lost), [("main.ts#main", Some("main.ts:3"))], "{lost:?}");
+        let arrow = text
+            .replace("export function main(): void {", "export const main = (): void => {")
+            .replace("handler);\n}\n", "handler);\n};\n");
+        let h = health(&[("main.ts", &arrow)], "main.ts#main", "main.ts:3");
+        assert_eq!(h.problem, None, "{h:?}");
         // At the top level a declaration is made in no function: the walk hoists bodies, not the module.
         let top = "export function handler(job: string) {\n  return job;\n}\n";
         let h = health(&[("main.ts", top)], "main.ts#handler", "main.ts:1");
+        assert!(h.problem.is_some(), "{h:?}");
+        // The walk hoists only a body's own declarations: one in a block is never made.
+        let block = "export function main(): void {\n  {\n    function handler(job: string) {\n      return job;\n    }\n  }\n}\n";
+        let h = health(&[("main.ts", block)], "main.ts#main", "main.ts:3");
         assert!(h.problem.is_some(), "{h:?}");
     }
 
