@@ -17,12 +17,12 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingIdentifier, BindingPattern,
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
     BlockStatement, CallExpression, CatchClause, Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement,
     ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName,
     JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program,
-    ReturnStatement, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator,
+    ReturnStatement, SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -527,6 +527,12 @@ impl<'w, 'a> Schedules<'w, 'a> {
         self.bound.truncate(was);
         self.clients = around;
         self.repeat_locals = repeat_locals;
+    }
+
+    /// A local assigned again names no client and no repeating options (`visit_simple_assignment_target`).
+    fn reassigned(&mut self, name: &str) {
+        self.clients.remove(name);
+        self.repeat_locals.remove(name);
     }
 
     fn is_bound(&self, name: &str) -> bool {
@@ -1097,13 +1103,18 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     }
 
     // A local assigned again may hold either value, as the lookup does not follow control flow
-    // (`if (x) q = new Queue(…)`): it names no client and no repeating options after.
-    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            self.clients.remove(id.name.as_str());
-            self.repeat_locals.remove(id.name.as_str());
+    // (`if (x) q = new Queue(…)`, `[q] = …`): it names no client and no repeating options after.
+    fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+            self.reassigned(&id.name);
         }
-        walk::walk_assignment_expression(self, it);
+        walk::walk_simple_assignment_target(self, it);
+    }
+
+    // `({ q } = …)`.
+    fn visit_assignment_target_property_identifier(&mut self, it: &AssignmentTargetPropertyIdentifier<'a>) {
+        self.reassigned(&it.binding.name);
+        walk::walk_assignment_target_property_identifier(self, it);
     }
 
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
@@ -2757,7 +2768,7 @@ mod tests {
 
     /// A client assigned again may be either queue, as the lookup does not follow control flow:
     /// its add names none, and a site on the new queue is unsettled, not broken. An assignment in
-    /// a block counts after it.
+    /// a block counts after it, and so does one by destructuring.
     #[test]
     fn a_client_assigned_again_names_no_queue() {
         let plain = "import { Queue } from \"bullmq\";\n\
@@ -2766,7 +2777,13 @@ mod tests {
         let in_block = "import { Queue } from \"bullmq\";\n\
                         export async function main(x: boolean) {\n  let q = new Queue(\"alpha\");\n  if (x) {\n    q = new Queue(\"beta\");\n  }\n  \
                         await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
-        for main in [plain, in_block] {
+        let destructured = "import { Queue } from \"bullmq\";\n\
+                            export async function main() {\n  let q = new Queue(\"alpha\");\n  [q] = [new Queue(\"beta\")];\n  \
+                            await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
+        let shorthand = "import { Queue } from \"bullmq\";\n\
+                         export async function main() {\n  let q = new Queue(\"alpha\");\n  ({ q } = { q: new Queue(\"beta\") });\n  \
+                         await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
+        for main in [plain, in_block, destructured, shorthand] {
             assert_eq!(schedules(&[("main.ts", main)], ""), Vec::<String>::new(), "{main}");
             assert_eq!(site_problem(main, "main.ts:beta:schedule"), None, "{main}");
         }
