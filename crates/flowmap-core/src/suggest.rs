@@ -99,8 +99,8 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
     for (f, program) in ws.files.iter().zip(programs).filter(|(f, _)| !is_test(&f.rel)) {
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
-        let mut deferred = Vec::new();
-        for (start, s) in top_level(ws, f, program, &mut deferred).into_iter().chain(files(f, program, points)) {
+        let (top_found, mut deferred) = top_level(ws, f, program);
+        for (start, s) in top_found.into_iter().chain(files(f, program, points)) {
             found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
         }
         // Routes and stage events, held until every registration's deferred handler is known.
@@ -626,10 +626,13 @@ impl<'a> Visit<'a> for Made<'_> {
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
 }
 
+/// Where something starts and ends in its file's text.
+type Span = (u32, u32);
+
 /// Registrations at the top level (Rule 6.15): only a named handler, its own entry, wherever the
 /// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
-/// The inline handlers they defer are added to `deferred`.
-fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>, deferred: &mut Vec<(u32, u32)>) -> Vec<(u32, Suggestion)> {
+/// Also the spans of the inline handlers they defer.
+fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>) -> (Vec<(u32, Suggestion)>, Vec<Span>) {
     let none = BTreeSet::new();
     let no_types = BTreeMap::new();
     let mut top = Entries {
@@ -649,8 +652,7 @@ fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>,
         deferred: Vec::new(),
     };
     top.visit_program(program);
-    deferred.append(&mut top.deferred);
-    top.out
+    (top.out, top.deferred)
 }
 
 /// The names a file exports declarations under: `export function f`, `export const f = …`, and
@@ -745,7 +747,7 @@ struct Entries<'f, 'a> {
     /// Where each starts, and the suggestion, its id not yet made unique.
     out: Vec<(u32, Suggestion)>,
     /// The spans of the inline handlers registrations defer (`cron.schedule(x, () => …)`).
-    deferred: Vec<(u32, u32)>,
+    deferred: Vec<Span>,
 }
 
 /// A callee's root name and the dotted names after it, calls in a chain skipped.
@@ -1025,12 +1027,12 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        let Some(deferred) = self.call(it) else {
+        let Some(handler) = self.call(it) else {
             walk::walk_call_expression(self, it);
             return;
         };
         // The registered inline handler's body is skipped; the callee and other arguments are read.
-        if let Some(a) = it.arguments.get(deferred) {
+        if let Some(a) = it.arguments.get(handler) {
             self.deferred.push((a.span().start, a.span().end));
         }
         self.visit_expression(&it.callee);
@@ -1038,7 +1040,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             self.visit_ts_type_parameter_instantiation(t);
         }
         for (i, a) in it.arguments.iter().enumerate() {
-            if i != deferred {
+            if i != handler {
                 self.visit_argument(a);
             }
         }
