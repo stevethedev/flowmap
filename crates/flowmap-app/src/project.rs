@@ -129,8 +129,17 @@ impl From<std::fmt::Error> for ProjectError {
 }
 
 /// A config file's text: `None` when it is absent. It must be a plain file (a symlink
-/// could point anywhere) of at most 256 KB.
+/// could point anywhere) of at most 256 KB, in a `.flowmap/` that is a plain folder too: a
+/// missing folder is no file, a link or anything else there is an error.
 fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
+    let Some(folder) = path.parent() else {
+        return Err(ProjectError::Config(format!("{}: not in a settings folder", path.display())));
+    };
+    match std::fs::symlink_metadata(folder) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(ProjectError::Config(".flowmap: must be a plain folder".into())),
+        Err(_) => return Ok(None),
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(None);
     };
@@ -684,6 +693,30 @@ mod tests {
         remove_catalog_entry(&dir, "ignore", 0, clsx).unwrap_err();
         replace_catalog_entry(&dir, "ignore", 0, clsx, "[[ignore]]\nmodule = \"a\"\nfunction = \"b\"\n").unwrap_err();
         assert_eq!(std::fs::read_to_string(outside.join("catalog.toml")).unwrap(), OURS);
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(outside));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_settings_folder_is_never_read_through() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project("");
+        let outside = dir.with_extension("outside-read");
+        drop(std::fs::remove_dir_all(&outside));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("catalog.toml"), OURS).unwrap();
+        std::fs::write(outside.join("use-cases.toml"), case).unwrap();
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".flowmap")).unwrap();
+        let Err(ProjectError::Config(why)) = catalog_of(&dir) else { panic!("a linked .flowmap is refused") };
+        assert_eq!(why, ".flowmap: must be a plain folder");
+        assert!(matches!(Project::open(&dir), Err(ProjectError::Config(_))));
+        std::fs::remove_file(dir.join(".flowmap")).unwrap();
+        std::fs::write(dir.join(".flowmap"), "").unwrap();
+        assert!(matches!(catalog_of(&dir), Err(ProjectError::Config(_))), "a file named .flowmap is refused");
+        std::fs::remove_file(dir.join(".flowmap")).unwrap();
+        assert_eq!(catalog_of(&dir).unwrap(), Catalog::builtin(), "no .flowmap reads the built-ins");
         drop(std::fs::remove_dir_all(dir));
         drop(std::fs::remove_dir_all(outside));
     }
