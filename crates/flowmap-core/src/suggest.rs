@@ -2850,6 +2850,8 @@ mod tests {
             format!("  return {{ run() {{ {add}; }} }};"),
             "  return () => enqueue();".to_owned(),
             "  register({ run: () => enqueue() });".to_owned(),
+            // Nor through a workspace function handed the object, which the walk does not call it from.
+            format!("  runAll({{ run: () => {{ {add}; }} }});\n  function runAll(o: {{ run: () => void }}) {{\n    o.run();\n  }}"),
         ] {
             let text = main(&body);
             let files = [("main.ts", text.as_str())];
