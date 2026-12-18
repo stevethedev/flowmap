@@ -900,7 +900,10 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     /// declares, hoisted ones before they are written (`function options() {}`).
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         self.in_params_scope(|v| {
-            v.bound.extend(bound_body(it).names.into_iter().map(|n| (n, None)));
+            for n in bound_body(it).names {
+                v.repeat_locals.remove(&n);
+                v.bound.push((n, None));
+            }
             v.depth += 1;
             walk::walk_function_body(v, it);
             v.depth -= 1;
@@ -2341,6 +2344,9 @@ mod tests {
         assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
         let hidden = main("  const later = (opts: object) => q.add(\"x\", {}, opts);\n  later({});");
         assert!(schedules(&[("main.ts", &hidden)], "").is_empty(), "{hidden}");
+        // So does a function of its name the inner body hoists.
+        let hoisted = main("  const later = () => {\n    q.add(\"x\", {}, opts);\n    function opts() {}\n  };\n  later();");
+        assert!(schedules(&[("main.ts", &hoisted)], "").is_empty(), "{hoisted}");
     }
 
     /// A handler an entry point registers on a typed receiver (`jobs: Jobs`, `this.jobs` of a
@@ -2363,6 +2369,12 @@ mod tests {
              this.jobs.registerAfter(\"x\", () => {add});\n  }}\n}}\n"
         );
         assert_eq!(adds(&field), Vec::<String>::new(), "{field}");
+        // An arrow in the method keeps its `this`: the field's class still names the call.
+        let nested = format!(
+            "{head}export class Worker {{\n  private jobs: Jobs;\n  start() {{\n    const q = new Queue(\"mail\");\n    \
+             const go = () => this.jobs.registerAfter(\"x\", () => {add});\n    go();\n  }}\n}}\n"
+        );
+        assert_eq!(adds(&nested), Vec::<String>::new(), "{nested}");
         let untyped = param.replace("main(jobs: Jobs)", "main(jobs)");
         assert_eq!(adds(&untyped), ["mail schedule | main.ts:mail:schedule"]);
     }
