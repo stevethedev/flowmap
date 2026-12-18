@@ -114,4 +114,27 @@ describe("useSuggestions", () => {
       expect(await older).toBe(false);
     });
   });
+
+  it("a read asked for the folder before does nothing to the one open now", async () => {
+    const shown = deferred();
+    const read = reads(shown);
+    const hook = renderHook(({ key }) => useSuggestions(read, key), { initialProps: { key: 1 } });
+    const before = hook.result.current.find;
+    hook.rerender({ key: 2 });
+    let now: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      now = hook.result.current.find(false);
+    });
+    let stale: Promise<boolean> = Promise.resolve(true);
+    act(() => {
+      stale = before(false);
+    });
+    expect(await stale).toBe(false);
+    await act(async () => {
+      shown.resolve(one("save"));
+      await now;
+    });
+    expect(await now).toBe(true);
+    expect(hook.result.current.list).toEqual(one("save"));
+  });
 });

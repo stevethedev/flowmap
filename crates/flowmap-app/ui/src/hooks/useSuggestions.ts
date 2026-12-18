@@ -8,7 +8,8 @@ import type { SuggestedUseCase } from "../types";
  *
  * `find(keep)` reads the list: with `keep`, the list on screen stays until the new one lands (a read
  * again after a settings change). It resolves true when its list landed and false when it was dropped,
- * and rejects with the error only while it is still the newest read.
+ * and rejects with the error only while it is still the newest read. A `find` from before another folder
+ * opened does nothing and resolves false.
  */
 export function useSuggestions(
   read: () => Promise<SuggestedUseCase[]>,
@@ -23,9 +24,11 @@ export function useSuggestions(
   }, [projectKey]);
   const find = useCallback(
     async (keep: boolean): Promise<boolean> => {
+      const key = projectKey;
+      // Asked for the folder before: the open one's read and list are left alone.
+      if (keyNow.current !== key) return false;
       latest.current += 1;
       const asked = latest.current;
-      const key = projectKey;
       const current = (): boolean => latest.current === asked && keyNow.current === key;
       if (!keep) setHeld({ key, list: null });
       try {
