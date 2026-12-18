@@ -202,7 +202,14 @@ pub(crate) fn rename_use_case(root: &Path, id: &str, title: &str) -> Result<(), 
     edit_use_cases(root, id, |doc| {
         // `[digest]` or `digest = { … }`: both read as a use case.
         if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) {
-            t.insert("title", toml_edit::value(title));
+            // A new value has no decor: the old one's keeps a comment after the title.
+            if let Some(v) = t.get_mut("title").and_then(toml_edit::Item::as_value_mut) {
+                let decor = v.decor().clone();
+                *v = title.into();
+                *v.decor_mut() = decor;
+            } else {
+                t.insert("title", toml_edit::value(title));
+            }
         }
     })
 }
@@ -683,7 +690,8 @@ mod tests {
     #[test]
     fn a_use_case_is_renamed_or_removed_with_the_rest_kept_as_written() {
         let config = "version = 1\n\n# The save button.\n[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n\n\
-                      # Nightly.\n[digest]\ntitle = \"Digest\"\nsource = \"src\"\nentry = \"jobs.ts#main\"\nactor = \"Queue\"\nsite = \"jobs.ts:digest\"\n";
+                      # Nightly.\n[digest]\ntitle = \"Digest\" # runs after backup\nsource = \"src\"\n\
+                      entry = \"jobs.ts#main\"\nactor = \"Queue\"\nsite = \"jobs.ts:digest\"\n";
         let (dir, _) = project(config);
         rename_use_case(&dir, "save", "Save the drawing").unwrap();
         rename_use_case(&dir, "digest", "Nightly \"digest\"").unwrap();
@@ -692,6 +700,8 @@ mod tests {
         assert_eq!(p.cases["digest"].title.as_deref(), Some("Nightly \"digest\""));
         let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
         assert!(text.contains("# The save button.\n[save]") && text.contains("# Nightly.\n[digest]"), "{text}");
+        // A comment after the title stays with it.
+        assert!(text.contains("title = 'Nightly \"digest\"' # runs after backup\n"), "{text}");
         // A blank title, or a use case not there, changes nothing.
         rename_use_case(&dir, "save", "  ").unwrap_err();
         rename_use_case(&dir, "gone", "x").unwrap_err();

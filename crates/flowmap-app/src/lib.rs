@@ -231,12 +231,16 @@ struct Job {
     name: String,
     catalog: flowmap_core::catalog::Catalog,
     names: flowmap_core::flow::Names,
+    /// The use case as read when the job was made; none for a suggestion.
+    like: Option<project::UseCase>,
 }
 
 struct Analysis {
     model: Model,
     tree: Tree,
     tier: u8,
+    /// The use case as read for this analysis (`Job::like`): a start beside it takes its folder.
+    like: Option<project::UseCase>,
 }
 
 #[derive(Clone, Serialize, ts_rs::TS)]
@@ -361,6 +365,7 @@ fn job(state: &App, case: &str) -> Res<Job> {
         name,
         catalog: p.catalog.clone(),
         names: p.names.get(case).cloned().unwrap_or_default(),
+        like: Some(c.clone()),
     };
     drop(guard);
     Ok(job)
@@ -406,7 +411,7 @@ fn run_job(
     };
     let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
     let tier = if tier == Tier::Two { 2 } else { 1 };
-    (Ok((Analysis { model, tree, tier }, tier)), compiler)
+    (Ok((Analysis { model, tree, tier, like: job.like }, tier)), compiler)
 }
 
 fn millis(started: std::time::Instant) -> u32 {
@@ -1246,7 +1251,8 @@ mod settings_tests {
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
         assert!(lock(&state.across).put(0, Arc::new(Across { facts: Vec::new(), complete: true, cases: Vec::new() })));
-        *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1 }, now: None });
+        *lock(&state.earlier) =
+            Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1, like: None }, now: None });
         forget_derived(&state);
         assert_eq!(lock(&state.system).get().map(drop), Err(1));
         assert_eq!(lock(&state.across).get().map(drop), Err(1));

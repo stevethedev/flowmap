@@ -3134,15 +3134,15 @@ impl<'a> Run<'_, 'a> {
         let callee = text(callee.span());
         let starts = call.map_or_else(Vec::new, |(c, handed)| self.starts(frame, c, handed));
         // Reached again, the call may be handed a function where it had none: one start per
-        // argument, the first function found keeps it.
-        let u = self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
-            site,
-            box_id: frame.box_id.clone(),
-            keys,
-            callee,
-            args,
-            starts: Vec::new(),
-        });
+        // argument, the first function found keeps it. Another call on the line to the same
+        // callee is written otherwise: the row shows the first, so the other's starts stay out.
+        let u = match self.unknown.entry((site.clone(), exact)) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(crate::unknown::UnknownCall { site, box_id: frame.box_id.clone(), keys, callee, args, starts: Vec::new() })
+            }
+            std::collections::btree_map::Entry::Occupied(e) if e.get().callee == callee && e.get().args == args => e.into_mut(),
+            std::collections::btree_map::Entry::Occupied(_) => return,
+        };
         for s in starts {
             if !u.starts.iter().any(|t| t.arg == s.arg) {
                 u.starts.push(s);

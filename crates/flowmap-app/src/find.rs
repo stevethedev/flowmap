@@ -120,6 +120,7 @@ mod tests {
             name: "src".into(),
             catalog: Catalog::builtin().with(Catalog::parse(queue).unwrap()),
             names: flowmap_core::flow::Names::default(),
+            like: None,
         }
     }
 

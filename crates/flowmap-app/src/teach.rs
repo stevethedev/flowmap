@@ -266,6 +266,7 @@ mod tests {
             name: "src".into(),
             catalog: Catalog::builtin(),
             names: flowmap_core::flow::Names::default(),
+            like: None,
         }
     }
 
