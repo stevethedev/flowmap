@@ -515,7 +515,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
         handler.indexes().iter().copied().find(|&i| handler_arg(&it.arguments, i).and_then(function_start).is_some())
     }
 
-    /// Whether `callee` is React's `useCallback`, by the name the file imports it under.
+    /// Whether `callee` is React's `useCallback`, as the walk reads it (`is_use_callback`).
     fn is_use_callback(&self, callee: &Expression<'_>) -> bool {
         is_use_callback(&self.ws.files.at(self.file).imports, &|n| self.is_bound(n), callee)
     }
@@ -1526,10 +1526,10 @@ impl Made<'_, '_> {
 }
 
 /// A function, or React's `useCallback` of one, as the walk reads the hook (`hook_name`): by the
-/// name the file imports it under (`useCallback as useCb`), or through a default or namespace
-/// import (`React.useCallback`). Another `useCallback` is any call (`hooks.useCallback`), and so
-/// is an imported one a name `hidden` says is bound where it is called hides
-/// (`const useCallback = …` inside the function).
+/// name the file imports it under (`useCallback as useCb`), or as a member of an import from React
+/// (`React.useCallback`). Another `useCallback` is any call (`hooks.useCallback`), and so is an
+/// imported one a name `hidden` says is bound where it is called hides (`const useCallback = …`
+/// inside the function).
 fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> bool, e: &Expression<'_>) -> bool {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
@@ -1541,20 +1541,10 @@ fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> 
     }
 }
 
-/// As the walk reads it (`hook_name`), a local of the name hides the hook called by name only.
+/// React's `useCallback`, read as the walk's `hook_name` reads hooks (`workspace::react_hook`): a local
+/// of the name hides the hook called by name only.
 fn is_use_callback(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> bool, callee: &Expression<'_>) -> bool {
-    let react = |i: &workspace::Import| i.module == "react";
-    match callee.without_parentheses() {
-        Expression::Identifier(id) => {
-            !hidden(id.name.as_str()) && imports.get(id.name.as_str()).is_some_and(|i| react(i) && i.name == "useCallback")
-        }
-        Expression::StaticMemberExpression(m) => {
-            m.property.name == "useCallback"
-                && matches!(&m.object, Expression::Identifier(o)
-                    if imports.get(o.name.as_str()).is_some_and(|i| react(i) && (i.name == "default" || i.name == "*")))
-        }
-        _ => false,
-    }
+    workspace::react_hook(imports, hidden, callee).is_some_and(|h| h == "useCallback")
 }
 
 impl<'a> Visit<'a> for Made<'_, '_> {
@@ -2242,6 +2232,47 @@ mod tests {
         let main = "import { Jobs } from \"@acme/jobs\";\n\
                     export function main() { const j = new Jobs(\"mail\"); j.add({}, { repeat: 1 }); }\n";
         assert!(schedules(&[("main.ts", main)], catalog).is_empty());
+    }
+
+    /// Finding use cases reads `useCallback` as the walk's `hook_name` does, so a function it says
+    /// a name makes is one the walk returns: parentheses around the callee hide the hook from both,
+    /// and a member of any import from React is the hook (Rule 7.2).
+    #[test]
+    fn use_callback_is_read_as_the_walk_reads_hooks() {
+        use oxc_ast::ast::{Expression, Statement};
+        use oxc_span::GetSpan;
+        let main = "import React, { useCallback, useCallback as useCb, useState } from \"react\";\n\
+                    import * as R from \"react\";\nimport { useCallback as other } from \"./hooks\";\n\
+                    useCallback(f); useCb(f); React.useCallback(f); R.useCallback(f); useState.useCallback(f);\n\
+                    (useCallback)(f); (React.useCallback)(f); other(f); hooks.useCallback(f);\n";
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
+        let mut broken = Vec::new();
+        let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
+        let catalog = Catalog::builtin();
+        let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
+        let imports = &ws.files.at(0).imports;
+        let calls: Vec<&Expression<'_>> = programs[0]
+            .body
+            .iter()
+            .filter_map(|s| match s {
+                Statement::ExpressionStatement(e) => match &e.expression {
+                    Expression::CallExpression(c) => Some(&c.callee),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 9);
+        for callee in calls {
+            let walk = crate::workspace::react_hook(imports, &|_| false, callee).is_some_and(|h| h == "useCallback");
+            assert_eq!(
+                super::is_use_callback(imports, &|_| false, callee),
+                walk,
+                "{:?}",
+                main.get(callee.span().start as usize..callee.span().end as usize)
+            );
+        }
     }
 
     /// A function made in an arrow's expression body is not made at the top level: another
