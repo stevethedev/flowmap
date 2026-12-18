@@ -755,6 +755,7 @@ function Workspace(): React.JSX.Element {
     tried: trying.tried !== null || trying.owns(),
     busy,
     redrawing,
+    leftover: holdingLeftover,
   });
   const startHere = useCallback(
     async (from: StartFrom): Promise<void> => {

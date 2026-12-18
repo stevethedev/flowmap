@@ -14,7 +14,7 @@ use oxc_ast::ast::{
     TSSignature, TSType, TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, UnaryOperator, VariableDeclaration,
 };
 use oxc_span::GetSpan;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use std::path::Path;
 
 use crate::arena::Arena;
@@ -3137,11 +3137,11 @@ impl<'a> Run<'_, 'a> {
         // argument, the first function found keeps it. Another call on the line to the same
         // callee is written otherwise: the row shows the first, so the other's starts stay out.
         let u = match self.unknown.entry((site.clone(), exact)) {
-            std::collections::btree_map::Entry::Vacant(e) => {
+            btree_map::Entry::Vacant(e) => {
                 e.insert(crate::unknown::UnknownCall { site, box_id: frame.box_id.clone(), keys, callee, args, starts: Vec::new() })
             }
-            std::collections::btree_map::Entry::Occupied(e) if e.get().callee == callee && e.get().args == args => e.into_mut(),
-            std::collections::btree_map::Entry::Occupied(_) => return None,
+            btree_map::Entry::Occupied(e) if e.get().callee == callee && e.get().args == args => e.into_mut(),
+            btree_map::Entry::Occupied(_) => return None,
         };
         for s in starts {
             if !u.starts.iter().any(|t| t.arg == s.arg) {
