@@ -269,7 +269,26 @@ pub(crate) enum TypeDef<'a> {
     Interface(&'a TSInterfaceBody<'a>),
 }
 
+/// How many local aliases deep a written type is followed (`type Again = Registry`, `type Registry = Jobs`).
+pub(crate) const MAX_ALIAS_DEPTH: u8 = 4;
+
 impl File<'_> {
+    /// The type a written type name stands for: local aliases followed, at most `MAX_ALIAS_DEPTH`
+    /// of them, while each names one type. `type Registry = Jobs` makes `Registry` read as `Jobs`.
+    pub(crate) fn alias_target(&self, name: &str) -> String {
+        let mut name = name.to_owned();
+        for _ in 0..MAX_ALIAS_DEPTH {
+            match self.types.get(name.as_str()) {
+                Some(TypeDef::Alias(t)) => match type_ref_name(t) {
+                    Some(next) => name = next,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        name
+    }
+
     /// The source text of a span oxc gave for this file.
     #[expect(clippy::string_slice, reason = "oxc's spans of this text fall on its char boundaries")]
     pub(crate) fn source(&self, span: oxc_span::Span) -> &str {
@@ -990,24 +1009,26 @@ fn prototype_of(file: &File<'_>, e: &Expression<'_>) -> Option<(String, String)>
 /// The name of a written type reference: `PrismaClient` in `p: PrismaClient`, or in
 /// `PrismaClient | undefined`.
 pub(crate) fn type_name(a: Option<&TSTypeAnnotation<'_>>) -> Option<String> {
-    fn of(t: &TSType<'_>) -> Option<String> {
-        match t {
-            TSType::TSTypeReference(r) => match &r.type_name {
-                TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
-                _ => None,
-            },
-            TSType::TSUnionType(u) => {
-                let named: Vec<String> = u.types.iter().filter_map(of).collect();
-                match named.as_slice() {
-                    [only] => Some(only.clone()),
-                    _ => None,
-                }
-            }
-            TSType::TSParenthesizedType(p) => of(&p.type_annotation),
+    type_ref_name(&a.as_ref()?.type_annotation)
+}
+
+/// The one type a written type names, as `type_name` reads an annotation.
+fn type_ref_name(t: &TSType<'_>) -> Option<String> {
+    match t {
+        TSType::TSTypeReference(r) => match &r.type_name {
+            TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
             _ => None,
+        },
+        TSType::TSUnionType(u) => {
+            let named: Vec<String> = u.types.iter().filter_map(type_ref_name).collect();
+            match named.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            }
         }
+        TSType::TSParenthesizedType(p) => type_ref_name(&p.type_annotation),
+        _ => None,
     }
-    of(&a.as_ref()?.type_annotation)
 }
 
 /// A class member's name: `name`, or `#name` for a private one.

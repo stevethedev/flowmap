@@ -2573,7 +2573,9 @@ impl<'a> Run<'_, 'a> {
                         let (wanted, named) = if !its_event {
                             (false, None)
                         } else if wants_site {
-                            if self.site_match(&site).is_some() {
+                            // A line site is an inline function's (`onClick={() => …}`); a named
+                            // handler is matched by its name only, as discovery offers it.
+                            if by_name.is_none() && self.site_match(&site).is_some() {
                                 (true, None)
                             } else {
                                 let n = by_name.as_deref().and_then(|n| self.site_match(n));
@@ -3021,10 +3023,8 @@ impl<'a> Run<'_, 'a> {
         args: &[Span],
         handed: Option<(&[Argument<'_>], &[Val])>,
         start: u32,
-    ) {
-        let Some((module, function)) = named else {
-            return;
-        };
+    ) -> Option<usize> {
+        let (module, function) = named?;
         let outside = !module.is_empty()
             && module != "globalThis"
             && !module.starts_with('.')
@@ -3032,11 +3032,11 @@ impl<'a> Run<'_, 'a> {
             && !self.ws.is_workspace_specifier(&module)
             && self.ws.resolve_module(frame.file, &module).is_none();
         if !outside {
-            return;
+            return None;
         }
         if let Some(entry) = self.ws.catalog.ignore_entry(&module, &function).cloned() {
             self.hit(frame, "ignore", &entry.module, &entry.function, start);
-            return;
+            return None;
         }
         // A call that registers a use case's start is known: Find use cases lists what it
         // registers (Rule 6.15). Only when it is handed a function where the entry point says:
@@ -3044,19 +3044,17 @@ impl<'a> Run<'_, 'a> {
         // call was handed, after its arguments ran: `schedule("x", cb, (cb = null))` hands `cb`.
         let path: Vec<&str> = function.split('.').collect();
         // The first entry that matches, as discovery takes it (`suggest::entry_point_of`).
+        // The function it registers runs later, not in this call: the caller does not run it here.
         if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
             && let Some((written, vals)) = handed
-            && handler
-                .indexes()
-                .iter()
-                .any(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
+            && let Some(&registered) = handler.indexes().iter().find(|&&i| {
+                crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_)))
+            })
         {
-            return;
+            return Some(registered);
         }
         let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
-        let Some(exact) = keys.first().cloned() else {
-            return;
-        };
+        let exact = keys.first().cloned()?;
         let site = self.line_of(frame.file, start);
         // As written, on one line, so a person can point at an argument (design: Teaching Flowmap).
         let file = self.ws.files.at(frame.file);
@@ -3070,6 +3068,7 @@ impl<'a> Run<'_, 'a> {
             callee,
             args,
         });
+        None
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -3162,7 +3161,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn ty_in(&self, file: usize, t: &TSType<'_>, depth: u8) -> Ty {
-        use crate::workspace::TypeDef;
+        use crate::workspace::{MAX_ALIAS_DEPTH, TypeDef};
         let f = self.ws.files.at(file);
         let members_of = |sigs: &[TSSignature<'_>], depth: u8| self.members_ty(file, sigs, depth);
         match t {
@@ -3172,8 +3171,8 @@ impl<'a> Run<'_, 'a> {
                 };
                 let name = id.name.as_str();
                 match f.types.get(name) {
-                    Some(TypeDef::Alias(t)) if depth < 4 => self.ty_in(file, t, depth + 1),
-                    Some(TypeDef::Interface(body)) if depth < 4 => members_of(&body.body, depth),
+                    Some(TypeDef::Alias(t)) if depth < MAX_ALIAS_DEPTH => self.ty_in(file, t, depth + 1),
+                    Some(TypeDef::Interface(body)) if depth < MAX_ALIAS_DEPTH => members_of(&body.body, depth),
                     Some(_) => Ty::default(),
                     None => Ty {
                         named: Some((self.type_module(file, name), name.to_owned())),
@@ -4082,7 +4081,7 @@ impl<'a> Run<'_, 'a> {
         let named = self.catalog_name(frame, &c.callee, &receiver);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
-        self.note_unknown(frame, &c.callee, named, &given, Some((&c.arguments, &args)), c.span.start);
+        let registered = self.note_unknown(frame, &c.callee, named, &given, Some((&c.arguments, &args)), c.span.start);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));
@@ -4096,9 +4095,13 @@ impl<'a> Run<'_, 'a> {
             self.data.at_mut(result).hint.get_or_insert_with(|| format!("{n}()"));
         }
         // A callback passed to it runs here: an array method hands it the elements, anything
-        // else the call's own result (`canvas.toBlob((blob) => …)`).
+        // else the call's own result (`canvas.toBlob((blob) => …)`). Not the function an entry point
+        // registers: it runs later, as its own use case (Rule 6.15).
         let elementwise = method.is_some_and(|m| ELEMENT_CALLBACKS.contains(&m.property.name.as_str()));
-        for a in &args {
+        for (i, a) in args.iter().enumerate() {
+            if registered == Some(i) {
+                continue;
+            }
             let Some(t) = self.target(a.clone()) else {
                 continue;
             };

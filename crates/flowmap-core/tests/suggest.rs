@@ -34,6 +34,7 @@ fn routes_stages_and_stage_events_are_found_and_tests_are_not() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one row and one run per suggestion the fixture offers, read together")]
 fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
     let src = dir.join("src");
@@ -75,6 +76,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // the walk does not run.
             "form-form-action | Form form action | components/Form.tsx#Form | User | action | components/Form.tsx:8",
             "form-save-click | Form save Click | components/Form.tsx#Form | User | Click | components/Form.tsx:save",
+            // A named and an inline handler on one line: each its own use case.
+            "mixed-save-click | Mixed save Click | components/Mixed.tsx#Mixed | User | Click | components/Mixed.tsx:save",
+            "mixed-b-click | Mixed b Click | components/Mixed.tsx#Mixed | User | Click | components/Mixed.tsx:7",
             "pair-a-click | Pair a Click | components/Pair.tsx#Pair | User | Click | components/Pair.tsx:3",
             "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
@@ -87,6 +91,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-after-digest | registerAfter digest | jobs/after.ts#startAfter | Queue | - | jobs/after.ts:digest",
             "register-after-inline-digest | registerAfter inline-digest | jobs/after.ts#startInline | Queue | - | jobs/after.ts:inline-digest",
             "register-after-digest-job | registerAfter digest job | jobs/after.ts#startSpaced | Queue | - | jobs/after.ts:25",
+            // A written type that is a local alias, followed to the import it names.
+            "register-after-aliased | registerAfter aliased | jobs/aliased.ts#startAliased | Queue | - | jobs/aliased.ts:aliased",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
             "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
             // Kept under a name at the top level too (`task`): the same entry, offered once.
@@ -106,6 +112,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
             // And a block's, a loop's or a catch's only inside it.
             "schedule-0-7 | schedule 0 7 * * * | jobs/shadowed.ts#startBlock | Scheduler | - | jobs/shadowed.ts:42",
+            // Names in types are not locals: they hide nothing.
+            "schedule-0-3 | schedule 0 3 * * * | jobs/shadowed.ts#startTypedName | Scheduler | - | jobs/shadowed.ts:69",
             // A parameter's written type names the module (`jobs: Jobs`).
             "register-after-typed-param | registerAfter typed-param | jobs/typed-param.ts#startTyped | Queue | - | jobs/typed-param.ts:typed-param",
             // Not found: a parameter named as an import (jobs/shadowed.ts), a spread before the
@@ -173,6 +181,18 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(twice.contains("jobs/send.ts#sendDigest") && !twice.contains("/second"), "{twice}");
     let block = &traces["schedule-0-7"];
     assert!(block.contains("/block") && !block.contains("/block-local"), "{block}");
+    // What an inline DOM handler registers runs later, not on the click.
+    let deferred = &traces["deferred-button-click"];
+    assert!(!deferred.contains("/deferred"), "{deferred}");
+    // A line site is the inline handler's; the named one on its line is matched by its name only.
+    let inline = &traces["mixed-b-click"];
+    assert!(inline.contains("/inline") && !inline.contains("/save"), "{inline}");
+    let save = &traces["mixed-save-click"];
+    assert!(save.contains("/save") && !save.contains("/inline"), "{save}");
+    let typed = &traces["schedule-0-3"];
+    assert!(typed.contains("/typed-name"), "{typed}");
+    let aliased = &traces["register-after-aliased"];
+    assert!(aliased.contains("jobs/send.ts#sendDigest") && !aliased.contains("jobs/aliased.ts#before"), "{aliased}");
 }
 
 #[test]
