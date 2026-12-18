@@ -590,11 +590,16 @@ struct Run<'w, 'a> {
     /// The box of the event or site handler running: a function made in it now runs only inside
     /// that handler, and an entry holds one site, so it offers no start (Rule 6.16).
     deferred: Option<String>,
-    /// Functions made while their box ran as a handler (`deferred`), by index into `closures`.
+    /// Functions made while their box ran as a handler (`deferred`), or while their box's own
+    /// body was not running (`live`), by index into `closures`: they offer no start.
     deferred_closures: HashSet<usize>,
+    /// How many walks of each box's own body are running (the entry's, and functions entered
+    /// that are not closures). A closure that runs after its maker returned is not live, and a
+    /// function made in it is never made when the maker is walked as an entry (Rule 6.16).
+    live: HashMap<String, usize>,
     /// Boxes, other than the entry, where constants pruned a branch (`prune`) or a `switch`'s
-    /// cases: walked as an entry they may run another branch, so a key there may find another
-    /// function (Rule 6.16).
+    /// cases, and the boxes that called them there: walked as an entry they may run another branch,
+    /// so a key there may find another function (Rule 6.16).
     decided: HashSet<String>,
     /// What those decisions skipped (file, start, end), once each however often the walk passes:
     /// a function made there, walked as an entry, may be the first on a line that the function
@@ -745,6 +750,15 @@ fn same_val(a: &Val, b: &Val) -> bool {
     }
 }
 
+/// The first of `listed` that is written in a call (`suggest::handler_arg`) and gave a function
+/// when the call ran: the argument an entry point registers (Rule 6.15).
+fn first_handed_fn(listed: &[usize], written: &[Argument<'_>], vals: &[Val]) -> Option<usize> {
+    listed
+        .iter()
+        .copied()
+        .find(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
+}
+
 /// After an undecided branch: a local holds what either side left in it.
 fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
     for (k, v) in other {
@@ -876,6 +890,7 @@ fn setup<'w, 'a>(
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
         deferred: None,
         deferred_closures: HashSet::new(),
+        live: HashMap::new(),
         decided: HashSet::new(),
         pruned: BTreeSet::new(),
         entry_actor: entry.actor.clone(),
@@ -967,6 +982,7 @@ fn setup<'w, 'a>(
         }
     }
     frame.inset.extend(&given);
+    r.live.insert(entry.entry.clone(), 1);
     r.exec_body(&mut frame, def);
     // A site the render never reaches (the code moved, or the name is wrong) is an error,
     // not an empty diagram.
@@ -1898,6 +1914,23 @@ impl<'a> Run<'_, 'a> {
 
     // ----- statements -----
 
+    /// `exec_body` for a function entered; one that is not a closure keeps its box live while
+    /// it runs.
+    fn walk_body(&mut self, frame: &mut Frame, def: FnDef<'a>, box_id: &str, closure: bool) {
+        if closure {
+            self.exec_body(frame, def);
+            return;
+        }
+        *self.live.entry(box_id.to_owned()).or_default() += 1;
+        self.exec_body(frame, def);
+        if let Some(n) = self.live.get_mut(box_id) {
+            *n -= 1;
+            if *n == 0 {
+                self.live.remove(box_id);
+            }
+        }
+    }
+
     fn exec_body(&mut self, frame: &mut Frame, def: FnDef<'a>) {
         match def {
             FnDef::Func(f) => {
@@ -2218,9 +2251,14 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Notes that constants skipped `skipped` in `frame`'s box, unless that box is the entry,
-    /// which runs alike when walked on its own (Rule 6.16).
+    /// which runs alike when walked on its own. The boxes on the stack above it, the entry's
+    /// own aside, are decided too: walked as an entry, the constant they passed down is unknown
+    /// (Rule 6.16).
     fn mark_decided(&mut self, frame: &Frame, skipped: Span) {
-        if self.stack.first() != Some(&frame.box_id) {
+        if let Some((entry, above)) = self.stack.split_first()
+            && *entry != frame.box_id
+        {
+            self.decided.extend(above.iter().filter(|b| *b != entry).cloned());
             self.decided.insert(frame.box_id.clone());
             self.pruned.insert((frame.file, skipped.start, skipped.end));
         }
@@ -2271,7 +2309,7 @@ impl<'a> Run<'_, 'a> {
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
         self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
         let c = self.closures.len() - 1;
-        if self.deferred.as_deref() == Some(frame.box_id.as_str()) {
+        if self.deferred.as_deref() == Some(frame.box_id.as_str()) || !self.live.contains_key(&frame.box_id) {
             self.deferred_closures.insert(c);
         }
         let at = (frame.file, def.span_start());
@@ -3055,6 +3093,12 @@ impl<'a> Run<'_, 'a> {
         handler([read, typed].into_iter().flatten().min_by_key(at)?)
     }
 
+    /// The argument of a call that an entry point registers (`entry_point_handler`): the first it
+    /// lists that is written there and gave a function when the call ran (Rule 6.15).
+    fn registered_arg(&self, frame: &Frame, callee: &Expression<'_>, written: &[Argument<'_>], vals: &[Val]) -> Option<usize> {
+        first_handed_fn(self.entry_point_handler(frame, callee)?, written, vals)
+    }
+
     /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
     fn hands_fn(&self, frame: &Frame, args: &[Argument<'_>], i: usize) -> bool {
         crate::suggest::handler_arg(args, i)
@@ -3252,9 +3296,7 @@ impl<'a> Run<'_, 'a> {
         // The function it registers runs later, not in this call: the caller does not run it here.
         if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
             && let Some((c, vals)) = call
-            && let Some(&registered) = handler.indexes().iter().find(|&&i| {
-                crate::suggest::handler_arg(&c.arguments, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_)))
-            })
+            && let Some(registered) = first_handed_fn(handler.indexes(), &c.arguments, vals)
         {
             return Some(registered);
         }
@@ -4538,7 +4580,10 @@ impl<'a> Run<'_, 'a> {
         let named = self.call_name(frame, &c.callee, &receiver);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
-        let registered = self.note_unknown(frame, &c.callee, named, &given, c.span.start, Some((c, &args)));
+        let noted = self.note_unknown(frame, &c.callee, named, &given, c.span.start, Some((c, &args)));
+        // The function an entry point registers, as discovery reads the call (a `module = "*"`
+        // entry on a receiver with no catalog name too), else by the catalog's name for it.
+        let registered = self.registered_arg(frame, &c.callee, &c.arguments, &args).or(noted);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));
@@ -4781,7 +4826,7 @@ impl<'a> Run<'_, 'a> {
             callee.inset.extend(&frame.inset);
             callee.conds = frame.conds.clone();
             self.inline_depth += 1;
-            self.exec_body(&mut callee, t.def);
+            self.walk_body(&mut callee, t.def, &t.box_id, t.closure);
             self.inline_depth -= 1;
         } else {
             let entry_len = self.stack.len();
@@ -4800,7 +4845,7 @@ impl<'a> Run<'_, 'a> {
             let outer_deepest = std::mem::replace(&mut self.deepest, entry_len);
             let outer_inline = self.deepest_inline.take();
             self.stack.push(t.box_id.clone());
-            self.exec_body(&mut callee, t.def);
+            self.walk_body(&mut callee, t.def, &t.box_id, t.closure);
             self.stack.pop();
             let reach = summary::Reach {
                 calls: self.deepest.saturating_sub(entry_len),

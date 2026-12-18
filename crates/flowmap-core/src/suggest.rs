@@ -1622,7 +1622,10 @@ impl<'a> Entries<'_, 'a> {
         self.out.push((start, Suggestion { id: slug(&title), title, entry, at, package: None }));
     }
 
-    fn call(&mut self, it: &CallExpression<'_>) {
+    /// Offers the registration `it` is, when an entry point names it. Returns the argument of an
+    /// inline handler it matched, offered or not: the walk runs that function later, as its own
+    /// use case, so what it registers in turn is never met (Rule 6.15).
+    fn call(&mut self, it: &CallExpression<'_>) -> Option<usize> {
         let class = self.inside.and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
         let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.local(root);
         // A block's or a nested function's name of the root hides the registering function's type for it.
@@ -1638,7 +1641,7 @@ impl<'a> Entries<'_, 'a> {
         let Some((EntryPoint::Call { handler, title, actor, .. }, last)) =
             entry_point_of(self.ws, self.file, class, is_local, type_of, &it.callee)
         else {
-            return;
+            return None;
         };
         let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
         let hidden = |name: &str| self.shadowed.iter().any(|s| s == name);
@@ -1646,7 +1649,7 @@ impl<'a> Entries<'_, 'a> {
         // function by a name the registering function does not bind (`named_fn`), or for a
         // keyed site one it makes (`const run = async () => …`) unless a local that is no
         // function hides it (`made_fn`).
-        let Some((index, inline, named_fn)) = handler.indexes().iter().find_map(|&i| {
+        let (index, inline, named_fn) = handler.indexes().iter().find_map(|&i| {
             let h = handler_arg(&it.arguments, i)?.without_parentheses();
             let named_fn = match h {
                 Expression::Identifier(id) if !hidden(id.name.as_str()) && !self.local(id.name.as_str()) => own(id.name.as_str()),
@@ -1656,9 +1659,7 @@ impl<'a> Entries<'_, 'a> {
                 && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.contains(id.name.as_str())));
             let inline = function_start(h);
             (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
-        }) else {
-            return;
-        };
+        })?;
         let by_arg = title.and_then(|i| handler_arg(&it.arguments, i)).and_then(|a| self.text(a));
         let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
         let title = by_arg.or(by_key).map_or_else(|| last.clone(), |t| format!("{last} {t}"));
@@ -1687,6 +1688,7 @@ impl<'a> Entries<'_, 'a> {
                 }
             }
         }
+        inline.map(|_| index)
     }
 
     /// The actor of the entry point a DOM element's prop names, if one does. The catalog lists
@@ -1784,8 +1786,20 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        self.call(it);
-        walk::walk_call_expression(self, it);
+        let Some(deferred) = self.call(it) else {
+            walk::walk_call_expression(self, it);
+            return;
+        };
+        // The registered inline handler's body is skipped; the callee and other arguments are read.
+        self.visit_expression(&it.callee);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for (i, a) in it.arguments.iter().enumerate() {
+            if i != deferred {
+                self.visit_argument(a);
+            }
+        }
     }
 
     // A block's names, a loop head's and a `catch`'s hide the file's own inside it only.
