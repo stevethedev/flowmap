@@ -1912,14 +1912,14 @@ impl<'a> Entries<'_, 'a> {
 
     /// The line, prop and span of an inline function an entry-point prop holds, on any element: a
     /// line site matches it (`covered`).
-    fn inline_handler(&self, item: &JSXAttributeItem<'_>) -> Option<(usize, String, oxc_span::Span)> {
+    fn inline_handler(&self, item: &JSXAttributeItem<'_>) -> Option<(usize, String, Span)> {
         let JSXAttributeItem::Attribute(attr) = item else { return None };
         let (JSXAttributeName::Identifier(name), Some(JSXAttributeValue::ExpressionContainer(value))) = (&attr.name, &attr.value) else {
             return None;
         };
         let e = value.expression.as_expression().filter(|e| function_start(e).is_some())?;
         self.dom_actor(name.name.as_str())?;
-        Some((line(self.file.text, attr.span.start), name.name.to_string(), e.span()))
+        Some((line(self.file.text, attr.span.start), name.name.to_string(), (e.span().start, e.span().end)))
     }
 
     fn dom(&mut self, it: &JSXOpeningElement<'_>) {
@@ -2008,7 +2008,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        let deferred: Vec<usize> = match self.call(it) {
+        let skipped: Vec<usize> = match self.call(it) {
             Some(handler) => vec![handler],
             // A React hook's functions run when React calls them, which the walk does not (it makes
             // them only), except `useMemo`'s, which runs while rendering.
@@ -2021,12 +2021,12 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
                 .collect(),
             None => Vec::new(),
         };
-        if deferred.is_empty() {
+        if skipped.is_empty() {
             walk::walk_call_expression(self, it);
             return;
         }
         // A deferred inline function's body is skipped; the callee and other arguments are read.
-        for a in deferred.iter().filter_map(|&i| it.arguments.get(i)) {
+        for a in skipped.iter().filter_map(|&i| it.arguments.get(i)) {
             self.deferred.push((a.span().start, a.span().end));
         }
         self.visit_expression(&it.callee);
@@ -2034,7 +2034,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             self.visit_ts_type_parameter_instantiation(t);
         }
         for (i, a) in it.arguments.iter().enumerate() {
-            if !deferred.contains(&i) {
+            if !skipped.contains(&i) {
                 self.visit_argument(a);
             }
         }
@@ -2100,7 +2100,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         for item in &it.attributes {
             // What it registers runs on the event, later: a route or stage event in it is not offered either.
             if let Some((.., span)) = self.inline_handler(item) {
-                self.deferred.push((span.start, span.end));
+                self.deferred.push(span);
                 continue;
             }
             self.visit_jsx_attribute_item(item);
