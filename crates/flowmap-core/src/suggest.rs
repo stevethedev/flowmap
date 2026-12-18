@@ -228,22 +228,20 @@ fn first_per_entry(found: BTreeMap<(String, u32), (u32, u32, Suggestion)>) -> Ve
     // or one named handler registered twice. A later one would run the first, so it is not
     // offered. A site without an event is collected whatever its actor (`registerJob('daily', …)`
     // and `scheduleJob('daily', …)`); a DOM event's prop and a named handler's own entry are run
-    // per actor. First is the walk's order: by file, then where the registration call starts.
+    // per actor. First is the walk's order: by file, then where the registration call starts, then
+    // where the handler does (two inline handlers in one call), which no two suggestions share.
     let key = |s: &Suggestion| {
         let e = &s.entry;
         let actor = (e.event.is_some() || e.site.is_none()).then(|| e.actor.clone());
         (e.entry.clone(), actor, e.event.clone(), e.site.clone())
     };
-    let mut first: BTreeMap<_, (&str, u32)> = BTreeMap::new();
-    for ((file, _), (_, order, s)) in &found {
-        let at = (file.as_str(), *order);
+    let mut first: BTreeMap<_, (&str, u32, u32)> = BTreeMap::new();
+    for ((file, start), (_, order, s)) in &found {
+        let at = (file.as_str(), *order, *start);
         first.entry(key(s)).and_modify(|f| *f = (*f).min(at)).or_insert(at);
     }
-    let mut kept = BTreeSet::new();
-    let keep: Vec<bool> = found
-        .iter()
-        .map(|((file, _), (_, order, s))| first.get(&key(s)) == Some(&(file.as_str(), *order)) && kept.insert(key(s)))
-        .collect();
+    let keep: Vec<bool> =
+        found.iter().map(|((file, start), (_, order, s))| first.get(&key(s)) == Some(&(file.as_str(), *order, *start))).collect();
     found.into_values().zip(keep).filter_map(|((.., s), k)| k.then_some(s)).collect()
 }
 
