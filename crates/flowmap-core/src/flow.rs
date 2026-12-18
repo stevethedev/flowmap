@@ -681,6 +681,15 @@ fn same_val(a: &Val, b: &Val) -> bool {
     }
 }
 
+/// The first of `listed` that is written in a call (`suggest::handler_arg`) and gave a function
+/// when the call ran: the argument an entry point registers (Rule 6.15).
+fn first_handed_fn(listed: &[usize], written: &[Argument<'_>], vals: &[Val]) -> Option<usize> {
+    listed
+        .iter()
+        .copied()
+        .find(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
+}
+
 /// After an undecided branch: a local holds what either side left in it.
 fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
     for (k, v) in other {
@@ -2947,11 +2956,7 @@ impl<'a> Run<'_, 'a> {
     /// The argument of a call that an entry point registers (`entry_point_handler`): the first it
     /// lists that is written there and gave a function when the call ran (Rule 6.15).
     fn registered_arg(&self, frame: &Frame, callee: &Expression<'_>, written: &[Argument<'_>], vals: &[Val]) -> Option<usize> {
-        let listed = self.entry_point_handler(frame, callee)?;
-        listed
-            .iter()
-            .copied()
-            .find(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
+        first_handed_fn(self.entry_point_handler(frame, callee)?, written, vals)
     }
 
     /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
@@ -3157,9 +3162,7 @@ impl<'a> Run<'_, 'a> {
         // The function it registers runs later, not in this call: the caller does not run it here.
         if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
             && let Some((c, vals)) = call
-            && let Some(&registered) = handler.indexes().iter().find(|&&i| {
-                crate::suggest::handler_arg(&c.arguments, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_)))
-            })
+            && let Some(registered) = first_handed_fn(handler.indexes(), &c.arguments, vals)
         {
             return Some(registered);
         }
