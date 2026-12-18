@@ -5209,8 +5209,10 @@ impl<'a> Run<'_, 'a> {
         // An event prop: `on` and the event (`onClick`).
         let event = h.prop.strip_prefix("on").unwrap_or(&h.prop);
         let ev = self.event_datum(&h.site, event);
-        // An entry with a site names its actor (a jsx entry point's, Rule 6.15); otherwise the User.
-        let actor = if self.site.is_some() { self.entry_actor.clone() } else { "User".to_owned() };
+        // An entry with a site names its actor; otherwise the jsx entry point that names the prop
+        // does (Rule 6.15), or the User.
+        let actor =
+            if self.site.is_some() { self.entry_actor.clone() } else { self.ws.catalog.jsx_actor(&h.prop).unwrap_or("User").to_owned() };
         self.actors.push(format!("actor {actor} : dom-event {} {}", h.prop, h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
         frame.locals = t.env;
