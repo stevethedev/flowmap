@@ -16,3 +16,8 @@ export function Deferred() {
     </button>
   )
 }
+
+// A route an inline DOM handler registers runs later too: only the DOM event is offered.
+export function DeferredRoute({ app }: { app: { get(path: string, handler: () => Promise<Response>): void } }) {
+  return <button onClick={() => app.get('/later-click', async () => fetch('/later-click'))}>Later</button>
+}
