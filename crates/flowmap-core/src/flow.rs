@@ -691,7 +691,6 @@ fn first_handed_fn(listed: &[usize], written: &[Argument<'_>], vals: &[Val]) -> 
         .find(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
 }
 
-/// After an undecided branch: a local holds what either side left in it.
 /// A branch constants may skip (`if`, `switch` case, conditional): its span, and whether it
 /// holds a function the walk could make (Rule 6.16).
 trait Branch: GetSpan {
@@ -733,6 +732,7 @@ impl<'a> Visit<'a> for HoldsFn {
     }
 }
 
+/// After an undecided branch: a local holds what either side left in it.
 fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
     for (k, v) in other {
         match into.get_mut(&k) {
