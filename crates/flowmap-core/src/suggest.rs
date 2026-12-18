@@ -2252,7 +2252,7 @@ mod tests {
         let catalog = Catalog::builtin();
         let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
         let imports = &ws.files.at(0).imports;
-        let calls: Vec<&Expression<'_>> = programs[0]
+        let read: Vec<(Option<&str>, bool, bool)> = programs[0]
             .body
             .iter()
             .filter_map(|s| match s {
@@ -2262,17 +2262,28 @@ mod tests {
                 },
                 _ => None,
             })
+            .map(|callee| {
+                let walk = crate::workspace::react_hook(imports, &|_| false, callee).is_some_and(|h| h == "useCallback");
+                (
+                    main.get(callee.span().start as usize..callee.span().end as usize),
+                    super::is_use_callback(imports, &|_| false, callee),
+                    walk,
+                )
+            })
             .collect();
-        assert_eq!(calls.len(), 9);
-        for callee in calls {
-            let walk = crate::workspace::react_hook(imports, &|_| false, callee).is_some_and(|h| h == "useCallback");
-            assert_eq!(
-                super::is_use_callback(imports, &|_| false, callee),
-                walk,
-                "{:?}",
-                main.get(callee.span().start as usize..callee.span().end as usize)
-            );
-        }
+        let expected = [
+            ("useCallback", true),
+            ("useCb", true),
+            ("React.useCallback", true),
+            ("R.useCallback", true),
+            ("useState.useCallback", true),
+            ("(useCallback)", false),
+            ("(React.useCallback)", false),
+            ("other", false),
+            ("hooks.useCallback", false),
+        ];
+        let expected: Vec<(Option<&str>, bool, bool)> = expected.iter().map(|&(c, b)| (Some(c), b, b)).collect();
+        assert_eq!(read, expected);
     }
 
     /// A function made in an arrow's expression body is not made at the top level: another
