@@ -141,8 +141,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 FnDef::Func(func) => &*func.params,
                 FnDef::Arrow(a) => &*a.params,
             };
-            let Bound { names: locals, types, .. } = bound_in(def, params);
-            let scopes = Scopes::with_locals(ws, i, def, locals);
+            let scopes = Scopes::with_locals(ws, i, def, bound_in(def, params));
             // The file's top level and its own body, walked once (`made_in`).
             let made: BTreeSet<String> = top.union(&scopes.local_fns).cloned().collect();
             let shadowed = params_of(params);
@@ -153,7 +152,6 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 inside: Some(name.as_str()),
                 made: &made,
                 scopes,
-                types: &types,
                 own: shadowed.len(),
                 shadowed,
                 prop: None,
@@ -403,8 +401,8 @@ pub(crate) struct Schedules<'w, 'a> {
     repeat_locals: BTreeSet<String>,
     /// Whether the declarators being read are a `const` declaration's.
     in_const: bool,
-    /// How many functions being read the walk does not run in setup: one a DOM element's event
-    /// prop holds, or one handed to a `useCallback` bound to no name. Adds in them are no schedules.
+    /// How many functions being read the walk does not run in setup: one a DOM element's attribute
+    /// holds, or one handed to a `useCallback` bound to no name. Adds in them are no schedules.
     deferred: usize,
     /// Where each `useCallback` call bound to a name starts: `named` holds its function, which
     /// runs when called by that name.
@@ -954,13 +952,22 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                 o => self.made_for(o),
             };
             let method = m.property.name.as_str();
-            let typed = client.and_then(|c| self.sinks.iter().find(|s| names(s.method, method) && self.client_fits(&c, s)).map(|s| (s, c)));
-            // A sink fitting a client of a known type decides; else one named by the method alone
-            // (`on_handed`) may: a client a call made fits every sink, which the walk may not find.
-            let decides = typed.as_ref().is_some_and(|(_, c)| c.made_by.is_some() || c.class.is_some());
-            let queue = typed
-                .and_then(|(s, c)| self.scheduled(s, it, c.queue.as_ref()))
-                .or_else(|| if decides { None } else { self.on_handed(&m.object, it, method) });
+            let fits = |c: &Client, s: &ScheduleSink<'_>| names(s.method, method) && self.client_fits(c, s);
+            // The first sink fitting a client of a known type decides. A client a call made fits
+            // every sink of the method, and the walk finds one by a type the lookup does not know:
+            // the first that schedules the add, else one named by the method alone (`on_handed`).
+            let queue = match &client {
+                Some(c) if c.made_by.is_some() || c.class.is_some() => {
+                    self.sinks.iter().find(|s| fits(c, s)).and_then(|s| self.scheduled(s, it, c.queue.as_ref()))
+                }
+                Some(c) => self
+                    .sinks
+                    .iter()
+                    .filter(|s| fits(c, s))
+                    .find_map(|s| self.scheduled(s, it, c.queue.as_ref()))
+                    .or_else(|| self.on_handed(&m.object, it, method)),
+                None => self.on_handed(&m.object, it, method),
+            };
             if let Some(q) = queue.filter(|_| self.deferred == 0 && self.runs(it.span.start)) {
                 self.out.push((it.span.start, q));
             }
@@ -990,7 +997,7 @@ enum Later {
 }
 
 /// The rules a visit of a function's setup defers by, as the walk runs it: what a call hands
-/// that runs later (`Later`), and a function a DOM element's event prop holds. `Schedules` reads
+/// that runs later (`Later`), and a function a DOM element's attribute holds. `Schedules` reads
 /// adds by them, and `Callees` the named functions an add's holder calls, so both skip alike.
 trait Setup<'a>: Visit<'a> + Sized {
     fn later(&self, it: &CallExpression<'_>) -> Option<Later>;
@@ -1024,7 +1031,9 @@ trait Setup<'a>: Visit<'a> + Sized {
         }
     }
 
-    // A function a DOM element's event prop holds runs on its event, not in setup.
+    // A function a DOM element's attribute holds is not run in setup: an event prop's, or an
+    // entry prop's a catalog names (`action`), runs on its own, and any other is data to the walk
+    // (`flow::Run::eval_jsx` calls only a component).
     fn visit_setup_jsx(&mut self, it: &JSXOpeningElement<'a>) {
         if !matches!(it.name, JSXElementName::Identifier(_)) {
             return walk::walk_jsx_opening_element(self, it);
@@ -1035,9 +1044,8 @@ trait Setup<'a>: Visit<'a> + Sized {
         }
         for item in &it.attributes {
             let deferred = matches!(item, JSXAttributeItem::Attribute(attr)
-                if matches!(&attr.name, JSXAttributeName::Identifier(n) if n.name.starts_with("on"))
-                    && matches!(&attr.value, Some(JSXAttributeValue::ExpressionContainer(c))
-                        if c.expression.as_expression().and_then(function_start).is_some()));
+                if matches!(&attr.value, Some(JSXAttributeValue::ExpressionContainer(c))
+                    if c.expression.as_expression().and_then(function_start).is_some()));
             if deferred {
                 self.deferring(|v| v.visit_jsx_attribute_item(item));
             } else {
@@ -1281,18 +1289,45 @@ pub(crate) struct Scopes {
     /// parameters were around where its block began: a parameter of the same name past those is
     /// deeper, and hides it.
     scoped: Vec<(String, Option<String>, bool, usize)>,
+    /// The written types of its parameters and of what its body declares with one (`bound_in`).
+    types: BTreeMap<String, String>,
 }
 
 impl Scopes {
     /// What function `def` of `file` binds in its body, before any block.
     pub(crate) fn of(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>) -> Self {
-        Self::with_locals(ws, file, def, bound_in(def, def_params(def)).names)
+        Self::with_locals(ws, file, def, bound_in(def, def_params(def)))
     }
 
     /// As `of`, with what its body binds (`bound_in`) already read.
-    fn with_locals(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: BTreeSet<String>) -> Self {
-        let local_fns = made_in(ws, file, def, &locals);
-        Self { locals, local_fns, scoped: Vec::new() }
+    fn with_locals(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, bound: Bound) -> Self {
+        let local_fns = made_in(ws, file, def, &bound.names);
+        Self { locals: bound.names, local_fns, scoped: Vec::new(), types: bound.types }
+    }
+
+    /// The written type of `root` where the visit is, as discovery and upkeep read a call on it
+    /// (`entry_point_of`): a block's binding unless a parameter deeper than its block hides it,
+    /// then the nearest parameter of a function nested in this one, then what this one's
+    /// parameters and body declare; a name the body binds without a type has none. `params` are
+    /// the parameters around, outermost first, each with its written type where it is known;
+    /// those from `own` on are nested in this function.
+    pub(crate) fn type_of(&self, root: &str, params: &[(&str, Option<&str>)], own: usize) -> Option<String> {
+        let named = |ps: &[(&str, Option<&str>)]| ps.iter().rev().find(|(n, _)| *n == root).map(|(_, t)| t.map(str::to_owned));
+        if let Some((_, t, _, depth)) = self.scoped.iter().rev().find(|(n, ..)| n == root)
+            && named(params.get(*depth..).unwrap_or_default()).is_none()
+        {
+            return t.clone();
+        }
+        if let Some(t) = named(params.get(own..).unwrap_or_default()) {
+            return t;
+        }
+        if let Some(t) = self.types.get(root) {
+            return Some(t.clone());
+        }
+        if self.locals.contains(root) {
+            return None;
+        }
+        named(params.get(..own).unwrap_or_default()).flatten()
     }
 
     /// Whether `e` makes a function (`is_fn`), React's `useCallback` hidden where the visit binds
@@ -1302,7 +1337,7 @@ impl Scopes {
     }
 
     /// Whether `name` is bound where the visit is: in the body, or in a block around it.
-    fn local(&self, name: &str) -> bool {
+    pub(crate) fn local(&self, name: &str) -> bool {
         self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
     }
 
@@ -1512,7 +1547,6 @@ pub(crate) fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
 /// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
 fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>) -> Vec<(u32, Suggestion)> {
     let none = BTreeSet::new();
-    let no_types = BTreeMap::new();
     let mut top = Entries {
         ws,
         file: f,
@@ -1520,7 +1554,6 @@ fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>)
         inside: None,
         made: &none,
         scopes: Scopes::default(),
-        types: &no_types,
         own: 0,
         shadowed: Vec::new(),
         prop: None,
@@ -1601,10 +1634,9 @@ struct Entries<'f, 'a> {
     inside: Option<&'f str>,
     /// The names the registering function can name a handler by: made in it or at the file's top level (`made_near`).
     made: &'f BTreeSet<String>,
-    /// What the registering function binds where the visit is, which hides the file's own.
+    /// What the registering function binds where the visit is, which hides the file's own, and
+    /// the written types of its parameters and locals (`jobs: Jobs`).
     scopes: Scopes,
-    /// The written types of the registering function's parameters and locals (`jobs: Jobs`).
-    types: &'f BTreeMap<String, String>,
     /// How many of `shadowed` are the registering function's own parameters.
     own: usize,
     /// Parameter names of the functions around the call, and the names those inside the
@@ -1738,16 +1770,10 @@ impl<'a> Entries<'_, 'a> {
     fn call(&mut self, it: &CallExpression<'_>) -> Option<usize> {
         let class = self.inside.and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
         let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.local(root);
-        // A block's or a nested function's name of the root hides the registering function's type for it.
-        let type_of = |root: &str| -> Option<String> {
-            if let Some((_, t, _, depth)) = self.scopes.scoped.iter().rev().find(|(n, ..)| n == root)
-                && !self.shadowed.get(*depth..).unwrap_or_default().iter().any(|s| s == root)
-            {
-                return t.clone();
-            }
-            let nested = self.shadowed.get(self.own..).unwrap_or_default();
-            if nested.iter().any(|s| s == root) { None } else { self.types.get(root).cloned() }
-        };
+        // A block's or a nested function's name of the root hides the registering function's type
+        // for it; a nested function's parameter types are not read here.
+        let params: Vec<(&str, Option<&str>)> = self.shadowed.iter().map(|s| (s.as_str(), None)).collect();
+        let type_of = |root: &str| self.scopes.type_of(root, &params, self.own);
         let Some((EntryPoint::Call { handler, title, actor, .. }, last)) =
             entry_point_of(self.ws, self.file, class, is_local, type_of, &it.callee)
         else {
@@ -2251,6 +2277,23 @@ mod tests {
         assert_eq!(schedules(&[("main.ts", untyped)], &format!("{other}{wild_repeat}")), ["digest schedule | main.ts:digest:schedule"]);
     }
 
+    /// A client a call made, of no type a lookup knows, fits every sink of its method: the first
+    /// that schedules the add is the one, so a project's `QueueClient.add` with its own options
+    /// argument is found after the built-in bullmq `Queue.add`, as the walk finds it by the type.
+    #[test]
+    fn an_untyped_client_is_scheduled_by_the_first_sink_that_schedules_it() {
+        let catalog = "[[sink]]\nmodule = \"@acme/q\"\nfunction = \"QueueClient.add\"\npayload = 0\nactor = \"Queue\"\nrepeat_arg = 1\n";
+        let package = "{ \"name\": \"@acme/q\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(data: object, options?: object): Promise<void>;\n}\n\
+                     export interface QueueProvider {\n  createQueue(name: string): QueueClient;\n}\n";
+        let main = "import type { QueueProvider } from \"@acme/q\";\n\
+                    export async function main(provider: QueueProvider) {\n  await provider.createQueue(\"mail\").add({}, { repeat: 1 });\n}\n";
+        let files = [("main.ts", main), ("q/package.json", package), ("q/src/index.ts", index)];
+        assert_eq!(schedules(&files, catalog), ["mail schedule | main.ts:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+    }
+
     /// A parameter hides an imported function of its name: `options()` there is not the helper
     /// whose object repeats, as the walk calls it.
     #[test]
@@ -2304,6 +2347,30 @@ mod tests {
         assert_eq!(schedules(&files, ""), ["mail schedule | Page.tsx:mail:schedule"]);
         let (problem, to) = schedule_runs(&files, "", "Page.tsx#Page", "Page.tsx:mail:schedule");
         assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+    }
+
+    /// The walk calls no function a DOM element's attribute holds in setup: an entry prop a catalog
+    /// names (`props = "action"`) runs on its own, like `onClick`, and any other is data
+    /// (`flow::Run::eval_jsx`). An add in one, inline or by name, is no schedule.
+    #[test]
+    fn an_add_in_a_dom_elements_attribute_is_no_schedule() {
+        let catalog = "[[entry_point]]\nform = \"jsx\"\nprops = \"action\"\nactor = \"User\"\n";
+        let page = |body: &str| {
+            format!("import {{ Queue }} from \"bullmq\";\nexport function Page() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n")
+        };
+        let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
+        for body in [
+            format!("  return <form action={{() => {add}}}>x</form>;"),
+            format!("  const save = () => {add};\n  return <form action={{save}}>x</form>;"),
+            format!("  return <form ref={{() => {add}}}>x</form>;"),
+            format!("  return <button onClick={{() => {add}}}>x</button>;"),
+        ] {
+            let text = page(&body);
+            let files = [("Page.tsx", text.as_str())];
+            assert!(schedules(&files, catalog).is_empty(), "{text}");
+            let (_, to) = schedule_runs(&files, catalog, "Page.tsx#Page", "Page.tsx:mail:schedule");
+            assert_ne!(to, [Some("mail".to_owned())], "the walk does not run it either: {text}");
+        }
     }
 
     /// A function an entry point registers runs later, as its own use case, not in setup

@@ -440,24 +440,21 @@ pub(crate) async fn check_use_cases(state: State<'_, App>) -> Res<Vec<Health>> {
     let (root, groups, catalog) = {
         let guard = lock(&state.project);
         let p = guard.as_ref().ok_or("no project is open")?;
-        let mut groups: std::collections::BTreeMap<PathBuf, Vec<(String, flowmap_core::Entry)>> = std::collections::BTreeMap::new();
+        // A folder that is no longer the project's is its own use cases' problem, not the check's.
+        let mut groups = upkeep::Folders::new();
         for (id, c) in &p.cases {
-            let src = p.inside(&c.source).map_err(|e| e.to_string())?;
-            groups.entry(src).or_default().push((id.clone(), c.entry.clone()));
+            let src = p.inside(&c.source).map_err(|e| format!("{}: {e}", c.source));
+            groups.entry(src).or_insert_with(|| (c.source.clone(), Vec::new())).1.push((id.clone(), c.entry.clone()));
         }
         let out = (p.root.to_string_lossy().into_owned(), groups, p.catalog.clone());
         drop(guard);
         out
     };
-    let mut found = tauri::async_runtime::spawn_blocking(move || -> Res<Vec<Health>> {
-        let mut all = Vec::new();
-        for (src, cases) in groups {
-            all.extend(flowmap_core::check::check(&src, &cases, &catalog).map_err(|e| e.to_string())?);
-        }
-        Ok(all)
+    let mut found = tauri::async_runtime::spawn_blocking(move || {
+        upkeep::check_folders(groups, |src, cases| flowmap_core::check::check(src, cases, &catalog).map_err(|e| e.to_string()))
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
     for h in &mut found {
         if h.key_site.is_some() && state.with_store(|s| s.setting(&upkeep::declined(&root, &h.id))).flatten().is_some() {
             h.key_site = None;

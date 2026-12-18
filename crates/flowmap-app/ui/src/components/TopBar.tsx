@@ -383,8 +383,9 @@ export function TopBar({
               </button>
             )}
             {health && (
-              <button className="act ghost small attention" onClick={health.onOpen}>
-                {health.label}
+              <button className="act ghost attention" aria-label={health.label} title={health.label} onClick={health.onOpen}>
+                <Icon name="attention" />
+                <span className="act-words">{health.label}</span>
               </button>
             )}
           </>

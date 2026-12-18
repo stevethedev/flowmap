@@ -15,6 +15,12 @@ const ACTIONS_PX = 499;
 /** The brand, the project's folder, the separator and a use case still worth reading (about 110 px). */
 const START_NEEDS_PX = 212;
 
+/**
+ * The start column's icon buttons beside the use case, each a control and a gap: Rename or remove (⋯),
+ * and the use cases that need attention, whose words fold away here as Export's do.
+ */
+const START_ICONS_PX = 2 * (32 + 8);
+
 /** The toolbar's padding and its two column gaps in the middling layout. */
 const CHROME_PX = 12 + 16 + 2 * 8;
 
@@ -34,5 +40,10 @@ describe("the toolbar's middling layout", () => {
     const [start = 0, search = 0, ...rest] = columnMinimums(bars, 1100);
     expect(rest).toEqual([]);
     expect(Math.max(start, START_NEEDS_PX) + search + ACTIONS_PX + CHROME_PX).toBeLessThanOrEqual(NARROW_PX + 1);
+  });
+
+  it("leaves the use case's ⋯ and the attention button room too, with a commit chosen", () => {
+    const [start = 0, search = 0] = columnMinimums(bars, 1100);
+    expect(Math.max(start, START_NEEDS_PX + START_ICONS_PX) + search + ACTIONS_PX + CHROME_PX).toBeLessThanOrEqual(NARROW_PX + 1);
   });
 });

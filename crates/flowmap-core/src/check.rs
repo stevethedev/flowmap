@@ -243,8 +243,9 @@ struct Visitor<'t, 'n, 'a> {
     /// The parameters last read, for the function body that follows them.
     params: Vec<(String, Option<String>)>,
     /// What each indexed function around binds where the visit is, innermost last, as discovery
-    /// reads it: a name it binds to data is that data to the walk, whatever the file makes.
-    scopes: Vec<crate::suggest::Scopes>,
+    /// reads it: a name it binds to data is that data to the walk, whatever the file makes. Each
+    /// keeps how many of `shadowed` were around where it began: those past it are nested in it.
+    scopes: Vec<(crate::suggest::Scopes, usize)>,
     /// How many functions made by name, and not indexed, are around: `function later() {…}` in `main`.
     nested: usize,
     /// The spans of the call entry points' arguments around other than their handlers: the walk
@@ -260,9 +261,15 @@ impl Visitor<'_, '_, '_> {
         let file = ws.files.at(self.names.file);
         let class = self.inside(it.span.start);
         let class = class.as_deref().and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
-        let is_local = |root: &str| self.shadowed.iter().any(|(s, _)| s == root);
-        // The innermost parameter of that name types it; one with no written type hides an outer one's.
-        let type_of = |root: &str| self.shadowed.iter().rev().find(|(s, _)| s == root).and_then(|(_, t)| t.clone());
+        let scope = self.scopes.last();
+        let is_local = |root: &str| self.shadowed.iter().any(|(s, _)| s == root) || scope.is_some_and(|(s, _)| s.local(root));
+        // As discovery types it (`Scopes::type_of`): a block's or the body's written type, or the
+        // nearest parameter's; one with no written type hides an outer one's.
+        let params: Vec<(&str, Option<&str>)> = self.shadowed.iter().map(|(n, t)| (n.as_str(), t.as_deref())).collect();
+        let type_of = |root: &str| match scope {
+            Some((s, own)) => s.type_of(root, &params, *own),
+            None => params.iter().rev().find(|(n, _)| *n == root).and_then(|(_, t)| t.map(str::to_owned)),
+        };
         let (crate::catalog::EntryPoint::Call { handler, .. }, _) =
             crate::suggest::entry_point_of(ws, file, class, is_local, type_of, &it.callee)?
         else {
@@ -315,7 +322,7 @@ impl Visitor<'_, '_, '_> {
             read(self);
             return;
         };
-        self.scopes.push(crate::suggest::Scopes::of(ws, self.names.file, def));
+        self.scopes.push((crate::suggest::Scopes::of(ws, self.names.file, def), self.shadowed.len()));
         read(self);
         self.scopes.pop();
     }
@@ -326,10 +333,10 @@ impl Visitor<'_, '_, '_> {
         let depth = self.shadowed.len();
         // A parameter or local named `useCallback` hides React's, as discovery reads it (`Scopes::makes_fn`).
         let param = |n: &str| self.shadowed.iter().any(|(s, _)| s == n);
-        let names = self.scopes.last().map(|s| block.names(&|e| s.makes_fn(imports, &param, e)));
-        let was = names.and_then(|names| self.scopes.last_mut().map(|s| s.enter(names, depth)));
+        let names = self.scopes.last().map(|(s, _)| block.names(&|e| s.makes_fn(imports, &param, e)));
+        let was = names.and_then(|names| self.scopes.last_mut().map(|(s, _)| s.enter(names, depth)));
         read(self);
-        if let (Some(was), Some(s)) = (was, self.scopes.last_mut()) {
+        if let (Some(was), Some((s, _))) = (was, self.scopes.last_mut()) {
             s.leave(was);
         }
     }
@@ -461,7 +468,15 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let start = match it {
-            Statement::FunctionDeclaration(func) => Some(func.span.start),
+            Statement::FunctionDeclaration(func) => {
+                // The walk hoists a function declared in a body and finds a line site on its line
+                // (`flow::Run::hoist`); a top-level one is made in no function it runs.
+                let at = func.span.start;
+                if func.body.is_some() && self.spans.iter().any(|(a, b, _)| *a < at && at < *b) {
+                    self.made(at, None);
+                }
+                Some(at)
+            }
             _ => None,
         };
         self.nest(start, |v| walk::walk_statement(v, it));
@@ -539,7 +554,9 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
                 Some(Expression::Identifier(id)) if self.shadowed.iter().any(|(s, _)| s == id.name.as_str()) => None,
                 // A name the component binds to data (`const save = props.onSave`) is that data.
-                Some(Expression::Identifier(id)) if self.scopes.last().and_then(|s| s.local_fn(id.name.as_str())) == Some(false) => None,
+                Some(Expression::Identifier(id)) if self.scopes.last().and_then(|(s, _)| s.local_fn(id.name.as_str())) == Some(false) => {
+                    None
+                }
                 Some(Expression::Identifier(id)) => Some(Some(id.name.to_string())),
                 // `handlers.remove` is named `remove`, as the walk names it; read from a parameter
                 // (`actions.remove` of a prop), it is the renderer's, as discovery reads it.
@@ -612,9 +629,10 @@ impl Lookup<'_, '_> {
         };
         let p = self.places.get(sf);
         if let (Ok(line), Some(event)) = (at.parse::<usize>(), e.event.as_deref()) {
-            // A line site with an event is found by an attribute of that event on the line (`flow::site_match`).
+            // A line site with an event is found by an inline handler of that event on the line; a named
+            // one only by its name (`flow::site_match`).
             let attrs = || p.into_iter().flat_map(|p| &p.jsx_lines).filter(|(_, i, ev, _)| i == name && ev == event);
-            if !attrs().any(|(l, ..)| *l == line) {
+            if !attrs().any(|(l, _, _, n)| *l == line && n.is_none()) {
                 h.problem = Some(format!("no {event} handler is at {site}"));
                 let sites: BTreeSet<String> =
                     attrs().map(|(l, _, _, n)| n.as_ref().map_or_else(|| format!("{srel}:{l}"), |n| format!("{srel}:{n}"))).collect();
@@ -696,7 +714,9 @@ impl Lookup<'_, '_> {
         let found = site.split_once(':').is_some_and(|(srel, at)| {
             let p = self.file(srel).and_then(|sf| self.places.get(sf));
             match (at.parse::<usize>(), event) {
-                (Ok(line), Some(ev)) => p.is_some_and(|p| p.jsx_lines.iter().any(|(l, i, e, _)| *l == line && i == only && e == ev)),
+                (Ok(line), Some(ev)) => {
+                    p.is_some_and(|p| p.jsx_lines.iter().any(|(l, i, e, n)| *l == line && i == only && e == ev && n.is_none()))
+                }
                 (Ok(line), None) => p.and_then(|p| p.made.get(&line)).is_some_and(|(inside, _)| inside.as_deref() == Some(only.as_str())),
                 (Err(_), Some(_)) => p.is_some_and(|p| p.jsx_in(only, at, event)),
                 (Err(_), None) => p.is_some_and(|p| p.keys.get(at).is_some_and(|ins| ins.contains(only)) && !p.unordered(at)),
@@ -924,8 +944,11 @@ mod tests {
         let own = health_of(&[("Toolbar.tsx", inline)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:2", Some("MouseDown"));
         assert_eq!(own.problem, None, "{own:?}");
         let named = "export function Toolbar() {\n  const save = () => \"saved\";\n  return <button onClick={save}>x</button>;\n}\n";
+        // A named handler is found by its name only (`flow::site_match`): its attribute's line is
+        // no site, and the name is offered instead.
         let h = health_of(&[("Toolbar.tsx", named)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:3", Some("Click"));
-        assert_eq!(h.problem, None, "{h:?}");
+        assert_eq!(h.problem, Some("no Click handler is at Toolbar.tsx:3".into()), "{h:?}");
+        assert_eq!(sites(&h), [("Toolbar.tsx#Toolbar", Some("Toolbar.tsx:save"))], "{h:?}");
         let lost = health_of(&[("Toolbar.tsx", named)], "Toolbar.tsx#Toolbar", "Toolbar.tsx:9", Some("Click"));
         let sites: Vec<Option<&str>> = lost.candidates.iter().map(|c| c.site.as_deref()).collect();
         assert_eq!(sites, [Some("Toolbar.tsx:save")], "{lost:?}");
@@ -970,7 +993,8 @@ mod tests {
         assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, None), "{h:?}");
         let lost = health(&[("jobs/main.ts", text)], "jobs/main.ts#main", "jobs/main.ts:40");
         let sites: Vec<Option<&str>> = lost.candidates.iter().map(|c| c.site.as_deref()).collect();
-        assert_eq!(sites, [Some("jobs/main.ts:4"), Some("jobs/main.ts:6")], "{lost:?}");
+        // `later`, declared on line 3, is made there too: the walk hoists it and runs it for that site.
+        assert_eq!(sites, [Some("jobs/main.ts:3"), Some("jobs/main.ts:4"), Some("jobs/main.ts:6")], "{lost:?}");
     }
 
     /// A keyed registration moved to another file while its entry stayed: the same key there is
@@ -1123,5 +1147,57 @@ mod tests {
             [("worker.ts#Worker.init", Some("worker.ts:digest")), ("worker.ts#Worker.init", Some("worker.ts:mail"))],
             "{h:?}"
         );
+    }
+
+    /// A renamed method's line site with an event goes with it only for an inline handler on that
+    /// line: a named one is found by its name, which is offered instead.
+    #[test]
+    fn a_renamed_method_keeps_a_line_event_site_only_for_an_inline_handler() {
+        let text = "export class Panel {\n  render() {\n    const save = () => 1;\n    \
+                    return <button onClick={save}>x</button>;\n  }\n}\n";
+        let h = health_of(&[("Panel.tsx", text)], "Panel.tsx#Panel.draw", "Panel.tsx:4", Some("Click"));
+        assert_eq!(sites(&h), [("Panel.tsx#Panel.render", Some("Panel.tsx:save"))], "{h:?}");
+        let inline = text.replace("onClick={save}", "onClick={() => 2}");
+        let h = health_of(&[("Panel.tsx", &inline)], "Panel.tsx#Panel.draw", "Panel.tsx:4", Some("Click"));
+        assert_eq!(sites(&h), [("Panel.tsx#Panel.render", Some("Panel.tsx:4"))], "{h:?}");
+    }
+
+    /// A function declared by name inside the entry is made on its line, as the walk hoists it: a
+    /// line site there is kept, and a lost one is offered it.
+    #[test]
+    fn a_nested_function_declaration_is_made_on_its_line() {
+        let text = "import * as queue from \"bullish\";\nexport function main(): void {\n  function handler(job: string) {\n    \
+                    return job;\n  }\n  queue.process(\"digest\", handler);\n}\n";
+        let h = health(&[("main.ts", text)], "main.ts#main", "main.ts:3");
+        assert_eq!(h.problem, None, "{h:?}");
+        let lost = health(&[("main.ts", text)], "main.ts#main", "main.ts:40");
+        assert_eq!(sites(&lost), [("main.ts#main", Some("main.ts:3"))], "{lost:?}");
+        // At the top level a declaration is made in no function: the walk hoists bodies, not the module.
+        let top = "export function handler(job: string) {\n  return job;\n}\n";
+        let h = health(&[("main.ts", top)], "main.ts#handler", "main.ts:1");
+        assert!(h.problem.is_some(), "{h:?}");
+    }
+
+    /// A call entry point on a local with a written type (`const jobs: Jobs`), in the body or a
+    /// block, is named by its type, as discovery names it: only its handler is a site.
+    #[test]
+    fn an_entry_point_on_a_typed_local_runs_only_its_handler() {
+        let catalog = Catalog::builtin().with(
+            Catalog::parse(
+                "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.registerAfter\"\nhandler = 2\nactor = \"Queue\"\n",
+            )
+            .unwrap(),
+        );
+        let body = "import type { Jobs } from \"@acme/jobs\";\ndeclare function makeJobs(): Jobs;\nexport function main(): void {\n  \
+                    const jobs: Jobs = makeJobs();\n  jobs.registerAfter(\n    \"daily\",\n    () => 1,\n    () => 2,\n  );\n}\n";
+        let block = body.replace("  const jobs: Jobs = makeJobs();\n  jobs", "  {\n  const jobs: Jobs = makeJobs();\n  jobs");
+        let block = block.replace("  );\n}\n", "  );\n  }\n}\n");
+        for (text, before, job) in [(body, "jobs.ts:7", "jobs.ts:8"), (block.as_str(), "jobs.ts:8", "jobs.ts:9")] {
+            let h = health_with(&[("jobs.ts", text)], &catalog, "jobs.ts#main", before, None);
+            assert_eq!(h.problem, Some(format!("no function is made at {before}")), "{text}: {h:?}");
+            assert_eq!(sites(&h), [("jobs.ts#main", Some("jobs.ts:daily"))], "{text}: {h:?}");
+            let h = health_with(&[("jobs.ts", text)], &catalog, "jobs.ts#main", job, None);
+            assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, Some("jobs.ts:daily")), "{text}: {h:?}");
+        }
     }
 }

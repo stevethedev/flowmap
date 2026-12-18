@@ -410,7 +410,7 @@ npm run changeset                                # a changelog note for a change
      The toolbar's controls are quiet (no border or fill at rest): the mark, the project's name as a menu (Open folder,
      Find use cases), the use case, search, Diagram/Outline as a segmented track, Compare (a chip with × once a commit
      is chosen), a hairline, then Diagnostics (its gap count in red), Export, More (updates) and the panel toggle. At
-     1100 px the project, Compare and Export show only their icons. At 900 px (`useNarrow`; below it the actions and a
+     1100 px the project, Compare and Export show only their icons. At 960 px (`useNarrow`; below it the actions and a
      use case no longer fit beside search: `bars.test.ts`) search becomes a button that opens the field over the
      toolbar (`/`, ⌘K; `isSearchKey`), the modes one toggle, and Export moves into More. The side panel stays
      docked (floating it hid the zoom controls and minimap, and the camera centred boxes behind it). The window's

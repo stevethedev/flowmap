@@ -137,7 +137,12 @@ describe("TopBar's use-case health", () => {
     renderBar({ health: { broken: new Set(["refund"]), label: "1 use case needs attention", onOpen } });
     expect(screen.getByRole("option", { name: "Refund (needs attention)" })).toBeTruthy();
     expect(screen.getByRole("option", { name: "Pay" })).toBeTruthy();
-    await userEvent.click(screen.getByRole("button", { name: "1 use case needs attention" }));
+    const button = screen.getByRole("button", { name: "1 use case needs attention" });
+    // Its words fold away in a middling window, as Export's do (bars.css), leaving the icon and its name.
+    expect(button.getAttribute("aria-label")).toBe("1 use case needs attention");
+    expect(button.querySelector(".act-words")?.textContent).toBe("1 use case needs attention");
+    expect(button.querySelector("svg.icon")).toBeTruthy();
+    await userEvent.click(button);
     expect(onOpen).toHaveBeenCalledOnce();
   });
 });

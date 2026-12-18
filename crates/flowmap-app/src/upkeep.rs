@@ -3,9 +3,12 @@
 //! site that survives edits above a line site. The webview names a candidate by the id Rust gave
 //! its repair (`repair_id`), or a box id: never a path.
 
+use flowmap_core::Entry;
 use flowmap_core::check::{Candidate, Health};
 use flowmap_core::view::{BoxKind, Tree};
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// Where a use case is re-pointed.
 #[derive(Clone, Debug, Deserialize, ts_rs::TS)]
@@ -139,6 +142,32 @@ pub(crate) fn still(h: &Health, entry: &str, site: Option<&str>) -> Result<(), S
     }
 }
 
+/// The use cases to check, by folder: its path, or why it is no folder of the project's, with the
+/// source the use cases name it by.
+pub(crate) type Folders = BTreeMap<Result<PathBuf, String>, (String, Vec<(String, Entry)>)>;
+
+/// Checks each folder's use cases with `check`. A folder that is no folder of the project's, or
+/// does not read, gives each of its use cases that as its problem, and the others are still checked.
+pub(crate) fn check_folders(folders: Folders, check: impl Fn(&Path, &[(String, Entry)]) -> Result<Vec<Health>, String>) -> Vec<Health> {
+    let mut all = Vec::new();
+    for (src, (source, cases)) in folders {
+        let found = match src {
+            Ok(path) => check(&path, &cases).map_err(|e| format!("{source}: {e}")),
+            Err(why) => Err(why),
+        };
+        match found {
+            Ok(found) => all.extend(found),
+            Err(why) => all.extend(cases.iter().map(|(id, e)| broken(id, e, why.clone()))),
+        }
+    }
+    all
+}
+
+/// Use case `id`, as `e` says it, unhealthy for `why`.
+fn broken(id: &str, e: &Entry, why: String) -> Health {
+    Health { id: id.to_owned(), entry: e.entry.clone(), site: e.site.clone(), problem: Some(why), candidates: Vec::new(), key_site: None }
+}
+
 /// The settings key that says the person turned down a use case's key site, once and for all.
 pub(crate) fn declined(root: &str, id: &str) -> String {
     format!("key-site-declined\u{1f}{root}\u{1f}{id}")
@@ -147,6 +176,36 @@ pub(crate) fn declined(root: &str, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn case(id: &str, entry: &str, site: Option<&str>) -> (String, Entry) {
+        (id.into(), Entry { entry: entry.into(), actor: "Queue".into(), event: None, site: site.map(str::to_owned) })
+    }
+
+    /// A folder that is gone, or does not read, marks its own use cases and leaves the others checked.
+    #[test]
+    fn a_broken_folder_marks_its_use_cases_and_the_others_are_still_checked() {
+        let mut folders: Folders = BTreeMap::new();
+        folders.insert(Err("gone: not found".into()), ("gone".into(), vec![case("a", "a.ts#main", Some("a.ts:digest"))]));
+        folders.insert(Ok(PathBuf::from("/p/bad")), ("bad".into(), vec![case("b", "b.ts#main", None)]));
+        folders.insert(Ok(PathBuf::from("/p/good")), ("good".into(), vec![case("c", "c.ts#main", None)]));
+        let found = check_folders(folders, |src, cases| {
+            if src.ends_with("bad") {
+                return Err("does not read".into());
+            }
+            Ok(cases.iter().map(|(id, e)| broken(id, e, "fine".into())).map(|h| Health { problem: None, ..h }).collect())
+        });
+        let got: Vec<(&str, &str, Option<&str>, Option<&str>)> =
+            found.iter().map(|h| (h.id.as_str(), h.entry.as_str(), h.site.as_deref(), h.problem.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                ("b", "b.ts#main", None, Some("bad: does not read")),
+                ("c", "c.ts#main", None, None),
+                ("a", "a.ts#main", Some("a.ts:digest"), Some("gone: not found")),
+            ]
+        );
+        assert!(found.iter().all(|h| h.candidates.is_empty() && h.key_site.is_none()));
+    }
 
     fn health() -> Health {
         Health {
