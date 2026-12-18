@@ -619,3 +619,81 @@ fn a_function_made_in_a_returned_closure_offers_no_start() {
         drop(std::fs::remove_dir_all(dir));
     }
 }
+
+/// A function made by a closure the entry made (`register`) but called from another
+/// component's click handler (`Child`'s) runs only while that handler does, after the entry's
+/// own body has returned: no start is offered for it, and every start offered analyzes
+/// (Rule 6.16).
+#[test]
+fn a_function_made_by_a_closure_a_handler_calls_offers_no_start() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-closure-in-handler-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+    let app = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { save } from \"./store\";\n",
+        "function Child({ register }: { register: () => void }) {\n",
+        "  return <button onClick={() => register()}>Go</button>;\n",
+        "}\n",
+        "export function App() {\n",
+        "  const register = () => queue.process(\"digest\", (j: string) => save(j));\n",
+        "  return <Child register={register} />;\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("app.tsx"), app).unwrap();
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process");
+    assert!(process.is_some_and(|u| u.starts.is_empty()), "{:#?}", model.unknown_calls());
+    for u in model.unknown_calls() {
+        for s in &u.starts {
+            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+            assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
+        }
+    }
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// An object kept in a variable and then handed (`router.route(options)`) holding one function
+/// is that function; its call did not make it, so it starts at its own line. One holding two
+/// functions offers none (Rule 6.16).
+#[test]
+fn a_function_in_a_stored_object_argument_starts_at_its_line() {
+    for (name, fields, want) in [
+        ("one", "  handler: (job: string) => save(job),\n", Some((0, "worker.ts#main", "worker.ts:6"))),
+        ("two", "  before: (job: string) => save(job),\n  handler: (job: string) => save(job),\n", None),
+    ] {
+        let dir = std::env::temp_dir().join(format!("flowmap-start-stored-object-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+        let worker = [
+            "import * as router from \"routerish\";\n",
+            "import { save } from \"./store\";\n",
+            "export function main(): void {\n",
+            "  const options = {\n",
+            "  url: \"/x\",\n",
+            fields,
+            "  };\n",
+            "  router.route(options);\n",
+            "}\n",
+        ]
+        .concat();
+        std::fs::write(dir.join("worker.ts"), worker).unwrap();
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let opts = Options::new(Tier::One, Level::Function);
+        let model = analyze_model(&dir, &entry, &opts).unwrap();
+        let route = model.unknown_calls().iter().find(|u| u.callee == "router.route").unwrap();
+        let starts: Vec<_> = route.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
+        let want: Vec<_> = want.into_iter().map(|(arg, entry, site)| (arg, entry, Some(site))).collect();
+        assert_eq!(starts, want, "{name}: {route:#?}");
+        for s in &route.starts {
+            let started = Entry { entry: s.entry.clone(), actor: "Client".into(), event: None, site: s.site.clone() };
+            let trace = analyze_model(&dir, &started, &opts).map(|m| m.trace_at(Level::Function).to_string());
+            assert!(trace.as_ref().is_ok_and(|t| t.contains("store.ts#save")), "{name}: {s:?} finds nothing: {trace:?}");
+        }
+        drop(std::fs::remove_dir_all(dir));
+    }
+}

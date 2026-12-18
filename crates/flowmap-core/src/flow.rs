@@ -905,8 +905,8 @@ fn setup<'w, 'a>(
         }
     }
     frame.inset.extend(&given);
-    r.live.insert(entry.entry.clone(), 1);
-    r.exec_body(&mut frame, def);
+    // Live only while its own body runs: the handlers `finish` runs come after (Rule 6.16).
+    r.walk_body(&mut frame, def, &entry.entry, false);
     // A site the render never reaches (the code moved, or the name is wrong) is an error,
     // not an empty diagram.
     if let Some(site) = r.site.as_ref().filter(|_| r.handlers.is_empty()) {
@@ -3201,8 +3201,8 @@ impl<'a> Run<'_, 'a> {
     /// walk meets there, in any call, known or not: a key finds the first function its call is
     /// handed (`start_keys`), a line the first function made on it (`made`). A line or key is
     /// offered only to the function that owns it (Rule 6.16). An object argument holding one
-    /// function (`route({ url, handler })`) is that function at that argument; one holding more
-    /// offers none.
+    /// function (`route({ url, handler })`), written in the call or kept in a variable first, is
+    /// that function at that argument; one holding more offers none.
     fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
         let is_fn = |v: &&Val| matches!(v, Val::Func(..) | Val::Closure(_));
         let handed: Vec<Option<&Val>> = handed
@@ -3210,6 +3210,11 @@ impl<'a> Run<'_, 'a> {
             .map(|v| match v {
                 Val::Group(items, ..) => match items.iter().map(|(_, v)| v).filter(is_fn).collect::<Vec<_>>()[..] {
                     [f] => Some(f),
+                    _ => None,
+                },
+                // An object kept in a variable first: its functions are the datum's `fn_fields`.
+                Val::Data(ds) => match (ds.len(), ds.first().and_then(|d| self.fn_fields.get(d)).map(Vec::as_slice)) {
+                    (1, Some([(_, f)])) => Some(f).filter(is_fn),
                     _ => None,
                 },
                 v => Some(v).filter(is_fn),
