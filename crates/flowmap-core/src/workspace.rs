@@ -673,13 +673,24 @@ impl<'a> Workspace<'a> {
 
     /// The name a type declared as `t` in `tf` is exported under by its package, for the
     /// catalog: `export { Client as QueueClient }` names `Client` `QueueClient`. The package's
-    /// entry is looked in first, then its other files; a type exported under no other name keeps `t`.
+    /// entry is looked in first, then its other files; a type exported under no other name keeps `t`,
+    /// and so does one the entry names `t` in an export (`export { Client, Client as Legacy }`).
     pub(crate) fn public_type_name(&self, tf: usize, t: &str) -> String {
         let Some(package) = self.package_of(tf) else {
             return t.to_owned();
         };
         let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
+        let is_it = |i: usize, e: &str| {
+            self.follow_by(i, e, 0, &declares).and_then(|(file, local)| self.type_at(file, &local)) == Some((tf, t.to_owned()))
+        };
         let entry = resolve_specifier(&self.files.at(tf).rel, &package, &self.lookup);
+        let named_own = |i: usize| {
+            let f = self.files.at(i);
+            (f.exports.contains_key(t) || f.reexports.contains_key(t)) && is_it(i, t)
+        };
+        if entry.is_some_and(named_own) {
+            return t.to_owned();
+        }
         let others = (0..self.files.len()).filter(|&i| Some(i) != entry && self.package_of(i).as_deref() == Some(package.as_str()));
         entry
             .into_iter()
@@ -689,11 +700,7 @@ impl<'a> Workspace<'a> {
                 let mut names: Vec<&String> =
                     f.exports.keys().chain(f.reexports.keys()).filter(|e| !matches!(e.as_str(), "default" | "*")).collect();
                 names.sort();
-                names.into_iter().find(|e| {
-                    e.as_str() != t
-                        && self.follow_by(i, e, 0, &declares).and_then(|(file, local)| self.type_at(file, &local))
-                            == Some((tf, t.to_owned()))
-                })
+                names.into_iter().find(|e| e.as_str() != t && is_it(i, e))
             })
             .map_or_else(|| t.to_owned(), Clone::clone)
     }

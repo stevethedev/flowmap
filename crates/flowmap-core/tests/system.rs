@@ -300,6 +300,32 @@ fn an_interface_exported_under_another_name_is_named_by_it() {
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
 
+/// An interface the package's entry exports under its own name keeps it, though the entry or
+/// another of its files also exports it under an alias (`export { QueueClient, QueueClient as
+/// LegacyClient }`): the adapter still uses the `QueueClient.add` sink (Rule 6.18).
+#[test]
+fn an_interface_exported_under_its_own_name_and_an_alias_keeps_its_own() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let client = "interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n";
+    let adapter = "import type { QueueClient } from '@acme/q'\nclass Mem implements QueueClient {\n  constructor(readonly name: string) {}\n  \
+                   async add(name: string, data: object, options?: object): Promise<void> {}\n}\n\
+                   export async function main() {\n  const q = new Mem('mail')\n  await q.add('x', {}, { repeat: 1 })\n}\n";
+    let both = format!("{client}export {{ QueueClient, QueueClient as LegacyClient }}\n");
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", both.as_str()), ("main.ts", adapter)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+    let types = format!("export {client}");
+    let index = "export { QueueClient } from './types'\n";
+    let legacy = "export { QueueClient as AnotherClient } from './types'\n";
+    let files = [
+        ("packages/q/package.json", package),
+        ("packages/q/src/types.ts", types.as_str()),
+        ("packages/q/src/index.ts", index),
+        ("packages/q/src/legacy.ts", legacy),
+        ("main.ts", adapter),
+    ];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
 #[test]
 fn a_tagged_template_sink_goes_to_the_queue_its_value_names_from_its_own_line() {
     let src = [

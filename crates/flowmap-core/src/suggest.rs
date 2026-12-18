@@ -466,12 +466,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
         let EntryPoint::Call { handler, .. } = point else {
             return None;
         };
-        handler.indexes().iter().copied().find(|&i| {
-            matches!(
-                handler_arg(&it.arguments, i).map(Expression::without_parentheses),
-                Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
-            )
-        })
+        handler.indexes().iter().copied().find(|&i| handler_arg(&it.arguments, i).and_then(function_start).is_some())
     }
 
     /// Whether `callee` is React's `useCallback`, by the name the file imports it under.
@@ -802,17 +797,22 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         if self.depth > 0 {
             self.bound.extend(it.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
         }
-        let is_fn = |e: &Expression<'_>| matches!(e, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_));
         let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
-            (BindingPattern::BindingIdentifier(id), Some(e)) if is_fn(e) => Some((id.name.to_string(), (e.span().start, e.span().end))),
+            (BindingPattern::BindingIdentifier(id), Some(e)) if function_start(e).is_some() => {
+                Some((id.name.to_string(), (e.span().start, e.span().end)))
+            }
             // `const save = useCallback(() => …)`: the function runs when `save()` is called, as the
             // walk's hook returns it (`hook_name`).
-            (BindingPattern::BindingIdentifier(id), Some(Expression::CallExpression(c))) if self.is_use_callback(&c.callee) => {
-                c.arguments.first().and_then(|a| a.as_expression()).map(Expression::without_parentheses).filter(|e| is_fn(e)).map(|e| {
+            (BindingPattern::BindingIdentifier(id), Some(Expression::CallExpression(c))) if self.is_use_callback(&c.callee) => c
+                .arguments
+                .first()
+                .and_then(|a| a.as_expression())
+                .map(Expression::without_parentheses)
+                .filter(|e| function_start(e).is_some())
+                .map(|e| {
                     self.named_callbacks.insert(c.span.start);
                     (id.name.to_string(), (e.span().start, e.span().end))
-                })
-            }
+                }),
             _ => None,
         };
         self.within(named, |v| walk::walk_variable_declarator(v, it));
@@ -860,8 +860,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             let deferred = matches!(item, JSXAttributeItem::Attribute(attr)
                 if matches!(&attr.name, JSXAttributeName::Identifier(n) if n.name.starts_with("on"))
                     && matches!(&attr.value, Some(JSXAttributeValue::ExpressionContainer(c))
-                        if matches!(c.expression.as_expression().map(Expression::without_parentheses),
-                            Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)))));
+                        if c.expression.as_expression().and_then(function_start).is_some()));
             if deferred {
                 self.deferring(|v| v.visit_jsx_attribute_item(item));
             } else {
