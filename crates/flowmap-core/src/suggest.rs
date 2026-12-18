@@ -17,12 +17,12 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause,
-    Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
-    ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement, Statement,
-    SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind,
-    VariableDeclarator,
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingIdentifier, BindingPattern,
+    BlockStatement, CallExpression, CatchClause, Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement,
+    ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName,
+    JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program,
+    ReturnStatement, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration,
+    VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -1042,12 +1042,37 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         });
     }
 
-    // A block's own functions and classes hide too, until it ends.
+    // A block's own declarations hide too, until it ends: the options and clients of their names
+    // around it are back then. Only those names: an assignment in the block holds after it.
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
         let was = self.bound.len();
-        self.bound.extend(lexical(&|_| false, &it.body).into_iter().map(|(name, ty, _)| (name, ty)));
+        let declared = lexical(&|_| false, &it.body);
+        let around: Vec<(String, bool, Option<Client>)> =
+            declared.iter().map(|(n, ..)| (n.clone(), self.repeat_locals.contains(n), self.clients.get(n).cloned())).collect();
+        self.bound.extend(declared.into_iter().map(|(name, ty, _)| (name, ty)));
         walk::walk_block_statement(self, it);
         self.bound.truncate(was);
+        for (n, repeats, client) in around {
+            if repeats {
+                self.repeat_locals.insert(n.clone());
+            } else {
+                self.repeat_locals.remove(&n);
+            }
+            match client {
+                Some(c) => self.clients.insert(n, c),
+                None => self.clients.remove(&n),
+            };
+        }
+    }
+
+    // A local assigned again may hold either value, as the lookup does not follow control flow
+    // (`if (x) q = new Queue(…)`): it names no client and no repeating options after.
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
+            self.clients.remove(id.name.as_str());
+            self.repeat_locals.remove(id.name.as_str());
+        }
+        walk::walk_assignment_expression(self, it);
     }
 
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
@@ -2593,6 +2618,41 @@ mod tests {
         };
         let h = crate::check::check_sources(&sources, &[("open".to_owned(), e)], &catalog);
         assert!(h[0].problem.is_some(), "{h:?}");
+    }
+
+    /// How the use case `main.ts#main` at `site` checks: its problem, if any.
+    fn site_problem(main: &str, site: &str) -> Option<String> {
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
+        let e = crate::Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+        crate::check::check_sources(&sources, &[("s".to_owned(), e)], &Catalog::builtin()).remove(0).problem
+    }
+
+    /// A block's own `const` hides the options and the client of its name only until it ends: the
+    /// add after it repeats, on the queue made around it.
+    #[test]
+    fn a_block_hides_options_and_clients_only_inside_it() {
+        let main = "import { Queue } from \"bullmq\";\n\
+                    export async function main() {\n  const q = new Queue(\"alpha\");\n  const opts = { repeat: { every: 1 } };\n  \
+                    {\n    const opts = {};\n    const q = new Queue(\"beta\");\n  }\n  await q.add(\"tick\", {}, opts);\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], ""), ["alpha schedule | main.ts:alpha:schedule"]);
+        assert_eq!(site_problem(main, "main.ts:alpha:schedule"), None);
+    }
+
+    /// A client assigned again may be either queue, as the lookup does not follow control flow:
+    /// its add names none, and a site on the new queue is unsettled, not broken. An assignment in
+    /// a block counts after it.
+    #[test]
+    fn a_client_assigned_again_names_no_queue() {
+        let plain = "import { Queue } from \"bullmq\";\n\
+                     export async function main() {\n  let q = new Queue(\"alpha\");\n  q = new Queue(\"beta\");\n  \
+                     await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
+        let in_block = "import { Queue } from \"bullmq\";\n\
+                        export async function main(x: boolean) {\n  let q = new Queue(\"alpha\");\n  if (x) {\n    q = new Queue(\"beta\");\n  }\n  \
+                        await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
+        for main in [plain, in_block] {
+            assert_eq!(schedules(&[("main.ts", main)], ""), Vec::<String>::new(), "{main}");
+            assert_eq!(site_problem(main, "main.ts:beta:schedule"), None, "{main}");
+        }
     }
 
     /// Every sink with the method is tried, each with its own options argument, and only on a

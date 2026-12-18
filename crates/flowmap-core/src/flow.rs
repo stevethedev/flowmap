@@ -1153,6 +1153,8 @@ fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
         if feeds.insert(d) {
             let datum = r.data.at(d);
             todo.extend(&datum.deps);
+            // A nested literal's group holds its data as members (`{ data: { settings } }`).
+            todo.extend(&datum.members);
             todo.extend(datum.part_of.map(|(p, _)| p));
             todo.extend(made_from.get(&d).into_iter().flatten());
         }
@@ -3805,9 +3807,7 @@ impl<'a> Run<'_, 'a> {
                 called = true;
             }
         }
-        if unknown || !called {
-            drop(self.dispatch_gap(frame, c));
-        }
+        let gap = (unknown || !called).then(|| self.dispatch_gap(frame, c));
         if !called {
             // `this.#limit(() => this.#createResponse(…))`: a function handed to a callee the
             // walk cannot see still runs, and its result is the call's (Rule 1.12).
@@ -3818,12 +3818,32 @@ impl<'a> Run<'_, 'a> {
                     ran.extend(self.invoke(frame, t, &[]).data());
                 }
             }
-            if !ran.is_empty() {
-                return Val::Data(ran);
+            if ran.is_empty() {
+                return Val::one(self.opaque_after(frame, c.span.start, gap));
             }
-            return Val::one(self.opaque(frame, c.span.start));
+            self.keep_gap(&ran, gap);
+            return Val::Data(ran);
         }
+        self.keep_gap(&out, gap);
         Val::Data(out)
+    }
+
+    /// The opaque result of a call, its gap kept by it when there is one (`gap_data`).
+    fn opaque_after(&mut self, frame: &Frame, start: u32, gap: Option<(String, String)>) -> D {
+        match gap {
+            Some(gap) => self.opaque_of_gap(frame, start, gap),
+            None => self.opaque(frame, start),
+        }
+    }
+
+    /// A partly followed call's gap, kept by each datum it returns that has none of its own
+    /// (`gap_data`): an inner call's gap explains that datum better.
+    fn keep_gap(&mut self, data: &BTreeSet<D>, gap: Option<(String, String)>) {
+        if let Some(gap) = gap {
+            for d in data {
+                self.gap_data.entry(*d).or_insert_with(|| gap.clone());
+            }
+        }
     }
 
     /// The setter box an assignment runs: `c.res = r`.
@@ -3934,12 +3954,11 @@ impl<'a> Run<'_, 'a> {
                 None => unknown = true,
             }
         }
-        if unknown {
-            drop(self.dispatch_gap(frame, c));
-        }
+        let gap = unknown.then(|| self.dispatch_gap(frame, c));
         if !called {
-            return Some(Val::one(self.opaque(frame, c.span.start)));
+            return Some(Val::one(self.opaque_after(frame, c.span.start, gap)));
         }
+        self.keep_gap(&out, gap);
         Some(Val::Data(out))
     }
 

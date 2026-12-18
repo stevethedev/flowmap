@@ -698,3 +698,37 @@ fn a_schedule_keeps_the_gap_of_an_unresolved_call_its_add_is_given() {
     let gaps: Vec<&str> = trace.lines().filter(|l| l.starts_with("gap ")).collect();
     assert_eq!(gaps, ["gap main.ts#main : unbalanced {_}", "gap main.ts#main : unresolved-call build main.ts:5"], "{trace}");
 }
+
+/// The trace of `main.ts#main` run by the Scheduler for `site`, one file at Tier 1.
+fn schedule_trace(main: &str, site: &str) -> String {
+    let root = PathBuf::from("/project/src");
+    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".to_owned(), main.to_owned())]);
+    let opts = Options::new(Tier::One, Level::Function);
+    let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+    flowmap_core::analyze_sources(&sources, &root, &e, &opts).unwrap().trace_at(Level::Function).to_string()
+}
+
+/// A request whose answer an add is given inside a nested literal is the schedule's: the
+/// literal's group holds it as a member (Rule 6.18).
+#[test]
+fn a_schedule_keeps_a_request_its_add_is_given_inside_a_nested_literal() {
+    let main = "import { Queue } from 'bullmq'\n\
+                export async function main() {\n  const settings = await fetch('/settings')\n  await fetch('/health')\n  \
+                const q = new Queue('digest')\n  await q.add('send', { data: { settings } }, { repeat: { every: 1000 } })\n}\n";
+    let trace = schedule_trace(main, "main.ts:digest:schedule");
+    assert!(trace.contains("-> actor:Server : {'/settings'} -> {settings}"), "{trace}");
+    assert!(!trace.contains("'/health'"), "{trace}");
+}
+
+/// A schedule keeps the gap of a call through a field the walk cannot follow, when its result
+/// is what the add is given (Rule 6.18, 9.4).
+#[test]
+fn a_schedule_keeps_the_gap_of_a_field_call_its_add_is_given() {
+    let main = "import { Queue } from 'bullmq'\n\
+                class Worker {\n  build: () => object\n  constructor(opts: { build: () => object }) { this.build = opts.build }\n  \
+                async start() {\n    const q = new Queue('mail')\n    await q.add('tick', this.build(), { repeat: { every: 1000 } })\n  }\n}\n\
+                export async function main(opts: { build: () => object }) {\n  const w = new Worker(opts)\n  await w.start()\n}\n";
+    let trace = schedule_trace(main, "main.ts:mail:schedule");
+    let gaps: Vec<&str> = trace.lines().filter(|l| l.starts_with("gap ")).collect();
+    assert!(gaps.iter().any(|g| g.contains("dynamic-dispatch main.ts:7 this.build()")), "{trace}");
+}
