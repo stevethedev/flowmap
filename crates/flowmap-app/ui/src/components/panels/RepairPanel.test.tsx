@@ -41,6 +41,7 @@ function setup(over: Partial<Parameters<typeof RepairPanel>[0]> = {}): Record<st
       offers={[lined]}
       titleOf={(id) => `Case ${id}`}
       tried={null}
+      busy={false}
       {...fns}
       onClose={vi.fn()}
       {...over}
@@ -50,6 +51,14 @@ function setup(over: Partial<Parameters<typeof RepairPanel>[0]> = {}): Record<st
 }
 
 describe("RepairPanel", () => {
+  it("offers no preview while an analysis runs", async () => {
+    const f = setup({ busy: true });
+    const preview = screen.getByRole("button", { name: "Preview now/place.ts#handle" });
+    expect((preview as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.click(preview);
+    expect(f.onTry).not.toHaveBeenCalled();
+  });
+
   it("says what broke and where it may have gone, with a preview before re-pointing", async () => {
     const f = setup();
     expect(within(screen.getByRole("region", { name: "Case moved" })).getByText("old/place.ts is not in the folder")).toBeTruthy();

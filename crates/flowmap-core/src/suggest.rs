@@ -396,6 +396,12 @@ pub(crate) struct Schedules<'w, 'a> {
     /// The names the functions being read bind, parameters and locals: they hide an import of
     /// their name (`main(Queue: Other)`), and are values a `module = "*"` sink may be called on.
     bound: Vec<String>,
+    /// How many functions being read the walk does not run in setup: one a DOM element's event
+    /// prop holds, or one handed to a `useCallback` bound to no name. Adds in them are no schedules.
+    deferred: usize,
+    /// Where each `useCallback` call bound to a name starts: `named` holds its function, which
+    /// runs when called by that name.
+    named_callbacks: BTreeSet<u32>,
     pub(crate) out: Vec<(u32, String)>,
 }
 
@@ -445,6 +451,18 @@ impl<'w, 'a> Schedules<'w, 'a> {
         self.bound.iter().any(|b| b == name)
     }
 
+    /// Reads with `deferred` counting one more function the walk does not run in setup.
+    fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
+        self.deferred += 1;
+        read(self);
+        self.deferred -= 1;
+    }
+
+    /// Whether `callee` is React's `useCallback`, by the name the file imports it under.
+    fn is_use_callback(&self, callee: &Expression<'_>) -> bool {
+        is_use_callback(&self.ws.files.at(self.file).imports, &|n| self.is_bound(n), callee)
+    }
+
     pub(crate) fn of(ws: &'w Workspace<'a>, file: usize, program: &Program<'_>) -> Vec<(u32, String)> {
         let sinks: Vec<ScheduleSink<'w>> = ws
             .catalog
@@ -474,6 +492,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
             depth: 0,
             params: Vec::new(),
             bound: Vec::new(),
+            deferred: 0,
+            named_callbacks: BTreeSet::new(),
             out: Vec::new(),
         };
         v.visit_program(program);
@@ -766,11 +786,17 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         if self.depth > 0 {
             self.bound.extend(it.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
         }
+        let is_fn = |e: &Expression<'_>| matches!(e, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_));
         let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
-            (
-                BindingPattern::BindingIdentifier(id),
-                Some(e @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))),
-            ) => Some((id.name.to_string(), (e.span().start, e.span().end))),
+            (BindingPattern::BindingIdentifier(id), Some(e)) if is_fn(e) => Some((id.name.to_string(), (e.span().start, e.span().end))),
+            // `const save = useCallback(() => …)`: the function runs when `save()` is called, as the
+            // walk's hook returns it (`hook_name`).
+            (BindingPattern::BindingIdentifier(id), Some(Expression::CallExpression(c))) if self.is_use_callback(&c.callee) => {
+                c.arguments.first().and_then(|a| a.as_expression()).map(Expression::without_parentheses).filter(|e| is_fn(e)).map(|e| {
+                    self.named_callbacks.insert(c.span.start);
+                    (id.name.to_string(), (e.span().start, e.span().end))
+                })
+            }
             _ => None,
         };
         self.within(named, |v| walk::walk_variable_declarator(v, it));
@@ -785,13 +811,47 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     }
 
     /// The clients a function makes are its own, and its parameters hide those around it of
-    /// their names: the ones around it are back once it is read.
+    /// their names: the ones around it are back once it is read. So do the names its body
+    /// declares, hoisted ones before they are written (`function options() {}`).
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
         self.in_params_scope(|v| {
+            v.bound.extend(bound_body(it).names);
             v.depth += 1;
             walk::walk_function_body(v, it);
             v.depth -= 1;
         });
+    }
+
+    // A block's own functions and classes hide too, until it ends.
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        let was = self.bound.len();
+        self.bound.extend(lexical(&|_| false, &it.body).into_iter().map(|(name, _, _)| name));
+        walk::walk_block_statement(self, it);
+        self.bound.truncate(was);
+    }
+
+    // A function a DOM element's event prop holds runs on its event, not in setup.
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        if !matches!(it.name, JSXElementName::Identifier(_)) {
+            walk::walk_jsx_opening_element(self, it);
+            return;
+        }
+        self.visit_jsx_element_name(&it.name);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for item in &it.attributes {
+            let deferred = matches!(item, JSXAttributeItem::Attribute(attr)
+                if matches!(&attr.name, JSXAttributeName::Identifier(n) if n.name.starts_with("on"))
+                    && matches!(&attr.value, Some(JSXAttributeValue::ExpressionContainer(c))
+                        if matches!(c.expression.as_expression().map(Expression::without_parentheses),
+                            Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)))));
+            if deferred {
+                self.deferring(|v| v.visit_jsx_attribute_item(item));
+            } else {
+                self.visit_jsx_attribute_item(item);
+            }
+        }
     }
 
     // An arrow's expression body is its body too: `(q: Other) => q.add(…)`.
@@ -832,11 +892,16 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             let queue = typed
                 .and_then(|(s, c)| self.scheduled(s, it, c.queue.as_ref()))
                 .or_else(|| if decides { None } else { self.on_handed(&m.object, it, method) });
-            if let Some(q) = queue.filter(|_| self.runs(it.span.start)) {
+            if let Some(q) = queue.filter(|_| self.deferred == 0 && self.runs(it.span.start)) {
                 self.out.push((it.span.start, q));
             }
         }
-        walk::walk_call_expression(self, it);
+        // `useCallback(() => …)` bound to no name: the walk never calls its function in setup.
+        if self.is_use_callback(&it.callee) && !self.named_callbacks.contains(&it.span.start) {
+            self.deferring(|v| walk::walk_call_expression(v, it));
+        } else {
+            walk::walk_call_expression(self, it);
+        }
     }
 }
 
@@ -1190,7 +1255,7 @@ struct Made<'w, 'a> {
 impl Made<'_, '_> {
     /// Whether `e` is a call, awaited or not, to a function the workspace makes: what it returns
     /// may hold functions the walk runs (`const { mark } = useMarker()`, Rule 1.21). An outside
-    /// package's call may return only data.
+    /// package's call may return only data, and so may a name the function binds itself.
     fn calls_workspace(&self, e: &Expression<'_>) -> bool {
         let call = match e.without_parentheses() {
             Expression::AwaitExpression(a) => a.argument.without_parentheses(),
@@ -1198,7 +1263,9 @@ impl Made<'_, '_> {
         };
         let Expression::CallExpression(c) = call else { return false };
         let Expression::Identifier(id) = c.callee.without_parentheses() else { return false };
-        self.ws.resolve(self.file, id.name.as_str()).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name))
+        // A parameter or local of the function's name hides the import: the walk calls that.
+        !self.hidden.contains(id.name.as_str())
+            && self.ws.resolve(self.file, id.name.as_str()).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name))
     }
 
     fn is_fn(&self, e: &Expression<'_>) -> bool {
@@ -1970,6 +2037,16 @@ mod tests {
         assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
         let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
         assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+        // Behind a barrel that imports the interface and exports it again, or exported under
+        // another name, it is still the catalog's interface.
+        let types = "export interface QueueClient {\n  add(job: string, data: object, options: object): void;\n}\n";
+        let barrel = "import type { QueueClient } from \"./types\";\nexport type { QueueClient };\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", barrel), ("queue/src/types.ts", types)];
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let aliased =
+            "interface Client {\n  add(job: string, data: object, options: object): void;\n}\nexport { Client as QueueClient };\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", aliased)];
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
     }
 
     /// The first sink that fits a call decides, as the walk's lookup does (`Catalog::sink`): a
@@ -2024,6 +2101,44 @@ mod tests {
         assert!(schedules(&[("main.ts", &hidden), ("opts.ts", opts)], "").is_empty(), "{hidden}");
         let free = main("");
         assert_eq!(schedules(&[("main.ts", &free), ("opts.ts", opts)], ""), ["mail schedule | main.ts:mail:schedule"]);
+        // So does a function the body declares, hoisted: before the add or after it, or in its block.
+        let local = "function options() {\n    return {};\n  }";
+        for body in [
+            format!("  {local}\n  const q = new Queue(\"mail\");\n  q.add(\"x\", {{}}, options());"),
+            format!("  const q = new Queue(\"mail\");\n  q.add(\"x\", {{}}, options());\n  {local}"),
+            format!("  const q = new Queue(\"mail\");\n  {{\n  q.add(\"x\", {{}}, options());\n  {local}\n  }}"),
+        ] {
+            let text = format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ options }} from \"./opts\";\nexport function main() {{\n{body}\n}}\n"
+            );
+            assert!(schedules(&[("main.ts", &text), ("opts.ts", opts)], "").is_empty(), "{text}");
+        }
+    }
+
+    /// An add the walk does not run in setup is no schedule: one inside a DOM element's event
+    /// prop, or a `useCallback` nothing calls. A `useCallback` the component calls is run.
+    #[test]
+    fn an_add_in_a_deferred_function_is_no_schedule() {
+        let page = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ useCallback }} from \"react\";\nexport function Page() {{\n  \
+                 const q = new Queue(\"mail\");\n{body}\n}}\n"
+            )
+        };
+        let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
+        for body in [
+            format!("  return <button onClick={{() => {add}}}>x</button>;"),
+            format!("  const save = useCallback(() => {add}, []);\n  return <button>x</button>;"),
+            format!("  return <button onClick={{useCallback(() => {add}, [])}}>x</button>;"),
+        ] {
+            let text = page(&body);
+            assert!(schedules(&[("Page.tsx", &text)], "").is_empty(), "{text}");
+        }
+        let called = page(&format!("  const save = useCallback(() => {add}, []);\n  save();\n  return <button>x</button>;"));
+        let files = [("Page.tsx", called.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | Page.tsx:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, "", "Page.tsx#Page", "Page.tsx:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
     }
 
     /// A parameter or local hides an imported class of its name, and a namespace import's root:
@@ -2137,6 +2252,11 @@ mod tests {
         crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
         let theirs = page("outside-hooks");
         let (found, problem) = dom_events(&[("Page.tsx", theirs.as_str())], "Page.tsx#Page", "Page.tsx:mark");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+        // A parameter of the hook's name hides the import: the walk calls the parameter.
+        let hidden = ours.replace("export function Page()", "export function Page(useMarker: () => { mark: string })");
+        let (found, problem) = dom_events(&[("useMarker.ts", hook), ("Page.tsx", hidden.as_str())], "Page.tsx#Page", "Page.tsx:mark");
         assert!(found.is_empty(), "{found:?}");
         assert!(problem.is_some());
     }

@@ -129,7 +129,7 @@ fn results_of(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
 
 impl Names<'_, '_> {
     /// Whether `e`, given to a call, is a function the walk can find without running anything:
-    /// one made there (in an object too, `route({ url, handler })`), a name the file makes or a
+    /// one made there (in an object or an array too, `route({ url, handler })`), a name the file makes or a
     /// workspace function it imports, a local a call returned (`const h = make()`), a method of
     /// the file's own (`this.handle`, `.bind` too), or a member some file makes a function under,
     /// at any depth (`routes.jobs.handler`).
@@ -159,6 +159,7 @@ impl Names<'_, '_> {
                 ObjectPropertyKind::ObjectProperty(p) => self.hands_fn(&p.value),
                 ObjectPropertyKind::SpreadProperty(_) => false,
             }),
+            Expression::ArrayExpression(a) => a.elements.iter().filter_map(|e| e.as_expression()).any(|e| self.hands_fn(e)),
             _ => false,
         }
     }
@@ -945,6 +946,17 @@ mod tests {
         // A function deeper in the object is made first, and takes the key in the walk.
         assert_eq!(given("{ url: \"/jobs\", checks: { before: async () => 0 }, handler: async () => 1 }"), None);
         assert_eq!(given("{ url: \"/jobs\", checks: [async () => 0], handler: async () => 1 }"), None);
+    }
+
+    /// A function handed in an array (`app.get("/jobs", [h])`) takes the call's key in the walk.
+    #[test]
+    fn a_function_in_an_array_has_the_key_site() {
+        let text = "import Fastify from \"fastify\";\nexport function main(): void {\n  const app = Fastify();\n  \
+                    app.get(\"/jobs\", [async () => 1]);\n}\n";
+        let h = health(&[("routes.ts", text)], "routes.ts#main", "routes.ts:4");
+        assert_eq!(h.key_site.as_deref(), Some("routes.ts:/jobs"), "{h:?}");
+        let saved = health(&[("routes.ts", text)], "routes.ts#main", "routes.ts:/jobs");
+        assert_eq!(saved.problem, None, "{saved:?}");
     }
 
     /// When a call with the key sits in a function made inside the entry and run later, the

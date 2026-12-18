@@ -4550,8 +4550,10 @@ impl<'a> Run<'_, 'a> {
         {
             let package = self.ws.package_of(tf).unwrap_or(module);
             let class = self.ws.files.at(tf).classes.contains_key(&t).then(|| (tf, t.clone()));
+            // Named as the package exports it; the class stays where it is declared.
+            let public = self.ws.public_type_name(tf, &t);
             let x = self.data.at_mut(result);
-            x.ty.named = Some((package, t));
+            x.ty.named = Some((package, public));
             x.ty.class = class;
             if let Some(p) = c.arguments.first().and_then(|a| a.as_expression()).and_then(|e| self.path_of(frame, e)) {
                 self.made_by.insert(result, p);

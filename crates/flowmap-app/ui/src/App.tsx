@@ -1114,7 +1114,10 @@ function Workspace(): React.JSX.Element {
                 offers={keyOffers(health)}
                 titleOf={titleOf}
                 tried={trying.tried !== null && isRepairKey(trying.tried) ? trying.tried : null}
+                busy={busy || redrawing || redrawingSystem}
                 onTry={async (id, to) => {
+                  // As a suggestion's try: the analysis would take the canvas from under the preview.
+                  if (busy || redrawing || redrawingSystem) return "Wait for the analysis to finish.";
                   const e = await trying.start(repairKey(id, to));
                   if (!e) say("Preview, not saved");
                   return e;

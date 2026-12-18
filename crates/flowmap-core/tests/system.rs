@@ -265,6 +265,41 @@ fn a_seam_returning_an_adapter_class_uses_its_interfaces_sink() {
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
 
+/// An adapter class implementing an interface a barrel imports and exports again is found by
+/// the interface's sink: the import is followed to the declaration (Rule 6.18).
+#[test]
+fn an_adapter_of_an_interface_a_barrel_imports_and_exports_uses_its_sink() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let types = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n";
+    let index = "import type { QueueClient } from './types'\nexport type { QueueClient }\n";
+    let main = "import type { QueueClient } from '@acme/q'\nclass Mem implements QueueClient {\n  constructor(readonly name: string) {}\n  \
+                async add(name: string, data: object, options?: object): Promise<void> {}\n}\n\
+                export async function main() {\n  const q = new Mem('mail')\n  await q.add('x', {}, { repeat: 1 })\n}\n";
+    let files =
+        [("packages/q/package.json", package), ("packages/q/src/types.ts", types), ("packages/q/src/index.ts", index), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
+/// An interface the package exports under another name (`export { Client as QueueClient }`)
+/// is named for the catalog by that name: an adapter implementing it and a seam returning it
+/// both use the `QueueClient.add` sink (Rule 1.20, 6.18).
+#[test]
+fn an_interface_exported_under_another_name_is_named_by_it() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let client =
+        "interface Client {\n  add(name: string, data: object, options?: object): Promise<void>\n}\nexport { Client as QueueClient }\n";
+    let adapter = "import type { QueueClient } from '@acme/q'\nclass Mem implements QueueClient {\n  constructor(readonly name: string) {}\n  \
+                   async add(name: string, data: object, options?: object): Promise<void> {}\n}\n\
+                   export async function main() {\n  const q = new Mem('mail')\n  await q.add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", client), ("main.ts", adapter)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+    let seam = format!("{client}export interface QueueProvider {{\n  createQueue(name: string): Client\n}}\n");
+    let main = "import type { QueueProvider } from '@acme/q'\n\
+                export async function main(provider: QueueProvider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", seam.as_str()), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
 #[test]
 fn a_tagged_template_sink_goes_to_the_queue_its_value_names_from_its_own_line() {
     let src = [

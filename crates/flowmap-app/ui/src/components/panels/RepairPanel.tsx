@@ -12,6 +12,7 @@ export function RepairPanel({
   offers,
   titleOf,
   tried,
+  busy,
   onTry,
   onBack,
   onRepoint,
@@ -25,6 +26,8 @@ export function RepairPanel({
   titleOf: (id: string) => string;
   /** The repair on the canvas, by its key, while one is previewed. */
   tried: string | null;
+  /** An analysis is running: a preview would take the canvas from under it. */
+  busy: boolean;
   /** Each returns null, or why nothing changed. */
   onTry: (useCase: string, to: Candidate) => Promise<string | null>;
   onBack: () => void;
@@ -93,7 +96,7 @@ export function RepairPanel({
                     <button
                       className="act ghost small"
                       aria-label={`Preview ${c.entry}`}
-                      disabled={working}
+                      disabled={working || busy}
                       onClick={() => void run(() => onTry(h.id, c))}
                     >
                       Preview

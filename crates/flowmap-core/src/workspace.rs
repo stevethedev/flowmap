@@ -631,18 +631,52 @@ impl<'a> Workspace<'a> {
     }
 
     /// Where a type name used in `file` is declared: in the file, or in the file it imports
-    /// it from.
+    /// it from, through barrels that import it and export it again (`import type { A } from
+    /// "./types"; export type { A }`), at most 8 steps.
     fn type_at(&self, file: usize, name: &str) -> Option<(usize, String)> {
-        let f = self.files.at(file);
-        if f.types.contains_key(name) || f.classes.contains_key(name) {
-            return Some((file, name.to_owned()));
-        }
-        let imp = f.imports.get(name)?;
         // Behind `export * from "./types"` an interface is defined as a type, not a value.
         let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
-        let (t, local) = self.follow_by(imp.file?, &imp.name, 0, &declares)?;
-        let tf = self.files.at(t);
-        (tf.types.contains_key(&local) || tf.classes.contains_key(&local)).then_some((t, local))
+        let mut at = (file, name.to_owned());
+        let mut seen = HashSet::new();
+        for _ in 0..=8 {
+            let f = self.files.at(at.0);
+            if declares(f, &at.1) {
+                return Some(at);
+            }
+            if !seen.insert(at.clone()) {
+                return None;
+            }
+            let imp = f.imports.get(&at.1)?;
+            at = self.follow_by(imp.file?, &imp.name, 0, &declares)?;
+        }
+        None
+    }
+
+    /// The name a type declared as `t` in `tf` is exported under by its package, for the
+    /// catalog: `export { Client as QueueClient }` names `Client` `QueueClient`. The package's
+    /// entry is looked in first, then its other files; a type exported under no other name keeps `t`.
+    pub(crate) fn public_type_name(&self, tf: usize, t: &str) -> String {
+        let Some(package) = self.package_of(tf) else {
+            return t.to_owned();
+        };
+        let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
+        let entry = resolve_specifier(&self.files.at(tf).rel, &package, &self.lookup);
+        let others = (0..self.files.len()).filter(|&i| Some(i) != entry && self.package_of(i).as_deref() == Some(package.as_str()));
+        entry
+            .into_iter()
+            .chain(others)
+            .find_map(|i| {
+                let f = self.files.at(i);
+                let mut names: Vec<&String> =
+                    f.exports.keys().chain(f.reexports.keys()).filter(|e| !matches!(e.as_str(), "default" | "*")).collect();
+                names.sort();
+                names.into_iter().find(|e| {
+                    e.as_str() != t
+                        && self.follow_by(i, e, 0, &declares).and_then(|(file, local)| self.type_at(file, &local))
+                            == Some((tf, t.to_owned()))
+                })
+            })
+            .map_or_else(|| t.to_owned(), Clone::clone)
     }
 
     /// What `find` finds in interface `ty` of `file`, else in the interfaces it extends, nearest
@@ -711,8 +745,8 @@ impl<'a> Workspace<'a> {
     }
 
     /// The interfaces a class or its superclasses implement, each by the package of the file
-    /// that declares it and its name there: `BullMQProvider implements QueueProvider` is
-    /// `("@outreach/queue", "QueueProvider")`.
+    /// that declares it and the name the package exports it under (`public_type_name`):
+    /// `BullMQProvider implements QueueProvider` is `("@outreach/queue", "QueueProvider")`.
     pub(crate) fn implemented(&self, file: usize, class: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let (mut f, mut c) = (file, class.to_owned());
@@ -721,7 +755,7 @@ impl<'a> Workspace<'a> {
                 if let Some((tf, t)) = self.type_at(f, name)
                     && let Some(package) = self.package_of(tf)
                 {
-                    out.push((package, t));
+                    out.push((package, self.public_type_name(tf, &t)));
                 }
             }
             match self.superclass(f, &c) {
