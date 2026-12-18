@@ -441,6 +441,8 @@ pub(crate) struct Schedules<'w, 'a> {
     named_callbacks: BTreeSet<u32>,
     /// Objects bound to no name (`Setup::loose`).
     loose: BTreeSet<u32>,
+    /// Where the file's indexed functions start (`Setup::indexed`).
+    indexed: BTreeSet<u32>,
     pub(crate) out: Vec<(u32, String)>,
     /// Where repeatable adds start whose queue the lookup cannot name: one on a client a function
     /// was handed (`every(q: Queue)`), which the walk names by its callers (Rule 6.18).
@@ -584,6 +586,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             deferred: 0,
             named_callbacks: BTreeSet::new(),
             loose: BTreeSet::new(),
+            indexed: ws.files.at(file).fns.values().map(|d| def_span(d).0).collect(),
             out: Vec::new(),
             unnamed: Vec::new(),
         };
@@ -834,6 +837,7 @@ struct Callees<'s, 'w, 'a> {
     deferred: usize,
     /// Where each `useCallback` call bound to a name starts.
     named_callbacks: BTreeSet<u32>,
+    /// Objects bound to no name (`Setup::loose`).
     loose: BTreeSet<u32>,
 }
 
@@ -920,8 +924,8 @@ impl Setup<'_> for Callees<'_, '_, '_> {
         &mut self.deferred
     }
 
-    fn file(&self) -> &workspace::File<'_> {
-        self.rules.ws.files.at(self.rules.file)
+    fn indexed(&self) -> &BTreeSet<u32> {
+        &self.rules.indexed
     }
 
     fn loose(&mut self) -> &mut BTreeSet<u32> {
@@ -1091,8 +1095,8 @@ impl<'a> Setup<'a> for Schedules<'_, 'a> {
         &mut self.deferred
     }
 
-    fn file(&self) -> &workspace::File<'_> {
-        self.ws.files.at(self.file)
+    fn indexed(&self) -> &BTreeSet<u32> {
+        &self.indexed
     }
 
     fn loose(&mut self) -> &mut BTreeSet<u32> {
@@ -1122,8 +1126,8 @@ trait Setup<'a>: Visit<'a> + Sized {
     /// How many functions being read the walk does not run in setup.
     fn deferred(&mut self) -> &mut usize;
 
-    /// The file being read.
-    fn file(&self) -> &workspace::File<'_>;
+    /// Where the file's indexed functions start: one of them is an entry of its own, not only made.
+    fn indexed(&self) -> &BTreeSet<u32>;
 
     /// Where the objects start that are made where the visit is and bound to no name: returned,
     /// an arrow's body or a call's argument (`register({ run: () => … })`). Nothing can call a
@@ -1131,10 +1135,10 @@ trait Setup<'a>: Visit<'a> + Sized {
     fn loose(&mut self) -> &mut BTreeSet<u32>;
 
     /// Whether `e` is a function made inline that is not itself an indexed function: returned,
-    /// an arrow's body or a loose object's property, it is only made, and the walk does not run
-    /// it there (as `Entries` reads registrations, Rule 6.15).
+    /// an arrow's body or a loose object's property, it is only made, and the walk of the function
+    /// holding it does not run it.
     fn only_made(&self, e: &Expression<'_>) -> bool {
-        function_start(e).is_some_and(|start| !self.file().fns.values().any(|d| def_span(d).0 == start))
+        function_start(e).is_some_and(|start| !self.indexed().contains(&start))
     }
 
     /// Reads `read`, where `made` is returned or an arrow's body: as a function the walk does not
@@ -1148,6 +1152,7 @@ trait Setup<'a>: Visit<'a> + Sized {
         }
     }
 
+    /// Marks `e` `loose` when it is an object.
     fn note_loose(&mut self, e: Option<&Expression<'_>>) {
         if let Some(Expression::ObjectExpression(o)) = e.map(Expression::without_parentheses) {
             self.loose().insert(o.span.start);
@@ -2825,8 +2830,8 @@ mod tests {
     }
 
     /// A function the setup returns, an arrow's body makes or a property of an object bound to no
-    /// name holds is only made: the walk does not run it there, even an object handed to a call (as
-    /// `Entries` reads registrations, Rule 6.15). An add in it is no schedule, nor one a named
+    /// name holds is only made: the walk does not run it there, even an object handed to a call. An
+    /// add in it is no schedule, nor one a named
     /// function makes that only such a function calls. One called at once or handed a call runs, and
     /// so does one called through the name its object is bound to.
     #[test]
