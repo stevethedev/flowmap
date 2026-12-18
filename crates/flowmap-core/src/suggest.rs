@@ -837,10 +837,8 @@ impl Setup<'_> for Callees<'_, '_, '_> {
         self.rules.later_with(it, &self.named_callbacks)
     }
 
-    fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
-        self.deferred += 1;
-        read(self);
-        self.deferred -= 1;
+    fn deferred(&mut self) -> &mut usize {
+        &mut self.deferred
     }
 }
 
@@ -973,10 +971,8 @@ impl<'a> Setup<'a> for Schedules<'_, 'a> {
         self.later_with(it, &self.named_callbacks)
     }
 
-    fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
-        self.deferred += 1;
-        read(self);
-        self.deferred -= 1;
+    fn deferred(&mut self) -> &mut usize {
+        &mut self.deferred
     }
 }
 
@@ -996,8 +992,15 @@ enum Later {
 trait Setup<'a>: Visit<'a> + Sized {
     fn later(&self, it: &CallExpression<'_>) -> Option<Later>;
 
+    /// How many functions being read the walk does not run in setup.
+    fn deferred(&mut self) -> &mut usize;
+
     /// Reads with one more function around that the walk does not run in setup.
-    fn deferring(&mut self, read: impl FnOnce(&mut Self));
+    fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
+        *self.deferred() += 1;
+        read(self);
+        *self.deferred() -= 1;
+    }
 
     fn visit_setup_call(&mut self, it: &CallExpression<'a>) {
         let registered = match self.later(it) {
