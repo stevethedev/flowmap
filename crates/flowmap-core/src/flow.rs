@@ -3015,6 +3015,7 @@ impl<'a> Run<'_, 'a> {
     /// function an entry point registers (none for a tagged template). `named` is the callee's
     /// `catalog_name`, read before the arguments run, as the receiver is
     /// (`client.request((client = other))` is the first client's call).
+    /// Returns the index of the argument an entry point registers, which the caller does not run (Rule 6.15).
     fn note_unknown(
         &mut self,
         frame: &Frame,
