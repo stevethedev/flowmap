@@ -70,3 +70,14 @@ export function startTypedName(): void {
     await fetch('/typed-name')
   })
 }
+
+// A nested declaration's own locals hide the import inside it: this is not node-cron's schedule.
+export function startNestedLocal(): void {
+  function go(): void {
+    const cron = { schedule: (_when: string, run: () => void) => run() }
+    cron.schedule('0 8 * * *', () => {
+      void fetch('/nested-local')
+    })
+  }
+  go()
+}

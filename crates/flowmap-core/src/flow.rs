@@ -4907,7 +4907,8 @@ impl<'a> Run<'_, 'a> {
         }
         // An event prop: `on` and the event (`onClick`).
         let event = h.prop.strip_prefix("on").unwrap_or(&h.prop);
-        let ev = self.event_datum(&h.site, event);
+        // By site and prop: two handlers on one line are given two events (`onClick`, `onBlur`).
+        let ev = self.event_datum(&format!("{} {}", h.site, h.prop), event);
         // An entry with a site names its actor; otherwise the jsx entry point that names the prop
         // does (Rule 6.15), or the User.
         let actor =
