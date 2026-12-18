@@ -443,6 +443,8 @@ pub(crate) struct Schedules<'w, 'a> {
     named_callbacks: BTreeSet<u32>,
     /// Objects bound to no name (`Setup::loose`).
     loose: BTreeSet<u32>,
+    /// The dotted name of the object literal being read, when a name holds it (`Held`).
+    holder: Option<String>,
     /// Where the file's indexed functions start (`Setup::indexed`).
     indexed: BTreeSet<u32>,
     pub(crate) out: Vec<(u32, String)>,
@@ -588,6 +590,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             deferred: 0,
             named_callbacks: BTreeSet::new(),
             loose: BTreeSet::new(),
+            holder: None,
             indexed: ws.files.at(file).fns.values().map(|d| def_span(d).0).collect(),
             out: Vec::new(),
             unnamed: Vec::new(),
@@ -693,6 +696,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             deferred: 0,
             named_callbacks: BTreeSet::new(),
             loose: BTreeSet::new(),
+            holder: None,
         };
         match def {
             FnDef::Func(func) => {
@@ -841,6 +845,8 @@ struct Callees<'s, 'w, 'a> {
     named_callbacks: BTreeSet<u32>,
     /// Objects bound to no name (`Setup::loose`).
     loose: BTreeSet<u32>,
+    /// The dotted name of the object literal being read, when a name holds it (`Held`).
+    holder: Option<String>,
 }
 
 impl Callees<'_, '_, '_> {
@@ -882,10 +888,10 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let Expression::Identifier(id) = it.callee.without_parentheses()
-            && self.deferred == 0
+        if self.deferred == 0
+            && let Some(callee) = dotted(&it.callee)
         {
-            self.calls.entry(self.named.last().cloned()).or_default().insert(id.name.to_string());
+            self.calls.entry(self.named.last().cloned()).or_default().insert(callee);
         }
         self.visit_setup_call(it);
     }
@@ -913,7 +919,16 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
             }),
             _ => None,
         };
+        let was = std::mem::replace(&mut self.holder, Held::declared(it));
         self.within(named, |v| walk::walk_variable_declarator(v, it));
+        self.holder = was;
+    }
+
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let held = Held::of(self.holder.as_deref(), it);
+        let was = std::mem::replace(&mut self.holder, held.holder);
+        self.within(held.name, |v| walk::walk_object_property(v, it));
+        self.holder = was;
     }
 }
 
@@ -990,7 +1005,18 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             }),
             _ => None,
         };
+        let was = std::mem::replace(&mut self.holder, Held::declared(it));
         self.within(named, |v| walk::walk_variable_declarator(v, it));
+        self.holder = was;
+    }
+
+    // A function an object bound to a name holds runs when called through that name (`jobs.run()`).
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let held = Held::of(self.holder.as_deref(), it);
+        let was = std::mem::replace(&mut self.holder, held.holder);
+        let span = (it.value.span().start, it.value.span().end);
+        self.within(held.name.map(|n| (n, span)), |v| walk::walk_object_property(v, it));
+        self.holder = was;
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
@@ -1117,6 +1143,41 @@ enum Later {
     /// The functions made in a React hook's arguments (`useEffect(() => …)`): React runs them,
     /// the walk does not. Its other arguments are read (`useEffect(makeEffect(q), [])`).
     Fns,
+}
+
+/// An object property read under the dotted name of the object holding it, when a name holds it
+/// (`const jobs = { run: () => … }`): its function runs only when called by `jobs.run`, as
+/// discovery reads it (`Entries::visit_object_property`), and an object it holds is held by that name.
+struct Held {
+    /// The name its function runs by.
+    name: Option<String>,
+    /// The holder to read its value under.
+    holder: Option<String>,
+}
+
+impl Held {
+    fn of(holder: Option<&str>, it: &ObjectProperty<'_>) -> Self {
+        let path = holder.zip(crate::flow::key_text(&it.key)).map(|(h, k)| format!("{h}.{k}"));
+        let value = it.value.without_parentheses();
+        if function_start(value).is_some() {
+            Self { name: path, holder: None }
+        } else {
+            Self { name: None, holder: path.filter(|_| matches!(value, Expression::ObjectExpression(_))) }
+        }
+    }
+
+    /// The name a declarator binds an object literal to.
+    fn declared(it: &VariableDeclarator<'_>) -> Option<String> {
+        match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+            (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(_))) => Some(id.name.to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// A callee's dotted name (`later`, `jobs.run`), as `called_in` reads it.
+fn dotted(callee: &Expression<'_>) -> Option<String> {
+    callee_path(callee).map(|(root, rest)| std::iter::once(root).chain(rest).collect::<Vec<_>>().join("."))
 }
 
 /// The rules a visit of a function's setup defers by, as the walk runs it: what a call hands
@@ -2911,6 +2972,11 @@ mod tests {
             "  register({ run: () => enqueue() });".to_owned(),
             // Nor through a workspace function handed the object, which the walk does not call it from.
             format!("  runAll({{ run: () => {{ {add}; }} }});\n  function runAll(o: {{ run: () => void }}) {{\n    o.run();\n  }}"),
+            // Nor one of an object bound to a name that is not called through it, as discovery reads it (`Entries`).
+            format!("  const jobs = {{ run: () => {{ {add}; }} }};"),
+            format!("  const jobs = {{ run() {{ {add}; }} }};\n  register(jobs);"),
+            format!("  const jobs = {{ inner: {{ run: () => {{ {add}; }} }} }};"),
+            "  const jobs = { run: () => enqueue() };".to_owned(),
         ] {
             let text = main(&body);
             let files = [("main.ts", text.as_str())];
@@ -2925,6 +2991,8 @@ mod tests {
             "  register(() => enqueue());".to_owned(),
             // An object bound to a name may be called through it, as the walk does.
             format!("  const jobs = {{ run: () => {{ {add}; }} }};\n  jobs.run();"),
+            format!("  const jobs = {{ run() {{ {add}; }} }};\n  jobs.run();"),
+            "  const jobs = { run: () => enqueue() };\n  jobs.run();".to_owned(),
         ] {
             let text = main(&body);
             let files = [("main.ts", text.as_str())];
