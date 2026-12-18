@@ -79,8 +79,8 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
 }
 
 /// A call an entry point names, handed a function where it says the handler is not: the walk
-/// lists it as unknown, and a line site finds only the handler argument's functions (Rule 6.15),
-/// so no start is offered by a line that would find nothing.
+/// lists it as unknown and it registers nothing (Rule 6.15), so its line finds that function,
+/// and no start is offered by a line that would find nothing.
 #[test]
 fn a_start_is_offered_only_where_its_site_finds_it() {
     let dir = std::env::temp_dir().join(format!("flowmap-start-entry-point-{}", std::process::id()));
@@ -98,11 +98,15 @@ fn a_start_is_offered_only_where_its_site_finds_it() {
     let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
-    assert!(model.unknown_calls().iter().any(|u| u.callee == "cron.schedule"), "{:#?}", model.unknown_calls());
+    let schedule = model.unknown_calls().iter().find(|u| u.callee == "cron.schedule");
+    // Handed no function at its handler, it registers nothing: argument 0 starts by its line.
+    let starts: Vec<_> = schedule.iter().flat_map(|u| &u.starts).map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
+    assert_eq!(starts, [(0, "worker.ts#main", Some("worker.ts:4"))], "{:#?}", model.unknown_calls());
     for u in model.unknown_calls() {
         for s in &u.starts {
             let started = Entry { entry: s.entry.clone(), actor: "Scheduler".into(), event: None, site: s.site.clone() };
-            assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
+            let trace = analyze_model(&dir, &started, &opts).map(|m| m.trace_at(Level::Function).to_string());
+            assert!(trace.as_ref().is_ok_and(|t| t.contains("store.ts#save")), "{s:?} is offered, but its site finds nothing: {trace:?}");
         }
     }
     drop(std::fs::remove_dir_all(dir));
@@ -381,6 +385,30 @@ fn a_call_reached_again_offers_the_function_a_later_visit_hands() {
     let started = Entry { entry: "store.ts#save".into(), actor: "Queue".into(), event: None, site: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("actor:Queue"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// Two calls to one callee on a line are one row, shown as the first: a function the second
+/// is handed gets no start there, since the person would see it on the first call's argument.
+#[test]
+fn two_calls_to_one_callee_on_a_line_offer_only_the_shown_calls_functions() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-one-line-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function erase(a: string): string {\n  return a;\n}\n").unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  queue.process(\"a\", 0); queue.process(\"b\", (job: string) => erase(job));\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let model = analyze_model(&dir, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
+    assert_eq!(process.args, ["\"a\"", "0"], "{process:#?}");
+    assert!(process.starts.is_empty(), "{process:#?}");
     drop(std::fs::remove_dir_all(dir));
 }
 

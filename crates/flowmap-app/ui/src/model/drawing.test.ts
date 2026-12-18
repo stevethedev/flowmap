@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claim, claimSystem, peek, sameScreen } from "./drawing";
+import { claim, claimSystem, peek, sameScreen, savePaused } from "./drawing";
 
 describe("claim", () => {
   it("keeps only the newest draw current", () => {
@@ -80,5 +80,18 @@ describe("sameScreen", () => {
     const moved = sameScreen(drawing, shown, () => true);
     shown.current = { project: "b", useCase: "one" };
     expect(moved()).toBe(false);
+  });
+});
+
+describe("savePaused", () => {
+  const calm = { tried: false, previewing: false, busy: false, redrawing: false, redrawingSystem: false, leftover: false };
+
+  it("lets saving go only when nothing else is on screen or on its way", () => {
+    expect(savePaused(calm)).toBe(false);
+    for (const k of Object.keys(calm) as (keyof typeof calm)[]) expect(savePaused({ ...calm, [k]: true })).toBe(true);
+  });
+
+  it("holds while a dropped try's diagram is still on screen, after every redraw settled", () => {
+    expect(savePaused({ ...calm, leftover: true })).toBe(true);
   });
 });

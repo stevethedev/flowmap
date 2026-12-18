@@ -20,8 +20,8 @@ use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause,
     Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
     ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, Statement, SwitchStatement, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator,
+    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, Statement, SwitchStatement, TSInterfaceDeclaration,
+    TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -456,6 +456,22 @@ impl<'w, 'a> Schedules<'w, 'a> {
         self.deferred += 1;
         read(self);
         self.deferred -= 1;
+    }
+
+    /// The argument of a call an entry point names that it registers: the first of its handler
+    /// arguments that is a function made in the call.
+    fn registered(&self, it: &CallExpression<'_>) -> Option<usize> {
+        let file = self.ws.files.at(self.file);
+        let (point, _) = entry_point_of(self.ws, file, None, |n| self.is_bound(n), |_| None, &it.callee)?;
+        let EntryPoint::Call { handler, .. } = point else {
+            return None;
+        };
+        handler.indexes().iter().copied().find(|&i| {
+            matches!(
+                handler_arg(&it.arguments, i).map(Expression::without_parentheses),
+                Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+            )
+        })
     }
 
     /// Whether `callee` is React's `useCallback`, by the name the file imports it under.
@@ -899,8 +915,25 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         // `useCallback(() => …)` bound to no name: the walk never calls its function in setup.
         if self.is_use_callback(&it.callee) && !self.named_callbacks.contains(&it.span.start) {
             self.deferring(|v| walk::walk_call_expression(v, it));
-        } else {
+            return;
+        }
+        // A function an entry point registers runs later, as its own use case (Rule 6.15, as
+        // `flow::Run::note_unknown` finds it): the first of its handler arguments made here.
+        let registered = self.registered(it);
+        if registered.is_none() {
             walk::walk_call_expression(self, it);
+            return;
+        }
+        self.visit_expression(&it.callee);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for (i, arg) in it.arguments.iter().enumerate() {
+            if Some(i) == registered {
+                self.deferring(|v| v.visit_argument(arg));
+            } else {
+                self.visit_argument(arg);
+            }
         }
     }
 }
@@ -1041,6 +1074,14 @@ impl<'a> Visit<'a> for Bound {
             self.names.insert(it.name.to_string());
         }
     }
+
+    // Names in types bind no value: `(cron: string) => string` hides no import, nor does
+    // `interface Options { run(cron: string): void }` or `type cron = …`. Enums are values.
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+
+    fn visit_ts_type_alias_declaration(&mut self, _: &TSTypeAliasDeclaration<'a>) {}
+
+    fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
 
     fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
         let was = std::mem::replace(&mut self.var, it.kind == VariableDeclarationKind::Var);
@@ -1504,7 +1545,8 @@ pub(crate) fn entry_point_of<'c>(
         .flatten()
         .and_then(|(c, field)| c.field_types.get(field))
         .map(|t| (t.clone(), 1));
-    let typed = field_type.or_else(|| type_of(&root).map(|t| (t, 0)));
+    // A local alias reads as the type it names (`type Registry = Jobs`), as the walk's `ty_in` does.
+    let typed = field_type.or_else(|| type_of(&root).map(|t| (t, 0))).map(|(t, skip)| (file.alias_target(&t), skip));
     let import = if is_local(&root) { None } else { file.imports.get(&root) };
     let (module, names): (Option<String>, Vec<String>) = match (typed, import) {
         (Some((t, skip)), _) => {
@@ -2139,6 +2181,27 @@ mod tests {
         assert_eq!(schedules(&files, ""), ["mail schedule | Page.tsx:mail:schedule"]);
         let (problem, to) = schedule_runs(&files, "", "Page.tsx#Page", "Page.tsx:mail:schedule");
         assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+    }
+
+    /// A function an entry point registers runs later, as its own use case, not in setup
+    /// (Rule 6.15): an add in it is no schedule. The call's other arguments still run.
+    #[test]
+    fn an_add_in_a_registered_handler_is_no_schedule() {
+        let main = |args: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport cron from \"node-cron\";\nexport function main() {{\n  \
+                 const q = new Queue(\"mail\");\n  cron.schedule({args});\n}}\n"
+            )
+        };
+        let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
+        // The registration itself is the Scheduler's use case too; only adds' sites end in `:schedule`.
+        let adds =
+            |text: &str| -> Vec<String> { schedules(&[("main.ts", text)], "").into_iter().filter(|s| s.ends_with(":schedule")).collect() };
+        let registered = main(&format!("\"* * * * *\", () => {add}"));
+        assert_eq!(adds(&registered), Vec::<String>::new(), "{registered}");
+        // Argument 0 is no handler: a function there is run where the call is.
+        let other = main(&format!("(() => {add})(), () => undefined"));
+        assert_eq!(adds(&other), ["mail schedule | main.ts:mail:schedule"]);
     }
 
     /// A parameter or local hides an imported class of its name, and a namespace import's root:
