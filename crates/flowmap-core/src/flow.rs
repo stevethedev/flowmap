@@ -561,7 +561,7 @@ struct Run<'w, 'a> {
     /// function made in it is never made when the maker is walked as an entry (Rule 6.16).
     live: HashMap<String, usize>,
     /// Boxes, other than the entry, where constants pruned a branch (`prune`) or a `switch`'s
-    /// cases, and the boxes running under them: walked as an entry they may run another branch,
+    /// cases, and the boxes that called them there: walked as an entry they may run another branch,
     /// so a key there may find another function (Rule 6.16).
     decided: HashSet<String>,
     /// What those decisions skipped (file, start, end), once each however often the walk passes:
