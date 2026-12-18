@@ -2944,6 +2944,16 @@ impl<'a> Run<'_, 'a> {
         handler([read, typed].into_iter().flatten().min_by_key(at)?)
     }
 
+    /// The argument of a call that an entry point registers (`entry_point_handler`): the first it
+    /// lists that is written there and gave a function when the call ran (Rule 6.15).
+    fn registered_arg(&self, frame: &Frame, callee: &Expression<'_>, written: &[Argument<'_>], vals: &[Val]) -> Option<usize> {
+        let listed = self.entry_point_handler(frame, callee)?;
+        listed
+            .iter()
+            .copied()
+            .find(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
+    }
+
     /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
     fn hands_fn(&self, frame: &Frame, args: &[Argument<'_>], i: usize) -> bool {
         crate::suggest::handler_arg(args, i)
@@ -4311,7 +4321,10 @@ impl<'a> Run<'_, 'a> {
         let named = self.catalog_name(frame, &c.callee, &receiver);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
-        let registered = self.note_unknown(frame, &c.callee, named, &given, c.span.start, Some((c, &args)));
+        let noted = self.note_unknown(frame, &c.callee, named, &given, c.span.start, Some((c, &args)));
+        // The function an entry point registers, as discovery reads the call (a `module = "*"`
+        // entry on a receiver with no catalog name too), else by the catalog's name for it.
+        let registered = self.registered_arg(frame, &c.callee, &c.arguments, &args).or(noted);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));

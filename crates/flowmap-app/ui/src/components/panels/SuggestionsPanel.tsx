@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { groups, progressLabel, rankLabel } from "../../model/suggest";
+import { groups, progressLabel, rankLabel, stillChosen } from "../../model/suggest";
 import type { Rank, SuggestedUseCase } from "../../types";
 
 /**
@@ -44,6 +44,7 @@ export function SuggestionsPanel({
   const shown = (found ?? []).filter((s) => `${s.title} ${s.entry} ${s.actor} ${s.package ?? ""}`.toLowerCase().includes(words));
   const status = progressLabel(progress);
   const trying = found?.find((s) => s.id === tried) ?? null;
+  const pending = stillChosen(chosen, found);
 
   const act = async (f: () => Promise<string | null>): Promise<void> => {
     setWorking(true);
@@ -134,16 +135,16 @@ export function SuggestionsPanel({
               {status}
             </p>
           )}
-          {chosen.length > 0 && (
+          {pending.length > 0 && (
             <p>
               <button
                 className="act"
                 disabled={working}
                 onClick={() => {
-                  add([...chosen]);
+                  add(pending);
                 }}
               >
-                Add {chosen.length} chosen
+                Add {pending.length} chosen
               </button>
             </p>
           )}
