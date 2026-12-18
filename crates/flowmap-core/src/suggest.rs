@@ -93,15 +93,16 @@ pub fn suggest_with(src: &Path, catalog: &Catalog) -> Result<Vec<Suggestion>, An
 }
 
 fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
-    // By site: the innermost function that registers a route is its entry.
-    let mut found: BTreeMap<(String, u32), (u32, Suggestion)> = BTreeMap::new();
+    // By site: the innermost function that registers a route is its entry. Beside each, the
+    // order the walk collects it in (`Entries::out`).
+    let mut found: BTreeMap<(String, u32), (u32, u32, Suggestion)> = BTreeMap::new();
     let points = &ws.catalog.entry_point;
     for (f, program) in ws.files.iter().zip(programs).filter(|(f, _)| !is_test(&f.rel)) {
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
         let (top_found, mut deferred) = top_level(ws, f, program);
-        for (start, s) in top_found.into_iter().chain(files(f, program, points)) {
-            found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, s));
+        for (start, order, s) in top_found.into_iter().chain(files(f, program, points).into_iter().map(|(start, s)| (start, start, s))) {
+            found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, order, s));
         }
         // Routes and stage events, held until every registration's deferred handler is known.
         let mut later = Vec::new();
@@ -137,14 +138,14 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             };
             entries.visit_def(def);
             deferred.append(&mut entries.deferred);
-            for (start, s) in entries.out {
+            for (start, order, s) in entries.out {
                 let at = (f.rel.clone(), start);
-                if found.get(&at).is_none_or(|(s, _)| size < *s) {
-                    found.insert(at, (size, s));
+                if found.get(&at).is_none_or(|(s, ..)| size < *s) {
+                    found.insert(at, (size, order, s));
                 }
             }
             if let Some(s) = stage(f, name, def) {
-                found.insert((f.rel.clone(), span.0), (span.1 - span.0, s));
+                found.insert((f.rel.clone(), span.0), (span.1 - span.0, span.0, s));
             }
             let mut routes = Routes { file: f, out: Vec::new() };
             match def {
@@ -170,24 +171,12 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
         for (name, span, (start, title, key, actor)) in later {
             let size = span.1 - span.0;
             let at = (f.rel.clone(), start);
-            if found.get(&at).is_none_or(|(s, _)| size < *s) {
-                found.insert(at, (size, route_suggestion(f, name, start, title, &key, actor)));
+            if found.get(&at).is_none_or(|(s, ..)| size < *s) {
+                found.insert(at, (size, start, route_suggestion(f, name, start, title, &key, actor)));
             }
         }
     }
-    let mut out: Vec<Suggestion> = found.into_values().map(|(_, s)| s).collect();
-    // Two suggestions with one entry are one use case, and the walk collects only the first
-    // function a site names: two inline handlers on one line, two registrations under one key
-    // (`cron.schedule(DAILY, …)` twice), or one named handler registered twice. A later one would
-    // run the first, so it is not offered. A site without an event is collected whatever its actor
-    // (`registerJob('daily', …)` and `scheduleJob('daily', …)`); a DOM event's prop and a named
-    // handler's own entry are run per actor.
-    let mut entries = BTreeSet::new();
-    out.retain(|s| {
-        let e = &s.entry;
-        let actor = (e.event.is_some() || e.site.is_none()).then(|| e.actor.clone());
-        entries.insert((e.entry.clone(), actor, e.event.clone(), e.site.clone()))
-    });
+    let mut out = first_per_entry(found);
     // Ids are unique: a second `get-users` is `get-users-2`.
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for s in &mut out {
@@ -200,6 +189,34 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
         }
     }
     out
+}
+
+/// The suggestions `find` found, in file and start order, each the first the walk collects
+/// of those with its entry.
+fn first_per_entry(found: BTreeMap<(String, u32), (u32, u32, Suggestion)>) -> Vec<Suggestion> {
+    // Two suggestions with one entry are one use case, and the walk collects only the first
+    // function a site names: two inline handlers on one line, two registrations under one key
+    // (`cron.schedule(DAILY, …)` twice, or one inside the argument of the other that runs first),
+    // or one named handler registered twice. A later one would run the first, so it is not
+    // offered. A site without an event is collected whatever its actor (`registerJob('daily', …)`
+    // and `scheduleJob('daily', …)`); a DOM event's prop and a named handler's own entry are run
+    // per actor. First is the walk's order: by file, then where the registration call starts.
+    let key = |s: &Suggestion| {
+        let e = &s.entry;
+        let actor = (e.event.is_some() || e.site.is_none()).then(|| e.actor.clone());
+        (e.entry.clone(), actor, e.event.clone(), e.site.clone())
+    };
+    let mut first: BTreeMap<_, (&str, u32)> = BTreeMap::new();
+    for ((file, _), (_, order, s)) in &found {
+        let at = (file.as_str(), *order);
+        first.entry(key(s)).and_modify(|f| *f = (*f).min(at)).or_insert(at);
+    }
+    let mut kept = BTreeSet::new();
+    let keep: Vec<bool> = found
+        .iter()
+        .map(|((file, _), (_, order, s))| first.get(&key(s)) == Some(&(file.as_str(), *order)) && kept.insert(key(s)))
+        .collect();
+    found.into_values().zip(keep).filter_map(|((.., s), k)| k.then_some(s)).collect()
 }
 
 /// A route or stage event `Routes` found in `name`, its handler starting at `start`.
@@ -632,7 +649,7 @@ type Span = (u32, u32);
 /// Registrations at the top level (Rule 6.15): only a named handler, its own entry, wherever the
 /// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
 /// Also the spans of the inline handlers they defer.
-fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>) -> (Vec<(u32, Suggestion)>, Vec<Span>) {
+fn top_level(ws: &Workspace<'_>, f: &workspace::File<'_>, program: &Program<'_>) -> (Vec<(u32, u32, Suggestion)>, Vec<Span>) {
     let none = BTreeSet::new();
     let no_types = BTreeMap::new();
     let mut top = Entries {
@@ -745,8 +762,9 @@ struct Entries<'f, 'a> {
     shadowed: Vec<String>,
     /// Where the value of the object property being visited starts, and its key.
     prop: Option<(u32, String)>,
-    /// Where each starts, and the suggestion, its id not yet made unique.
-    out: Vec<(u32, Suggestion)>,
+    /// Where each starts, the order the walk collects it in (where its registration call starts,
+    /// a call encloses what its arguments register), and the suggestion, its id not yet made unique.
+    out: Vec<(u32, u32, Suggestion)>,
     /// The spans of the inline handlers registrations defer (`cron.schedule(x, () => …)`), and of
     /// those React hooks and DOM elements' event props hold.
     deferred: Vec<Span>,
@@ -760,6 +778,11 @@ fn callee_path(e: &Expression<'_>) -> Option<(String, Vec<String>)> {
     match e.without_parentheses() {
         Expression::Identifier(id) => Some((id.name.to_string(), Vec::new())),
         Expression::ThisExpression(_) => Some(("this".to_owned(), Vec::new())),
+        Expression::PrivateFieldExpression(m) => {
+            let (root, mut rest) = callee_path(&m.object)?;
+            rest.push(format!("#{}", m.field.name));
+            Some((root, rest))
+        }
         Expression::StaticMemberExpression(m) => {
             let (root, mut rest) = callee_path(&m.object)?;
             rest.push(m.property.name.to_string());
@@ -879,9 +902,9 @@ impl<'a> Entries<'_, 'a> {
         self.scoped.truncate(was);
     }
 
-    fn push(&mut self, start: u32, title: String, entry: Entry) {
+    fn push(&mut self, start: u32, order: u32, title: String, entry: Entry) {
         let at = format!("{}:{}", self.file.rel, line(self.file.text, start));
-        self.out.push((start, Suggestion { id: slug(&title), title, entry, at, package: None }));
+        self.out.push((start, order, Suggestion { id: slug(&title), title, entry, at, package: None }));
     }
 
     /// Offers the registration `it` is, when an entry point names it. Returns the argument of an
@@ -936,17 +959,22 @@ impl<'a> Entries<'_, 'a> {
                     .flatten()
                     .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace));
                 if let Some(k) = key {
-                    self.push(inline.unwrap_or(it.span.start), title, entry(format!("{rel}#{f}"), Some(format!("{rel}:{k}"))));
+                    self.push(
+                        inline.unwrap_or(it.span.start),
+                        it.span.start,
+                        title,
+                        entry(format!("{rel}#{f}"), Some(format!("{rel}:{k}"))),
+                    );
                 } else if let Some(start) = inline {
                     let site = format!("{rel}:{}", line(self.file.text, start));
-                    self.push(start, title, entry(format!("{rel}#{f}"), Some(site)));
+                    self.push(start, it.span.start, title, entry(format!("{rel}#{f}"), Some(site)));
                 } else if let Some(e) = named_fn {
-                    self.push(it.span.start, title, entry(e, None));
+                    self.push(it.span.start, it.span.start, title, entry(e, None));
                 }
             }
             None => {
                 if let Some(e) = named_fn {
-                    self.push(it.span.start, title, entry(e, None));
+                    self.push(it.span.start, it.span.start, title, entry(e, None));
                 }
             }
         }
@@ -1011,7 +1039,7 @@ impl<'a> Entries<'_, 'a> {
             };
             let title = format!("{component} {what} {event}");
             let entry = Entry { entry: format!("{rel}#{component}"), actor, event: Some(event), site: Some(site) };
-            self.push(attr.span.start, title, entry);
+            self.push(attr.span.start, attr.span.start, title, entry);
         }
     }
 }

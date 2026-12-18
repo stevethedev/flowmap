@@ -20,3 +20,13 @@ export function startWithHooks(hooks: { useCallback(run: () => void, deps: unkno
   }, [])
   return start
 }
+
+// A parameter named `React` hides the import: its `useCallback` is any call too.
+export function startShadowedReact(React: { useCallback(run: () => void, deps: unknown[]): () => void }): () => void {
+  const start = React.useCallback(() => {
+    cron.schedule('0 6 * * *', async () => {
+      await fetch('/shadowed-react')
+    })
+  }, [])
+  return start
+}
