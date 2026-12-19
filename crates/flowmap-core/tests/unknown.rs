@@ -98,6 +98,37 @@ fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
     );
 }
 
+#[test]
+fn a_call_an_entry_point_names_handed_no_function_is_still_listed() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project");
+    let entry = Entry::load(&dir.join("use-case.json")).unwrap();
+    let mut opts = Options::new(Tier::One, Level::Function);
+    let point = "[[entry_point]]\nform = \"call\"\nmodule = \"lodash-es\"\nfunction = \"kebabCase\"\nhandler = 0\nactor = \"Queue\"\n";
+    opts.catalog = Catalog::builtin().with(Catalog::parse(point).unwrap());
+    let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let sites: Vec<&str> = model.unknown_calls().iter().map(|u| u.site.as_str()).collect();
+    // `kebabCase(job.title)` is handed no function, so it registers nothing and stays listed.
+    assert!(sites.contains(&"stage.ts:26"), "{sites:?}");
+    assert!(sites.contains(&"stage.ts:25"), "{sites:?}");
+}
+
+#[test]
+fn a_call_an_entry_point_names_is_listed_unless_it_is_handed_a_function() {
+    let rows = unknown_in(
+        "pg-query",
+        &[(
+            "src/main.ts",
+            "import { Client } from \"pg\";\n\nexport function run(db: Client, sql: string) {\n  return db.query(sql);\n}\n",
+        )],
+    );
+    assert_eq!(rows, ["pg Client.query"]);
+    let rows = unknown_in(
+        "cron-handed",
+        &[("src/main.ts", "import cron from \"node-cron\";\n\nexport function run() {\n  cron.schedule(\"* * * * *\", () => {});\n}\n")],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
 /// The unknown calls of `run` in `src/main.ts` of a project made of `files`, at Tier 1 with the
 /// built-in catalog.
 fn unknown_in(name: &str, files: &[(&str, &str)]) -> Vec<String> {
@@ -164,6 +195,45 @@ fn a_catalog_callback_that_gives_nothing_back_is_covered() {
         )],
     );
     assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_call_is_known_only_by_the_first_entry_point_it_matches() {
+    // The built-in `*.query` (handler 0) comes before the project's `client.query` (handler 1),
+    // as discovery reads them: argument 0 is no function, so the call registers nothing.
+    let point = "[[entry_point]]\nform = \"call\"\nmodule = \"sdk\"\nfunction = \"client.query\"\nhandler = 1\nactor = \"Queue\"\n";
+    let rows = unknown_with(
+        "first-entry",
+        &[("src/main.ts", "import api from \"sdk\";\n\nexport function run(sql: string) {\n  api.client.query(sql, () => {});\n}\n")],
+        point,
+    );
+    assert_eq!(rows, ["sdk client.query"]);
+}
+
+#[test]
+fn a_named_node_schedule_job_is_known_by_its_later_handler() {
+    // `scheduleJob(name, spec, fn)`: the built-in lists arguments 1 and 2, and 2 is the job.
+    let rows = unknown_in(
+        "named-schedule",
+        &[(
+            "src/main.ts",
+            "import schedule from \"node-schedule\";\n\nexport function run() {\n  schedule.scheduleJob(\"digest\", \"0 9 * * *\", () => {});\n}\n",
+        )],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_spread_before_an_entry_points_handler_leaves_the_call_listed() {
+    // Which argument is node-cron's job is not known past `...when`.
+    let rows = unknown_in(
+        "spread",
+        &[(
+            "src/main.ts",
+            "import cron from \"node-cron\";\n\nexport function run(when: string[]) {\n  cron.schedule(...when, () => {}, () => {});\n}\n",
+        )],
+    );
+    assert_eq!(rows, ["node-cron schedule"]);
 }
 
 #[test]
@@ -266,6 +336,30 @@ fn entries_that_cover_a_call_by_its_receivers_type_are_recorded() {
 }
 
 #[test]
+fn an_entry_points_handler_is_read_as_the_value_the_call_is_handed() {
+    // Argument 1 is `cb` as it is when the call runs: null after argument 0 set it, a function
+    // whatever argument 2 then does to it.
+    let rows = unknown_in(
+        "handed-value",
+        &[(
+            "src/main.ts",
+            "import cron from \"node-cron\";\n\n\
+             export function run() {\n  let cb: (() => void) | null = () => {};\n  cron.schedule((cb = null, \"x\"), cb);\n}\n",
+        )],
+    );
+    assert_eq!(rows, ["node-cron schedule"]);
+    let rows = unknown_in(
+        "handed-then-cleared",
+        &[(
+            "src/main.ts",
+            "import cron from \"node-cron\";\n\n\
+             export function run() {\n  let cb: (() => void) | null = () => {};\n  cron.schedule(\"x\", cb, (cb = null));\n}\n",
+        )],
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
 fn a_class_new_names_through_a_namespace_import_types_its_instance() {
     // `new stores.Store()`: the class is a member of the module object, named as its member calls are.
     let files = [(
@@ -325,4 +419,36 @@ fn new_of_a_member_of_an_unresolved_relative_import_gives_no_type() {
         walk_with("relative-new", &files, "[[exchange]]\nmodule = \"./gone\"\nfunction = \"Store.get\"\nactor = \"Store\"\n");
     assert!(rows.is_empty(), "{rows:?}");
     assert!(asked.is_empty(), "{asked:?}");
+}
+
+#[test]
+fn an_unknown_call_is_named_by_its_receiver_before_the_arguments_run() {
+    // `client.request((client = new B()))`: the receiver is read first, so this is A's call.
+    let files = [(
+        "src/main.ts",
+        "import { A } from \"a-sdk\";\nimport { B } from \"b-sdk\";\n\n\
+         export function run() {\n  let client: A | B = new A();\n  return client.request((client = new B()));\n}\n",
+    )];
+    let rows = unknown_with("receiver-first", &files, "");
+    assert_eq!(rows, ["a-sdk A.request"]);
+    // A dismissal of B's `request` does not hide it.
+    let rows = unknown_with("receiver-first-ignored", &files, "[[ignore]]\nmodule = \"b-sdk\"\nfunction = \"B.request\"\n");
+    assert_eq!(rows, ["a-sdk A.request"]);
+}
+
+#[test]
+fn an_entry_points_handler_is_read_from_the_receiver_before_the_arguments_run() {
+    // `client.register(job, (client = new B(), before))`: A's entry registers argument 0, so the
+    // job waits and `before` runs here, even though the arguments leave a B in `client`.
+    let files = [(
+        "src/main.ts",
+        "import { A } from \"a-sdk\";\nimport { B } from \"b-sdk\";\nimport { doJob } from \"job-sdk\";\n\
+         import { doBefore } from \"before-sdk\";\n\n\
+         function before() {\n  doBefore();\n}\n\n\
+         export function run() {\n  let client: A | B = new A();\n  client.register(() => doJob(), (client = new B(), before));\n}\n",
+    )];
+    let points = "[[entry_point]]\nform = \"call\"\nmodule = \"a-sdk\"\nfunction = \"A.register\"\nhandler = 0\nactor = \"Queue\"\n\n\
+                  [[entry_point]]\nform = \"call\"\nmodule = \"b-sdk\"\nfunction = \"B.register\"\nhandler = 1\nactor = \"Queue\"\n";
+    let rows = unknown_with("handler-receiver-first", &files, points);
+    assert_eq!(rows, ["before-sdk doBefore"]);
 }

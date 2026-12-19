@@ -11,12 +11,20 @@
 //! - A stage event handler, `worker.on("filter:completed", handler)`, is a Queue use case
 //!   whose site is the event's name: what runs when that stage's job ends.
 
+use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
-use oxc_ast::ast::{ArrowFunctionBody, BindingPattern, CallExpression, Expression, ObjectPropertyKind};
+use oxc_ast::ast::{
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
+    BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression,
+    ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem,
+    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program,
+    ReturnStatement, SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -49,6 +57,9 @@ impl Suggestion {
             q(&self.entry.entry),
             q(&self.entry.actor)
         );
+        if let Some(event) = &self.entry.event {
+            writeln!(out, "event = {}", q(event))?;
+        }
         if let Some(site) = &self.entry.site {
             writeln!(out, "site = {}", q(site))?;
         }
@@ -64,25 +75,89 @@ const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head"
 ///
 /// `AnalyzeError::Io` when `src` cannot be read.
 pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
+    suggest_with(src, &Catalog::builtin())
+}
+
+/// As `suggest`, with `catalog`'s entry points (Rule 6.15): the built-in ones and a
+/// project's own.
+///
+/// # Errors
+///
+/// `AnalyzeError::Io` when `src` cannot be read.
+pub fn suggest_with(src: &Path, catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
     let sources = workspace::Sources::load(src)?;
     let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
     let mut broken = Vec::new();
     let programs = workspace::parse(&sources, &allocs, &mut broken);
-    let catalog = crate::catalog::Catalog::builtin();
-    let ws = Workspace::index(&sources, &programs, &catalog);
-    Ok(find(&ws))
+    let ws = Workspace::index(&sources, &programs, catalog);
+    Ok(find(&ws, &programs))
 }
 
-fn find(ws: &Workspace<'_>) -> Vec<Suggestion> {
-    // By site: the innermost function that registers a route is its entry.
-    let mut found: BTreeMap<(String, u32), (u32, Suggestion)> = BTreeMap::new();
-    for f in ws.files.iter().filter(|f| !is_test(&f.rel)) {
+fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
+    // By site: the innermost function that registers a route is its entry. Beside each, the
+    // order the walk collects it in (`Entries::out`).
+    let mut found: BTreeMap<(String, u32), (u32, u32, Suggestion)> = BTreeMap::new();
+    let points = &ws.catalog.entry_point;
+    for (index, (f, program)) in ws.files.iter().zip(programs).enumerate().filter(|(_, (f, _))| !is_test(&f.rel)) {
+        // At the top level, and files that are entry points by where they are and what they
+        // export: no function holds them, so the first found stays.
+        let (top_found, mut deferred) = top_level(ws, index, f, program);
+        for (start, order, s) in top_found.into_iter().chain(files(f, program, points).into_iter().map(|(start, s)| (start, start, s))) {
+            found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, order, s));
+        }
+        // Routes and stage events, held until every registration's deferred handler is known.
+        let mut later = Vec::new();
+        let top = made_fns(f, program);
         for (name, def) in &f.fns {
             let span = def_span(def);
-            if let Some(s) = stage(f, name, def) {
-                found.insert((f.rel.clone(), span.0), (span.1 - span.0, s));
+            let size = span.1 - span.0;
+            let params = match def {
+                FnDef::Func(func) => &*func.params,
+                FnDef::Arrow(a) => &*a.params,
+            };
+            let Bound { names: locals, types, .. } = bound_in(def, params);
+            let shadowed = params_of(params);
+            let hidden = locals.iter().cloned().chain(shadowed.iter().cloned()).collect();
+            let local_fns = made_in(f, &hidden, def);
+            let made: BTreeSet<String> = top.union(&local_fns).cloned().collect();
+            let called = called_in(def);
+            let held = held_in(f, &hidden, def);
+            let mut entries = Entries {
+                ws,
+                index,
+                file: f,
+                inside: Some(name.as_str()),
+                made: &made,
+                called: &called,
+                held: &held,
+                holder: None,
+                locals: &locals,
+                local_fns: &local_fns,
+                types: &types,
+                own: shadowed.len(),
+                shadowed,
+                scoped: Vec::new(),
+                prop: None,
+                out: Vec::new(),
+                deferred: Vec::new(),
+                covered: BTreeSet::new(),
+                handed: BTreeSet::new(),
+            };
+            entries.visit_def(def);
+            deferred.append(&mut entries.deferred);
+            // A function it makes under a name and hands a registration runs later, as that one's
+            // use case, unless it also calls it (`run()`): what it registers is not this entry's.
+            let handed: BTreeSet<String> = entries.handed.difference(&called).cloned().collect();
+            for (start, order, s) in entries.out {
+                let at = (f.rel.clone(), start);
+                if found.get(&at).is_none_or(|(s, ..)| size < *s) {
+                    found.insert(at, (size, order, s));
+                }
             }
-            let mut routes = Routes { file: f, out: Vec::new() };
+            if let Some(s) = stage(f, name, def) {
+                found.insert((f.rel.clone(), span.0), (span.1 - span.0, span.0, s));
+            }
+            let mut routes = Routes { file: f, handed: &handed, out: Vec::new() };
             match def {
                 FnDef::Func(func) => {
                     if let Some(b) = &func.body {
@@ -98,28 +173,20 @@ fn find(ws: &Workspace<'_>) -> Vec<Suggestion> {
                     }
                 },
             }
-            for (start, title, key, actor) in routes.out {
-                let size = span.1 - span.0;
-                let keep = found.get(&(f.rel.clone(), start)).is_none_or(|(s, _)| size < *s);
-                if keep {
-                    let s = Suggestion {
-                        id: slug(&key),
-                        title,
-                        entry: Entry {
-                            entry: format!("{}#{name}", f.rel),
-                            actor: actor.into(),
-                            event: None,
-                            site: Some(format!("{}:{key}", f.rel)),
-                        },
-                        at: format!("{}:{}", f.rel, line(f.text, start)),
-                        package: None,
-                    };
-                    found.insert((f.rel.clone(), start), (size, s));
-                }
+            later.extend(routes.out.into_iter().map(|r| (name, span, r)));
+        }
+        // One inside a registration's inline handler runs only when that handler does, later, so
+        // setup never meets it (Rule 6.15). File-wide: the handler is deferred in every walk.
+        later.retain(|(_, _, (start, ..))| !deferred.iter().any(|&(a, b)| (a..b).contains(start)));
+        for (name, span, (start, title, key, actor)) in later {
+            let size = span.1 - span.0;
+            let at = (f.rel.clone(), start);
+            if found.get(&at).is_none_or(|(s, ..)| size < *s) {
+                found.insert(at, (size, start, route_suggestion(f, name, start, title, &key, actor)));
             }
         }
     }
-    let mut out: Vec<Suggestion> = found.into_values().map(|(_, s)| s).collect();
+    let mut out = first_per_entry(found);
     // Ids are unique: a second `get-users` is `get-users-2`.
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for s in &mut out {
@@ -132,6 +199,43 @@ fn find(ws: &Workspace<'_>) -> Vec<Suggestion> {
         }
     }
     out
+}
+
+/// The suggestions `find` found, in file and start order, each the first the walk collects
+/// of those with its entry.
+fn first_per_entry(found: BTreeMap<(String, u32), (u32, u32, Suggestion)>) -> Vec<Suggestion> {
+    // Two suggestions with one entry are one use case, and the walk collects only the first
+    // function a site names: two inline handlers on one line, two registrations under one key
+    // (`cron.schedule(DAILY, …)` twice, or one inside the argument of the other that runs first),
+    // or one named handler registered twice. A later one would run the first, so it is not
+    // offered. A site without an event is collected whatever its actor (`registerJob('daily', …)`
+    // and `scheduleJob('daily', …)`); a DOM event's prop and a named handler's own entry are run
+    // per actor. First is the walk's order: by file, then where the registration call starts, then
+    // where the handler does (two inline handlers in one call), which no two suggestions share.
+    let key = |s: &Suggestion| {
+        let e = &s.entry;
+        let actor = (e.event.is_some() || e.site.is_none()).then(|| e.actor.clone());
+        (e.entry.clone(), actor, e.event.clone(), e.site.clone())
+    };
+    let mut first: BTreeMap<_, (&str, u32, u32)> = BTreeMap::new();
+    for ((file, start), (_, order, s)) in &found {
+        let at = (file.as_str(), *order, *start);
+        first.entry(key(s)).and_modify(|f| *f = (*f).min(at)).or_insert(at);
+    }
+    let keep: Vec<bool> =
+        found.iter().map(|((file, start), (_, order, s))| first.get(&key(s)) == Some(&(file.as_str(), *order, *start))).collect();
+    found.into_values().zip(keep).filter_map(|((.., s), k)| k.then_some(s)).collect()
+}
+
+/// A route or stage event `Routes` found in `name`, its handler starting at `start`.
+fn route_suggestion(f: &workspace::File<'_>, name: &str, start: u32, title: String, key: &str, actor: &str) -> Suggestion {
+    Suggestion {
+        id: slug(key),
+        title,
+        entry: Entry { entry: format!("{}#{name}", f.rel), actor: actor.into(), event: None, site: Some(format!("{}:{key}", f.rel)) },
+        at: format!("{}:{}", f.rel, line(f.text, start)),
+        package: None,
+    }
 }
 
 /// Tests register routes and stages of their own: `*.test.ts`, `*.spec.ts`, and anything
@@ -204,6 +308,9 @@ fn slug(s: &str) -> String {
 
 struct Routes<'f, 'a> {
     file: &'f workspace::File<'a>,
+    /// The names of functions the registering function makes and only hands to an entry point's
+    /// registration (`Entries::handed`, less what it calls): their bodies are not read.
+    handed: &'f BTreeSet<String>,
     /// Where the handler starts, a title, the route's key and the actor that calls it.
     out: Vec<(u32, String, String, &'static str)>,
 }
@@ -219,7 +326,7 @@ impl Routes<'_, '_> {
     }
 }
 
-fn function_start(e: &Expression<'_>) -> Option<u32> {
+pub(crate) fn function_start(e: &Expression<'_>) -> Option<u32> {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(a) => Some(a.span.start),
         Expression::FunctionExpression(f) => Some(f.span.start),
@@ -228,6 +335,26 @@ fn function_start(e: &Expression<'_>) -> Option<u32> {
 }
 
 impl<'a> Visit<'a> for Routes<'_, 'a> {
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let none = |_: &str| false;
+        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
+            && self.handed.contains(id.name.as_str())
+            && is_fn(&self.file.imports, &none, init)
+        {
+            return;
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        if let Statement::FunctionDeclaration(func) = it
+            && func.id.as_ref().is_some_and(|id| self.handed.contains(id.name.as_str()))
+        {
+            return;
+        }
+        walk::walk_statement(self, it);
+    }
+
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Expression::StaticMemberExpression(m) = &it.callee {
             let method = m.property.name.as_str();
@@ -272,6 +399,1025 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
     }
 }
 
+/// The names a file makes functions under at its top level, by which a registration's handler
+/// is named (Rule 6.15): its indexed functions (a method by its own name), and any
+/// `const x = () => …`, `const x = useCallback(() => …)` or `function x() {}` outside a function's
+/// body. An object's key binds no name the handler could be (`{ run: () => … }`).
+fn made_fns(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> {
+    let names = f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect();
+    let none = BTreeSet::new();
+    let mut made = Made { names, imports: &f.imports, hidden: &none };
+    made.visit_program(program);
+    made.names
+}
+
+/// The functions one registering function's own body makes under a name, not a nested
+/// function's (`function helper() { const job = () => … }`). `hidden` are the names it binds,
+/// which hide React's `useCallback` (`is_fn`).
+fn made_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut made = Made { names: BTreeSet::new(), imports: &f.imports, hidden };
+    walk_own_body(&mut made, def);
+    made.names
+}
+
+/// The dotted paths of the functions object literals hold that one registering function's own body
+/// binds to a name (`const handlers = { save: () => … }` holds `handlers.save`), not a nested function's.
+/// None under a name the body also binds to other data, in any block (`{ const handlers = props.actions }`).
+fn held_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut held = HeldPaths { paths: BTreeSet::new(), rebound: BTreeSet::new(), holder: None, imports: &f.imports, hidden };
+    walk_own_body(&mut held, def);
+    let HeldPaths { paths, rebound, .. } = held;
+    paths.into_iter().filter(|p| !rebound.contains(p.split_once('.').map_or(p.as_str(), |(root, _)| root))).collect()
+}
+
+struct HeldPaths<'f> {
+    paths: BTreeSet<String>,
+    /// The names the body binds to what is no object literal: a declarator's other value or none (`for (const x of …)`),
+    /// a pattern's names, a catch parameter, an assignment (shorthand destructuring too).
+    rebound: BTreeSet<String>,
+    /// The dotted name of the object literal being visited, when a name holds it.
+    holder: Option<String>,
+    imports: &'f HashMap<String, workspace::Import>,
+    hidden: &'f BTreeSet<String>,
+}
+
+impl<'a> Visit<'a> for HeldPaths<'_> {
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let name = if let (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(_))) =
+            (&it.id, it.init.as_ref().map(Expression::without_parentheses))
+        {
+            Some(id.name.to_string())
+        } else {
+            self.rebound.extend(it.id.get_binding_identifiers().into_iter().map(|id| id.name.to_string()));
+            None
+        };
+        let was = std::mem::replace(&mut self.holder, name);
+        walk::walk_variable_declarator(self, it);
+        self.holder = was;
+    }
+
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let path = self.holder.as_ref().zip(crate::flow::key_text(&it.key)).map(|(h, k)| format!("{h}.{k}"));
+        if let Some(p) = &path
+            && is_fn(self.imports, &|n| self.hidden.contains(n), &it.value)
+        {
+            self.paths.insert(p.clone());
+        }
+        let object = matches!(it.value.without_parentheses(), Expression::ObjectExpression(_));
+        let was = std::mem::replace(&mut self.holder, path.filter(|_| object));
+        walk::walk_object_property(self, it);
+        self.holder = was;
+    }
+
+    fn visit_catch_parameter(&mut self, it: &CatchParameter<'a>) {
+        self.rebound.extend(it.pattern.get_binding_identifiers().into_iter().map(|id| id.name.to_string()));
+        walk::walk_catch_parameter(self, it);
+    }
+
+    fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+            self.rebound.insert(id.name.to_string());
+        }
+        walk::walk_simple_assignment_target(self, it);
+    }
+
+    // A shorthand destructuring assignment binds its name too (`({ handlers } = props)`).
+    fn visit_assignment_target_property_identifier(&mut self, it: &AssignmentTargetPropertyIdentifier<'a>) {
+        self.rebound.insert(it.binding.name.to_string());
+        walk::walk_assignment_target_property_identifier(self, it);
+    }
+
+    fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+}
+
+/// Walks a function's body (an arrow's expression, if that is its body) without visiting the
+/// function itself, so a visitor that skips nested functions still reads this one.
+fn walk_own_body<'a>(v: &mut impl Visit<'a>, def: &FnDef<'a>) {
+    match def {
+        FnDef::Func(func) => {
+            if let Some(b) = &func.body {
+                walk::walk_function_body(v, b);
+            }
+        }
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => walk::walk_function_body(v, b),
+            other => {
+                if let Some(e) = other.as_expression() {
+                    v.visit_expression(e);
+                }
+            }
+        },
+    }
+}
+
+/// The names a registering function's own body binds, which hide what the file makes under
+/// those names, and the written types of its parameters and of what it declares with one
+/// (`jobs: Jobs`, `const jobs: Jobs`).
+fn bound_in(def: &FnDef<'_>, params: &FormalParameters<'_>) -> Bound {
+    let mut bound = match def {
+        FnDef::Func(func) => func.body.as_deref().map(bound_body).unwrap_or_default(),
+        FnDef::Arrow(a) => bound_arrow(a),
+    };
+    for (name, t) in param_types(params) {
+        bound.types.entry(name).or_insert(t);
+    }
+    bound
+}
+
+fn bound_body(body: &FunctionBody<'_>) -> Bound {
+    let mut bound = Bound::default();
+    bound.visit_function_body(body);
+    bound
+}
+
+fn bound_arrow(a: &ArrowFunctionExpression<'_>) -> Bound {
+    match &a.body {
+        ArrowFunctionBody::FunctionBody(b) => bound_body(b),
+        other => {
+            let mut bound = Bound::default();
+            if let Some(e) = other.as_expression() {
+                bound.visit_expression(e);
+            }
+            bound
+        }
+    }
+}
+
+/// The names one function's own scope binds: a function inside it binds its own name there,
+/// and its parameters and body only inside itself. A block's `let`, `const`, classes and
+/// functions, a loop head's and a `catch`'s are the block's (`Entries` reads them there); `var`
+/// is the function's wherever it is.
+#[derive(Default)]
+struct Bound {
+    names: BTreeSet<String>,
+    types: BTreeMap<String, String>,
+    /// How many blocks deep the visit is.
+    blocks: usize,
+    /// Whether the declaration being visited is a `var`.
+    var: bool,
+}
+
+impl Bound {
+    fn in_block(&mut self, visit: impl FnOnce(&mut Self)) {
+        self.blocks += 1;
+        visit(self);
+        self.blocks -= 1;
+    }
+
+    const fn own(&self) -> bool {
+        self.blocks == 0 || self.var
+    }
+}
+
+impl<'a> Visit<'a> for Bound {
+    fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+        if self.own() {
+            self.names.insert(it.name.to_string());
+        }
+    }
+
+    // Names in types bind no value: `(cron: string) => string` hides no import, nor does
+    // `interface Options { run(cron: string): void }` or `type cron = …`. Enums are values.
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+
+    fn visit_ts_type_alias_declaration(&mut self, _: &TSTypeAliasDeclaration<'a>) {}
+
+    fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        let was = std::mem::replace(&mut self.var, it.kind == VariableDeclarationKind::Var);
+        walk::walk_variable_declaration(self, it);
+        self.var = was;
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if self.own()
+            && let BindingPattern::BindingIdentifier(id) = &it.id
+            && let Some(t) = workspace::type_name(it.type_annotation.as_deref())
+        {
+            self.types.insert(id.name.to_string(), t);
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        match it {
+            Statement::FunctionDeclaration(func) => {
+                if self.blocks == 0 {
+                    self.names.extend(func.id.as_ref().map(|id| id.name.to_string()));
+                }
+            }
+            _ => walk::walk_statement(self, it),
+        }
+    }
+
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        self.in_block(|b| walk::walk_block_statement(b, it));
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        self.in_block(|b| walk::walk_for_statement(b, it));
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.in_block(|b| walk::walk_for_in_statement(b, it));
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.in_block(|b| walk::walk_for_of_statement(b, it));
+    }
+
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        self.in_block(|b| walk::walk_catch_clause(b, it));
+    }
+
+    fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
+        self.in_block(|b| walk::walk_switch_statement(b, it));
+    }
+
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        if !matches!(it, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) {
+            walk::walk_expression(self, it);
+        }
+    }
+
+    fn visit_method_definition(&mut self, _: &MethodDefinition<'a>) {}
+}
+
+/// The written types of a function's parameters (`jobs: Jobs`).
+fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
+    params
+        .items
+        .iter()
+        .filter_map(|p| match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => workspace::type_name(p.type_annotation.as_deref()).map(|t| (id.name.to_string(), t)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A name a block binds, its written type when there is one (`const jobs: Jobs`), and whether
+/// it is made a function there (`is_fn`).
+type Scoped = (String, Option<String>, bool);
+
+/// The names a block's own declarations bind (`let`, `const`, classes, functions).
+fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, stmts: &[Statement<'_>]) -> Vec<Scoped> {
+    stmts
+        .iter()
+        .flat_map(|st| match st {
+            Statement::VariableDeclaration(d) => block_declared(is_fn, d),
+            Statement::ClassDeclaration(c) => c.id.iter().map(|id| (id.name.to_string(), None, false)).collect(),
+            Statement::FunctionDeclaration(f) => f.id.iter().map(|id| (id.name.to_string(), None, true)).collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// What a `let` or `const` binds, for the block it is in; nothing for a `var`, the function's.
+fn block_declared(is_fn: &dyn Fn(&Expression<'_>) -> bool, d: &VariableDeclaration<'_>) -> Vec<Scoped> {
+    if d.kind == VariableDeclarationKind::Var {
+        return Vec::new();
+    }
+    d.declarations
+        .iter()
+        .flat_map(|v| {
+            let (t, made) = match &v.id {
+                BindingPattern::BindingIdentifier(_) => {
+                    (workspace::type_name(v.type_annotation.as_deref()), v.init.as_ref().is_some_and(is_fn))
+                }
+                _ => (None, false),
+            };
+            v.id.get_binding_identifiers().into_iter().map(move |id| (id.name.to_string(), t.clone(), made))
+        })
+        .collect()
+}
+
+/// The names a function's parameters bind: `(a, { b }, ...c)` binds a, b and c.
+fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
+    let rest = params.rest.iter().map(|r| &r.rest.argument);
+    params.items.iter().map(|p| &p.pattern).chain(rest).flat_map(|p| p.get_binding_identifiers()).map(|id| id.name.to_string()).collect()
+}
+
+/// Names functions are made under, outside any function's body the visit enters.
+struct Made<'f> {
+    names: BTreeSet<String>,
+    /// The file's imports, which say a `useCallback` is React's (`is_fn`).
+    imports: &'f HashMap<String, workspace::Import>,
+    /// Names bound where the visit is, which hide an imported `useCallback`.
+    hidden: &'f BTreeSet<String>,
+}
+
+/// A function, or React's `useCallback` of one (`useCallback(f)`, `React.useCallback(f)`), as
+/// the walk reads the hook (`hook_name`); another `useCallback` is any call, and so is an imported
+/// one a local `hidden` names hides (`const useCallback = …` inside a function).
+fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> bool, e: &Expression<'_>) -> bool {
+    match e.without_parentheses() {
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+        Expression::CallExpression(c) => {
+            let hook = workspace::react_hook(imports, hidden, &c.callee).is_some_and(|h| h == "useCallback");
+            hook && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|f| is_fn(imports, hidden, f))
+        }
+        _ => false,
+    }
+}
+
+impl Made<'_> {
+    fn makes_fn(&self, e: &Expression<'_>) -> bool {
+        is_fn(self.imports, &|n| self.hidden.contains(n), e)
+    }
+}
+
+impl<'a> Visit<'a> for Made<'_> {
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
+            && self.makes_fn(init)
+        {
+            self.names.insert(id.name.to_string());
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        if let Statement::FunctionDeclaration(func) = it
+            && let Some(id) = &func.id
+        {
+            self.names.insert(id.name.to_string());
+        }
+        walk::walk_statement(self, it);
+    }
+
+    fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+}
+
+/// Where something starts and ends in its file's text.
+type Span = (u32, u32);
+
+/// Registrations at the top level (Rule 6.15): only a named handler, its own entry, wherever the
+/// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
+/// Also the spans of the inline handlers they defer.
+fn top_level(ws: &Workspace<'_>, index: usize, f: &workspace::File<'_>, program: &Program<'_>) -> (Vec<(u32, u32, Suggestion)>, Vec<Span>) {
+    let none = BTreeSet::new();
+    let no_types = BTreeMap::new();
+    let mut top = Entries {
+        ws,
+        index,
+        file: f,
+        inside: None,
+        made: &none,
+        called: &none,
+        held: &none,
+        holder: None,
+        locals: &none,
+        local_fns: &none,
+        types: &no_types,
+        own: 0,
+        shadowed: Vec::new(),
+        scoped: Vec::new(),
+        prop: None,
+        out: Vec::new(),
+        deferred: Vec::new(),
+        covered: BTreeSet::new(),
+        handed: BTreeSet::new(),
+    };
+    top.visit_program(program);
+    (top.out, top.deferred)
+}
+
+/// The names a file exports declarations under: `export function f`, `export const f = …`, and
+/// `default` for an anonymous `export default function () {}`, which is indexed as `default`.
+fn declared_exports(program: &Program<'_>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for st in &program.body {
+        match st {
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::FunctionDeclaration(func) => out.extend(func.id.as_ref().map(|id| id.name.to_string())),
+                Declaration::VariableDeclaration(v) => out.extend(v.declarations.iter().filter_map(|d| match &d.id {
+                    BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+                    _ => None,
+                })),
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(e) if matches!(&e.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(func) if func.id.is_none()) =>
+            {
+                out.insert("default".to_owned());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A file entry point (Rule 6.15): each function the file makes that is exported under names it
+/// lists, titled by those names and the folders the pattern's last `**` stood for: `GET /users/[id]`,
+/// or `GET, POST /teams` for `export { handle as GET, handle as POST }`, one use case since the
+/// function is one. Only exports count, through `export { handler as GET }` to the function.
+fn files(f: &workspace::File<'_>, program: &Program<'_>, points: &[EntryPoint]) -> Vec<(u32, Suggestion)> {
+    let declared = declared_exports(program);
+    let mut out = Vec::new();
+    for p in points {
+        let EntryPoint::File { files, exports, actor } = p else { continue };
+        let Some(route) = crate::catalog::glob(files, &f.rel) else { continue };
+        // Each local function, with the names it is exported under, in the entry point's order.
+        let mut by_fn: Vec<(&String, u32, Vec<&str>)> = Vec::new();
+        // A type-only export (`export type { handle as PUT }`) is no handler.
+        for e in exports.iter().filter(|e| !f.type_exports.contains(*e)) {
+            let local = f.exports.get(e).or_else(|| declared.get(e));
+            let Some((name, def)) = local.and_then(|n| f.fns.get_key_value(n)) else { continue };
+            match by_fn.iter_mut().find(|(n, ..)| *n == name) {
+                Some((.., names)) => names.push(e),
+                None => by_fn.push((name, def_span(def).0, vec![e])),
+            }
+        }
+        for (name, start, names) in by_fn {
+            let names = names.join(", ");
+            out.push((
+                start,
+                Suggestion {
+                    id: slug(&format!("{names} {route}")),
+                    title: format!("{names} /{route}"),
+                    entry: Entry { entry: format!("{}#{name}", f.rel), actor: actor.clone(), event: None, site: None },
+                    at: format!("{}:{}", f.rel, line(f.text, start)),
+                    package: None,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Registrations and DOM events the catalog's entry points name (Rule 6.15), inside a function
+/// (its name), or at the top level, where only a named handler makes a suggestion.
+struct Entries<'f, 'a> {
+    ws: &'f Workspace<'a>,
+    /// `file`'s index in the workspace, which `Workspace::resolve` names it by.
+    index: usize,
+    file: &'f workspace::File<'a>,
+    inside: Option<&'f str>,
+    /// The names the registering function can name a handler by: the file's (`made_fns`) and its own (`made_in`).
+    made: &'f BTreeSet<String>,
+    /// The dotted callees its body calls outside the functions it makes (`called_in`): a function it
+    /// makes under one of them runs (`run()`, `jobs.run()`).
+    called: &'f BTreeSet<String>,
+    /// The dotted paths of functions its body's object literals hold (`held_in`: `handlers.save`).
+    held: &'f BTreeSet<String>,
+    /// The dotted name of the object literal being visited, when a name holds it (`const jobs = { … }`).
+    holder: Option<String>,
+    /// The names the registering function's body binds (`bound_in`), which hide the file's own.
+    locals: &'f BTreeSet<String>,
+    /// The functions its body makes under a name (`made_in`).
+    local_fns: &'f BTreeSet<String>,
+    /// The written types of the registering function's parameters and locals (`jobs: Jobs`).
+    types: &'f BTreeMap<String, String>,
+    /// How many of `shadowed` are the registering function's own parameters.
+    own: usize,
+    /// The names the blocks around the call bind, with their written types and whether each is
+    /// made a function: like `locals`, in that block only (`{ const cron = … }`). Each keeps how many
+    /// of `shadowed` there were where its block began: a parameter of the same name past those is
+    /// deeper, and hides it.
+    scoped: Vec<(String, Option<String>, bool, usize)>,
+    /// Parameter names of the functions around the call, and the names those inside the
+    /// registering function bind, which hide a function or an import of that name.
+    shadowed: Vec<String>,
+    /// Where the value of the object property being visited starts, and its key.
+    prop: Option<(u32, String)>,
+    /// Where each starts, the order the walk collects it in (where its registration call starts,
+    /// a call encloses what its arguments register), and the suggestion, its id not yet made unique.
+    out: Vec<(u32, u32, Suggestion)>,
+    /// The spans of the inline handlers registrations defer (`cron.schedule(x, () => …)`), and of
+    /// those React hooks and DOM elements' event props hold.
+    deferred: Vec<Span>,
+    /// The line and prop of each inline handler a component is handed for an entry-point prop
+    /// (`<Widget onClick={() => …} />`): its line site runs that one, so an element's later on the line is not offered.
+    covered: BTreeSet<(usize, String)>,
+    /// The names of functions it makes that registrations were handed (`cron.schedule(x, later)`):
+    /// the walk runs each later, as that registration's use case (`Routes` skips them).
+    handed: BTreeSet<String>,
+}
+
+/// The dotted callees a function's body calls (`run`, `jobs.run`), outside the functions it makes,
+/// which may never run.
+fn called_in(def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut c = Called(BTreeSet::new());
+    walk_own_body(&mut c, def);
+    c.0
+}
+
+struct Called(BTreeSet<String>);
+
+impl<'a> Visit<'a> for Called {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Some((root, rest)) = callee_path(&it.callee) {
+            self.0.insert(std::iter::once(root).chain(rest).collect::<Vec<_>>().join("."));
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+}
+
+/// A callee's root name and the dotted names after it, calls in a chain skipped.
+fn callee_path(e: &Expression<'_>) -> Option<(String, Vec<String>)> {
+    match e.without_parentheses() {
+        Expression::Identifier(id) => Some((id.name.to_string(), Vec::new())),
+        Expression::ThisExpression(_) => Some(("this".to_owned(), Vec::new())),
+        Expression::PrivateFieldExpression(m) => {
+            let (root, mut rest) = callee_path(&m.object)?;
+            rest.push(format!("#{}", m.field.name));
+            Some((root, rest))
+        }
+        Expression::StaticMemberExpression(m) => {
+            let (root, mut rest) = callee_path(&m.object)?;
+            rest.push(m.property.name.to_string());
+            Some((root, rest))
+        }
+        Expression::CallExpression(c) => callee_path(&c.callee),
+        _ => None,
+    }
+}
+
+/// The call entry point `callee` names (Rule 6.15), and the name that titles it: its last
+/// dotted name, or for a default import called directly the name the file gives it. Discovery
+/// and the walk both read a call by this, so the walk runs the handler discovery found: the
+/// root is what it was imported from, `this.field` the module of the field's written type in
+/// `class`, or for a root that is no import (a local, a parameter, a chain's first call) only a
+/// `module = "*"` entry matches. `is_local` says a root is bound where the call is, which hides
+/// an import of its name (`function f(cron) { cron.schedule(…) }`); `type_of` gives a root's
+/// written type (`jobs: Jobs`), which names it as `this.field`'s does.
+pub(crate) fn entry_point_of<'c>(
+    ws: &'c Workspace<'_>,
+    file: &workspace::File<'_>,
+    class: Option<&str>,
+    is_local: impl Fn(&str) -> bool,
+    type_of: impl Fn(&str) -> Option<String>,
+    callee: &Expression<'_>,
+) -> Option<(&'c EntryPoint, String)> {
+    let (root, rest) = callee_path(callee)?;
+    // `this.jobs.registerAfter(…)`, `jobs: Jobs`: named by the type, as the walk names it.
+    let field_type = (root == "this")
+        .then(|| class.and_then(|c| file.classes.get(c)).zip(rest.first()))
+        .flatten()
+        .and_then(|(c, field)| c.field_types.get(field))
+        .map(|t| (t.clone(), 1));
+    // A local alias reads as the type it names (`type Registry = Jobs`), as the walk's `ty_in` does.
+    let typed = field_type.or_else(|| type_of(&root).map(|t| (t, 0))).map(|(t, skip)| (file.alias_target(&t), skip));
+    let import = if is_local(&root) { None } else { file.imports.get(&root) };
+    let (module, names): (Option<String>, Vec<String>) = match (typed, import) {
+        (Some((t, skip)), _) => {
+            let module = Some(ws.type_module(file, &t)).filter(|m| !m.is_empty());
+            (module, std::iter::once(t).chain(rest.into_iter().skip(skip)).collect())
+        }
+        // `import registerJob from "@acme/jobs"; registerJob(…)`: the module's `default`.
+        (None, Some(imp)) if imp.name == "default" && rest.is_empty() => (Some(imp.module.clone()), vec!["default".to_owned()]),
+        (None, Some(imp)) if imp.name == "*" || imp.name == "default" => (Some(imp.module.clone()), rest),
+        (None, Some(imp)) => (Some(imp.module.clone()), std::iter::once(imp.name.clone()).chain(rest).collect()),
+        (None, None) => (None, std::iter::once(root.clone()).chain(rest).collect()),
+    };
+    let path: Vec<&str> = names.iter().map(String::as_str).collect();
+    let point = ws.catalog.entry_point.iter().find(|p| p.calls(module.as_deref(), &path))?;
+    // A default import is titled by the name the file gives it.
+    let last = if path == ["default"] { root } else { path.last().copied().unwrap_or_default().to_owned() };
+    Some((point, last))
+}
+
+/// The argument at `i`, read as written: none when a spread comes at or before it, since which
+/// argument lands at `i` is then not known (`registerJob(...names, job)`).
+pub(crate) fn handler_arg<'x, 'a>(args: &'x [Argument<'a>], i: usize) -> Option<&'x Expression<'a>> {
+    if args.iter().take(i + 1).any(|a| matches!(a, Argument::SpreadElement(_))) {
+        return None;
+    }
+    args.get(i)?.as_expression()
+}
+
+impl<'a> Entries<'_, 'a> {
+    /// Reads a registering function's body.
+    fn visit_def(&mut self, def: &FnDef<'a>) {
+        match def {
+            FnDef::Func(func) => {
+                if let Some(b) = &func.body {
+                    self.visit_function_body(b);
+                }
+            }
+            FnDef::Arrow(a) => self.visit_arrow_function_expression(a),
+        }
+    }
+
+    fn text(&self, e: &Expression<'_>) -> Option<String> {
+        match e.without_parentheses() {
+            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+            Expression::Identifier(id) => Some(id.name.to_string()),
+            Expression::StaticMemberExpression(m) => Some(self.file.source(m.span).to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Whether the registering function binds `name` where the visit is: in its body, or in a
+    /// block around it.
+    fn local(&self, name: &str) -> bool {
+        self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
+    }
+
+    /// Whether `e` makes a function (`is_fn`), React's `useCallback` hidden where the visit binds the name.
+    fn makes_fn(&self, e: &Expression<'_>) -> bool {
+        is_fn(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n) || self.local(n), e)
+    }
+
+    /// The React hook `callee` calls, as the walk reads it, unless a name bound where the visit is hides it.
+    fn react_hook(&self, callee: &Expression<'_>) -> Option<String> {
+        workspace::react_hook(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n) || self.local(n), callee)
+    }
+
+    /// For a name the registering function binds where the visit is, whether it makes it a
+    /// function: the nearest block's binding decides (`{ const job = null }`), else its body's.
+    fn local_fn(&self, name: &str) -> Option<bool> {
+        if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
+            return Some(*made);
+        }
+        self.locals.contains(name).then(|| self.local_fns.contains(name))
+    }
+
+    /// Visits what a block binds `names` in.
+    fn scope(&mut self, names: Vec<Scoped>, visit: impl FnOnce(&mut Self)) {
+        let was = self.scoped.len();
+        let depth = self.shadowed.len();
+        self.scoped.extend(names.into_iter().map(|(n, t, f)| (n, t, f, depth)));
+        visit(self);
+        self.scoped.truncate(was);
+    }
+
+    fn push(&mut self, start: u32, order: u32, title: String, entry: Entry) {
+        let at = format!("{}:{}", self.file.rel, line(self.file.text, start));
+        self.out.push((start, order, Suggestion { id: slug(&title), title, entry, at, package: None }));
+    }
+
+    /// Offers the registration `it` is, when an entry point names it. Returns the argument of an
+    /// inline handler it matched, offered or not: the walk runs that function later, as its own
+    /// use case, so what it registers in turn is never met (Rule 6.15).
+    fn call(&mut self, it: &CallExpression<'_>) -> Option<usize> {
+        let class = self.inside.and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
+        let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.local(root);
+        // A block's or a nested function's name of the root hides the registering function's type for it.
+        let type_of = |root: &str| -> Option<String> {
+            if let Some((_, t, _, depth)) = self.scoped.iter().rev().find(|(n, ..)| n == root)
+                && !self.shadowed.get(*depth..).unwrap_or_default().iter().any(|s| s == root)
+            {
+                return t.clone();
+            }
+            let nested = self.shadowed.get(self.own..).unwrap_or_default();
+            if nested.iter().any(|s| s == root) { None } else { self.types.get(root).cloned() }
+        };
+        let Some((EntryPoint::Call { handler, title, actor, .. }, last)) =
+            entry_point_of(self.ws, self.file, class, is_local, type_of, &it.callee)
+        else {
+            return None;
+        };
+        let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
+        let hidden = |name: &str| self.shadowed.iter().any(|s| s == name);
+        // The first listed argument that is a function: made there (`inline`), the file's
+        // function by a name the registering function does not bind (`named_fn`), or for a
+        // keyed site one it makes (`const run = async () => …`) unless a local that is no
+        // function hides it (`made_fn`).
+        let (index, inline, named_fn) = handler.indexes().iter().find_map(|&i| {
+            let h = handler_arg(&it.arguments, i)?.without_parentheses();
+            let named_fn = match h {
+                Expression::Identifier(id) if !hidden(id.name.as_str()) && !self.local(id.name.as_str()) => own(id.name.as_str()),
+                _ => None,
+            };
+            let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
+                && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.contains(id.name.as_str())));
+            let inline = function_start(h);
+            (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
+        })?;
+        // A name it makes (not the file's own function, an entry of its own) is deferred like an inline one.
+        if let Some(Expression::Identifier(id)) = handler_arg(&it.arguments, index).map(Expression::without_parentheses)
+            && named_fn.is_none()
+            && self.local_fn(id.name.as_str()) == Some(true)
+        {
+            self.handed.insert(id.name.to_string());
+        }
+        let by_arg = title.and_then(|i| handler_arg(&it.arguments, i)).and_then(|a| self.text(a));
+        let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
+        let title = by_arg.or(by_key).map_or_else(|| last.clone(), |t| format!("{last} {t}"));
+        let entry = |entry: String, site: Option<String>| Entry { entry, actor: actor.clone(), event: None, site };
+        let rel = &self.file.rel;
+        match self.inside {
+            Some(f) => {
+                // The key the walk names a site by: the first argument's text, when it is not the
+                // handler and holds no space (`registerJob("rebuild-index", fn)`).
+                let key = (index != 0)
+                    .then(|| handler_arg(&it.arguments, 0).and_then(|a| self.text(a)))
+                    .flatten()
+                    .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace));
+                if let Some(k) = key {
+                    self.push(
+                        inline.unwrap_or(it.span.start),
+                        it.span.start,
+                        title,
+                        entry(format!("{rel}#{f}"), Some(format!("{rel}:{k}"))),
+                    );
+                } else if let Some(start) = inline {
+                    let site = format!("{rel}:{}", line(self.file.text, start));
+                    self.push(start, it.span.start, title, entry(format!("{rel}#{f}"), Some(site)));
+                } else if let Some(e) = named_fn {
+                    self.push(it.span.start, it.span.start, title, entry(e, None));
+                }
+            }
+            None => {
+                if let Some(e) = named_fn {
+                    self.push(it.span.start, it.span.start, title, entry(e, None));
+                }
+            }
+        }
+        inline.map(|_| index)
+    }
+
+    /// The actor of the entry point a DOM element's prop names, if one does (`Catalog::jsx_actor`).
+    fn dom_actor(&self, prop: &str) -> Option<String> {
+        self.ws.catalog.jsx_actor(prop).map(str::to_owned)
+    }
+
+    /// The line, prop and span of an inline function an entry-point prop holds, on any element: a
+    /// line site matches it (`covered`).
+    fn inline_handler(&self, item: &JSXAttributeItem<'_>) -> Option<(usize, String, Span)> {
+        let JSXAttributeItem::Attribute(attr) = item else { return None };
+        let (JSXAttributeName::Identifier(name), Some(JSXAttributeValue::ExpressionContainer(value))) = (&attr.name, &attr.value) else {
+            return None;
+        };
+        let e = value.expression.as_expression().filter(|e| function_start(e).is_some())?;
+        self.dom_actor(name.name.as_str())?;
+        Some((line(self.file.text, attr.span.start), name.name.to_string(), (e.span().start, e.span().end)))
+    }
+
+    /// Whether a DOM prop's value is a function the walk runs, read as it reads it: one the
+    /// component makes or holds in an object it makes (`handlers.save`), the file's, or a workspace
+    /// import's by its own name. An inline function is; other expressions are judged by `dom`.
+    fn names_fn(&self, e: &Expression<'_>) -> bool {
+        let shadowed = |n: &str| self.shadowed.iter().any(|s| s == n);
+        match e.without_parentheses() {
+            Expression::Identifier(id) => {
+                let n = id.name.as_str();
+                self.local_fn(n).unwrap_or_else(|| !shadowed(n) && (self.made.contains(n) || self.ws.resolve(self.index, n).is_some()))
+            }
+            // Only a local's that an object literal it makes holds: the walk reads no method as a value (`this.save`),
+            // nor a member of an import or of an object made at the top level (`handlers.save`).
+            member @ Expression::StaticMemberExpression(_) => {
+                let Some((root, rest)) = callee_path(member) else { return false };
+                let path = std::iter::once(root.as_str()).chain(rest.iter().map(String::as_str)).collect::<Vec<_>>().join(".");
+                self.local(&root) && self.held.contains(&path)
+            }
+            _ => true,
+        }
+    }
+
+    fn dom(&mut self, it: &JSXOpeningElement<'_>) {
+        let (Some(component), JSXElementName::Identifier(tag)) = (self.inside, &it.name) else { return };
+        for item in &it.attributes {
+            let JSXAttributeItem::Attribute(attr) = item else { continue };
+            let JSXAttributeName::Identifier(name) = &attr.name else { continue };
+            let prop = name.name.as_str();
+            let Some(actor) = self.dom_actor(prop) else { continue };
+            let Some(JSXAttributeValue::ExpressionContainer(value)) = &attr.value else { continue };
+            let Some(e) = value.expression.as_expression() else { continue };
+            // Read from a parameter (a prop, `actions.remove`, or a nested function's): the caller's
+            // function, which the walk does not run.
+            if callee_path(e).is_some_and(|(root, _)| self.shadowed.contains(&root)) {
+                continue;
+            }
+            // A name or member that holds no function the code makes (`undefined`, a package's `noop`,
+            // `const remove = actions.remove`): data to the walk, which collects no handler from it.
+            if !self.names_fn(e) {
+                continue;
+            }
+            // A function it makes under a name runs on the event, as that use case: `Routes` skips its body.
+            if let Expression::Identifier(id) = e.without_parentheses()
+                && self.local_fn(id.name.as_str()) == Some(true)
+            {
+                self.handed.insert(id.name.to_string());
+            }
+            let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
+            let rel = &self.file.rel;
+            let (site, what) = match e.without_parentheses() {
+                Expression::Identifier(id) => (format!("{rel}:{}", id.name), id.name.to_string()),
+                Expression::StaticMemberExpression(m) => (format!("{rel}:{}", m.property.name), m.property.name.to_string()),
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                    let at = line(self.file.text, attr.span.start);
+                    // A component handed one for the prop earlier on the line: the line site runs that one.
+                    if self.covered.contains(&(at, prop.to_owned())) {
+                        continue;
+                    }
+                    (format!("{rel}:{at}"), tag.name.to_string())
+                }
+                _ => continue,
+            };
+            let title = format!("{component} {what} {event}");
+            let entry = Entry { entry: format!("{rel}#{component}"), actor, event: Some(event), site: Some(site) };
+            self.push(attr.span.start, attr.span.start, title, entry);
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Entries<'_, 'a> {
+    // A function's parameters hide what the file makes under their names, inside it.
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        // And so do the names its own body binds (`const cron = …`), inside it only.
+        let (params, bound) = match it {
+            Expression::ArrowFunctionExpression(a) => (Some(&*a.params), bound_arrow(a).names),
+            Expression::FunctionExpression(func) => (Some(&*func.params), func.body.as_deref().map(bound_body).unwrap_or_default().names),
+            _ => (None, BTreeSet::new()),
+        };
+        let was = self.shadowed.len();
+        self.shadowed.extend(params.map(params_of).unwrap_or_default());
+        self.shadowed.extend(bound);
+        walk::walk_expression(self, it);
+        self.shadowed.truncate(was);
+    }
+
+    // As a bound one, a function the registering function returns is only made: the walk never runs
+    // it (`return () => cron.schedule(…)`), nor one an arrow's body makes (`() => () => …`).
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        if self.inside.is_none() || !it.argument.as_ref().is_some_and(|e| self.makes_fn(e)) {
+            walk::walk_return_statement(self, it);
+        }
+    }
+
+    // At the top level an arrow's body is not read, as a function's is not (`visit_function_body`),
+    // an expression body too (`const make = () => () => cron.schedule(…)`): `find` scans each
+    // indexed function. Inside, one that only makes a function is only made.
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        if self.inside.is_some() && !it.get_expression().is_some_and(|e| self.makes_fn(e)) {
+            walk::walk_arrow_function_expression(self, it);
+        }
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        // A function the registering function declares runs only if it is called: what it
+        // registers otherwise is not this entry's (the walk would not collect it).
+        if self.inside.is_some()
+            && let Statement::FunctionDeclaration(func) = it
+            && !func.id.as_ref().is_some_and(|id| self.called.contains(id.name.as_str()))
+        {
+            return;
+        }
+        let was = self.shadowed.len();
+        // Its parameters and the names its body binds hide the file's own inside it only.
+        if let Statement::FunctionDeclaration(func) = it {
+            self.shadowed.extend(params_of(&func.params));
+            self.shadowed.extend(func.body.as_deref().map(bound_body).unwrap_or_default().names);
+        }
+        walk::walk_statement(self, it);
+        self.shadowed.truncate(was);
+    }
+
+    // A class the registering function declares or returns is only made: the walk never runs its methods.
+    fn visit_class_body(&mut self, it: &ClassBody<'a>) {
+        if self.inside.is_none() {
+            walk::walk_class_body(self, it);
+        }
+    }
+
+    // At the top level, each function's body is its own (`find`'s scan of each function).
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        if self.inside.is_some() {
+            walk::walk_function_body(self, it);
+        }
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        let skipped: Vec<usize> = match self.call(it) {
+            Some(handler) => vec![handler],
+            // A React hook's functions run when React calls them, which the walk does not (it makes
+            // them only), except `useMemo`'s, which runs while rendering.
+            None if self.react_hook(&it.callee).is_some_and(|h| h != "useMemo") => it
+                .arguments
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.as_expression().and_then(function_start).is_some())
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
+        if skipped.is_empty() {
+            walk::walk_call_expression(self, it);
+            return;
+        }
+        // A deferred inline function's body is skipped; the callee and other arguments are read.
+        for a in skipped.iter().filter_map(|&i| it.arguments.get(i)) {
+            self.deferred.push((a.span().start, a.span().end));
+        }
+        self.visit_expression(&it.callee);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for (i, a) in it.arguments.iter().enumerate() {
+            if !skipped.contains(&i) {
+                self.visit_argument(a);
+            }
+        }
+    }
+
+    // A block's names, a loop head's and a `catch`'s hide the file's own inside it only.
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        self.scope(lexical(&|e| self.makes_fn(e), &it.body), |e| walk::walk_block_statement(e, it));
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        let names = match &it.init {
+            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(&|e| self.makes_fn(e), d),
+            _ => Vec::new(),
+        };
+        self.scope(names, |e| walk::walk_for_statement(e, it));
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        let names = match &it.left {
+            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d),
+            _ => Vec::new(),
+        };
+        self.scope(names, |e| walk::walk_for_in_statement(e, it));
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        let names = match &it.left {
+            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d),
+            _ => Vec::new(),
+        };
+        self.scope(names, |e| walk::walk_for_of_statement(e, it));
+    }
+
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        let names =
+            it.param.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| (id.name.to_string(), None, false)).collect();
+        self.scope(names, |e| walk::walk_catch_clause(e, it));
+    }
+
+    fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
+        let names = it.cases.iter().flat_map(|c| lexical(&|e| self.makes_fn(e), &c.consequent)).collect();
+        self.scope(names, |e| walk::walk_switch_statement(e, it));
+    }
+
+    // As a declared one, a function bound to a name (`const start = () => …`, or kept by
+    // `useCallback`) inside the registering function; functions handed to calls are still read.
+    // One it calls by that name runs (`run()`).
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let name = match &it.id {
+            BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+            _ => None,
+        };
+        let bound_fn = it.init.as_ref().is_some_and(|e| self.makes_fn(e));
+        if self.inside.is_some() && bound_fn && !name.as_ref().is_some_and(|n| self.called.contains(n)) {
+            return;
+        }
+        let object = it.init.as_ref().is_some_and(|e| matches!(e.without_parentheses(), Expression::ObjectExpression(_)));
+        let was = std::mem::replace(&mut self.holder, name.filter(|_| object));
+        walk::walk_variable_declarator(self, it);
+        self.holder = was;
+    }
+
+    // A function an object property holds is only made where the object is, even one handed to a
+    // call (`register({ run: () => … })`): the walk does not run it there, unless the registering
+    // function calls it through the name that holds the object (`jobs.run()`).
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let key = crate::flow::key_text(&it.key);
+        let path = self.holder.as_ref().zip(key.as_ref()).map(|(h, k)| format!("{h}.{k}"));
+        if self.inside.is_some() && self.makes_fn(&it.value) && !path.as_ref().is_some_and(|p| self.called.contains(p)) {
+            return;
+        }
+        let object = matches!(it.value.without_parentheses(), Expression::ObjectExpression(_));
+        let was_holder = std::mem::replace(&mut self.holder, path.filter(|_| object));
+        let was = self.prop.take();
+        self.prop = key.map(|k| (it.value.span().start, k));
+        walk::walk_object_property(self, it);
+        self.prop = was;
+        self.holder = was_holder;
+    }
+
+    // An inline function a DOM element's event prop holds runs on its event only, which no
+    // other entry's site wants: what it registers is not read. A component's props are, since
+    // the walk may call them (`<Job onDone={() => …} />`).
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        self.dom(it);
+        if !matches!(it.name, JSXElementName::Identifier(_)) {
+            let held: Vec<_> = it.attributes.iter().filter_map(|i| self.inline_handler(i)).map(|(at, prop, _)| (at, prop)).collect();
+            self.covered.extend(held);
+            walk::walk_jsx_opening_element(self, it);
+            return;
+        }
+        self.visit_jsx_element_name(&it.name);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for item in &it.attributes {
+            // What it registers runs on the event, later: a route or stage event in it is not offered either.
+            if let Some((.., span)) = self.inline_handler(item) {
+                self.deferred.push(span);
+                continue;
+            }
+            self.visit_jsx_attribute_item(item);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::slug;
@@ -290,5 +1436,18 @@ mod tests {
         assert_eq!(slug("SUBMIT_ENRICHMENT_DECISION_ROUTE"), "submit-enrichment-decision-route");
         assert_eq!(slug("/users/:id"), "users-id");
         assert_eq!(slug("$$"), "use-case");
+    }
+
+    #[test]
+    fn a_dom_events_table_names_its_event() {
+        let entry = crate::Entry {
+            entry: "App.tsx#SaveButton".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("App.tsx:save".into()),
+        };
+        let s = super::Suggestion { id: "save".into(), title: "Save".into(), entry, at: "App.tsx:3".into(), package: None };
+        let toml = s.to_toml("src").unwrap();
+        assert!(toml.contains("event = \"Click\"\n"), "{toml}");
     }
 }

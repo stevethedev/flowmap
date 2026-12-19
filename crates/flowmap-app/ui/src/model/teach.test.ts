@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Key, Preview, UnknownCall } from "../types";
-import { EFFECTS, actorsOf, emptyForm, entryOf, holderOf, previewLines, saveBlock, scopeLabel, unknownOf } from "./teach";
+import { EFFECTS, actorsOf, emptyForm, entryOf, holderOf, previewLines, saveBlock, scopeLabel, unknownOf, whoLabel } from "./teach";
 import { box, comparison, view } from "./test-data";
 
 const openai: Key = { module: "openai", function: "OpenAI.responses.create" };
@@ -62,6 +62,22 @@ describe("entryOf", () => {
     expect(entryOf({ ...f, effect: "runs" }, call)).toEqual({ entry: { kind: "callback", module: "openai", function: "OpenAI.*.*" } });
     expect(entryOf({ ...f, effect: "chains" }, call)).toEqual({ entry: { kind: "fluent", module: "openai", function: "OpenAI.*.*" } });
     expect(entryOf({ ...f, effect: "nothing" }, call)).toEqual({ entry: { kind: "ignore", module: "openai", function: "OpenAI.*.*" } });
+  });
+
+  it("makes an entry point from a call that registers a function, titled from its first argument", () => {
+    const job: UnknownCall = { ...call, keys: [{ module: "@acme/jobs", function: "registerJob" }], args: ["'rebuild'", "async () => {}"] };
+    const f = { ...emptyForm(job), effect: "registers" as const, actor: "Queue" };
+    expect(entryOf(f, job)).toEqual({ problem: "Click the function it registers." });
+    expect(entryOf({ ...f, arg: 1 }, job)).toEqual({
+      entry: { kind: "entry_point", module: "@acme/jobs", function: "registerJob", handler: 1, title: 0, actor: "Queue" },
+    });
+    // A function handed first has nothing before it to name it.
+    expect(entryOf({ ...f, arg: 0 }, job)).toEqual({
+      entry: { kind: "entry_point", module: "@acme/jobs", function: "registerJob", handler: 0, title: null, actor: "Queue" },
+    });
+    expect(entryOf({ ...f, actor: "" }, job)).toEqual({ problem: "Name who starts it, in one word: Queue, Scheduler." });
+    expect(whoLabel("registers")).toBe("Who starts it");
+    expect(whoLabel("asks")).toBe("Who it reaches");
   });
 
   it("drops an argument the call does not have", () => {

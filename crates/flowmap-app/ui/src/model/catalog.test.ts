@@ -88,6 +88,9 @@ describe("editing an entry", () => {
       { kind: "callback", module: "m", function: "f" },
       { kind: "fluent", module: "m", function: "f" },
       { kind: "ignore", module: "m", function: "f" },
+      { kind: "entry_point", module: "m", function: "f", handler: 1, title: 0, actor: "Queue" },
+      // Written by hand: a title that is not the first argument is kept.
+      { kind: "entry_point", module: "m", function: "f", handler: 0, title: 2, actor: "Scheduler" },
     ] as const) {
       const r = row({ kind: teach.kind, module: "m", function: "f", teach });
       const call = callOf(r);
@@ -112,6 +115,16 @@ describe("editing an entry", () => {
     expect(entryOf(formOf(last), callOf(row({ kind: "sink", teach: last })))).toEqual({ entry: last });
     expect("problem" in entryOf(formOf(teach), call)).toBe(true);
     expect(() => callOf(row({ kind: "sink", teach: { ...teach, payload: 4294967295 } }))).not.toThrow();
+  });
+
+  it("offers no more arguments than the catalog allows for an entry point too, whatever handler it names", () => {
+    const teach = { kind: "entry_point", module: "m", function: "f", handler: 1e9, title: null, actor: "Queue" } as const;
+    const call = callOf(row({ kind: "entry_point", teach }));
+    expect(call.args.length).toBe(65);
+    const last = { ...teach, handler: 64 };
+    expect(entryOf(formOf(last), callOf(row({ kind: "entry_point", teach: last })))).toEqual({ entry: last });
+    expect("problem" in entryOf(formOf(teach), call)).toBe(true);
+    expect(() => callOf(row({ kind: "entry_point", teach: { ...teach, handler: 4294967295 } }))).not.toThrow();
   });
 
   it("offers the arguments by place, since no call is at hand", () => {

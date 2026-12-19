@@ -1,0 +1,155 @@
+import cron from 'node-cron'
+import { useCallback } from 'react'
+
+// Registrations inside functions the factory makes: the factory never runs them.
+export function makeStarter(): () => void {
+  function start(): void {
+    cron.schedule('0 1 * * *', async () => {
+      await fetch('/nightly')
+    })
+  }
+  const stop = () => {
+    cron.schedule('0 3 * * *', async () => {
+      await fetch('/stop')
+    })
+  }
+  void stop
+  return start
+}
+
+// Nor in one kept by `useCallback`: it runs only when called.
+export function useStarter(): () => void {
+  const start = useCallback(() => {
+    cron.schedule('0 6 * * *', async () => {
+      await fetch('/callback')
+    })
+  }, [])
+  return start
+}
+
+// Nor in a function it returns, an arrow's body makes, or an object holds that no call is handed.
+export function makeReturned(): () => void {
+  return () => {
+    cron.schedule('0 12 * * *', async () => {
+      await fetch('/returned')
+    })
+  }
+}
+
+export const makeArrow = (): (() => void) => () => {
+  cron.schedule('0 14 * * *', async () => {
+    await fetch('/arrow')
+  })
+}
+
+export function makeHolder(): { daily: () => void } {
+  const jobs = {
+    daily: () => {
+      cron.schedule('0 13 * * *', async () => {
+        await fetch('/held')
+      })
+    },
+  }
+  return jobs
+}
+
+export function makeObject(): { start: () => void } {
+  return {
+    start: () => {
+      cron.schedule('0 18 * * *', async () => {
+        await fetch('/object')
+      })
+    },
+  }
+}
+
+declare function register(jobs: { run: () => void }): void
+
+// Called at once, handed to a call, or a call an object property holds: offered. Not a function an object handed to a call holds.
+export function startNow(): void {
+  ;(() => {
+    cron.schedule('0 15 * * *', async () => {
+      await fetch('/now')
+    })
+  })()
+  ;['a'].forEach(() => {
+    cron.schedule('0 16 * * *', async () => {
+      await fetch('/each')
+    })
+  })
+  register({
+    run: () => {
+      cron.schedule('0 17 * * *', async () => {
+        await fetch('/handed')
+      })
+    },
+  })
+  const held = {
+    nightly: cron.schedule('0 19 * * *', async () => {
+      await fetch('/held-call')
+    }),
+  }
+  void held
+}
+
+// A function it makes under a name, holds in an object or declares, and calls: offered. Not one an object holds that nothing calls.
+export function startCalled(): void {
+  const run = () => {
+    cron.schedule('0 20 * * *', async () => {
+      await fetch('/bound-run')
+    })
+  }
+  const jobs = {
+    run: () => {
+      cron.schedule('0 21 * * *', async () => {
+        await fetch('/obj-run')
+      })
+    },
+    idle: () => {
+      cron.schedule('0 23 * * *', async () => {
+        await fetch('/idle')
+      })
+    },
+  }
+  function go(): void {
+    cron.schedule('0 22 * * *', async () => {
+      await fetch('/declared')
+    })
+  }
+  run()
+  jobs.run()
+  go()
+}
+
+// A function it makes under a name and hands a registration runs later, as that registration's use case:
+// a route it registers is not this function's (`GET /later`).
+export function startLater(app: { get(path: string, run: () => unknown): void }): void {
+  const later = () => app.get('/later', async () => fetch('/later'))
+  cron.schedule('later-routes', later)
+}
+
+function pollInbox(): void {
+  void fetch('/poll')
+}
+
+// Nor at the top level, in a function an arrow's body makes.
+export const makeNamedStarter = () => () => cron.schedule('0 15 * * *', pollInbox)
+
+// Nor in a class it declares or returns: the walk only makes the class, and never runs its methods.
+export function makeWorker(): unknown {
+  class Worker {
+    start(): void {
+      cron.schedule('0 12 * * *', async () => {
+        await fetch('/worker')
+      })
+    }
+  }
+  void Worker
+  return class {
+    start(): void {
+      cron.schedule('0 13 * * *', async () => {
+        await fetch('/returned-worker')
+      })
+    }
+  }
+}

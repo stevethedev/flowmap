@@ -3,14 +3,14 @@
 import type { Key, Preview, Reach, Teach, UnknownCall, View } from "../types";
 import { plural } from "./since";
 
-export type Effect = "sends" | "asks" | "store" | "runs" | "chains" | "nothing";
+export type Effect = "sends" | "asks" | "store" | "runs" | "registers" | "chains" | "nothing";
 
 export interface EffectChoice {
   readonly id: Effect;
   readonly label: string;
   /** Whether it reaches an actor, whom the person names. */
   readonly actor: boolean;
-  /** Whether the person clicks the argument it sends. */
+  /** Whether the person clicks an argument: the one it sends, or the function it registers. */
   readonly arg: boolean;
 }
 
@@ -20,6 +20,7 @@ export const EFFECTS: readonly EffectChoice[] = [
   { id: "asks", label: "Asks someone and gets an answer", actor: true, arg: false },
   { id: "store", label: "Reads or writes a store or database", actor: true, arg: false },
   { id: "runs", label: "Runs a function I give it", actor: false, arg: false },
+  { id: "registers", label: "Registers a function that runs later: a job, a route, a schedule", actor: true, arg: true },
   { id: "chains", label: "Returns the same object, for chaining", actor: false, arg: false },
   { id: "nothing", label: "Nothing that matters", actor: false, arg: false },
 ];
@@ -29,8 +30,10 @@ export interface TeachForm {
   readonly actor: string;
   /** A sink that sends back to the use case's own actor (the one that started it), so it names none. */
   readonly ownActor?: boolean;
-  /** The argument it sends, by index into the call's arguments. */
+  /** The argument it sends, or the function it registers, by index into the call's arguments. */
   readonly arg: number | null;
+  /** The argument an entry point is titled from, when an entry written by hand names one; else the first before the function. */
+  readonly title?: number | null;
   /** Where the entry applies: one of the call's keys. */
   readonly key: Key;
   /** A sink's fields the form does not ask for, kept as the entry had them when it is edited. */
@@ -39,6 +42,11 @@ export interface TeachForm {
 
 export function emptyForm(call: UnknownCall): TeachForm {
   return { effect: null, actor: "", arg: null, key: call.keys[0] ?? { module: "", function: "" } };
+}
+
+/** What the actor field asks: whom a call reaches, or for an entry point, who starts what it registers. */
+export function whoLabel(effect: Effect | null): string {
+  return effect === "registers" ? "Who starts it" : "Who it reaches";
 }
 
 /** Whether the form is a sink sending back to the use case's own actor, so it names none. */
@@ -55,11 +63,15 @@ export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | 
   if (!choice) return { problem: "Pick what the call does." };
   const actor = form.actor.trim();
   const ownActor = sendsBack(form);
-  if (choice.actor && !ownActor && !ONE_WORD.test(actor)) return { problem: "Name who it reaches, in one word: OpenAI, Database." };
+  if (choice.actor && !ownActor && !ONE_WORD.test(actor)) {
+    if (choice.id === "registers") return { problem: "Name who starts it, in one word: Queue, Scheduler." };
+    return { problem: "Name who it reaches, in one word: OpenAI, Database." };
+  }
   const { module, function: fn } = form.key;
+  const argMissing = form.arg === null || form.arg < 0 || form.arg >= call.args.length;
   switch (choice.id) {
     case "sends":
-      if (form.arg === null || form.arg < 0 || form.arg >= call.args.length) return { problem: "Click the argument it sends." };
+      if (argMissing) return { problem: "Click the argument it sends." };
       return {
         entry: {
           kind: "sink",
@@ -70,6 +82,11 @@ export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | 
           target_arg: form.targetArg ?? null,
         },
       };
+    case "registers": {
+      if (argMissing) return { problem: "Click the function it registers." };
+      const title = form.title === undefined ? (form.arg === 0 ? null : 0) : form.title;
+      return { entry: { kind: "entry_point", module, function: fn, handler: form.arg, title, actor } };
+    }
     case "asks":
     case "store":
       return { entry: { kind: "exchange", module, function: fn, actor } };
