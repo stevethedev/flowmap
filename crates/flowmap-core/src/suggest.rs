@@ -1136,16 +1136,8 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         walk::walk_block_statement(self, it);
         self.bound.truncate(was);
         for (n, repeats, repeat_fn, client) in around {
-            if repeats {
-                self.repeat_locals.insert(n.clone());
-            } else {
-                self.repeat_locals.remove(&n);
-            }
-            if repeat_fn {
-                self.repeat_fns.insert(n.clone());
-            } else {
-                self.repeat_fns.remove(&n);
-            }
+            held_if(&mut self.repeat_locals, &n, repeats);
+            held_if(&mut self.repeat_fns, &n, repeat_fn);
             match client {
                 Some(c) => self.clients.insert(n, c),
                 None => self.clients.remove(&n),
@@ -2221,6 +2213,15 @@ fn destructured(o: &oxc_ast::ast::ObjectPattern<'_>, r: &Returned) -> Vec<(Strin
         out.extend(rest.argument.get_binding_identifiers().iter().map(|id| (id.name.to_string(), Kind::Unknown)));
     }
     out
+}
+
+/// Puts `n` in `set` when `held`, else takes it out: a name's state as it was around a block.
+fn held_if(set: &mut BTreeSet<String>, n: &str, held: bool) {
+    if held {
+        set.insert(n.to_owned());
+    } else {
+        set.remove(n);
+    }
 }
 
 /// The names a function's parameters bind: `(a, { b }, ...c)` binds a, b and c.
