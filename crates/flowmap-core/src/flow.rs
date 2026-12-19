@@ -342,6 +342,8 @@ struct Closure<'a> {
     file: usize,
     box_id: String,
     env: HashMap<String, Val>,
+    /// The run of its maker's box it was made in (`Frame::inv`).
+    inv: u64,
 }
 
 /// Something callable, ready to enter.
@@ -352,6 +354,8 @@ struct Target<'a> {
     env: HashMap<String, Val>,
     /// A function expression: entered from its own box, it runs inline.
     closure: bool,
+    /// For a closure, the run of its maker's box it was made in (`Frame::inv`).
+    inv: u64,
 }
 
 /// A call being evaluated, for naming the handlers made in it (Rule 6.15).
@@ -379,6 +383,8 @@ struct Handler {
 struct Frame {
     file: usize,
     box_id: String,
+    /// Which run of a box's own body this is (`Run::live`): a closure's frame keeps its maker's.
+    inv: u64,
     /// Class of a method's box, for `this` (Rule 3.1).
     class: Option<String>,
     locals: HashMap<String, Val>,
@@ -406,6 +412,7 @@ impl Frame {
         Self {
             file,
             box_id,
+            inv: 0,
             class,
             locals: HashMap::new(),
             ret: Vec::new(),
@@ -595,13 +602,16 @@ struct Run<'w, 'a> {
     /// The box of the event or site handler running: a function made in it now runs only inside
     /// that handler, and an entry holds one site, so it offers no start (Rule 6.16).
     deferred: Option<String>,
-    /// Functions made while their box ran as a handler (`deferred`), or while their box's own
-    /// body was not running (`live`), by index into `closures`: they offer no start.
+    /// Functions made while their box ran as a handler (`deferred`), or while the run of their
+    /// box's own body they were made in had ended (`live`), by index into `closures`: they offer no start.
     deferred_closures: HashSet<usize>,
-    /// How many walks of each box's own body are running (the entry's, and functions entered
-    /// that are not closures). A closure that runs after its maker returned is not live, and a
-    /// function made in it is never made when the maker is walked as an entry (Rule 6.16).
-    live: HashMap<String, usize>,
+    /// The runs of boxes' own bodies going on now (the entry's, and functions entered that are not
+    /// closures), each by its own number (`Frame::inv`). A closure that runs after the run that made
+    /// it returned is not live, even while a later run of its maker is, and a function made in it is
+    /// never made when the maker is walked as an entry (Rule 6.16).
+    live: HashSet<u64>,
+    /// The number the last run of a box's own body took (`live`).
+    last_inv: u64,
     /// Boxes, other than the entry, where constants pruned a branch (`prune`) or a `switch`'s
     /// cases, and the boxes that called them there: walked as an entry they may run another branch,
     /// so a key there may find another function (Rule 6.16).
@@ -946,7 +956,8 @@ fn setup<'w, 'a>(
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
         deferred: None,
         deferred_closures: HashSet::new(),
-        live: HashMap::new(),
+        live: HashSet::new(),
+        last_inv: 0,
         decided: HashSet::new(),
         decisions: 0,
         pruned: BTreeSet::new(),
@@ -1042,7 +1053,7 @@ fn setup<'w, 'a>(
     }
     frame.inset.extend(&given);
     // Live only while its own body runs: the handlers `finish` runs come after (Rule 6.16).
-    r.walk_body(&mut frame, def, &entry.entry, false);
+    r.walk_body(&mut frame, def, false);
     // A site the render never reaches (the code moved, or the name is wrong) is an error,
     // not an empty diagram.
     if let Some(site) = r.site.as_ref().filter(|_| r.handlers.is_empty()) {
@@ -1978,21 +1989,18 @@ impl<'a> Run<'_, 'a> {
 
     // ----- statements -----
 
-    /// `exec_body` for a function entered; one that is not a closure keeps its box live while
-    /// it runs.
-    fn walk_body(&mut self, frame: &mut Frame, def: FnDef<'a>, box_id: &str, closure: bool) {
+    /// `exec_body` for a function entered; one that is not a closure is a run of its own, live
+    /// while it runs. A closure runs in its maker's run (`Frame::inv`, set by the caller).
+    fn walk_body(&mut self, frame: &mut Frame, def: FnDef<'a>, closure: bool) {
         if closure {
             self.exec_body(frame, def);
             return;
         }
-        *self.live.entry(box_id.to_owned()).or_default() += 1;
+        self.last_inv += 1;
+        frame.inv = self.last_inv;
+        self.live.insert(frame.inv);
         self.exec_body(frame, def);
-        if let Some(n) = self.live.get_mut(box_id) {
-            *n -= 1;
-            if *n == 0 {
-                self.live.remove(box_id);
-            }
-        }
+        self.live.remove(&frame.inv);
     }
 
     fn exec_body(&mut self, frame: &mut Frame, def: FnDef<'a>) {
@@ -2382,9 +2390,9 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
-        self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
+        self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone(), inv: frame.inv });
         let c = self.closures.len() - 1;
-        if self.deferred.as_deref() == Some(frame.box_id.as_str()) || !self.live.contains_key(&frame.box_id) {
+        if self.deferred.as_deref() == Some(frame.box_id.as_str()) || !self.live.contains(&frame.inv) {
             self.deferred_closures.insert(c);
         }
         let at = (frame.file, def.span_start());
@@ -2959,7 +2967,7 @@ impl<'a> Run<'_, 'a> {
                             let closure = match &v {
                                 Val::Closure(c) => Some(*c),
                                 _ => self.target(v.clone()).map(|t| {
-                                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
+                                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env, inv: t.inv });
                                     self.closures.len() - 1
                                 }),
                             };
@@ -3968,11 +3976,11 @@ impl<'a> Run<'_, 'a> {
         match v {
             Val::Func(file, name) => {
                 let def = *self.ws.files.at(file).fns.get(&name)?;
-                Some(Target { def, file, box_id: self.ws.box_id(file, &name), env: HashMap::new(), closure: false })
+                Some(Target { def, file, box_id: self.ws.box_id(file, &name), env: HashMap::new(), closure: false, inv: 0 })
             }
             Val::Closure(c) => {
                 let cl = self.closures.at(c);
-                Some(Target { def: cl.def, file: cl.file, box_id: cl.box_id.clone(), env: cl.env.clone(), closure: true })
+                Some(Target { def: cl.def, file: cl.file, box_id: cl.box_id.clone(), env: cl.env.clone(), closure: true, inv: cl.inv })
             }
             _ => None,
         }
@@ -4344,7 +4352,7 @@ impl<'a> Run<'_, 'a> {
                     self.start_keys.insert(k.clone(), None);
                 }
                 if let Some(site) = site {
-                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
+                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env, inv: t.inv });
                     self.handler_sites.insert(site.clone());
                     self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
                 }
@@ -4850,6 +4858,7 @@ impl<'a> Run<'_, 'a> {
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
         let shown = if inline { BTreeSet::new() } else { self.shown_args(frame, args) };
         let mut callee = Frame::new(t.file, t.box_id.clone());
+        callee.inv = t.inv;
         callee.locals = t.env;
         // The parts a summarized call's parameters destructure are reached by its walk too.
         let parts_from = self.read_parts.len();
@@ -4934,7 +4943,7 @@ impl<'a> Run<'_, 'a> {
             callee.inset.extend(&frame.inset);
             callee.conds = frame.conds.clone();
             self.inline_depth += 1;
-            self.walk_body(&mut callee, t.def, &t.box_id, t.closure);
+            self.walk_body(&mut callee, t.def, t.closure);
             self.inline_depth -= 1;
         } else {
             let entry_len = self.stack.len();
@@ -4954,7 +4963,7 @@ impl<'a> Run<'_, 'a> {
             let outer_deepest = std::mem::replace(&mut self.deepest, entry_len);
             let outer_inline = self.deepest_inline.take();
             self.stack.push(t.box_id.clone());
-            self.walk_body(&mut callee, t.def, &t.box_id, t.closure);
+            self.walk_body(&mut callee, t.def, t.closure);
             self.stack.pop();
             let reach = summary::Reach {
                 calls: self.deepest.saturating_sub(entry_len),
@@ -5500,14 +5509,14 @@ impl<'a> Run<'_, 'a> {
             }
             Val::Closure(c) if depth < summary::MAX_SHAPE_DEPTH && !map.pairs.is_empty() => {
                 let old = self.closures.at(*c);
-                let (def, file, box_id) = (old.def, old.file, old.box_id.clone());
+                let (def, file, box_id, inv) = (old.def, old.file, old.box_id.clone(), old.inv);
                 let was = old.env.clone();
                 let env: HashMap<String, Val> = was.iter().map(|(k, v)| (k.clone(), self.remap_val(map, v, depth + 1))).collect();
                 // Nothing it closes over moved: it is the same function.
                 if env.iter().all(|(k, v)| was.get(k).is_some_and(|w| same_val(w, v))) {
                     return Val::Closure(*c);
                 }
-                self.closures.push(Closure { def, file, box_id, env });
+                self.closures.push(Closure { def, file, box_id, env, inv });
                 let made = self.closures.len() - 1;
                 // Made again, it still runs only after its maker returned (Rule 6.16).
                 if self.deferred_closures.contains(c) {
@@ -5539,6 +5548,7 @@ impl<'a> Run<'_, 'a> {
             if self.site.is_some() { self.entry_actor.clone() } else { self.ws.catalog.jsx_actor(&h.prop).unwrap_or("User").to_owned() };
         self.actors.push(format!("actor {actor} : dom-event {} {}", h.prop, h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
+        frame.inv = t.inv;
         frame.locals = t.env;
         if let Some(p) = t.def.params().items.first() {
             self.bind_pattern(&mut frame, &p.pattern, Val::one(ev), &Ty::default(), Bind::Param);
@@ -5608,6 +5618,7 @@ impl<'a> Run<'_, 'a> {
         let actor = self.entry_actor.clone();
         self.actors.push(format!("actor {actor} : handler {}", h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
+        frame.inv = t.inv;
         frame.locals = t.env;
         let mut given = BTreeSet::new();
         let given_types = self.param_types.get(&h.closure).cloned();
