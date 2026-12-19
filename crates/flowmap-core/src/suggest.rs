@@ -15,12 +15,12 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause,
-    CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement,
-    ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
-    JSXElementName, JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement,
-    SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator,
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
+    BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression,
+    ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem,
+    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program,
+    ReturnStatement, SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -427,13 +427,13 @@ fn held_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) 
     let mut held = HeldPaths { paths: BTreeSet::new(), rebound: BTreeSet::new(), holder: None, imports: &f.imports, hidden };
     walk_own_body(&mut held, def);
     let HeldPaths { paths, rebound, .. } = held;
-    paths.into_iter().filter(|p| !rebound.contains(p.split('.').next().unwrap_or(p))).collect()
+    paths.into_iter().filter(|p| !rebound.contains(p.split_once('.').map_or(p.as_str(), |(root, _)| root))).collect()
 }
 
 struct HeldPaths<'f> {
     paths: BTreeSet<String>,
     /// The names the body binds to what is no object literal: a declarator's other value or none (`for (const x of …)`),
-    /// a pattern's names, a catch parameter, an assignment.
+    /// a pattern's names, a catch parameter, an assignment (shorthand destructuring too).
     rebound: BTreeSet<String>,
     /// The dotted name of the object literal being visited, when a name holds it.
     holder: Option<String>,
@@ -479,6 +479,12 @@ impl<'a> Visit<'a> for HeldPaths<'_> {
             self.rebound.insert(id.name.to_string());
         }
         walk::walk_simple_assignment_target(self, it);
+    }
+
+    // A shorthand destructuring assignment binds its name too (`({ handlers } = props)`).
+    fn visit_assignment_target_property_identifier(&mut self, it: &AssignmentTargetPropertyIdentifier<'a>) {
+        self.rebound.insert(it.binding.name.to_string());
+        walk::walk_assignment_target_property_identifier(self, it);
     }
 
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}

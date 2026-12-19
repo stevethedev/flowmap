@@ -91,7 +91,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "pair-a-click | Pair a Click | components/Pair.tsx#Pair | User | Click | components/Pair.tsx:3",
             "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
             // A function an object the component makes holds (`handlers.save`). Not a class's method or prop (RowClass),
-            // a member of an import or a top-level object (RowImported), nor a held name a block binds to data (RowShadowed).
+            // a member of an import or a top-level object (RowImported), nor a held name a block or an assignment binds to
+            // data (RowShadowed, RowAssigned).
             "row-held-save-click | RowHeld save Click | components/Row.tsx#RowHeld | User | Click | components/Row.tsx:save",
             "row-paren-save-click | RowParen save Click | components/Row.tsx#RowParen | User | Click | components/Row.tsx:save",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
