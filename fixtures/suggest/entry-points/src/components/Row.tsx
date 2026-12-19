@@ -81,3 +81,10 @@ export function RowShadowed(props: { actions: { save: () => void } }) {
     return <button onClick={handlers.save}>Save</button>
   }
 }
+
+// Nor one a destructuring assignment binds to data (`({ handlers } = props)`).
+export function RowAssigned(props: { handlers: { save: () => Promise<Response> } }) {
+  let handlers = { save: () => fetch('/assigned-save') }
+  ;({ handlers } = props)
+  return <button onClick={handlers.save}>Save</button>
+}
