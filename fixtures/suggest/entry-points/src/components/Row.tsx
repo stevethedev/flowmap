@@ -88,3 +88,20 @@ export function RowAssigned(props: { handlers: { save: () => Promise<Response> }
   ;({ handlers } = props)
   return <button onClick={handlers.save}>Save</button>
 }
+
+class Controller {
+  focus(): void {}
+}
+
+// Nor a class's method by its bare name: `focus` names no function the walk reads.
+export function RowMethod() {
+  void Controller
+  return <button onClick={focus}>Focus</button>
+}
+
+// Nor a local assigned the caller's function: the walk reads it as a prop's.
+export function RowReassigned(props: { onSave: () => void }) {
+  let save = () => fetch('/reassigned-save')
+  save = props.onSave
+  return <button onClick={save}>Save</button>
+}

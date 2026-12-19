@@ -151,7 +151,7 @@ impl Names<'_, '_> {
             Expression::StaticMemberExpression(m) => {
                 let name = m.property.name.as_str();
                 match m.object.without_parentheses() {
-                    Expression::ThisExpression(_) => self.made.named(name),
+                    Expression::ThisExpression(_) => self.made.member(name),
                     Expression::Identifier(_) | Expression::StaticMemberExpression(_) => self.all.contains(name),
                     _ => false,
                 }

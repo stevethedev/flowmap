@@ -612,6 +612,10 @@ struct Run<'w, 'a> {
     live: HashSet<u64>,
     /// The number the last run of a box's own body took (`live`).
     last_inv: u64,
+    /// While a closure an earlier run made is called in a later one, the runs that did not make it
+    /// (after the first, up to the second): walked as an entry, such a run was handed it and does not
+    /// know it, so a function made in one of them during the call offers no start (Rule 6.16).
+    supplied: Vec<(u64, u64)>,
     /// Boxes, other than the entry, where constants pruned a branch (`prune`) or a `switch`'s
     /// cases, and the boxes that called them there: walked as an entry they may run another branch,
     /// so a key there may find another function (Rule 6.16).
@@ -824,6 +828,21 @@ impl<'a> Visit<'a> for FnStarts {
     }
 }
 
+/// Each JSX attribute's prop and the name of the function it hands (`handler_name`), in the
+/// functions visited.
+struct JsxHandlers(Vec<(String, String)>);
+
+impl<'a> Visit<'a> for JsxHandlers {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        if let AstKind::JSXAttribute(a) = kind
+            && let JSXAttributeName::Identifier(n) = &a.name
+            && let Some(h) = handler_name(a)
+        {
+            self.0.push((n.name.to_string(), h.to_owned()));
+        }
+    }
+}
+
 /// After an undecided branch: a local holds what either side left in it.
 fn join_locals(into: &mut HashMap<String, Val>, other: HashMap<String, Val>) {
     for (k, v) in other {
@@ -958,6 +977,7 @@ fn setup<'w, 'a>(
         deferred_closures: HashSet::new(),
         live: HashSet::new(),
         last_inv: 0,
+        supplied: Vec::new(),
         decided: HashSet::new(),
         decisions: 0,
         pruned: BTreeSet::new(),
@@ -2392,7 +2412,10 @@ impl<'a> Run<'_, 'a> {
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
         self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone(), inv: frame.inv });
         let c = self.closures.len() - 1;
-        if self.deferred.as_deref() == Some(frame.box_id.as_str()) || !self.live.contains(&frame.inv) {
+        if self.deferred.as_deref() == Some(frame.box_id.as_str())
+            || !self.live.contains(&frame.inv)
+            || self.supplied.iter().any(|&(after, to)| frame.inv > after && frame.inv <= to)
+        {
             self.deferred_closures.insert(c);
         }
         let at = (frame.file, def.span_start());
@@ -2933,10 +2956,10 @@ impl<'a> Run<'_, 'a> {
                         Some(JSXAttributeValue::Fragment(fr)) => Val::Data(self.eval_children(frame, &fr.children)),
                         None => Val::Unknown,
                     };
-                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2). An entry with
-                    // a site may name a function made at the module's top level (`onClick={save}`).
+                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2). Its handler may be
+                    // a function made at the module's top level (`onClick={save}`), with a site or without.
                     let wants_site = self.site.is_some() || !self.wanted.is_empty();
-                    if self.is_entry_prop(&name) && (matches!(v, Val::Closure(_)) || (wants_site && matches!(v, Val::Func(..)))) {
+                    if self.is_entry_prop(&name) && matches!(v, Val::Closure(_) | Val::Func(..)) {
                         let site = self.line_of(frame.file, a.span.start);
                         // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
                         // not move when lines above it change (Rule 6.2).
@@ -3483,7 +3506,9 @@ impl<'a> Run<'_, 'a> {
         let keyed = self.call_key(frame, c).map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel)).filter(|k| {
             alone
                 && matches!(handed.get(first), Some(Some(Val::Closure(i)))
-                    if self.start_keys.get(k) == Some(&Some(place(*i))) && !self.decided.contains(&self.closures.at(*i).box_id))
+                    if self.start_keys.get(k) == Some(&Some(place(*i)))
+                        && !self.decided.contains(&self.closures.at(*i).box_id)
+                        && !self.jsx_handler_named(frame.file, k))
         });
         let mut out = Vec::new();
         for (arg, v) in handed.iter().enumerate() {
@@ -3505,6 +3530,28 @@ impl<'a> Run<'_, 'a> {
             }
         }
         out
+    }
+
+    /// Whether a DOM event or entry-point prop anywhere in `file` hands a function by the name a
+    /// key site (`app.tsx:save`) gives: a site walk would collect that handler too, so the key is
+    /// not one function's (Rule 6.16). Read from the text, so the walk's order does not matter.
+    fn jsx_handler_named(&self, file: usize, key: &str) -> bool {
+        let f = self.ws.files.at(file);
+        let Some(name) = key.strip_prefix(f.rel.as_str()).and_then(|k| k.strip_prefix(':')) else {
+            return false;
+        };
+        let mut v = JsxHandlers(Vec::new());
+        for def in f.fns.values() {
+            match def {
+                FnDef::Func(func) => {
+                    if let Some(b) = &func.body {
+                        v.visit_function_body(b);
+                    }
+                }
+                FnDef::Arrow(a) => v.visit_arrow_function_expression(a),
+            }
+        }
+        v.0.iter().any(|(prop, h)| h == name && self.is_entry_prop(prop))
     }
 
     /// Whether the function made at `at` is the first the walk made on its line, so the line
@@ -4551,7 +4598,15 @@ impl<'a> Run<'_, 'a> {
             return Val::Unknown;
         }
         if let Some(t) = callee.and_then(|v| self.target(v)) {
-            let args = self.eval_args(frame, &c.arguments);
+            // A workspace function an entry point names (a team's own `registerJob`) runs, but not
+            // the function it registers: that runs later, as its own use case (Rule 6.15).
+            let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
+            let mut args = self.eval_args(frame, &c.arguments);
+            if let Some(i) = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args))
+                && let Some(a) = args.get_mut(i)
+            {
+                *a = Val::Unknown;
+            }
             self.call_at = at;
             return self.invoke(frame, t, &args);
         }
@@ -4787,9 +4842,18 @@ impl<'a> Run<'_, 'a> {
     /// this box runs inline and its effects stay in this box.
     fn invoke(&mut self, frame: &mut Frame, t: Target<'a>, args: &[Val]) -> Val {
         let at = self.call_at.take().unwrap_or((frame.file, u32::MAX));
+        // A closure an earlier run made, called in a later one: handed in, since only the run that
+        // made it and the ones before it know it (Rule 6.16).
+        let supplied = (t.closure && t.inv < frame.inv).then_some(t.inv);
+        if let Some(after) = supplied {
+            self.supplied.push((after, self.last_inv));
+        }
         self.sites.push(at);
         let out = self.enter(frame, t, args);
         self.sites.pop();
+        if supplied.is_some() {
+            self.supplied.pop();
+        }
         out
     }
 
