@@ -32,6 +32,10 @@ pub struct Sink {
     /// `dispatch(QueueName.SocialIngestionFilter, job)` (Rule 6.14).
     #[serde(default)]
     pub target_arg: Option<usize>,
+    /// Index of an options argument: when the object given there has a `repeat` key, the
+    /// call is a schedule, the Scheduler's use case (`BullMQ`'s repeatable jobs, Rule 6.18).
+    #[serde(default)]
+    pub repeat_arg: Option<usize>,
 }
 
 /// A function an actor answers: `fetch` (Server), `fileOpen` (User).
@@ -162,8 +166,10 @@ impl Catalog {
             }
             Some(v) => return Err(format!("version must be 1, not {v}")),
         }
-        let sinks =
-            c.sink.iter().flat_map(|s| [(s.function.as_str(), "payload", Some(s.payload)), (&s.function, "target_arg", s.target_arg)]);
+        let sinks = c.sink.iter().flat_map(|s| {
+            [("payload", Some(s.payload)), ("target_arg", s.target_arg), ("repeat_arg", s.repeat_arg)]
+                .map(|(name, at)| (s.function.as_str(), name, at))
+        });
         let points = c.entry_point.iter().flat_map(|p| match p {
             EntryPoint::Call { function, handler, title, .. } => {
                 let handlers = handler.indexes().iter().map(|at| (function.as_str(), "handler", Some(*at)));
@@ -230,6 +236,15 @@ impl Catalog {
     #[must_use]
     pub fn sink(&self, module: &str, function: &str) -> Option<&Sink> {
         self.sink.iter().find(|s| module_is(&s.module, module) && matches(&s.function, function))
+    }
+
+    /// The first sink, in catalog order, that names any of `calls` (module and function), with the
+    /// call it names: what a class implementing several interfaces is a client of (Rule 6.18).
+    #[must_use]
+    pub fn first_sink<'c>(&self, calls: &'c [(String, String)]) -> Option<(&Sink, &'c str)> {
+        self.sink
+            .iter()
+            .find_map(|s| calls.iter().find(|(m, f)| module_is(&s.module, m) && matches(&s.function, f)).map(|(_, f)| (s, f.as_str())))
     }
 
     /// The actor that answers `module`'s `function`, if the catalog names one.
@@ -309,7 +324,17 @@ impl Catalog {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Teach {
     /// Sends one of its arguments out to an actor.
-    Sink { module: String, function: String, payload: usize, actor: Option<String>, target_arg: Option<usize> },
+    Sink {
+        module: String,
+        function: String,
+        payload: usize,
+        actor: Option<String>,
+        target_arg: Option<usize>,
+        /// Kept when an entry is edited; the app does not offer it (Rule 6.18).
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        repeat_arg: Option<usize>,
+    },
     /// An actor answers it.
     Exchange { module: String, function: String, actor: String },
     /// Runs the function it is given.
@@ -382,13 +407,16 @@ impl Teach {
         writeln!(out, "module = {}", q(module))?;
         writeln!(out, "function = {}", q(function))?;
         match self {
-            Self::Sink { payload, actor, target_arg, .. } => {
+            Self::Sink { payload, actor, target_arg, repeat_arg, .. } => {
                 writeln!(out, "payload = {payload}")?;
                 if let Some(a) = actor {
                     writeln!(out, "actor = {}", q(a))?;
                 }
                 if let Some(t) = target_arg {
                     writeln!(out, "target_arg = {t}")?;
+                }
+                if let Some(r) = repeat_arg {
+                    writeln!(out, "repeat_arg = {r}")?;
                 }
             }
             Self::Exchange { actor, .. } => writeln!(out, "actor = {}", q(actor))?,
@@ -425,6 +453,7 @@ impl Teach {
             payload: s.payload,
             actor: s.actor,
             target_arg: s.target_arg,
+            repeat_arg: s.repeat_arg,
         }));
         all.extend(c.exchange.into_iter().map(|x| Self::Exchange { module: x.module, function: x.function, actor: x.actor }));
         all.extend(c.callback.into_iter().map(|x| Self::Callback { module: x.module, function: x.function }));
@@ -448,7 +477,7 @@ impl Teach {
 
 /// Whether an import specifier is a catalog module: the package itself or a path inside
 /// it (`fastify/types/instance.js` is `fastify`).
-fn module_is(entry: &str, module: &str) -> bool {
+pub(crate) fn module_is(entry: &str, module: &str) -> bool {
     module == entry || module.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -715,6 +744,8 @@ mod tests {
         assert!(sink(&format!("payload = {}\n", MAX_ARG + 1)).unwrap_err().contains("payload"));
         assert!(sink(&format!("payload = 0\ntarget_arg = {}\n", MAX_ARG + 1)).unwrap_err().contains("target_arg"));
         sink("payload = 4294967295\n").unwrap_err();
+        sink(&format!("payload = 0\nrepeat_arg = {MAX_ARG}\n")).unwrap();
+        assert!(sink(&format!("payload = 0\nrepeat_arg = {}\n", MAX_ARG + 1)).unwrap_err().contains("repeat_arg"));
     }
 
     #[test]
@@ -757,6 +788,7 @@ mod tests {
             payload: 0,
             actor: Some("OpenAI".into()),
             target_arg: None,
+            repeat_arg: None,
         };
         let text = sink.to_toml("stage.ts:18").unwrap();
         assert_eq!(
@@ -765,9 +797,25 @@ mod tests {
         );
         assert_eq!(Teach::parse(&text).unwrap(), sink);
         // A queue sink names where its job goes (Rule 6.14): the TOML view keeps it.
-        let dispatch =
-            Teach::Sink { module: "*".into(), function: "dispatch".into(), payload: 1, actor: Some("Queue".into()), target_arg: Some(0) };
+        let dispatch = Teach::Sink {
+            module: "*".into(),
+            function: "dispatch".into(),
+            payload: 1,
+            actor: Some("Queue".into()),
+            target_arg: Some(0),
+            repeat_arg: None,
+        };
         assert_eq!(Teach::parse(&dispatch.to_toml("a.ts:1").unwrap()).unwrap(), dispatch);
+        // A schedule's options argument is kept when an entry is edited (Rule 6.18).
+        let schedule = Teach::Sink {
+            module: "@acme/queue".into(),
+            function: "QueueClient.add".into(),
+            payload: 1,
+            actor: Some("Queue".into()),
+            target_arg: None,
+            repeat_arg: Some(2),
+        };
+        assert_eq!(Teach::parse(&schedule.to_toml("a.ts:1").unwrap()).unwrap(), schedule);
         let ignore = Teach::Ignore { module: "clsx".into(), function: "default".into() };
         assert_eq!(Teach::parse(&ignore.to_toml("a.ts:1").unwrap()).unwrap(), ignore);
     }

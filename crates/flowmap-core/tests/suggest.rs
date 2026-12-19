@@ -71,9 +71,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // A React hook's callback runs when React calls it: what it registers is not offered, but
             // `useMemo`'s runs while rendering (not `effect`, `GET /effect` or `layout`).
             "schedule-memo | schedule memo | components/Effect.tsx#Effect | Scheduler | - | components/Effect.tsx:memo",
-            // A catalog prop that is not `on` and a capital, and a named handler in parentheses. Not
-            // found: handlers read from a prop (components/Row.tsx, through a local in RowAlias too), which
-            // the walk does not run, nor values that are no function the code makes (RowOther).
+            // A catalog prop not `on` and a capital, a named handler in parentheses; never one read from a prop (Row.tsx, RowAlias),
+            // nor a value that is no function the code makes (RowOther).
             "form-form-action | Form form action | components/Form.tsx#Form | User | action | components/Form.tsx:8",
             "form-save-click | Form save Click | components/Form.tsx#Form | User | Click | components/Form.tsx:save",
             // Not found: an element's inline handler on a line where a component is handed one for the
@@ -82,12 +81,16 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "mixed-save-click | Mixed save Click | components/Mixed.tsx#Mixed | User | Click | components/Mixed.tsx:save",
             "mixed-b-click | Mixed b Click | components/Mixed.tsx#Mixed | User | Click | components/Mixed.tsx:7",
             "pair-a-click | Pair a Click | components/Pair.tsx#Pair | User | Click | components/Pair.tsx:3",
+            "opener-open-click | Opener open Click | components/Pair.tsx#Opener | User | Click | components/Pair.tsx:open",
             "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
+            "row-remove-click | Row remove Click | components/Row.tsx#Row | User | Click | components/Row.tsx:remove",
             // A function an object the component makes holds (`handlers.save`). Not a class's method or prop (RowClass),
             // a member of an import or a top-level object (RowImported), nor a held name a block or an assignment binds to
             // data (RowShadowed, RowAssigned).
             "row-held-save-click | RowHeld save Click | components/Row.tsx#RowHeld | User | Click | components/Row.tsx:save",
             "row-paren-save-click | RowParen save Click | components/Row.tsx#RowParen | User | Click | components/Row.tsx:save",
+            "saver-save-all-click | Saver saveAll Click | components/Saver.tsx#Saver | User | Click | components/Saver.tsx:saveAll",
+            "saver-save-one-click | Saver saveOne Click | components/Saver.tsx#Saver | User | Click | components/Saver.tsx:saveOne",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
@@ -222,12 +225,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(typed.contains("jobs/worker.ts#digest") && !typed.contains("jobs/worker.ts#before"), "{typed}");
     let typed = &traces["register-after-typed-param"];
     assert!(typed.contains("jobs/typed-param.ts#digest") && !typed.contains("jobs/typed-param.ts#before"), "{typed}");
-    let named = &traces["schedule-job-digest"];
-    assert!(named.contains("/named"), "{named}");
-    let hooks = &traces["schedule-0-8"];
-    assert!(hooks.contains("/hooks"), "{hooks}");
-    let shadowed = &traces["schedule-0-6"];
-    assert!(shadowed.contains("/shadowed-react"), "{shadowed}");
+    assert!(traces["schedule-job-digest"].contains("/named"), "{}", traces["schedule-job-digest"]);
+    assert!(traces["schedule-0-8"].contains("/hooks"), "{}", traces["schedule-0-8"]);
+    assert!(traces["schedule-0-6"].contains("/shadowed-react"), "{}", traces["schedule-0-6"]);
     let twice = &traces["schedule-daily"];
     assert!(twice.contains("jobs/send.ts#sendDigest") && !twice.contains("/second"), "{twice}");
     let block = &traces["schedule-0-7"];
@@ -263,6 +263,42 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(private.contains("jobs/private-field.ts#digest") && !private.contains("jobs/private-field.ts#before"), "{private}");
     let aliased = &traces["register-after-aliased"];
     assert!(aliased.contains("jobs/send.ts#sendDigest") && !aliased.contains("jobs/aliased.ts#before"), "{aliased}");
+}
+
+/// Each repeatable job is suggested as a Scheduler use case, found where it is added; a
+/// one-off add is not (Rule 6.18).
+#[test]
+fn repeatable_jobs_are_suggested_as_scheduler_use_cases() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/schedules");
+    let src = dir.join("src");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let found = suggest_with(&src, &catalog).unwrap();
+    let rows: Vec<String> = found
+        .iter()
+        .map(|s| format!("{} | {} | {} | {} | {}", s.id, s.title, s.entry.entry, s.entry.actor, s.entry.site.as_deref().unwrap_or("-")))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "archive-schedule | archive schedule | worker/bulk.ts#startBulk | Scheduler | worker/bulk.ts:archive:schedule",
+            "digest-schedule | digest schedule | worker/direct.ts#startDirect | Scheduler | worker/direct.ts:digest:schedule",
+            "digest-schedule-2 | digest schedule | worker/local.ts#startLocal | Scheduler | worker/local.ts:digest:schedule",
+            "coverage-export-schedule | coverage-export schedule | worker/main.ts#main | Scheduler | worker/main.ts:coverage-export:schedule",
+            "digest-schedule-3 | digest schedule | worker/main.ts#main | Scheduler | worker/main.ts:digest:schedule",
+            "reports-schedule | reports schedule | worker/main.ts#main | Scheduler | worker/main.ts:reports:schedule",
+            "coverage-export-stage | CoverageExportStage | worker/stages/coverage-export.ts#CoverageExportStage.handle | Queue | -",
+        ],
+        "{rows:#?}"
+    );
+    let opts = Options { catalog: catalog.clone(), ..Options::new(Tier::One, Level::Function) };
+    let cases: Vec<(String, flowmap_core::Entry)> = found.iter().map(|s| (s.id.clone(), s.entry.clone())).collect();
+    for s in &found {
+        analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
+    }
+    // And each checks healthy: the lookup knows the site form.
+    for h in flowmap_core::check::check(&src, &cases, &catalog).unwrap() {
+        assert_eq!(h.problem, None, "{}", h.id);
+    }
 }
 
 #[test]

@@ -38,6 +38,8 @@ export interface TeachForm {
   readonly key: Key;
   /** A sink's fields the form does not ask for, kept as the entry had them when it is edited. */
   readonly targetArg?: number | null;
+  /** A schedule sink's options argument (Rule 6.18), kept the same way. */
+  readonly repeatArg?: number;
 }
 
 export function emptyForm(call: UnknownCall): TeachForm {
@@ -80,6 +82,7 @@ export function entryOf(form: TeachForm, call: UnknownCall): { entry: Teach } | 
           payload: form.arg,
           actor: ownActor ? null : actor,
           target_arg: form.targetArg ?? null,
+          ...(form.repeatArg === undefined ? {} : { repeat_arg: form.repeatArg }),
         },
       };
     case "registers": {

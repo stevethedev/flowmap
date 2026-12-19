@@ -292,6 +292,11 @@
   width: 12px;
 }
 
+/* The use cases that need attention: its mark in the signal colour, its words folded in a middling window. */
+.attention .icon {
+  color: var(--amber);
+}
+
 /* A button that shows its word; its icon is for a middling window. */
 .toolbar .act .icon:has(+ .act-words) {
   display: none;
@@ -345,7 +350,7 @@
 }
 
 /* A narrow window: search, the modes and Export have folded into buttons and the More menu (TopBar). */
-@media (max-width: 900px) {
+@media (max-width: 960px) {
   .toolbar {
     grid-template-columns: minmax(0, 1fr) auto;
     padding: 0 8px 0 12px;

@@ -111,7 +111,11 @@ args: Array<string>,
  */
 starts: Array<Start>, };
 
-export type Teach = { "kind": "sink", module: string, function: string, payload: number, actor: string | null, target_arg: number | null, } | { "kind": "exchange", module: string, function: string, actor: string, } | { "kind": "callback", module: string, function: string, } | { "kind": "fluent", module: string, function: string, } | { "kind": "ignore", module: string, function: string, } | { "kind": "entry_point", module: string, function: string, handler: number, title: number | null, actor: string, };
+export type Teach = { "kind": "sink", module: string, function: string, payload: number, actor: string | null, target_arg: number | null, 
+/**
+ * Kept when an entry is edited; the app does not offer it (Rule 6.18).
+ */
+repeat_arg?: number, } | { "kind": "exchange", module: string, function: string, actor: string, } | { "kind": "callback", module: string, function: string, } | { "kind": "fluent", module: string, function: string, } | { "kind": "ignore", module: string, function: string, } | { "kind": "entry_point", module: string, function: string, handler: number, title: number | null, actor: string, };
 
 export type Preview = { 
 /**
@@ -227,6 +231,29 @@ export type Shown = { open: Array<string>, view: View, };
 export type Renamed = { shown: Shown, label: string | null, };
 
 export type StartFrom = { "kind": "box", id: string, } | { "kind": "call", site: string, key: Key, arg: number, };
+
+export type Health = { id: string, 
+/**
+ * What the use case says now.
+ */
+entry: string, site: string | null, 
+/**
+ * Why its entry or site finds nothing; none when it is fine.
+ */
+problem: string | null, 
+/**
+ * Where a broken one may have gone, each from a name in the code.
+ */
+candidates: Array<Candidate>, 
+/**
+ * For a line site whose function a keyed call is handed: the key site, which survives
+ * edits above it.
+ */
+key_site: string | null, };
+
+export type Candidate = { entry: string, site: string | null, why: string, };
+
+export type Repoint = { "kind": "candidate", id: string, } | { "kind": "box", id: string, } | { "kind": "key" };
 
 export type Draft = { entry: string, site: string | null, 
 /**

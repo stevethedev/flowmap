@@ -58,3 +58,15 @@ describe("starting a use case from the Inspector", () => {
     expect(screen.queryByRole("button", { name: "Start a use case here" })).toBeNull();
   });
 });
+
+describe("pointing a broken use case at a function from the Inspector", () => {
+  it("is offered on a function's box while one is being repaired", async () => {
+    const point = vi.fn<(id: string) => void>();
+    const v = view({ boxes: [folder, file, fn] });
+    renderInUi(
+      <Inspector view={v} sel={{ kind: "box", id: fn.id }} boxOf={boxOf} onSelect={() => {}} pointing={{ title: "Digest", point }} />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Point Digest here" }));
+    expect(point).toHaveBeenCalledWith("src/a.ts#pay");
+  });
+});

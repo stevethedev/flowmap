@@ -60,6 +60,7 @@ const MARKS: readonly (readonly [string, string])[] = [
   ["red", "bg"],
   ["add", "bg"],
   ["amber", "bg"],
+  ["amber", "soft"], // the attention mark on a hovered toolbar button
 ];
 
 const colours = palette(tokens);

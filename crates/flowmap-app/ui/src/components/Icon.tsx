@@ -13,7 +13,8 @@ export type IconName =
   | "close"
   | "search"
   | "diagram"
-  | "outline";
+  | "outline"
+  | "attention";
 
 /** Each icon on a 16-unit grid, drawn with the current colour's 1.5-unit stroke. Constant markup only. */
 const PATHS: Readonly<Record<IconName, React.JSX.Element>> = {
@@ -55,6 +56,7 @@ const PATHS: Readonly<Record<IconName, React.JSX.Element>> = {
       <path d="M10 2.75v10.5" />
     </>
   ),
+  attention: <path d="M8 2.25 14.25 13.25H1.75ZM8 6.5v3M8 11.25v.25" />,
 };
 
 /** An icon. Hidden from screen readers: its button carries the name. */

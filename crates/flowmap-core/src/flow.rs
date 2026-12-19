@@ -123,6 +123,17 @@ fn event_of_site(site: &str) -> Option<String> {
     matches!(event, "completed" | "failed").then(|| kebab_name(queue))
 }
 
+/// A queue's name from the path it was read by: an enum member's value (`QueueName.Digest`),
+/// else the path's last name, in kebab case.
+pub(crate) fn queue_name(ws: &Workspace<'_>, path: &str) -> String {
+    if path.contains('.')
+        && let Some(v) = resolve_const(ws, 0, path, 0)
+    {
+        return kebab_name(&v);
+    }
+    kebab_name(path.rsplit('.').next().unwrap_or(path))
+}
+
 /// `enrichmentHubspotDelivery` or `EnrichmentHubspotDelivery` as `enrichment-hubspot-delivery`,
 /// without a trailing `queue` (`dmReplyStopQueue` is `dm-reply-stop`).
 #[must_use]
@@ -170,6 +181,28 @@ fn safe_literal(text: &str) -> String {
 /// A property key's name, for other stages.
 pub(crate) fn key_text(k: &PropertyKey<'_>) -> Option<String> {
     key_name(k)
+}
+
+/// The key a call names what it registers by, in `text`, its file's source: its first argument
+/// when that is a string, a name or a member (no spaces), or an object's `url` or `path`
+/// (Rule 6.10). A site `file:KEY` names the function the call is handed.
+pub(crate) fn call_key_in(text: &str, c: &CallExpression<'_>) -> Option<String> {
+    let of = |e: &Expression<'_>| -> Option<String> {
+        match e.without_parentheses() {
+            Expression::StringLiteral(sl) => sl.value.as_str().map(str::to_owned),
+            Expression::Identifier(id) => Some(id.name.to_string()),
+            Expression::StaticMemberExpression(m) => text.get(m.span.start as usize..m.span.end as usize).map(str::to_owned),
+            _ => None,
+        }
+    };
+    let first = c.arguments.first()?.as_expression()?;
+    if let Expression::ObjectExpression(o) = first.without_parentheses() {
+        return o.properties.iter().find_map(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) if matches!(key_name(&p.key).as_deref(), Some("url" | "path")) => of(&p.value),
+            _ => None,
+        });
+    }
+    of(first).filter(|k| !k.is_empty() && !k.contains(char::is_whitespace))
 }
 
 fn key_name(k: &PropertyKey<'_>) -> Option<String> {
@@ -508,6 +541,10 @@ struct HitAt {
 }
 
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one walk: quiet, finding site handlers, a schedule's setup, a limit met"
+)]
 struct Run<'w, 'a> {
     ws: &'w Workspace<'a>,
     /// Absolute path of the workspace root, for Tier 2 queries.
@@ -517,6 +554,9 @@ struct Run<'w, 'a> {
     called: BTreeSet<D>,
     /// `(box, kind and detail)`.
     gaps: BTreeSet<(String, String)>,
+    /// The gap of each call the walk could not follow, by the opaque datum it returned: a
+    /// schedule keeps those whose result its add is given (Rule 6.18).
+    gap_data: BTreeMap<D, (String, String)>,
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
     /// Each call key (`file:KEY`) and the function the walk would find by it: the first one a
@@ -620,12 +660,38 @@ struct Run<'w, 'a> {
     sink_inputs: BTreeSet<D>,
     /// For an entry with a site: the props its render was given.
     setup_given: Option<(String, BTreeSet<D>)>,
+    /// What the actor gave the setup's entry (its parameters), apart from the store reads
+    /// `setup_given` also holds: a schedule's Scheduler gives only these (Rule 6.18).
+    setup_params: BTreeSet<D>,
+    /// The entry box's store reads the setup dropped into `setup_given`, and its reads, for a
+    /// schedule to read again as its own.
+    setup_store_reads: Vec<Exchange>,
+    setup_reads: Option<BTreeSet<D>>,
+    /// The setup's requests to actors it dropped, with the actor lines it declared: a schedule
+    /// keeps those whose answers its add is given (Rule 6.18).
+    setup_asked: (Vec<Exchange>, Vec<String>),
+    /// The setup's store writes it dropped, with what each store datum was written from: a
+    /// schedule keeps those that feed its add (Rule 6.18).
+    setup_writes: (Vec<Exchange>, StoreUpdates),
+    /// The setup's gaps of calls it could not follow, by the datum each returned (`gap_data`).
+    setup_gaps: BTreeMap<D, (String, String)>,
+    /// Whether the use case is a schedule the setup made (Rule 6.18).
+    scheduled: bool,
     /// Data made at a source site, for their `at` (Rule 2.7).
     sites_of: Vec<(D, usize, u32)>,
     reads: BTreeMap<String, BTreeSet<D>>,
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
     delivers: BTreeMap<String, BTreeSet<D>>,
+    /// What a value a workspace seam made was made from by name: the queue client
+    /// `createQueue(QueueName.Digest)` returns is the digest queue's (Rule 6.18).
+    made_by: HashMap<D, String>,
+    /// The schedules the setup made that a wanted site names: kept when the setup's own
+    /// effects are dropped, as the use case itself (Rule 6.18).
+    schedules: Vec<Scheduled>,
+    /// How many repeating adds the walk has met, wanted or not: a walk that met one is not
+    /// reused, since a later call's add may name a wanted site this one did not (Rule 6.18).
+    repeating_adds: usize,
     /// What walks of boxes gave their callers, for later calls like them (Rule 5.1).
     summaries: HashMap<summary::Digest, std::sync::Arc<summary::Summary>>,
     /// For exchanges with a queue named by its receiver, that receiver (Rule 6.14): a reuse
@@ -661,6 +727,17 @@ struct Run<'w, 'a> {
     /// The box ids and local names journalled binds use, numbered (`sym`).
     syms: Arena<String>,
     sym_of: HashMap<String, u32>,
+}
+
+/// A repeatable job a setup adds: its site `file:<queue>:schedule`, the exchange that gives the
+/// job to the queue, the box that adds it and what it delivers, and the line naming the actor.
+#[derive(Clone, Debug)]
+struct Scheduled {
+    site: String,
+    exchange: Exchange,
+    box_id: String,
+    delivered: BTreeSet<D>,
+    actor: String,
 }
 
 /// The name an event prop's handler goes by: `openFolder` in `onClick={openFolder}` or
@@ -852,6 +929,7 @@ fn setup<'w, 'a>(
         wanted,
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
+        gap_data: BTreeMap::new(),
         unknown: BTreeMap::new(),
         start_keys: HashMap::new(),
         made: BTreeMap::new(),
@@ -900,11 +978,21 @@ fn setup<'w, 'a>(
         resolved: Arena::new(),
         sink_inputs: BTreeSet::new(),
         setup_given: None,
+        setup_params: BTreeSet::new(),
+        setup_store_reads: Vec::new(),
+        setup_asked: (Vec::new(), Vec::new()),
+        setup_writes: (Vec::new(), BTreeMap::new()),
+        setup_gaps: BTreeMap::new(),
+        setup_reads: None,
+        scheduled: false,
         sites_of: Vec::new(),
         reads: BTreeMap::new(),
         updates: BTreeMap::new(),
         store_updates: BTreeMap::new(),
         delivers: BTreeMap::new(),
+        made_by: HashMap::new(),
+        schedules: Vec::new(),
+        repeating_adds: 0,
         summaries: HashMap::new(),
         receivers: HashMap::new(),
         cuts: Vec::new(),
@@ -990,24 +1078,33 @@ fn setup<'w, 'a>(
         // (Rule 6.2). What the entry's box read from stores while rendering reaches the
         // handler as the render saw it, like its props, so it is given to the box rather
         // than read again. Other render calls stay: slicing keeps those the handler uses.
-        r.actors.clear();
+        let declared = std::mem::take(&mut r.actors);
         // What the setup itself sends out (a server's other handlers, run as functions
         // handed to unseen callees) is not this use case: only what it computes stays, for
-        // the handler to use.
-        r.exchanges.retain(|x| !(x.answerer.starts_with("actor:") || (x.answerer.starts_with("store:") && !x.given.is_empty())));
+        // the handler to use. Its requests to actors and its store writes are kept aside, for a schedule.
+        let (writes, kept): (Vec<Exchange>, Vec<Exchange>) =
+            std::mem::take(&mut r.exchanges).into_iter().partition(|x| x.answerer.starts_with("store:") && !x.given.is_empty());
+        let (asked, kept): (Vec<Exchange>, Vec<Exchange>) = kept.into_iter().partition(|x| x.answerer.starts_with("actor:"));
+        r.exchanges = kept;
+        r.setup_asked = (asked.into_iter().filter(|x| !x.got.is_empty()).collect(), declared);
+        r.setup_writes = (writes, std::mem::take(&mut r.store_updates));
         r.sink_inputs.clear();
         r.delivers.clear();
         r.gaps.clear();
-        r.store_updates.clear();
+        r.setup_gaps = std::mem::take(&mut r.gap_data);
         let entry_box = entry.entry.clone();
+        r.setup_params.clone_from(&given);
+        let mut store_reads = Vec::new();
         r.exchanges.retain(|x| {
             let read = x.asker == entry_box && x.answerer.starts_with("store:") && x.given.is_empty();
             if read {
                 given.extend(&x.got);
+                store_reads.push(x.clone());
             }
             !read
         });
-        r.reads.remove(&entry_box);
+        r.setup_store_reads = store_reads;
+        r.setup_reads = r.reads.remove(&entry_box);
         r.setup_given = Some((entry.entry.clone(), given));
         // The setup's walks are not the handlers' (each runs as its own use case, Rule 6.2),
         // and what they recorded was just dropped: no call reuses them.
@@ -1033,6 +1130,89 @@ fn setup<'w, 'a>(
     Ok((r, file))
 }
 
+/// What each store datum was written from, by store and datum (`Run::store_updates`).
+type StoreUpdates = BTreeMap<(String, D), BTreeSet<D>>;
+
+/// A schedule is the setup's own add, kept: the Scheduler starts it (Rule 6.18). Whether
+/// the setup made one for `site`.
+fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
+    let scheduled: Vec<Scheduled> = r.schedules.iter().filter(|s| s.site == site).cloned().collect();
+    if scheduled.is_empty() {
+        return false;
+    }
+    // The setup is the use case, and the Scheduler gives it what an actor gives a function it
+    // starts: its parameters. What its entry read from stores it reads again, as its own. The
+    // setup stays one (`setup_given`), so slicing keeps of it only what the add uses.
+    let given = std::mem::take(&mut r.setup_params);
+    let reads = std::mem::take(&mut r.setup_store_reads);
+    r.exchanges.extend(reads);
+    if let Some(reads) = r.setup_reads.take() {
+        r.reads.entry(entry.entry.clone()).or_default().extend(reads);
+    }
+    r.scheduled = true;
+    r.actors = vec![format!("actor {} : schedule {site}", entry.actor)];
+    // A request the setup made to an actor, or a store write, is the schedule's when what it
+    // gives back or writes is part of what an add is given (`const settings = await fetch(…)`,
+    // `payload = input`), through updates too (`job.settings = settings`), as lineage follows
+    // them; the setup's other requests and writes stay out.
+    let (writes, store_updates) = std::mem::take(&mut r.setup_writes);
+    let mut made_from: BTreeMap<D, Vec<D>> = BTreeMap::new();
+    for ((_, d), from) in r.updates.iter().chain(&store_updates) {
+        made_from.entry(*d).or_default().extend(from);
+    }
+    let mut feeds = BTreeSet::new();
+    let mut todo: Vec<D> = scheduled.iter().flat_map(|s| s.exchange.given.iter().copied()).collect();
+    while let Some(d) = todo.pop() {
+        if feeds.insert(d) {
+            let datum = r.data.at(d);
+            todo.extend(&datum.deps);
+            // A nested literal's group holds its data as members (`{ data: { settings } }`).
+            todo.extend(&datum.members);
+            todo.extend(datum.part_of.map(|(p, _)| p));
+            todo.extend(made_from.get(&d).into_iter().flatten());
+        }
+    }
+    r.store_updates.extend(store_updates.into_iter().filter(|((_, d), _)| feeds.contains(d)));
+    let gaps = std::mem::take(&mut r.setup_gaps);
+    r.gaps.extend(gaps.into_iter().filter(|(d, _)| feeds.contains(d)).map(|(_, g)| g));
+    r.exchanges.extend(writes.into_iter().filter(|x| x.written.is_some_and(|d| feeds.contains(&d))));
+    let (asked, declared) = std::mem::take(&mut r.setup_asked);
+    for x in asked.into_iter().filter(|x| x.got.iter().any(|d| feeds.contains(d))) {
+        let actor = x.answerer.strip_prefix("actor:").unwrap_or(&x.answerer);
+        if let Some(line) = x.function.as_ref().map(|f| format!("actor {actor} : answers {f}"))
+            && declared.contains(&line)
+            && !r.actors.contains(&line)
+        {
+            r.actors.push(line);
+        }
+        r.exchanges.push(x);
+    }
+    r.exchanges.push(Exchange {
+        asker: format!("actor:{}", entry.actor),
+        answerer: entry.entry.clone(),
+        given,
+        got: BTreeSet::new(),
+        case: 0,
+        when: None,
+        written: None,
+        site: None,
+        function: None,
+        target: None,
+        at: None,
+        line: None,
+    });
+    for s in scheduled {
+        if !r.actors.contains(&s.actor) {
+            r.actors.push(s.actor);
+        }
+        r.exchanges.push(s.exchange);
+        if !s.delivered.is_empty() {
+            r.delivers.entry(s.box_id).or_default().extend(s.delivered);
+        }
+    }
+    true
+}
+
 /// Runs the handlers the setup collected, for `entry`'s site when it has one, and closes
 /// the run into its model.
 fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, AnalyzeError> {
@@ -1040,7 +1220,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
     if !r.wanted.is_empty() {
         let site = entry.site.clone().unwrap_or_default();
         r.handlers.retain(|h| h.named.as_ref().unwrap_or(&h.site) == &site);
-        if r.handlers.is_empty() {
+        if !keep_schedules(&mut r, entry, &site) && r.handlers.is_empty() {
             return Err(AnalyzeError::SiteNotFound(site));
         }
         r.wanted.clear();
@@ -1127,6 +1307,7 @@ fn finish(mut r: Run<'_, '_>, entry: &Entry, file: usize) -> Result<Model, Analy
         actors: r.actors,
         sink_inputs: r.sink_inputs,
         setup_given: r.setup_given,
+        scheduled: r.scheduled,
         reads: r.reads,
         updates: r.updates,
         store_updates: r.store_updates,
@@ -2394,12 +2575,21 @@ impl<'a> Run<'_, 'a> {
                     self.invoke(frame, t, &args);
                 }
                 let d = self.fresh(frame, n.span.start, deps);
+                // `new Queue("reports")`, Queue from an outside package: a value of that type, as if
+                // written (Rule 1.15); so is `new bull.Queue("reports")` through a `*` or default import.
+                if class.is_none()
+                    && let Some(named) = self.outside_class(frame, &n.callee)
+                {
+                    self.data.at_mut(d).ty.named = Some(named);
+                }
+                // Made for the name it was given, which names the queue a sink on it goes to
+                // (Rule 6.18): `new Queue("reports")`, `new BullMQQueueClient(name, …)`; a string whole,
+                // in kebab case, so `new Queue("daily digest")` is `daily-digest`.
+                if let Some(p) = self.expr_name(frame, n.arguments.first().and_then(|a| a.as_expression())) {
+                    self.made_by.insert(d, p);
+                }
                 if class.is_some() {
                     self.data.at_mut(d).class = class;
-                } else if let Some(named) = self.outside_class(frame, &n.callee) {
-                    // `new Client()` of an outside package's class: the instance has that type, as if
-                    // written (Rule 1.15).
-                    self.data.at_mut(d).ty.named = Some(named);
                 }
                 Val::one(d)
             }
@@ -2561,9 +2751,9 @@ impl<'a> Run<'_, 'a> {
             self.hit(frame, "sink", &sk.module, &sk.function, t.span.start);
             return self.sink_call(frame, &sk, &function, &args, t.span.start, &receiver);
         }
-        let name = self.catalog_name(frame, &t.tag, &receiver);
-        let fluent = name.as_ref().and_then(|(m, f)| self.ws.catalog.fluent_entry(m, f)).cloned();
-        let callback = name.as_ref().and_then(|(m, f)| Some((self.ws.catalog.callback_entry(m, f)?.clone(), m.clone(), f.clone())));
+        let name = self.call_name(frame, &t.tag, &receiver);
+        let fluent = name.as_ref().and_then(|(m, f, _)| self.ws.catalog.fluent_entry(m, f)).cloned();
+        let callback = name.as_ref().and_then(|(m, f, _)| Some((self.ws.catalog.callback_entry(m, f)?.clone(), m.clone(), f.clone())));
         // A `[[callback]]` tag runs the functions among its values, given a value of its
         // type, and is what they return (`styled.div`color: ${(p) => p.c}``, Rule 6.11).
         // Each entry applied is recorded by its own key, as for a call.
@@ -2857,10 +3047,10 @@ impl<'a> Run<'_, 'a> {
             && let Some(class) = &frame.class
             && let Some(t) = file.classes.get(class).and_then(|c| c.field_types.get(&field))
         {
-            let module = self.type_module(frame.file, t);
+            let (module, t) = self.ws.type_name(file, t);
             let mut names: Vec<&str> = rest.to_vec();
             names.reverse();
-            names.insert(0, t);
+            names.insert(0, &t);
             return Some((module, names.join(".")));
         }
         let Expression::Identifier(id) = e else {
@@ -2896,39 +3086,6 @@ impl<'a> Run<'_, 'a> {
             Some(_) => None,
             None => Some(("globalThis".to_owned(), path.join("."))),
         }
-    }
-
-    /// The class `new` names when it is an outside package's import, as the catalog names it:
-    /// `(module, export)`, a default or namespace import by its local name (Rule 1.15).
-    fn outside_class(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
-        let callee = callee.without_parentheses();
-        if let Expression::StaticMemberExpression(_) = callee {
-            // `new stores.Store()`, `new sdk.Store()`: a member of an import, named as its member calls are.
-            let mut root = callee;
-            while let Expression::StaticMemberExpression(m) = root {
-                root = &m.object;
-            }
-            let Expression::Identifier(id) = root else {
-                return None;
-            };
-            if frame.locals.contains_key(id.name.as_str()) {
-                return None;
-            }
-            return self.boundary_name(frame, callee).filter(|(module, _)| module != "globalThis" && !module.starts_with(['.', '/']));
-        }
-        let Expression::Identifier(id) = callee else {
-            return None;
-        };
-        let local = id.name.as_str();
-        if frame.locals.contains_key(local) {
-            return None;
-        }
-        let imp = self.ws.files.at(frame.file).imports.get(local)?;
-        if imp.file.is_some() || imp.module.starts_with(['.', '/']) {
-            return None;
-        }
-        let name = if imp.name == "default" || imp.name == "*" { local } else { imp.name.as_str() };
-        Some((imp.module.clone(), name.to_owned()))
     }
 
     /// The boundary-catalog sink `callee` names, and the function name it is called by (Rule 6.3).
@@ -3053,10 +3210,11 @@ impl<'a> Run<'_, 'a> {
         self.expr_name(frame, args.get(i?).and_then(Argument::as_expression))
     }
 
-    /// What an expression names, for a sink's target: a string as written, or the name it was read by.
+    /// What an expression names, for a sink's target: a string whole, in kebab case (`"billing.digest"` is
+    /// `billing-digest`), or the name it was read by.
     fn expr_name(&self, frame: &Frame, e: Option<&Expression<'_>>) -> Option<String> {
         match e?.without_parentheses() {
-            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+            Expression::StringLiteral(s) => s.value.as_str().map(kebab_name),
             other => self.path_of(frame, other),
         }
     }
@@ -3167,23 +3325,13 @@ impl<'a> Run<'_, 'a> {
         Val::one(result)
     }
 
-    /// How the catalog names a call to `callee` on `receiver`: by what it names (`boundary_name`), else
-    /// by the receiver's type and the method (`reply.code`, reply a `FastifyReply`).
-    fn catalog_name(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String)> {
-        self.boundary_name(frame, callee).or_else(|| {
-            let Expression::StaticMemberExpression(m) = callee else {
-                return None;
-            };
-            let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
-            Some((module, format!("{ty}.{}", m.property.name)))
-        })
-    }
-
-    /// Lists a call to an outside package that no catalog entry covers, unless the catalog
-    /// dismisses it. Globals, workspace modules and methods of the code's own values are not
-    /// listed (design: Teaching Flowmap).
+    /// Lists a call that no catalog entry covers and nothing in the code runs, unless the
+    /// catalog dismisses it: a call to an outside package, or a method of a value typed by a
+    /// workspace interface that nothing implements (`providers.hubspot.createDeal`, named by
+    /// package and type as the catalog names it). Globals, workspace functions and methods of
+    /// the code's own values are not listed (design: Teaching Flowmap).
     /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
-    /// `named` is the callee's `catalog_name`, read before the arguments run, as the receiver is
+    /// `named` is the callee's `call_name`, read before the arguments run, as the receiver is
     /// (`client.request((client = other))` is the first client's call). `call` is the call and the
     /// values its arguments gave when it ran, for the functions a use case could start from and the
     /// one an entry point registers; a tagged template has none.
@@ -3192,19 +3340,23 @@ impl<'a> Run<'_, 'a> {
         &mut self,
         frame: &Frame,
         callee: &Expression<'_>,
-        named: Option<(String, String)>,
+        named: Option<(String, String, bool)>,
         args: &[Span],
         start: u32,
         call: Option<(&CallExpression<'_>, &[Val])>,
     ) -> Option<usize> {
-        let (module, function) = named?;
-        let outside = !module.is_empty()
-            && module != "globalThis"
-            && !module.starts_with('.')
-            && !module.starts_with('/')
-            && !self.ws.is_workspace_specifier(&module)
-            && self.ws.resolve_module(frame.file, &module).is_none();
-        if !outside {
+        let (module, function, by_type) = named?;
+        let package = !module.is_empty() && module != "globalThis" && !module.starts_with('.') && !module.starts_with('/');
+        // A workspace type's method reaches here only when the walk found nothing to run; a
+        // workspace package whose entry does not resolve is not an outside one, though a type
+        // it declares is named by the package (one exporting only subpaths, Rule 1.20).
+        let seam = || by_type && self.ws.declares_method(&module, &function);
+        let listed = package
+            && match self.ws.resolve_module(frame.file, &module) {
+                None => !self.ws.is_workspace_specifier(&module) || (self.ws.is_package(&module) && seam()),
+                Some(_) => seam(),
+            };
+        if !listed {
             return None;
         }
         if let Some(entry) = self.ws.catalog.ignore_entry(&module, &function).cloned() {
@@ -3250,6 +3402,48 @@ impl<'a> Run<'_, 'a> {
         }
         u.starts.sort_by_key(|s| s.arg);
         None
+    }
+
+    /// The package and name a call is looked up by: an import's, or a value's type's; and
+    /// whether a type named it (the receiver's, or a name whose root is no imported one).
+    fn call_name(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String, bool)> {
+        let typed = || {
+            let Expression::StaticMemberExpression(m) = callee else {
+                return None;
+            };
+            let (module, ty) = receiver.iter().find_map(|d| self.data.at(*d).ty.named.clone())?;
+            Some((module, format!("{ty}.{}", m.property.name)))
+        };
+        let Some((module, function)) = self.boundary_name(frame, callee) else {
+            // Named by the receiver's type, whatever the chain starts at: `wrap(provider).createQueue(…)`.
+            let (module, function) = typed()?;
+            return Some((module, function, true));
+        };
+        let mut root = callee.without_parentheses();
+        loop {
+            root = match root {
+                Expression::StaticMemberExpression(m) => m.object.without_parentheses(),
+                Expression::PrivateFieldExpression(p) => p.object.without_parentheses(),
+                Expression::ComputedMemberExpression(m) => m.object.without_parentheses(),
+                Expression::CallExpression(c) => c.callee.without_parentheses(),
+                _ => break,
+            };
+        }
+        // A parameter or local of the import's name hides it: `main(provider: QueueProvider)` was named by its type.
+        let by_type = !matches!(root, Expression::Identifier(id)
+            if !frame.locals.contains_key(id.name.as_str()) && self.ws.files.at(frame.file).imports.contains_key(id.name.as_str()));
+        Some((module, function, by_type))
+    }
+
+    /// The package and name of a call to a method a workspace interface declares and nothing
+    /// runs (Rule 1.20).
+    fn seam_call(&self, frame: &Frame, callee: &Expression<'_>, receiver: &BTreeSet<D>) -> Option<(String, String)> {
+        let (module, function, by_type) = self.call_name(frame, callee, receiver)?;
+        // A package that exports only subpaths has no root entry, and is a workspace package all the same.
+        (by_type
+            && (self.ws.resolve_module(frame.file, &module).is_some() || self.ws.is_package(&module))
+            && self.ws.declares_method(&module, &function))
+        .then_some((module, function))
     }
 
     /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
@@ -3394,13 +3588,6 @@ impl<'a> Run<'_, 'a> {
         a.as_ref().map_or_else(Ty::default, |a| self.ty_in(file, &a.type_annotation, 0))
     }
 
-    /// The module a type name in `file` comes from, for the catalog: a workspace file's
-    /// package by its `package.json` name, so `../providers.js` in packages/crm is
-    /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
-    fn type_module(&self, file: usize, name: &str) -> String {
-        self.ws.type_module(self.ws.files.at(file), name)
-    }
-
     /// The members an interface or type literal declares, each with its type.
     fn members_ty(&self, file: usize, sigs: &[TSSignature<'_>], depth: u8) -> Ty {
         let mut out = Ty::default();
@@ -3423,12 +3610,8 @@ impl<'a> Run<'_, 'a> {
         let f = self.ws.files.at(file);
         match f.types.get(name) {
             Some(TypeDef::Alias(t)) => self.ty_in(file, t, 1),
-            Some(TypeDef::Interface(body)) => self.members_ty(file, &body.body, 1),
-            None => Ty {
-                named: Some((self.type_module(file, name), name.to_owned())),
-                class: self.ws.resolve_class(file, name),
-                ..Ty::default()
-            },
+            Some(TypeDef::Interface(i)) => self.members_ty(file, &i.body.body, 1),
+            None => Ty { named: Some(self.ws.type_name(f, name)), class: self.ws.resolve_class(file, name), ..Ty::default() },
         }
     }
 
@@ -3444,13 +3627,9 @@ impl<'a> Run<'_, 'a> {
                 let name = id.name.as_str();
                 match f.types.get(name) {
                     Some(TypeDef::Alias(t)) if depth < MAX_ALIAS_DEPTH => self.ty_in(file, t, depth + 1),
-                    Some(TypeDef::Interface(body)) if depth < MAX_ALIAS_DEPTH => members_of(&body.body, depth),
+                    Some(TypeDef::Interface(i)) if depth < MAX_ALIAS_DEPTH => members_of(&i.body.body, depth),
                     Some(_) => Ty::default(),
-                    None => Ty {
-                        named: Some((self.type_module(file, name), name.to_owned())),
-                        class: self.ws.resolve_class(file, name),
-                        ..Ty::default()
-                    },
+                    None => Ty { named: Some(self.ws.type_name(f, name)), class: self.ws.resolve_class(file, name), ..Ty::default() },
                 }
             }
             TSType::TSUnionType(u) => {
@@ -3638,9 +3817,7 @@ impl<'a> Run<'_, 'a> {
                 called = true;
             }
         }
-        if unknown || !called {
-            self.dispatch_gap(frame, c);
-        }
+        let gap = (unknown || !called).then(|| self.dispatch_gap(frame, c));
         if !called {
             // `this.#limit(() => this.#createResponse(…))`: a function handed to a callee the
             // walk cannot see still runs, and its result is the call's (Rule 1.12).
@@ -3651,12 +3828,32 @@ impl<'a> Run<'_, 'a> {
                     ran.extend(self.invoke(frame, t, &[]).data());
                 }
             }
-            if !ran.is_empty() {
-                return Val::Data(ran);
+            if ran.is_empty() {
+                return Val::one(self.opaque_after(frame, c.span.start, gap));
             }
-            return Val::one(self.opaque(frame, c.span.start));
+            self.keep_gap(&ran, gap);
+            return Val::Data(ran);
         }
+        self.keep_gap(&out, gap);
         Val::Data(out)
+    }
+
+    /// The opaque result of a call, its gap kept by it when there is one (`gap_data`).
+    fn opaque_after(&mut self, frame: &Frame, start: u32, gap: Option<(String, String)>) -> D {
+        match gap {
+            Some(gap) => self.opaque_of_gap(frame, start, gap),
+            None => self.opaque(frame, start),
+        }
+    }
+
+    /// A partly followed call's gap, kept by each datum it returns that has none of its own
+    /// (`gap_data`): an inner call's gap explains that datum better.
+    fn keep_gap(&mut self, data: &BTreeSet<D>, gap: Option<(String, String)>) {
+        if let Some(gap) = gap {
+            for d in data {
+                self.gap_data.entry(*d).or_insert_with(|| gap.clone());
+            }
+        }
     }
 
     /// The setter box an assignment runs: `c.res = r`.
@@ -3671,11 +3868,20 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Writes a dynamic-dispatch gap for call `c` in the asker's box (Rule 9.4).
-    fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression<'_>) {
+    fn dispatch_gap(&mut self, frame: &Frame, c: &CallExpression<'_>) -> (String, String) {
         let text = self.ws.files.at(frame.file).source(c.span);
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let site = self.line_of(frame.file, c.span.start);
-        self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
+        let gap = (frame.box_id.clone(), format!("dynamic-dispatch {site} {text}"));
+        self.gaps.insert(gap.clone());
+        gap
+    }
+
+    /// The opaque result of a call the walk could not follow, its gap kept by it (`gap_data`).
+    fn opaque_of_gap(&mut self, frame: &Frame, start: u32, gap: (String, String)) -> D {
+        let d = self.opaque(frame, start);
+        self.gap_data.insert(d, gap);
+        d
     }
 
     /// A method call on an object whose class the walk knows (Rule 1.11): a method, a getter
@@ -3685,6 +3891,10 @@ impl<'a> Run<'_, 'a> {
         let at = Some((frame.file, c.span.start));
         let (obj, name) = member_of(&c.callee)?;
         if let Some((cf, class)) = self.class_of(frame, obj) {
+            if let Some((sk, function)) = self.interface_sink(cf, &class, &name) {
+                let receiver = self.receiver_data(frame, &c.callee);
+                return Some(self.catalog_sink(frame, c, &sk, &function, &receiver));
+            }
             if let Some((f, m)) = self.ws.method(cf, &class, &name) {
                 let args = self.eval_args(frame, &c.arguments);
                 if self.ws.files.at(f).getters.contains(&m) {
@@ -3695,8 +3905,8 @@ impl<'a> Run<'_, 'a> {
                     let made = self.invoke(frame, t, &[]);
                     self.quiet = false;
                     let Some(t) = self.target(made) else {
-                        self.dispatch_gap(frame, c);
-                        return Some(Val::one(self.opaque(frame, c.span.start)));
+                        let gap = self.dispatch_gap(frame, c);
+                        return Some(Val::one(self.opaque_of_gap(frame, c.span.start, gap)));
                     };
                     self.call_at = at;
                     return Some(self.invoke(frame, t, &args));
@@ -3754,12 +3964,11 @@ impl<'a> Run<'_, 'a> {
                 None => unknown = true,
             }
         }
-        if unknown {
-            self.dispatch_gap(frame, c);
-        }
+        let gap = unknown.then(|| self.dispatch_gap(frame, c));
         if !called {
-            return Some(Val::one(self.opaque(frame, c.span.start)));
+            return Some(Val::one(self.opaque_after(frame, c.span.start, gap)));
         }
+        self.keep_gap(&out, gap);
         Some(Val::Data(out))
     }
 
@@ -3788,6 +3997,16 @@ impl<'a> Run<'_, 'a> {
             Some(None) => (None, false),
             None => (self.queue_key(receiver), true),
         };
+        // An add whose options repeat is a schedule: wanted by its site, `file:<queue>:schedule`
+        // in the file that adds it (Rule 6.18).
+        let schedule = sink
+            .repeat_arg
+            .and_then(|i| args.get(i))
+            .filter(|v| self.repeats(v))
+            .and(target.as_ref())
+            .map(|q| format!("{}:{q}:schedule", self.ws.files.at(frame.file).rel));
+        self.repeating_adds += usize::from(schedule.is_some());
+        let schedule = schedule.and_then(|site| self.site_match(&site));
         // A queue named by a store the receiver is: the walk depends on what the store holds now,
         // whether its field was written from a key or from a value (Rule 6.14), and on how the
         // store dispatches, since the sink was found by it and the store was not read through
@@ -3807,7 +4026,7 @@ impl<'a> Run<'_, 'a> {
             let given = self.shown_args(frame, args);
             let line = format!("actor {actor} : receives {function}");
             if !self.actors.contains(&line) {
-                self.actors.push(line);
+                self.actors.push(line.clone());
             }
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &format!("actor:{actor}"), given, BTreeSet::new(), &conds);
@@ -3817,6 +4036,15 @@ impl<'a> Run<'_, 'a> {
             }
             if by_receiver && !receiver.is_empty() {
                 self.receivers.insert(self.exchanges.len() - 1, receiver.iter().copied().collect());
+            }
+            if let (Some(site), Some(x)) = (schedule, self.exchanges.last()) {
+                self.schedules.push(Scheduled {
+                    site,
+                    exchange: x.clone(),
+                    box_id: frame.box_id.clone(),
+                    delivered: delivered.clone(),
+                    actor: line,
+                });
             }
             if !delivered.is_empty() {
                 self.effect(Effect::Deliver(frame.box_id.clone(), delivered));
@@ -3838,6 +4066,49 @@ impl<'a> Run<'_, 'a> {
         Val::one(r)
     }
 
+    /// The sink the catalog names for a method of a value: by the value's type, or by an
+    /// interface its workspace class implements, the class being the seam's adapter
+    /// (`BullMQQueueClient implements QueueClient`, Rule 6.18).
+    fn receiver_sink(&self, receiver: &BTreeSet<D>, method: &str) -> Option<(Sink, String)> {
+        let by_type = receiver.iter().find_map(|d| self.data.at(*d).ty.named.as_ref()).and_then(|(module, ty)| {
+            let function = format!("{ty}.{method}");
+            self.ws.catalog.sink(module, &function).map(|s| (s.clone(), function))
+        });
+        by_type.or_else(|| {
+            let (f, class) = receiver.iter().find_map(|d| self.data.at(*d).class.clone().or_else(|| self.data.at(*d).ty.class.clone()))?;
+            self.interface_sink(f, &class, method)
+        })
+    }
+
+    /// A sink the catalog names on an interface workspace class `class` implements: the first
+    /// in catalog order among them, as finding use cases takes it.
+    fn interface_sink(&self, file: usize, class: &str, method: &str) -> Option<(Sink, String)> {
+        let calls: Vec<(String, String)> =
+            self.ws.implemented(file, class).into_iter().map(|(module, ty)| (module, format!("{ty}.{method}"))).collect();
+        self.ws.catalog.first_sink(&calls).map(|(s, function)| (s.clone(), function.to_owned()))
+    }
+
+    /// A call to a catalog sink: what it delivers, to its actor when it names one (Rule 6.3).
+    fn catalog_sink(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>, sk: &Sink, function: &str, receiver: &BTreeSet<D>) -> Val {
+        self.hit(frame, "sink", &sk.module, &sk.function, c.span.start);
+        let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
+        let args = self.eval_args(frame, &c.arguments);
+        self.sink_target = named;
+        self.sink_call(frame, sk, function, &args, c.span.start, receiver)
+    }
+
+    /// Whether an options value says the job repeats: an object with a `repeat` key, as
+    /// written or as a function returned it (Rule 6.18).
+    fn repeats(&self, v: &Val) -> bool {
+        match v {
+            Val::Group(items, ..) => items.iter().any(|(k, _)| k == "repeat"),
+            // An object a function returned keeps its keys, only those it was written with:
+            // reading `repeat` from one that lacks it is no repeat.
+            Val::Data(ds) => ds.iter().any(|d| self.data.at(*d).fields.iter().any(|(k, _)| k == "repeat")),
+            _ => false,
+        }
+    }
+
     /// The name a value is read by, for naming queues: the last key of a member path, or what
     /// a parameter's value was read by.
     fn path_of(&self, frame: &Frame, e: &Expression<'_>) -> Option<String> {
@@ -3850,9 +4121,10 @@ impl<'a> Run<'_, 'a> {
                 _ => m.property.name.to_string(),
             }),
             Expression::Identifier(id) => self.param_paths.get(&(frame.box_id.clone(), id.name.to_string())).cloned(),
-            // `target: "social-ingestion-engagement-score"`: the name as written.
+            // `target: "social-ingestion-engagement-score"`: the name as written, whole and in kebab case, so
+            // `"billing.digest"` is `billing-digest`, not a member path's last name.
             Expression::StringLiteral(sl) => {
-                sl.value.as_str().filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)).map(str::to_owned)
+                sl.value.as_str().filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)).map(kebab_name)
             }
             _ => None,
         }
@@ -3882,16 +4154,45 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    /// The module and name of a class from an outside package that `new` is given, as the catalog
+    /// names it: `Queue` imported by name, a default or namespace import by its local name, and
+    /// `bull.Queue` through a `*` or default import (Rules 1.15, 6.18).
+    fn outside_class(&self, frame: &Frame, callee: &Expression<'_>) -> Option<(String, String)> {
+        let callee = callee.without_parentheses();
+        if let Expression::StaticMemberExpression(_) = callee {
+            // `new stores.Store()`, `new sdk.Store()`: a member of an import, named as its member calls are.
+            let mut root = callee;
+            while let Expression::StaticMemberExpression(m) = root {
+                root = &m.object;
+            }
+            let Expression::Identifier(id) = root else {
+                return None;
+            };
+            if frame.locals.contains_key(id.name.as_str()) {
+                return None;
+            }
+            return self.boundary_name(frame, callee).filter(|(module, _)| module != "globalThis" && !module.starts_with(['.', '/']));
+        }
+        let Expression::Identifier(id) = callee else {
+            return None;
+        };
+        let local = id.name.as_str();
+        if frame.locals.contains_key(local) {
+            return None;
+        }
+        let imp = self.ws.files.at(frame.file).imports.get(local)?;
+        if imp.file.is_some() || imp.module.starts_with(['.', '/']) {
+            return None;
+        }
+        let name = if imp.name == "default" || imp.name == "*" { local } else { imp.name.as_str() };
+        Some((imp.module.clone(), name.to_owned()))
+    }
+
     /// A queue's name from what it was read by: an enum member's value
     /// (`QueueName.SocialIngestionFilter` is `social-ingestion-filter`), else the last name,
     /// in kebab case.
     fn queue_name(&self, path: &str) -> String {
-        if path.contains('.')
-            && let Some(v) = resolve_const(self.ws, 0, path, 0)
-        {
-            return kebab_name(&v);
-        }
-        kebab_name(path.rsplit('.').next().unwrap_or(path))
+        queue_name(self.ws, path)
     }
 
     /// The data a method call is made on, read without running anything: a local, or a
@@ -3916,6 +4217,10 @@ impl<'a> Run<'_, 'a> {
     /// a trailing `queue`: `fastify.queues.enrichmentHubspotDelivery`, then the field
     /// `#deliveryQueue`, is `enrichment-hubspot-delivery` (design: System view).
     fn queue_key(&self, receiver: &BTreeSet<D>) -> Option<String> {
+        // A client a seam made from a name: `createQueue(QueueName.Digest)` (Rule 6.18).
+        if let Some(p) = receiver.iter().find_map(|d| self.made_by.get(d)) {
+            return Some(self.queue_name(p));
+        }
         // A field written from a value read by name: `this.#deliveryQueue = deliveryQueue`,
         // given `fastify.queues.enrichmentHubspotDelivery`.
         if let Some(p) = receiver.iter().find_map(|d| self.data.at(*d).store.as_ref().and_then(|s| self.field_paths.get(s))) {
@@ -3972,25 +4277,7 @@ impl<'a> Run<'_, 'a> {
     /// argument when that is a name or a string (`app.get("/x", h)`), or the `url` or `path`
     /// of an object argument (`f.route({ url: SUBMIT_ROUTE, handler })`) (Rule 6.10).
     fn call_key(&self, frame: &Frame, c: &CallExpression<'_>) -> Option<String> {
-        let text = |e: &Expression<'_>| -> Option<String> {
-            match e.without_parentheses() {
-                Expression::StringLiteral(sl) => sl.value.as_str().map(str::to_owned),
-                Expression::Identifier(id) => Some(id.name.to_string()),
-                Expression::StaticMemberExpression(m) => {
-                    let sp = m.span;
-                    self.ws.files.at(frame.file).text.get(sp.start as usize..sp.end as usize).map(str::to_owned)
-                }
-                _ => None,
-            }
-        };
-        let first = c.arguments.first()?.as_expression()?;
-        if let Expression::ObjectExpression(o) = first.without_parentheses() {
-            return o.properties.iter().find_map(|p| match p {
-                ObjectPropertyKind::ObjectProperty(p) if matches!(key_name(&p.key).as_deref(), Some("url" | "path")) => text(&p.value),
-                _ => None,
-            });
-        }
-        text(first).filter(|k| !k.is_empty() && !k.contains(char::is_whitespace))
+        call_key_in(self.ws.files.at(frame.file).text, c)
     }
 
     /// Whether `c` could hand a function: some argument is not a literal, nor a name or field
@@ -4092,12 +4379,8 @@ impl<'a> Run<'_, 'a> {
             };
         }
         if let Some((sk, function)) = self.sink(frame, &c.callee) {
-            self.hit(frame, "sink", &sk.module, &sk.function, c.span.start);
             let receiver = self.receiver_data(frame, &c.callee);
-            let named = sk.target_arg.map(|_| self.arg_name(frame, &c.arguments, sk.target_arg));
-            let args = self.eval_args(frame, &c.arguments);
-            self.sink_target = named;
-            return self.sink_call(frame, &sk, &function, &args, c.span.start, &receiver);
+            return self.catalog_sink(frame, c, &sk, &function, &receiver);
         }
         // `prisma.$transaction(async (tx) => …)`: the function runs, given a value of the
         // receiver's type, and the call gives back what it returns (Rule 6.11).
@@ -4163,9 +4446,10 @@ impl<'a> Run<'_, 'a> {
                 return self.invoke(frame, t, &args);
             }
             let site = self.line_of(frame.file, id.span.start);
-            self.gaps.insert((frame.box_id.clone(), format!("unresolved-call {} {site}", id.name)));
+            let gap = (frame.box_id.clone(), format!("unresolved-call {} {site}", id.name));
+            self.gaps.insert(gap.clone());
             // Its result is unknown, not made by anyone (Rule 9.3).
-            return Val::one(self.opaque(frame, c.span.start));
+            return Val::one(self.opaque_of_gap(frame, c.span.start, gap));
         }
         // `(async () => { … })()`: the function runs here, in this box.
         if let callee @ (Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) = c.callee.without_parentheses() {
@@ -4192,8 +4476,9 @@ impl<'a> Run<'_, 'a> {
             let text = self.ws.files.at(frame.file).source(c.span);
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let site = self.line_of(frame.file, c.span.start);
-            self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
-            return Val::one(self.opaque(frame, c.span.start));
+            let gap = (frame.box_id.clone(), format!("dynamic-dispatch {site} {text}"));
+            self.gaps.insert(gap.clone());
+            return Val::one(self.opaque_of_gap(frame, c.span.start, gap));
         }
         // `super(…)`: the superclass's constructor.
         if let Expression::Super(_) = &c.callee {
@@ -4290,25 +4575,30 @@ impl<'a> Run<'_, 'a> {
                 return Val::Unknown;
             }
         }
-        if let Some(m) = method
+        // A method that changes its receiver (`items.push(x)`), unless the receiver's type
+        // names a sink for it: `queue.add(name, job)` on a queue client (Rule 6.18).
+        let typed_receiver = if let Some(m) = method
             && self.ws.catalog.mutates(m.property.name.as_str())
         {
-            let args = self.eval_args(frame, &c.arguments);
-            let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
             if let Some(chain) = self.store_chain(frame, &m.object) {
+                let args = self.eval_args(frame, &c.arguments);
+                let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
                 let d = self.store_datum(&chain);
                 self.store_write(frame, &chain.0, d, written);
                 return Val::Unknown;
             }
             let target = self.eval(frame, &m.object).data();
             // `new Store().set(k, v)`: an entry by the receiver's type comes before the mutator name.
-            if let Some((module, function)) = self.typed_entry(&target, m.property.name.as_str()) {
-                let named = self.typed_sink_target(frame, c, &module, &function);
-                return self.typed_call(frame, c, (&module, &function), target, &args, named);
+            if self.typed_entry(&target, m.property.name.as_str()).is_none() && self.receiver_sink(&target, &m.property.name).is_none() {
+                let args = self.eval_args(frame, &c.arguments);
+                let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
+                self.mutate(frame, target.clone(), &written);
+                return Val::Data(target);
             }
-            self.mutate(frame, target.clone(), &written);
-            return Val::Data(target);
-        }
+            Some(target)
+        } else {
+            None
+        };
         // `p.then(f)`, `p.catch(f)`, `p.finally(f)` pass the promise's value on; only
         // `then` hands it to its callback.
         if let Some(m) = method
@@ -4344,7 +4634,11 @@ impl<'a> Run<'_, 'a> {
             }
             return receiver;
         }
-        let receiver = method.map_or_else(BTreeSet::new, |m| self.eval(frame, &m.object).data());
+        let receiver = match (typed_receiver, method) {
+            (Some(r), _) => r,
+            (None, Some(m)) => self.eval(frame, &m.object).data(),
+            (None, None) => BTreeSet::new(),
+        };
         // A method of a value whose type the catalog knows, whatever expression gave the
         // value: `reply.code(201).send(result)` (Rule 6.12).
         if let Some(m) = method
@@ -4353,6 +4647,14 @@ impl<'a> Run<'_, 'a> {
             let named = self.typed_sink_target(frame, c, &module, &function);
             let args = self.eval_args(frame, &c.arguments);
             return self.typed_call(frame, c, (&module, &function), receiver, &args, named);
+        }
+        // A method of a workspace class that implements an interface the catalog names a
+        // sink on: the catalog's, not the class's code (Rule 6.18), when the named type's own
+        // entries above have nothing for it (`createQueue` returning an `Adapter`).
+        if let Some(m) = method
+            && let Some((sk, function)) = self.receiver_sink(&receiver, &m.property.name)
+        {
+            return self.catalog_sink(frame, c, &sk, &function, &receiver);
         }
         if let Some(m) = method {
             // `canvas.getContext("2d")` is a part of the canvas.
@@ -4387,7 +4689,7 @@ impl<'a> Run<'_, 'a> {
         }
         // Named before the arguments run, which may rebind the receiver's name; so is the
         // argument an entry point registers.
-        let named = self.catalog_name(frame, &c.callee, &receiver);
+        let named = self.call_name(frame, &c.callee, &receiver);
         let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
@@ -4399,6 +4701,23 @@ impl<'a> Run<'_, 'a> {
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));
         let result = self.fresh(frame, c.span.start, deps);
+        // A seam method nothing runs gives what its interface says it returns, typed for the
+        // catalog by its package; made from a name (`createQueue(QueueName.Digest)`), it is
+        // named by it (Rule 6.18).
+        if let Some((module, function)) = self.seam_call(frame, &c.callee, &receiver)
+            && let Some((tf, t)) = self.ws.seam_returns(&module, &function)
+        {
+            let package = self.ws.package_of(tf).unwrap_or(module);
+            let class = self.ws.files.at(tf).classes.contains_key(&t).then(|| (tf, t.clone()));
+            // Named as the package exports it; the class stays where it is declared.
+            let public = self.ws.public_type_name(tf, &t);
+            let x = self.data.at_mut(result);
+            x.ty.named = Some((package, public));
+            x.ty.class = class;
+            if let Some(p) = self.expr_name(frame, c.arguments.first().and_then(|a| a.as_expression())) {
+                self.made_by.insert(result, p);
+            }
+        }
         let callee_name = match &c.callee {
             Expression::Identifier(id) => Some(id.name.to_string()),
             Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
@@ -4630,7 +4949,7 @@ impl<'a> Run<'_, 'a> {
             let entry_len = self.stack.len();
             let outer_cuts = std::mem::take(&mut self.cuts);
             let outer_limited = std::mem::take(&mut self.limited);
-            let handlers = self.handlers.len();
+            let (handlers, repeating) = (self.handlers.len(), self.repeating_adds);
             let (exchanges, journal, entered, read, parts, queues) =
                 (self.exchanges.len(), self.journal.len(), self.entered.len(), self.read_stores.len(), parts_from, self.read_queues.len());
             self.recording += usize::from(key.is_some());
@@ -4661,8 +4980,9 @@ impl<'a> Run<'_, 'a> {
             cuts.retain(|(at, _)| *at < entry_len);
             let limited = self.limited;
             self.limited |= outer_limited;
-            // A walk that handed out handlers runs them once (Rule 6.10): it is not reused.
-            if let Some(key) = key.filter(|_| !limited && self.handlers.len() == handlers) {
+            // A walk that handed out handlers runs them once (Rule 6.10), and a repeating add it met is
+            // a schedule no reuse gives again (Rule 6.18): neither is reused.
+            if let Some(key) = key.filter(|_| !limited && self.handlers.len() == handlers && self.repeating_adds == repeating) {
                 let summary = summary::Summary {
                     args: args.to_vec(),
                     env,
@@ -5346,6 +5666,8 @@ pub struct Model {
     actors: Vec<String>,
     sink_inputs: BTreeSet<D>,
     setup_given: Option<(String, BTreeSet<D>)>,
+    /// A schedule the setup made (Rule 6.18): its calls that lead to the add are kept.
+    scheduled: bool,
     reads: BTreeMap<String, BTreeSet<D>>,
     updates: BTreeMap<(String, D), BTreeSet<D>>,
     store_updates: BTreeMap<(String, D), BTreeSet<D>>,
@@ -5881,8 +6203,13 @@ impl Model {
         // An exchange is on the slice when what it gets back is.
         let carries = |x: &Exchange| keep_all || x.got.iter().any(|d| lin.contains(d) && !self.called.contains(d));
         // A handler's setup (case 0 of a site entry) is kept only for what it computes for
-        // the handler, never for its own effects (Rule 6.10).
-        let setup = |x: &Exchange| self.setup_given.is_some() && x.case == 0;
+        // the handler, never for its own effects (Rule 6.10). A schedule's exchanges with
+        // actors (the Scheduler's start, the add) and the store writes it kept (those feeding the
+        // add, `keep_schedules`) are its work, not setup (Rule 6.18).
+        let write = |x: &Exchange| self.scheduled && x.answerer.starts_with("store:") && !x.given.is_empty();
+        let setup = |x: &Exchange| {
+            self.setup_given.is_some() && x.case == 0 && !x.asker.starts_with("actor:") && !x.answerer.starts_with("actor:") && !write(x)
+        };
         let mut kept: Vec<bool> = self
             .exchanges
             .iter()
@@ -5925,8 +6252,10 @@ impl Model {
             }
             let mut changed = false;
             for (x, k) in self.exchanges.iter().zip(&mut kept) {
-                // Only a call that gets nothing back is kept for its effects alone.
-                if !*k && !setup(x) && (x.got.is_empty() || effects.contains(&x.answerer)) && busy.contains(&x.answerer) {
+                // Only a call that gets nothing back is kept for its effects alone. Of a
+                // schedule's setup, only a call leading to the add is.
+                let open = !setup(x) || (self.scheduled && effects.contains(&x.answerer));
+                if !*k && open && (x.got.is_empty() || effects.contains(&x.answerer)) && busy.contains(&x.answerer) {
                     *k = true;
                     changed = true;
                 }

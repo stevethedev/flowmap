@@ -10,17 +10,19 @@
 //!   Queue use case.
 //! - A stage event handler, `worker.on("filter:completed", handler)`, is a Queue use case
 //!   whose site is the event's name: what runs when that stage's job ends.
+//! - A repeatable job, `queue.add(name, job, { repeat })`, is a Scheduler use case whose site
+//!   is `<queue>:schedule`: the setup that adds it, which the Scheduler starts.
 
 use crate::catalog::{Catalog, EntryPoint};
-use crate::workspace::{FnDef, Workspace};
+use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
     BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression,
     ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem,
-    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program,
-    ReturnStatement, SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration,
-    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, Program, ReturnStatement, SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType,
+    TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -93,12 +95,41 @@ pub fn suggest_with(src: &Path, catalog: &Catalog) -> Result<Vec<Suggestion>, An
     Ok(find(&ws, &programs))
 }
 
+/// A repeatable job is the Scheduler's use case, entered at the innermost function that adds it
+/// (Rule 6.18).
+fn schedules(
+    ws: &Workspace<'_>,
+    (i, f): (usize, &workspace::File<'_>),
+    program: &Program<'_>,
+    found: &mut BTreeMap<(String, u32), (u32, u32, Suggestion)>,
+) {
+    for (start, queue) in Schedules::of(ws, i, program) {
+        if let Some((name, _)) = innermost_fn(f, start) {
+            let entry = format!("{}#{name}", f.rel);
+            let site = format!("{}:{queue}:schedule", f.rel);
+            // Adds to one queue in one function are one use case: the first add's.
+            if found.values().any(|(.., s)| s.entry.entry == entry && s.entry.site.as_deref() == Some(site.as_str())) {
+                continue;
+            }
+            let s = Suggestion {
+                id: slug(&format!("{queue} schedule")),
+                title: format!("{queue} schedule"),
+                entry: Entry { entry, actor: "Scheduler".into(), event: None, site: Some(site) },
+                at: format!("{}:{}", f.rel, line(f.text, start)),
+                package: None,
+            };
+            found.insert((f.rel.clone(), start), (0, start, s));
+        }
+    }
+}
+
 fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
     // By site: the innermost function that registers a route is its entry. Beside each, the
     // order the walk collects it in (`Entries::out`).
     let mut found: BTreeMap<(String, u32), (u32, u32, Suggestion)> = BTreeMap::new();
     let points = &ws.catalog.entry_point;
     for (index, (f, program)) in ws.files.iter().zip(programs).enumerate().filter(|(_, (f, _))| !is_test(&f.rel)) {
+        schedules(ws, (index, f), program, &mut found);
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
         let (top_found, mut deferred) = top_level(ws, index, f, program);
@@ -107,7 +138,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
         }
         // Routes and stage events, held until every registration's deferred handler is known.
         let mut later = Vec::new();
-        let top = made_fns(f, program);
+        let top = made_at_top(ws, index, program);
         for (name, def) in &f.fns {
             let span = def_span(def);
             let size = span.1 - span.0;
@@ -115,12 +146,13 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 FnDef::Func(func) => &*func.params,
                 FnDef::Arrow(a) => &*a.params,
             };
-            let Bound { names: locals, types, .. } = bound_in(def, params);
+            let scopes = Scopes::with_locals(ws, index, def, bound_in(def, params));
+            // The file's top level and its own body, walked once (`made_in`).
+            let mut made = MadeFns { names: scopes.local_fns.clone(), keys: scopes.local_keys.clone(), maybe: scopes.local_maybe.clone() };
+            made.extend(&top);
             let shadowed = params_of(params);
-            let hidden = locals.iter().cloned().chain(shadowed.iter().cloned()).collect();
-            let local_fns = made_in(f, &hidden, def);
-            let made: BTreeSet<String> = top.union(&local_fns).cloned().collect();
             let called = called_in(def);
+            let hidden: BTreeSet<String> = scopes.locals.iter().chain(&shadowed).cloned().collect();
             let held = held_in(f, &hidden, def);
             let mut entries = Entries {
                 ws,
@@ -128,15 +160,12 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 file: f,
                 inside: Some(name.as_str()),
                 made: &made,
+                scopes,
                 called: &called,
                 held: &held,
                 holder: None,
-                locals: &locals,
-                local_fns: &local_fns,
-                types: &types,
                 own: shadowed.len(),
                 shadowed,
-                scoped: Vec::new(),
                 prop: None,
                 out: Vec::new(),
                 deferred: Vec::new(),
@@ -247,7 +276,12 @@ fn is_test(rel: &str) -> bool {
         || rel.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "testing"))
 }
 
-const fn def_span(def: &FnDef<'_>) -> (u32, u32) {
+/// The innermost indexed function of `f` holding `start`, with its name.
+fn innermost_fn<'f, 'a>(f: &'f workspace::File<'a>, start: u32) -> Option<(&'f String, &'f FnDef<'a>)> {
+    f.fns.iter().filter(|(_, d)| def_span(d).0 <= start && start < def_span(d).1).min_by_key(|(_, d)| def_span(d).1 - def_span(d).0)
+}
+
+pub(crate) const fn def_span(def: &FnDef<'_>) -> (u32, u32) {
     match def {
         FnDef::Func(f) => (f.span.start, f.span.end),
         FnDef::Arrow(a) => (a.span.start, a.span.end),
@@ -400,25 +434,1041 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
     }
 }
 
-/// The names a file makes functions under at its top level, by which a registration's handler
-/// is named (Rule 6.15): its indexed functions (a method by its own name), and any
-/// `const x = () => …`, `const x = useCallback(() => …)` or `function x() {}` outside a function's
-/// body. An object's key binds no name the handler could be (`{ run: () => … }`).
-fn made_fns(f: &workspace::File<'_>, program: &Program<'_>) -> BTreeSet<String> {
-    let names = f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect();
-    let none = BTreeSet::new();
-    let mut made = Made { names, imports: &f.imports, hidden: &none };
-    made.visit_program(program);
-    made.names
+/// Repeatable jobs in a file (Rule 6.18): a call to a sink with `repeat_arg` whose options
+/// argument has a `repeat` key, written there or in the object a workspace function returns, on
+/// a client made for a queue's name (`provider.createQueue(QueueName.Digest)`, or a local
+/// `const reports = new Queue("reports")` of the sink's module). Each is where the add starts
+/// and the queue's name.
+pub(crate) struct Schedules<'w, 'a> {
+    ws: &'w Workspace<'a>,
+    file: usize,
+    /// The catalog's sinks in its order: the first that fits a call decides, as the walk's lookup does.
+    sinks: Vec<ScheduleSink<'w>>,
+    /// Locals made for a queue, by name, in the function being read: the queue, and the module
+    /// and class of a client made by `new`.
+    clients: BTreeMap<String, Client>,
+    /// The named functions being read, innermost last: `function later() {}` and
+    /// `const later = () => …`, each by its name and span.
+    named: Vec<(String, (u32, u32))>,
+    /// How many function bodies are being read: a client made at the top level is a store the
+    /// walk changes (`Run::store_chain`), not a sink it calls, so only clients a function makes count.
+    depth: usize,
+    /// The parameters last read, for the function body that follows them, each with its written
+    /// type: they hide a client of their name made around it.
+    params: Vec<(String, Option<String>)>,
+    /// The names the functions being read bind, parameters and locals, innermost last, each with
+    /// its written type when it is a parameter or a block's (`jobs: Jobs`): they hide an import of
+    /// their name (`main(Queue: Other)`), are values a `module = "*"` sink may be called on, and
+    /// type a call entry point's receiver (`registered`).
+    bound: Vec<(String, Option<String>)>,
+    /// The `const` locals of the functions being read whose options repeat as written there
+    /// (`const opts = { repeat }`): `q.add(…, opts)` repeats, as the walk reads the value.
+    repeat_locals: BTreeSet<String>,
+    /// The local functions of the functions being read that return repeating options
+    /// (`function options() { return { repeat } }`): `q.add(…, options())` repeats, as the walk runs
+    /// local helpers. Scoped as `repeat_locals` is.
+    repeat_fns: BTreeSet<String>,
+    /// Whether the declarators being read are a `const` declaration's.
+    in_const: bool,
+    /// How many functions being read the walk does not run in setup: one a DOM element's attribute
+    /// holds, or one handed to a `useCallback` bound to no name. Adds in them are no schedules.
+    deferred: usize,
+    /// Where each `useCallback` call bound to a name starts: `named` holds its function, which
+    /// runs when called by that name.
+    named_callbacks: BTreeSet<u32>,
+    /// Objects bound to no name (`Setup::loose`).
+    loose: BTreeSet<u32>,
+    /// The dotted name of the object literal being read, when a name holds it (`Held`).
+    holder: Option<String>,
+    /// Where the file's indexed functions start (`Setup::indexed`).
+    indexed: BTreeSet<u32>,
+    pub(crate) out: Vec<(u32, String)>,
+    /// Where repeatable adds start whose queue the lookup cannot name: one on a client a function
+    /// was handed (`every(q: Queue)`), which the walk names by its callers (Rule 6.18).
+    unnamed: Vec<u32>,
 }
 
-/// The functions one registering function's own body makes under a name, not a nested
-/// function's (`function helper() { const job = () => … }`). `hidden` are the names it binds,
-/// which hide React's `useCallback` (`is_fn`).
-fn made_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut made = Made { names: BTreeSet::new(), imports: &f.imports, hidden };
+struct ScheduleSink<'w> {
+    module: &'w str,
+    /// The class, `Queue` of `Queue.add`, and the method.
+    class: &'w str,
+    method: &'w str,
+    /// The options argument, whose `repeat` makes an add a schedule.
+    repeat_arg: Option<usize>,
+    /// Whether it names its own actor: the walk keeps a schedule only then (`flow::Run::sink_call`).
+    actor: bool,
+    /// The argument that names the queue, when the sink names one (`target_arg`); else the
+    /// queue is the one its client was made for.
+    target_arg: Option<usize>,
+}
+
+#[derive(Clone)]
+struct Client {
+    /// None for a client made by `new` with no name a queue is read from: a sink naming its
+    /// queue by an argument may still be called on it.
+    queue: Option<String>,
+    /// The module and exported name of the class it was made by with `new`; none for a client a
+    /// call made (`provider.createQueue(…)`), whose type a lookup cannot know.
+    made_by: Option<(String, String)>,
+    /// The workspace class it was made by, by file and name: its interfaces may be the sink's
+    /// class (`MemoryQueueClient implements QueueClient`), as the walk finds them.
+    class: Option<(usize, String)>,
+}
+
+impl<'w, 'a> Schedules<'w, 'a> {
+    /// Reads a function's body with the parameters last read hiding the clients of their names
+    /// around it, which are back afterwards.
+    fn in_params_scope(&mut self, read: impl FnOnce(&mut Self)) {
+        let around = self.clients.clone();
+        let repeat_locals = self.repeat_locals.clone();
+        let repeat_fns = self.repeat_fns.clone();
+        let was = self.bound.len();
+        for p in std::mem::take(&mut self.params) {
+            self.clients.remove(&p.0);
+            self.repeat_locals.remove(&p.0);
+            self.repeat_fns.remove(&p.0);
+            self.bound.push(p);
+        }
+        read(self);
+        self.bound.truncate(was);
+        self.clients = around;
+        self.repeat_locals = repeat_locals;
+        self.repeat_fns = repeat_fns;
+    }
+
+    /// A local assigned again names no client and no repeating options (`visit_simple_assignment_target`).
+    fn reassigned(&mut self, name: &str) {
+        self.clients.remove(name);
+        self.repeat_locals.remove(name);
+        self.repeat_fns.remove(name);
+    }
+
+    /// Notes the functions `stmts` declare that return repeating options (`repeat_fns`): hoisted, so
+    /// before anything in them is read.
+    fn declare_repeat_fns(&mut self, stmts: &[Statement<'_>]) {
+        for st in stmts {
+            if let Statement::FunctionDeclaration(func) = st
+                && let Some(id) = &func.id
+                && returns_repeat(&FnDef::Func(func))
+            {
+                self.repeat_fns.insert(id.name.to_string());
+            }
+        }
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        self.bound.iter().any(|(b, _)| b == name)
+    }
+
+    /// What call `it` hands that the walk does not run in setup, with `named_callbacks` the
+    /// `useCallback` calls bound to a name where the visit is (`named_callback`).
+    fn later_with(&self, it: &CallExpression<'_>, named_callbacks: &BTreeSet<u32>) -> Option<Later> {
+        if self.is_use_callback(&it.callee) && !named_callbacks.contains(&it.span.start) {
+            return Some(Later::Whole);
+        }
+        // A React hook's functions run when React calls them, which the walk does not (it makes
+        // them only), except `useMemo`'s, which runs while rendering, and those `useCallback`,
+        // `memo` and `forwardRef` hand back for the code to call (read above and by `registered`).
+        let hook = workspace::react_hook(&self.ws.files.at(self.file).imports, &|n| self.is_bound(n), &it.callee);
+        if hook.is_some_and(|h| h != "useMemo" && h != "useCallback" && !WRAPPERS.contains(&h.as_str())) {
+            return Some(Later::Fns);
+        }
+        self.registered(it).map(Later::Arg)
+    }
+
+    /// `const save = useCallback(() => …)`: the function runs when `save()` is called, as the
+    /// walk's hook returns it (`hook_name`). The call's start and the function.
+    fn named_callback<'x, 'b>(&self, init: &'x Expression<'b>) -> Option<(u32, &'x Expression<'b>)> {
+        let Expression::CallExpression(c) = init.without_parentheses() else {
+            return None;
+        };
+        if !self.is_use_callback(&c.callee) {
+            return None;
+        }
+        let f = c.arguments.first()?.as_expression()?.without_parentheses();
+        function_start(f).map(|_| (c.span.start, f))
+    }
+
+    /// The argument of a call an entry point names that it registers: the first of its handler
+    /// arguments that is a function made in the call. The call is named as the walk names it
+    /// (`Run::entry_point_handler`), and as upkeep does: `this.jobs` by the field's written type in
+    /// the class around, a bound root by the innermost binding's type (an untyped one hides an outer).
+    fn registered(&self, it: &CallExpression<'_>) -> Option<usize> {
+        let file = self.ws.files.at(self.file);
+        let class = innermost_fn(file, it.span.start).and_then(|(name, _)| name.rsplit_once('.')).map(|(c, _)| c);
+        let type_of = |root: &str| self.bound.iter().rev().find(|(b, _)| b == root).and_then(|(_, t)| t.clone());
+        let (point, _) = entry_point_of(self.ws, file, class, |n| self.is_bound(n), type_of, &it.callee)?;
+        let EntryPoint::Call { handler, .. } = point else {
+            return None;
+        };
+        handler.indexes().iter().copied().find(|&i| handler_arg(&it.arguments, i).and_then(function_start).is_some())
+    }
+
+    /// Whether `callee` is React's `useCallback`, as the walk reads it (`is_use_callback`).
+    fn is_use_callback(&self, callee: &Expression<'_>) -> bool {
+        is_use_callback(&self.ws.files.at(self.file).imports, &|n| self.is_bound(n), callee)
+    }
+
+    pub(crate) fn of(ws: &'w Workspace<'a>, file: usize, program: &Program<'_>) -> Vec<(u32, String)> {
+        Self::read(ws, file, program).0
+    }
+
+    /// `of`, and where the repeatable adds start whose queue the lookup cannot name (`unnamed`).
+    pub(crate) fn read(ws: &'w Workspace<'a>, file: usize, program: &Program<'_>) -> (Vec<(u32, String)>, Vec<u32>) {
+        let sinks: Vec<ScheduleSink<'w>> = ws
+            .catalog
+            .sink
+            .iter()
+            .map(|s| {
+                let (class, method) = s.function.rsplit_once('.').unwrap_or(("", s.function.as_str()));
+                ScheduleSink {
+                    module: &s.module,
+                    class,
+                    method,
+                    repeat_arg: s.repeat_arg,
+                    actor: s.actor.is_some(),
+                    target_arg: s.target_arg,
+                }
+            })
+            .collect();
+        if !sinks.iter().any(|s| s.actor && s.repeat_arg.is_some()) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut v = Self {
+            ws,
+            file,
+            sinks,
+            clients: BTreeMap::new(),
+            named: Vec::new(),
+            depth: 0,
+            params: Vec::new(),
+            bound: Vec::new(),
+            repeat_locals: BTreeSet::new(),
+            repeat_fns: BTreeSet::new(),
+            in_const: false,
+            deferred: 0,
+            named_callbacks: BTreeSet::new(),
+            loose: BTreeSet::new(),
+            holder: None,
+            indexed: ws.files.at(file).fns.values().map(|d| def_span(d).0).collect(),
+            out: Vec::new(),
+            unnamed: Vec::new(),
+        };
+        v.visit_program(program);
+        (v.out, v.unnamed)
+    }
+
+    /// The client `e` makes: for its first argument, a name or an enum member.
+    fn made_for(&self, e: &Expression<'_>) -> Option<Client> {
+        let (args, made_by, class) = match e.without_parentheses() {
+            Expression::AwaitExpression(a) => return self.made_for(&a.argument),
+            // `new X(…)` of a class the file neither imports nor declares is no queue client; a
+            // workspace class the file declares or imports is one by its interfaces.
+            Expression::NewExpression(n) => {
+                let class = match n.callee.without_parentheses() {
+                    Expression::Identifier(id) if !self.is_bound(id.name.as_str()) => self.ws.resolve_class(self.file, id.name.as_str()),
+                    _ => None,
+                };
+                let made_by = self.class_of(&n.callee);
+                if made_by.is_none() && class.is_none() {
+                    return None;
+                }
+                (&n.arguments, made_by, class)
+            }
+            Expression::CallExpression(c) => (&c.arguments, None, None),
+            _ => return None,
+        };
+        let queue = args.first().and_then(|a| a.as_expression()).and_then(|e| self.queue_of(e));
+        // A client a call made is known only by the name it was made for.
+        if queue.is_none() && made_by.is_none() && class.is_none() {
+            return None;
+        }
+        Some(Client { queue, made_by, class })
+    }
+
+    /// The queue an argument names: a string whole, or an enum member read as its value, as the walk
+    /// names them (`flow::kebab_name`, `flow::queue_name`).
+    fn queue_of(&self, e: &Expression<'_>) -> Option<String> {
+        let text = self.ws.files.at(self.file).text;
+        match e.without_parentheses() {
+            Expression::StringLiteral(sl) => sl.value.as_str().filter(|v| !v.is_empty()).map(crate::flow::kebab_name),
+            Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Identifier(_)) => {
+                text.get(m.span.start as usize..m.span.end as usize).map(|p| crate::flow::queue_name(self.ws, p))
+            }
+            _ => None,
+        }
+    }
+
+    /// The module and exported name of an imported class: `Queue` from `bullmq`, or `bull.Queue`.
+    /// A parameter or local of the import's name hides it.
+    fn class_of(&self, callee: &Expression<'_>) -> Option<(String, String)> {
+        let imports = &self.ws.files.at(self.file).imports;
+        match callee.without_parentheses() {
+            Expression::Identifier(id) if self.is_bound(id.name.as_str()) => None,
+            // A whole module's import is named by its local name, as the walk names it (`Run::outside_class`).
+            Expression::Identifier(id) => imports.get(id.name.as_str()).map(|i| {
+                let name = if i.name == "default" || i.name == "*" { id.name.to_string() } else { i.name.clone() };
+                (i.module.clone(), name)
+            }),
+            Expression::StaticMemberExpression(m) => match &m.object {
+                Expression::Identifier(o) if self.is_bound(o.name.as_str()) => None,
+                Expression::Identifier(o) => imports
+                    .get(o.name.as_str())
+                    .filter(|i| i.name == "*" || i.name == "default")
+                    .map(|i| (i.module.clone(), m.property.name.to_string())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether a client may be the receiver of `s`: made by the sink's class of its module, or by
+    /// a workspace class that implements it, or by a call, whose type a lookup cannot know.
+    fn client_fits(&self, c: &Client, s: &ScheduleSink<'_>) -> bool {
+        if c.made_by.is_none() && c.class.is_none() {
+            return true;
+        }
+        c.made_by.as_ref().is_some_and(|(module, class)| crate::catalog::module_is(s.module, module) && names(s.class, class))
+            || c.class.as_ref().is_some_and(|(cf, cls)| {
+                self.ws.implemented(*cf, cls).iter().any(|(m, t)| names(s.class, t) && crate::catalog::module_is(s.module, m))
+            })
+    }
+
+    /// Whether an add at `start` runs when the indexed function holding it runs: each named
+    /// function between them is called by name in it. An inline callback runs where it is
+    /// handed (Rule 1.17).
+    fn runs(&self, start: u32) -> bool {
+        let f = self.ws.files.at(self.file);
+        let Some((_, def)) = innermost_fn(f, start) else {
+            return true;
+        };
+        let (a, b) = def_span(def);
+        let inner: Vec<&str> =
+            self.named.iter().filter(|(_, span)| a <= span.0 && span.1 <= b && *span != (a, b)).map(|(n, _)| n.as_str()).collect();
+        if inner.is_empty() {
+            return true;
+        }
+        let mut callees = Callees {
+            rules: self,
+            calls: BTreeMap::new(),
+            named: Vec::new(),
+            deferred: 0,
+            named_callbacks: BTreeSet::new(),
+            loose: BTreeSet::new(),
+            holder: None,
+        };
+        match def {
+            FnDef::Func(func) => {
+                if let Some(body) = &func.body {
+                    callees.visit_function_body(body);
+                }
+            }
+            FnDef::Arrow(arrow) => callees.visit_arrow_function_expression(arrow),
+        }
+        let reached = callees.reached();
+        inner.iter().all(|n| reached.contains(*n))
+    }
+
+    /// Reads with `named`, when there is one, as the innermost named function.
+    fn within(&mut self, named: Option<(String, (u32, u32))>, read: impl FnOnce(&mut Self)) {
+        let pushed = named.is_some();
+        self.named.extend(named);
+        read(self);
+        if pushed {
+            self.named.pop();
+        }
+    }
+
+    /// `context.dispatch("digest", job, { repeat })` on a value the function was handed or
+    /// binds, `receiver`: a sink the catalog names by its method alone names its queue by an
+    /// argument, as the walk finds it when no sink fits a client (`flow::Run::sink`, Rule 6.14).
+    fn on_handed(&self, receiver: &Expression<'_>, it: &CallExpression<'_>, method: &str) -> Option<String> {
+        let mut root = receiver;
+        while let Expression::StaticMemberExpression(inner) = root {
+            root = &inner.object;
+        }
+        let Expression::Identifier(id) = root.without_parentheses() else {
+            return None;
+        };
+        if !self.is_bound(id.name.as_str()) {
+            return None;
+        }
+        let s = self.sinks.iter().find(|s| s.module == "*" && s.class.is_empty() && names(s.method, method))?;
+        s.target_arg.and_then(|_| self.scheduled(s, it, None))
+    }
+
+    /// The queue a call scheduled by sink `s` adds to, when its options repeat and the sink has an
+    /// actor: the one the sink names by an argument, else `made_for`, the client's.
+    fn scheduled(&self, s: &ScheduleSink<'_>, it: &CallExpression<'_>, made_for: Option<&String>) -> Option<String> {
+        let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
+        if !s.actor || !s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e)) {
+            return None;
+        }
+        s.target_arg.map_or_else(|| made_for.cloned(), |t| arg(t).and_then(|e| self.queue_of(e)))
+    }
+
+    /// Whether `it` is an add some sink of `method` with an actor would schedule, its options repeating,
+    /// whatever its client: what `unnamed` holds when the queue is not known.
+    fn repeatable(&self, it: &CallExpression<'_>, method: &str) -> bool {
+        let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
+        self.sinks.iter().any(|s| names(s.method, method) && s.actor && s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e)))
+    }
+
+    /// Whether options repeat: `{ repeat: … }`, a `const` local holding one (`repeat_locals`), or
+    /// a call to a workspace function whose returned object has a `repeat` key of its own, awaited or not.
+    fn repeats(&self, options: &Expression<'_>) -> bool {
+        match options.without_parentheses() {
+            Expression::ObjectExpression(o) => has_repeat(o),
+            Expression::Identifier(id) => self.repeat_locals.contains(id.name.as_str()),
+            // `await options()`, as the walk reads it: what is awaited.
+            Expression::AwaitExpression(a) => self.repeats(&a.argument),
+            Expression::CallExpression(call) => {
+                let Expression::Identifier(id) = call.callee.without_parentheses() else {
+                    return false;
+                };
+                // A parameter or local of the helper's name hides it: the walk calls that, a local
+                // function returning repeating options too (`repeat_fns`).
+                if self.is_bound(id.name.as_str()) {
+                    return self.repeat_fns.contains(id.name.as_str());
+                }
+                self.ws
+                    .resolve(self.file, id.name.as_str())
+                    .and_then(|(file, name)| self.ws.files.at(file).fns.get(&name))
+                    .is_some_and(returns_repeat)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether a sink's class or method names `name`, `*` any, as the catalog matches them (`Catalog::sink`).
+fn names(pattern: &str, name: &str) -> bool {
+    pattern == "*" || pattern == name
+}
+
+/// Whether an object has a `repeat` key of its own.
+fn has_repeat(o: &ObjectExpression<'_>) -> bool {
+    o.properties
+        .iter()
+        .any(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if crate::flow::key_text(&p.key).as_deref() == Some("repeat")))
+}
+
+/// Whether a function returns an object with a `repeat` key of its own.
+fn returns_repeat(def: &FnDef<'_>) -> bool {
+    match def {
+        FnDef::Func(func) => func.body.as_ref().is_some_and(|b| body_returns_repeat(b)),
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => body_returns_repeat(b),
+            other => {
+                matches!(other.as_expression().map(Expression::without_parentheses), Some(Expression::ObjectExpression(o)) if has_repeat(o))
+            }
+        },
+    }
+}
+
+/// Whether a function body returns an object with a `repeat` key of its own; functions made in
+/// it return their own.
+fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
+    struct Returns {
+        found: bool,
+        entered: bool,
+    }
+    impl<'a> Visit<'a> for Returns {
+        fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+            self.found |=
+                matches!(it.argument.as_ref().map(Expression::without_parentheses), Some(Expression::ObjectExpression(o)) if has_repeat(o));
+        }
+        // Only the body asked about: a function made in it returns its own.
+        fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+            if !self.entered {
+                self.entered = true;
+                walk::walk_function_body(self, it);
+            }
+        }
+    }
+    let mut r = Returns { found: false, entered: false };
+    r.visit_function_body(body);
+    r.found
+}
+
+/// The names a function calls by name, `later()`, by the named function made in it that makes
+/// each call (none for its own body; an inline callback's calls are its holder's, Rule 1.17).
+/// Calls in what the walk does not run in setup are not made (`Setup`, by `rules`).
+struct Callees<'s, 'w, 'a> {
+    rules: &'s Schedules<'w, 'a>,
+    calls: BTreeMap<Option<String>, BTreeSet<String>>,
+    /// The named functions being read, innermost last: `const save = useCallback(fn)` too.
+    named: Vec<String>,
+    /// How many functions being read the walk does not run in setup.
+    deferred: usize,
+    /// Where each `useCallback` call bound to a name starts.
+    named_callbacks: BTreeSet<u32>,
+    /// Objects bound to no name (`Setup::loose`).
+    loose: BTreeSet<u32>,
+    /// The dotted name of the object literal being read, when a name holds it (`Held`).
+    holder: Option<String>,
+}
+
+impl Callees<'_, '_, '_> {
+    /// The names called when the function runs: its own calls, and those of each named function
+    /// they reach.
+    fn reached(&self) -> BTreeSet<String> {
+        let mut reached = BTreeSet::new();
+        let mut next: Vec<&String> = self.calls.get(&None).into_iter().flatten().collect();
+        while let Some(n) = next.pop() {
+            if reached.insert(n.clone()) {
+                next.extend(self.calls.get(&Some(n.clone())).into_iter().flatten());
+            }
+        }
+        reached
+    }
+
+    fn within(&mut self, named: Option<String>, read: impl FnOnce(&mut Self)) {
+        let pushed = named.is_some();
+        self.named.extend(named);
+        read(self);
+        if pushed {
+            self.named.pop();
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Callees<'_, '_, '_> {
+    // What the setup only makes (returns, an arrow's body, a loose object's property) makes no call in it.
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        self.made_there(it.argument.as_ref(), |v| walk::walk_return_statement(v, it));
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.made_there(it.get_expression(), |v| walk::walk_arrow_function_expression(v, it));
+    }
+
+    fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
+        self.visit_setup_object(it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if self.deferred == 0
+            && let Some(callee) = dotted(&it.callee)
+        {
+            self.calls.entry(self.named.last().cloned()).or_default().insert(callee);
+        }
+        self.visit_setup_call(it);
+    }
+
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        self.visit_setup_jsx(it);
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        let named = match it {
+            Statement::FunctionDeclaration(func) => func.id.as_ref().map(|id| id.name.to_string()),
+            _ => None,
+        };
+        self.within(named, |v| walk::walk_statement(v, it));
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+            (BindingPattern::BindingIdentifier(id), Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))) => {
+                Some(id.name.to_string())
+            }
+            (BindingPattern::BindingIdentifier(id), Some(init)) => self.rules.named_callback(init).map(|(call, _)| {
+                self.named_callbacks.insert(call);
+                id.name.to_string()
+            }),
+            _ => None,
+        };
+        let was = std::mem::replace(&mut self.holder, Held::declared(it));
+        self.within(named, |v| walk::walk_variable_declarator(v, it));
+        self.holder = was;
+    }
+
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let held = Held::of(self.holder.as_deref(), it);
+        let was = std::mem::replace(&mut self.holder, held.holder);
+        self.within(held.name, |v| walk::walk_object_property(v, it));
+        self.holder = was;
+    }
+}
+
+impl Setup<'_> for Callees<'_, '_, '_> {
+    fn later(&self, it: &CallExpression<'_>) -> Option<Later> {
+        self.rules.later_with(it, &self.named_callbacks)
+    }
+
+    fn deferred(&mut self) -> &mut usize {
+        &mut self.deferred
+    }
+
+    fn indexed(&self) -> &BTreeSet<u32> {
+        &self.rules.indexed
+    }
+
+    fn loose(&mut self) -> &mut BTreeSet<u32> {
+        &mut self.loose
+    }
+}
+
+impl<'a> Visit<'a> for Schedules<'_, 'a> {
+    // An add in what the setup only makes (returns, an arrow's body, a loose object's property) is no schedule.
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        self.made_there(it.argument.as_ref(), |v| walk::walk_return_statement(v, it));
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.made_there(it.get_expression(), |v| walk::walk_arrow_function_expression(v, it));
+    }
+
+    fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
+        self.visit_setup_object(it);
+    }
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        let was = std::mem::replace(&mut self.in_const, it.kind == VariableDeclarationKind::Const);
+        walk::walk_variable_declaration(self, it);
+        self.in_const = was;
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(id) = &it.id
+            && self.depth > 0
+            && let Some(c) = it.init.as_ref().and_then(|e| self.made_for(e))
+        {
+            self.clients.insert(id.name.to_string(), c);
+        }
+        // A local is bound until its function's body is read (`in_params_scope`); one of a name
+        // hides options of that name around it unless it is a `const` whose own options repeat.
+        if self.depth > 0 {
+            for id in it.id.get_binding_identifiers() {
+                self.repeat_locals.remove(id.name.as_str());
+                self.repeat_fns.remove(id.name.as_str());
+            }
+            if let BindingPattern::BindingIdentifier(id) = &it.id
+                && self.in_const
+                && it.init.as_ref().is_some_and(|e| self.repeats(e))
+            {
+                self.repeat_locals.insert(id.name.to_string());
+            }
+            // `const options = () => ({ repeat })`.
+            let helper = match it.init.as_ref().map(Expression::without_parentheses) {
+                Some(Expression::ArrowFunctionExpression(a)) => Some(FnDef::Arrow(a)),
+                Some(Expression::FunctionExpression(func)) => Some(FnDef::Func(func)),
+                _ => None,
+            };
+            if let BindingPattern::BindingIdentifier(id) = &it.id
+                && self.in_const
+                && helper.is_some_and(|d| returns_repeat(&d))
+            {
+                self.repeat_fns.insert(id.name.to_string());
+            }
+            let ty = match &it.id {
+                BindingPattern::BindingIdentifier(_) => workspace::type_name(it.type_annotation.as_deref()),
+                _ => None,
+            };
+            self.bound.extend(it.id.get_binding_identifiers().iter().map(|id| (id.name.to_string(), ty.clone())));
+        }
+        let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+            (BindingPattern::BindingIdentifier(id), Some(e)) if function_start(e).is_some() => {
+                Some((id.name.to_string(), (e.span().start, e.span().end)))
+            }
+            (BindingPattern::BindingIdentifier(id), Some(init)) => self.named_callback(init).map(|(call, e)| {
+                self.named_callbacks.insert(call);
+                (id.name.to_string(), (e.span().start, e.span().end))
+            }),
+            _ => None,
+        };
+        let was = std::mem::replace(&mut self.holder, Held::declared(it));
+        self.within(named, |v| walk::walk_variable_declarator(v, it));
+        self.holder = was;
+    }
+
+    // A function an object bound to a name holds runs when called through that name (`jobs.run()`).
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let held = Held::of(self.holder.as_deref(), it);
+        let was = std::mem::replace(&mut self.holder, held.holder);
+        let span = (it.value.span().start, it.value.span().end);
+        self.within(held.name.map(|n| (n, span)), |v| walk::walk_object_property(v, it));
+        self.holder = was;
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        let named = match it {
+            Statement::FunctionDeclaration(func) => func.id.as_ref().map(|id| (id.name.to_string(), (func.span.start, func.span.end))),
+            _ => None,
+        };
+        self.within(named, |v| walk::walk_statement(v, it));
+    }
+
+    /// The clients a function makes are its own, and its parameters hide those around it of
+    /// their names: the ones around it are back once it is read. So do the names its body
+    /// declares, hoisted ones before they are written (`function options() {}`).
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        self.in_params_scope(|v| {
+            for n in bound_body(it).names {
+                v.repeat_locals.remove(&n);
+                v.repeat_fns.remove(&n);
+                v.bound.push((n, None));
+            }
+            v.declare_repeat_fns(&it.statements);
+            v.depth += 1;
+            walk::walk_function_body(v, it);
+            v.depth -= 1;
+        });
+    }
+
+    // A block's own declarations hide too, until it ends: the options and clients of their names
+    // around it are back then. Only those names: an assignment in the block holds after it.
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        let was = self.bound.len();
+        let declared = lexical(&|_| false, &it.body);
+        let around: Vec<(String, bool, bool, Option<Client>)> = declared
+            .iter()
+            .map(|(n, ..)| (n.clone(), self.repeat_locals.contains(n), self.repeat_fns.contains(n), self.clients.get(n).cloned()))
+            .collect();
+        self.bound.extend(declared.into_iter().map(|(name, ty, _)| (name, ty)));
+        for (n, ..) in &around {
+            self.repeat_fns.remove(n);
+        }
+        if self.depth > 0 {
+            self.declare_repeat_fns(&it.body);
+        }
+        walk::walk_block_statement(self, it);
+        self.bound.truncate(was);
+        for (n, repeats, repeat_fn, client) in around {
+            held_if(&mut self.repeat_locals, &n, repeats);
+            held_if(&mut self.repeat_fns, &n, repeat_fn);
+            match client {
+                Some(c) => self.clients.insert(n, c),
+                None => self.clients.remove(&n),
+            };
+        }
+    }
+
+    // A local assigned again may hold either value, as the lookup does not follow control flow
+    // (`if (x) q = new Queue(…)`, `[q] = …`): it names no client and no repeating options after.
+    fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+            self.reassigned(&id.name);
+        }
+        walk::walk_simple_assignment_target(self, it);
+    }
+
+    // `({ q } = …)`.
+    fn visit_assignment_target_property_identifier(&mut self, it: &AssignmentTargetPropertyIdentifier<'a>) {
+        self.reassigned(&it.binding.name);
+        walk::walk_assignment_target_property_identifier(self, it);
+    }
+
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        self.visit_setup_jsx(it);
+    }
+
+    // An arrow's expression body is its body too: `(q: Other) => q.add(…)`.
+    fn visit_arrow_function_body(&mut self, it: &ArrowFunctionBody<'a>) {
+        if matches!(it, ArrowFunctionBody::FunctionBody(_)) {
+            walk::walk_arrow_function_body(self, it);
+        } else {
+            self.in_params_scope(|v| walk::walk_arrow_function_body(v, it));
+        }
+    }
+
+    fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
+        walk::walk_formal_parameters(self, it);
+        let types = param_types(it);
+        self.params = params_of(it).into_iter().map(|n| (n.clone(), types.get(&n).cloned())).collect();
+    }
+
+    // A type names parameters too, as in a return type read after the function's own: they hide
+    // nothing, and leave the function's for its body.
+    fn visit_ts_type_annotation(&mut self, it: &oxc_ast::ast::TSTypeAnnotation<'a>) {
+        let params = std::mem::take(&mut self.params);
+        walk::walk_ts_type_annotation(self, it);
+        self.params = params;
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(m) = &it.callee
+            && self.sinks.iter().any(|s| names(s.method, m.property.name.as_str()))
+        {
+            let client = match m.object.without_parentheses() {
+                Expression::Identifier(id) => self.clients.get(id.name.as_str()).cloned(),
+                o => self.made_for(o),
+            };
+            let method = m.property.name.as_str();
+            let fits = |c: &Client, s: &ScheduleSink<'_>| names(s.method, method) && self.client_fits(c, s);
+            // The first sink fitting a client of a known type decides. A client a call made fits
+            // every sink of the method, and the walk finds one by a type the lookup does not know:
+            // the first that schedules the add, else one named by the method alone (`on_handed`).
+            let queue = match &client {
+                Some(c) if c.made_by.is_some() || c.class.is_some() => {
+                    self.sinks.iter().find(|s| fits(c, s)).and_then(|s| self.scheduled(s, it, c.queue.as_ref()))
+                }
+                Some(c) => self
+                    .sinks
+                    .iter()
+                    .filter(|s| fits(c, s))
+                    .find_map(|s| self.scheduled(s, it, c.queue.as_ref()))
+                    .or_else(|| self.on_handed(&m.object, it, method)),
+                None => self.on_handed(&m.object, it, method),
+            };
+            if self.deferred == 0 && self.runs(it.span.start) {
+                match queue {
+                    Some(q) => self.out.push((it.span.start, q)),
+                    None if self.repeatable(it, method) => self.unnamed.push(it.span.start),
+                    None => {}
+                }
+            }
+        }
+        self.visit_setup_call(it);
+    }
+}
+
+impl<'a> Setup<'a> for Schedules<'_, 'a> {
+    fn later(&self, it: &CallExpression<'_>) -> Option<Later> {
+        self.later_with(it, &self.named_callbacks)
+    }
+
+    fn deferred(&mut self) -> &mut usize {
+        &mut self.deferred
+    }
+
+    fn indexed(&self) -> &BTreeSet<u32> {
+        &self.indexed
+    }
+
+    fn loose(&mut self) -> &mut BTreeSet<u32> {
+        &mut self.loose
+    }
+}
+
+/// What a call hands that the walk does not run in setup.
+#[derive(Clone, Copy)]
+enum Later {
+    /// `useCallback(() => …)` bound to no name: the walk never calls its function in setup.
+    Whole,
+    /// The argument a call entry point registers (`Schedules::registered`): it runs later, as its
+    /// own use case (Rule 6.15, as `flow::Run::note_unknown` finds it).
+    Arg(usize),
+    /// The functions made in a React hook's arguments (`useEffect(() => …)`): React runs them,
+    /// the walk does not. Its other arguments are read (`useEffect(makeEffect(q), [])`).
+    Fns,
+}
+
+/// An object property read under the dotted name of the object holding it, when a name holds it
+/// (`const jobs = { run: () => … }`): its function runs only when called by `jobs.run`, as
+/// discovery reads it (`Entries::visit_object_property`), and an object it holds is held by that name.
+struct Held {
+    /// The name its function runs by.
+    name: Option<String>,
+    /// The holder to read its value under.
+    holder: Option<String>,
+}
+
+impl Held {
+    fn of(holder: Option<&str>, it: &ObjectProperty<'_>) -> Self {
+        let path = holder.zip(crate::flow::key_text(&it.key)).map(|(h, k)| format!("{h}.{k}"));
+        let value = it.value.without_parentheses();
+        if function_start(value).is_some() {
+            Self { name: path, holder: None }
+        } else {
+            Self { name: None, holder: path.filter(|_| matches!(value, Expression::ObjectExpression(_))) }
+        }
+    }
+
+    /// The name a declarator binds an object literal to.
+    fn declared(it: &VariableDeclarator<'_>) -> Option<String> {
+        match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+            (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(_))) => Some(id.name.to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// A callee's dotted name (`later`, `jobs.run`), as `called_in` reads it.
+fn dotted(callee: &Expression<'_>) -> Option<String> {
+    callee_path(callee).map(|(root, rest)| std::iter::once(root).chain(rest).collect::<Vec<_>>().join("."))
+}
+
+/// The rules a visit of a function's setup defers by, as the walk runs it: what a call hands
+/// that runs later (`Later`), and a function a DOM element's attribute holds. `Schedules` reads
+/// adds by them, and `Callees` the named functions an add's holder calls, so both skip alike.
+trait Setup<'a>: Visit<'a> + Sized {
+    fn later(&self, it: &CallExpression<'_>) -> Option<Later>;
+
+    /// How many functions being read the walk does not run in setup.
+    fn deferred(&mut self) -> &mut usize;
+
+    /// Where the file's indexed functions start: one of them is an entry of its own, not only made.
+    fn indexed(&self) -> &BTreeSet<u32>;
+
+    /// Where the objects start that are made where the visit is and bound to no name: returned,
+    /// an arrow's body or a call's argument (`register({ run: () => … })`). Nothing can call a
+    /// function of theirs through a name later in setup (`jobs.run()`), so the walk does not.
+    fn loose(&mut self) -> &mut BTreeSet<u32>;
+
+    /// Whether `e` is a function made inline that is not itself an indexed function: returned,
+    /// an arrow's body or a loose object's property, it is only made, and the walk of the function
+    /// holding it does not run it.
+    fn only_made(&self, e: &Expression<'_>) -> bool {
+        function_start(e).is_some_and(|start| !self.indexed().contains(&start))
+    }
+
+    /// Reads `read`, where `made` is returned or an arrow's body: as a function the walk does not
+    /// run in setup when it is one only made, and with it `loose` when it is an object.
+    fn made_there(&mut self, made: Option<&Expression<'_>>, read: impl FnOnce(&mut Self)) {
+        self.note_loose(made);
+        if made.is_some_and(|e| self.only_made(e)) {
+            self.deferring(read);
+        } else {
+            read(self);
+        }
+    }
+
+    /// Marks `e` `loose` when it is an object.
+    fn note_loose(&mut self, e: Option<&Expression<'_>>) {
+        if let Some(Expression::ObjectExpression(o)) = e.map(Expression::without_parentheses) {
+            self.loose().insert(o.span.start);
+        }
+    }
+
+    /// An object: a loose one's functions are only made.
+    fn visit_setup_object(&mut self, it: &ObjectExpression<'a>) {
+        if !self.loose().remove(&it.span.start) {
+            return walk::walk_object_expression(self, it);
+        }
+        for p in &it.properties {
+            match p {
+                ObjectPropertyKind::ObjectProperty(prop) if self.only_made(&prop.value) => {
+                    self.deferring(|v| v.visit_object_property(prop));
+                }
+                _ => self.visit_object_property_kind(p),
+            }
+        }
+    }
+
+    /// Reads with one more function around that the walk does not run in setup.
+    fn deferring(&mut self, read: impl FnOnce(&mut Self)) {
+        *self.deferred() += 1;
+        read(self);
+        *self.deferred() -= 1;
+    }
+
+    fn visit_setup_call(&mut self, it: &CallExpression<'a>) {
+        for arg in &it.arguments {
+            self.note_loose(arg.as_expression());
+        }
+        let later = match self.later(it) {
+            None => return walk::walk_call_expression(self, it),
+            Some(Later::Whole) => return self.deferring(|v| walk::walk_call_expression(v, it)),
+            Some(later) => later,
+        };
+        self.visit_expression(&it.callee);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for (i, arg) in it.arguments.iter().enumerate() {
+            let deferred = match later {
+                Later::Arg(registered) => i == registered,
+                Later::Fns | Later::Whole => arg.as_expression().and_then(function_start).is_some(),
+            };
+            if deferred {
+                self.deferring(|v| v.visit_argument(arg));
+            } else {
+                self.visit_argument(arg);
+            }
+        }
+    }
+
+    // A function a DOM element's attribute holds is not run in setup: an event prop's, or an
+    // entry prop's a catalog names (`action`), runs on its own, and any other is data to the walk
+    // (`flow::Run::eval_jsx` calls only a component).
+    fn visit_setup_jsx(&mut self, it: &JSXOpeningElement<'a>) {
+        if !matches!(it.name, JSXElementName::Identifier(_)) {
+            return walk::walk_jsx_opening_element(self, it);
+        }
+        self.visit_jsx_element_name(&it.name);
+        if let Some(t) = &it.type_arguments {
+            self.visit_ts_type_parameter_instantiation(t);
+        }
+        for item in &it.attributes {
+            let deferred = matches!(item, JSXAttributeItem::Attribute(attr)
+                if matches!(&attr.value, Some(JSXAttributeValue::ExpressionContainer(c))
+                    if c.expression.as_expression().and_then(function_start).is_some()));
+            if deferred {
+                self.deferring(|v| v.visit_jsx_attribute_item(item));
+            } else {
+                self.visit_jsx_attribute_item(item);
+            }
+        }
+    }
+}
+
+/// The names a file makes functions under, by which a DOM event's handler is named (Rule 6.15):
+/// its indexed functions (a method by its own name), and any `const x = () => …`,
+/// `const x = useCallback(() => …)` (by the name the file imports React's hook under),
+/// `function x() {}` in it, and `const { x } = make()` of a workspace function. An object's key
+/// binds no name a bare handler could be (`{ run: () => … }`), but names the last of a member
+/// path (`handlers.run`): `MadeFns::keys`.
+pub(crate) fn made_fns(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> MadeFns {
+    let none = BTreeSet::new();
+    let mut made =
+        Made { ws, file, out: MadeFns { names: indexed(ws.files.at(file)), ..MadeFns::default() }, deep: true, hidden: &none, reads: true };
+    made.visit_program(program);
+    made.out
+}
+
+/// The names made at a file's top level, not inside a function: its indexed functions too, and the
+/// workspace functions it imports, which the walk runs as its own (as `check::Names::hands_fn` reads them).
+pub(crate) fn made_at_top(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> MadeFns {
+    let none = BTreeSet::new();
+    let mut made = Made {
+        ws,
+        file,
+        out: MadeFns { names: indexed(ws.files.at(file)), ..MadeFns::default() },
+        deep: false,
+        hidden: &none,
+        reads: true,
+    };
+    made.visit_program(program);
+    let imported =
+        ws.files.at(file).imports.keys().filter(|n| ws.resolve(file, n).is_some_and(|(f, name)| ws.files.at(f).fns.contains_key(&name)));
+    made.out.names.extend(imported.cloned());
+    made.out
+}
+
+/// The names a DOM event's handler may have in the component `def`: made in its own body or at the top level.
+pub(crate) fn made_near(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, top: &MadeFns) -> MadeFns {
+    let mut made = made_in(ws, file, def, &bound_in(def, def_params(def)).names);
+    made.extend(top);
+    made
+}
+
+fn def_params<'d>(def: &FnDef<'d>) -> &'d FormalParameters<'d> {
+    match def {
+        FnDef::Func(func) => &func.params,
+        FnDef::Arrow(a) => &a.params,
+    }
+}
+
+/// The functions one function's own body makes under a name, not a nested function's
+/// (`function helper() { const job = () => … }`). `locals` (`bound_in`) and its parameters are
+/// the names it binds, which hide React's `useCallback` (`is_fn`).
+fn made_in(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: &BTreeSet<String>) -> MadeFns {
+    made_in_reading(ws, file, def, locals, true)
+}
+
+/// As `made_in`; with `reads`, what a name bound from a workspace call is reads the callee's returns
+/// (`returned`), else it is `maybe`: a callee's own calls are not read again.
+fn made_in_reading(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: &BTreeSet<String>, reads: bool) -> MadeFns {
+    let hidden: BTreeSet<String> = locals.iter().cloned().chain(params_of(def_params(def))).collect();
+    let mut made = Made { ws, file, out: MadeFns::default(), deep: false, hidden: &hidden, reads };
     walk_own_body(&mut made, def);
-    made.names
+    made.out
+}
+
+fn indexed(f: &workspace::File<'_>) -> BTreeSet<String> {
+    f.fns.keys().map(|k| k.rsplit('.').next().unwrap_or(k).to_owned()).collect()
 }
 
 /// The dotted paths of the functions object literals hold that one registering function's own body
@@ -523,6 +1573,16 @@ fn bound_in(def: &FnDef<'_>, params: &FormalParameters<'_>) -> Bound {
         bound.types.entry(name).or_insert(t);
     }
     bound
+}
+
+/// The names a function expression or an arrow binds in its own body, which hide the file's
+/// inside it (`Entries::visit_expression`); nothing for any other expression.
+pub(crate) fn bound_by(e: &Expression<'_>) -> BTreeSet<String> {
+    match e {
+        Expression::ArrowFunctionExpression(a) => bound_arrow(a).names,
+        Expression::FunctionExpression(func) => func.body.as_deref().map(bound_body).unwrap_or_default().names,
+        _ => BTreeSet::new(),
+    }
 }
 
 fn bound_body(body: &FunctionBody<'_>) -> Bound {
@@ -646,7 +1706,7 @@ impl<'a> Visit<'a> for Bound {
 }
 
 /// The written types of a function's parameters (`jobs: Jobs`).
-fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
+pub(crate) fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
     params
         .items
         .iter()
@@ -659,7 +1719,139 @@ fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
 
 /// A name a block binds, its written type when there is one (`const jobs: Jobs`), and whether
 /// it is made a function there (`is_fn`).
-type Scoped = (String, Option<String>, bool);
+pub(crate) type Scoped = (String, Option<String>, bool);
+
+/// What a registering function binds where a visit is, which hides what the file makes under
+/// those names: discovery (`Entries`) and upkeep (`check`) read a handler's name by it alike.
+#[derive(Default)]
+pub(crate) struct Scopes {
+    /// The names its body binds (`bound_in`).
+    locals: BTreeSet<String>,
+    /// The functions its own body makes under a name (`made_in`), not a nested function's.
+    local_fns: BTreeSet<String>,
+    /// The object keys its own body makes functions under (`MadeFns::keys`), for member paths.
+    local_keys: BTreeSet<String>,
+    /// The names it binds from a workspace call that may return a function (`MadeFns::maybe`).
+    local_maybe: BTreeSet<String>,
+    /// The names the blocks around bind, with their written types and whether each is made a
+    /// function: like `locals`, in that block only (`{ const cron = … }`). Each keeps how many
+    /// parameters were around where its block began: a parameter of the same name past those is
+    /// deeper, and hides it.
+    scoped: Vec<(String, Option<String>, bool, usize)>,
+    /// The written types of its parameters and of what its body declares with one (`bound_in`).
+    types: BTreeMap<String, String>,
+}
+
+impl Scopes {
+    /// What function `def` of `file` binds in its body, before any block.
+    pub(crate) fn of(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>) -> Self {
+        Self::with_locals(ws, file, def, bound_in(def, def_params(def)))
+    }
+
+    /// As `of`, with what its body binds (`bound_in`) already read.
+    fn with_locals(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, bound: Bound) -> Self {
+        let MadeFns { names: local_fns, keys: local_keys, maybe: local_maybe } = made_in(ws, file, def, &bound.names);
+        Self { locals: bound.names, local_fns, local_keys, local_maybe, scoped: Vec::new(), types: bound.types }
+    }
+
+    /// The written type of `root` where the visit is, as discovery and upkeep read a call on it
+    /// (`entry_point_of`): a block's binding unless a parameter deeper than its block hides it,
+    /// then the nearest parameter of a function nested in this one, then what this one's
+    /// parameters and body declare; a name the body binds without a type has none. `params` are
+    /// the parameters around, outermost first, each with its written type where it is known;
+    /// those from `own` on are nested in this function.
+    pub(crate) fn type_of(&self, root: &str, params: &[(&str, Option<&str>)], own: usize) -> Option<String> {
+        let named = |ps: &[(&str, Option<&str>)]| ps.iter().rev().find(|(n, _)| *n == root).map(|(_, t)| t.map(str::to_owned));
+        if let Some((_, t, _, depth)) = self.scoped.iter().rev().find(|(n, ..)| n == root)
+            && named(params.get(*depth..).unwrap_or_default()).is_none()
+        {
+            return t.clone();
+        }
+        if let Some(t) = named(params.get(own..).unwrap_or_default()) {
+            return t;
+        }
+        if let Some(t) = self.types.get(root) {
+            return Some(t.clone());
+        }
+        if self.locals.contains(root) {
+            return None;
+        }
+        named(params.get(..own).unwrap_or_default()).flatten()
+    }
+
+    /// Whether `e` makes a function (`is_fn`), React's `useCallback` hidden where the visit binds
+    /// the name: here, or as a parameter of a function around (`param`).
+    pub(crate) fn makes_fn(&self, imports: &HashMap<String, workspace::Import>, param: &dyn Fn(&str) -> bool, e: &Expression<'_>) -> bool {
+        is_fn(imports, &|n| param(n) || self.local(n), e)
+    }
+
+    /// Whether `name` is bound where the visit is: in the body, or in a block around it.
+    pub(crate) fn local(&self, name: &str) -> bool {
+        self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
+    }
+
+    /// For a name bound where the visit is, whether it is made a function: the nearest block's
+    /// binding decides (`{ const job = null }`), else the body's. A name the body binds from a
+    /// workspace call whose returns do not say (`MadeFns::maybe`) is no function here: discovery
+    /// offers it not, nor the file's function it hides.
+    pub(crate) fn local_fn(&self, name: &str) -> Option<bool> {
+        if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
+            return Some(*made);
+        }
+        self.locals.contains(name).then(|| self.local_fns.contains(name))
+    }
+
+    /// Whether a name bound where the visit is is surely data (`local_fn`), not one bound from a
+    /// workspace call whose returns do not say, which the check does not report broken.
+    pub(crate) fn local_data(&self, name: &str) -> bool {
+        match self.scoped.iter().rev().find(|(n, ..)| n == name) {
+            Some((.., made, _)) => !made,
+            None => self.locals.contains(name) && !self.local_fns.contains(name) && !self.local_maybe.contains(name),
+        }
+    }
+
+    /// Starts a block that binds `names`, `depth` parameters deep; `leave` takes what this returns.
+    pub(crate) fn enter(&mut self, names: Vec<Scoped>, depth: usize) -> usize {
+        let was = self.scoped.len();
+        self.scoped.extend(names.into_iter().map(|(n, t, f)| (n, t, f, depth)));
+        was
+    }
+
+    pub(crate) fn leave(&mut self, was: usize) {
+        self.scoped.truncate(was);
+    }
+}
+
+/// A statement that binds names for what it holds: a block, a loop head, a `catch`, a `switch`.
+pub(crate) enum Opens<'x, 'a> {
+    Block(&'x BlockStatement<'a>),
+    For(&'x ForStatement<'a>),
+    ForIn(&'x ForInStatement<'a>),
+    ForOf(&'x ForOfStatement<'a>),
+    Catch(&'x CatchClause<'a>),
+    Switch(&'x SwitchStatement<'a>),
+}
+
+impl Opens<'_, '_> {
+    /// The names it binds; `is_fn` says whether a value makes a function there (`Scopes::makes_fn`).
+    pub(crate) fn names(&self, is_fn: &dyn Fn(&Expression<'_>) -> bool) -> Vec<Scoped> {
+        match self {
+            Self::Block(b) => lexical(is_fn, &b.body),
+            Self::For(f) => match &f.init {
+                Some(ForStatementInit::VariableDeclaration(d)) => block_declared(is_fn, d),
+                _ => Vec::new(),
+            },
+            Self::ForIn(ForInStatement { left, .. }) | Self::ForOf(ForOfStatement { left, .. }) => match left {
+                ForStatementLeft::VariableDeclaration(d) => block_declared(is_fn, d),
+                _ => Vec::new(),
+            },
+            Self::Catch(c) => {
+                c.param.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| (id.name.to_string(), None, false)).collect()
+            }
+            Self::Switch(s) => s.cases.iter().flat_map(|c| lexical(is_fn, &c.consequent)).collect(),
+        }
+    }
+}
 
 /// The names a block's own declarations bind (`let`, `const`, classes, functions).
 fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, stmts: &[Statement<'_>]) -> Vec<Scoped> {
@@ -693,61 +1885,355 @@ fn block_declared(is_fn: &dyn Fn(&Expression<'_>) -> bool, d: &VariableDeclarati
         .collect()
 }
 
-/// The names a function's parameters bind: `(a, { b }, ...c)` binds a, b and c.
-fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
-    let rest = params.rest.iter().map(|r| &r.rest.argument);
-    params.items.iter().map(|p| &p.pattern).chain(rest).flat_map(|p| p.get_binding_identifiers()).map(|id| id.name.to_string()).collect()
+/// The names functions are made under (`made_fns`), as a handler may name them.
+#[derive(Clone, Default)]
+pub(crate) struct MadeFns {
+    /// Names a bare handler may be (`save`): a binding, a function declaration, an indexed function.
+    pub(crate) names: BTreeSet<String>,
+    /// Object keys that hold a function (`{ remove: () => … }`): only the last name of a member
+    /// path (`handlers.remove`) may be one, since the walk reads a bare `remove` as unbound.
+    pub(crate) keys: BTreeSet<String>,
+    /// Names bound from a workspace call whose returns do not say whether they are a function
+    /// (`return build()`): no handler discovery offers, none the check reports broken.
+    pub(crate) maybe: BTreeSet<String>,
 }
 
-/// Names functions are made under, outside any function's body the visit enters.
-struct Made<'f> {
-    names: BTreeSet<String>,
-    /// The file's imports, which say a `useCallback` is React's (`is_fn`).
-    imports: &'f HashMap<String, workspace::Import>,
-    /// Names bound where the visit is, which hide an imported `useCallback`.
-    hidden: &'f BTreeSet<String>,
+impl MadeFns {
+    /// Whether a bare handler `n` names a function made here.
+    pub(crate) fn named(&self, n: &str) -> bool {
+        self.names.contains(n)
+    }
+
+    /// Whether a member path ending in `n` (`handlers.remove`) names a function made here.
+    pub(crate) fn member(&self, n: &str) -> bool {
+        self.names.contains(n) || self.keys.contains(n)
+    }
+
+    /// Whether a bare handler `n` is bound from a workspace call that may return a function.
+    pub(crate) fn maybe(&self, n: &str) -> bool {
+        self.maybe.contains(n)
+    }
+
+    fn extend(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().cloned());
+        self.keys.extend(other.keys.iter().cloned());
+        self.maybe.extend(other.maybe.iter().cloned());
+    }
 }
 
-/// A function, or React's `useCallback` of one (`useCallback(f)`, `React.useCallback(f)`), as
-/// the walk reads the hook (`hook_name`); another `useCallback` is any call, and so is an imported
-/// one a local `hidden` names hides (`const useCallback = …` inside a function).
+/// Names functions are made under; with `top`, outside any function's body only.
+struct Made<'w, 'a> {
+    ws: &'w Workspace<'a>,
+    file: usize,
+    out: MadeFns,
+    /// Whether functions made in functions count: not for the top level alone, nor for one
+    /// function's own body (`made_in`).
+    deep: bool,
+    /// Names bound where the visit is, which hide an imported `useCallback` (`is_fn`).
+    hidden: &'w BTreeSet<String>,
+    /// Whether a name bound from a workspace call is read from what the callee returns (`returned`).
+    reads: bool,
+}
+
+impl Made<'_, '_> {
+    /// The function the workspace makes that `e` calls, awaited or not, with its file: what it returns
+    /// may hold functions the walk runs (`const { mark } = useMarker()`, Rule 1.21). An outside
+    /// package's call may return only data, and so may a name the function binds itself.
+    fn callee(&self, e: &Expression<'_>) -> Option<(usize, &FnDef<'_>)> {
+        let call = match e.without_parentheses() {
+            Expression::AwaitExpression(a) => a.argument.without_parentheses(),
+            e => e,
+        };
+        let Expression::CallExpression(c) = call else { return None };
+        let Expression::Identifier(id) = c.callee.without_parentheses() else { return None };
+        // A parameter or local of the function's name hides the import: the walk calls that.
+        if self.hidden.contains(id.name.as_str()) {
+            return None;
+        }
+        let (f, name) = self.ws.resolve(self.file, id.name.as_str())?;
+        self.ws.files.at(f).fns.get(&name).map(|def| (f, def))
+    }
+
+    /// Keeps `names` as functions, or as `maybe`, by what each is.
+    fn bind(&mut self, names: impl IntoIterator<Item = (String, Kind)>) {
+        for (n, kind) in names {
+            match kind {
+                Kind::Fn => {
+                    self.out.names.insert(n);
+                }
+                Kind::Unknown => {
+                    self.out.maybe.insert(n);
+                }
+                Kind::Data => {}
+            }
+        }
+    }
+
+    fn is_fn(&self, e: &Expression<'_>) -> bool {
+        is_fn(&self.ws.files.at(self.file).imports, &|n| self.hidden.contains(n), e)
+    }
+}
+
+/// A function, or React's `useCallback` of one, as the walk reads the hook (`hook_name`): by the
+/// name the file imports it under (`useCallback as useCb`), or as a member of an import from React
+/// (`React.useCallback`). Another `useCallback` is any call (`hooks.useCallback`), and so is an
+/// imported one a name `hidden` says is bound where it is called hides (`const useCallback = …`
+/// inside the function).
 fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> bool, e: &Expression<'_>) -> bool {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
         Expression::CallExpression(c) => {
-            let hook = workspace::react_hook(imports, hidden, &c.callee).is_some_and(|h| h == "useCallback");
-            hook && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|f| is_fn(imports, hidden, f))
+            is_use_callback(imports, hidden, &c.callee)
+                && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|a| is_fn(imports, hidden, a))
         }
         _ => false,
     }
 }
 
-impl Made<'_> {
-    fn makes_fn(&self, e: &Expression<'_>) -> bool {
-        is_fn(self.imports, &|n| self.hidden.contains(n), e)
-    }
+/// React's `useCallback`, read as the walk's `hook_name` reads hooks (`workspace::react_hook`): a local
+/// of the name hides the hook called by name only.
+fn is_use_callback(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> bool, callee: &Expression<'_>) -> bool {
+    workspace::react_hook(imports, hidden, callee).is_some_and(|h| h == "useCallback")
 }
 
-impl<'a> Visit<'a> for Made<'_> {
+impl<'a> Visit<'a> for Made<'_, '_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
-            && self.makes_fn(init)
+            && self.is_fn(init)
         {
-            self.names.insert(id.name.to_string());
+            self.out.names.insert(id.name.to_string());
+        } else if let Some(init) = &it.init
+            && matches!(it.id, BindingPattern::BindingIdentifier(_) | BindingPattern::ObjectPattern(_))
+            && let Some((file, def)) = self.callee(init)
+        {
+            // What the callee returns says which names are functions the walk runs.
+            let bound: Vec<(String, Kind)> = if self.reads {
+                let r = returned(self.ws, file, def);
+                match &it.id {
+                    BindingPattern::BindingIdentifier(id) => vec![(id.name.to_string(), r.whole)],
+                    BindingPattern::ObjectPattern(o) => destructured(o, &r),
+                    _ => Vec::new(),
+                }
+            } else {
+                it.id.get_binding_identifiers().iter().map(|id| (id.name.to_string(), Kind::Unknown)).collect()
+            };
+            self.bind(bound);
         }
         walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        if self.is_fn(&it.value)
+            && let Some(k) = crate::flow::key_text(&it.key)
+        {
+            self.out.keys.insert(k);
+        }
+        walk::walk_object_property(self, it);
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
         if let Statement::FunctionDeclaration(func) = it
             && let Some(id) = &func.id
         {
-            self.names.insert(id.name.to_string());
+            self.out.names.insert(id.name.to_string());
         }
         walk::walk_statement(self, it);
     }
 
-    fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        if self.deep {
+            walk::walk_function_body(self, it);
+        }
+    }
+
+    /// An expression-bodied arrow's body is inside a function too.
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        if self.deep {
+            walk::walk_arrow_function_expression(self, it);
+        }
+    }
+}
+
+/// What a returned value is, as the walk would call it: a function, data, or not known here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Fn,
+    Data,
+    Unknown,
+}
+
+impl Kind {
+    /// One of several returns: a function on any path counts, then any not known.
+    const fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Fn, _) | (_, Self::Fn) => Self::Fn,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            _ => Self::Data,
+        }
+    }
+}
+
+/// What one function's own returns are: as a whole, and the keys of each returned object (with
+/// whether a return leaves other keys open: a spread, or no object literal).
+struct Returned {
+    whole: Kind,
+    objects: Vec<(BTreeMap<String, Kind>, bool)>,
+}
+
+impl Returned {
+    /// What key `k` of the returned value is.
+    fn key(&self, k: &str) -> Kind {
+        let each = self.objects.iter().map(|(keys, open)| keys.get(k).copied().unwrap_or(if *open { Kind::Unknown } else { Kind::Data }));
+        each.reduce(Kind::or).unwrap_or(Kind::Data)
+    }
+}
+
+/// What workspace function `def` of `file` returns from its own body (not a nested function's):
+/// a function made there, one it makes under a name or the file's own, or data; a call's result or
+/// a name it binds otherwise is not known here.
+fn returned(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>) -> Returned {
+    struct Returns<'r> {
+        is: &'r dyn Fn(&Expression<'_>) -> Kind,
+        out: Returned,
+        entered: bool,
+    }
+    impl Returns<'_> {
+        fn add(&mut self, e: Option<&Expression<'_>>) {
+            let Some(e) = e.map(Expression::without_parentheses) else {
+                self.out.whole = self.out.whole.or(Kind::Data);
+                self.out.objects.push((BTreeMap::new(), false));
+                return;
+            };
+            self.out.whole = self.out.whole.or((self.is)(e));
+            let object = if let Expression::ObjectExpression(o) = e {
+                let mut keys = BTreeMap::new();
+                let mut open = false;
+                for p in &o.properties {
+                    match p {
+                        ObjectPropertyKind::ObjectProperty(p) => match crate::flow::key_text(&p.key) {
+                            Some(k) => {
+                                keys.insert(k, (self.is)(&p.value));
+                            }
+                            None => open = true,
+                        },
+                        ObjectPropertyKind::SpreadProperty(_) => open = true,
+                    }
+                }
+                (keys, open)
+            } else {
+                (BTreeMap::new(), true)
+            };
+            self.out.objects.push(object);
+        }
+    }
+    impl<'a> Visit<'a> for Returns<'_> {
+        fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+            self.add(it.argument.as_ref());
+        }
+        // Only the body asked about: a function made in it returns its own.
+        fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+            if !self.entered {
+                self.entered = true;
+                walk::walk_function_body(self, it);
+            }
+        }
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let f = ws.files.at(file);
+    let bound = bound_in(def, def_params(def));
+    let hidden: BTreeSet<String> = bound.names.iter().cloned().chain(params_of(def_params(def))).collect();
+    // The callee's own names are read without reading its callees again.
+    let made = made_in_reading(ws, file, def, &bound.names, false);
+    let own = indexed(f);
+    let is = |e: &Expression<'_>| -> Kind { kind_of(&f.imports, &hidden, &made, &own, e) };
+    let mut r = Returns { is: &is, out: Returned { whole: Kind::Data, objects: Vec::new() }, entered: false };
+    match def {
+        FnDef::Func(func) => {
+            if let Some(b) = &func.body {
+                r.visit_function_body(b);
+            }
+        }
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => r.visit_function_body(b),
+            other => r.add(other.as_expression()),
+        },
+    }
+    r.out
+}
+
+/// What expression `e`, returned by a function whose body binds `hidden`, makes `made` and whose file
+/// indexes `own`, is.
+fn kind_of(
+    imports: &HashMap<String, workspace::Import>,
+    hidden: &BTreeSet<String>,
+    made: &MadeFns,
+    own: &BTreeSet<String>,
+    e: &Expression<'_>,
+) -> Kind {
+    if is_fn(imports, &|n| hidden.contains(n), e) {
+        return Kind::Fn;
+    }
+    match e.without_parentheses() {
+        Expression::Identifier(id) => {
+            let n = id.name.as_str();
+            if made.named(n) || (!hidden.contains(n) && own.contains(n)) { Kind::Fn } else { Kind::Unknown }
+        }
+        Expression::ConditionalExpression(c) => {
+            kind_of(imports, hidden, made, own, &c.consequent).or(kind_of(imports, hidden, made, own, &c.alternate))
+        }
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::StaticMemberExpression(_)
+        | Expression::ComputedMemberExpression(_)
+        | Expression::PrivateFieldExpression(_) => Kind::Data,
+        _ => Kind::Unknown,
+    }
+}
+
+/// What each name an object pattern binds from a returned value `r` is: `{ a, b: c }` binds `a`
+/// from key `a` and `c` from key `b`. A nested pattern, a computed key or a rest is not known here.
+fn destructured(o: &oxc_ast::ast::ObjectPattern<'_>, r: &Returned) -> Vec<(String, Kind)> {
+    let mut out = Vec::new();
+    for p in &o.properties {
+        let key = crate::flow::key_text(&p.key);
+        let (target, default) = match &p.value {
+            BindingPattern::AssignmentPattern(a) => (&a.left, true),
+            other => (other, false),
+        };
+        match (target, key) {
+            (BindingPattern::BindingIdentifier(id), Some(k)) => {
+                let kind = r.key(&k);
+                // A default applies when the key is missing: not known here unless the key is a function.
+                out.push((id.name.to_string(), if default && kind != Kind::Fn { Kind::Unknown } else { kind }));
+            }
+            (other, _) => out.extend(other.get_binding_identifiers().iter().map(|id| (id.name.to_string(), Kind::Unknown))),
+        }
+    }
+    if let Some(rest) = &o.rest {
+        out.extend(rest.argument.get_binding_identifiers().iter().map(|id| (id.name.to_string(), Kind::Unknown)));
+    }
+    out
+}
+
+/// Puts `n` in `set` when `held`, else takes it out: a name's state as it was around a block.
+fn held_if(set: &mut BTreeSet<String>, n: &str, held: bool) {
+    if held {
+        set.insert(n.to_owned());
+    } else {
+        set.remove(n);
+    }
+}
+
+/// The names a function's parameters bind: `(a, { b }, ...c)` binds a, b and c.
+pub(crate) fn params_of(params: &FormalParameters<'_>) -> Vec<String> {
+    let rest = params.rest.iter().map(|r| &r.rest.argument);
+    params.items.iter().map(|p| &p.pattern).chain(rest).flat_map(|p| p.get_binding_identifiers()).map(|id| id.name.to_string()).collect()
 }
 
 /// Where something starts and ends in its file's text.
@@ -757,23 +2243,20 @@ type Span = (u32, u32);
 /// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
 /// Also the spans of the inline handlers they defer.
 fn top_level(ws: &Workspace<'_>, index: usize, f: &workspace::File<'_>, program: &Program<'_>) -> (Vec<(u32, u32, Suggestion)>, Vec<Span>) {
-    let none = BTreeSet::new();
-    let no_types = BTreeMap::new();
+    let none = MadeFns::default();
+    let no_names = BTreeSet::new();
     let mut top = Entries {
         ws,
         index,
         file: f,
         inside: None,
         made: &none,
-        called: &none,
-        held: &none,
+        scopes: Scopes::default(),
+        called: &no_names,
+        held: &no_names,
         holder: None,
-        locals: &none,
-        local_fns: &none,
-        types: &no_types,
         own: 0,
         shadowed: Vec::new(),
-        scoped: Vec::new(),
         prop: None,
         out: Vec::new(),
         deferred: Vec::new(),
@@ -854,8 +2337,11 @@ struct Entries<'f, 'a> {
     index: usize,
     file: &'f workspace::File<'a>,
     inside: Option<&'f str>,
-    /// The names the registering function can name a handler by: the file's (`made_fns`) and its own (`made_in`).
-    made: &'f BTreeSet<String>,
+    /// The names the registering function can name a handler by: made in it or at the file's top level (`made_near`).
+    made: &'f MadeFns,
+    /// What the registering function binds where the visit is, which hides the file's own, and
+    /// the written types of its parameters and locals (`jobs: Jobs`).
+    scopes: Scopes,
     /// The dotted callees its body calls outside the functions it makes (`called_in`): a function it
     /// makes under one of them runs (`run()`, `jobs.run()`).
     called: &'f BTreeSet<String>,
@@ -863,19 +2349,8 @@ struct Entries<'f, 'a> {
     held: &'f BTreeSet<String>,
     /// The dotted name of the object literal being visited, when a name holds it (`const jobs = { … }`).
     holder: Option<String>,
-    /// The names the registering function's body binds (`bound_in`), which hide the file's own.
-    locals: &'f BTreeSet<String>,
-    /// The functions its body makes under a name (`made_in`).
-    local_fns: &'f BTreeSet<String>,
-    /// The written types of the registering function's parameters and locals (`jobs: Jobs`).
-    types: &'f BTreeMap<String, String>,
     /// How many of `shadowed` are the registering function's own parameters.
     own: usize,
-    /// The names the blocks around the call bind, with their written types and whether each is
-    /// made a function: like `locals`, in that block only (`{ const cron = … }`). Each keeps how many
-    /// of `shadowed` there were where its block began: a parameter of the same name past those is
-    /// deeper, and hides it.
-    scoped: Vec<(String, Option<String>, bool, usize)>,
     /// Parameter names of the functions around the call, and the names those inside the
     /// registering function bind, which hide a function or an import of that name.
     shadowed: Vec<String>,
@@ -966,8 +2441,8 @@ pub(crate) fn entry_point_of<'c>(
     let import = if is_local(&root) { None } else { file.imports.get(&root) };
     let (module, names): (Option<String>, Vec<String>) = match (typed, import) {
         (Some((t, skip)), _) => {
-            let module = Some(ws.type_module(file, &t)).filter(|m| !m.is_empty());
-            (module, std::iter::once(t).chain(rest.into_iter().skip(skip)).collect())
+            let (module, t) = ws.type_name(file, &t);
+            (Some(module).filter(|m| !m.is_empty()), std::iter::once(t).chain(rest.into_iter().skip(skip)).collect())
         }
         // `import registerJob from "@acme/jobs"; registerJob(…)`: the module's `default`.
         (None, Some(imp)) if imp.name == "default" && rest.is_empty() => (Some(imp.module.clone()), vec!["default".to_owned()]),
@@ -1013,15 +2488,17 @@ impl<'a> Entries<'_, 'a> {
         }
     }
 
-    /// Whether the registering function binds `name` where the visit is: in its body, or in a
-    /// block around it.
     fn local(&self, name: &str) -> bool {
-        self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
+        self.scopes.local(name)
+    }
+
+    fn local_fn(&self, name: &str) -> Option<bool> {
+        self.scopes.local_fn(name)
     }
 
     /// Whether `e` makes a function (`is_fn`), React's `useCallback` hidden where the visit binds the name.
     fn makes_fn(&self, e: &Expression<'_>) -> bool {
-        is_fn(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n) || self.local(n), e)
+        self.scopes.makes_fn(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n), e)
     }
 
     /// The React hook `callee` calls, as the walk reads it, unless a name bound where the visit is hides it.
@@ -1029,22 +2506,12 @@ impl<'a> Entries<'_, 'a> {
         workspace::react_hook(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n) || self.local(n), callee)
     }
 
-    /// For a name the registering function binds where the visit is, whether it makes it a
-    /// function: the nearest block's binding decides (`{ const job = null }`), else its body's.
-    fn local_fn(&self, name: &str) -> Option<bool> {
-        if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
-            return Some(*made);
-        }
-        self.locals.contains(name).then(|| self.local_fns.contains(name))
-    }
-
-    /// Visits what a block binds `names` in.
-    fn scope(&mut self, names: Vec<Scoped>, visit: impl FnOnce(&mut Self)) {
-        let was = self.scoped.len();
-        let depth = self.shadowed.len();
-        self.scoped.extend(names.into_iter().map(|(n, t, f)| (n, t, f, depth)));
+    /// Visits what a block binds in.
+    fn scope(&mut self, block: &Opens<'_, '_>, visit: impl FnOnce(&mut Self)) {
+        let names = block.names(&|e| self.makes_fn(e));
+        let was = self.scopes.enter(names, self.shadowed.len());
         visit(self);
-        self.scoped.truncate(was);
+        self.scopes.leave(was);
     }
 
     fn push(&mut self, start: u32, order: u32, title: String, entry: Entry) {
@@ -1058,16 +2525,10 @@ impl<'a> Entries<'_, 'a> {
     fn call(&mut self, it: &CallExpression<'_>) -> Option<usize> {
         let class = self.inside.and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
         let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.local(root);
-        // A block's or a nested function's name of the root hides the registering function's type for it.
-        let type_of = |root: &str| -> Option<String> {
-            if let Some((_, t, _, depth)) = self.scoped.iter().rev().find(|(n, ..)| n == root)
-                && !self.shadowed.get(*depth..).unwrap_or_default().iter().any(|s| s == root)
-            {
-                return t.clone();
-            }
-            let nested = self.shadowed.get(self.own..).unwrap_or_default();
-            if nested.iter().any(|s| s == root) { None } else { self.types.get(root).cloned() }
-        };
+        // A block's or a nested function's name of the root hides the registering function's type
+        // for it; a nested function's parameter types are not read here.
+        let params: Vec<(&str, Option<&str>)> = self.shadowed.iter().map(|s| (s.as_str(), None)).collect();
+        let type_of = |root: &str| self.scopes.type_of(root, &params, self.own);
         let Some((EntryPoint::Call { handler, title, actor, .. }, last)) =
             entry_point_of(self.ws, self.file, class, is_local, type_of, &it.callee)
         else {
@@ -1086,7 +2547,7 @@ impl<'a> Entries<'_, 'a> {
                 _ => None,
             };
             let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
-                && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.contains(id.name.as_str())));
+                && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.named(id.name.as_str())));
             let inline = function_start(h);
             (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
         })?;
@@ -1158,7 +2619,7 @@ impl<'a> Entries<'_, 'a> {
         match e.without_parentheses() {
             Expression::Identifier(id) => {
                 let n = id.name.as_str();
-                self.local_fn(n).unwrap_or_else(|| !shadowed(n) && (self.made.contains(n) || self.ws.resolve(self.index, n).is_some()))
+                self.local_fn(n).unwrap_or_else(|| !shadowed(n) && (self.made.named(n) || self.ws.resolve(self.index, n).is_some()))
             }
             // Only a local's that an object literal it makes holds: the walk reads no method as a value (`this.save`),
             // nor a member of an import or of an object made at the top level (`handlers.save`).
@@ -1198,9 +2659,15 @@ impl<'a> Entries<'_, 'a> {
             }
             let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
             let rel = &self.file.rel;
+            // A name the file makes no function under is a prop or a value the component was
+            // handed: whoever renders it makes the function, so the walk has nothing to run.
+            let named = |n: &str| (format!("{rel}:{n}"), n.to_owned());
             let (site, what) = match e.without_parentheses() {
-                Expression::Identifier(id) => (format!("{rel}:{}", id.name), id.name.to_string()),
-                Expression::StaticMemberExpression(m) => (format!("{rel}:{}", m.property.name), m.property.name.to_string()),
+                // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
+                Expression::Identifier(id) if self.shadowed.iter().any(|s| s == id.name.as_str()) => continue,
+                Expression::Identifier(id) if self.made.named(id.name.as_str()) => named(id.name.as_str()),
+                // The last name of a member path may be an object's key (`handlers.remove`), as the walk reads it.
+                Expression::StaticMemberExpression(m) if self.made.member(m.property.name.as_str()) => named(m.property.name.as_str()),
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
                     let at = line(self.file.text, attr.span.start);
                     // A component handed one for the prop earlier on the line: the line site runs that one.
@@ -1319,42 +2786,27 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     // A block's names, a loop head's and a `catch`'s hide the file's own inside it only.
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
-        self.scope(lexical(&|e| self.makes_fn(e), &it.body), |e| walk::walk_block_statement(e, it));
+        self.scope(&Opens::Block(it), |e| walk::walk_block_statement(e, it));
     }
 
     fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
-        let names = match &it.init {
-            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(&|e| self.makes_fn(e), d),
-            _ => Vec::new(),
-        };
-        self.scope(names, |e| walk::walk_for_statement(e, it));
+        self.scope(&Opens::For(it), |e| walk::walk_for_statement(e, it));
     }
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
-        let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d),
-            _ => Vec::new(),
-        };
-        self.scope(names, |e| walk::walk_for_in_statement(e, it));
+        self.scope(&Opens::ForIn(it), |e| walk::walk_for_in_statement(e, it));
     }
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
-        let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d),
-            _ => Vec::new(),
-        };
-        self.scope(names, |e| walk::walk_for_of_statement(e, it));
+        self.scope(&Opens::ForOf(it), |e| walk::walk_for_of_statement(e, it));
     }
 
     fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
-        let names =
-            it.param.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| (id.name.to_string(), None, false)).collect();
-        self.scope(names, |e| walk::walk_catch_clause(e, it));
+        self.scope(&Opens::Catch(it), |e| walk::walk_catch_clause(e, it));
     }
 
     fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
-        let names = it.cases.iter().flat_map(|c| lexical(&|e| self.makes_fn(e), &c.consequent)).collect();
-        self.scope(names, |e| walk::walk_switch_statement(e, it));
+        self.scope(&Opens::Switch(it), |e| walk::walk_switch_statement(e, it));
     }
 
     // As a declared one, a function bound to a name (`const start = () => …`, or kept by
@@ -1422,6 +2874,911 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 #[cfg(test)]
 mod tests {
     use super::slug;
+    use crate::catalog::Catalog;
+    use std::path::Path;
+
+    /// The schedules suggested for `files`, with `catalog` beside the built-in entries: title and site.
+    fn schedules(files: &[(&str, &str)], catalog: &str) -> Vec<String> {
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
+        let mut broken = Vec::new();
+        let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
+        let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
+        super::find(&ws, &programs)
+            .into_iter()
+            .filter(|s| s.entry.actor == "Scheduler")
+            .map(|s| format!("{} | {}", s.title, s.entry.site.unwrap_or_default()))
+            .collect()
+    }
+
+    /// Only the options' own keys say they repeat: `{ metadata: { repeat } }` does not, nor
+    /// does a `repeat` the helper makes and does not return.
+    #[test]
+    fn a_nested_repeat_is_not_a_schedule() {
+        let main = "import { Queue } from \"bullmq\";\nimport { nested, unused, top, arrow } from \"./options\";\n\
+                    export function a() { const q = new Queue(\"a\"); q.add(\"x\", {}, { metadata: { repeat: 1 } }); }\n\
+                    export function b() { const q = new Queue(\"b\"); q.add(\"x\", {}, nested()); }\n\
+                    export function c() { const q = new Queue(\"c\"); q.add(\"x\", {}, unused()); }\n\
+                    export function d() { const q = new Queue(\"d\"); q.add(\"x\", {}, top()); }\n\
+                    export function e() { const q = new Queue(\"e\"); q.add(\"x\", {}, arrow()); }\n";
+        let options = "export function nested() { return { metadata: { repeat: 1 } }; }\n\
+                       export function unused() { const repeat = { repeat: 1 }; return { jobId: \"x\" }; }\n\
+                       export function top() { return { repeat: 1, jobId: \"x\" }; }\n\
+                       export const arrow = () => ({ repeat: 1 });\n";
+        assert_eq!(
+            schedules(&[("main.ts", main), ("options.ts", options)], ""),
+            ["d schedule | main.ts:d:schedule", "e schedule | main.ts:e:schedule"]
+        );
+    }
+
+    /// A client made in a function that does not run here does not rename the one made around it.
+    #[test]
+    fn a_nested_client_does_not_hide_the_outer_one() {
+        let main = "import { Queue } from \"bullmq\";\n\
+                    export function main() {\n  const q = new Queue(\"a\");\n  function later() { const q = new Queue(\"b\"); return q; }\n  \
+                    q.add(\"x\", {}, { repeat: { every: 1 } });\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], ""), ["a schedule | main.ts:a:schedule"]);
+    }
+
+    /// A parameter hides a client of its name made around it: `later(q)`'s `q` is what it is
+    /// handed, which the walk binds to the argument, in an arrow's expression body too.
+    #[test]
+    fn a_parameter_hides_the_client_around_it() {
+        let main = |later: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\ninterface Other {{ add(a: string, b: object, c: object): void }}\n\
+                 export function main(other: Other) {{\n  const q = new Queue(\"a\");\n  {later}\n  later(other);\n}}\n"
+            )
+        };
+        let block = main("function later(q: Other) { q.add(\"x\", {}, { repeat: { every: 1 } }); }");
+        assert!(schedules(&[("main.ts", &block)], "").is_empty(), "{block}");
+        let arrow = main("const later = (q: Other) => q.add(\"x\", {}, { repeat: { every: 1 } });");
+        assert!(schedules(&[("main.ts", &arrow)], "").is_empty(), "{arrow}");
+    }
+
+    /// Two repeatable adds to one queue in one function are one use case: the entry and site
+    /// they share, where the first add is.
+    #[test]
+    fn two_adds_to_one_queue_in_one_function_are_one_schedule() {
+        let main = "import { Queue } from \"bullmq\";\n\
+                    export function main() {\n  const q = new Queue(\"a\");\n  \
+                    q.add(\"x\", {}, { repeat: { every: 1 } });\n  q.add(\"y\", {}, { repeat: { every: 2 } });\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], ""), ["a schedule | main.ts:a:schedule"]);
+    }
+
+    /// A schedule's add runs in a nested function only when the function holding it calls that
+    /// one by name; a callback handed inline runs where it is handed (Rule 1.17).
+    #[test]
+    fn an_add_in_an_uncalled_nested_function_is_no_schedule() {
+        let main = |call: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\n\
+                 export function main() {{\n  const q = new Queue(\"a\");\n  \
+                 function later() {{ q.add(\"x\", {{}}, {{ repeat: {{ every: 1 }} }}); }}\n  {call}\n}}\n"
+            )
+        };
+        assert!(schedules(&[("main.ts", &main(""))], "").is_empty());
+        assert_eq!(schedules(&[("main.ts", &main("later();"))], ""), ["a schedule | main.ts:a:schedule"]);
+        // Called only by a nested function nothing calls, `later` does not run either; called by
+        // one that runs, it does.
+        assert!(schedules(&[("main.ts", &main("function unused() { later(); }"))], "").is_empty());
+        assert_eq!(schedules(&[("main.ts", &main("function a() { later(); }\n  a();"))], ""), ["a schedule | main.ts:a:schedule"]);
+        let arrow = "import { Queue } from \"bullmq\";\n\
+                     export function main() {\n  const q = new Queue(\"a\");\n  \
+                     const later = () => q.add(\"x\", {}, { repeat: { every: 1 } });\n}\n";
+        assert!(schedules(&[("main.ts", arrow)], "").is_empty());
+        let inline = "import { Queue } from \"bullmq\";\n\
+                      export function main() {\n  const q = new Queue(\"a\");\n  \
+                      [1].forEach(() => q.add(\"x\", {}, { repeat: { every: 1 } }));\n}\n";
+        assert_eq!(schedules(&[("main.ts", inline)], ""), ["a schedule | main.ts:a:schedule"]);
+    }
+
+    /// A client class imported by default is named by its local name, as the walk names it
+    /// (`Run::outside_class`).
+    #[test]
+    fn a_default_imported_client_class_makes_a_schedule() {
+        let catalog = "[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.add\"\nactor = \"Queue\"\npayload = 1\nrepeat_arg = 2\n";
+        let main = "import Jobs from \"@acme/jobs\";\n\
+                    export function main() { const q = new Jobs(\"reports\"); q.add(\"x\", {}, { repeat: { every: 1 } }); }\n";
+        assert_eq!(schedules(&[("main.ts", main)], catalog), ["reports schedule | main.ts:reports:schedule"]);
+    }
+
+    /// A sink with an options argument and no actor has no Scheduler use case: the walk keeps
+    /// schedules only for sinks that name their actor.
+    #[test]
+    fn a_schedule_sink_without_an_actor_is_no_schedule() {
+        let catalog = "[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.add\"\npayload = 0\nrepeat_arg = 1\n";
+        let main = "import { Jobs } from \"@acme/jobs\";\n\
+                    export function main() { const j = new Jobs(\"mail\"); j.add({}, { repeat: 1 }); }\n";
+        assert!(schedules(&[("main.ts", main)], catalog).is_empty());
+    }
+
+    /// Finding use cases reads `useCallback` as the walk's `hook_name` does, so a function it says
+    /// a name makes is one the walk returns: parentheses around the callee hide the hook from both,
+    /// and a member of any import from React is the hook (Rule 7.2).
+    #[test]
+    fn use_callback_is_read_as_the_walk_reads_hooks() {
+        use oxc_ast::ast::{Expression, Statement};
+        use oxc_span::GetSpan;
+        let main = "import React, { useCallback, useCallback as useCb, useState } from \"react\";\n\
+                    import * as R from \"react\";\nimport { useCallback as other } from \"./hooks\";\n\
+                    useCallback(f); useCb(f); React.useCallback(f); R.useCallback(f); useState.useCallback(f);\n\
+                    (useCallback)(f); (React.useCallback)(f); other(f); hooks.useCallback(f);\n";
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
+        let mut broken = Vec::new();
+        let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
+        let catalog = Catalog::builtin();
+        let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
+        let imports = &ws.files.at(0).imports;
+        let read: Vec<(Option<&str>, bool, bool)> = programs[0]
+            .body
+            .iter()
+            .filter_map(|s| match s {
+                Statement::ExpressionStatement(e) => match &e.expression {
+                    Expression::CallExpression(c) => Some(&c.callee),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .map(|callee| {
+                let walk = crate::workspace::react_hook(imports, &|_| false, callee).is_some_and(|h| h == "useCallback");
+                (
+                    main.get(callee.span().start as usize..callee.span().end as usize),
+                    super::is_use_callback(imports, &|_| false, callee),
+                    walk,
+                )
+            })
+            .collect();
+        let expected = [
+            ("useCallback", true),
+            ("useCb", true),
+            ("React.useCallback", true),
+            ("R.useCallback", true),
+            ("useState.useCallback", true),
+            ("(useCallback)", false),
+            ("(React.useCallback)", false),
+            ("other", false),
+            ("hooks.useCallback", false),
+        ];
+        let expected: Vec<(Option<&str>, bool, bool)> = expected.iter().map(|&(c, b)| (Some(c), b, b)).collect();
+        assert_eq!(read, expected);
+    }
+
+    /// A function made in an arrow's expression body is not made at the top level: another
+    /// component's `onClick={open}` names nothing it can run.
+    #[test]
+    fn a_function_an_arrow_returns_is_not_made_at_the_top_level() {
+        let main = "export const makeHandlers = () => ({ open: () => \"opened\" });\n\
+                    export function Other() {\n  return <button onClick={open}>x</button>;\n}\n";
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.tsx".to_owned(), main.to_owned())]);
+        let catalog = Catalog::builtin();
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
+        let mut broken = Vec::new();
+        let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
+        let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
+        let found: Vec<String> = super::find(&ws, &programs).into_iter().map(|s| s.id).collect();
+        assert!(found.is_empty(), "{found:?}");
+        let e = crate::Entry {
+            entry: "main.tsx#Other".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("main.tsx:open".into()),
+        };
+        let h = crate::check::check_sources(&sources, &[("open".to_owned(), e)], &catalog);
+        assert!(h[0].problem.is_some(), "{h:?}");
+    }
+
+    /// How the use case `main.ts#main` at `site` checks: its problem, if any.
+    fn site_problem(main: &str, site: &str) -> Option<String> {
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
+        let e = crate::Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+        crate::check::check_sources(&sources, &[("s".to_owned(), e)], &Catalog::builtin()).remove(0).problem
+    }
+
+    /// A block's own `const` hides the options and the client of its name only until it ends: the
+    /// add after it repeats, on the queue made around it.
+    #[test]
+    fn a_block_hides_options_and_clients_only_inside_it() {
+        let main = "import { Queue } from \"bullmq\";\n\
+                    export async function main() {\n  const q = new Queue(\"alpha\");\n  const opts = { repeat: { every: 1 } };\n  \
+                    {\n    const opts = {};\n    const q = new Queue(\"beta\");\n  }\n  await q.add(\"tick\", {}, opts);\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], ""), ["alpha schedule | main.ts:alpha:schedule"]);
+        assert_eq!(site_problem(main, "main.ts:alpha:schedule"), None);
+    }
+
+    /// A client assigned again may be either queue, as the lookup does not follow control flow:
+    /// its add names none, and a site on the new queue is unsettled, not broken. An assignment in
+    /// a block counts after it, and so does one by destructuring.
+    #[test]
+    fn a_client_assigned_again_names_no_queue() {
+        let plain = "import { Queue } from \"bullmq\";\n\
+                     export async function main() {\n  let q = new Queue(\"alpha\");\n  q = new Queue(\"beta\");\n  \
+                     await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
+        let in_block = "import { Queue } from \"bullmq\";\n\
+                        export async function main(x: boolean) {\n  let q = new Queue(\"alpha\");\n  if (x) {\n    q = new Queue(\"beta\");\n  }\n  \
+                        await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
+        let destructured = "import { Queue } from \"bullmq\";\n\
+                            export async function main() {\n  let q = new Queue(\"alpha\");\n  [q] = [new Queue(\"beta\")];\n  \
+                            await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
+        let shorthand = "import { Queue } from \"bullmq\";\n\
+                         export async function main() {\n  let q = new Queue(\"alpha\");\n  ({ q } = { q: new Queue(\"beta\") });\n  \
+                         await q.add(\"tick\", {}, { repeat: { every: 1 } });\n}\n";
+        for main in [plain, in_block, destructured, shorthand] {
+            assert_eq!(schedules(&[("main.ts", main)], ""), Vec::<String>::new(), "{main}");
+            assert_eq!(site_problem(main, "main.ts:beta:schedule"), None, "{main}");
+        }
+    }
+
+    /// Every sink with the method is tried, each with its own options argument, and only on a
+    /// client its module makes: a `Set`'s add is no schedule.
+    #[test]
+    fn each_add_sink_is_tried_on_its_own_clients() {
+        let catalog = "[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.add\"\npayload = 0\nactor = \"Queue\"\nrepeat_arg = 1\n";
+        let main = "import { Jobs } from \"@acme/jobs\";\n\
+                    export function main() { const j = new Jobs(\"mail\"); j.add({}, { repeat: 1 }); }\n\
+                    export function other() { const set = new Set(\"ab\"); set.add(\"x\", {}, { repeat: 1 }); }\n";
+        assert_eq!(schedules(&[("main.ts", main)], catalog), ["mail schedule | main.ts:mail:schedule"]);
+    }
+
+    /// A sink that names its queue by an argument (`target_arg`) schedules to that queue, not to
+    /// the one its client was made for, as the walk names it: the site checks healthy and runs.
+    #[test]
+    fn a_schedule_names_its_queue_by_the_target_argument() {
+        let catalog = "[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.add\"\npayload = 1\nactor = \"Queue\"\n\
+                       target_arg = 0\nrepeat_arg = 2\n";
+        let main = "import { Jobs } from \"@acme/jobs\";\n\
+                    export function main() {\n  const j = new Jobs(\"all\");\n  j.add(\"digest\", {}, { repeat: 1 });\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
+        let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
+        let e = crate::Entry {
+            entry: "main.ts#main".into(),
+            actor: "Scheduler".into(),
+            event: None,
+            site: Some("main.ts:digest:schedule".into()),
+        };
+        let h = crate::check::check_sources(&sources, &[("digest".to_owned(), e.clone())], &catalog);
+        assert_eq!(h[0].problem, None, "{h:?}");
+        let opts = crate::Options { catalog, ..crate::Options::new(crate::Tier::One, crate::Level::Function) };
+        let m = crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
+        let touches = m.touches();
+        let to: Vec<Option<&str>> = touches.iter().filter(|t| !t.from_actor).map(|t| t.target.as_deref()).collect();
+        assert_eq!(to, [Some("digest")]);
+    }
+
+    /// The health of `site` as `entry`'s Scheduler use case, and the queues its analysis sends to.
+    fn schedule_runs(files: &[(&str, &str)], catalog: &str, entry: &str, site: &str) -> (Option<String>, Vec<Option<String>>) {
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
+        let e = crate::Entry { entry: entry.into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+        let h = crate::check::check_sources(&sources, &[("case".to_owned(), e.clone())], &catalog);
+        let opts = crate::Options { catalog, ..crate::Options::new(crate::Tier::One, crate::Level::Function) };
+        let to = crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).map_or_else(
+            |err| vec![Some(format!("{err}"))],
+            |m| m.touches().iter().filter(|t| !t.from_actor).map(|t| t.target.clone()).collect(),
+        );
+        (h[0].problem.clone(), to)
+    }
+
+    /// An adapter declared in the same file, implementing the catalog's interface, is a queue
+    /// client as the walk finds it (`interface_sink`): its repeatable add is a schedule.
+    #[test]
+    fn a_same_file_adapter_makes_a_schedule() {
+        let catalog =
+            "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n";
+        let main = "import type { QueueClient } from \"@acme/queue\";\n\
+                    class LocalQueueClient implements QueueClient {\n  constructor(readonly name: string) {}\n  \
+                    add(job: string, data: object, options: object): void {}\n}\n\
+                    export function main() {\n  const q = new LocalQueueClient(\"digest\");\n  q.add(\"x\", {}, { repeat: 1 });\n}\n";
+        let package = "{ \"name\": \"@acme/queue\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(job: string, data: object, options: object): void;\n}\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", index)];
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+        // Behind a barrel that imports the interface and exports it again, or exported under
+        // another name, it is still the catalog's interface.
+        let types = "export interface QueueClient {\n  add(job: string, data: object, options: object): void;\n}\n";
+        let barrel = "import type { QueueClient } from \"./types\";\nexport type { QueueClient };\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", barrel), ("queue/src/types.ts", types)];
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let aliased =
+            "interface Client {\n  add(job: string, data: object, options: object): void;\n}\nexport { Client as QueueClient };\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", aliased)];
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
+    }
+
+    /// The first sink that fits a call decides, as the walk's lookup does (`Catalog::sink`): a
+    /// `QueueClient.*` with no options argument before `QueueClient.add` makes no schedule.
+    #[test]
+    fn the_first_matching_sink_decides_a_schedule() {
+        let any = "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"QueueClient.*\"\npayload = 1\nactor = \"Queue\"\n";
+        let add = "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n";
+        let main = "import type { QueueClient } from \"@acme/queue\";\n\
+                    class LocalQueueClient implements QueueClient {\n  constructor(readonly name: string) {}\n  \
+                    add(job: string, data: object, options: object): void {}\n}\n\
+                    export function main() {\n  const q = new LocalQueueClient(\"digest\");\n  q.add(\"x\", {}, { repeat: 1 });\n}\n";
+        let package = "{ \"name\": \"@acme/queue\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(job: string, data: object, options: object): void;\n}\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", index)];
+        assert!(schedules(&files, &format!("{any}{add}")).is_empty());
+        let catalog = format!("{add}{any}");
+        assert_eq!(schedules(&files, &catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&files, &catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+        // On a value the function was handed, a `module = "*"` sink with no options argument first decides too.
+        let wild = "[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\n";
+        let wild_repeat = format!("{wild}repeat_arg = 2\n");
+        let handed = "export function main(context: { dispatch(q: string, job: object, o: object): void }) {\n  \
+                      context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
+        assert!(schedules(&[("main.ts", handed)], &format!("{wild}{wild_repeat}")).is_empty());
+        assert_eq!(schedules(&[("main.ts", handed)], &format!("{wild_repeat}{wild}")), ["digest schedule | main.ts:digest:schedule"]);
+        // The sink of a client made by `new` decides before any `module = "*"` one, as `Run::sink`
+        // looks: one that fits and makes no schedule leaves none for a wildcard of the method to make.
+        let wild_add = "[[sink]]\nmodule = \"*\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        assert!(schedules(&files, &format!("{any}{wild_add}")).is_empty());
+        // A client of no known type fits every sink: which one the walk finds is not known, so a
+        // wildcard of the method is still tried.
+        let other = "[[sink]]\nmodule = \"@acme/other\"\nfunction = \"Other.dispatch\"\npayload = 1\nactor = \"Queue\"\n";
+        let untyped = "export function main(provider: any) {\n  const q = provider.createQueue(\"digest\");\n  \
+                       q.dispatch(\"digest\", {}, { repeat: 1 });\n}\n";
+        assert_eq!(schedules(&[("main.ts", untyped)], &format!("{other}{wild_repeat}")), ["digest schedule | main.ts:digest:schedule"]);
+    }
+
+    /// A client a call made, of no type a lookup knows, fits every sink of its method: the first
+    /// that schedules the add is the one, so a project's `QueueClient.add` with its own options
+    /// argument is found after the built-in bullmq `Queue.add`, as the walk finds it by the type.
+    #[test]
+    fn an_untyped_client_is_scheduled_by_the_first_sink_that_schedules_it() {
+        let catalog = "[[sink]]\nmodule = \"@acme/q\"\nfunction = \"QueueClient.add\"\npayload = 0\nactor = \"Queue\"\nrepeat_arg = 1\n";
+        let package = "{ \"name\": \"@acme/q\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(data: object, options?: object): Promise<void>;\n}\n\
+                     export interface QueueProvider {\n  createQueue(name: string): QueueClient;\n}\n";
+        let main = "import type { QueueProvider } from \"@acme/q\";\n\
+                    export async function main(provider: QueueProvider) {\n  await provider.createQueue(\"mail\").add({}, { repeat: 1 });\n}\n";
+        let files = [("main.ts", main), ("q/package.json", package), ("q/src/index.ts", index)];
+        assert_eq!(schedules(&files, catalog), ["mail schedule | main.ts:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+    }
+
+    /// Options an async helper returns repeat when awaited, inline or through a `const`, as the
+    /// walk reads `await` (Rule 6.18).
+    #[test]
+    fn awaited_repeating_options_are_a_schedule() {
+        let opts = "export async function options() {\n  return { repeat: { every: 1 } };\n}\n";
+        for body in ["q.add(\"x\", {}, await options());", "const o = await options();\n  q.add(\"x\", {}, o);"] {
+            let main = format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ options }} from \"./opts\";\n\
+                 export async function main() {{\n  const q = new Queue(\"mail\");\n  {body}\n}}\n"
+            );
+            let files = [("main.ts", main.as_str()), ("opts.ts", opts)];
+            assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{main}");
+            let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{main}");
+        }
+    }
+
+    /// A parameter hides an imported function of its name: `options()` there is not the helper
+    /// whose object repeats, as the walk calls it.
+    #[test]
+    fn a_parameter_hides_an_imported_repeat_helper() {
+        let opts = "export function options() {\n  return { repeat: { every: 1 } };\n}\n";
+        let main = |params: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ options }} from \"./opts\";\n\
+                 export function main({params}) {{\n  const q = new Queue(\"mail\");\n  q.add(\"x\", {{}}, options());\n}}\n"
+            )
+        };
+        let hidden = main("options: () => object");
+        assert!(schedules(&[("main.ts", &hidden), ("opts.ts", opts)], "").is_empty(), "{hidden}");
+        let free = main("");
+        assert_eq!(schedules(&[("main.ts", &free), ("opts.ts", opts)], ""), ["mail schedule | main.ts:mail:schedule"]);
+        // So does a function the body declares, hoisted: before the add or after it, or in its block.
+        let local = "function options() {\n    return {};\n  }";
+        for body in [
+            format!("  {local}\n  const q = new Queue(\"mail\");\n  q.add(\"x\", {{}}, options());"),
+            format!("  const q = new Queue(\"mail\");\n  q.add(\"x\", {{}}, options());\n  {local}"),
+            format!("  const q = new Queue(\"mail\");\n  {{\n  q.add(\"x\", {{}}, options());\n  {local}\n  }}"),
+        ] {
+            let text = format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ options }} from \"./opts\";\nexport function main() {{\n{body}\n}}\n"
+            );
+            assert!(schedules(&[("main.ts", &text), ("opts.ts", opts)], "").is_empty(), "{text}");
+        }
+    }
+
+    /// An add the walk does not run in setup is no schedule: one inside a DOM element's event
+    /// prop, or a `useCallback` nothing calls. A `useCallback` the component calls is run.
+    #[test]
+    fn an_add_in_a_deferred_function_is_no_schedule() {
+        let page = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ useCallback, useEffect, useLayoutEffect, useMemo }} from \"react\";\n\
+                 export function Page() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n"
+            )
+        };
+        let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
+        for body in [
+            format!("  return <button onClick={{() => {add}}}>x</button>;"),
+            format!("  const save = useCallback(() => {add}, []);\n  return <button>x</button>;"),
+            format!("  return <button onClick={{useCallback(() => {add}, [])}}>x</button>;"),
+            // A React hook's functions run when React calls them, which the walk does not, except `useMemo`'s.
+            format!("  useEffect(() => {{ {add}; }}, []);\n  return <button>x</button>;"),
+            format!("  useLayoutEffect(() => {{ {add}; }}, []);\n  return <button>x</button>;"),
+            format!("  function every() {{ {add}; }}\n  useEffect(() => every(), []);\n  return <button>x</button>;"),
+        ] {
+            let text = page(&body);
+            assert!(schedules(&[("Page.tsx", &text)], "").is_empty(), "{text}");
+        }
+        let memo = page(&format!("  const v = useMemo(() => {add}, []);\n  return <button>{{v}}</button>;"));
+        let files = [("Page.tsx", memo.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | Page.tsx:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, "", "Page.tsx#Page", "Page.tsx:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+        let called = page(&format!("  const save = useCallback(() => {add}, []);\n  save();\n  return <button>x</button>;"));
+        let files = [("Page.tsx", called.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | Page.tsx:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, "", "Page.tsx#Page", "Page.tsx:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+    }
+
+    /// The walk calls no function a DOM element's attribute holds in setup: an entry prop a catalog
+    /// names (`props = "action"`) runs on its own, like `onClick`, and any other is data
+    /// (`flow::Run::eval_jsx`). An add in one, inline or by name, is no schedule.
+    #[test]
+    fn an_add_in_a_dom_elements_attribute_is_no_schedule() {
+        let catalog = "[[entry_point]]\nform = \"jsx\"\nprops = \"action\"\nactor = \"User\"\n";
+        let page = |body: &str| {
+            format!("import {{ Queue }} from \"bullmq\";\nexport function Page() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n")
+        };
+        let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
+        for body in [
+            format!("  return <form action={{() => {add}}}>x</form>;"),
+            format!("  const save = () => {add};\n  return <form action={{save}}>x</form>;"),
+            format!("  return <form ref={{() => {add}}}>x</form>;"),
+            format!("  return <button onClick={{() => {add}}}>x</button>;"),
+        ] {
+            let text = page(&body);
+            let files = [("Page.tsx", text.as_str())];
+            assert!(schedules(&files, catalog).is_empty(), "{text}");
+            let (_, to) = schedule_runs(&files, catalog, "Page.tsx#Page", "Page.tsx:mail:schedule");
+            assert_ne!(to, [Some("mail".to_owned())], "the walk does not run it either: {text}");
+        }
+    }
+
+    /// A function an entry point registers runs later, as its own use case, not in setup
+    /// (Rule 6.15): an add in it is no schedule. The call's other arguments still run.
+    #[test]
+    fn an_add_in_a_registered_handler_is_no_schedule() {
+        let main = |args: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport cron from \"node-cron\";\nexport function main() {{\n  \
+                 const q = new Queue(\"mail\");\n  cron.schedule({args});\n}}\n"
+            )
+        };
+        let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
+        // The registration itself is the Scheduler's use case too; only adds' sites end in `:schedule`.
+        let adds =
+            |text: &str| -> Vec<String> { schedules(&[("main.ts", text)], "").into_iter().filter(|s| s.ends_with(":schedule")).collect() };
+        let registered = main(&format!("\"* * * * *\", () => {add}"));
+        assert_eq!(adds(&registered), Vec::<String>::new(), "{registered}");
+        // Argument 0 is no handler: a function there is run where the call is.
+        let other = main(&format!("(() => {add})(), () => undefined"));
+        assert_eq!(adds(&other), ["mail schedule | main.ts:mail:schedule"]);
+    }
+
+    /// Options a local `const` holds repeat as the walk reads the value: `const opts = { repeat };
+    /// q.add(…, opts)` is a schedule. A parameter of its name around the add hides it.
+    #[test]
+    fn options_a_local_const_holds_repeat() {
+        let main = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n  \
+                 const opts = {{ repeat: {{ every: 1000 }} }};\n{body}\n}}\n"
+            )
+        };
+        let local = main("  q.add(\"x\", {}, opts);");
+        let files = [("main.ts", local.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+        let hidden = main("  const later = (opts: object) => q.add(\"x\", {}, opts);\n  later({});");
+        assert!(schedules(&[("main.ts", &hidden)], "").is_empty(), "{hidden}");
+        // So does a function of its name the inner body hoists.
+        let hoisted = main("  const later = () => {\n    q.add(\"x\", {}, opts);\n    function opts() {}\n  };\n  later();");
+        assert!(schedules(&[("main.ts", &hoisted)], "").is_empty(), "{hoisted}");
+    }
+
+    /// Options a local function returns repeat as a workspace function's do: the walk runs local helpers.
+    /// A parameter of the helper's name hides it.
+    #[test]
+    fn options_a_local_function_returns_repeat() {
+        let main = |body: &str| {
+            format!("import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n")
+        };
+        for helper in [
+            "  function options() {\n    return { repeat: { every: 1000 } };\n  }",
+            "  const options = () => ({ repeat: { every: 1000 } });",
+            "  const options = function () {\n    return { repeat: { every: 1000 } };\n  };",
+        ] {
+            let text = main(&format!("{helper}\n  q.add(\"tick\", {{}}, options());"));
+            let files = [("main.ts", text.as_str())];
+            assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+        // One that returns no repeat is no schedule.
+        let plain = main("  function options() {\n    return { delay: 1 };\n  }\n  q.add(\"tick\", {}, options());");
+        assert!(schedules(&[("main.ts", &plain)], "").is_empty(), "{plain}");
+        let hidden = main(
+            "  function options() {\n    return { repeat: { every: 1000 } };\n  }\n  \
+             const later = (options: () => object) => q.add(\"x\", {}, options());\n  later(() => ({}));",
+        );
+        assert!(schedules(&[("main.ts", &hidden)], "").is_empty(), "{hidden}");
+    }
+
+    /// A handler an entry point registers on a typed receiver (`jobs: Jobs`, `this.jobs` of a
+    /// field typed `Jobs`) runs later too, as the walk names the call by the type: an add in it
+    /// is no schedule. An untyped receiver of that name is no `Jobs`.
+    #[test]
+    fn an_add_in_a_handler_registered_on_a_typed_receiver_is_no_schedule() {
+        let catalog = "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.registerAfter\"\nhandler = 1\nactor = \"Queue\"\n";
+        let head = "import { Queue } from \"bullmq\";\nimport type { Jobs } from \"@acme/jobs\";\n";
+        let add = "q.add(\"x\", {}, { repeat: 1 })";
+        let adds = |text: &str| -> Vec<String> {
+            schedules(&[("main.ts", text)], catalog).into_iter().filter(|s| s.ends_with(":schedule")).collect()
+        };
+        let param = format!(
+            "{head}export function main(jobs: Jobs) {{\n  const q = new Queue(\"mail\");\n  jobs.registerAfter(\"x\", () => {add});\n}}\n"
+        );
+        assert_eq!(adds(&param), Vec::<String>::new(), "{param}");
+        let field = format!(
+            "{head}export class Worker {{\n  private jobs: Jobs;\n  start() {{\n    const q = new Queue(\"mail\");\n    \
+             this.jobs.registerAfter(\"x\", () => {add});\n  }}\n}}\n"
+        );
+        assert_eq!(adds(&field), Vec::<String>::new(), "{field}");
+        // An arrow in the method keeps its `this`: the field's class still names the call.
+        let nested = format!(
+            "{head}export class Worker {{\n  private jobs: Jobs;\n  start() {{\n    const q = new Queue(\"mail\");\n    \
+             const go = () => this.jobs.registerAfter(\"x\", () => {add});\n    go();\n  }}\n}}\n"
+        );
+        assert_eq!(adds(&nested), Vec::<String>::new(), "{nested}");
+        let untyped = param.replace("main(jobs: Jobs)", "main(jobs)");
+        assert_eq!(adds(&untyped), ["mail schedule | main.ts:mail:schedule"]);
+    }
+
+    /// A named function the setup reaches only through what it does not run (a handler an entry
+    /// point registers, an element's inline event prop, a `useCallback` bound to no name or never
+    /// called) does not run in setup: its add is no schedule. Called directly, or through a
+    /// `useCallback` the component calls by name, it runs.
+    #[test]
+    fn an_add_reached_only_through_a_deferred_function_is_no_schedule() {
+        let page = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ useCallback }} from \"react\";\nimport cron from \"node-cron\";\n\
+                 export function Page() {{\n  const q = new Queue(\"mail\");\n  \
+                 const enqueue = () => q.add(\"x\", {{}}, {{ repeat: {{ every: 1 }} }});\n{body}\n}}\n"
+            )
+        };
+        let adds =
+            |text: &str| -> Vec<String> { schedules(&[("Page.tsx", text)], "").into_iter().filter(|s| s.ends_with(":schedule")).collect() };
+        for body in [
+            "  cron.schedule(\"* * * * *\", () => enqueue());\n  return null;",
+            "  return <button onClick={() => enqueue()}>x</button>;",
+            "  const save = useCallback(() => enqueue(), []);\n  return <button>x</button>;",
+            "  return <button onClick={useCallback(() => enqueue(), [])}>x</button>;",
+        ] {
+            let text = page(body);
+            assert_eq!(adds(&text), Vec::<String>::new(), "{text}");
+        }
+        for body in ["  enqueue();\n  return null;", "  const save = useCallback(() => enqueue(), []);\n  save();\n  return null;"] {
+            let text = page(body);
+            assert_eq!(adds(&text), ["mail schedule | Page.tsx:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("Page.tsx", &text)], "", "Page.tsx#Page", "Page.tsx:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+    }
+
+    /// A function the setup returns, an arrow's body makes or a property of an object bound to no
+    /// name holds is only made: the walk does not run it there, even an object handed to a call. An
+    /// add in it is no schedule, nor one a named
+    /// function makes that only such a function calls. One called at once or handed a call runs, and
+    /// so does one called through the name its object is bound to.
+    #[test]
+    fn an_add_in_a_function_the_setup_only_makes_is_no_schedule() {
+        let main = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\ndeclare function register(o: object): void;\nexport function main() {{\n  \
+                 const q = new Queue(\"mail\");\n  const enqueue = () => q.add(\"x\", {{}}, {{ repeat: {{ every: 1 }} }});\n{body}\n}}\n"
+            )
+        };
+        let add = "q.add(\"x\", {}, { repeat: { every: 1 } })";
+        for body in [
+            format!("  return () => {{ {add}; }};"),
+            format!("  const f = () => () => {{ {add}; }};\n  f();"),
+            format!("  register({{ run: () => {{ {add}; }} }});"),
+            format!("  return {{ run() {{ {add}; }} }};"),
+            "  return () => enqueue();".to_owned(),
+            "  register({ run: () => enqueue() });".to_owned(),
+            // Nor through a workspace function handed the object, which the walk does not call it from.
+            format!("  runAll({{ run: () => {{ {add}; }} }});\n  function runAll(o: {{ run: () => void }}) {{\n    o.run();\n  }}"),
+            // Nor one of an object bound to a name that is not called through it, as discovery reads it (`Entries`).
+            format!("  const jobs = {{ run: () => {{ {add}; }} }};"),
+            format!("  const jobs = {{ run() {{ {add}; }} }};\n  register(jobs);"),
+            format!("  const jobs = {{ inner: {{ run: () => {{ {add}; }} }} }};"),
+            "  const jobs = { run: () => enqueue() };".to_owned(),
+        ] {
+            let text = main(&body);
+            let files = [("main.ts", text.as_str())];
+            assert!(schedules(&files, "").is_empty(), "{text}");
+            let (_, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert_ne!(to, [Some("mail".to_owned())], "the walk does not run it either: {text}");
+        }
+        for body in [
+            format!("  (() => {{ {add}; }})();"),
+            format!("  ['a'].forEach(() => {{ {add}; }});"),
+            format!("  register(() => {{ {add}; }});"),
+            "  register(() => enqueue());".to_owned(),
+            // An object bound to a name may be called through it, as the walk does.
+            format!("  const jobs = {{ run: () => {{ {add}; }} }};\n  jobs.run();"),
+            format!("  const jobs = {{ run() {{ {add}; }} }};\n  jobs.run();"),
+            "  const jobs = { run: () => enqueue() };\n  jobs.run();".to_owned(),
+        ] {
+            let text = main(&body);
+            let files = [("main.ts", text.as_str())];
+            assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+    }
+
+    /// A parameter or local hides an imported class of its name, and a namespace import's root:
+    /// `new Queue("mail")` there is not the `bullmq` one, as the walk reads it.
+    #[test]
+    fn a_parameter_hides_an_imported_client_class() {
+        let given = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport * as bull from \"bullmq\";\ninterface Other {{ new (n: string): any }}\n{body}\n"
+            )
+        };
+        for body in [
+            "export function main(Queue: Other) {\n  const q = new Queue(\"mail\");\n  q.add(\"x\", {}, { repeat: { every: 1 } });\n}",
+            "export function main(bull: { Queue: Other }) {\n  const q = new bull.Queue(\"mail\");\n  q.add(\"x\", {}, { repeat: { every: 1 } });\n}",
+            "export function main(make: () => Other) {\n  const Queue = make();\n  const q = new Queue(\"mail\");\n  \
+             q.add(\"x\", {}, { repeat: { every: 1 } });\n}",
+        ] {
+            let text = given(body);
+            assert!(schedules(&[("main.ts", &text)], "").is_empty(), "{text}");
+        }
+        let around = given("export function main() {\n  const q = new Queue(\"mail\");\n  q.add(\"x\", {}, { repeat: { every: 1 } });\n}");
+        assert_eq!(schedules(&[("main.ts", &around)], ""), ["mail schedule | main.ts:mail:schedule"]);
+    }
+
+    /// A `module = "*"` sink that names its queue by an argument is a schedule on any value the
+    /// function was handed or binds, as the walk finds it (Rule 6.14): no client made for a queue.
+    #[test]
+    fn a_wildcard_sink_with_a_target_argument_schedules_on_a_parameter() {
+        let catalog = "[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        let main = "export function main(context: { dispatch(q: string, job: object, o: object): void }) {\n  \
+                    context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
+        assert_eq!(schedules(&[("main.ts", main)], catalog), ["digest schedule | main.ts:digest:schedule"]);
+        // Its method matches with `*` as the catalog's lookup does.
+        let any = catalog.replace("\"dispatch\"", "\"*\"");
+        assert_eq!(schedules(&[("main.ts", main)], &any), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&[("main.ts", main)], catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+        // A global's or an import's dispatch is no value the code was handed.
+        let global = "import { context } from \"./ctx\";\nexport function main() {\n  context.dispatch(\"digest\", {}, { repeat: { every: 1 } });\n}\n";
+        let ctx = "export const context = { dispatch(q: string, job: object, o: object) {} };\n";
+        assert!(schedules(&[("main.ts", global), ("ctx.ts", ctx)], catalog).is_empty());
+    }
+
+    /// A sink's class and method match with `*` as the walk's catalog lookup does: `Jobs.*` and
+    /// `*.add` both name `new Jobs("mail").add(…)`.
+    #[test]
+    fn a_schedule_sink_matches_a_wildcard_class_or_method() {
+        let main = "import { Jobs } from \"@acme/jobs\";\n\
+                    export function main() { const j = new Jobs(\"mail\"); j.add({}, { repeat: 1 }); }\n";
+        for function in ["Jobs.*", "*.add"] {
+            let catalog =
+                format!("[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"{function}\"\npayload = 0\nactor = \"Queue\"\nrepeat_arg = 1\n");
+            assert_eq!(schedules(&[("main.ts", main)], &catalog), ["mail schedule | main.ts:mail:schedule"], "{function}");
+        }
+    }
+
+    /// A client made at the module's top level is a store the walk changes, not a sink it calls:
+    /// its repeatable add is no schedule, only one a function makes is.
+    #[test]
+    fn a_module_level_client_has_no_schedule() {
+        let main = "import { Queue } from \"bullmq\";\nconst q = new Queue(\"mail\");\n\
+                    export function main() {\n  q.add(\"x\", {}, { repeat: { every: 1000 } });\n}\n";
+        assert!(schedules(&[("main.ts", main)], "").is_empty());
+    }
+
+    /// What `files` suggests, by id and site, and the health of `site` as a Click of `entry`.
+    fn dom_events(files: &[(&str, &str)], entry: &str, site: &str) -> (Vec<String>, Option<String>) {
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let catalog = Catalog::builtin();
+        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
+        let mut broken = Vec::new();
+        let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
+        let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
+        let found = super::find(&ws, &programs).into_iter().map(|s| format!("{} | {}", s.id, s.entry.site.unwrap_or_default())).collect();
+        let e = crate::Entry { entry: entry.into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+        let h = crate::check::check_sources(&sources, &[("case".to_owned(), e)], &catalog);
+        (found, h[0].problem.clone())
+    }
+
+    /// A handler destructured from what a workspace function returns is made there, and the walk
+    /// runs it (Rule 1.21): its DOM event is a use case, and its site is healthy. One from an
+    /// outside package's call may be data, and is not.
+    #[test]
+    fn a_handler_destructured_from_a_workspace_call_names_a_dom_event() {
+        let hook = "export function useMarker() {\n  return { mark: () => \"marked\" };\n}\n";
+        let page = |from: &str| {
+            format!(
+                "import {{ useMarker }} from \"{from}\";\nexport function Page() {{\n  const {{ mark }} = useMarker();\n  \
+                 return <button onClick={{mark}}>x</button>;\n}}\n"
+            )
+        };
+        let ours = page("./useMarker");
+        let files = [("useMarker.ts", hook), ("Page.tsx", ours.as_str())];
+        let (found, problem) = dom_events(&files, "Page.tsx#Page", "Page.tsx:mark");
+        assert_eq!(found, ["page-mark-click | Page.tsx:mark"]);
+        assert_eq!(problem, None);
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let e = crate::Entry {
+            entry: "Page.tsx#Page".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("Page.tsx:mark".into()),
+        };
+        let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
+        crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
+        let theirs = page("outside-hooks");
+        let (found, problem) = dom_events(&[("Page.tsx", theirs.as_str())], "Page.tsx#Page", "Page.tsx:mark");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+        // A parameter of the hook's name hides the import: the walk calls the parameter.
+        let hidden = ours.replace("export function Page()", "export function Page(useMarker: () => { mark: string })");
+        let (found, problem) = dom_events(&[("useMarker.ts", hook), ("Page.tsx", hidden.as_str())], "Page.tsx#Page", "Page.tsx:mark");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+    }
+
+    /// A name bound from a workspace call is a handler when the callee returns a function, or an
+    /// object whose key holds one (made there, or a function the callee makes, `return { mark }`):
+    /// the walk runs it. A key holding data (a prop forwarded) is no handler, and a return that
+    /// cannot be read (another call's result) is neither offered nor reported broken.
+    #[test]
+    fn a_handler_bound_from_a_workspace_call_is_read_from_what_it_returns() {
+        let make = "export function makeSave() {\n  return () => fetch(\"/save\");\n}\n\
+                    export function getActions(props: { onSave: () => void }) {\n  return { onSave: props.onSave };\n}\n\
+                    export function useMarker() {\n  const mark = () => \"marked\";\n  return { mark };\n}\n\
+                    export function later() {\n  return makeSave();\n}\n";
+        let page = |bind: &str, name: &str| {
+            format!(
+                "import {{ makeSave, getActions, useMarker, later }} from \"./make\";\n\
+                 export function Page(props: {{ onSave: () => void }}) {{\n  {bind};\n  \
+                 return <button onClick={{{name}}}>x</button>;\n}}\n"
+            )
+        };
+        let run = |bind: &str, name: &str| {
+            let text = page(bind, name);
+            dom_events(&[("make.ts", make), ("Page.tsx", text.as_str())], "Page.tsx#Page", &format!("Page.tsx:{name}"))
+        };
+        let (found, problem) = run("const save = makeSave()", "save");
+        assert_eq!((found, problem), (vec!["page-save-click | Page.tsx:save".to_owned()], None));
+        let (found, problem) = run("const { mark } = useMarker()", "mark");
+        assert_eq!((found, problem), (vec!["page-mark-click | Page.tsx:mark".to_owned()], None));
+        let (found, problem) = run("const { onSave } = getActions(props)", "onSave");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+        let (found, problem) = run("const save = later()", "save");
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(problem, None);
+        // Such a name hides the file's function of that name: still not offered.
+        let shadowing = format!("{}export function save() {{\n  fetch(\"/top\");\n}}\n", page("const save = later()", "save"));
+        let (found, _) = dom_events(&[("make.ts", make), ("Page.tsx", shadowing.as_str())], "Page.tsx#Page", "Page.tsx:save");
+        assert!(!found.iter().any(|f| f.starts_with("page-save-click")), "{found:?}");
+        // And the walk runs the function returned.
+        let text = page("const save = makeSave()", "save");
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            [("make.ts", make), ("Page.tsx", text.as_str())].iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let e = crate::Entry {
+            entry: "Page.tsx#Page".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("Page.tsx:save".into()),
+        };
+        crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function)).unwrap();
+    }
+
+    /// A workspace function the file imports names a DOM event's handler, as the walk runs it
+    /// (`flow::Run::eval_jsx`); an imported value that is no function does not, nor does a
+    /// parameter of its name.
+    #[test]
+    fn an_imported_workspace_function_names_a_dom_event() {
+        let actions = "export function save() {\n  return \"saved\";\n}\nexport const label = \"x\";\n";
+        let page = |handed: &str| {
+            format!(
+                "import {{ save, label }} from \"./actions\";\nexport function Component() {{\n  \
+                 return <button onClick={{{handed}}}>{{label}}</button>;\n}}\n"
+            )
+        };
+        let ours = page("save");
+        let files = [("actions.ts", actions), ("Component.tsx", ours.as_str())];
+        let (found, problem) = dom_events(&files, "Component.tsx#Component", "Component.tsx:save");
+        assert_eq!(found, ["component-save-click | Component.tsx:save"]);
+        assert_eq!(problem, None);
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let e = crate::Entry {
+            entry: "Component.tsx#Component".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("Component.tsx:save".into()),
+        };
+        let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
+        crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
+        let data = page("label");
+        let (found, problem) =
+            dom_events(&[("actions.ts", actions), ("Component.tsx", &data)], "Component.tsx#Component", "Component.tsx:label");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+        let hidden = ours.replace("export function Component()", "export function Component({ save }: { save: () => void })");
+        let (found, problem) =
+            dom_events(&[("actions.ts", actions), ("Component.tsx", &hidden)], "Component.tsx#Component", "Component.tsx:save");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+    }
+
+    /// A component's parameter hides a function of that name the file makes: `onClick={save}` in
+    /// `Button({ save })` is a prop, whoever renders Button makes it, so it is no use case.
+    #[test]
+    fn a_parameter_hides_a_handler_of_its_name() {
+        let button = "function save() {\n  return \"saved\";\n}\n\
+                      export function Button({ save }: { save: () => void }) {\n  return <button onClick={save}>x</button>;\n}\n";
+        let (found, problem) = dom_events(&[("Button.tsx", button)], "Button.tsx#Button", "Button.tsx:save");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+    }
+
+    /// An object's key names the last of a member path (`handlers.remove`), as the walk reads it,
+    /// but no bare handler: `onClick={remove}` is unbound there.
+    #[test]
+    fn an_object_key_names_a_member_path_handler_only() {
+        let row = |handed: &str| {
+            format!(
+                "export function Row() {{\n  const handlers = {{ remove: () => \"removed\" }};\n  return <button onClick={{{handed}}} />;\n}}\n"
+            )
+        };
+        let (found, problem) = dom_events(&[("Row.tsx", &row("handlers.remove"))], "Row.tsx#Row", "Row.tsx:remove");
+        assert_eq!(found, ["row-remove-click | Row.tsx:remove"], "{found:?}");
+        assert_eq!(problem, None);
+        let (found, problem) = dom_events(&[("Row.tsx", &row("remove"))], "Row.tsx#Row", "Row.tsx:remove");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+    }
 
     #[test]
     fn test_files_are_skipped() {
@@ -1450,5 +3807,23 @@ mod tests {
         let s = super::Suggestion { id: "save".into(), title: "Save".into(), entry, at: "App.tsx:3".into(), package: None };
         let toml = s.to_toml("src").unwrap();
         assert!(toml.contains("event = \"Click\"\n"), "{toml}");
+    }
+
+    /// A queue named by a dotted string keeps its whole name, as the walk and a stage's `name` do:
+    /// two queues ending alike are two schedules, each healthy and sending to its own queue (Rule 6.18).
+    #[test]
+    fn dotted_queue_names_are_two_schedules() {
+        let main = "import { Queue } from \"bullmq\";\n\
+                    export async function main() {\n\
+                    \x20 await new Queue(\"billing.digest\").add(\"tick\", {}, { repeat: { every: 1000 } });\n\
+                    \x20 await new Queue(\"marketing.digest\").add(\"tick\", {}, { repeat: { every: 1000 } });\n}\n";
+        let files = [("main.ts", main)];
+        assert_eq!(
+            schedules(&files, ""),
+            ["billing-digest schedule | main.ts:billing-digest:schedule", "marketing-digest schedule | main.ts:marketing-digest:schedule"]
+        );
+        for q in ["billing-digest", "marketing-digest"] {
+            assert_eq!(schedule_runs(&files, "", "main.ts#main", &format!("main.ts:{q}:schedule")), (None, vec![Some(q.to_owned())]));
+        }
     }
 }

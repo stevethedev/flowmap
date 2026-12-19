@@ -1,0 +1,13 @@
+actor Queue : receives Queue.add
+actor Scheduler : schedule main.ts:digest:schedule
+actor Server : answers fetch
+exchange actor:Scheduler -> main.ts#main : {input, job, status} -> ∅
+exchange main.ts#main -> actor:Queue : {'send', job, payload, repeat} -> ∅
+exchange main.ts#main -> actor:Server : {'/settings'} -> {settings}
+exchange main.ts#main -> store:main.ts#payload : {input} -> ∅
+exchange main.ts#main -> store:main.ts#payload : ∅ -> {payload}
+annotate main.ts#main : delivers {job, payload}
+annotate main.ts#main : reads {payload}
+annotate main.ts#main : updates {job} from {settings}
+annotate store:main.ts#payload : updates {payload} from {input}
+part pattern of repeat

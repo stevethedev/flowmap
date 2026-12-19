@@ -12,12 +12,14 @@ use crate::start::{self, Draft, StartFrom};
 use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
+use crate::upkeep::{self, NOT_OFFERED, Repoint};
 use crate::{
     Across, Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Ranked, Renamed, Res, SUPERSEDED, Shown,
     Started, Step, SuggestedUseCase, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled,
     step, store_compiler, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
+use flowmap_core::check::Health;
 use flowmap_core::flow::Model;
 use flowmap_core::tsgo::FileChanges;
 use flowmap_core::unknown::{Key, UnknownCall};
@@ -282,6 +284,8 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
 /// A change a command made to `.flowmap/use-cases.toml`, by use case id.
 enum Took<'a> {
     Started(&'a str),
+    /// Pointed at other code (Rule 6.17).
+    Repointed(&'a str),
     Renamed(&'a str, &'a str),
     Removed(&'a str),
 }
@@ -297,8 +301,8 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
         return Err("another project was opened meanwhile".into());
     }
     match *took {
-        // The use case a start added, as it reads back from disk.
-        Took::Started(id) => {
+        // The use case a start added or a repair pointed elsewhere, as it reads back from disk.
+        Took::Started(id) | Took::Repointed(id) => {
             let case = p.read_use_case(id).map_err(|e| e.to_string())?;
             p.cases.insert(id.to_owned(), case);
         }
@@ -322,7 +326,7 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
         // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing of it.
         let removed = match *took {
             Took::Removed(id) => Some(id),
-            Took::Started(_) | Took::Renamed(..) => None,
+            Took::Started(_) | Took::Repointed(_) | Took::Renamed(..) => None,
         };
         forget_removed(state, removed);
     }
@@ -432,6 +436,175 @@ pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> 
     reread(&state, &root, &Took::Removed(&id))
 }
 
+/// Whether each use case still finds its code (design: Teaching Flowmap, Upkeep): a lookup in
+/// each use case's folder, not a walk, with where a broken one may have gone. A key site the
+/// person turned down is not offered again.
+#[tauri::command]
+pub(crate) async fn check_use_cases(state: State<'_, App>) -> Res<Vec<Health>> {
+    let seq = lock(&state.health).begin();
+    let (root, groups, catalog) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        // A folder that is no longer the project's is its own use cases' problem, not the check's.
+        let mut groups = upkeep::Folders::new();
+        for (id, c) in &p.cases {
+            let src = p.inside(&c.source).map_err(|e| format!("{}: {e}", c.source));
+            groups.entry(src).or_insert_with(|| (c.source.clone(), Vec::new())).1.push((id.clone(), c.entry.clone()));
+        }
+        let out = (p.root.to_string_lossy().into_owned(), groups, p.catalog.clone());
+        drop(guard);
+        out
+    };
+    let mut found = tauri::async_runtime::spawn_blocking(move || {
+        upkeep::check_folders(groups, |src, cases| flowmap_core::check::check(src, cases, &catalog).map_err(|e| e.to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    for h in &mut found {
+        if h.key_site.is_some() && state.with_store(|s| s.setting(&upkeep::declined(&root, &h.id))).flatten().is_some() {
+            h.key_site = None;
+        }
+    }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    // A newer check, or another project, may have come since: then this one is not kept.
+    let now = state.root();
+    publish_check(&state, seq, &root, now.as_deref(), found.clone());
+    Ok(found)
+}
+
+/// Keeps what check `seq` of project `root` found, when it is still the newest of the project
+/// open now (`now`), and lets go a repair tried at a place it no longer offers. Health is held
+/// until the try is cleared (health, then trying, as `keep_repair` takes them), so a newer check
+/// cannot finish in between and have its own offered try cleared by this one.
+fn publish_check(state: &App, seq: u64, root: &str, now: Option<&str>, found: Vec<Health>) -> bool {
+    let mut health = lock(&state.health);
+    let mut trying = lock(&state.trying);
+    let let_go = trying.as_ref().is_some_and(|t| upkeep::stale_repair(&t.id, &found));
+    let kept = health.finish(seq, root, now, found);
+    if kept && let_go {
+        *trying = None;
+    }
+    drop(trying);
+    drop(health);
+    kept
+}
+
+/// The use case and the check's word on it, with its job pointed at `entry` and `site`.
+fn repair_job(state: &App, case: &str, entry: String, site: Option<String>) -> Res<Job> {
+    let mut j = job(state, case)?;
+    j.entry = flowmap_core::Entry { entry, site, ..j.entry };
+    Ok(j)
+}
+
+/// The check's word on `case`, of the project open now, while the use case still says what was checked, with the root
+/// of the project it was read for.
+fn health_of(state: &App, case: &str) -> Res<(String, Health)> {
+    let (root, now) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let now = p.cases.get(case).map(|c| (c.entry.entry.clone(), c.entry.site.clone()));
+        let out = (p.root.to_string_lossy().into_owned(), now);
+        drop(guard);
+        out
+    };
+    let h = lock(&state.health).of(Some(&root), case).cloned().ok_or_else(|| "check the use cases again".to_owned())?;
+    let (entry, site) = now.ok_or("no such use case")?;
+    upkeep::still(&h, &entry, site.as_deref())?;
+    Ok((root, h))
+}
+
+/// A broken use case's diagram at one of the check's candidates, before it is re-pointed: a
+/// Tier 1 run kept while it is tried, as a suggestion is (design: Teaching Flowmap). `id` is the
+/// repair's (`upkeep::repair_id`): Rust finds the candidate it points at in its own check, so a
+/// check that lists them in another order cannot try one place for another. With `toggle`, that
+/// box opens or closes in the try's own tree. A run that a newer try, `stop_trying`, a re-point or
+/// another project overtook is not kept.
+#[tauri::command]
+pub(crate) async fn try_repair(state: State<'_, App>, id: String, open: Vec<String>, toggle: Option<find::Toggle>) -> Res<Shown> {
+    let kept = lock(&state.trying).as_ref().filter(|t| t.id == id).map(|t| t.view(&open, toggle.as_ref()));
+    if let Some((view, open)) = kept {
+        return Ok(Shown { open, view });
+    }
+    let root = state.root();
+    let case = lock(&state.health).repair(root.as_deref(), &id).ok_or(NOT_OFFERED)?;
+    // The candidate is found again in the one Health the job is made from.
+    let (_, h) = health_of(&state, &case)?;
+    let entry = lock(&state.project).as_ref().and_then(|p| p.cases.get(&case).map(|c| c.entry.entry.clone())).ok_or("no such use case")?;
+    let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { id: id.clone() }, None)?;
+    let j = repair_job(&state, &case, to, site)?;
+    let at = find::begin(&state.try_generation);
+    let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
+    let (view, open) = t.view(&open, toggle.as_ref());
+    keep_repair(&state, root.as_deref(), at, t)?;
+    Ok(Shown { open, view })
+}
+
+/// Keeps repair try `t`, begun at `at`, while the check of project `root` still offers it: the
+/// check is held while it is kept, so one finishing now drops it after (`publish_check` takes
+/// health, then trying, as this does: no deadlock).
+fn keep_repair(state: &App, root: Option<&str>, at: u64, t: find::Trying) -> Res<()> {
+    let health = lock(&state.health);
+    if health.repair(root, &t.id).is_none() {
+        return Err(NOT_OFFERED.into());
+    }
+    let kept = keep_try(state, at, t);
+    drop(health);
+    kept
+}
+
+/// Keeps try `t`, begun at `at`, unless a newer try, a stop or another project came since.
+fn keep_try(state: &App, at: u64, t: find::Trying) -> Res<()> {
+    if find::install_if_current(&state.trying, &state.try_generation, at, t) { Ok(()) } else { Err("the try was let go".into()) }
+}
+
+/// Points a use case where `to` says: a candidate of the check, a function's box on screen
+/// (of the same folder), or its offered key site. The webview sends no path.
+#[tauri::command]
+pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint) -> Res<Opened> {
+    let (seen, h) = health_of(&state, &case)?;
+    let (root, was, same_folder, folder) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let c = p.cases.get(&case).ok_or("no such use case")?;
+        // Another project may have opened since the check was read: its use case of the same id is not this one.
+        upkeep::same_check(&seen, &p.root.to_string_lossy(), &h, &c.entry.entry, c.entry.site.as_deref())?;
+        let shown = lock(&state.case).clone().and_then(|s| p.cases.get(&s).map(|sc| sc.source == c.source));
+        let was = (c.entry.entry.clone(), c.entry.site.clone());
+        let out = (p.root.clone(), was, shown == Some(true), p.inside(&c.source).ok());
+        drop(guard);
+        out
+    };
+    let (entry, site) = {
+        let guard = lock(&state.analysis);
+        let tree = shown_tree(guard.as_ref().filter(|_| same_folder), folder.as_deref());
+        let t = upkeep::target(&h, &was.0, &to, tree);
+        drop(guard);
+        t?
+    };
+    // What is on disk must still say what was checked: a hand repair saved since is not overwritten.
+    project::repoint_use_case(&root, &case, (&was.0, was.1.as_deref()), &entry, site.as_deref()).map_err(|e| e.to_string())?;
+    // A repair try still running is let go too: it no longer stands for anything.
+    find::stop(&state.trying, &state.try_generation);
+    reread(&state, &root, &Took::Repointed(&case))
+}
+
+/// The tree on screen when it is of `folder`: after a failed run the last diagram stays up, and
+/// may be of the folder the use case named before.
+fn shown_tree<'a>(a: Option<&'a Analysis>, folder: Option<&std::path::Path>) -> Option<&'a Tree> {
+    a.filter(|a| folder == Some(a.src.as_path())).map(|a| &a.tree)
+}
+
+/// The person turned down a use case's key site: it is not offered again.
+#[tauri::command]
+pub(crate) fn decline_key_site(state: State<'_, App>, case: String) -> Res<()> {
+    let root = state.root().ok_or("no project is open")?;
+    state.with_store(|s| s.set_setting(&upkeep::declined(&root, &case), "1")).ok_or("the choice could not be saved")?;
+    if let Some(h) = lock(&state.health).of_mut(Some(&root), &case) {
+        h.key_site = None;
+    }
+    Ok(())
+}
+
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
 fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -466,9 +639,7 @@ pub(crate) async fn try_suggestion(state: State<'_, App>, id: String, open: Vec<
     let (at, j) = try_job(&state, &id)?;
     let t = tauri::async_runtime::spawn_blocking(move || find::Trying::run(&id, &j)).await.map_err(|e| e.to_string())??;
     let (view, open) = t.view(&open, toggle.as_ref());
-    if !find::install_if_current(&state.trying, &state.try_generation, at, t) {
-        return Err("the try was let go".into());
-    }
+    keep_try(&state, at, t)?;
     Ok(Shown { open, view })
 }
 
@@ -1215,6 +1386,22 @@ mod tests {
     }
 
     #[test]
+    fn a_repointed_use_case_takes_its_new_entry_and_leaves_a_pending_hand_edit() {
+        let (dir, state) = installed("repointed");
+        let config = "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        project::repoint_use_case(&dir, "b", ("b.ts#g", None), "c.ts#h", Some("c.ts:3")).unwrap();
+        reread(&state, &root_of(&state), &Took::Repointed("b")).unwrap();
+        let guard = lock(&state.project);
+        let p = guard.as_ref().unwrap();
+        let b = &p.cases["b"];
+        assert_eq!((b.entry.entry.as_str(), b.entry.site.as_deref()), ("c.ts#h", Some("c.ts:3")));
+        assert_eq!(p.cases.get("a").map(|c| c.entry.entry.as_str()), Some("a.ts#f"));
+        drop(guard);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
     fn a_use_case_change_forgets_the_earlier_commit() {
         let (dir, state) = installed("forget-earlier");
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
@@ -1262,6 +1449,113 @@ mod tests {
         assert_eq!(cases, [("a", "T", touches), ("broken", "T", Vec::new())]);
     }
 
+    #[test]
+    fn a_try_overtaken_by_a_stop_a_project_or_a_newer_try_is_not_kept() {
+        let state = App::default();
+        let job = Job {
+            src: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src"),
+            source: ".".into(),
+            tsconfig: None,
+            entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
+            name: "src".into(),
+            catalog: flowmap_core::catalog::Catalog::builtin(),
+            names: flowmap_core::flow::Names::default(),
+            like: None,
+        };
+        let tried = |id: &str| find::Trying::run(id, &job).unwrap();
+        // A repair try begun before the person stopped it, or re-pointed, or opened a project.
+        let stopped = find::begin(&state.try_generation);
+        find::stop(&state.trying, &state.try_generation);
+        keep_try(&state, stopped, tried("repair:a:app.ts#onSubmit@")).unwrap_err();
+        assert!(lock(&state.trying).is_none());
+        // Of two tries, the newer one is kept and the older one, finishing late, is not.
+        let older = find::begin(&state.try_generation);
+        let newer = find::begin(&state.try_generation);
+        keep_try(&state, newer, tried("repair:b:app.ts#onSubmit@")).unwrap();
+        keep_try(&state, older, tried("repair:a:app.ts#onSubmit@")).unwrap_err();
+        assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some("repair:b:app.ts#onSubmit@".to_owned()));
+    }
+
+    #[test]
+    fn a_repair_try_a_newer_check_no_longer_offers_is_not_kept() {
+        let state = App::default();
+        let job = Job {
+            src: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src"),
+            source: ".".into(),
+            tsconfig: None,
+            entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
+            name: "src".into(),
+            catalog: flowmap_core::catalog::Catalog::builtin(),
+            names: flowmap_core::flow::Names::default(),
+            like: None,
+        };
+        let health = |candidates: Vec<flowmap_core::check::Candidate>| Health {
+            id: "a".into(),
+            entry: "old.ts#onSubmit".into(),
+            site: None,
+            problem: Some("old.ts is not in the folder".into()),
+            candidates,
+            key_site: None,
+        };
+        let offered = flowmap_core::check::Candidate { entry: "app.ts#onSubmit".into(), site: None, why: String::new() };
+        let id = upkeep::repair_id("a", "app.ts#onSubmit", None);
+        // The try begins while the check offers its place; a newer check that does not ends first.
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health(vec![offered.clone()])]));
+        let at = find::begin(&state.try_generation);
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health(Vec::new())]));
+        keep_repair(&state, Some("/p"), at, find::Trying::run(&id, &job).unwrap()).unwrap_err();
+        assert!(lock(&state.trying).is_none());
+        // Still offered, it is kept.
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health(vec![offered])]));
+        let at = find::begin(&state.try_generation);
+        keep_repair(&state, Some("/p"), at, find::Trying::run(&id, &job).unwrap()).unwrap();
+        assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id));
+    }
+
+    #[test]
+    fn a_published_check_lets_go_only_a_try_it_no_longer_offers() {
+        let state = App::default();
+        let job = Job {
+            src: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src"),
+            source: ".".into(),
+            tsconfig: None,
+            entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
+            name: "src".into(),
+            catalog: flowmap_core::catalog::Catalog::builtin(),
+            names: flowmap_core::flow::Names::default(),
+            like: None,
+        };
+        let health = |candidates: Vec<flowmap_core::check::Candidate>| Health {
+            id: "a".into(),
+            entry: "old.ts#onSubmit".into(),
+            site: None,
+            problem: Some("old.ts is not in the folder".into()),
+            candidates,
+            key_site: None,
+        };
+        let offered = flowmap_core::check::Candidate { entry: "app.ts#onSubmit".into(), site: None, why: String::new() };
+        let id = upkeep::repair_id("a", "app.ts#onSubmit", None);
+        let at = find::begin(&state.try_generation);
+        keep_try(&state, at, find::Trying::run(&id, &job).unwrap()).unwrap();
+        // A check that still offers the place keeps the try.
+        let seq = lock(&state.health).begin();
+        assert!(publish_check(&state, seq, "/p", Some("/p"), vec![health(vec![offered.clone()])]));
+        assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id.clone()));
+        // An older check, overtaken by a newer one, is not kept and leaves the try alone.
+        let older = lock(&state.health).begin();
+        let newer = lock(&state.health).begin();
+        assert!(publish_check(&state, newer, "/p", Some("/p"), vec![health(vec![offered])]));
+        assert!(!publish_check(&state, older, "/p", Some("/p"), vec![health(Vec::new())]));
+        assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id));
+        // A check that no longer offers it lets it go.
+        let seq = lock(&state.health).begin();
+        assert!(publish_check(&state, seq, "/p", Some("/p"), vec![health(Vec::new())]));
+        assert!(lock(&state.trying).is_none());
+    }
+
     /// A run over the system fixture, with the queue client a sink, as a try would make it.
     fn tried(entry: &str, actor: &str) -> find::Trying {
         let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");
@@ -1291,6 +1585,17 @@ mod tests {
         find::stop(&state.trying, &state.try_generation);
         assert!(!find::install_if_current(&state.trying, &state.try_generation, at, tried("decide.ts#onDecide", "Client")));
         assert!(lock(&state.trying).is_none());
+    }
+
+    #[test]
+    fn a_box_on_screen_points_a_use_case_only_from_the_folder_it_was_analyzed_in() {
+        let saved = tried("deliver.ts#DeliveryStage.handle", "Queue");
+        let a = Analysis { model: saved.model, tree: saved.tree, tier: 1, src: PathBuf::from("/p/src"), like: None };
+        assert!(shown_tree(Some(&a), Some(std::path::Path::new("/p/src"))).is_some());
+        // The use case's folder changed and its run failed: the diagram up is of the old folder.
+        assert!(shown_tree(Some(&a), Some(std::path::Path::new("/p/web"))).is_none());
+        assert!(shown_tree(Some(&a), None).is_none());
+        assert!(shown_tree(None, Some(std::path::Path::new("/p/src"))).is_none());
     }
 
     #[test]
