@@ -4688,8 +4688,9 @@ impl<'a> Run<'_, 'a> {
             return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
         }
         // Named before the arguments run, which may rebind the receiver's name; so is the
-        // argument an entry point registers.
+        // argument an entry point registers, and the seam the call is made through.
         let named = self.call_name(frame, &c.callee, &receiver);
+        let seam = self.seam_call(frame, &c.callee, &receiver);
         let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
@@ -4704,7 +4705,7 @@ impl<'a> Run<'_, 'a> {
         // A seam method nothing runs gives what its interface says it returns, typed for the
         // catalog by its package; made from a name (`createQueue(QueueName.Digest)`), it is
         // named by it (Rule 6.18).
-        if let Some((module, function)) = self.seam_call(frame, &c.callee, &receiver)
+        if let Some((module, function)) = seam
             && let Some((tf, t)) = self.ws.seam_returns(&module, &function)
         {
             let package = self.ws.package_of(tf).unwrap_or(module);

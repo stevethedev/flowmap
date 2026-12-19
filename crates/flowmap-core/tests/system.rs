@@ -368,6 +368,21 @@ fn an_interface_exported_under_its_own_name_and_an_alias_keeps_its_own() {
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
 
+/// A package with no root entry, only subpaths, keeps an interface's own name when a file of
+/// it exports it so, though another file aliases it (`export { QueueClient as LegacyClient }`).
+#[test]
+fn a_subpath_only_package_keeps_an_interfaces_own_name_beside_an_alias() {
+    let package = r#"{ "name": "@acme/q", "exports": { "./types": "./src/types.ts", "./legacy": "./src/legacy.ts" } }"#;
+    let types = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 export interface QueueProvider {\n  createQueue(name: string): QueueClient\n}\n";
+    let legacy = "export { QueueClient as LegacyClient } from './types'\n";
+    let main = "import type { QueueProvider } from '@acme/q/types'\n\
+                export async function main(provider: QueueProvider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files =
+        [("packages/q/package.json", package), ("packages/q/src/types.ts", types), ("packages/q/src/legacy.ts", legacy), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
 #[test]
 fn a_tagged_template_sink_goes_to_the_queue_its_value_names_from_its_own_line() {
     let src = [

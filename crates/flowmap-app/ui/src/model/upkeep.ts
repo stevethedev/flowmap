@@ -86,7 +86,7 @@ export interface Counters {
 }
 
 /** Whether a continuation still owns the project, and the canvas. */
-interface Owned {
+export interface Owned {
   readonly project: () => boolean;
   readonly canvas: () => boolean;
 }
@@ -97,6 +97,17 @@ export function begun(counters: Counters): Owned {
   const [runAt, projectAt] = [counters.runs.current, counters.projects.current];
   const project = (): boolean => counters.projects.current === projectAt;
   return { project, canvas: () => project() && counters.runs.current === runAt };
+}
+
+/** Brings the diagram from before a preview back, only while the continuation owns the canvas. True when Back did (a
+ * try started meanwhile makes it do nothing) and the canvas is still owned after it; a Back that fails goes on as long
+ * as the canvas is. */
+export function restoreIfOwned(mine: Owned, back: () => Promise<boolean>): Promise<boolean> {
+  if (!mine.canvas()) return Promise.resolve(false);
+  return back().then(
+    (ok) => ok && mine.canvas(),
+    () => mine.canvas(),
+  );
 }
 
 /** Asks again and again, taking only the newest answer. One check runs at a time: asks while it runs leave one more to

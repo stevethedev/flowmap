@@ -11,6 +11,7 @@ import {
   newestOnly,
   repairKey,
   rerunsAfterRepoint,
+  restoreIfOwned,
   siteDiff,
   staleRepair,
 } from "./upkeep";
@@ -260,5 +261,46 @@ describe("begun", () => {
     counters.projects.current = 2;
     expect([mine.project(), mine.canvas()]).toEqual([false, false]);
     expect(begun(counters).canvas()).toBe(true);
+  });
+});
+
+describe("restoreIfOwned", () => {
+  const counters = (): { runs: { current: number }; projects: { current: number } } => ({ runs: { current: 1 }, projects: { current: 1 } });
+
+  it("does not call Back once another use case ran", async () => {
+    const c = counters();
+    const mine = begun(c);
+    c.runs.current = 2;
+    let called = false;
+    const back = (): Promise<boolean> => {
+      called = true;
+      return Promise.resolve(true);
+    };
+    expect(await restoreIfOwned(mine, back)).toBe(false);
+    expect(called).toBe(false);
+  });
+
+  it("is true only when Back brought the diagram back and the canvas is still owned", async () => {
+    const c = counters();
+    expect(await restoreIfOwned(begun(c), () => Promise.resolve(true))).toBe(true);
+    // A try started meanwhile: Back did nothing, so what waited for it must not happen.
+    expect(await restoreIfOwned(begun(c), () => Promise.resolve(false))).toBe(false);
+    const mine = begun(c);
+    const runDuringBack = (): Promise<boolean> => {
+      c.runs.current += 1;
+      return Promise.resolve(true);
+    };
+    expect(await restoreIfOwned(mine, runDuringBack)).toBe(false);
+  });
+
+  it("goes on after a Back that failed while the canvas is still owned", async () => {
+    const c = counters();
+    expect(await restoreIfOwned(begun(c), () => Promise.reject(new Error("gone")))).toBe(true);
+    const mine = begun(c);
+    const failAfterRun = (): Promise<boolean> => {
+      c.runs.current += 1;
+      return Promise.reject(new Error("gone"));
+    };
+    expect(await restoreIfOwned(mine, failAfterRun)).toBe(false);
   });
 });

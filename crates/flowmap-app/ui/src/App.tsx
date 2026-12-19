@@ -48,6 +48,7 @@ import {
   newestOnly,
   repairKey,
   rerunsAfterRepoint,
+  restoreIfOwned,
   staleRepair,
 } from "./model/upkeep";
 import { actorsOf, unknownOf } from "./model/teach";
@@ -947,13 +948,14 @@ function Workspace(): React.JSX.Element {
         if (!mine.project()) return null;
         // The diagram from before a repair's preview comes back first: a key site of another use
         // case runs nothing, and the preview must not stay on screen. The re-point is saved by
-        // now, so a diagram that fails to come back does not undo what the project shows.
-        await trying.back().catch(() => undefined);
+        // now, so a diagram that fails to come back does not undo what the project shows. Back runs only while
+        // this re-point owns the canvas: another use case run meanwhile may have started its own preview.
+        const owned = await restoreIfOwned(mine, trying.back);
         if (!mine.project()) return null;
         setPointing(null);
         setProject(p);
         say(to.kind === "key" ? `${titleOf(id)} now starts by its key` : `Re-pointed ${titleOf(id)}`);
-        if (!mine.canvas()) return null;
+        if (!owned) return null;
         if (rerunsAfterRepoint(to, id, useCase)) {
           setPanel("inspector");
           void runCase(id);
@@ -1157,17 +1159,14 @@ function Workspace(): React.JSX.Element {
                 onRemove={removeCase}
                 onPick={(id) => {
                   // The diagram from before a preview comes back first, so search and "Point … here" show;
-                  // not once another project opened or another use case ran meanwhile.
+                  // not once another project opened, another use case ran or another preview started meanwhile.
                   const mine = begun({ runs, projects: opens });
-                  void trying
-                    .back()
-                    .catch(() => undefined)
-                    .then(() => {
-                      if (!mine.canvas()) return;
-                      setPointing(id);
-                      setPanel("inspector");
-                      say(`Find the function with search, then choose Point ${titleOf(id)} here`);
-                    });
+                  void restoreIfOwned(mine, trying.back).then((owned) => {
+                    if (!owned) return;
+                    setPointing(id);
+                    setPanel("inspector");
+                    say(`Find the function with search, then choose Point ${titleOf(id)} here`);
+                  });
                 }}
                 onDecline={async (id) => {
                   // Another project opened meanwhile has its own use cases, maybe of the same id.

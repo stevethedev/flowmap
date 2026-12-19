@@ -675,7 +675,8 @@ impl<'a> Workspace<'a> {
     /// catalog: `export { Client as QueueClient }` names `Client` `QueueClient`. The package's
     /// entry is looked in first, then its other files; a type exported under no other name keeps `t`,
     /// and so does one the entry names `t` in an export (`export { Client, Client as Legacy }`,
-    /// `export interface Client`, or `export *` from a file that exports it so).
+    /// `export interface Client`, or `export *` from a file that exports it so), or, in a package
+    /// with no root entry, one any of its files names so.
     pub(crate) fn public_type_name(&self, tf: usize, t: &str) -> String {
         let Some(package) = self.package_of(tf) else {
             return t.to_owned();
@@ -693,13 +694,16 @@ impl<'a> Workspace<'a> {
             };
             (exports_own(f) || starred()) && is_it(i, t)
         };
-        if entry.is_some_and(named_own) {
+        let package = package.as_str();
+        let others = || (0..self.files.len()).filter(move |&i| Some(i) != entry && self.package_of(i).as_deref() == Some(package));
+        // A package with no root entry (only subpaths) keeps the name if any of its files exports it so.
+        let own = entry.map_or_else(|| others().any(named_own), named_own);
+        if own {
             return t.to_owned();
         }
-        let others = (0..self.files.len()).filter(|&i| Some(i) != entry && self.package_of(i).as_deref() == Some(package.as_str()));
         entry
             .into_iter()
-            .chain(others)
+            .chain(others())
             .find_map(|i| {
                 let f = self.files.at(i);
                 let mut names: Vec<&String> =

@@ -365,7 +365,12 @@ impl Visitor<'_, '_, '_> {
         let depth = self.shadowed.len();
         // A parameter or local named `useCallback` hides React's, as discovery reads it (`Scopes::makes_fn`).
         let param = |n: &str| self.shadowed.iter().any(|(s, _)| s == n);
-        let names = self.scopes.last().map(|(s, _)| block.names(&|e| s.makes_fn(imports, &param, e)));
+        let (ws, file) = (self.names.ws, self.names.file);
+        // A name bound from a workspace call is read from what the callee returns, as discovery reads it.
+        let names = self.scopes.last().map(|(s, _)| {
+            let hidden = |n: &str| param(n) || s.local(n);
+            block.names(&|e| s.makes_fn(imports, &param, e), &|v| crate::suggest::bound_from_call(ws, file, &hidden, v))
+        });
         let was = names.and_then(|names| self.scopes.last_mut().map(|(s, _)| s.enter(names, depth)));
         read(self);
         if let (Some(was), Some((s, _))) = (was, self.scopes.last_mut()) {
