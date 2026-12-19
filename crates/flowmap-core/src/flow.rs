@@ -4524,14 +4524,14 @@ impl<'a> Run<'_, 'a> {
         let at = self.call_at.take().unwrap_or((frame.file, u32::MAX));
         // A closure an earlier run made, called in a later one: handed in, since only the run that
         // made it and the ones before it know it (Rule 6.16).
-        let supplied = (t.closure && t.inv < frame.inv).then_some(t.inv);
-        if let Some(after) = supplied {
-            self.supplied.push((after, self.last_inv));
+        let supplied = t.closure && t.inv < frame.inv;
+        if supplied {
+            self.supplied.push((t.inv, self.last_inv));
         }
         self.sites.push(at);
         let out = self.enter(frame, t, args);
         self.sites.pop();
-        if supplied.is_some() {
+        if supplied {
             self.supplied.pop();
         }
         out
