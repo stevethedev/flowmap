@@ -600,9 +600,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
                 Some(Expression::Identifier(id)) if self.shadowed.iter().any(|(s, _)| s == id.name.as_str()) => None,
                 // A name the component binds to data (`const save = props.onSave`) is that data.
-                Some(Expression::Identifier(id)) if self.scopes.last().and_then(|(s, _)| s.local_fn(id.name.as_str())) == Some(false) => {
-                    None
-                }
+                Some(Expression::Identifier(id)) if self.scopes.last().is_some_and(|(s, _)| s.local_data(id.name.as_str())) => None,
                 Some(Expression::Identifier(id)) => Some(Some(id.name.to_string())),
                 // `handlers.remove` is named `remove`, as the walk names it; read from a parameter
                 // (`actions.remove` of a prop), it is the renderer's, as discovery reads it.

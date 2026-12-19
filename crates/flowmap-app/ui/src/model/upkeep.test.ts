@@ -158,6 +158,34 @@ describe("checking again", () => {
     expect(started).toBe(2);
   });
 
+  it("fails an ask that throws before its promise, and runs the next", async () => {
+    const ask = newestOnly<string>();
+    let failed = 0;
+    const got: string[] = [];
+    ask.ask(
+      () => {
+        throw new Error("no backend");
+      },
+      () => {},
+      () => {
+        failed += 1;
+      },
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(failed).toBe(1);
+    ask.ask(
+      () => Promise.resolve("next"),
+      (s) => {
+        got.push(s);
+      },
+      () => {},
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(got).toEqual(["next"]);
+  });
+
   it("drops the pending check too", async () => {
     const ask = newestOnly<string>();
     const first = deferred<string>();

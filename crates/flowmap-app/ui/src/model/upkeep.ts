@@ -128,7 +128,15 @@ export function newestOnly<T>(): NewestOnly<T> {
       if (next) run(next);
       else if (mine === asked) answer();
     };
-    ask().then(
+    let answered: Promise<T>;
+    try {
+      answered = ask();
+    } catch {
+      // An ask that throws before its promise fails as a rejected one would, so the next still runs.
+      settle(fail);
+      return;
+    }
+    answered.then(
       (t) => {
         settle(() => {
           take(t);

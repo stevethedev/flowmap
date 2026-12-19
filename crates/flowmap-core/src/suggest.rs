@@ -1793,16 +1793,23 @@ impl Scopes {
     }
 
     /// For a name bound where the visit is, whether it is made a function: the nearest block's
-    /// binding decides (`{ const job = null }`), else the body's. None for a name the body binds from
-    /// a workspace call whose returns do not say (`MadeFns::maybe`).
+    /// binding decides (`{ const job = null }`), else the body's. A name the body binds from a
+    /// workspace call whose returns do not say (`MadeFns::maybe`) is no function here: discovery
+    /// offers it not, nor the file's function it hides.
     pub(crate) fn local_fn(&self, name: &str) -> Option<bool> {
         if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
             return Some(*made);
         }
-        if self.local_maybe.contains(name) && !self.local_fns.contains(name) {
-            return None;
-        }
         self.locals.contains(name).then(|| self.local_fns.contains(name))
+    }
+
+    /// Whether a name bound where the visit is is surely data (`local_fn`), not one bound from a
+    /// workspace call whose returns do not say, which the check does not report broken.
+    pub(crate) fn local_data(&self, name: &str) -> bool {
+        match self.scoped.iter().rev().find(|(n, ..)| n == name) {
+            Some((.., made, _)) => !made,
+            None => self.locals.contains(name) && !self.local_fns.contains(name) && !self.local_maybe.contains(name),
+        }
     }
 
     /// Starts a block that binds `names`, `depth` parameters deep; `leave` takes what this returns.
@@ -3678,6 +3685,10 @@ mod tests {
         let (found, problem) = run("const save = later()", "save");
         assert!(found.is_empty(), "{found:?}");
         assert_eq!(problem, None);
+        // Such a name hides the file's function of that name: still not offered.
+        let shadowing = format!("{}export function save() {{\n  fetch(\"/top\");\n}}\n", page("const save = later()", "save"));
+        let (found, _) = dom_events(&[("make.ts", make), ("Page.tsx", shadowing.as_str())], "Page.tsx#Page", "Page.tsx:save");
+        assert!(!found.iter().any(|f| f.starts_with("page-save-click")), "{found:?}");
         // And the walk runs the function returned.
         let text = page("const save = makeSave()", "save");
         let sources = crate::workspace::Sources::from_files(
