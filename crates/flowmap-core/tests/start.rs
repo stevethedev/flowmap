@@ -666,8 +666,24 @@ fn a_function_made_in_a_returned_closure_offers_no_start() {
             ),
             Some((1, "worker.ts#register", "worker.ts:digest")),
         ),
+        (
+            // The first call's closure runs while a later call of its maker does: it is still
+            // not live, since walked as an entry `make` never runs it.
+            "later call",
+            concat!(
+                "export function make(run?: () => void): () => void {\n",
+                "  if (run) run();\n",
+                "  return () => queue.process(\"digest\", (b: string) => save(b));\n",
+                "}\n",
+                "export function main(): void {\n",
+                "  const r = make();\n",
+                "  make(r);\n",
+                "}\n",
+            ),
+            None,
+        ),
     ] {
-        let dir = std::env::temp_dir().join(format!("flowmap-start-returned-closure-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("flowmap-start-returned-closure-{}-{}", name.replace(' ', "-"), std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
