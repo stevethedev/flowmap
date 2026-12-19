@@ -85,7 +85,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
             // A function an object the component makes holds (`handlers.save`). Not a class's method or prop (RowClass),
             // a member of an import or a top-level object (RowImported), nor a held name a block or an assignment binds to
-            // data (RowShadowed, RowAssigned).
+            // data (RowShadowed, RowAssigned), nor a class's method by its bare name (RowMethod) or a local assigned
+            // the caller's function (RowReassigned).
             "row-held-save-click | RowHeld save Click | components/Row.tsx#RowHeld | User | Click | components/Row.tsx:save",
             "row-paren-save-click | RowParen save Click | components/Row.tsx#RowParen | User | Click | components/Row.tsx:save",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
@@ -127,6 +128,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // (`GET /later`). Nor a top-level registration in a function an arrow's body makes (makeNamedStarter), nor
             // one in a class a function declares or returns (makeWorker).
             "schedule-later-routes | schedule later-routes | jobs/factory.ts#startLater | Scheduler | - | jobs/factory.ts:later-routes",
+            // One key in a function it calls later and in a registration before that call: the registration, which
+            // the walk collects first. Not a class's method by its bare name (startMethod), nor a local, or a block's,
+            // assigned what is no function (startReassigned, startBlockReassigned).
+            "register-job-called-same | registerJob called-same | jobs/factory.ts#startCalledSameKey | Queue | - | jobs/factory.ts:called-same",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -163,6 +168,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // function's parameter hiding a block's typed local (typed-param.ts, startHidden). Found: a
             // field's written type (`this.jobs: Jobs`).
             "register-after-typed | registerAfter typed | jobs/worker.ts#Worker.start | Queue | - | jobs/worker.ts:typed",
+            // A wrapper the workspace defines is named by the entry point too.
+            "enqueue-after-wrapped | enqueueAfter wrapped | jobs/wrapped.ts#startWrapped | Queue | - | jobs/wrapped.ts:wrapped",
             // An anonymous `export default function`.
             "default-ping-ts | default /ping.ts | pages/api/ping.ts#default | Client | - | -",
         ],
@@ -263,6 +270,11 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(private.contains("jobs/private-field.ts#digest") && !private.contains("jobs/private-field.ts#before"), "{private}");
     let aliased = &traces["register-after-aliased"];
     assert!(aliased.contains("jobs/send.ts#sendDigest") && !aliased.contains("jobs/aliased.ts#before"), "{aliased}");
+    let called = &traces["register-job-called-same"];
+    assert!(called.contains("/called-queued") && !called.contains("/called-scheduled"), "{called}");
+    // The job a workspace wrapper is handed is the one its site runs.
+    let wrapped = &traces["enqueue-after-wrapped"];
+    assert!(wrapped.contains("/wrapped-job"), "{wrapped}");
 }
 
 #[test]
@@ -412,6 +424,19 @@ fn a_wildcard_entry_points_handler_on_an_untyped_receiver_does_not_run_in_the_re
 }
 
 #[test]
+fn an_entry_points_handler_handed_to_a_workspace_wrapper_does_not_run_in_the_registering_use_case() {
+    // `enqueueAfter` is the workspace's own (jobs/local-wrapper.ts) and `*.enqueueAfter` names
+    // argument 2: the wrapper runs, but the job it forwards to an unseen scheduler runs later.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let entry = flowmap_core::Entry { entry: "jobs/wrapped.ts#startWrapped".into(), actor: "Queue".into(), event: None, site: None };
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    assert!(trace.contains("/wrapped-before") && !trace.contains("/wrapped-job"), "{trace}");
+}
+
+#[test]
 fn a_dom_events_actor_without_a_site_is_its_entry_points() {
     // The fixture's catalog names `onDoubleClick`'s actor Operator: run without a site, the
     // component's handler is still the Operator's, as the suggested site use case says.
@@ -431,6 +456,21 @@ fn a_dom_events_actor_without_a_site_is_its_entry_points() {
         !trace.contains("actor User : dom-event") && !trace.contains("actor:User -> components/Review.tsx#Review : {DoubleClick}"),
         "{trace}"
     );
+}
+
+#[test]
+fn a_named_dom_handler_made_at_the_top_level_runs_without_a_site() {
+    // `onClick={save}` names a module-level function: run without a site, the component's
+    // elements still hand the User their events to it, as a site use case would (Rule 6.15).
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let entry = flowmap_core::Entry { entry: "components/Toolbar.tsx#SaveButton".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    for event in ["Click", "Change", "Blur"] {
+        assert!(trace.contains(&format!("actor:User -> components/Toolbar.tsx#save : {{{event}}}")), "{event}: {trace}");
+    }
 }
 
 #[test]

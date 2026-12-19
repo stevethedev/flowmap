@@ -2766,10 +2766,10 @@ impl<'a> Run<'_, 'a> {
                         Some(JSXAttributeValue::Fragment(fr)) => Val::Data(self.eval_children(frame, &fr.children)),
                         None => Val::Unknown,
                     };
-                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2). An entry with
-                    // a site may name a function made at the module's top level (`onClick={save}`).
+                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2). Its handler may be
+                    // a function made at the module's top level (`onClick={save}`), with a site or without.
                     let wants_site = self.site.is_some() || !self.wanted.is_empty();
-                    if self.is_entry_prop(&name) && (matches!(v, Val::Closure(_)) || (wants_site && matches!(v, Val::Func(..)))) {
+                    if self.is_entry_prop(&name) && matches!(v, Val::Closure(_) | Val::Func(..)) {
                         let site = self.line_of(frame.file, a.span.start);
                         // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
                         // not move when lines above it change (Rule 6.2).
@@ -4313,7 +4313,15 @@ impl<'a> Run<'_, 'a> {
             return Val::Unknown;
         }
         if let Some(t) = callee.and_then(|v| self.target(v)) {
-            let args = self.eval_args(frame, &c.arguments);
+            // A workspace function an entry point names (a team's own `registerJob`) runs, but not
+            // the function it registers: that runs later, as its own use case (Rule 6.15).
+            let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
+            let mut args = self.eval_args(frame, &c.arguments);
+            if let Some(i) = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args))
+                && let Some(a) = args.get_mut(i)
+            {
+                *a = Val::Unknown;
+            }
             self.call_at = at;
             return self.invoke(frame, t, &args);
         }
