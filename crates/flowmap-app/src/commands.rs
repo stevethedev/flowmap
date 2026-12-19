@@ -8,13 +8,14 @@
 #![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
 
 use crate::find;
+use crate::start::{self, Draft, StartFrom};
 use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
 use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::{
     Across, Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Ranked, Renamed, Res, SUPERSEDED, Shown,
-    Step, SuggestedUseCase, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled, step,
-    store_compiler, tsc, watch, write_atomic,
+    Started, Step, SuggestedUseCase, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled,
+    step, store_compiler, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::flow::Model;
@@ -60,7 +61,7 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
     let generation = {
         let mut analyzing = lock(&state.analyzing);
         let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *analyzing = Some(generation);
+        *analyzing = Some((generation, case.clone()));
         generation
     };
     let _opening = Opening { state: &state, generation };
@@ -278,6 +279,159 @@ pub(crate) fn add_use_cases(app: AppHandle, state: State<'_, App>, ids: Vec<Stri
     Ok(open_watching(&app, &state, &root))
 }
 
+/// A change a command made to `.flowmap/use-cases.toml`, by use case id.
+enum Took<'a> {
+    Started(&'a str),
+    Renamed(&'a str, &'a str),
+    Removed(&'a str),
+}
+
+/// The project in use after a command's own change to its use cases, the analysis on screen
+/// kept. Only that change is taken over: a hand edit not yet read (an entry, the catalog,
+/// names) still differs from the settings in use, so the watcher reads it and runs again.
+/// `root` is the project the command wrote to: one opened since is left as it is.
+fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
+    let mut guard = lock(&state.project);
+    let p = guard.as_mut().ok_or("no project is open")?;
+    if p.root != root {
+        return Err("another project was opened meanwhile".into());
+    }
+    match *took {
+        // The use case a start added, as it reads back from disk.
+        Took::Started(id) => {
+            let case = p.read_use_case(id).map_err(|e| e.to_string())?;
+            p.cases.insert(id.to_owned(), case);
+        }
+        Took::Renamed(id, title) => {
+            if let Some(c) = p.cases.get_mut(id) {
+                c.title = Some(title.trim().to_owned());
+            }
+        }
+        Took::Removed(id) => drop(p.cases.remove(id)),
+    }
+    // A use case removed is no longer the one on screen: a later save would analyze it again.
+    let (was_shown, last_case) = {
+        let mut case = lock(&state.case);
+        let was = case.is_some();
+        *case = crate::still_shown(case.take(), |c| p.cases.contains_key(c));
+        (was, case.clone())
+    };
+    let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
+    drop(guard);
+    if was_shown && o.last_case.is_none() {
+        // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing of it.
+        let removed = match *took {
+            Took::Removed(id) => Some(id),
+            Took::Started(_) | Took::Renamed(..) => None,
+        };
+        forget_removed(state, removed);
+    }
+    // The system view, the per-key reach and the earlier commit were made with the old use cases.
+    forget_derived(state);
+    Ok(o)
+}
+
+/// Forgets the analysis of a use case no longer shown, under the root lock, which `reanalyze`
+/// holds while it checks and stores. Another use case opening is left be: its own generation
+/// already superseded any re-analysis of the removed one, and it is what the webview waits for.
+/// One that finished opening since (`analyze` stores its analysis and case under `analyzing`,
+/// held here too) is on screen now, and its analysis stays.
+fn forget_removed(state: &App, removed: Option<&str>) {
+    let root = lock(&state.root);
+    let mut analyzing = lock(&state.analyzing);
+    // Released before `analysis` is locked: `export` holds that one and then locks the case.
+    let shown = lock(&state.case).is_some();
+    if !shown {
+        if analyzing.as_ref().is_none_or(|(_, case)| Some(case.as_str()) == removed) {
+            state.generation.fetch_add(1, Ordering::SeqCst);
+            *analyzing = None;
+        }
+        *lock(&state.analysis) = None;
+    }
+    drop(analyzing);
+    drop(root);
+}
+
+/// The use case that would start at a function's box or at a function an unknown call is
+/// handed, in the analysis on screen (design: Teaching Flowmap).
+#[tauri::command]
+pub(crate) fn draft_use_case(state: State<'_, App>, from: StartFrom) -> Res<Draft> {
+    let guard = lock(&state.analysis);
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    let d = start::draft(&a.model, &a.tree, &from);
+    drop(guard);
+    d
+}
+
+/// Adds the use case that starts at `from`, beside the one on screen (same folder and
+/// tsconfig), titled `title` and started by `actor`. Rust reads the entry again from the
+/// analysis; the webview sends no path. `expect` is the draft the person saw: an update since
+/// may have put another function there, and then nothing is added.
+#[tauri::command]
+pub(crate) fn start_use_case(state: State<'_, App>, from: StartFrom, expect: Draft, title: String, actor: String) -> Res<Started> {
+    start_case(&state, &from, &expect, &title, &actor)
+}
+
+fn start_case(state: &App, from: &StartFrom, expect: &Draft, title: &str, actor: &str) -> Res<Started> {
+    let (title, actor) = (title.trim(), actor.trim());
+    if title.is_empty() {
+        return Err("a use case needs a title".into());
+    }
+    if actor.is_empty() || !actor.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return Err(format!("actor `{actor}` must be one word"));
+    }
+    // The use case is read with the analysis it names (analysis, then case, as `export` takes them).
+    let (draft, analyzed, src, case) = {
+        let guard = lock(&state.analysis);
+        let a = guard.as_ref().ok_or("nothing is analyzed")?;
+        let d = start::draft(&a.model, &a.tree, from)?;
+        let (analyzed, src) = (a.like.clone(), a.src.clone());
+        let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
+        drop(guard);
+        (d, analyzed, src, case)
+    };
+    if draft != *expect {
+        return Err("that function changed since it was shown; look at it again".into());
+    }
+    let (root, id, table) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let like = p.cases.get(&case).ok_or("no such use case")?;
+        // The entry is relative to the folder that was analyzed: written under another, it would name nothing.
+        if analyzed.as_ref().is_none_or(|a| a.source != like.source || a.tsconfig != like.tsconfig) {
+            return Err("the use case changed since it was analyzed; wait for its new diagram".into());
+        }
+        // The same use case in another project opened meanwhile names another folder.
+        if p.inside(&like.source).ok() != Some(src) {
+            return Err("another project was opened since this was analyzed; wait for its diagram".into());
+        }
+        let id = start::id_for(title, |id| project::is_reserved(id) || p.cases.contains_key(id));
+        let table = start::table(&id, title, actor, like, &draft).map_err(|e| e.to_string())?;
+        let root = p.root.clone();
+        drop(guard);
+        (root, id, table)
+    };
+    project::append_use_cases(&root, &[(id.as_str(), table.as_str())]).map_err(|e| e.to_string())?;
+    let opened = reread(state, &root, &Took::Started(&id))?;
+    Ok(Started { id, opened })
+}
+
+/// Gives a use case a new title; its id, and the views saved under it, stay.
+#[tauri::command]
+pub(crate) fn rename_use_case(state: State<'_, App>, id: String, title: String) -> Res<Opened> {
+    let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
+    project::rename_use_case(&root, &id, &title).map_err(|e| e.to_string())?;
+    reread(&state, &root, &Took::Renamed(&id, &title))
+}
+
+/// Takes a use case out of `.flowmap/use-cases.toml`.
+#[tauri::command]
+pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> {
+    let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
+    project::remove_use_case(&root, &id).map_err(|e| e.to_string())?;
+    reread(&state, &root, &Took::Removed(&id))
+}
+
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
 fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
@@ -295,6 +449,7 @@ fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job
         name,
         catalog,
         names: flowmap_core::flow::Names::default(),
+        like: None,
     })
 }
 
@@ -723,7 +878,13 @@ pub(crate) async fn compare(state: State<'_, App>, rev: String, open: Vec<String
         let rev2 = rev.clone();
         let (then, now) = tauri::async_runtime::spawn_blocking(move || -> Res<_> {
             let opts = Options { catalog: j.catalog.clone(), names: j.names.clone(), ..Options::new(Tier::One, Level::Function) };
-            let made = |m: Model| Analysis { tree: Tree::from_trace(&m.trace_at(Level::Function), &j.name), model: m, tier: 1 };
+            let made = |m: Model| Analysis {
+                tree: Tree::from_trace(&m.trace_at(Level::Function), &j.name),
+                model: m,
+                tier: 1,
+                src: j.src.clone(),
+                like: None,
+            };
             let then = if have_then {
                 None
             } else {
@@ -853,6 +1014,222 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removing_the_shown_use_case_leaves_another_one_opening() {
+        let dir = std::env::temp_dir().join(format!("flowmap-app-remove-opening-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config =
+            "[a]\nsource = \"src\"\nentry = \"a.ts#f\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        let state = App::default();
+        *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        // "b" is on screen while "a" opens: removing "b" must not supersede "a".
+        *lock(&state.case) = Some("b".into());
+        let opening = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&state.analyzing) = Some((opening, "a".into()));
+        project::remove_use_case(&dir, "b").unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
+        assert_eq!(opened.last_case, None);
+        assert_eq!(state.generation.load(Ordering::SeqCst), opening);
+        assert_eq!(*lock(&state.analyzing), Some((opening, "a".into())));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_opened_before_the_cleanup_keeps_its_analysis() {
+        // "a" was removed and "b" finished opening before the cleanup ran: "b" stays analyzed.
+        let state = App::default();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src, like: None });
+        *lock(&state.case) = Some("b".into());
+        let generation = state.generation.load(Ordering::SeqCst);
+        forget_removed(&state, Some("a"));
+        assert!(lock(&state.analysis).is_some());
+        assert_eq!(state.generation.load(Ordering::SeqCst), generation);
+    }
+
+    #[test]
+    fn a_removed_use_case_is_no_longer_shown() {
+        let dir = std::env::temp_dir().join(format!("flowmap-app-remove-shown-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config =
+            "[a]\nsource = \"src\"\nentry = \"a.ts#f\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        let state = App::default();
+        *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        *lock(&state.case) = Some("b".into());
+        // Its analysis is on screen, and a re-analysis of it may be running.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src, like: None });
+        let running = state.generation.load(Ordering::SeqCst);
+        *lock(&state.analyzing) = Some((running, "b".into()));
+        project::remove_use_case(&dir, "b").unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
+        assert_eq!(opened.last_case, None);
+        assert_eq!(*lock(&state.case), None);
+        // The running one stores nothing, and a refresh draws nothing of it.
+        assert!(!crate::keeps_compiler(running, state.generation.load(Ordering::SeqCst)));
+        assert_eq!(*lock(&state.analyzing), None);
+        assert!(lock(&state.analysis).is_none());
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_started_use_case_reads_back_when_the_catalog_does_not() {
+        let (dir, state) = installed("start-broken-catalog");
+        std::fs::write(dir.join(project::CATALOG), "[[exchange]\nnot toml").unwrap();
+        project::append_use_cases(&dir, &[("c", "[c]\nsource = \"src\"\nentry = \"c.ts#h\"\nactor = \"Queue\"\n")]).unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Started("c")).unwrap();
+        assert!(opened.cases.iter().any(|c| c.id == "c"));
+        assert!(lock(&state.project).as_ref().unwrap().cases.contains_key("c"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_change_is_refused_when_another_project_is_open() {
+        let (dir, state) = installed("reread-other-root");
+        let other = dir.join("elsewhere");
+        assert!(reread(&state, &other, &Took::Removed("b")).is_err());
+        assert!(lock(&state.project).as_ref().unwrap().cases.contains_key("b"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_start_is_refused_when_the_call_now_hands_another_function() {
+        let (dir, state) = installed("start-changed");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/start/project/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "worker.ts#main", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        let key = model.unknown_calls().iter().find(|u| u.site == "worker.ts:7").and_then(|u| u.keys.first().cloned()).unwrap();
+        let like = lock(&state.project).as_ref().unwrap().cases.get("a").cloned();
+        let analyzed = lock(&state.project).as_ref().unwrap().inside("src").unwrap();
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src: analyzed, like });
+        *lock(&state.case) = Some("a".into());
+        let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
+        // Shown before an edit: the call's function then started at its line.
+        let shown = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:7".into()), title: "process".into() };
+        assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
+        assert!(!std::fs::read_to_string(dir.join(project::CONFIG)).unwrap().contains("digest"));
+        let now = Draft { site: Some("worker.ts:digest".into()), title: "process digest".into(), ..shown };
+        assert_eq!(start_case(&state, &from, &now, "Digest", "Queue").unwrap().id, "digest");
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_start_is_refused_when_the_use_case_changed_since_it_was_analyzed() {
+        let (dir, state) = installed("start-moved");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/start/project/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "worker.ts#main", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        let key = model.unknown_calls().iter().find(|u| u.site == "worker.ts:7").and_then(|u| u.keys.first().cloned()).unwrap();
+        // Analyzed while `a` read `source = "app"`; the project now says `src`, and its re-run has not finished.
+        let mut then = lock(&state.project).as_ref().unwrap().cases.get("a").cloned().unwrap();
+        then.source = "app".into();
+        let analyzed = lock(&state.project).as_ref().unwrap().inside("src").unwrap();
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src: analyzed, like: Some(then) });
+        *lock(&state.case) = Some("a".into());
+        let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
+        let shown = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into() };
+        let before = std::fs::read_to_string(dir.join(project::CONFIG)).unwrap();
+        assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);
+        // An analysis kept with no use case read (a suggestion's) is refused too.
+        lock(&state.analysis).as_mut().unwrap().like = None;
+        assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_start_is_refused_when_another_project_was_opened_since_the_analysis() {
+        // Analyzed in project A; project B, with a use case of the same id and folder, opened meanwhile.
+        let (other, _) = installed("start-analyzed-elsewhere");
+        let (dir, state) = installed("start-opened-meanwhile");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/start/project/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "worker.ts#main", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        let key = model.unknown_calls().iter().find(|u| u.site == "worker.ts:7").and_then(|u| u.keys.first().cloned()).unwrap();
+        let like = lock(&state.project).as_ref().unwrap().cases.get("a").cloned();
+        let analyzed = project::Project::open(&other).unwrap().inside("src").unwrap();
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src: analyzed, like });
+        *lock(&state.case) = Some("a".into());
+        let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
+        let shown = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into() };
+        let before = std::fs::read_to_string(dir.join(project::CONFIG)).unwrap();
+        assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(other));
+    }
+
+    /// The root of the project open in `state`, as the commands take it.
+    fn root_of(state: &App) -> PathBuf {
+        lock(&state.project).as_ref().unwrap().root.clone()
+    }
+
+    /// A folder with use cases `a` and `b`, its project installed in a fresh `App`.
+    fn installed(name: &str) -> (PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("flowmap-app-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join(".flowmap")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config =
+            "[a]\nsource = \"src\"\nentry = \"a.ts#f\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        let state = App::default();
+        *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        (dir, state)
+    }
+
+    #[test]
+    fn a_use_case_change_leaves_a_pending_hand_edit_to_the_watcher() {
+        let (dir, state) = installed("pending-edit");
+        std::fs::write(dir.join(project::CATALOG), "[[exchange]]\nmodule = \"db\"\nfunction = \"query\"\nactor = \"Database\"\n").unwrap();
+        let config = concat!(
+            "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n",
+            "[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n",
+        );
+        std::fs::write(dir.join(project::CONFIG), config).unwrap();
+        project::rename_use_case(&dir, "b", "Bee").unwrap();
+        let opened = reread(&state, &root_of(&state), &Took::Renamed("b", "Bee")).unwrap();
+        assert_eq!(opened.cases.iter().find(|c| c.id == "b").map(|c| c.title.as_str()), Some("Bee"));
+        let on_disk = project::Project::open(&dir).unwrap();
+        let guard = lock(&state.project);
+        let p = guard.as_ref().unwrap();
+        assert_eq!(p.cases.get("a").map(|c| c.entry.entry.as_str()), Some("a.ts#f"));
+        assert!(!p.same_settings(&on_disk));
+        drop(guard);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_change_forgets_the_earlier_commit() {
+        let (dir, state) = installed("forget-earlier");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.earlier) =
+            Some(Earlier { rev: "abcd".into(), case: "b".into(), then: Analysis { model, tree, tier: 1, src, like: None }, now: None });
+        project::remove_use_case(&dir, "b").unwrap();
+        reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
+        assert!(lock(&state.earlier).is_none());
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
     fn a_run_with_a_broken_file_leaves_the_facts_incomplete() {
         let tmp = std::env::temp_dir().join(format!("flowmap-facts-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&tmp));
@@ -897,6 +1274,7 @@ mod tests {
             name: "src".into(),
             catalog: flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(queue).unwrap()),
             names: flowmap_core::flow::Names::default(),
+            like: None,
         };
         find::Trying::run(entry, &job).unwrap()
     }
@@ -919,7 +1297,7 @@ mod tests {
     fn the_inspector_answers_from_the_try_while_one_is_shown() {
         let state = App::default();
         let saved = tried("deliver.ts#DeliveryStage.handle", "Queue");
-        *lock(&state.analysis) = Some(Analysis { model: saved.model, tree: saved.tree, tier: 1 });
+        *lock(&state.analysis) = Some(Analysis { model: saved.model, tree: saved.tree, tier: 1, src: PathBuf::new(), like: None });
         let t = tried("decide.ts#onDecide", "Client");
         let decide = t.tree.nodes.keys().find(|k| k.ends_with("#onDecide")).unwrap().clone();
         let expected = t.model.code_of(&decide).unwrap();

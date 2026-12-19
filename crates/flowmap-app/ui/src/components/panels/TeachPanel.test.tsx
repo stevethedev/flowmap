@@ -18,6 +18,7 @@ const call: UnknownCall = {
   ],
   callee: "this.#client.responses.create",
   args: ["{ input: job.title }", "options"],
+  starts: [],
 };
 
 const preview = (over: Partial<Preview> = {}): Preview => ({

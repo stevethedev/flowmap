@@ -1,4 +1,5 @@
-import type { Diagnostics, UnknownCall, View } from "../../types";
+import { startsOf } from "../../model/start";
+import type { Diagnostics, StartFrom, UnknownCall, View } from "../../types";
 
 /** What the run says about itself (design: Edge cases, "Trust"). */
 export function DiagnosticsPanel({
@@ -7,6 +8,7 @@ export function DiagnosticsPanel({
   stale,
   unknown,
   onTeach,
+  onStart,
   onClose,
 }: {
   diag: Diagnostics;
@@ -15,6 +17,8 @@ export function DiagnosticsPanel({
   /** Calls out of the workspace no catalog entry covers, once read (design: Teaching Flowmap). */
   unknown: readonly UnknownCall[] | null;
   onTeach: (call: UnknownCall) => void;
+  /** Starts a use case from a function a call is handed; unset while starting is off (a preview or a try is on screen). */
+  onStart?: (from: StartFrom) => void;
   onClose: () => void;
 }): React.JSX.Element {
   const total = diag.stages.reduce((n, s) => n + s.millis, 0);
@@ -109,6 +113,19 @@ export function DiagnosticsPanel({
                 >
                   Teach
                 </button>
+                {onStart &&
+                  startsOf(u).map((s) => (
+                    <button
+                      key={s.from.arg}
+                      className="act ghost small"
+                      aria-label={`${s.label}: ${name}`}
+                      onClick={() => {
+                        onStart(s.from);
+                      }}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
               </li>
             );
           })}

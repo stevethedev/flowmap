@@ -40,3 +40,21 @@ describe("the Inspector's head for a box", () => {
     expect(screen.queryByRole("navigation")).toBeNull();
   });
 });
+
+describe("starting a use case from the Inspector", () => {
+  it("is offered on a function's box, not a file's, and only where starting is possible", async () => {
+    const onStart = vi.fn<(id: string) => void>();
+    const v = view({ boxes: [folder, file, fn] });
+    const { unmount } = renderInUi(
+      <Inspector view={v} sel={{ kind: "box", id: fn.id }} boxOf={boxOf} onSelect={() => {}} onStart={onStart} />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Start a use case here" }));
+    expect(onStart).toHaveBeenCalledWith("src/a.ts#pay");
+    unmount();
+    renderInUi(<Inspector view={v} sel={{ kind: "box", id: file.id }} boxOf={boxOf} onSelect={() => {}} onStart={onStart} />);
+    expect(screen.queryByRole("button", { name: "Start a use case here" })).toBeNull();
+    cleanup();
+    renderInUi(<Inspector view={v} sel={{ kind: "box", id: fn.id }} boxOf={boxOf} onSelect={() => {}} />);
+    expect(screen.queryByRole("button", { name: "Start a use case here" })).toBeNull();
+  });
+});

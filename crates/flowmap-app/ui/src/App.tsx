@@ -7,8 +7,10 @@ import { Outline } from "./components/Outline";
 import { CatalogPanel } from "./components/panels/CatalogPanel";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
+import { StartPanel } from "./components/panels/StartPanel";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
 import { TeachPanel } from "./components/panels/TeachPanel";
+import { UseCasePanel } from "./components/panels/UseCasePanel";
 import type { ExportFormat } from "./components/ExportMenu";
 import { SidePanel } from "./components/SidePanel";
 import { StatusStrip, type Status } from "./components/StatusStrip";
@@ -34,14 +36,15 @@ import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
+import { actorChoices, canStartOn, draftFor, type Starting } from "./model/start";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, shownTrace, type Selection, type Trace } from "./model/selection";
 import { comparable, marksUnknown } from "./model/since";
-import type { BoxKind, CatalogRow, Diagnostics, Hit, Opened, UnknownCall, Updated, UpdateSettings, View } from "./types";
+import type { BoxKind, CatalogRow, Diagnostics, Draft, Hit, Opened, StartFrom, UnknownCall, Updated, UpdateSettings, View } from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase";
 
 /**
  * What a redraw after a saved file let go: whether a try or a preview, and the boxes open and the
@@ -178,14 +181,20 @@ function Workspace(): React.JSX.Element {
     sel,
     savePaused({ tried: trying.tried !== null, previewing: teach.previewing, busy, redrawing, redrawingSystem, leftover: holdingLeftover }),
   );
+
+  // Starting a use case here: from a function's box (a search hit reveals one) or a function an
+  // unknown call is handed. Not from a preview, whose analysis is not the one on screen.
+  const [starting, setStarting] = useState<Starting | null>(null);
   const runCase = useCallback(
     async (id: string) => {
       const n = ++runs.current;
       // Now, not at the next render: a system view already on its way must see it was left.
       shown.current = { ...shown.current, useCase: id };
-      // Another use case takes the canvas: a try on it goes. The boxes a redraw kept were the old
-      // use case's; this run's analysis opens its own.
+      // Another use case takes the canvas: a try on it goes, and so does a start begun on the one
+      // before. The boxes a redraw kept were the old use case's; this run's analysis opens its own.
       if (dropTry() !== null) keepLeftover({ open: null, sel: undefined });
+      setStarting(null);
+      setPanel((p) => (p === "start" ? "inspector" : p));
       // A system redraw, or an earlier run, still on its way gives way to this run.
       const current = claim(drawing);
       // The diagram back before the switch: a failed one leaves it up, not an unsaved preview with no Back.
@@ -266,9 +275,10 @@ function Workspace(): React.JSX.Element {
       setProject(p);
       opens.current += 1;
       setProjectKey(opens.current);
-      // The catalog and a teaching in progress were the old project's. Nothing is redrawn: the
-      // old project's diagram goes.
+      // The catalog, a teaching and a start in progress were the old project's. Nothing is redrawn:
+      // the old project's diagram goes.
       setPanel("inspector");
+      setStarting(null);
       resetTeaching();
       setView(null);
       keepLeftover(null);
@@ -355,6 +365,9 @@ function Workspace(): React.JSX.Element {
         return;
       }
       setStale(null);
+      // A start drafted from the old analysis may name another function now: it is drafted again.
+      setStarting(null);
+      setPanel((p) => (p === "start" ? "inspector" : p));
       const n = ++redraws.current;
       // A newer save, a use case or project picked meanwhile, or a draw that took the canvas wins: this
       // redraw must not land over it (and save its boxes to the other use case).
@@ -732,6 +745,106 @@ function Workspace(): React.JSX.Element {
     },
     [readCatalog, say, inSystem, redrawSystem],
   );
+  // After a use case is added, renamed or removed: a system view switched to meanwhile may have
+  // been made from the cases before the edit.
+  const redrawIfSystem = useCallback((): void => {
+    if (shown.current.useCase === SYSTEM_CASE) void redrawSystem();
+  }, [redrawSystem]);
+  const shownStart = draftFor(starting, useCase);
+  // A try on its way owns the canvas before it is drawn (`tried` is set only then): a start
+  // would draft from the saved use case's analysis under the try's diagram.
+  const canStartHere = canStartOn({
+    view,
+    inSystem,
+    previewing: teach.previewing,
+    tried: trying.tried !== null || trying.owns(),
+    busy,
+    redrawing,
+    leftover: holdingLeftover,
+  });
+  const startHere = useCallback(
+    async (from: StartFrom): Promise<void> => {
+      if (trying.owns()) return;
+      setStarting({ from, useCase, draft: null, problem: null });
+      openPanel("start");
+      const mine = (s: Starting | null): s is Starting => s?.from === from;
+      try {
+        const draft = await backend.draftUseCase(from);
+        setStarting((s) => (mine(s) ? { ...s, draft } : s));
+      } catch (e) {
+        setStarting((s) => (mine(s) ? { ...s, problem: String(e) } : s));
+      }
+    },
+    [openPanel, useCase, trying.owns],
+  );
+  const addStarted = useCallback(
+    async (from: StartFrom, expect: Draft, title: string, actor: string): Promise<string | null> => {
+      if (trying.owns()) return "A preview holds the canvas: go Back first.";
+      // Another project opened meanwhile changes nothing here; another use case picked keeps the canvas.
+      const [n, p0] = [runs.current, opens.current];
+      try {
+        const r = await backend.startUseCase(from, expect, title, actor);
+        if (opens.current !== p0) return null;
+        setProject(r.opened);
+        redrawIfSystem();
+        say(`Added ${title} to .flowmap/use-cases.toml`);
+        if (runs.current !== n) return null;
+        setStarting(null);
+        setPanel("inspector");
+        void runCase(r.id);
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [runCase, say, trying.owns, redrawIfSystem],
+  );
+  const renameCase = useCallback(
+    async (title: string): Promise<string | null> => {
+      // Another project opened meanwhile changes nothing here.
+      const p0 = opens.current;
+      try {
+        const p = await backend.renameUseCase(useCase, title);
+        if (opens.current !== p0) return null;
+        setProject(p);
+        redrawIfSystem();
+        say(`Renamed to ${title}`);
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [useCase, say, redrawIfSystem],
+  );
+  const removeCase = useCallback(async (): Promise<string | null> => {
+    // Another project opened meanwhile changes nothing here, not even while a try gives way.
+    // Another use case picked keeps the canvas.
+    const [n, p0] = [runs.current, opens.current];
+    try {
+      // A try on screen goes first: Back would otherwise draw the use case removed. Superseded
+      // (a newer try or a switch took the canvas meanwhile): nothing is removed.
+      if (!(await trying.back())) return null;
+      if (opens.current !== p0) return null;
+      const before = project?.cases ?? [];
+      const p = await backend.removeUseCase(useCase);
+      if (opens.current !== p0) return null;
+      setProject(p);
+      redrawIfSystem();
+      setPanel("inspector");
+      say("Removed from .flowmap/use-cases.toml");
+      if (runs.current !== n) return null;
+      const next = afterRemoving(before, p.cases, useCase);
+      if (next === null) {
+        setUseCase("");
+        setView(null);
+      } else void runCase(next);
+      return null;
+    } catch (e) {
+      return String(e);
+    }
+  }, [project, useCase, runCase, say, trying.back, redrawIfSystem]);
+  const shownCase = project?.cases.find((c) => c.id === useCase);
+
   // Teaching a call, from Diagnostics or the catalog: a try gives way first, since a preview analyzes
   // the use case, not the tried suggestion, and the two must not share the canvas.
   // Back also lets go of a try still on its way, which would otherwise land under the preview.
@@ -771,6 +884,9 @@ function Workspace(): React.JSX.Element {
         onFindUseCases={() => void findUseCases()}
         onCatalog={showCatalog}
         onOpenFolder={openFolder}
+        onUseCase={() => {
+          openPanel("usecase");
+        }}
         updates={updateItems}
       />
       <main>
@@ -821,7 +937,11 @@ function Workspace(): React.JSX.Element {
                   // The use case being analyzed or redrawn would take the canvas from under the try.
                   if (busy || redrawing || redrawingSystem) return "Wait for the analysis to finish.";
                   const e = await trying.start(id);
-                  if (!e) say("Preview, not saved");
+                  if (!e) {
+                    // A start drafted from the saved use case no longer matches the canvas.
+                    setStarting(null);
+                    say("Preview, not saved");
+                  }
                   return e;
                 }}
                 onBack={() => {
@@ -855,8 +975,25 @@ function Workspace(): React.JSX.Element {
                 onTeach={(c) => {
                   void startTeaching(c);
                 }}
+                onStart={canStartHere ? (f): void => void startHere(f) : undefined}
                 onClose={backToInspector}
               />
+            ) : panel === "start" && shownStart ? (
+              <StartPanel
+                key={JSON.stringify(shownStart.from)}
+                draft={shownStart.draft}
+                problem={shownStart.problem}
+                actors={actorChoices(view)}
+                onStart={(title, actor) =>
+                  shownStart.draft ? addStarted(shownStart.from, shownStart.draft, title, actor) : Promise.resolve("nothing is drafted yet")
+                }
+                onClose={() => {
+                  setStarting(null);
+                  setPanel("inspector");
+                }}
+              />
+            ) : panel === "usecase" && shownCase ? (
+              <UseCasePanel key={shownCase.id} summary={shownCase} onRename={renameCase} onRemove={removeCase} onClose={backToInspector} />
             ) : panel === "teach" && teach.teaching ? (
               <TeachPanel
                 key={`${teach.teaching.site} ${teach.teaching.callee} ${teach.editing ? "edit" : "teach"}`}
@@ -893,7 +1030,13 @@ function Workspace(): React.JSX.Element {
                 }}
               />
             ) : view ? (
-              <Inspector view={view} sel={sel} boxOf={boxOf} onSelect={setSel} />
+              <Inspector
+                view={view}
+                sel={sel}
+                boxOf={boxOf}
+                onSelect={setSel}
+                onStart={canStartHere ? (id): void => void startHere({ kind: "box", id }) : undefined}
+              />
             ) : (
               <aside />
             )}

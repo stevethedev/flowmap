@@ -6,6 +6,7 @@ import type { Exchange, View, VisibleBox } from "../../types";
 import { useUi } from "../../ui";
 import { DataSet, NoteLine } from "../DataSet";
 import { Glyph } from "../Glyph";
+import { canStart } from "../../model/start";
 import { CodePlaces } from "./CodePlaces";
 import { FromCatalog } from "./FromCatalog";
 import { RenameDatum } from "./RenameDatum";
@@ -58,11 +59,14 @@ export function Inspector({
   sel,
   boxOf,
   onSelect,
+  onStart,
 }: {
   view: View;
   sel: Selection;
   boxOf: Map<string, VisibleBox>;
   onSelect: (s: Selection) => void;
+  /** Starts a use case at a function's box, where the view can (design: Teaching Flowmap). */
+  onStart?: (id: string) => void;
 }): React.JSX.Element {
   const ui = useUi();
   const label = (id: string): string => boxOf.get(id)?.label ?? id;
@@ -187,6 +191,16 @@ export function Inspector({
           }}
         >
           {b.open ? "Close" : "Open"}
+        </button>
+      )}
+      {onStart && canStart(b) && (
+        <button
+          className="act ghost"
+          onClick={() => {
+            onStart(b.id);
+          }}
+        >
+          Start a use case here
         </button>
       )}
       {notes.length > 0 && <h3>Annotations</h3>}

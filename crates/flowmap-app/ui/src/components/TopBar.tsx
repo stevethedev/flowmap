@@ -256,6 +256,7 @@ export function TopBar({
   onFindUseCases,
   onCatalog,
   onOpenFolder,
+  onUseCase = null,
   updates = null,
 }: {
   project: Opened | null;
@@ -281,6 +282,8 @@ export function TopBar({
   /** Shows the project's catalog entries. */
   onCatalog: () => void;
   onOpenFolder: () => void;
+  /** Opens rename and remove for the use case on screen. */
+  onUseCase?: (() => void) | null;
   /** The update items, once the running version is known. */
   updates?: UpdateItems | null;
 }): React.JSX.Element {
@@ -359,6 +362,17 @@ export function TopBar({
               <UseCasePicker project={project} useCase={useCase} busy={busy} onPick={onPickCase} />
               <Icon name="chevron" />
             </span>
+            {onUseCase && useCase !== SYSTEM_CASE && useCase !== "" && (
+              <button
+                className="act ghost icon-button"
+                aria-label="Rename or remove this use case"
+                title="Rename or remove"
+                disabled={busy}
+                onClick={onUseCase}
+              >
+                <Icon name="more" />
+              </button>
+            )}
           </>
         )}
       </div>

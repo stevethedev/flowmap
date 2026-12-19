@@ -11,6 +11,7 @@ const call: UnknownCall = {
   keys: [{ module: "openai", function: "OpenAI.responses.create" }],
   callee: "client.responses.create",
   args: ["req"],
+  starts: [],
 };
 const before = view({ boxes: [box("f")] });
 const after = view({ boxes: [box("f"), box("actor:OpenAI", { kind: "actor", label: "OpenAI" })] });
@@ -39,6 +40,7 @@ const edited: UnknownCall = {
   keys: [{ module: "clsx", function: "default" }],
   callee: "clsx default",
   args: [],
+  starts: [],
 };
 
 function api(over: Partial<TeachApi> = {}): TeachApi {

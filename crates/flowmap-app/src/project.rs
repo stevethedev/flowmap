@@ -152,6 +152,11 @@ fn read_config(path: &Path) -> Result<Option<String>, ProjectError> {
     std::fs::read_to_string(path).map(Some).map_err(|e| ProjectError::Io(e.to_string()))
 }
 
+/// Whether `id` is a key the file keeps for itself, never a use case: `version`, its format.
+pub(crate) fn is_reserved(id: &str) -> bool {
+    id == "version"
+}
+
 /// Writes a config file through a temporary file and a rename, refusing text over the 256 KB
 /// `read_config` takes, so Flowmap never writes a file it would then refuse to read. `name`
 /// is the file as the person knows it, for messages.
@@ -166,8 +171,8 @@ fn write_config(path: &Path, name: &str, text: &str) -> Result<(), ProjectError>
 ///
 /// `.flowmap/` and the file are made if needed. The new tables go after what is there, so the
 /// person's comments and order stay; the file is written through a temporary file and a
-/// rename. `.flowmap` may not be a link. When any id is already a use case, or comes twice,
-/// nothing is written.
+/// rename. `.flowmap` may not be a link. When any id is already a use case, comes twice, or is
+/// reserved (`version`), nothing is written.
 pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(), ProjectError> {
     let root = settings_root(root)?;
     let path = root.join(CONFIG);
@@ -180,6 +185,9 @@ pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(
         existing.keys().cloned().collect()
     };
     for (id, table) in tables {
+        if is_reserved(id) {
+            return Err(ProjectError::Config(format!("{CONFIG}: `{id}` names the file's format, not a use case")));
+        }
         if !ids.insert((*id).to_owned()) {
             return Err(ProjectError::Config(format!("{CONFIG}: `{id}` is already a use case")));
         }
@@ -190,6 +198,50 @@ pub(crate) fn append_use_cases(root: &Path, tables: &[(&str, &str)]) -> Result<(
         text.push_str(table);
     }
     // What is written must still read back.
+    toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+    write_config(&path, CONFIG, &text)
+}
+
+/// Gives use case `id` a new title in `use-cases.toml`; the rest keeps its comments and order.
+pub(crate) fn rename_use_case(root: &Path, id: &str, title: &str) -> Result<(), ProjectError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(ProjectError::Config("a use case needs a title".into()));
+    }
+    edit_use_cases(root, id, |doc| {
+        // `[digest]` or `digest = { … }`: both read as a use case.
+        if let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) {
+            // A new value has no decor: the old one's keeps a comment after the title.
+            if let Some(v) = t.get_mut("title").and_then(toml_edit::Item::as_value_mut) {
+                let decor = v.decor().clone();
+                *v = title.into();
+                *v.decor_mut() = decor;
+            } else {
+                t.insert("title", toml_edit::value(title));
+            }
+        }
+    })
+}
+
+/// Removes use case `id` from `use-cases.toml`, with the comment written above it.
+pub(crate) fn remove_use_case(root: &Path, id: &str) -> Result<(), ProjectError> {
+    edit_use_cases(root, id, |doc| {
+        doc.remove(id);
+    })
+}
+
+/// Changes `use-cases.toml` where use case `id` is, in one write; nothing when `id` is not there.
+/// `.flowmap` may not be a link.
+fn edit_use_cases(root: &Path, id: &str, edit: impl FnOnce(&mut toml_edit::DocumentMut)) -> Result<(), ProjectError> {
+    let path = settings_dir(root, false)?.join(CONFIG);
+    let gone = || ProjectError::Config(format!("{CONFIG}: no use case `{id}`; look again"));
+    let text = read_config(&path)?.ok_or_else(gone)?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+    if !doc.get(id).is_some_and(toml_edit::Item::is_table_like) {
+        return Err(gone());
+    }
+    edit(&mut doc);
+    let text = doc.to_string();
     toml::from_str::<toml::Table>(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
     write_config(&path, CONFIG, &text)
 }
@@ -477,6 +529,21 @@ impl Project {
         Ok(p)
     }
 
+    /// Use case `id` as it reads back from `use-cases.toml`, its paths checked. Nothing else is
+    /// read, so a broken catalog or names file, or another case's path, does not lose a case
+    /// just written; the watcher reports those when it reads the project again.
+    pub(crate) fn read_use_case(&self, id: &str) -> Result<UseCase, ProjectError> {
+        let text = read_config(&self.root.join(CONFIG))?.ok_or(ProjectError::NoConfig)?;
+        let mut table: toml::Table = toml::from_str(&text).map_err(|e| ProjectError::Config(format!("{CONFIG}: {e}")))?;
+        let value = table.remove(id).ok_or_else(|| ProjectError::Config(format!("{CONFIG}: no use case `{id}`")))?;
+        let case: UseCase = value.try_into().map_err(|e| ProjectError::Config(format!("{CONFIG}: {id}: {e}")))?;
+        self.inside(&case.source)?;
+        if let Some(t) = &case.tsconfig {
+            self.inside(t)?;
+        }
+        Ok(case)
+    }
+
     /// `rel` resolved inside the project, following no way out: no absolute paths, no `..`,
     /// and no symlink that leads elsewhere.
     pub(crate) fn inside(&self, rel: &str) -> Result<PathBuf, ProjectError> {
@@ -600,6 +667,16 @@ mod tests {
     }
 
     #[test]
+    fn version_is_never_a_use_case_id() {
+        // No `version = 1` line: `[version]` would be written, and the project would no longer open.
+        let (dir, _) = project("[a]\nsource = \"src\"\nentry = \"a.ts#a\"\nactor = \"Host\"\n");
+        let table = "[version]\nsource = \"src\"\nentry = \"a.ts#v\"\nactor = \"Host\"\n";
+        append_use_cases(&dir, &[("version", table)]).unwrap_err();
+        assert_eq!(Project::open(&dir).unwrap().cases.len(), 1);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
     fn several_use_cases_are_added_in_one_write_or_none_are() {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -616,6 +693,46 @@ mod tests {
         append_use_cases(&dir, &[("c", c.as_str()), ("a", a.as_str())]).unwrap_err();
         append_use_cases(&dir, &[("c", c.as_str()), ("c", c.as_str())]).unwrap_err();
         assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), before);
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_is_renamed_or_removed_with_the_rest_kept_as_written() {
+        let config = "version = 1\n\n# The save button.\n[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n\n\
+                      # Nightly.\n[digest]\ntitle = \"Digest\" # runs after backup\nsource = \"src\"\n\
+                      entry = \"jobs.ts#main\"\nactor = \"Queue\"\nsite = \"jobs.ts:digest\"\n";
+        let (dir, _) = project(config);
+        rename_use_case(&dir, "save", "Save the drawing").unwrap();
+        rename_use_case(&dir, "digest", "Nightly \"digest\"").unwrap();
+        let p = Project::open(&dir).unwrap();
+        assert_eq!(p.cases["save"].title.as_deref(), Some("Save the drawing"));
+        assert_eq!(p.cases["digest"].title.as_deref(), Some("Nightly \"digest\""));
+        let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        assert!(text.contains("# The save button.\n[save]") && text.contains("# Nightly.\n[digest]"), "{text}");
+        // A comment after the title stays with it.
+        assert!(text.contains("title = 'Nightly \"digest\"' # runs after backup\n"), "{text}");
+        // A blank title, or a use case not there, changes nothing.
+        rename_use_case(&dir, "save", "  ").unwrap_err();
+        rename_use_case(&dir, "gone", "x").unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), text);
+        remove_use_case(&dir, "save").unwrap();
+        let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        assert!(!text.contains("save") && text.contains("# Nightly.\n[digest]"), "{text}");
+        assert_eq!(Project::open(&dir).unwrap().cases.keys().collect::<Vec<_>>(), ["digest"]);
+        remove_use_case(&dir, "save").unwrap_err();
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn an_inline_table_use_case_is_renamed_or_removed() {
+        let config = "save = { source = \"src\", entry = \"app.ts#onSave\", actor = \"User\" }\n\
+                      digest = { source = \"src\", entry = \"jobs.ts#main\", actor = \"Queue\" }\n";
+        let (dir, p) = project(config);
+        assert_eq!(p.unwrap().cases.len(), 2);
+        rename_use_case(&dir, "digest", "Nightly digest").unwrap();
+        assert_eq!(Project::open(&dir).unwrap().cases["digest"].title.as_deref(), Some("Nightly digest"));
+        remove_use_case(&dir, "digest").unwrap();
+        assert_eq!(Project::open(&dir).unwrap().cases.keys().collect::<Vec<_>>(), ["save"]);
         drop(std::fs::remove_dir_all(dir));
     }
 
@@ -693,6 +810,24 @@ mod tests {
         remove_catalog_entry(&dir, "ignore", 0, clsx).unwrap_err();
         replace_catalog_entry(&dir, "ignore", 0, clsx, "[[ignore]]\nmodule = \"a\"\nfunction = \"b\"\n").unwrap_err();
         assert_eq!(std::fs::read_to_string(outside.join("catalog.toml")).unwrap(), OURS);
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(outside));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_use_case_is_never_renamed_or_removed_through_a_linked_settings_folder() {
+        let (dir, _) = project("");
+        let outside = dir.with_extension("outside-cases");
+        drop(std::fs::remove_dir_all(&outside));
+        std::fs::create_dir_all(&outside).unwrap();
+        let cases = "[a]\ntitle = \"A\"\nsource = \"src\"\nentry = \"app.ts#a\"\nactor = \"User\"\n";
+        std::fs::write(outside.join("use-cases.toml"), cases).unwrap();
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".flowmap")).unwrap();
+        remove_use_case(&dir, "a").unwrap_err();
+        rename_use_case(&dir, "a", "B").unwrap_err();
+        assert_eq!(std::fs::read_to_string(outside.join("use-cases.toml")).unwrap(), cases);
         drop(std::fs::remove_dir_all(dir));
         drop(std::fs::remove_dir_all(outside));
     }
