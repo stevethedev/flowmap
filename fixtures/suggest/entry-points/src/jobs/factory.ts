@@ -153,3 +153,44 @@ export function makeWorker(): unknown {
     }
   }
 }
+
+// Imported here, at the end, so the lines above stay where tests cite them.
+import { registerJob } from '@acme/jobs'
+
+// One key, a schedule in a function it calls after a registration: the registration, which the walk collects first.
+export function startCalledSameKey(): void {
+  const later = () =>
+    cron.schedule('called-same', async () => {
+      await fetch('/called-scheduled')
+    })
+  registerJob('called-same', async () => {
+    await fetch('/called-queued')
+  })
+  later()
+}
+
+class Runner {
+  tick(): void {}
+}
+
+// Not a class's method by its bare name: `tick` names no function the walk reads.
+export function startMethod(): void {
+  void Runner
+  registerJob('method', tick)
+}
+
+// Nor a local assigned what is no function: the walk registers no handler.
+export function startReassigned(): void {
+  let job: (() => Promise<Response>) | null = async () => fetch('/reassigned')
+  job = null
+  registerJob('reassigned', job)
+}
+
+// Nor one a block binds and assigns what is no function.
+export function startBlockReassigned(): void {
+  {
+    let job: (() => Promise<Response>) | null = async () => fetch('/block-reassigned')
+    job = null
+    registerJob('block-reassigned', job)
+  }
+}
