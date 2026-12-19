@@ -39,3 +39,42 @@ export function RowParen() {
   const handlers = ({ save: () => fetch('/paren-save') })
   return <button onClick={handlers.save}>Save</button>
 }
+
+// Imported here, below the components above, so their lines stay where tests cite them.
+import { Component } from 'react'
+import * as imported from './handlers'
+
+// Not a class's method or prop (`this.save`, `this.props.onSave`): the walk does not read a method as a value.
+export class RowClass extends Component<{ onSave: () => void }> {
+  save = () => fetch('/class-save')
+  render() {
+    return (
+      <div>
+        <button onClick={this.save}>Save</button>
+        <button onClick={this.props.onSave}>Save</button>
+      </div>
+    )
+  }
+}
+
+const toolbar = { save: () => fetch('/top-save') }
+
+// Nor a member of an import or of an object made at the top level: the walk reads it as a value it does not know.
+export function RowImported() {
+  return (
+    <div>
+      <button onClick={imported.save}>Save</button>
+      <button onClick={toolbar.save}>Save</button>
+    </div>
+  )
+}
+
+// Nor a held path whose name a block binds to data: the block's `handlers` is the caller's.
+export function RowShadowed(props: { actions: { save: () => void } }) {
+  const handlers = { save: () => fetch('/outer-save') }
+  void handlers
+  {
+    const handlers = props.actions
+    return <button onClick={handlers.save}>Save</button>
+  }
+}

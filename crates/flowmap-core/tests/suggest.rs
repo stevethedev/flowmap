@@ -73,6 +73,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "deferred-button-click | Deferred button Click | components/Deferred.tsx#Deferred | User | Click | components/Deferred.tsx:9",
             // Nor a route one registers (`GET /later-click`).
             "deferred-route-button-click | DeferredRoute button Click | components/Deferred.tsx#DeferredRoute | User | Click | components/Deferred.tsx:22",
+            // Nor one a function it makes under a name and hands the element registers (`GET /later-named`).
+            "deferred-named-later-click | DeferredNamed later Click | components/Deferred.tsx#DeferredNamed | User | Click | components/Deferred.tsx:later",
             // A React hook's callback runs when React calls it: what it registers is not offered, but
             // `useMemo`'s runs while rendering (not `effect`, `GET /effect` or `layout`).
             "schedule-memo | schedule memo | components/Effect.tsx#Effect | Scheduler | - | components/Effect.tsx:memo",
@@ -88,7 +90,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "mixed-b-click | Mixed b Click | components/Mixed.tsx#Mixed | User | Click | components/Mixed.tsx:7",
             "pair-a-click | Pair a Click | components/Pair.tsx#Pair | User | Click | components/Pair.tsx:3",
             "review-confirm-double-click | Review confirm DoubleClick | components/Review.tsx#Review | Operator | DoubleClick | components/Review.tsx:confirm",
-            // A function an object the component makes holds (`handlers.save`).
+            // A function an object the component makes holds (`handlers.save`). Not a class's method or prop (RowClass),
+            // a member of an import or a top-level object (RowImported), nor a held name a block binds to data (RowShadowed).
             "row-held-save-click | RowHeld save Click | components/Row.tsx#RowHeld | User | Click | components/Row.tsx:save",
             "row-paren-save-click | RowParen save Click | components/Row.tsx#RowParen | User | Click | components/Row.tsx:save",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
@@ -127,7 +130,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-0-21 | schedule 0 21 * * * | jobs/factory.ts#startCalled | Scheduler | - | jobs/factory.ts:104",
             "schedule-0-22 | schedule 0 22 * * * | jobs/factory.ts#startCalled | Scheduler | - | jobs/factory.ts:115",
             // A function it makes and hands a registration runs as that one's use case: not a route it registers
-            // (`GET /later`). Nor a top-level registration in a function an arrow's body makes (makeNamedStarter).
+            // (`GET /later`). Nor a top-level registration in a function an arrow's body makes (makeNamedStarter), nor
+            // one in a class a function declares or returns (makeWorker).
             "schedule-later-routes | schedule later-routes | jobs/factory.ts#startLater | Scheduler | - | jobs/factory.ts:later-routes",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
