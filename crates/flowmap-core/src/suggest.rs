@@ -16,10 +16,11 @@ use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause,
-    Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
-    ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement, Statement, SwitchStatement,
-    TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement,
+    ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
+    JSXElementName, JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement,
+    SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration,
+    VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -422,14 +423,19 @@ fn made_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) 
 
 /// The dotted paths of the functions object literals hold that one registering function's own body
 /// binds to a name (`const handlers = { save: () => … }` holds `handlers.save`), not a nested function's.
+/// None under a name the body also binds to other data, in any block (`{ const handlers = props.actions }`).
 fn held_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut held = HeldPaths { paths: BTreeSet::new(), holder: None, imports: &f.imports, hidden };
+    let mut held = HeldPaths { paths: BTreeSet::new(), rebound: BTreeSet::new(), holder: None, imports: &f.imports, hidden };
     walk_own_body(&mut held, def);
-    held.paths
+    let HeldPaths { paths, rebound, .. } = held;
+    paths.into_iter().filter(|p| !rebound.contains(p.split('.').next().unwrap_or(p))).collect()
 }
 
 struct HeldPaths<'f> {
     paths: BTreeSet<String>,
+    /// The names the body binds to what is no object literal: a declarator's other value or none (`for (const x of …)`),
+    /// a pattern's names, a catch parameter, an assignment.
+    rebound: BTreeSet<String>,
     /// The dotted name of the object literal being visited, when a name holds it.
     holder: Option<String>,
     imports: &'f HashMap<String, workspace::Import>,
@@ -438,9 +444,13 @@ struct HeldPaths<'f> {
 
 impl<'a> Visit<'a> for HeldPaths<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        let name = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
-            (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(_))) => Some(id.name.to_string()),
-            _ => None,
+        let name = if let (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(_))) =
+            (&it.id, it.init.as_ref().map(Expression::without_parentheses))
+        {
+            Some(id.name.to_string())
+        } else {
+            self.rebound.extend(it.id.get_binding_identifiers().into_iter().map(|id| id.name.to_string()));
+            None
         };
         let was = std::mem::replace(&mut self.holder, name);
         walk::walk_variable_declarator(self, it);
@@ -458,6 +468,18 @@ impl<'a> Visit<'a> for HeldPaths<'_> {
         let was = std::mem::replace(&mut self.holder, path.filter(|_| object));
         walk::walk_object_property(self, it);
         self.holder = was;
+    }
+
+    fn visit_catch_parameter(&mut self, it: &CatchParameter<'a>) {
+        self.rebound.extend(it.pattern.get_binding_identifiers().into_iter().map(|id| id.name.to_string()));
+        walk::walk_catch_parameter(self, it);
+    }
+
+    fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+            self.rebound.insert(id.name.to_string());
+        }
+        walk::walk_simple_assignment_target(self, it);
     }
 
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
@@ -1124,7 +1146,7 @@ impl<'a> Entries<'_, 'a> {
 
     /// Whether a DOM prop's value is a function the walk runs, read as it reads it: one the
     /// component makes or holds in an object it makes (`handlers.save`), the file's, or a workspace
-    /// import's (Rule 1.10). An inline function is; other expressions are judged by `dom`.
+    /// import's by its own name. An inline function is; other expressions are judged by `dom`.
     fn names_fn(&self, e: &Expression<'_>) -> bool {
         let shadowed = |n: &str| self.shadowed.iter().any(|s| s == n);
         match e.without_parentheses() {
@@ -1132,14 +1154,12 @@ impl<'a> Entries<'_, 'a> {
                 let n = id.name.as_str();
                 self.local_fn(n).unwrap_or_else(|| !shadowed(n) && (self.made.contains(n) || self.ws.resolve(self.index, n).is_some()))
             }
+            // Only a local's that an object literal it makes holds: the walk reads no method as a value (`this.save`),
+            // nor a member of an import or of an object made at the top level (`handlers.save`).
             member @ Expression::StaticMemberExpression(_) => {
                 let Some((root, rest)) = callee_path(member) else { return false };
-                // A class's own method (`this.save`), as before.
-                if root == "this" {
-                    return true;
-                }
                 let path = std::iter::once(root.as_str()).chain(rest.iter().map(String::as_str)).collect::<Vec<_>>().join(".");
-                if self.local(&root) || shadowed(&root) { self.held.contains(&path) } else { self.ws.resolve(self.index, &path).is_some() }
+                self.local(&root) && self.held.contains(&path)
             }
             _ => true,
         }
@@ -1163,6 +1183,12 @@ impl<'a> Entries<'_, 'a> {
             // `const remove = actions.remove`): data to the walk, which collects no handler from it.
             if !self.names_fn(e) {
                 continue;
+            }
+            // A function it makes under a name runs on the event, as that use case: `Routes` skips its body.
+            if let Expression::Identifier(id) = e.without_parentheses()
+                && self.local_fn(id.name.as_str()) == Some(true)
+            {
+                self.handed.insert(id.name.to_string());
             }
             let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
             let rel = &self.file.rel;
@@ -1236,6 +1262,13 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         }
         walk::walk_statement(self, it);
         self.shadowed.truncate(was);
+    }
+
+    // A class the registering function declares or returns is only made: the walk never runs its methods.
+    fn visit_class_body(&mut self, it: &ClassBody<'a>) {
+        if self.inside.is_none() {
+            walk::walk_class_body(self, it);
+        }
     }
 
     // At the top level, each function's body is its own (`find`'s scan of each function).

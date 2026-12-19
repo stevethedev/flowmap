@@ -134,3 +134,22 @@ function pollInbox(): void {
 
 // Nor at the top level, in a function an arrow's body makes.
 export const makeNamedStarter = () => () => cron.schedule('0 15 * * *', pollInbox)
+
+// Nor in a class it declares or returns: the walk only makes the class, and never runs its methods.
+export function makeWorker(): unknown {
+  class Worker {
+    start(): void {
+      cron.schedule('0 12 * * *', async () => {
+        await fetch('/worker')
+      })
+    }
+  }
+  void Worker
+  return class {
+    start(): void {
+      cron.schedule('0 13 * * *', async () => {
+        await fetch('/returned-worker')
+      })
+    }
+  }
+}
