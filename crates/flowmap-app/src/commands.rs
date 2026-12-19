@@ -496,14 +496,21 @@ fn repair_job(state: &App, case: &str, entry: String, site: Option<String>) -> R
     Ok(j)
 }
 
-/// The check's word on `case`, of the project open now, while the use case still says what was checked.
-fn health_of(state: &App, case: &str) -> Res<Health> {
-    let root = state.root();
-    let h = lock(&state.health).of(root.as_deref(), case).cloned().ok_or_else(|| "check the use cases again".to_owned())?;
-    let now = lock(&state.project).as_ref().and_then(|p| p.cases.get(case).map(|c| (c.entry.entry.clone(), c.entry.site.clone())));
+/// The check's word on `case`, of the project open now, while the use case still says what was checked, with the root
+/// of the project it was read for.
+fn health_of(state: &App, case: &str) -> Res<(String, Health)> {
+    let (root, now) = {
+        let guard = lock(&state.project);
+        let p = guard.as_ref().ok_or("no project is open")?;
+        let now = p.cases.get(case).map(|c| (c.entry.entry.clone(), c.entry.site.clone()));
+        let out = (p.root.to_string_lossy().into_owned(), now);
+        drop(guard);
+        out
+    };
+    let h = lock(&state.health).of(Some(&root), case).cloned().ok_or_else(|| "check the use cases again".to_owned())?;
     let (entry, site) = now.ok_or("no such use case")?;
     upkeep::still(&h, &entry, site.as_deref())?;
-    Ok(h)
+    Ok((root, h))
 }
 
 /// A broken use case's diagram at one of the check's candidates, before it is re-pointed: a
@@ -521,7 +528,7 @@ pub(crate) async fn try_repair(state: State<'_, App>, id: String, open: Vec<Stri
     let root = state.root();
     let case = lock(&state.health).repair(root.as_deref(), &id).ok_or(NOT_OFFERED)?;
     // The candidate is found again in the one Health the job is made from.
-    let h = health_of(&state, &case)?;
+    let (_, h) = health_of(&state, &case)?;
     let entry = lock(&state.project).as_ref().and_then(|p| p.cases.get(&case).map(|c| c.entry.entry.clone())).ok_or("no such use case")?;
     let (to, site) = upkeep::target(&h, &entry, &Repoint::Candidate { id: id.clone() }, None)?;
     let j = repair_job(&state, &case, to, site)?;
@@ -554,11 +561,13 @@ fn keep_try(state: &App, at: u64, t: find::Trying) -> Res<()> {
 /// (of the same folder), or its offered key site. The webview sends no path.
 #[tauri::command]
 pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint) -> Res<Opened> {
-    let h = health_of(&state, &case)?;
+    let (seen, h) = health_of(&state, &case)?;
     let (root, was, same_folder, folder) = {
         let guard = lock(&state.project);
         let p = guard.as_ref().ok_or("no project is open")?;
         let c = p.cases.get(&case).ok_or("no such use case")?;
+        // Another project may have opened since the check was read: its use case of the same id is not this one.
+        upkeep::same_check(&seen, &p.root.to_string_lossy(), &h, &c.entry.entry, c.entry.site.as_deref())?;
         let shown = lock(&state.case).clone().and_then(|s| p.cases.get(&s).map(|sc| sc.source == c.source));
         let was = (c.entry.entry.clone(), c.entry.site.clone());
         let out = (p.root.clone(), was, shown == Some(true), p.inside(&c.source).ok());

@@ -129,6 +129,58 @@ describe("checking again", () => {
     await Promise.resolve();
     expect(got).toEqual([]);
   });
+  it("runs one check at a time: asks while one runs make one more, and only its answer is taken", async () => {
+    const ask = newestOnly<string>();
+    const first = deferred<string>();
+    const second = deferred<string>();
+    const third = deferred<string>();
+    let started = 0;
+    const got: string[] = [];
+    const take = (s: string): void => {
+      got.push(s);
+    };
+    const asking = (d: { promise: Promise<string> }) => (): Promise<string> => {
+      started += 1;
+      return d.promise;
+    };
+    ask.ask(asking(first), take, () => {});
+    ask.ask(asking(second), take, () => {});
+    ask.ask(asking(third), take, () => {});
+    expect(started).toBe(1);
+    first.resolve("first");
+    await first.promise;
+    await Promise.resolve();
+    expect(started).toBe(2);
+    third.resolve("third");
+    await third.promise;
+    await Promise.resolve();
+    expect(got).toEqual(["third"]);
+    expect(started).toBe(2);
+  });
+
+  it("drops the pending check too", async () => {
+    const ask = newestOnly<string>();
+    const first = deferred<string>();
+    let started = 0;
+    ask.ask(
+      () => first.promise,
+      () => {},
+      () => {},
+    );
+    ask.ask(
+      () => {
+        started += 1;
+        return Promise.resolve("second");
+      },
+      () => {},
+      () => {},
+    );
+    ask.drop();
+    first.resolve("first");
+    await first.promise;
+    await Promise.resolve();
+    expect(started).toBe(0);
+  });
 });
 
 describe("after a use case is removed", () => {

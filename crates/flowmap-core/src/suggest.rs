@@ -148,7 +148,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             };
             let scopes = Scopes::with_locals(ws, index, def, bound_in(def, params));
             // The file's top level and its own body, walked once (`made_in`).
-            let mut made = MadeFns { names: scopes.local_fns.clone(), keys: scopes.local_keys.clone() };
+            let mut made = MadeFns { names: scopes.local_fns.clone(), keys: scopes.local_keys.clone(), maybe: scopes.local_maybe.clone() };
             made.extend(&top);
             let shadowed = params_of(params);
             let called = called_in(def);
@@ -464,6 +464,10 @@ pub(crate) struct Schedules<'w, 'a> {
     /// The `const` locals of the functions being read whose options repeat as written there
     /// (`const opts = { repeat }`): `q.add(…, opts)` repeats, as the walk reads the value.
     repeat_locals: BTreeSet<String>,
+    /// The local functions of the functions being read that return repeating options
+    /// (`function options() { return { repeat } }`): `q.add(…, options())` repeats, as the walk runs
+    /// local helpers. Scoped as `repeat_locals` is.
+    repeat_fns: BTreeSet<String>,
     /// Whether the declarators being read are a `const` declaration's.
     in_const: bool,
     /// How many functions being read the walk does not run in setup: one a DOM element's attribute
@@ -517,22 +521,39 @@ impl<'w, 'a> Schedules<'w, 'a> {
     fn in_params_scope(&mut self, read: impl FnOnce(&mut Self)) {
         let around = self.clients.clone();
         let repeat_locals = self.repeat_locals.clone();
+        let repeat_fns = self.repeat_fns.clone();
         let was = self.bound.len();
         for p in std::mem::take(&mut self.params) {
             self.clients.remove(&p.0);
             self.repeat_locals.remove(&p.0);
+            self.repeat_fns.remove(&p.0);
             self.bound.push(p);
         }
         read(self);
         self.bound.truncate(was);
         self.clients = around;
         self.repeat_locals = repeat_locals;
+        self.repeat_fns = repeat_fns;
     }
 
     /// A local assigned again names no client and no repeating options (`visit_simple_assignment_target`).
     fn reassigned(&mut self, name: &str) {
         self.clients.remove(name);
         self.repeat_locals.remove(name);
+        self.repeat_fns.remove(name);
+    }
+
+    /// Notes the functions `stmts` declare that return repeating options (`repeat_fns`): hoisted, so
+    /// before anything in them is read.
+    fn declare_repeat_fns(&mut self, stmts: &[Statement<'_>]) {
+        for st in stmts {
+            if let Statement::FunctionDeclaration(func) = st
+                && let Some(id) = &func.id
+                && returns_repeat(&FnDef::Func(func))
+            {
+                self.repeat_fns.insert(id.name.to_string());
+            }
+        }
     }
 
     fn is_bound(&self, name: &str) -> bool {
@@ -623,6 +644,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             params: Vec::new(),
             bound: Vec::new(),
             repeat_locals: BTreeSet::new(),
+            repeat_fns: BTreeSet::new(),
             in_const: false,
             deferred: 0,
             named_callbacks: BTreeSet::new(),
@@ -804,9 +826,10 @@ impl<'w, 'a> Schedules<'w, 'a> {
                 let Expression::Identifier(id) = call.callee.without_parentheses() else {
                     return false;
                 };
-                // A parameter or local of the helper's name hides it: the walk calls that.
+                // A parameter or local of the helper's name hides it: the walk calls that, a local
+                // function returning repeating options too (`repeat_fns`).
                 if self.is_bound(id.name.as_str()) {
-                    return false;
+                    return self.repeat_fns.contains(id.name.as_str());
                 }
                 self.ws
                     .resolve(self.file, id.name.as_str())
@@ -1019,12 +1042,25 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         if self.depth > 0 {
             for id in it.id.get_binding_identifiers() {
                 self.repeat_locals.remove(id.name.as_str());
+                self.repeat_fns.remove(id.name.as_str());
             }
             if let BindingPattern::BindingIdentifier(id) = &it.id
                 && self.in_const
                 && it.init.as_ref().is_some_and(|e| self.repeats(e))
             {
                 self.repeat_locals.insert(id.name.to_string());
+            }
+            // `const options = () => ({ repeat })`.
+            let helper = match it.init.as_ref().map(Expression::without_parentheses) {
+                Some(Expression::ArrowFunctionExpression(a)) => Some(FnDef::Arrow(a)),
+                Some(Expression::FunctionExpression(func)) => Some(FnDef::Func(func)),
+                _ => None,
+            };
+            if let BindingPattern::BindingIdentifier(id) = &it.id
+                && self.in_const
+                && helper.is_some_and(|d| returns_repeat(&d))
+            {
+                self.repeat_fns.insert(id.name.to_string());
             }
             let ty = match &it.id {
                 BindingPattern::BindingIdentifier(_) => workspace::type_name(it.type_annotation.as_deref()),
@@ -1071,8 +1107,10 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         self.in_params_scope(|v| {
             for n in bound_body(it).names {
                 v.repeat_locals.remove(&n);
+                v.repeat_fns.remove(&n);
                 v.bound.push((n, None));
             }
+            v.declare_repeat_fns(&it.statements);
             v.depth += 1;
             walk::walk_function_body(v, it);
             v.depth -= 1;
@@ -1084,16 +1122,29 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
         let was = self.bound.len();
         let declared = lexical(&|_| false, &it.body);
-        let around: Vec<(String, bool, Option<Client>)> =
-            declared.iter().map(|(n, ..)| (n.clone(), self.repeat_locals.contains(n), self.clients.get(n).cloned())).collect();
+        let around: Vec<(String, bool, bool, Option<Client>)> = declared
+            .iter()
+            .map(|(n, ..)| (n.clone(), self.repeat_locals.contains(n), self.repeat_fns.contains(n), self.clients.get(n).cloned()))
+            .collect();
         self.bound.extend(declared.into_iter().map(|(name, ty, _)| (name, ty)));
+        for (n, ..) in &around {
+            self.repeat_fns.remove(n);
+        }
+        if self.depth > 0 {
+            self.declare_repeat_fns(&it.body);
+        }
         walk::walk_block_statement(self, it);
         self.bound.truncate(was);
-        for (n, repeats, client) in around {
+        for (n, repeats, repeat_fn, client) in around {
             if repeats {
                 self.repeat_locals.insert(n.clone());
             } else {
                 self.repeat_locals.remove(&n);
+            }
+            if repeat_fn {
+                self.repeat_fns.insert(n.clone());
+            } else {
+                self.repeat_fns.remove(&n);
             }
             match client {
                 Some(c) => self.clients.insert(n, c),
@@ -1369,7 +1420,8 @@ trait Setup<'a>: Visit<'a> + Sized {
 /// path (`handlers.run`): `MadeFns::keys`.
 pub(crate) fn made_fns(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> MadeFns {
     let none = BTreeSet::new();
-    let mut made = Made { ws, file, out: MadeFns { names: indexed(ws.files.at(file)), keys: BTreeSet::new() }, deep: true, hidden: &none };
+    let mut made =
+        Made { ws, file, out: MadeFns { names: indexed(ws.files.at(file)), ..MadeFns::default() }, deep: true, hidden: &none, reads: true };
     made.visit_program(program);
     made.out
 }
@@ -1378,7 +1430,14 @@ pub(crate) fn made_fns(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -
 /// workspace functions it imports, which the walk runs as its own (as `check::Names::hands_fn` reads them).
 pub(crate) fn made_at_top(ws: &Workspace<'_>, file: usize, program: &Program<'_>) -> MadeFns {
     let none = BTreeSet::new();
-    let mut made = Made { ws, file, out: MadeFns { names: indexed(ws.files.at(file)), keys: BTreeSet::new() }, deep: false, hidden: &none };
+    let mut made = Made {
+        ws,
+        file,
+        out: MadeFns { names: indexed(ws.files.at(file)), ..MadeFns::default() },
+        deep: false,
+        hidden: &none,
+        reads: true,
+    };
     made.visit_program(program);
     let imported =
         ws.files.at(file).imports.keys().filter(|n| ws.resolve(file, n).is_some_and(|(f, name)| ws.files.at(f).fns.contains_key(&name)));
@@ -1404,8 +1463,14 @@ fn def_params<'d>(def: &FnDef<'d>) -> &'d FormalParameters<'d> {
 /// (`function helper() { const job = () => … }`). `locals` (`bound_in`) and its parameters are
 /// the names it binds, which hide React's `useCallback` (`is_fn`).
 fn made_in(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: &BTreeSet<String>) -> MadeFns {
+    made_in_reading(ws, file, def, locals, true)
+}
+
+/// As `made_in`; with `reads`, what a name bound from a workspace call is reads the callee's returns
+/// (`returned`), else it is `maybe`: a callee's own calls are not read again.
+fn made_in_reading(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, locals: &BTreeSet<String>, reads: bool) -> MadeFns {
     let hidden: BTreeSet<String> = locals.iter().cloned().chain(params_of(def_params(def))).collect();
-    let mut made = Made { ws, file, out: MadeFns::default(), deep: false, hidden: &hidden };
+    let mut made = Made { ws, file, out: MadeFns::default(), deep: false, hidden: &hidden, reads };
     walk_own_body(&mut made, def);
     made.out
 }
@@ -1647,6 +1712,8 @@ pub(crate) struct Scopes {
     local_fns: BTreeSet<String>,
     /// The object keys its own body makes functions under (`MadeFns::keys`), for member paths.
     local_keys: BTreeSet<String>,
+    /// The names it binds from a workspace call that may return a function (`MadeFns::maybe`).
+    local_maybe: BTreeSet<String>,
     /// The names the blocks around bind, with their written types and whether each is made a
     /// function: like `locals`, in that block only (`{ const cron = … }`). Each keeps how many
     /// parameters were around where its block began: a parameter of the same name past those is
@@ -1664,8 +1731,8 @@ impl Scopes {
 
     /// As `of`, with what its body binds (`bound_in`) already read.
     fn with_locals(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, bound: Bound) -> Self {
-        let MadeFns { names: local_fns, keys: local_keys } = made_in(ws, file, def, &bound.names);
-        Self { locals: bound.names, local_fns, local_keys, scoped: Vec::new(), types: bound.types }
+        let MadeFns { names: local_fns, keys: local_keys, maybe: local_maybe } = made_in(ws, file, def, &bound.names);
+        Self { locals: bound.names, local_fns, local_keys, local_maybe, scoped: Vec::new(), types: bound.types }
     }
 
     /// The written type of `root` where the visit is, as discovery and upkeep read a call on it
@@ -1705,10 +1772,14 @@ impl Scopes {
     }
 
     /// For a name bound where the visit is, whether it is made a function: the nearest block's
-    /// binding decides (`{ const job = null }`), else the body's.
+    /// binding decides (`{ const job = null }`), else the body's. None for a name the body binds from
+    /// a workspace call whose returns do not say (`MadeFns::maybe`).
     pub(crate) fn local_fn(&self, name: &str) -> Option<bool> {
         if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
             return Some(*made);
+        }
+        if self.local_maybe.contains(name) && !self.local_fns.contains(name) {
+            return None;
         }
         self.locals.contains(name).then(|| self.local_fns.contains(name))
     }
@@ -1796,6 +1867,9 @@ pub(crate) struct MadeFns {
     /// Object keys that hold a function (`{ remove: () => … }`): only the last name of a member
     /// path (`handlers.remove`) may be one, since the walk reads a bare `remove` as unbound.
     pub(crate) keys: BTreeSet<String>,
+    /// Names bound from a workspace call whose returns do not say whether they are a function
+    /// (`return build()`): no handler discovery offers, none the check reports broken.
+    pub(crate) maybe: BTreeSet<String>,
 }
 
 impl MadeFns {
@@ -1809,9 +1883,15 @@ impl MadeFns {
         self.names.contains(n) || self.keys.contains(n)
     }
 
+    /// Whether a bare handler `n` is bound from a workspace call that may return a function.
+    pub(crate) fn maybe(&self, n: &str) -> bool {
+        self.maybe.contains(n)
+    }
+
     fn extend(&mut self, other: &Self) {
         self.names.extend(other.names.iter().cloned());
         self.keys.extend(other.keys.iter().cloned());
+        self.maybe.extend(other.maybe.iter().cloned());
     }
 }
 
@@ -1825,22 +1905,42 @@ struct Made<'w, 'a> {
     deep: bool,
     /// Names bound where the visit is, which hide an imported `useCallback` (`is_fn`).
     hidden: &'w BTreeSet<String>,
+    /// Whether a name bound from a workspace call is read from what the callee returns (`returned`).
+    reads: bool,
 }
 
 impl Made<'_, '_> {
-    /// Whether `e` is a call, awaited or not, to a function the workspace makes: what it returns
+    /// The function the workspace makes that `e` calls, awaited or not, with its file: what it returns
     /// may hold functions the walk runs (`const { mark } = useMarker()`, Rule 1.21). An outside
     /// package's call may return only data, and so may a name the function binds itself.
-    fn calls_workspace(&self, e: &Expression<'_>) -> bool {
+    fn callee(&self, e: &Expression<'_>) -> Option<(usize, &FnDef<'_>)> {
         let call = match e.without_parentheses() {
             Expression::AwaitExpression(a) => a.argument.without_parentheses(),
             e => e,
         };
-        let Expression::CallExpression(c) = call else { return false };
-        let Expression::Identifier(id) = c.callee.without_parentheses() else { return false };
+        let Expression::CallExpression(c) = call else { return None };
+        let Expression::Identifier(id) = c.callee.without_parentheses() else { return None };
         // A parameter or local of the function's name hides the import: the walk calls that.
-        !self.hidden.contains(id.name.as_str())
-            && self.ws.resolve(self.file, id.name.as_str()).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name))
+        if self.hidden.contains(id.name.as_str()) {
+            return None;
+        }
+        let (f, name) = self.ws.resolve(self.file, id.name.as_str())?;
+        self.ws.files.at(f).fns.get(&name).map(|def| (f, def))
+    }
+
+    /// Keeps `names` as functions, or as `maybe`, by what each is.
+    fn bind(&mut self, names: impl IntoIterator<Item = (String, Kind)>) {
+        for (n, kind) in names {
+            match kind {
+                Kind::Fn => {
+                    self.out.names.insert(n);
+                }
+                Kind::Unknown => {
+                    self.out.maybe.insert(n);
+                }
+                Kind::Data => {}
+            }
+        }
     }
 
     fn is_fn(&self, e: &Expression<'_>) -> bool {
@@ -1876,11 +1976,22 @@ impl<'a> Visit<'a> for Made<'_, '_> {
             && self.is_fn(init)
         {
             self.out.names.insert(id.name.to_string());
-        }
-        if let (BindingPattern::ObjectPattern(_), Some(init)) = (&it.id, &it.init)
-            && self.calls_workspace(init)
+        } else if let Some(init) = &it.init
+            && matches!(it.id, BindingPattern::BindingIdentifier(_) | BindingPattern::ObjectPattern(_))
+            && let Some((file, def)) = self.callee(init)
         {
-            self.out.names.extend(it.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
+            // What the callee returns says which names are functions the walk runs.
+            let bound: Vec<(String, Kind)> = if self.reads {
+                let r = returned(self.ws, file, def);
+                match &it.id {
+                    BindingPattern::BindingIdentifier(id) => vec![(id.name.to_string(), r.whole)],
+                    BindingPattern::ObjectPattern(o) => destructured(o, &r),
+                    _ => Vec::new(),
+                }
+            } else {
+                it.id.get_binding_identifiers().iter().map(|id| (id.name.to_string(), Kind::Unknown)).collect()
+            };
+            self.bind(bound);
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -1915,6 +2026,173 @@ impl<'a> Visit<'a> for Made<'_, '_> {
             walk::walk_arrow_function_expression(self, it);
         }
     }
+}
+
+/// What a returned value is, as the walk would call it: a function, data, or not known here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Fn,
+    Data,
+    Unknown,
+}
+
+impl Kind {
+    /// One of several returns: a function on any path counts, then any not known.
+    const fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Fn, _) | (_, Self::Fn) => Self::Fn,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            _ => Self::Data,
+        }
+    }
+}
+
+/// What one function's own returns are: as a whole, and the keys of each returned object (with
+/// whether a return leaves other keys open: a spread, or no object literal).
+struct Returned {
+    whole: Kind,
+    objects: Vec<(BTreeMap<String, Kind>, bool)>,
+}
+
+impl Returned {
+    /// What key `k` of the returned value is.
+    fn key(&self, k: &str) -> Kind {
+        let each = self.objects.iter().map(|(keys, open)| keys.get(k).copied().unwrap_or(if *open { Kind::Unknown } else { Kind::Data }));
+        each.reduce(Kind::or).unwrap_or(Kind::Data)
+    }
+}
+
+/// What workspace function `def` of `file` returns from its own body (not a nested function's):
+/// a function made there, one it makes under a name or the file's own, or data; a call's result or
+/// a name it binds otherwise is not known here.
+fn returned(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>) -> Returned {
+    struct Returns<'r> {
+        is: &'r dyn Fn(&Expression<'_>) -> Kind,
+        out: Returned,
+        entered: bool,
+    }
+    impl Returns<'_> {
+        fn add(&mut self, e: Option<&Expression<'_>>) {
+            let Some(e) = e.map(Expression::without_parentheses) else {
+                self.out.whole = self.out.whole.or(Kind::Data);
+                self.out.objects.push((BTreeMap::new(), false));
+                return;
+            };
+            self.out.whole = self.out.whole.or((self.is)(e));
+            let object = if let Expression::ObjectExpression(o) = e {
+                let mut keys = BTreeMap::new();
+                let mut open = false;
+                for p in &o.properties {
+                    match p {
+                        ObjectPropertyKind::ObjectProperty(p) => match crate::flow::key_text(&p.key) {
+                            Some(k) => {
+                                keys.insert(k, (self.is)(&p.value));
+                            }
+                            None => open = true,
+                        },
+                        ObjectPropertyKind::SpreadProperty(_) => open = true,
+                    }
+                }
+                (keys, open)
+            } else {
+                (BTreeMap::new(), true)
+            };
+            self.out.objects.push(object);
+        }
+    }
+    impl<'a> Visit<'a> for Returns<'_> {
+        fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+            self.add(it.argument.as_ref());
+        }
+        // Only the body asked about: a function made in it returns its own.
+        fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+            if !self.entered {
+                self.entered = true;
+                walk::walk_function_body(self, it);
+            }
+        }
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let f = ws.files.at(file);
+    let bound = bound_in(def, def_params(def));
+    let hidden: BTreeSet<String> = bound.names.iter().cloned().chain(params_of(def_params(def))).collect();
+    // The callee's own names are read without reading its callees again.
+    let made = made_in_reading(ws, file, def, &bound.names, false);
+    let own = indexed(f);
+    let is = |e: &Expression<'_>| -> Kind { kind_of(&f.imports, &hidden, &made, &own, e) };
+    let mut r = Returns { is: &is, out: Returned { whole: Kind::Data, objects: Vec::new() }, entered: false };
+    match def {
+        FnDef::Func(func) => {
+            if let Some(b) = &func.body {
+                r.visit_function_body(b);
+            }
+        }
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => r.visit_function_body(b),
+            other => r.add(other.as_expression()),
+        },
+    }
+    r.out
+}
+
+/// What expression `e`, returned by a function whose body binds `hidden`, makes `made` and whose file
+/// indexes `own`, is.
+fn kind_of(
+    imports: &HashMap<String, workspace::Import>,
+    hidden: &BTreeSet<String>,
+    made: &MadeFns,
+    own: &BTreeSet<String>,
+    e: &Expression<'_>,
+) -> Kind {
+    if is_fn(imports, &|n| hidden.contains(n), e) {
+        return Kind::Fn;
+    }
+    match e.without_parentheses() {
+        Expression::Identifier(id) => {
+            let n = id.name.as_str();
+            if made.named(n) || (!hidden.contains(n) && own.contains(n)) { Kind::Fn } else { Kind::Unknown }
+        }
+        Expression::ConditionalExpression(c) => {
+            kind_of(imports, hidden, made, own, &c.consequent).or(kind_of(imports, hidden, made, own, &c.alternate))
+        }
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::StaticMemberExpression(_)
+        | Expression::ComputedMemberExpression(_)
+        | Expression::PrivateFieldExpression(_) => Kind::Data,
+        _ => Kind::Unknown,
+    }
+}
+
+/// What each name an object pattern binds from a returned value `r` is: `{ a, b: c }` binds `a`
+/// from key `a` and `c` from key `b`. A nested pattern, a computed key or a rest is not known here.
+fn destructured(o: &oxc_ast::ast::ObjectPattern<'_>, r: &Returned) -> Vec<(String, Kind)> {
+    let mut out = Vec::new();
+    for p in &o.properties {
+        let key = crate::flow::key_text(&p.key);
+        let (target, default) = match &p.value {
+            BindingPattern::AssignmentPattern(a) => (&a.left, true),
+            other => (other, false),
+        };
+        match (target, key) {
+            (BindingPattern::BindingIdentifier(id), Some(k)) => {
+                let kind = r.key(&k);
+                // A default applies when the key is missing: not known here unless the key is a function.
+                out.push((id.name.to_string(), if default && kind != Kind::Fn { Kind::Unknown } else { kind }));
+            }
+            (other, _) => out.extend(other.get_binding_identifiers().iter().map(|id| (id.name.to_string(), Kind::Unknown))),
+        }
+    }
+    if let Some(rest) = &o.rest {
+        out.extend(rest.argument.get_binding_identifiers().iter().map(|id| (id.name.to_string(), Kind::Unknown)));
+    }
+    out
 }
 
 /// The names a function's parameters bind: `(a, { b }, ...c)` binds a, b and c.
@@ -3074,6 +3352,34 @@ mod tests {
         assert!(schedules(&[("main.ts", &hoisted)], "").is_empty(), "{hoisted}");
     }
 
+    /// Options a local function returns repeat as a workspace function's do: the walk runs local helpers.
+    /// A parameter of the helper's name hides it.
+    #[test]
+    fn options_a_local_function_returns_repeat() {
+        let main = |body: &str| {
+            format!("import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n")
+        };
+        for helper in [
+            "  function options() {\n    return { repeat: { every: 1000 } };\n  }",
+            "  const options = () => ({ repeat: { every: 1000 } });",
+            "  const options = function () {\n    return { repeat: { every: 1000 } };\n  };",
+        ] {
+            let text = main(&format!("{helper}\n  q.add(\"tick\", {{}}, options());"));
+            let files = [("main.ts", text.as_str())];
+            assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+        // One that returns no repeat is no schedule.
+        let plain = main("  function options() {\n    return { delay: 1 };\n  }\n  q.add(\"tick\", {}, options());");
+        assert!(schedules(&[("main.ts", &plain)], "").is_empty(), "{plain}");
+        let hidden = main(
+            "  function options() {\n    return { repeat: { every: 1000 } };\n  }\n  \
+             const later = (options: () => object) => q.add(\"x\", {}, options());\n  later(() => ({}));",
+        );
+        assert!(schedules(&[("main.ts", &hidden)], "").is_empty(), "{hidden}");
+    }
+
     /// A handler an entry point registers on a typed receiver (`jobs: Jobs`, `this.jobs` of a
     /// field typed `Jobs`) runs later too, as the walk names the call by the type: an add in it
     /// is no schedule. An untyped receiver of that name is no `Jobs`.
@@ -3307,6 +3613,52 @@ mod tests {
         let (found, problem) = dom_events(&[("useMarker.ts", hook), ("Page.tsx", hidden.as_str())], "Page.tsx#Page", "Page.tsx:mark");
         assert!(found.is_empty(), "{found:?}");
         assert!(problem.is_some());
+    }
+
+    /// A name bound from a workspace call is a handler when the callee returns a function, or an
+    /// object whose key holds one (made there, or a function the callee makes, `return { mark }`):
+    /// the walk runs it. A key holding data (a prop forwarded) is no handler, and a return that
+    /// cannot be read (another call's result) is neither offered nor reported broken.
+    #[test]
+    fn a_handler_bound_from_a_workspace_call_is_read_from_what_it_returns() {
+        let make = "export function makeSave() {\n  return () => fetch(\"/save\");\n}\n\
+                    export function getActions(props: { onSave: () => void }) {\n  return { onSave: props.onSave };\n}\n\
+                    export function useMarker() {\n  const mark = () => \"marked\";\n  return { mark };\n}\n\
+                    export function later() {\n  return makeSave();\n}\n";
+        let page = |bind: &str, name: &str| {
+            format!(
+                "import {{ makeSave, getActions, useMarker, later }} from \"./make\";\n\
+                 export function Page(props: {{ onSave: () => void }}) {{\n  {bind};\n  \
+                 return <button onClick={{{name}}}>x</button>;\n}}\n"
+            )
+        };
+        let run = |bind: &str, name: &str| {
+            let text = page(bind, name);
+            dom_events(&[("make.ts", make), ("Page.tsx", text.as_str())], "Page.tsx#Page", &format!("Page.tsx:{name}"))
+        };
+        let (found, problem) = run("const save = makeSave()", "save");
+        assert_eq!((found, problem), (vec!["page-save-click | Page.tsx:save".to_owned()], None));
+        let (found, problem) = run("const { mark } = useMarker()", "mark");
+        assert_eq!((found, problem), (vec!["page-mark-click | Page.tsx:mark".to_owned()], None));
+        let (found, problem) = run("const { onSave } = getActions(props)", "onSave");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(problem.is_some());
+        let (found, problem) = run("const save = later()", "save");
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(problem, None);
+        // And the walk runs the function returned.
+        let text = page("const save = makeSave()", "save");
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            [("make.ts", make), ("Page.tsx", text.as_str())].iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
+        let e = crate::Entry {
+            entry: "Page.tsx#Page".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("Page.tsx:save".into()),
+        };
+        crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function)).unwrap();
     }
 
     /// A workspace function the file imports names a DOM event's handler, as the walk runs it

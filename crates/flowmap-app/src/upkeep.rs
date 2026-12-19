@@ -142,6 +142,16 @@ pub(crate) fn still(h: &Health, entry: &str, site: Option<&str>) -> Result<(), S
     }
 }
 
+/// A re-point writes what check of project `seen` found into project `root` open now: refused when another project opened
+/// since the check was read (a use case of the same id there is not the one checked), or when the use case's entry or
+/// site there is no longer the one checked.
+pub(crate) fn same_check(seen: &str, root: &str, h: &Health, entry: &str, site: Option<&str>) -> Result<(), String> {
+    if seen != root {
+        return Err("another project opened since the check; check again".into());
+    }
+    still(h, entry, site)
+}
+
 /// The use cases to check, by folder: its path, or why it is no folder of the project's, with the
 /// source the use cases name it by.
 pub(crate) type Folders = BTreeMap<Result<PathBuf, String>, (String, Vec<(String, Entry)>)>;
@@ -283,6 +293,15 @@ mod tests {
         still(&h, "old.ts#handle", None).unwrap();
         still(&h, "now/a.ts#handle", None).unwrap_err();
         still(&h, "old.ts#handle", Some("old.ts:digest")).unwrap_err();
+    }
+
+    #[test]
+    fn a_repoint_is_refused_in_another_project_or_once_the_use_case_changed() {
+        let h = health();
+        same_check("/p", "/p", &h, "old.ts#handle", None).unwrap();
+        // Another project opened after the check was read: its use case of the same id is not this one.
+        same_check("/p", "/q", &h, "old.ts#handle", None).unwrap_err();
+        same_check("/p", "/p", &h, "now/a.ts#handle", None).unwrap_err();
     }
 
     #[test]

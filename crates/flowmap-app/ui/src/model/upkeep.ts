@@ -99,30 +99,55 @@ export function begun(counters: Counters): Owned {
   return { project, canvas: () => project() && counters.runs.current === runAt };
 }
 
-/** Asks again and again, taking only the newest answer: a check that ends after a newer one began is dropped. */
+/** Asks again and again, taking only the newest answer. One check runs at a time: asks while it runs leave one more to
+ * run after it (the newest ask), and the answer of the one that ran is then dropped. Checks parse whole folders, so
+ * saves faster than a check must not stack them. */
 export interface NewestOnly<T> {
   readonly ask: (ask: () => Promise<T>, take: (t: T) => void, fail: () => void) => void;
-  /** Drops every answer still to come. */
+  /** Drops every answer still to come, and the ask waiting to run. */
   readonly drop: () => void;
+}
+
+interface Ask<T> {
+  readonly ask: () => Promise<T>;
+  readonly take: (t: T) => void;
+  readonly fail: () => void;
 }
 
 export function newestOnly<T>(): NewestOnly<T> {
   let asked = 0;
+  let running = false;
+  let pending: Ask<T> | undefined;
+  const run = ({ ask, take, fail }: Ask<T>): void => {
+    running = true;
+    const mine = asked;
+    const settle = (answer: () => void): void => {
+      running = false;
+      const next = pending;
+      pending = undefined;
+      if (next) run(next);
+      else if (mine === asked) answer();
+    };
+    ask().then(
+      (t) => {
+        settle(() => {
+          take(t);
+        });
+      },
+      () => {
+        settle(fail);
+      },
+    );
+  };
   return {
     ask: (ask, take, fail): void => {
       asked += 1;
-      const mine = asked;
-      ask().then(
-        (t) => {
-          if (mine === asked) take(t);
-        },
-        () => {
-          if (mine === asked) fail();
-        },
-      );
+      if (running) pending = { ask, take, fail };
+      else run({ ask, take, fail });
     },
     drop: (): void => {
       asked += 1;
+      pending = undefined;
     },
   };
 }

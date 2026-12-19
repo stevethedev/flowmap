@@ -228,7 +228,8 @@ impl Places {
             let m = near.entry(inside.clone()).or_insert_with(|| {
                 f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(names.ws, names.file, def, &top))
             });
-            if member { m.member(n) } else { m.named(n) }
+            // A name bound from a workspace call whose returns do not say is not reported broken.
+            if member { m.member(n) } else { m.named(n) || m.maybe(n) }
         };
         let members = std::mem::take(&mut v.members);
         v.out.jsx.retain(|(inside, n, ev)| {
