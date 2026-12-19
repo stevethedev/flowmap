@@ -710,6 +710,100 @@ fn a_function_made_in_a_returned_closure_offers_no_start() {
     }
 }
 
+/// A function made while its box calls a closure its caller handed it offers no start: walked as an
+/// entry, the closure is not known. One its own run made still offers one (Rule 6.16).
+#[test]
+fn a_function_made_while_a_handed_closure_runs_offers_no_start() {
+    for (name, body, want) in [
+        (
+            // A closure an earlier call returned, handed back in: walked as an entry `run` is not
+            // known, so the function handed to it is never called.
+            "caller's closure",
+            concat!(
+                "export function register(run?: (cb: () => void) => void): (cb: () => void) => void {\n",
+                "  if (run) run(() => queue.process(\"digest\", (b: string) => save(b)));\n",
+                "  return (cb: () => void) => cb();\n",
+                "}\n",
+                "export function main(): void {\n",
+                "  const run = register();\n",
+                "  register(run);\n",
+                "}\n",
+            ),
+            None,
+        ),
+        (
+            // The same with a closure whose maker still runs: a closure of a box that runs, called
+            // from another box, is not entered again (Rule 1.12), so nothing is made.
+            "live invoker",
+            concat!(
+                "export function register(run?: (cb: () => void) => void): void {\n",
+                "  if (run) run(() => queue.process(\"digest\", (b: string) => save(b)));\n",
+                "}\n",
+                "export function main(): void {\n",
+                "  const k = (cb: () => void) => cb();\n",
+                "  register(k);\n",
+                "}\n",
+            ),
+            None,
+        ),
+        (
+            // And with a named function the caller hands: it calls back into `register`, which runs.
+            "named runner",
+            concat!(
+                "function runner(cb: () => void): void {\n",
+                "  cb();\n",
+                "}\n",
+                "export function register(run?: (cb: () => void) => void): void {\n",
+                "  if (run) run(() => queue.process(\"digest\", (b: string) => save(b)));\n",
+                "}\n",
+                "export function main(): void {\n",
+                "  register(runner);\n",
+                "}\n",
+            ),
+            None,
+        ),
+        (
+            // A closure the same run made still offers its start.
+            "same run",
+            concat!(
+                "export function register(): void {\n",
+                "  const go = (cb: () => void) => cb();\n",
+                "  go(() => queue.process(\"digest\", (b: string) => save(b)));\n",
+                "}\n",
+                "export function main(): void {\n",
+                "  register();\n",
+                "}\n",
+            ),
+            Some((1, "worker.ts#register", "worker.ts:digest")),
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(format!("flowmap-start-handed-closure-{}-{}", name.replace(' ', "-"), std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+        let worker = ["import * as queue from \"bullish\";\n", "import { save } from \"./store\";\n", body].concat();
+        std::fs::write(dir.join("worker.ts"), worker).unwrap();
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let opts = Options::new(Tier::One, Level::Function);
+        let model = analyze_model(&dir, &entry, &opts).unwrap();
+        let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process");
+        let starts: Vec<_> = process.iter().flat_map(|u| &u.starts).map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
+        let want: Vec<_> = want.into_iter().map(|(arg, entry, site)| (arg, entry, Some(site))).collect();
+        assert_eq!(starts, want, "{name}: {:#?}", model.unknown_calls());
+        for u in model.unknown_calls() {
+            for s in &u.starts {
+                let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+                let trace = analyze_model(&dir, &started, &opts).map(|m| m.trace_at(Level::Function).to_string());
+                assert!(
+                    trace.as_ref().is_ok_and(|t| t.contains("store.ts#save")),
+                    "{name}: {s:?} is offered, but finds nothing: {trace:?}"
+                );
+            }
+        }
+        drop(std::fs::remove_dir_all(dir));
+    }
+}
+
 /// A function made in a returned closure (`factory`'s) stays one that offers no start when a
 /// later call reuses the walk that made it (Rule 5.1) and makes it again for other captures:
 /// both calls reach `g` through the same last three calls, with arguments made alike (Rule 6.16).
@@ -879,4 +973,35 @@ fn a_function_in_a_stored_object_argument_starts_at_its_line() {
         }
         drop(std::fs::remove_dir_all(dir));
     }
+}
+
+/// A call key that a named DOM event handler in the same file also answers to (`onClick={save}`
+/// and `queue.process("save", …)`) would find both, so the function starts at its line, and that
+/// runs only it (Rule 6.16).
+#[test]
+fn a_key_a_named_jsx_handler_shares_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-jsx-key-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function persist(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let app = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { persist, save } from \"./store\";\n",
+        "export function App() {\n",
+        "  queue.process(\"save\", (job: string) => persist(job));\n",
+        "  return <button onClick={save}>Go</button>;\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("app.tsx"), app).unwrap();
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> =
+        model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+    assert_eq!(starts, [(1, "app.tsx#App".to_owned(), Some("app.tsx:4".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:4".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#persist") && !trace.contains("store.ts#save") && !trace.contains("actor:User"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
 }
