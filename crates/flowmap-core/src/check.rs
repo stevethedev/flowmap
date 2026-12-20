@@ -216,6 +216,8 @@ impl Places {
             nested: 0,
             other_args: Vec::new(),
             members: BTreeSet::new(),
+            made_around: Vec::new(),
+            made_unindexed: BTreeSet::new(),
             out: Self::default(),
         };
         v.visit_program(program);
@@ -232,12 +234,16 @@ impl Places {
             if member { m.member(n) } else { m.named(n) || m.maybe(n) }
         };
         let members = std::mem::take(&mut v.members);
+        let unindexed = std::mem::take(&mut v.made_unindexed);
         v.out.jsx.retain(|(inside, n, ev)| {
             let member = members.iter().any(|(_, i, e, m)| i == inside && e == ev && m == n);
-            made_near(inside, n, member)
+            (!member && unindexed.contains(&(inside.clone(), n.clone()))) || made_near(inside, n, member)
         });
         v.out.jsx_lines.retain(|(line, inside, ev, n)| {
-            n.as_ref().is_none_or(|n| made_near(inside, n, members.contains(&(*line, inside.clone(), ev.clone(), n.clone()))))
+            n.as_ref().is_none_or(|n| {
+                let member = members.contains(&(*line, inside.clone(), ev.clone(), n.clone()));
+                (!member && unindexed.contains(&(inside.clone(), n.clone()))) || made_near(inside, n, member)
+            })
         });
         // A repeatable job is found by `<queue>:schedule` in the function that adds it.
         let (scheduled, unnamed) = crate::suggest::Schedules::read(names.ws, names.file, program);
@@ -272,6 +278,11 @@ struct Visitor<'t, 'n, 'a> {
     /// The JSX attributes handed a member path (`handlers.remove`), as `Places::jsx_lines` holds
     /// them: its last name may be an object's key (`suggest::MadeFns::member`).
     members: BTreeSet<(usize, String, String, String)>,
+    /// The functions the unindexed functions around make under a name (`suggest::bound_by`).
+    made_around: Vec<String>,
+    /// The handlers named by one of `made_around`, each with the indexed function holding it: the
+    /// walk runs an IIFE's `const save = () => …` as its component's (Rule 1.12).
+    made_unindexed: BTreeSet<(String, String)>,
     out: Places,
 }
 
@@ -573,8 +584,9 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         self.shadowed.truncate(was);
     }
 
-    // A function that is not indexed hides the file's names its own body binds, inside it, as
-    // discovery reads it (`suggest::bound_by`): `const save = props.onSave` in a cell renderer.
+    // A function that is not indexed hides the file's names its own body binds to data, inside it
+    // (`suggest::bound_data_by`): `const save = props.onSave` in a cell renderer. A function it
+    // makes (`const save = () => …` in an IIFE) is the component's handler, as the walk runs it.
     fn visit_expression(&mut self, it: &Expression<'a>) {
         let indexed = match it {
             Expression::FunctionExpression(f) => {
@@ -584,12 +596,15 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             Expression::ArrowFunctionExpression(a) => self.def_of(Some(a.span), None).is_some(),
             _ => true,
         };
-        let was = self.shadowed.len();
+        let (was, made_was) = (self.shadowed.len(), self.made_around.len());
         if !indexed {
-            self.shadowed.extend(crate::suggest::bound_by(it).into_iter().map(|n| (n, None)));
+            let (data, fns) = crate::suggest::bound_by(it);
+            self.shadowed.extend(data.into_iter().map(|n| (n, None)));
+            self.made_around.extend(fns);
         }
         walk::walk_expression(self, it);
         self.shadowed.truncate(was);
+        self.made_around.truncate(made_was);
     }
 
     fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
@@ -606,7 +621,12 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 Some(Expression::Identifier(id)) if self.shadowed.iter().any(|(s, _)| s == id.name.as_str()) => None,
                 // A name the component binds to data (`const save = props.onSave`) is that data.
                 Some(Expression::Identifier(id)) if self.scopes.last().is_some_and(|(s, _)| s.local_data(id.name.as_str())) => None,
-                Some(Expression::Identifier(id)) => Some(Some(id.name.to_string())),
+                Some(Expression::Identifier(id)) => {
+                    if self.made_around.iter().any(|m| m == id.name.as_str()) {
+                        self.made_unindexed.insert((inside.clone(), id.name.to_string()));
+                    }
+                    Some(Some(id.name.to_string()))
+                }
                 // `handlers.remove` is named `remove`, as the walk names it; read from a parameter
                 // (`actions.remove` of a prop), it is the renderer's, as discovery reads it.
                 Some(Expression::StaticMemberExpression(m)) if self.root_shadowed(&m.object) => None,

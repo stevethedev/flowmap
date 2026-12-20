@@ -652,23 +652,35 @@ impl<'a> Workspace<'a> {
     /// Where a type name used in `file` is declared: in the file, or in the file it imports
     /// it from, through barrels that import it and export it again (`import type { A } from
     /// "./types"; export type { A }`), behind `export * from "./barrel"` too, at most 8 steps.
+    /// An alias naming one type is followed to it (`type Client = QueueClient`); when what it
+    /// names is not found, or the aliases go round, the last alias is the declaration.
     fn type_at(&self, file: usize, name: &str) -> Option<(usize, String)> {
         // Behind `export * from "./types"` an interface is defined as a type, not a value.
         let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
         let mut at = (file, name.to_owned());
+        let mut alias = None;
         let mut seen = HashSet::new();
         for _ in 0..=8 {
             let f = self.files.at(at.0);
-            if declares(f, &at.1) {
-                return Some(at);
-            }
             if !seen.insert(at.clone()) {
-                return None;
+                return alias;
             }
-            let imp = f.imports.get(&at.1)?;
-            at = self.follow_by(imp.file?, &imp.name, 0, &reaches_type)?;
+            if declares(f, &at.1) {
+                match f.types.get(&at.1) {
+                    Some(TypeDef::Alias(t)) if let Some(next) = type_ref_name(t) => {
+                        alias = Some(at.clone());
+                        at.1 = next;
+                        continue;
+                    }
+                    _ => return Some(at),
+                }
+            }
+            let Some(next) = f.imports.get(&at.1).and_then(|imp| self.follow_by(imp.file?, &imp.name, 0, &reaches_type)) else {
+                return alias;
+            };
+            at = next;
         }
-        None
+        alias
     }
 
     /// The name a type declared as `t` in `tf` is exported under by its package, for the

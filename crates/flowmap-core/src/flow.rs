@@ -3135,6 +3135,14 @@ impl<'a> Run<'_, 'a> {
         }
         let function = m.property.name.to_string();
         let s = self.ws.catalog.sink("*", &function)?;
+        // A client whose class implements a catalog interface takes that interface's sink first,
+        // as finding use cases does (`q.add` on a `new Mem()` of `Mem implements QueueClient`).
+        if let Expression::Identifier(own) = m.object.without_parentheses()
+            && let Some(Val::Data(ds)) = frame.locals.get(own.name.as_str())
+            && let Some(typed) = self.receiver_sink(ds, &function)
+        {
+            return Some(typed);
+        }
         Some((s.clone(), function))
     }
 

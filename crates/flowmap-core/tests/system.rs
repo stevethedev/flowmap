@@ -588,6 +588,20 @@ fn a_seam_method_an_interface_inherits_types_its_result() {
     assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
 }
 
+/// A seam method returning an alias of the catalog's interface types its result as the interface:
+/// `type Client = QueueClient` is followed, and the repeatable add is a schedule (Rule 1.20, 6.18).
+#[test]
+fn a_seam_returning_an_alias_types_its_result() {
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let index = "export interface QueueClient {\n  add(name: string, data: object, options?: object): Promise<void>\n}\n\
+                 type Client = QueueClient\n\
+                 export interface QueueProvider {\n  createQueue(name: string): Client\n}\n";
+    let main = "import type { QueueProvider } from '@acme/q'\n\
+                export async function main(provider: QueueProvider) {\n  await provider.createQueue('mail').add('x', {}, { repeat: 1 })\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", index), ("main.ts", main)];
+    assert_eq!(scheduled_targets(&files, QUEUE_SINK, "main.ts:mail:schedule"), [Some("mail".to_owned())]);
+}
+
 /// A seam's interface exported under another name is found where it is declared: its
 /// `createQueue` types the client, and the repeatable add is a schedule (Rule 1.20, 6.18).
 #[test]

@@ -603,7 +603,38 @@ impl<'w, 'a> Schedules<'w, 'a> {
         if hook.is_some_and(|h| h != "useMemo" && h != "useCallback" && !WRAPPERS.contains(&h.as_str())) {
             return Some(Later::Fns);
         }
+        // A sink takes the functions it is handed and runs none (`flow::Run::catalog_sink`).
+        if self.is_sink_call(it) {
+            return Some(Later::Fns);
+        }
         self.registered(it).map(Later::Arg)
+    }
+
+    /// The client a sink call's receiver is: a local naming one, or one an expression makes.
+    fn client_of(&self, receiver: &Expression<'_>) -> Option<Client> {
+        match receiver.without_parentheses() {
+            Expression::Identifier(id) => self.clients.get(id.name.as_str()).cloned(),
+            o => self.made_for(o),
+        }
+    }
+
+    /// Whether the walk reads `it` as a sink call: a method some sink names, on a client it fits,
+    /// or on a value the function was handed or binds when a `module = "*"` sink names the method.
+    fn is_sink_call(&self, it: &CallExpression<'_>) -> bool {
+        let Expression::StaticMemberExpression(m) = &it.callee else {
+            return false;
+        };
+        let method = m.property.name.as_str();
+        let of_method = || self.sinks.iter().filter(|s| names(s.method, method));
+        if let Some(c) = self.client_of(&m.object) {
+            return of_method().any(|s| self.client_fits(&c, s));
+        }
+        let mut root = &m.object;
+        while let Expression::StaticMemberExpression(inner) = root {
+            root = &inner.object;
+        }
+        matches!(root.without_parentheses(), Expression::Identifier(id) if self.is_bound(id.name.as_str()))
+            && of_method().any(|s| s.module == "*" && s.class.is_empty())
     }
 
     /// `const save = useCallback(() => …)`: the function runs when `save()` is called, as the
@@ -1220,10 +1251,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         if let Expression::StaticMemberExpression(m) = &it.callee
             && self.sinks.iter().any(|s| names(s.method, m.property.name.as_str()))
         {
-            let client = match m.object.without_parentheses() {
-                Expression::Identifier(id) => self.clients.get(id.name.as_str()).cloned(),
-                o => self.made_for(o),
-            };
+            let client = self.client_of(&m.object);
             let method = m.property.name.as_str();
             let fits = |c: &Client, s: &ScheduleSink<'_>| names(s.method, method) && self.client_fits(c, s);
             // The first sink fitting a client of a known type decides. A client a call made fits
@@ -1621,14 +1649,18 @@ fn bound_in(def: &FnDef<'_>, params: &FormalParameters<'_>) -> Bound {
     bound
 }
 
-/// The names a function expression or an arrow binds in its own body, which hide the file's
-/// inside it (`Entries::visit_expression`); nothing for any other expression.
-pub(crate) fn bound_by(e: &Expression<'_>) -> BTreeSet<String> {
-    match e {
-        Expression::ArrowFunctionExpression(a) => bound_arrow(a).names,
-        Expression::FunctionExpression(func) => func.body.as_deref().map(bound_body).unwrap_or_default().names,
-        _ => BTreeSet::new(),
-    }
+/// The names a function expression or an arrow binds in its own body, for the check
+/// (`check::Visitor::visit_expression`): the parameters and data it binds, which hide the file's
+/// names inside it, and the functions it makes under a name (`function save() {}`,
+/// `const save = () => …`), which the walk runs as the component's; nothing for another expression.
+pub(crate) fn bound_by(e: &Expression<'_>) -> (BTreeSet<String>, BTreeSet<String>) {
+    let bound = match e {
+        Expression::ArrowFunctionExpression(a) => bound_arrow(a),
+        Expression::FunctionExpression(func) => func.body.as_deref().map(bound_body).unwrap_or_default(),
+        _ => return (BTreeSet::new(), BTreeSet::new()),
+    };
+    let data = bound.names.difference(&bound.fns).cloned().collect();
+    (data, bound.fns)
 }
 
 fn bound_body(body: &FunctionBody<'_>) -> Bound {
@@ -1657,6 +1689,8 @@ fn bound_arrow(a: &ArrowFunctionExpression<'_>) -> Bound {
 #[derive(Default)]
 struct Bound {
     names: BTreeSet<String>,
+    /// Those of `names` bound to a function the scope makes: `function f() {}`, `const f = () => …`.
+    fns: BTreeSet<String>,
     types: BTreeMap<String, String>,
     /// How many blocks deep the visit is.
     blocks: usize,
@@ -1704,14 +1738,23 @@ impl<'a> Visit<'a> for Bound {
         {
             self.types.insert(id.name.to_string(), t);
         }
+        if self.own()
+            && let BindingPattern::BindingIdentifier(id) = &it.id
+            && it.init.as_ref().and_then(|e| function_start(e.without_parentheses())).is_some()
+        {
+            self.fns.insert(id.name.to_string());
+        }
         walk::walk_variable_declarator(self, it);
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
         match it {
             Statement::FunctionDeclaration(func) => {
-                if self.blocks == 0 {
-                    self.names.extend(func.id.as_ref().map(|id| id.name.to_string()));
+                if self.blocks == 0
+                    && let Some(id) = &func.id
+                {
+                    self.names.insert(id.name.to_string());
+                    self.fns.insert(id.name.to_string());
                 }
             }
             _ => walk::walk_statement(self, it),
@@ -3377,6 +3420,50 @@ mod tests {
         assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
     }
 
+    /// The walk takes the sink of the interface a client's class implements before a `module = "*"`
+    /// sink of the method, as finding use cases does: a wildcard `add` naming its target by the
+    /// first argument would name the queue `x`, not the client's `digest` (Rule 6.14, 6.18).
+    #[test]
+    fn an_implemented_interface_sink_decides_before_a_wildcard_of_the_method() {
+        let wild_add = "[[sink]]\nmodule = \"*\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        let add = "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n";
+        let catalog = format!("{wild_add}{add}");
+        let main = "import type { QueueClient } from \"@acme/queue\";\n\
+                    class LocalQueueClient implements QueueClient {\n  constructor(readonly name: string) {}\n  \
+                    add(job: string, data: object, options: object): void {}\n}\n\
+                    export function main() {\n  const q = new LocalQueueClient(\"digest\");\n  q.add(\"x\", {}, { repeat: 1 });\n}\n";
+        let package = "{ \"name\": \"@acme/queue\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(job: string, data: object, options: object): void;\n}\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", index)];
+        assert_eq!(schedules(&files, &catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&files, &catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+    }
+
+    /// A class implementing an alias of the catalog's interface implements the interface: the alias
+    /// is followed to what it names (`type Client = QueueClient`), and an alias cycle names nothing.
+    #[test]
+    fn an_adapter_implementing_an_alias_makes_a_schedule() {
+        let catalog =
+            "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n";
+        let adapter = |head: &str, implements: &str| {
+            format!(
+                "{head}class LocalQueueClient implements {implements} {{\n  constructor(readonly name: string) {{}}\n  \
+                 add(job: string, data: object, options: object): void {{}}\n}}\n\
+                 export function main() {{\n  const q = new LocalQueueClient(\"digest\");\n  q.add(\"x\", {{}}, {{ repeat: 1 }});\n}}\n"
+            )
+        };
+        let main = adapter("import type { QueueClient } from \"@acme/queue\";\ntype Client = QueueClient;\n", "Client");
+        let package = "{ \"name\": \"@acme/queue\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(job: string, data: object, options: object): void;\n}\n";
+        let files = [("main.ts", main.as_str()), ("queue/package.json", package), ("queue/src/index.ts", index)];
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+        let cycle = adapter("type A = B;\ntype B = A;\n", "A");
+        assert!(schedules(&[("main.ts", cycle.as_str())], catalog).is_empty());
+    }
+
     /// The first sink that fits a call decides, as the walk's lookup does (`Catalog::sink`): a
     /// `QueueClient.*` with no options argument before `QueueClient.add` makes no schedule.
     #[test]
@@ -3595,6 +3682,25 @@ mod tests {
         // So does a function of its name the inner body hoists.
         let hoisted = main("  const later = () => {\n    q.add(\"x\", {}, opts);\n    function opts() {}\n  };\n  later();");
         assert!(schedules(&[("main.ts", &hoisted)], "").is_empty(), "{hoisted}");
+    }
+
+    /// A sink only takes the functions it is handed: the walk does not run them, so an add in one
+    /// is no schedule, and the check finds no site for it. A function its arguments call runs.
+    #[test]
+    fn a_function_handed_to_a_sink_does_not_run() {
+        let main = |body: &str| {
+            format!("import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n")
+        };
+        let handed = main("  q.add(\"once\", () => {\n    q.add(\"tick\", {}, { repeat: { every: 1000 } });\n  });");
+        let files = [("main.ts", handed.as_str())];
+        assert!(schedules(&files, "").is_empty(), "{handed}");
+        let (problem, _) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+        assert!(problem.is_some(), "{handed}");
+        let made = main("  q.add(\"once\", (() => {\n    q.add(\"tick\", {}, { repeat: { every: 1000 } });\n    return {};\n  })());");
+        let files = [("main.ts", made.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{made}");
+        let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
     }
 
     /// A loop head's, a `switch` case's and a `catch` parameter's names hide options of their
@@ -3941,6 +4047,35 @@ mod tests {
             site: Some("Page.tsx:save".into()),
         };
         crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function)).unwrap();
+    }
+
+    /// A function a function the file does not index makes (an IIFE's `const save = () => …`) is
+    /// the component's handler to the check, as the walk runs it; data such a function binds
+    /// (`const save = props.onSave`) still hides the file's name and is reported.
+    #[test]
+    fn a_function_an_unindexed_function_makes_is_a_handler_to_the_check() {
+        let page = |bind: &str| {
+            format!(
+                "export function Page(props: {{ onSave: () => void }}) {{\n  return (() => {{\n    {bind};\n    \
+                 return <button onClick={{save}}>x</button>;\n  }})();\n}}\n"
+            )
+        };
+        let made = page("const save = () => fetch(\"/save\")");
+        let files = [("Page.tsx", made.as_str())];
+        let (_, problem) = dom_events(&files, "Page.tsx#Page", "Page.tsx:save");
+        assert_eq!(problem, None, "{made}");
+        let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("Page.tsx".to_owned(), made.clone())]);
+        let e = crate::Entry {
+            entry: "Page.tsx#Page".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("Page.tsx:save".into()),
+        };
+        let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
+        crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap_or_else(|err| panic!("{made}: {err}"));
+        let data = page("const save = props.onSave");
+        let (_, problem) = dom_events(&[("Page.tsx", data.as_str())], "Page.tsx#Page", "Page.tsx:save");
+        assert!(problem.is_some(), "{data}");
     }
 
     /// The same names bound in a block are read from what the callee returns too, and a returned
