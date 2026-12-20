@@ -318,34 +318,38 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
     };
     let o = Opened { name: p.name.clone(), cases: p.summaries(), problem: None, last_case };
     drop(guard);
-    if was_shown && o.last_case.is_none() {
-        // Nor is its analysis: a re-analysis running stores nothing, and a refresh draws nothing of it.
-        let removed = match *took {
-            Took::Removed(id) => Some(id),
-            Took::Started(_) | Took::Renamed(..) => None,
-        };
-        forget_removed(state, removed);
+    let removed = match *took {
+        Took::Removed(id) => Some(id),
+        Took::Started(_) | Took::Renamed(..) => None,
+    };
+    let unshown = was_shown && o.last_case.is_none();
+    if unshown || removed.is_some() {
+        forget_removed(state, removed, unshown);
     }
     // The system view, the per-key reach and the earlier commit were made with the old use cases.
     forget_derived(state);
     Ok(o)
 }
 
-/// Forgets the analysis of a use case no longer shown, under the root lock, which `reanalyze`
-/// holds while it checks and stores. Another use case opening is left be: its own generation
-/// already superseded any re-analysis of the removed one, and it is what the webview waits for.
-/// One that finished opening since (`analyze` stores its analysis and case under `analyzing`,
-/// held here too) is on screen now, and its analysis stays.
-fn forget_removed(state: &App, removed: Option<&str>) {
+/// Forgets what a removed use case left, under the root lock, which `reanalyze` holds while it
+/// checks and stores. The removed use case still opening is superseded whatever is shown: it
+/// would otherwise go on screen. When the shown use case went (`unshown`), its analysis goes
+/// too: a re-analysis running stores nothing, and a refresh draws nothing of it. Another use
+/// case opening is left be: its own generation already superseded any re-analysis of the
+/// removed one, and it is what the webview waits for. One that finished opening since
+/// (`analyze` stores its analysis and case under `analyzing`, held here too) is on screen now,
+/// and its analysis stays.
+fn forget_removed(state: &App, removed: Option<&str>, unshown: bool) {
     let root = lock(&state.root);
     let mut analyzing = lock(&state.analyzing);
     // Released before `analysis` is locked: `export` holds that one and then locks the case.
     let shown = lock(&state.case).is_some();
-    if !shown {
-        if analyzing.as_ref().is_none_or(|(_, case)| Some(case.as_str()) == removed) {
-            state.generation.fetch_add(1, Ordering::SeqCst);
-            *analyzing = None;
-        }
+    let opening_removed = removed.is_some() && analyzing.as_ref().is_some_and(|(_, case)| Some(case.as_str()) == removed);
+    if opening_removed || (unshown && !shown && analyzing.is_none()) {
+        state.generation.fetch_add(1, Ordering::SeqCst);
+        *analyzing = None;
+    }
+    if unshown && !shown {
         *lock(&state.analysis) = None;
     }
     drop(analyzing);
@@ -1037,6 +1041,24 @@ mod tests {
     }
 
     #[test]
+    fn removing_the_use_case_opening_stops_it_whatever_is_shown() {
+        // "a" on screen, or nothing (the system view), while "b" opens: removing "b" supersedes it.
+        for shown in [Some("a"), None] {
+            let (dir, state) = installed(&format!("remove-the-opening-{}", shown.is_some()));
+            *lock(&state.case) = shown.map(str::to_owned);
+            let opening = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            *lock(&state.analyzing) = Some((opening, "b".into()));
+            project::remove_use_case(&dir, "b").unwrap();
+            let opened = reread(&state, &root_of(&state), &Took::Removed("b")).unwrap();
+            assert_eq!(opened.last_case.as_deref(), shown);
+            assert!(!crate::keeps_compiler(opening, state.generation.load(Ordering::SeqCst)));
+            assert_eq!(*lock(&state.analyzing), None);
+            assert_eq!(lock(&state.case).as_deref(), shown);
+            drop(std::fs::remove_dir_all(dir));
+        }
+    }
+
+    #[test]
     fn a_use_case_opened_before_the_cleanup_keeps_its_analysis() {
         // "a" was removed and "b" finished opening before the cleanup ran: "b" stays analyzed.
         let state = App::default();
@@ -1047,7 +1069,7 @@ mod tests {
         *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src, like: None });
         *lock(&state.case) = Some("b".into());
         let generation = state.generation.load(Ordering::SeqCst);
-        forget_removed(&state, Some("a"));
+        forget_removed(&state, Some("a"), true);
         assert!(lock(&state.analysis).is_some());
         assert_eq!(state.generation.load(Ordering::SeqCst), generation);
     }

@@ -29,7 +29,10 @@ export interface Teaching {
   readonly since: Since | null;
   /** The preview, why there is none, or null when it was let go before it landed. */
   readonly preview: (toml: string) => Promise<Preview | string | null>;
-  /** Puts the diagram back; with `current`, only while it still holds (a run that overtook it is not drawn over). */
+  /**
+   * Puts the diagram back; with `current`, only while it still holds (a run that overtook it is not drawn over). With nothing
+   * to put back, waits for a Back still drawing it.
+   */
   readonly back: (current?: () => boolean) => Promise<void>;
   /** Lets the preview go without redrawing: a re-analysis has put the diagram back already, or another project replaces it. */
   readonly drop: () => void;
@@ -99,6 +102,8 @@ export function useTeaching(
   // Bumped whenever the call taught is stopped or replaced by another: a save that lands after leaves it alone.
   // An update that takes the call away does not bump it, since a save's own re-analysis does that.
   const session = useRef(0);
+  // The diagram Back is putting back: a Back meanwhile finds nothing shown, and waits for this one instead.
+  const restoring = useRef<Promise<void> | null>(null);
 
   const letGo = useCallback((): void => {
     request.current += 1;
@@ -156,18 +161,32 @@ export function useTeaching(
       // A preview still pending is let go too: it would show what Back took away.
       request.current += 1;
       const s = latest.current.shown;
+      const d = drawing.current;
+      let redraw: Promise<void> | null = null;
       if (s) {
+        // Now, not at the next render: a Back in the same tick waits for this redraw rather than drawing again.
+        latest.current = { ...latest.current, shown: null };
         setShown(null);
-        await show(s.before.view, s.before.open, current);
+        redraw = show(s.before.view, s.before.open, current);
+      } else if (d) {
+        drawing.current = null;
+        redraw = (async (): Promise<void> => {
+          try {
+            await d.drawn;
+          } finally {
+            await show(d.before.view, d.before.open, current);
+          }
+        })();
+      }
+      if (!redraw) {
+        await restoring.current;
         return;
       }
-      const d = drawing.current;
-      if (!d) return;
-      drawing.current = null;
+      restoring.current = redraw;
       try {
-        await d.drawn;
+        await redraw;
       } finally {
-        await show(d.before.view, d.before.open, current);
+        if (restoring.current === redraw) restoring.current = null;
       }
     },
     [show],

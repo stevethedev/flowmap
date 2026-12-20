@@ -824,6 +824,8 @@ function Workspace(): React.JSX.Element {
       // A try on screen goes first: Back would otherwise draw the use case removed. Superseded
       // (a newer try or a switch took the canvas meanwhile): nothing is removed.
       if (!(await trying.back())) return null;
+      // A preview's diagram still being put back (the Teach panel closed for this one) lands before the removal.
+      await teach.back().catch(() => undefined);
       if (opens.current !== p0) return null;
       const before = project?.cases ?? [];
       const p = await backend.removeUseCase(useCase);
@@ -842,7 +844,7 @@ function Workspace(): React.JSX.Element {
     } catch (e) {
       return String(e);
     }
-  }, [project, useCase, runCase, say, trying.back, redrawIfSystem]);
+  }, [project, useCase, runCase, say, trying.back, teach.back, redrawIfSystem]);
   const shownCase = project?.cases.find((c) => c.id === useCase);
 
   // Teaching a call, from Diagnostics or the catalog: a try gives way first, since a preview analyzes
