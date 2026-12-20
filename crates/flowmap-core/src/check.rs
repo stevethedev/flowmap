@@ -323,11 +323,18 @@ impl Visitor<'_, '_, '_> {
         self.nested -= usize::from(nested);
     }
 
+    /// Whether `name` is read from a parameter of a function around: one a block's binding nearer it does not hide,
+    /// as discovery reads it (`suggest::Scopes::params_hidden`).
+    fn read_from_param(&self, name: &str) -> bool {
+        let hidden = self.scopes.last().map_or(0, |(s, _)| s.params_hidden(name));
+        self.shadowed.get(hidden..).unwrap_or_default().iter().any(|(s, _)| s == name)
+    }
+
     /// Whether a member chain's root is a parameter of a function around: `actions` of `actions.remove`,
     /// through calls too (`actions.get().remove`), as discovery reads it (`suggest::callee_path`).
     fn root_shadowed(&self, e: &Expression<'_>) -> bool {
         match e.without_parentheses() {
-            Expression::Identifier(id) => self.shadowed.iter().any(|(s, _)| s == id.name.as_str()),
+            Expression::Identifier(id) => self.read_from_param(id.name.as_str()),
             Expression::StaticMemberExpression(m) => self.root_shadowed(&m.object),
             Expression::CallExpression(c) => self.root_shadowed(&c.callee),
             _ => false,
@@ -617,8 +624,9 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             let line = self.line(it.span.start);
             // `onClick={(save)}` is `save`, as discovery and the walk read it.
             let handed = match c.expression.as_expression().map(Expression::without_parentheses) {
-                // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop.
-                Some(Expression::Identifier(id)) if self.shadowed.iter().any(|(s, _)| s == id.name.as_str()) => None,
+                // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop,
+                // unless a block's binding nearer the prop hides the parameter in turn (`read_from_param`).
+                Some(Expression::Identifier(id)) if self.read_from_param(id.name.as_str()) => None,
                 // A name the component binds to data (`const save = props.onSave`) is that data.
                 Some(Expression::Identifier(id)) if self.scopes.last().is_some_and(|(s, _)| s.local_data(id.name.as_str())) => None,
                 Some(Expression::Identifier(id)) => {

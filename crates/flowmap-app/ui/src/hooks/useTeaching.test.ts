@@ -537,6 +537,47 @@ describe("useTeaching", () => {
     expect(hook.result.current.teaching).toBeNull();
   });
 
+  it("makes a Back after the panel went away wait for the diagram that is being put back", async () => {
+    // Removing the use case waits on Back: a restoration landing after the removal would draw the removed one.
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    let redrawn = (): void => {};
+    const pending = new Promise<void>((resolve) => {
+      redrawn = resolve;
+    });
+    show.mockReturnValue(pending);
+    await act(async () => {
+      hook.rerender({ v: after, scope: "case-a", visible: false });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(before, ["f"], undefined);
+    });
+    let done = false;
+    let waited: Promise<void> = Promise.resolve();
+    act(() => {
+      waited = hook.result.current.back().then(() => {
+        done = true;
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(done).toBe(false);
+    await act(async () => {
+      redrawn();
+      await waited;
+    });
+    expect(done).toBe(true);
+    expect(show).toHaveBeenCalledTimes(2);
+  });
+
   it("replaces the call taught with the one read again after an update, keeping the session", async () => {
     const fresh: UnknownCall = { ...call, keys: [...call.keys] };
     const a = api();

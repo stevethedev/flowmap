@@ -620,6 +620,13 @@ struct Run<'w, 'a> {
     /// cases, and the boxes that called them there: walked as an entry they may run another branch,
     /// so a key there may find another function (Rule 6.16).
     decided: HashSet<String>,
+    /// Boxes above a box a recursion cut-off reached again (Rule 1.12): walked as an entry, the
+    /// cut falls elsewhere in the cycle and the boxes run in another order, so a key there may find
+    /// another function (Rule 6.16).
+    cycled: HashSet<String>,
+    /// Per file, the names of the functions its DOM event and entry-point props hand
+    /// (`onClick={save}`), read from the whole file once it is needed (`jsx_handler_named`).
+    jsx_handlers: HashMap<usize, HashSet<String>>,
     /// How many times `decided` was extended: a walk that moved it decided its callers, and a
     /// reuse of it decides the callers it has then (`Summary::decides`).
     decisions: usize,
@@ -828,8 +835,8 @@ impl<'a> Visit<'a> for FnStarts {
     }
 }
 
-/// Each JSX attribute's prop and the name of the function it hands (`handler_name`), in the
-/// functions visited.
+/// Each JSX attribute's prop and the name of the function it hands (`handler_name`), in what
+/// is visited.
 struct JsxHandlers(Vec<(String, String)>);
 
 impl<'a> Visit<'a> for JsxHandlers {
@@ -979,6 +986,8 @@ fn setup<'w, 'a>(
         last_inv: 0,
         supplied: Vec::new(),
         decided: HashSet::new(),
+        cycled: HashSet::new(),
+        jsx_handlers: HashMap::new(),
         decisions: 0,
         pruned: BTreeSet::new(),
         entry_actor: entry.actor.clone(),
@@ -2367,6 +2376,13 @@ impl<'a> Run<'_, 'a> {
         true
     }
 
+    /// A recursion cut-off at `b`, the box at `at` on the stack (Rule 1.12). The boxes above it
+    /// are `cycled`; a reused walk that met one (`Summary::needs`) cuts the callers it has now.
+    fn cut(&mut self, at: usize, b: &str) {
+        self.cuts.push((at, b.to_owned()));
+        self.cycled.extend(self.stack.iter().skip(at.saturating_add(1)).cloned());
+    }
+
     /// Whether constants decide `test`: `===`, `!==`, `==`, `!=`, `!`, literal booleans.
     fn decide(&mut self, frame: &Frame, test: &Expression<'_>) -> Option<bool> {
         match test {
@@ -3410,6 +3426,9 @@ impl<'a> Run<'_, 'a> {
         let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
         let exact = keys.first().cloned()?;
         let site = self.line_of(frame.file, start);
+        if call.is_some() {
+            self.read_jsx_handlers(frame.file);
+        }
         // As written, on one line, so a person can point at an argument (design: Teaching Flowmap).
         let file = self.ws.files.at(frame.file);
         let text = |span: Span| crate::unknown::one_line(file.source(span));
@@ -3516,6 +3535,7 @@ impl<'a> Run<'_, 'a> {
                 && matches!(handed.get(first), Some(Some(Val::Closure(i)))
                     if self.start_keys.get(k) == Some(&Some(place(*i)))
                         && !self.decided.contains(&self.closures.at(*i).box_id)
+                        && !self.cycled.contains(&self.closures.at(*i).box_id)
                         && !self.jsx_handler_named(frame.file, k))
         });
         let mut out = Vec::new();
@@ -3544,22 +3564,21 @@ impl<'a> Run<'_, 'a> {
     /// key site (`app.tsx:save`) gives: a site walk would collect that handler too, so the key is
     /// not one function's (Rule 6.16). Read from the text, so the walk's order does not matter.
     fn jsx_handler_named(&self, file: usize, key: &str) -> bool {
-        let f = self.ws.files.at(file);
-        let Some(name) = key.strip_prefix(f.rel.as_str()).and_then(|k| k.strip_prefix(':')) else {
-            return false;
-        };
-        let mut v = JsxHandlers(Vec::new());
-        for def in f.fns.values() {
-            match def {
-                FnDef::Func(func) => {
-                    if let Some(b) = &func.body {
-                        v.visit_function_body(b);
-                    }
-                }
-                FnDef::Arrow(a) => v.visit_arrow_function_expression(a),
-            }
+        let rel = self.ws.files.at(file).rel.as_str();
+        key.strip_prefix(rel)
+            .and_then(|k| k.strip_prefix(':'))
+            .is_some_and(|name| self.jsx_handlers.get(&file).is_some_and(|names| names.contains(name)))
+    }
+
+    /// Reads `file`'s entry-prop handler names (`jsx_handlers`), once a run: the catalog is fixed.
+    fn read_jsx_handlers(&mut self, file: usize) {
+        if self.jsx_handlers.contains_key(&file) {
+            return;
         }
-        v.0.iter().any(|(prop, h)| h == name && self.is_entry_prop(prop))
+        let mut v = JsxHandlers(Vec::new());
+        v.visit_program(self.ws.files.at(file).program);
+        let names = v.0.into_iter().filter(|(prop, _)| self.is_entry_prop(prop)).map(|(_, h)| h).collect();
+        self.jsx_handlers.insert(file, names);
     }
 
     /// Whether the function made at `at` is the first the walk made on its line, so the line
@@ -3939,6 +3958,20 @@ impl<'a> Run<'_, 'a> {
         d
     }
 
+    /// The arguments of a call into the workspace's own code. When an entry point names the call (a team's own
+    /// `registerJob`, a class's method or an object's function of that name), the function runs, but not the one
+    /// it registers: that runs later, as its own use case, so it is handed as unknown (Rule 6.15).
+    fn registering_args(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Vec<Val> {
+        let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
+        let mut args = self.eval_args(frame, &c.arguments);
+        if let Some(i) = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args))
+            && let Some(a) = args.get_mut(i)
+        {
+            *a = Val::Unknown;
+        }
+        args
+    }
+
     /// A method call on an object whose class the walk knows (Rule 1.11): a method, a getter
     /// that returns the function called, a function held in a field, or a method of an
     /// object held in a field. `None` when none of these applies.
@@ -3951,7 +3984,7 @@ impl<'a> Run<'_, 'a> {
                 return Some(self.catalog_sink(frame, c, &sk, &function, &receiver));
             }
             if let Some((f, m)) = self.ws.method(cf, &class, &name) {
-                let args = self.eval_args(frame, &c.arguments);
+                let args = self.registering_args(frame, c);
                 if self.ws.files.at(f).getters.contains(&m) {
                     // `c.text(body)`: run the getter for its function, then call that.
                     self.quiet = true;
@@ -3975,7 +4008,7 @@ impl<'a> Run<'_, 'a> {
                 let Val::OneOf(fns, unknown) = self.field_functions(frame, &c.callee) else {
                     return None;
                 };
-                let args = self.eval_args(frame, &c.arguments);
+                let args = self.registering_args(frame, c);
                 return Some(self.call_one_of(frame, c, fns, unknown, &args));
             }
         }
@@ -3995,7 +4028,7 @@ impl<'a> Run<'_, 'a> {
         if !values.iter().any(|(vf, v)| matches!(v, FieldValue::New(n) if self.ws.resolve_class(*vf, n).is_some())) {
             return None;
         }
-        let args = self.eval_args(frame, &c.arguments);
+        let args = self.registering_args(frame, c);
         let mut out = BTreeSet::new();
         let mut called = false;
         let mut unknown = false;
@@ -4465,7 +4498,7 @@ impl<'a> Run<'_, 'a> {
             && let Some(f) = self.fn_field(&ds.clone(), &m.property.name)
             && let Some(t) = self.target(f)
         {
-            let args = self.eval_args(frame, &c.arguments);
+            let args = self.registering_args(frame, c);
             self.call_at = at;
             return self.invoke(frame, t, &args);
         }
@@ -4479,7 +4512,7 @@ impl<'a> Run<'_, 'a> {
         if let Expression::Identifier(id) = &c.callee
             && let Some(Val::OneOf(fns, unknown)) = frame.locals.get(id.name.as_str()).cloned()
         {
-            let args = self.eval_args(frame, &c.arguments);
+            let args = self.registering_args(frame, c);
             return self.call_one_of(frame, c, fns, unknown, &args);
         }
         // A local that holds no function the walk knows: Tier 2 asks the checker for the
@@ -4606,15 +4639,7 @@ impl<'a> Run<'_, 'a> {
             return Val::Unknown;
         }
         if let Some(t) = callee.and_then(|v| self.target(v)) {
-            // A workspace function an entry point names (a team's own `registerJob`) runs, but not
-            // the function it registers: that runs later, as its own use case (Rule 6.15).
-            let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
-            let mut args = self.eval_args(frame, &c.arguments);
-            if let Some(i) = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args))
-                && let Some(a) = args.get_mut(i)
-            {
-                *a = Val::Unknown;
-            }
+            let args = self.registering_args(frame, c);
             self.call_at = at;
             return self.invoke(frame, t, &args);
         }
@@ -4886,7 +4911,7 @@ impl<'a> Run<'_, 'a> {
         }
         // A box reached again while it runs is not entered again (Rule 1.12).
         if !inline && let Some(at) = self.stack.iter().position(|b| *b == t.box_id) {
-            self.cuts.push((at, t.box_id.clone()));
+            self.cut(at, &t.box_id);
             let shown = self.shown_args(frame, args);
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &t.box_id, shown, BTreeSet::new(), &conds);
@@ -5268,7 +5293,7 @@ impl<'a> Run<'_, 'a> {
         // The walk it reuses needed these boxes running: so does the walk running this call.
         for b in &s.needs {
             if let Some(at) = self.stack.iter().position(|x| x == b) {
-                self.cuts.push((at, b.clone()));
+                self.cut(at, b);
             }
         }
         self.remap_val(map, &s.result, 0)

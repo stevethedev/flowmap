@@ -897,6 +897,92 @@ fn a_caller_a_reused_walk_decided_starts_at_its_line() {
     drop(std::fs::remove_dir_all(dir));
 }
 
+/// Mutual recursion (`main` and `register` call each other): walked from `main`, `register`'s
+/// call to `main` is cut (Rule 1.12), so `register` hands its function with key `x` first. Walked
+/// as the entry `register`, `main` runs and `register` is cut, so `main`'s function takes the key.
+/// The boxes above a cut own no key: the start is at the function's line, which finds it either
+/// way (Rule 6.16).
+#[test]
+fn a_key_a_recursion_cut_decided_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-recursion-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register();\n",
+        "  queue.process(\"x\", (a: string) => erase(a));\n",
+        "}\n",
+        "export function register(): void {\n",
+        "  main();\n",
+        "  queue.process(\"x\", (b: string) => save(b));\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> = model
+        .unknown_calls()
+        .iter()
+        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+        .filter(|(_, entry, _)| entry == "worker.ts#register")
+        .collect();
+    assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:9".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A walk that met a recursion cut (`w4` calls `main`, which runs) reused for a later call
+/// (Rule 5.1): `keep` reaches `w4` through the same last three calls as `digest`, so `w4` is not
+/// walked again, yet `keep` sits above the cut too and its function starts at its line. Walked as
+/// the entry `keep`, `main` runs and hands its own function with that key first (Rule 6.16).
+#[test]
+fn a_key_above_a_reused_walks_recursion_cut_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-reused-recursion-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  digest(); keep();\n",
+        "  queue.process(\"digest\", (a: string) => erase(a));\n",
+        "}\n",
+        "function digest(): void { w1(); }\n",
+        "export function keep(): void {\n",
+        "  w1();\n",
+        "  queue.process(\"digest\", (b: string) => save(b));\n",
+        "}\n",
+        "function w1(): void { w2(); }\n",
+        "function w2(): void { w3(); }\n",
+        "function w3(): void { w4(); }\n",
+        "function w4(): void { main(); }\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> = model
+        .unknown_calls()
+        .iter()
+        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+        .filter(|(_, entry, _)| entry == "worker.ts#keep")
+        .collect();
+    assert_eq!(starts, [(1, "worker.ts#keep".to_owned(), Some("worker.ts:10".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#keep".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// A function made by a closure the entry made (`register`) but called from another
 /// component's click handler (`Child`'s) runs only while that handler does, after the entry's
 /// own body has returned: no start is offered for it, and every start offered analyzes
@@ -1003,5 +1089,36 @@ fn a_key_a_named_jsx_handler_shares_starts_at_its_line() {
     let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:4".into()) };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#persist") && !trace.contains("store.ts#save") && !trace.contains("actor:User"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A named handler in JSX at the module's top level (`const Go = <button onClick={save} />`) is
+/// read too: the key `save` is not offered, and the function starts at its line (Rule 6.16).
+#[test]
+fn a_key_a_module_level_jsx_handler_shares_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-module-jsx-key-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function persist(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let app = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { persist, save } from \"./store\";\n",
+        "export const Go = <button onClick={save}>Go</button>;\n",
+        "export function App() {\n",
+        "  queue.process(\"save\", (job: string) => persist(job));\n",
+        "  return Go;\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("app.tsx"), app).unwrap();
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> =
+        model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+    assert_eq!(starts, [(1, "app.tsx#App".to_owned(), Some("app.tsx:5".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:5".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#persist") && !trace.contains("store.ts#save"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
 }

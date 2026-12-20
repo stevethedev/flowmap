@@ -864,6 +864,8 @@ function Workspace(): React.JSX.Element {
         // A try on screen goes first (a repair may be of the use case removed): Back would otherwise
         // draw it. Superseded (a newer try or a switch took the canvas meanwhile): nothing is removed.
         if (!(await trying.back())) return null;
+        // A preview's diagram still being put back (the Teach panel closed for this one) lands before the removal.
+        await teach.back().catch(() => undefined);
         if (opens.current !== p0) return null;
         const before = project?.cases ?? [];
         const p = await backend.removeUseCase(id);
@@ -888,7 +890,7 @@ function Workspace(): React.JSX.Element {
         return String(e);
       }
     },
-    [project, useCase, inSystem, runCase, redrawSystem, say, trying.back],
+    [project, useCase, inSystem, runCase, redrawSystem, say, trying.back, teach.back],
   );
 
   // Upkeep (design: Teaching Flowmap): every use case is checked when the project is read and after

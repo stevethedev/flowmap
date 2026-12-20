@@ -90,6 +90,11 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // the caller's function (RowReassigned).
             "row-held-save-click | RowHeld save Click | components/Row.tsx#RowHeld | User | Click | components/Row.tsx:save",
             "row-paren-save-click | RowParen save Click | components/Row.tsx#RowParen | User | Click | components/Row.tsx:save",
+            // One an expression-bodied arrow that is never called would assign data to (RowResetLater, RowHeldReset).
+            "row-reset-later-save-click | RowResetLater save Click | components/Row.tsx#RowResetLater | User | Click | components/Row.tsx:save",
+            "row-held-reset-save-click | RowHeldReset save Click | components/Row.tsx#RowHeldReset | User | Click | components/Row.tsx:save",
+            // A block's function under a parameter's name, not a nested function's parameter inside the block (RowBlockShadowsParam).
+            "row-block-shadows-param-save-click | RowBlockShadowsParam save Click | components/Row.tsx#RowBlockShadowsParam | User | Click | components/Row.tsx:save",
             "saver-save-all-click | Saver saveAll Click | components/Saver.tsx#Saver | User | Click | components/Saver.tsx:saveAll",
             "saver-save-one-click | Saver saveOne Click | components/Saver.tsx#Saver | User | Click | components/Saver.tsx:saveOne",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
@@ -109,6 +114,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-after-outer | registerAfter outer | jobs/before-nested.ts#startBeforeNested | Queue | - | jobs/before-nested.ts:outer",
             // One key inside and around: the outer registration, which the walk collects for the site first.
             "register-after-same | registerAfter same | jobs/before-nested.ts#startNestedSameKey | Queue | - | jobs/before-nested.ts:same",
+            // A workspace class's method, and a function an object a function returns holds, named by the entry point too.
+            "enqueue-after-class-wrapped | enqueueAfter class-wrapped | jobs/class-wrapper.ts#startClassWrapped | Queue | - | jobs/class-wrapper.ts:class-wrapped",
+            "enqueue-after-held-wrapped | enqueueAfter held-wrapped | jobs/class-wrapper.ts#startHeldWrapped | Queue | - | jobs/class-wrapper.ts:held-wrapped",
             "schedule-0-9 | schedule 0 9 * * * | jobs/digest.ts#startJobs | Scheduler | - | jobs/digest.ts:7",
             "register-job-rebuild-index | registerJob rebuild-index | jobs/digest.ts#startJobs | Queue | - | jobs/digest.ts:rebuild-index",
             // Kept under a name at the top level too (`task`): the same entry, offered once.
@@ -178,6 +186,18 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         ],
         "{rows:#?}"
     );
+    // Nor a module-level name assigned what is no function, at the top level or inside a function
+    // (jobs/module-reassigned.ts, Row.tsx `RowModuleSave`), nor a module-level `let` the walk reads as a store (`RowTopLet`).
+    for id in [
+        "schedule-module-reassigned",
+        "register-job-module-reassigned-keyed",
+        "row-module-save-module-save-click",
+        "row-top-let-top-let-save-click",
+        // Nor a nested function's parameter inside a block that binds the name (`RowBlockShadowsParam`'s `map` callback).
+        "row-block-shadows-param-save-blur",
+    ] {
+        assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
+    }
     // A handler the registering function was handed is data, not a function it makes.
     assert!(found.iter().all(|s| s.id != "register-job-given-run"), "{rows:#?}");
     // Without the team's entry, its wrapper is not a registration.
@@ -275,6 +295,16 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // The job a workspace wrapper is handed is the one its site runs.
     let wrapped = &traces["enqueue-after-wrapped"];
     assert!(wrapped.contains("/wrapped-job"), "{wrapped}");
+    for (id, path) in [("enqueue-after-class-wrapped", "/class-wrapped-job"), ("enqueue-after-held-wrapped", "/held-wrapped-job")] {
+        assert!(traces[id].contains(path), "{id}: {}", traces[id]);
+    }
+    for (id, path) in [
+        ("row-reset-later-save-click", "/reset-save"),
+        ("row-held-reset-save-click", "/held-reset-save"),
+        ("row-block-shadows-param-save-click", "/block-shadow-save"),
+    ] {
+        assert!(traces[id].contains(path), "{id}: {}", traces[id]);
+    }
 }
 
 /// Each repeatable job is suggested as a Scheduler use case, found where it is added; a
@@ -470,6 +500,21 @@ fn an_entry_points_handler_handed_to_a_workspace_wrapper_does_not_run_in_the_reg
     let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(trace.contains("/wrapped-before") && !trace.contains("/wrapped-job"), "{trace}");
+}
+
+#[test]
+fn an_entry_points_handler_handed_to_a_workspace_method_or_held_function_does_not_run_in_the_registering_use_case() {
+    // `scheduler.enqueueAfter` is a workspace class's method and `jobs.enqueueAfter` a function an
+    // object `makeJobs` returns holds (jobs/class-wrapper.ts): each runs, but not the job it forwards.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
+    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
+    for (start, path) in [("startClassWrapped", "/class-wrapped"), ("startHeldWrapped", "/held-wrapped")] {
+        let entry = flowmap_core::Entry { entry: format!("jobs/class-wrapper.ts#{start}"), actor: "Queue".into(), event: None, site: None };
+        let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains(&format!("{path}-before")) && !trace.contains(&format!("{path}-job")), "{start}: {trace}");
+    }
 }
 
 #[test]

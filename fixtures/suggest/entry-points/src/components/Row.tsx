@@ -105,3 +105,53 @@ export function RowReassigned(props: { onSave: () => void }) {
   save = props.onSave
   return <button onClick={save}>Save</button>
 }
+
+// A function an expression-bodied arrow would assign data to, were it called: still the handler.
+export function RowResetLater() {
+  let save = () => fetch('/reset-save')
+  const reset = () => (save = null as never)
+  void reset
+  return <button onClick={save}>Save</button>
+}
+
+// The same for a function an object it makes holds.
+export function RowHeldReset() {
+  let handlers = { save: () => fetch('/held-reset-save') }
+  const reset = () => (handlers = null as never)
+  void reset
+  return <button onClick={handlers.save}>Save</button>
+}
+
+let moduleSave = () => fetch('/module-save')
+moduleSave = null as never
+
+// Nor a module-level name assigned what is no function: the walk reads it as that value.
+export function RowModuleSave() {
+  return <button onClick={moduleSave}>Save</button>
+}
+
+let topLetSave = () => fetch('/top-let-save')
+
+// Nor a module-level `let`, which the walk reads as a store, not a function it runs.
+export function RowTopLet() {
+  return <button onClick={topLetSave}>Save</button>
+}
+
+// A block's function hides the component's parameter of its name: offered. A nested function's parameter of that name
+// inside the block is the caller's again (the `map` callback's, on blur): not offered.
+export function RowBlockShadowsParam(save: unknown) {
+  void save
+  {
+    const save = () => fetch('/block-shadow-save')
+    return (
+      <div>
+        <button onClick={save}>Save</button>
+        {[save].map((save) => (
+          <a key="pick" onBlur={save}>
+            Pick
+          </a>
+        ))}
+      </div>
+    )
+  }
+}

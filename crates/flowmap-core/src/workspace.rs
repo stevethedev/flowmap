@@ -285,6 +285,8 @@ pub(crate) struct File<'a> {
     pub prototypes: HashMap<String, (String, String)>,
     /// Interfaces and type aliases declared in the file, for written types (Rule 1.15).
     pub types: HashMap<String, TypeDef<'a>>,
+    /// The parsed file, for what is read from the whole of it (JSX at the top level too).
+    pub program: &'a Program<'a>,
 }
 
 /// A type the file declares.
@@ -427,6 +429,7 @@ impl<'a> Workspace<'a> {
                 aliases: HashMap::new(),
                 prototypes: HashMap::new(),
                 types: HashMap::new(),
+                program,
             };
             for stmt in &program.body {
                 index_statement(&mut file, stmt, &by_rel);
