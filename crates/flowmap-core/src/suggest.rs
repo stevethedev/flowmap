@@ -101,13 +101,13 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
     for (index, (f, program)) in ws.files.iter().zip(programs).enumerate().filter(|(_, (f, _))| !is_test(&f.rel)) {
         // At the top level, and files that are entry points by where they are and what they
         // export: no function holds them, so the first found stays.
-        let (top_found, mut deferred) = top_level(ws, index, f, program);
+        let top = made_fns(f, program);
+        let (top_found, mut deferred) = top_level(ws, index, f, program, &top);
         for (start, order, s) in top_found.into_iter().chain(files(f, program, points).into_iter().map(|(start, s)| (start, start, s))) {
             found.entry((f.rel.clone(), start)).or_insert_with(|| (u32::MAX, order, s));
         }
         // Routes and stage events, held until every registration's deferred handler is known.
         let mut later = Vec::new();
-        let top = made_fns(f, program);
         for (name, def) in &f.fns {
             let span = def_span(def);
             let size = span.1 - span.0;
@@ -491,6 +491,9 @@ impl<'a> Visit<'a> for HeldPaths<'_> {
     }
 
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+
+    // An expression-bodied arrow too (`() => (save = null)`): what it assigns binds nothing until it is called.
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
 }
 
 /// The name an assignment's target binds again, when it is a name (`x = …`, `x++`, `for (x of …)`),
@@ -780,6 +783,9 @@ impl<'a> Visit<'a> for Made<'_> {
     }
 
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+
+    // An expression-bodied arrow too (`() => (save = null)`): what it assigns binds nothing until it is called.
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
 }
 
 /// Where something starts and ends in its file's text.
@@ -787,8 +793,14 @@ type Span = (u32, u32);
 
 /// Registrations at the top level (Rule 6.15): only a named handler, its own entry, wherever the
 /// call is (`export const task = cron.schedule(…, poll)`). Function bodies are each function's own.
-/// Also the spans of the inline handlers they defer.
-fn top_level(ws: &Workspace<'_>, index: usize, f: &workspace::File<'_>, program: &Program<'_>) -> (Vec<(u32, u32, Suggestion)>, Vec<Span>) {
+/// Also the spans of the inline handlers they defer. `made` are the names the file makes functions under (`made_fns`).
+fn top_level(
+    ws: &Workspace<'_>,
+    index: usize,
+    f: &workspace::File<'_>,
+    program: &Program<'_>,
+    made: &BTreeSet<String>,
+) -> (Vec<(u32, u32, Suggestion)>, Vec<Span>) {
     let none = BTreeSet::new();
     let no_types = BTreeMap::new();
     let no_calls = BTreeMap::new();
@@ -797,7 +809,7 @@ fn top_level(ws: &Workspace<'_>, index: usize, f: &workspace::File<'_>, program:
         index,
         file: f,
         inside: None,
-        made: &none,
+        made,
         called: &no_calls,
         order_at: None,
         held: &none,
@@ -1078,6 +1090,13 @@ impl<'a> Entries<'_, 'a> {
         self.locals.contains(name).then(|| self.local_fns.contains(name))
     }
 
+    /// Whether `root` is read from a parameter where the visit is: one past the nearest block's binding of it
+    /// (a nested function's inside that block), else any (`function App(save) { { const save = … } }` is the block's).
+    fn read_from_param(&self, root: &str) -> bool {
+        let depth = self.scoped.iter().rev().find(|(n, ..)| n == root).map_or(0, |(.., depth)| *depth);
+        self.shadowed.get(depth..).unwrap_or_default().iter().any(|s| s == root)
+    }
+
     /// Visits what a block binds `names` in.
     fn scope(&mut self, names: Vec<Scoped>, visit: impl FnOnce(&mut Self)) {
         let was = self.scoped.len();
@@ -1124,7 +1143,10 @@ impl<'a> Entries<'_, 'a> {
         else {
             return None;
         };
-        let own = |name: &str| -> Option<String> { self.file.fns.contains_key(name).then(|| format!("{}#{name}", self.file.rel)) };
+        // Not one a module-level assignment binds to what is no function (`job = null`): `made` leaves it out.
+        let own = |name: &str| -> Option<String> {
+            (self.file.fns.contains_key(name) && self.made.contains(name)).then(|| format!("{}#{name}", self.file.rel))
+        };
         let hidden = |name: &str| self.shadowed.iter().any(|s| s == name);
         // The first listed argument that is a function: made there (`inline`), the file's
         // function by a name the registering function does not bind (`named_fn`), or for a
@@ -1209,7 +1231,10 @@ impl<'a> Entries<'_, 'a> {
         match e.without_parentheses() {
             Expression::Identifier(id) => {
                 let n = id.name.as_str();
-                self.local_fn(n).unwrap_or_else(|| !shadowed(n) && (self.made.contains(n) || self.ws.resolve(self.index, n).is_some()))
+                // The file's own names by `made` (not one a module-level assignment binds to data), and not a module-level
+                // `let`, which the walk reads as a store; another file's by what it exports.
+                let elsewhere = self.ws.resolve(self.index, n).is_some_and(|(fi, _)| fi != self.index);
+                self.local_fn(n).unwrap_or_else(|| !shadowed(n) && ((self.made.contains(n) && !self.file.stores.contains(n)) || elsewhere))
             }
             // Only a local's that an object literal it makes holds: the walk reads no method as a value (`this.save`),
             // nor a member of an import or of an object made at the top level (`handlers.save`).
@@ -1233,7 +1258,7 @@ impl<'a> Entries<'_, 'a> {
             let Some(e) = value.expression.as_expression() else { continue };
             // Read from a parameter (a prop, `actions.remove`, or a nested function's): the caller's
             // function, which the walk does not run.
-            if callee_path(e).is_some_and(|(root, _)| self.shadowed.contains(&root)) {
+            if callee_path(e).is_some_and(|(root, _)| self.read_from_param(&root)) {
                 continue;
             }
             // A name or member that holds no function the code makes (`undefined`, a package's `noop`,

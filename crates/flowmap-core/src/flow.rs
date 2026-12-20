@@ -3411,6 +3411,20 @@ impl<'a> Run<'_, 'a> {
         self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
     }
 
+    /// The arguments of a call into the workspace's own code. When an entry point names the call (a team's own
+    /// `registerJob`, a class's method or an object's function of that name), the function runs, but not the one
+    /// it registers: that runs later, as its own use case, so it is handed as unknown (Rule 6.15).
+    fn registering_args(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Vec<Val> {
+        let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
+        let mut args = self.eval_args(frame, &c.arguments);
+        if let Some(i) = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args))
+            && let Some(a) = args.get_mut(i)
+        {
+            *a = Val::Unknown;
+        }
+        args
+    }
+
     /// A method call on an object whose class the walk knows (Rule 1.11): a method, a getter
     /// that returns the function called, a function held in a field, or a method of an
     /// object held in a field. `None` when none of these applies.
@@ -3419,7 +3433,7 @@ impl<'a> Run<'_, 'a> {
         let (obj, name) = member_of(&c.callee)?;
         if let Some((cf, class)) = self.class_of(frame, obj) {
             if let Some((f, m)) = self.ws.method(cf, &class, &name) {
-                let args = self.eval_args(frame, &c.arguments);
+                let args = self.registering_args(frame, c);
                 if self.ws.files.at(f).getters.contains(&m) {
                     // `c.text(body)`: run the getter for its function, then call that.
                     self.quiet = true;
@@ -3443,7 +3457,7 @@ impl<'a> Run<'_, 'a> {
                 let Val::OneOf(fns, unknown) = self.field_functions(frame, &c.callee) else {
                     return None;
                 };
-                let args = self.eval_args(frame, &c.arguments);
+                let args = self.registering_args(frame, c);
                 return Some(self.call_one_of(frame, c, fns, unknown, &args));
             }
         }
@@ -3463,7 +3477,7 @@ impl<'a> Run<'_, 'a> {
         if !values.iter().any(|(vf, v)| matches!(v, FieldValue::New(n) if self.ws.resolve_class(*vf, n).is_some())) {
             return None;
         }
-        let args = self.eval_args(frame, &c.arguments);
+        let args = self.registering_args(frame, c);
         let mut out = BTreeSet::new();
         let mut called = false;
         let mut unknown = false;
@@ -3825,7 +3839,7 @@ impl<'a> Run<'_, 'a> {
             && let Some(f) = self.fn_field(&ds.clone(), &m.property.name)
             && let Some(t) = self.target(f)
         {
-            let args = self.eval_args(frame, &c.arguments);
+            let args = self.registering_args(frame, c);
             self.call_at = at;
             return self.invoke(frame, t, &args);
         }
@@ -3839,7 +3853,7 @@ impl<'a> Run<'_, 'a> {
         if let Expression::Identifier(id) = &c.callee
             && let Some(Val::OneOf(fns, unknown)) = frame.locals.get(id.name.as_str()).cloned()
         {
-            let args = self.eval_args(frame, &c.arguments);
+            let args = self.registering_args(frame, c);
             return self.call_one_of(frame, c, fns, unknown, &args);
         }
         // A local that holds no function the walk knows: Tier 2 asks the checker for the
@@ -3964,15 +3978,7 @@ impl<'a> Run<'_, 'a> {
             return Val::Unknown;
         }
         if let Some(t) = callee.and_then(|v| self.target(v)) {
-            // A workspace function an entry point names (a team's own `registerJob`) runs, but not
-            // the function it registers: that runs later, as its own use case (Rule 6.15).
-            let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
-            let mut args = self.eval_args(frame, &c.arguments);
-            if let Some(i) = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args))
-                && let Some(a) = args.get_mut(i)
-            {
-                *a = Val::Unknown;
-            }
+            let args = self.registering_args(frame, c);
             self.call_at = at;
             return self.invoke(frame, t, &args);
         }
