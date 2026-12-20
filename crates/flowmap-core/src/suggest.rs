@@ -1743,7 +1743,7 @@ impl<'a> Visit<'a> for Bound {
         }
         if self.own()
             && let BindingPattern::BindingIdentifier(id) = &it.id
-            && it.init.as_ref().and_then(|e| function_start(e.without_parentheses())).is_some()
+            && it.init.as_ref().and_then(function_start).is_some()
         {
             self.fns.insert(id.name.to_string());
         }
@@ -2886,7 +2886,8 @@ impl<'a> Entries<'_, 'a> {
             let Some(JSXAttributeValue::ExpressionContainer(value)) = &attr.value else { continue };
             let Some(e) = value.expression.as_expression() else { continue };
             // Read from a parameter (a prop, `actions.remove`, or a nested function's): the caller's
-            // function, which the walk does not run.
+            // function, which the walk does not run. A block's binding nearer the prop hides the
+            // parameter in turn (`read_from_param`).
             if callee_path(e).is_some_and(|(root, _)| self.read_from_param(&root)) {
                 continue;
             }
@@ -2907,9 +2908,6 @@ impl<'a> Entries<'_, 'a> {
             // handed: whoever renders it makes the function, so the walk has nothing to run.
             let named = |n: &str| (format!("{rel}:{n}"), n.to_owned());
             let (site, what) = match e.without_parentheses() {
-                // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop,
-                // unless a block's binding nearer the prop hides the parameter in turn (`read_from_param`).
-                Expression::Identifier(id) if self.read_from_param(id.name.as_str()) => continue,
                 Expression::Identifier(id) if self.made.named(id.name.as_str()) => named(id.name.as_str()),
                 // The last name of a member path may be an object's key (`handlers.remove`), as the walk reads it.
                 Expression::StaticMemberExpression(m) if self.made.member(m.property.name.as_str()) => named(m.property.name.as_str()),

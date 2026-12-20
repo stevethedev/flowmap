@@ -225,8 +225,12 @@ impl Places {
         // not by a prop it was handed nor by what another component makes (`suggest::made_near`).
         let top = crate::suggest::made_at_top(names.ws, names.file, program);
         // The last name of a member path may be an object's key (`handlers.remove`); a bare name may not.
+        let unindexed = std::mem::take(&mut v.made_unindexed);
         let mut near: BTreeMap<String, MadeFns> = BTreeMap::new();
         let mut made_near = |inside: &String, n: &String, member: bool| {
+            if !member && unindexed.contains(&(inside.clone(), n.clone())) {
+                return true;
+            }
             let m = near.entry(inside.clone()).or_insert_with(|| {
                 f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(names.ws, names.file, def, &top))
             });
@@ -234,16 +238,12 @@ impl Places {
             if member { m.member(n) } else { m.named(n) || m.maybe(n) }
         };
         let members = std::mem::take(&mut v.members);
-        let unindexed = std::mem::take(&mut v.made_unindexed);
         v.out.jsx.retain(|(inside, n, ev)| {
             let member = members.iter().any(|(_, i, e, m)| i == inside && e == ev && m == n);
-            (!member && unindexed.contains(&(inside.clone(), n.clone()))) || made_near(inside, n, member)
+            made_near(inside, n, member)
         });
         v.out.jsx_lines.retain(|(line, inside, ev, n)| {
-            n.as_ref().is_none_or(|n| {
-                let member = members.contains(&(*line, inside.clone(), ev.clone(), n.clone()));
-                (!member && unindexed.contains(&(inside.clone(), n.clone()))) || made_near(inside, n, member)
-            })
+            n.as_ref().is_none_or(|n| made_near(inside, n, members.contains(&(*line, inside.clone(), ev.clone(), n.clone()))))
         });
         // A repeatable job is found by `<queue>:schedule` in the function that adds it.
         let (scheduled, unnamed) = crate::suggest::Schedules::read(names.ws, names.file, program);
@@ -592,7 +592,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     }
 
     // A function that is not indexed hides the file's names its own body binds to data, inside it
-    // (`suggest::bound_data_by`): `const save = props.onSave` in a cell renderer. A function it
+    // (`suggest::bound_by`): `const save = props.onSave` in a cell renderer. A function it
     // makes (`const save = () => …` in an IIFE) is the component's handler, as the walk runs it.
     fn visit_expression(&mut self, it: &Expression<'a>) {
         let indexed = match it {
