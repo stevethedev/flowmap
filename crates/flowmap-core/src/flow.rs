@@ -3426,9 +3426,6 @@ impl<'a> Run<'_, 'a> {
         let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
         let exact = keys.first().cloned()?;
         let site = self.line_of(frame.file, start);
-        if call.is_some() {
-            self.read_jsx_handlers(frame.file);
-        }
         // As written, on one line, so a person can point at an argument (design: Teaching Flowmap).
         let file = self.ws.files.at(frame.file);
         let text = |span: Span| crate::unknown::one_line(file.source(span));
@@ -3505,7 +3502,8 @@ impl<'a> Run<'_, 'a> {
     /// offered only to the function that owns it (Rule 6.16). An object argument holding one
     /// function (`route({ url, handler })`), written in the call or kept in a variable first, is
     /// that function at that argument; one holding more offers none.
-    fn starts(&self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
+    fn starts(&mut self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
+        self.read_jsx_handlers(frame.file);
         let is_fn = |v: &&Val| matches!(v, Val::Func(..) | Val::Closure(_));
         let handed: Vec<Option<&Val>> = handed
             .iter()
@@ -3562,7 +3560,8 @@ impl<'a> Run<'_, 'a> {
 
     /// Whether a DOM event or entry-point prop anywhere in `file` hands a function by the name a
     /// key site (`app.tsx:save`) gives: a site walk would collect that handler too, so the key is
-    /// not one function's (Rule 6.16). Read from the text, so the walk's order does not matter.
+    /// not one function's (Rule 6.16). Read from the text (`read_jsx_handlers`, which `starts`
+    /// runs first), so the walk's order does not matter.
     fn jsx_handler_named(&self, file: usize, key: &str) -> bool {
         let rel = self.ws.files.at(file).rel.as_str();
         key.strip_prefix(rel)

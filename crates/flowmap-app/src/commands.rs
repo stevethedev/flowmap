@@ -348,7 +348,7 @@ fn forget_removed(state: &App, removed: Option<&str>, unshown: bool) {
     let mut analyzing = lock(&state.analyzing);
     // Released before `analysis` is locked: `export` holds that one and then locks the case.
     let shown = lock(&state.case).is_some();
-    let opening_removed = removed.is_some() && analyzing.as_ref().is_some_and(|(_, case)| Some(case.as_str()) == removed);
+    let opening_removed = analyzing.as_ref().is_some_and(|(_, case)| Some(case.as_str()) == removed);
     if opening_removed || (unshown && !shown && analyzing.is_none()) {
         state.generation.fetch_add(1, Ordering::SeqCst);
         *analyzing = None;
