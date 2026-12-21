@@ -607,10 +607,13 @@ impl<'a> Workspace<'a> {
         // Exported under another name (`export { Provider as QueueProvider }`, from `./types`
         // too, or imported from there first): found where it is declared; the call keeps the public name.
         let start = |i: usize| self.follow_by(i, first, 0, &reaches_type).and_then(|(t, local)| self.type_at(t, &local));
-        // The package's entry decides, as `public_type_name` reads it; one with no root entry (only subpaths)
-        // by what any of its files exports, never a private namesake.
+        // The package's entry decides when it names the type, as `public_type_name` reads it; one with no root entry
+        // (only subpaths), or whose entry does not name it, by what any of its files exports, never a private namesake.
         let entry = in_package.first().and_then(|&i| resolve_specifier(&self.files.at(i).rel, module, &self.lookup));
-        let exported = |i: usize| self.files.at(i).exports.contains_key(*first) || self.files.at(i).reexports.contains_key(*first);
+        let exported = |i: usize| {
+            let f = self.files.at(i);
+            f.exports.contains_key(*first) || f.reexports.contains_key(*first)
+        };
         let starts: Vec<(usize, String)> = entry
             .and_then(start)
             .map_or_else(|| in_package.iter().filter(|&&i| exported(i)).filter_map(|&i| start(i)).collect(), |s| vec![s]);

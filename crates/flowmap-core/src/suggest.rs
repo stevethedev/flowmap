@@ -2130,10 +2130,10 @@ fn block_declared(
     earlier: &[Scoped],
     assigned: &dyn Fn(&str) -> bool,
 ) -> Vec<Scoped> {
-    let mut out: Vec<Scoped> = Vec::new();
     if d.kind == VariableDeclarationKind::Var {
-        return out;
+        return Vec::new();
     }
+    let mut out: Vec<Scoped> = Vec::new();
     for v in &d.declarations {
         let t = match &v.id {
             BindingPattern::BindingIdentifier(_) => workspace::type_name(v.type_annotation.as_deref()),
