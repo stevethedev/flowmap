@@ -223,3 +223,24 @@ export function startAssignedCalled(): void {
   }
   run()
 }
+
+// Nor one an object's member is assigned, or a name by any operator but `=`: the walk never runs it, though the function calls it.
+export function startMemberAssigned(): void {
+  const jobs: { run?: () => void } = {}
+  jobs.run = () => {
+    cron.schedule('member-assigned', async () => {
+      await fetch('/member-assigned')
+    })
+  }
+  jobs.run()
+}
+
+export function startOrAssigned(): void {
+  let run: (() => void) | undefined
+  run ||= () => {
+    cron.schedule('or-assigned', async () => {
+      await fetch('/or-assigned')
+    })
+  }
+  run()
+}
