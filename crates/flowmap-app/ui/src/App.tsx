@@ -43,6 +43,7 @@ import {
   attention,
   begun,
   broken,
+  endsOnSave,
   isRepairKey,
   keyOffers,
   newestOnly,
@@ -925,10 +926,13 @@ function Workspace(): React.JSX.Element {
   }, [project, recheck]);
   const recheckSoon = useRef(recheck);
   recheckSoon.current = recheck;
+  // The repair being started, until its try is shown or given up.
+  const repairStarting = useRef<string | null>(null);
   // A saved source can move any use case's code, whatever is on screen (the System view
-  // re-analyzes nothing): the check runs again.
+  // re-analyzes nothing): the check runs again, and a repair preview ends, as its code may be stale.
   useEffect(() => {
     const off = backend.onSources(() => {
+      if (endsOnSave(tryingNow.current.tried, repairStarting.current)) void tryingNow.current.back().catch(() => undefined);
       recheckSoon.current();
     });
     return (): void => {
@@ -1151,9 +1155,15 @@ function Workspace(): React.JSX.Element {
                 onTry={async (id, to) => {
                   // As a suggestion's try: the analysis would take the canvas from under the preview.
                   if (busy || redrawing || redrawingSystem) return "Wait for the analysis to finish.";
-                  const e = await trying.start(repairKey(id, to));
-                  if (!e) say("Preview, not saved");
-                  return e;
+                  const key = repairKey(id, to);
+                  repairStarting.current = key;
+                  try {
+                    const e = await trying.start(key);
+                    if (!e) say("Preview, not saved");
+                    return e;
+                  } finally {
+                    if (repairStarting.current === key) repairStarting.current = null;
+                  }
                 }}
                 onBack={() => {
                   void trying.back();

@@ -79,6 +79,14 @@ export function staleRepair(tried: string | null, found: readonly Health[]): boo
   return tried !== null && isRepairKey(tried) && !found.some((h) => h.candidates.some((c) => repairKey(h.id, c) === tried));
 }
 
+/**
+ * Whether a saved source ends the repair preview: one on the canvas (`tried`) or on its way (`starting`), even
+ * while the check still offers it, since the save may have changed the candidate's code and nothing redraws it.
+ */
+export function endsOnSave(tried: string | null, starting: string | null): boolean {
+  return [tried, starting].some((id) => id !== null && isRepairKey(id));
+}
+
 /** The app's counters: each use case run, and each project opened. */
 export interface Counters {
   readonly runs: { readonly current: number };

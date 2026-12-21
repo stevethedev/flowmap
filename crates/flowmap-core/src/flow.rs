@@ -135,7 +135,7 @@ pub(crate) fn queue_name(ws: &Workspace<'_>, path: &str) -> String {
 }
 
 /// `enrichmentHubspotDelivery` or `EnrichmentHubspotDelivery` as `enrichment-hubspot-delivery`,
-/// without a trailing `queue` (`dmReplyStopQueue` is `dm-reply-stop`).
+/// without trailing `queue`s (`dmReplyStopQueue` is `dm-reply-stop`).
 #[must_use]
 pub fn kebab_name(s: &str) -> String {
     let s = s.trim_start_matches('#');
@@ -155,8 +155,12 @@ pub fn kebab_name(s: &str) -> String {
             }
         }
     }
-    let out = out.trim_matches('-');
-    out.strip_suffix("-queue").unwrap_or(out).to_owned()
+    // Every trailing `queue`, so a name normalised twice is normalised once.
+    let mut out = out.trim_matches('-');
+    while let Some(s) = out.strip_suffix("-queue") {
+        out = s;
+    }
+    out.to_owned()
 }
 
 /// A literal's source text as the trace can hold it (Rule 2.4): a `"…"` string as written,
@@ -215,6 +219,12 @@ fn key_name(k: &PropertyKey<'_>) -> Option<String> {
 
 fn is_event_prop(name: &str) -> bool {
     name.strip_prefix("on").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+/// Whether JSX prop `name` is an entry prop: a DOM event's (`onClick`) or one a catalog `jsx` entry point names.
+pub(crate) fn is_entry_prop(catalog: &crate::catalog::Catalog, name: &str) -> bool {
+    is_event_prop(name)
+        || catalog.entry_point.iter().any(|p| matches!(p, EntryPoint::Jsx { props, .. } if crate::catalog::prop_matches(props, name)))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -768,7 +778,7 @@ fn member_of<'x, 'a>(e: &'x Expression<'a>) -> Option<(&'x Expression<'a>, Strin
     }
 }
 
-fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
+pub(crate) fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
     let Some(JSXAttributeValue::ExpressionContainer(x)) = &a.value else {
         return None;
     };
@@ -3246,13 +3256,7 @@ impl<'a> Run<'_, 'a> {
     /// A DOM event prop (Rule 6.1), or a prop a catalog entry point names (`props = "action"`,
     /// Rule 6.15), as discovery reads it.
     fn is_entry_prop(&self, name: &str) -> bool {
-        is_event_prop(name)
-            || self
-                .ws
-                .catalog
-                .entry_point
-                .iter()
-                .any(|p| matches!(p, EntryPoint::Jsx { props, .. } if crate::catalog::prop_matches(props, name)))
+        is_entry_prop(self.ws.catalog, name)
     }
 
     /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.

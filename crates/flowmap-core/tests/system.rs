@@ -542,6 +542,17 @@ fn dotted_queue_names_are_kept_whole() {
     assert_eq!(scheduled_targets(&files, "", "main.ts:marketing-digest:schedule"), [Some("marketing-digest".to_owned())]);
 }
 
+/// A queue name loses every trailing `queue`: `digest-queue-queue` is `digest` wherever it is
+/// read, as finding use cases names it, and naming it again changes nothing (Rule 6.18).
+#[test]
+fn a_queue_name_ending_in_queue_twice_is_named_once() {
+    assert_eq!(flowmap_core::flow::kebab_name("digest-queue-queue"), "digest");
+    assert_eq!(flowmap_core::flow::kebab_name(&flowmap_core::flow::kebab_name("digestQueueQueue")), "digest");
+    let main = "import { Queue } from 'bullmq'\n\
+                export async function main() {\n  await new Queue('digest-queue-queue').add('tick', {}, { repeat: { every: 1000 } })\n}\n";
+    assert_eq!(scheduled_targets(&[("main.ts", main)], "", "main.ts:digest:schedule"), [Some("digest".to_owned())]);
+}
+
 /// A sink's target given as a dotted string is named whole, as a stage's dotted `name` is (Rule 6.14).
 #[test]
 fn a_dotted_sink_target_is_named_whole() {

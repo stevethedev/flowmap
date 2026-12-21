@@ -13,6 +13,7 @@ import {
   rerunsAfterRepoint,
   restoreIfOwned,
   siteDiff,
+  endsOnSave,
   staleRepair,
 } from "./upkeep";
 
@@ -302,5 +303,21 @@ describe("restoreIfOwned", () => {
       return Promise.reject(new Error("gone"));
     };
     expect(await restoreIfOwned(mine, failAfterRun)).toBe(false);
+  });
+});
+
+describe("endsOnSave", () => {
+  const key = repairKey("digest", { entry: "now/a.ts#main", site: null });
+
+  it("is a repair on the canvas or on its way, whether or not the check still offers it", () => {
+    expect(endsOnSave(key, null)).toBe(true);
+    expect(endsOnSave(null, key)).toBe(true);
+    expect(endsOnSave("suggestion-1", key)).toBe(true);
+  });
+
+  it("is not a tried suggestion or nothing tried", () => {
+    expect(endsOnSave("suggestion-1", null)).toBe(false);
+    expect(endsOnSave(null, "suggestion-1")).toBe(false);
+    expect(endsOnSave(null, null)).toBe(false);
   });
 });

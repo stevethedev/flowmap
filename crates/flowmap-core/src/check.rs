@@ -102,6 +102,13 @@ struct Places {
     /// The components each indexed function renders by a name (`<Child />`): the walk collects a
     /// site's handlers in each (`flow::eval_jsx`).
     renders: BTreeSet<(String, String)>,
+    /// The names each indexed function calls (`renderButton()`) or hands a call (`items.map(renderRow)`):
+    /// the walk enters the workspace functions they resolve to, and collects a site's handlers there too.
+    /// One resolving to none (`fetch()`) is not entered, so it hides nothing, unlike a component.
+    calls_named: BTreeSet<(String, String)>,
+    /// The names the file's entry-prop attributes hand a function by (`onClick={save}`, `handlers.save`), however
+    /// bound, as the walk reads them (`flow::JsxHandlers`): a key of one of them is no one function's.
+    jsx_names: BTreeSet<String>,
     /// The indexed functions that render a component the lookup cannot name (`<ui.Child />`, a
     /// local or a parameter of that name): one of them may render any.
     renders_unnamed: BTreeSet<String>,
@@ -188,6 +195,7 @@ impl Places {
         !self.crowded.contains(&line)
             && self.keys.get(k).is_some_and(|ins| ins.len() == 1)
             && !self.unordered(k)
+            && !self.jsx_names.contains(k)
             && self.made.iter().find(|(_, (_, key))| key.as_deref() == Some(k)).is_some_and(|(first, _)| *first == line)
     }
 
@@ -243,8 +251,8 @@ impl Places {
             let m = near.entry(inside.clone()).or_insert_with(|| {
                 f.fns.get(inside.as_str()).map_or_else(|| top.clone(), |def| crate::suggest::made_near(names.ws, names.file, def, &top))
             });
-            // A name bound from a workspace call whose returns do not say is not reported broken.
-            if member { m.member(n) } else { m.named(n) || m.maybe(n) }
+            // A name bound from a workspace call whose returns do not say is not reported broken, nor is such a key.
+            if member { m.member(n) || m.maybe_member(n) } else { m.named(n) || m.maybe(n) }
         };
         let members = std::mem::take(&mut v.members);
         v.out.jsx.retain(|(inside, n, ev)| {
@@ -474,6 +482,25 @@ fn literal_fns(e: &Expression<'_>, out: &mut Vec<u32>) {
 
 impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        let callee = match it.callee.without_parentheses() {
+            Expression::Identifier(id) => Some(id),
+            _ => None,
+        };
+        let args = it.arguments.iter().filter_map(|a| match a.as_expression().map(Expression::without_parentheses) {
+            Some(Expression::Identifier(id)) => Some(id),
+            _ => None,
+        });
+        // A parameter or a local of the name is not the workspace function it would resolve to.
+        let named: Vec<String> = callee
+            .into_iter()
+            .chain(args)
+            .filter(|id| !self.read_from_param(&id.name) && !self.scopes.last().is_some_and(|(s, _)| s.local(&id.name)))
+            .map(|id| id.name.to_string())
+            .collect();
+        if !named.is_empty() {
+            let inside = self.inside(it.span.start).unwrap_or_default();
+            self.out.calls_named.extend(named.into_iter().map(|n| (inside.clone(), n)));
+        }
         let key = call_key_in(self.text, it);
         // A call entry point runs only its handler, the first argument it lists that is a
         // function, as the walk reads it (`flow::Run::entry_point_handler`).
@@ -659,6 +686,12 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     }
 
     fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
+        if let JSXAttributeName::Identifier(n) = &it.name
+            && crate::flow::is_entry_prop(self.names.ws.catalog, &n.name)
+            && let Some(h) = crate::flow::handler_name(it)
+        {
+            self.out.jsx_names.insert(h.to_owned());
+        }
         if let Some(JSXAttributeValue::ExpressionContainer(c)) = &it.value {
             let event = match &it.name {
                 JSXAttributeName::Identifier(n) => n.name.strip_prefix("on").unwrap_or(&n.name).to_owned(),
@@ -726,7 +759,7 @@ impl Lookup<'_, '_> {
     }
 
     /// The indexed functions the walk renders from `name` in `file`, it among them, by the components
-    /// each renders by a name that resolves to one (`Workspace::resolve`, as `flow::eval_jsx` follows
+    /// each renders, and the functions each calls or hands a call (`calls_named`), by a name that resolves to one (`Workspace::resolve`, as `flow::eval_jsx` follows
     /// them); with whether one renders a component the lookup cannot name: a name resolving to no
     /// indexed function nor an import (a package's component, which the walk does not enter).
     fn rendered(&self, file: usize, name: &str) -> (BTreeSet<(usize, String)>, bool) {
@@ -736,14 +769,16 @@ impl Lookup<'_, '_> {
         while let Some((f, inside)) = next.pop() {
             let Some(p) = self.places.get(f) else { continue };
             blind |= p.renders_unnamed.contains(&inside);
-            for (_, tag) in p.renders.iter().filter(|(i, _)| *i == inside) {
+            let rendered = p.renders.iter().filter(|(i, _)| *i == inside).map(|(_, n)| (n, true));
+            let called = p.calls_named.iter().filter(|(i, _)| *i == inside).map(|(_, n)| (n, false));
+            for (tag, component) in rendered.chain(called) {
                 match self.ws.resolve(f, tag) {
                     Some((t, n)) if self.ws.files.at(t).fns.contains_key(&n) => {
                         if seen.insert((t, n.clone())) {
                             next.push((t, n));
                         }
                     }
-                    _ => blind |= !self.ws.files.at(f).imports.contains_key(tag),
+                    _ => blind |= component && !self.ws.files.at(f).imports.contains_key(tag),
                 }
             }
         }
@@ -1142,6 +1177,22 @@ mod tests {
         // A function deeper in the object is made first, and takes the key in the walk.
         assert_eq!(given("{ url: \"/jobs\", checks: { before: async () => 0 }, handler: async () => 1 }"), None);
         assert_eq!(given("{ url: \"/jobs\", checks: [async () => 0], handler: async () => 1 }"), None);
+    }
+
+    /// A key that also names a DOM handler of the file (`onClick={save}`) is not offered: a site
+    /// `App.tsx:save` would collect that handler too, as `Run::starts` refuses it (Rule 6.16).
+    #[test]
+    fn a_key_a_jsx_handler_also_names_is_not_offered() {
+        let text = "import * as queue from \"bullish\";\nexport function App() {\n  const save = () => fetch(\"/save\");\n  \
+                    queue.process(\"save\", (job: string) => job);\n  return <button onClick={save}>Save</button>;\n}\n";
+        let h = health(&[("App.tsx", text)], "App.tsx#App", "App.tsx:4");
+        assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, None), "{h:?}");
+        let lost = health(&[("App.tsx", text)], "App.tsx#App", "App.tsx:40");
+        assert!(sites(&lost).contains(&("App.tsx#App", Some("App.tsx:4"))), "{lost:?}");
+        assert!(!sites(&lost).iter().any(|(_, s)| *s == Some("App.tsx:save")), "{lost:?}");
+        // With no handler of that name, the key is offered.
+        let other = text.replace("onClick={save}", "onClick={() => 1}");
+        assert_eq!(health(&[("App.tsx", &other)], "App.tsx#App", "App.tsx:4").key_site.as_deref(), Some("App.tsx:save"));
     }
 
     /// A function handed in an array (`app.get("/jobs", [h])`) takes the call's key in the walk.
@@ -1577,5 +1628,37 @@ mod tests {
         let held = "export function App(props) {\n  const Shown = props.as;\n  return <Shown />;\n}\n";
         let h = health_of(&[("App.tsx", held), ("Child.tsx", child)], "App.tsx#App", "Child.tsx:6", Some("Click"));
         assert_eq!(h.problem, None, "{h:?}");
+    }
+
+    /// The walk collects a site's handler in a workspace function the entry calls, or hands to a
+    /// call, by a name that resolves to it (`renderButton()`, `items.map(renderRow)`): such a site is
+    /// found, in that file or another. One no call or render reaches stays broken (Rule 6.17).
+    #[test]
+    fn an_event_site_in_a_function_the_entry_calls_is_found() {
+        let app = "import { renderRow } from \"./rows\";\nfunction save() {}\nfunction renderButton() {\n  \
+                   return <button onClick={save}>Save</button>;\n}\nfunction unused() {\n  return <i onClick={() => 2} />;\n}\n\
+                   export function App(items: string[]) {\n  return <main>{renderButton()}{items.map(renderRow)}</main>;\n}\n";
+        let rows = "export function renderRow(item: string) {\n  return <li onClick={() => item}>{item}</li>;\n}\n";
+        let files = [("App.tsx", app), ("rows.tsx", rows)];
+        for site in ["App.tsx:save", "rows.tsx:2"] {
+            let h = health_of(&files, "App.tsx#App", site, Some("Click"));
+            assert_eq!(h.problem, None, "{site}: {h:?}");
+        }
+        // A named handler's line is no site, as the walk reads it: its name is offered, from the function it is in.
+        let h = health_of(&files, "App.tsx#App", "App.tsx:4", Some("Click"));
+        assert_eq!(h.problem.as_deref(), Some("no Click handler is at App.tsx:4"), "{h:?}");
+        assert!(h.candidates.iter().any(|c| c.site.as_deref() == Some("App.tsx:save") && c.why == "Click in renderButton"), "{h:?}");
+        let h = health_of(&files, "App.tsx#App", "App.tsx:7", Some("Click"));
+        assert_eq!(h.problem.as_deref(), Some("no Click handler is at App.tsx:7"), "{h:?}");
+        let h = health_of(&files, "App.tsx#App", "App.tsx:remove", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+        // And the walk finds each.
+        let sources =
+            workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        for site in ["App.tsx:save", "rows.tsx:2"] {
+            let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+            crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function))
+                .unwrap_or_else(|e| panic!("{site}: {e}"));
+        }
     }
 }

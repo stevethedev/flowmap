@@ -609,3 +609,20 @@ fn two_named_dom_handlers_on_one_line_each_run_without_a_site() {
     let trace = m.trace_at(Level::Function).to_string();
     assert!(trace.contains("actor:User -> App.tsx#save : {Click}") && trace.contains("actor:User -> App.tsx#remove : {Click}"), "{trace}");
 }
+
+/// A queue whose name ends in `queue` twice is suggested by the name the walk gives it, and the
+/// suggestion analyzes (Rule 6.18).
+#[test]
+fn a_schedule_on_a_queue_named_with_queue_twice_analyzes() {
+    let dir = std::env::temp_dir().join(format!("flowmap-suggest-queue-queue-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = "import { Queue } from 'bullmq'\n\
+                export async function main() {\n  await new Queue('digest-queue-queue').add('tick', {}, { repeat: { every: 1000 } })\n}\n";
+    std::fs::write(dir.join("main.ts"), main).unwrap();
+    let found = suggest(&dir).unwrap();
+    let sites: Vec<Option<&str>> = found.iter().map(|s| s.entry.site.as_deref()).collect();
+    assert_eq!(sites, [Some("main.ts:digest:schedule")]);
+    analyze_model(&dir, &found[0].entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    drop(std::fs::remove_dir_all(&dir));
+}

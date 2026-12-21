@@ -228,20 +228,25 @@ fn set_keeping_decor(t: &mut dyn toml_edit::TableLike, key: &str, value: &str) {
     }
 }
 
-/// Points use case `id` at `entry` and `site` (none: no site), the rest as written. `was` is the
-/// entry and site the person's check saw: when the file says otherwise now (a hand repair saved
-/// since), nothing is written.
-pub(crate) fn repoint_use_case(
-    root: &Path,
-    id: &str,
-    was: (&str, Option<&str>),
-    entry: &str,
-    site: Option<&str>,
-) -> Result<(), ProjectError> {
+/// What a check saw of a use case: the folder, event, entry and site its candidates were found for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Checked<'a> {
+    pub source: &'a str,
+    pub event: Option<&'a str>,
+    pub entry: &'a str,
+    pub site: Option<&'a str>,
+}
+
+/// Points use case `id` at `entry` and `site` (none: no site), the rest as written. `was` is what
+/// the person's check saw: when the file says otherwise now (a hand repair saved since, another
+/// folder or event), nothing is written.
+pub(crate) fn repoint_use_case(root: &Path, id: &str, was: &Checked<'_>, entry: &str, site: Option<&str>) -> Result<(), ProjectError> {
     edit_use_cases(root, id, |doc| {
         let Some(t) = doc.get_mut(id).and_then(toml_edit::Item::as_table_like_mut) else { return Ok(()) };
-        let on_disk = (t.get("entry").and_then(toml_edit::Item::as_str), t.get("site").and_then(toml_edit::Item::as_str));
-        if on_disk != (Some(was.0), was.1) {
+        let text = |k: &str| t.get(k).and_then(toml_edit::Item::as_str);
+        // No `source` is the project's root, as `UseCase` reads it.
+        let on_disk = (text("source").unwrap_or("."), text("event"), text("entry"), text("site"));
+        if on_disk != (was.source, was.event, Some(was.entry), was.site) {
             return Err(ProjectError::Config(format!("{CONFIG}: use case `{id}` changed since it was checked; look again")));
         }
         set_keeping_decor(t, "entry", entry);
@@ -765,19 +770,20 @@ mod tests {
         let config = "# Nightly.\n[digest]\ntitle = \"Digest\"\nsource = \"src\"\nentry = \"jobs.ts#main\" # moved in May\n\
                       actor = \"Queue\"\nsite = \"jobs.ts:12\" # line site\n";
         let (dir, _) = project(config);
-        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#main", Some("jobs.ts:digest")).unwrap();
+        repoint_use_case(&dir, "digest", &checked("src", None, "jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#main", Some("jobs.ts:digest"))
+            .unwrap();
         let c = &Project::open(&dir).unwrap().cases["digest"];
         assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("jobs.ts#main", Some("jobs.ts:digest")));
         // A comment after a value stays with the new one.
         let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
         assert!(text.contains("entry = \"jobs.ts#main\" # moved in May\n"), "{text}");
         assert!(text.contains("site = \"jobs.ts:digest\" # line site\n"), "{text}");
-        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:digest")), "now/jobs.ts#run", None).unwrap();
+        repoint_use_case(&dir, "digest", &checked("src", None, "jobs.ts#main", Some("jobs.ts:digest")), "now/jobs.ts#run", None).unwrap();
         let c = &Project::open(&dir).unwrap().cases["digest"];
         assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("now/jobs.ts#run", None));
         let text = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
         assert!(text.starts_with("# Nightly.\n[digest]\ntitle = \"Digest\""), "{text}");
-        repoint_use_case(&dir, "gone", ("a.ts#x", None), "a.ts#x", None).unwrap_err();
+        repoint_use_case(&dir, "gone", &checked("src", None, "a.ts#x", None), "a.ts#x", None).unwrap_err();
         drop(std::fs::remove_dir_all(dir));
     }
 
@@ -786,10 +792,34 @@ mod tests {
         let config = "[digest]\nsource = \"src\"\nentry = \"jobs.ts#fixed\"\nactor = \"Queue\"\nsite = \"jobs.ts:12\"\n";
         let (dir, _) = project(config);
         // What was checked said `jobs.ts#main`; a hand repair on disk since says otherwise.
-        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#run", None).unwrap_err();
-        repoint_use_case(&dir, "digest", ("jobs.ts#fixed", None), "jobs.ts#run", None).unwrap_err();
+        repoint_use_case(&dir, "digest", &checked("src", None, "jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#run", None).unwrap_err();
+        repoint_use_case(&dir, "digest", &checked("src", None, "jobs.ts#fixed", None), "jobs.ts#run", None).unwrap_err();
         assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), config);
         drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_re_point_refuses_a_use_case_whose_source_or_event_changed_on_disk() {
+        let config = "[save]\nsource = \"src\"\nentry = \"App.tsx#App\"\nactor = \"User\"\nevent = \"Click\"\nsite = \"App.tsx:4\"\n";
+        let (dir, _) = project(config);
+        // The check read another folder, or another event, than the file names now.
+        repoint_use_case(&dir, "save", &checked("other", Some("Click"), "App.tsx#App", Some("App.tsx:4")), "App.tsx#App", None)
+            .unwrap_err();
+        repoint_use_case(&dir, "save", &checked("src", Some("Submit"), "App.tsx#App", Some("App.tsx:4")), "App.tsx#App", None).unwrap_err();
+        repoint_use_case(&dir, "save", &checked("src", None, "App.tsx#App", Some("App.tsx:4")), "App.tsx#App", None).unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.join(CONFIG)).unwrap(), config);
+        // No `source` on disk is the project's root.
+        let (dir2, _) = project("[save]\nentry = \"App.tsx#App\"\nactor = \"User\"\n");
+        repoint_use_case(&dir2, "save", &checked("src", None, "App.tsx#App", None), "App.tsx#Other", None).unwrap_err();
+        repoint_use_case(&dir2, "save", &checked(".", None, "App.tsx#App", None), "App.tsx#Other", None).unwrap();
+        repoint_use_case(&dir, "save", &checked("src", Some("Click"), "App.tsx#App", Some("App.tsx:4")), "App.tsx#App", None).unwrap();
+        drop(std::fs::remove_dir_all(dir));
+        drop(std::fs::remove_dir_all(dir2));
+    }
+
+    /// What a check saw of a use case, for a re-point.
+    fn checked<'a>(source: &'a str, event: Option<&'a str>, entry: &'a str, site: Option<&'a str>) -> Checked<'a> {
+        Checked { source, event, entry, site }
     }
 
     #[test]
@@ -797,10 +827,11 @@ mod tests {
         let config =
             "digest = { title = \"Digest\", source = \"src\", entry = \"jobs.ts#main\", actor = \"Queue\", site = \"jobs.ts:12\" }\n";
         let (dir, _) = project(config);
-        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#main", Some("jobs.ts:digest")).unwrap();
+        repoint_use_case(&dir, "digest", &checked("src", None, "jobs.ts#main", Some("jobs.ts:12")), "jobs.ts#main", Some("jobs.ts:digest"))
+            .unwrap();
         let c = &Project::open(&dir).unwrap().cases["digest"];
         assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("jobs.ts#main", Some("jobs.ts:digest")));
-        repoint_use_case(&dir, "digest", ("jobs.ts#main", Some("jobs.ts:digest")), "now/jobs.ts#run", None).unwrap();
+        repoint_use_case(&dir, "digest", &checked("src", None, "jobs.ts#main", Some("jobs.ts:digest")), "now/jobs.ts#run", None).unwrap();
         let c = &Project::open(&dir).unwrap().cases["digest"];
         assert_eq!((c.entry.entry.as_str(), c.entry.site.as_deref()), ("now/jobs.ts#run", None));
         drop(std::fs::remove_dir_all(dir));

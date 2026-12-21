@@ -587,7 +587,7 @@ pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint)
         // Another project may have opened since the check was read: its use case of the same id is not this one.
         upkeep::same_check(&seen, &p.root.to_string_lossy(), &h, &c.entry.entry, c.entry.site.as_deref())?;
         let shown = lock(&state.case).clone().and_then(|s| p.cases.get(&s).map(|sc| sc.source == c.source));
-        let was = (c.entry.entry.clone(), c.entry.site.clone());
+        let was = (c.source.clone(), c.entry.event.clone(), c.entry.entry.clone(), c.entry.site.clone());
         let out = (p.root.clone(), was, shown == Some(true), p.inside(&c.source).ok());
         drop(guard);
         out
@@ -595,12 +595,13 @@ pub(crate) fn repoint_use_case(state: State<'_, App>, case: String, to: Repoint)
     let (entry, site) = {
         let guard = lock(&state.analysis);
         let tree = shown_tree(guard.as_ref().filter(|_| same_folder), folder.as_deref());
-        let t = upkeep::target(&h, &was.0, &to, tree);
+        let t = upkeep::target(&h, &was.2, &to, tree);
         drop(guard);
         t?
     };
     // What is on disk must still say what was checked: a hand repair saved since is not overwritten.
-    project::repoint_use_case(&root, &case, (&was.0, was.1.as_deref()), &entry, site.as_deref()).map_err(|e| e.to_string())?;
+    let checked = project::Checked { source: &was.0, event: was.1.as_deref(), entry: &was.2, site: was.3.as_deref() };
+    project::repoint_use_case(&root, &case, &checked, &entry, site.as_deref()).map_err(|e| e.to_string())?;
     // A repair try still running is let go too: it no longer stands for anything.
     find::stop(&state.trying, &state.try_generation);
     reread(&state, &root, &Took::Repointed(&case))
@@ -1479,7 +1480,14 @@ mod tests {
         let (dir, state) = installed("repointed");
         let config = "[a]\nsource = \"src\"\nentry = \"a.ts#other\"\nactor = \"User\"\n\n[b]\nsource = \"src\"\nentry = \"b.ts#g\"\nactor = \"User\"\n";
         std::fs::write(dir.join(project::CONFIG), config).unwrap();
-        project::repoint_use_case(&dir, "b", ("b.ts#g", None), "c.ts#h", Some("c.ts:3")).unwrap();
+        project::repoint_use_case(
+            &dir,
+            "b",
+            &project::Checked { source: "src", event: None, entry: "b.ts#g", site: None },
+            "c.ts#h",
+            Some("c.ts:3"),
+        )
+        .unwrap();
         reread(&state, &root_of(&state), &Took::Repointed("b")).unwrap();
         let guard = lock(&state.project);
         let p = guard.as_ref().unwrap();
