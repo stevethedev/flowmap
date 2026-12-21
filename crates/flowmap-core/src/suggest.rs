@@ -687,12 +687,17 @@ fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
 /// it is made a function there (`is_fn`).
 type Scoped = (String, Option<String>, bool);
 
-/// The names a block's own declarations bind (`let`, `const`, classes, functions).
+/// The names a block's own declarations bind (`let`, `const`, classes, functions). A `let` with no value is made a
+/// function by a plain `=` of one in a later statement directly in the block (`let job; job = async () => …`), as
+/// `Made` reads one at a function's level.
 fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, stmts: &[Statement<'_>]) -> Vec<Scoped> {
     stmts
         .iter()
-        .flat_map(|st| match st {
-            Statement::VariableDeclaration(d) => block_declared(is_fn, d),
+        .enumerate()
+        .flat_map(|(i, st)| match st {
+            Statement::VariableDeclaration(d) => {
+                block_declared(is_fn, d, &|name| assigns_fn(is_fn, stmts.get(i + 1..).unwrap_or_default(), name))
+            }
             Statement::ClassDeclaration(c) => c.id.iter().map(|id| (id.name.to_string(), None, false)).collect(),
             Statement::FunctionDeclaration(f) => f.id.iter().map(|id| (id.name.to_string(), None, true)).collect(),
             _ => Vec::new(),
@@ -700,8 +705,20 @@ fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, stmts: &[Statement<'_>]) -> 
         .collect()
 }
 
-/// What a `let` or `const` binds, for the block it is in; nothing for a `var`, the function's.
-fn block_declared(is_fn: &dyn Fn(&Expression<'_>) -> bool, d: &VariableDeclaration<'_>) -> Vec<Scoped> {
+/// Whether one of `stmts` is a plain `=` of a function to `name` (`job = () => …`).
+fn assigns_fn(is_fn: &dyn Fn(&Expression<'_>) -> bool, stmts: &[Statement<'_>], name: &str) -> bool {
+    stmts.iter().any(|st| {
+        matches!(st, Statement::ExpressionStatement(e)
+            if matches!(&e.expression, Expression::AssignmentExpression(a)
+                if a.operator == AssignmentOperator::Assign
+                    && matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(id) if id.name == name)
+                    && is_fn(&a.right)))
+    })
+}
+
+/// What a `let` or `const` binds, for the block it is in; nothing for a `var`, the function's. A binding with no value
+/// is a function when `assigned` says a later statement assigns it one.
+fn block_declared(is_fn: &dyn Fn(&Expression<'_>) -> bool, d: &VariableDeclaration<'_>, assigned: &dyn Fn(&str) -> bool) -> Vec<Scoped> {
     if d.kind == VariableDeclarationKind::Var {
         return Vec::new();
     }
@@ -709,8 +726,9 @@ fn block_declared(is_fn: &dyn Fn(&Expression<'_>) -> bool, d: &VariableDeclarati
         .iter()
         .flat_map(|v| {
             let (t, made) = match &v.id {
-                BindingPattern::BindingIdentifier(_) => {
-                    (workspace::type_name(v.type_annotation.as_deref()), v.init.as_ref().is_some_and(is_fn))
+                BindingPattern::BindingIdentifier(id) => {
+                    let made = v.init.as_ref().map_or_else(|| assigned(&id.name), is_fn);
+                    (workspace::type_name(v.type_annotation.as_deref()), made)
                 }
                 _ => (None, false),
             };
@@ -1423,7 +1441,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
         let names = match &it.init {
-            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(&|e| self.makes_fn(e), d),
+            Some(ForStatementInit::VariableDeclaration(d)) => block_declared(&|e| self.makes_fn(e), d, &|_| false),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_statement(e, it));
@@ -1431,7 +1449,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
         let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d),
+            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d, &|_| false),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_in_statement(e, it));
@@ -1439,7 +1457,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
         let names = match &it.left {
-            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d),
+            ForStatementLeft::VariableDeclaration(d) => block_declared(&|e| self.makes_fn(e), d, &|_| false),
             _ => Vec::new(),
         };
         self.scope(names, |e| walk::walk_for_of_statement(e, it));
