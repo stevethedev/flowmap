@@ -159,3 +159,13 @@ export function RowLetAssigned() {
   save = () => fetch('/let-assigned-save')
   return <button onClick={save}>Save</button>
 }
+
+// A block's `let` a plain `=` directly in the block assigns a function: offered.
+export function RowBlockLetAssigned(ready: boolean) {
+  if (ready) {
+    let save
+    save = () => fetch('/block-let-assigned-save')
+    return <button onClick={save}>Save</button>
+  }
+  return null
+}

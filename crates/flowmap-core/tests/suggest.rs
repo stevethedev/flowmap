@@ -103,6 +103,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "row-block-shadows-param-save-click | RowBlockShadowsParam save Click | components/Row.tsx#RowBlockShadowsParam | User | Click | components/Row.tsx:save",
             // A local a plain `=` assigns a function after it is declared (RowLetAssigned).
             "row-let-assigned-save-click | RowLetAssigned save Click | components/Row.tsx#RowLetAssigned | User | Click | components/Row.tsx:save",
+            // And a block's `let` a plain `=` directly in that block assigns one (RowBlockLetAssigned).
+            "row-block-let-assigned-save-click | RowBlockLetAssigned save Click | components/Row.tsx#RowBlockLetAssigned | User | Click | components/Row.tsx:save",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
@@ -153,6 +155,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-job-assigned | registerJob assigned | jobs/factory.ts#startAssigned | Queue | - | jobs/factory.ts:assigned",
             // One an assignment makes and the function calls (startAssignedCalled); not one nothing calls (makeAssignedStarter).
             "schedule-assigned-run | schedule assigned-run | jobs/factory.ts#startAssignedCalled | Scheduler | - | jobs/factory.ts:assigned-run",
+            // And a block's `let` a plain `=` directly in that block assigns one (startBlockAssigned).
+            "register-job-block-assigned | registerJob block-assigned | jobs/factory.ts#startBlockAssigned | Queue | - | jobs/factory.ts:block-assigned",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -328,6 +332,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         ("register-job-block-over-param", "/block-over-param"),
         ("schedule-job", "/rebound-job"),
         ("schedule-assigned-run", "/assigned-run"),
+        ("row-block-let-assigned-save-click", "/block-let-assigned-save"),
+        ("register-job-block-assigned", "/block-assigned"),
     ] {
         assert!(traces[id].contains(path), "{id}: {}", traces[id]);
     }

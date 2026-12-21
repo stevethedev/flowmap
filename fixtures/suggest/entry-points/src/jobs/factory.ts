@@ -244,3 +244,12 @@ export function startOrAssigned(): void {
   }
   run()
 }
+
+// A block's `let` a plain `=` directly in the block assigns a function: offered, as at function level.
+export function startBlockAssigned(ready: boolean): void {
+  if (ready) {
+    let job
+    job = async () => fetch('/block-assigned')
+    registerJob('block-assigned', job)
+  }
+}
