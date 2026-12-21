@@ -687,8 +687,8 @@ fn param_types(params: &FormalParameters<'_>) -> BTreeMap<String, String> {
 type Scoped = (String, Option<String>, bool);
 
 /// The names a block's own declarations bind (`let`, `const`, classes, functions). A `let` with no value is made a
-/// function by a plain `=` of one in a later statement directly in the block (`let job; job = async () => …`), as
-/// `Made` reads one at a function's level.
+/// function by a plain `=` of one in a later statement directly in the block (`let job; job = async () => …`); unlike
+/// `Made` at a function's level, an assignment nested deeper in the block is not read for it.
 fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, stmts: &[Statement<'_>]) -> Vec<Scoped> {
     stmts
         .iter()
