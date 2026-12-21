@@ -41,6 +41,18 @@ export function sameScreen(drawing: Counter, shown: { readonly current: Screen }
   return () => newest() && drawn() && shown.current.project === project && shown.current.useCase === useCase;
 }
 
+/**
+ * The screen as `sameScreen` should compare it: the project by how many projects have opened, since a rename
+ * replaces the project object of the same open and must not stop a redraw on its way.
+ */
+export function openedScreen(opens: Counter, shown: { readonly current: Screen }): { readonly current: Screen } {
+  return {
+    get current(): Screen {
+      return { project: opens.current, useCase: shown.current.useCase };
+    },
+  };
+}
+
 /** What holds the saving of the view on screen: each is a diagram that is not the use case's own, or one still on its way. */
 export interface SaveHolds {
   /** A suggestion tried before it is added is on the canvas. */

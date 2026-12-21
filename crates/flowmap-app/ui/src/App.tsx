@@ -32,7 +32,7 @@ import { absolute, changes, layout, type Placed, type Route } from "./layout";
 import { linksOf } from "./model/links";
 import { boxFacts, kindOfId } from "./model/boxes";
 import { afterRemoving, isSuperseded, mustRun, systemStatus } from "./model/cases";
-import { claim, claimSystem, peek, sameScreen, savePaused } from "./model/drawing";
+import { claim, claimSystem, openedScreen, peek, sameScreen, savePaused } from "./model/drawing";
 import { keepsItsKeys } from "./model/keys";
 import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
@@ -410,7 +410,8 @@ function Workspace(): React.JSX.Element {
       const n = ++redraws.current;
       // A newer save, a use case or project picked meanwhile, or a draw that took the canvas wins: this
       // redraw must not land over it (and save its boxes to the other use case).
-      const current = sameScreen(drawing, shown, () => n === redraws.current);
+      // The project by its open count: a rename replaces the project object and schedules no other redraw.
+      const current = sameScreen(drawing, openedScreen(opens, shown), () => n === redraws.current);
       // Nothing is saved until the use case's own diagram is back (as while a use case is analyzed).
       setRedrawing(true);
       const d = dropPreview.current();
@@ -795,7 +796,8 @@ function Workspace(): React.JSX.Element {
   const canStartHere = canStartOn({
     view,
     inSystem,
-    previewing: teach.previewing,
+    // Back's redraw on its way still shows the preview's boxes, which the analysis does not have.
+    previewing: teach.previewing || teach.restoring,
     tried: trying.tried !== null || trying.owns(),
     busy,
     redrawing,

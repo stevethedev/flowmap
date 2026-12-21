@@ -984,6 +984,51 @@ fn a_key_above_a_depth_cut_starts_at_its_line() {
     drop(std::fs::remove_dir_all(dir));
 }
 
+/// A box above a cut offers its function's line only when no other function starts there: with
+/// `main` and `register` on one line, the walk from `main` makes `register`'s `b` first, but walked
+/// as the entry `register` the cut falls at `register`, `main` runs and its `a` is made first on
+/// that line (Rule 6.16). The same for a depth cut, whose deeper function the walk never made.
+#[test]
+fn a_line_a_recursion_cut_shares_offers_no_start() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-cut-line-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let opts = Options::new(Tier::One, Level::Function);
+    let register_starts = |worker: &str| {
+        std::fs::write(dir.join("worker.ts"), worker).unwrap();
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let model = analyze_model(&dir, &entry, &opts).unwrap();
+        model
+            .unknown_calls()
+            .iter()
+            .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+            .filter(|(_, entry, _)| entry == "worker.ts#register")
+            .collect::<Vec<_>>()
+    };
+    let recursion = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void { register(); queue.later((a: string) => erase(a)); } ",
+        "export function register(): void { main(); queue.later((b: string) => save(b)); }\n",
+    );
+    assert_eq!(register_starts(recursion), []);
+    let mut depth = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register();\n",
+        "}\n",
+        "export function register(): void { w1(); queue.later((b: string) => save(b)); } ",
+        "function w63(): void { queue.later((a: string) => erase(a)); }\n",
+    )
+    .to_owned();
+    depth.extend((1..63).map(|i| format!("function w{i}(): void {{ w{}(); }}\n", i + 1)));
+    assert_eq!(register_starts(&depth), []);
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// A walk that met a recursion cut (`w4` calls `main`, which runs) reused for a later call
 /// (Rule 5.1): `keep` reaches `w4` through the same last three calls as `digest`, so `w4` is not
 /// walked again, yet `keep` sits above the cut too and its function starts at its line. Walked as

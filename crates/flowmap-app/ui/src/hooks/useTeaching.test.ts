@@ -127,6 +127,38 @@ describe("useTeaching", () => {
     expect(hook.result.current.previewing).toBe(false);
   });
 
+  it("says it is restoring while Back's redraw is on its way: the preview's boxes are still on screen", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    // The second Back's guard says no (a run overtook it): its restore still ends.
+    for (const current of [undefined, (): boolean => false]) {
+      await act(async () => {
+        await hook.result.current.preview("[[ignore]]");
+      });
+      expect(hook.result.current.restoring).toBe(false);
+      let redrawn = (): void => {};
+      show.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          redrawn = resolve;
+        }),
+      );
+      let back: Promise<void> = Promise.resolve();
+      act(() => {
+        back = hook.result.current.back(current);
+      });
+      expect(hook.result.current.previewing).toBe(false);
+      expect(hook.result.current.restoring).toBe(true);
+      await act(async () => {
+        redrawn();
+        await back;
+      });
+      expect(hook.result.current.restoring).toBe(false);
+    }
+  });
+
   it("drop then Back in the same tick draws nothing: another project's diagram does not come back", async () => {
     const a = api();
     const { show, hook } = setup(a);
