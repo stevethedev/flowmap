@@ -151,6 +151,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-job-called-same | registerJob called-same | jobs/factory.ts#startCalledSameKey | Queue | - | jobs/factory.ts:called-same",
             // A local a plain `=` assigns a function after it is declared (startAssigned).
             "register-job-assigned | registerJob assigned | jobs/factory.ts#startAssigned | Queue | - | jobs/factory.ts:assigned",
+            // One an assignment makes and the function calls (startAssignedCalled); not one nothing calls (makeAssignedStarter).
+            "schedule-assigned-run | schedule assigned-run | jobs/factory.ts#startAssignedCalled | Scheduler | - | jobs/factory.ts:assigned-run",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -209,6 +211,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         "row-block-shadows-param-save-blur",
         // Nor a nested callback's parameter inside a block that binds the name (`startBlockOverParam`'s `forEach` callback).
         "register-job-block-over-param-nested",
+        // Nor what a function an assignment makes registers when nothing calls it (`makeAssignedStarter`).
+        "schedule-assigned-made",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
@@ -320,6 +324,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         ("register-job-assigned", "/assigned"),
         ("register-job-block-over-param", "/block-over-param"),
         ("schedule-job", "/rebound-job"),
+        ("schedule-assigned-run", "/assigned-run"),
     ] {
         assert!(traces[id].contains(path), "{id}: {}", traces[id]);
     }

@@ -1474,6 +1474,25 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         self.holder = was;
     }
 
+    // As a bound one, a function an assignment makes inside the registering function (`start = () => …`,
+    // `jobs.run = …`, any operator) runs only if it calls it by that name: otherwise only the target is read.
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if self.inside.is_none() || !self.makes_fn(&it.right) {
+            walk::walk_assignment_expression(self, it);
+            return;
+        }
+        let path = match &it.left {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
+            AssignmentTarget::StaticMemberExpression(m) => callee_path(&m.object)
+                .map(|(root, rest)| std::iter::once(root).chain(rest).chain([m.property.name.to_string()]).collect::<Vec<_>>().join(".")),
+            _ => None,
+        };
+        match path.filter(|p| self.called.contains_key(p)) {
+            Some(p) => self.called_at(Some(&p), |e| walk::walk_assignment_expression(e, it)),
+            None => self.visit_assignment_target(&it.left),
+        }
+    }
+
     // A function an object property holds is only made where the object is, even one handed to a
     // call (`register({ run: () => … })`): the walk does not run it there, unless the registering
     // function calls it through the name that holds the object (`jobs.run()`).

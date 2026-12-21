@@ -201,3 +201,25 @@ export function startAssigned(): void {
   job = async () => fetch('/assigned')
   registerJob('assigned', job)
 }
+
+// Not a function an assignment makes and nothing calls: the walk never runs it.
+export function makeAssignedStarter(): () => void {
+  let start: () => void
+  start = () => {
+    cron.schedule('assigned-made', async () => {
+      await fetch('/assigned-made')
+    })
+  }
+  return start
+}
+
+// One an assignment makes and the function calls: offered, as the walk runs it.
+export function startAssignedCalled(): void {
+  let run: () => void
+  run = () => {
+    cron.schedule('assigned-run', async () => {
+      await fetch('/assigned-run')
+    })
+  }
+  run()
+}
