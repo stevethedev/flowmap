@@ -15,12 +15,13 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTargetPropertyIdentifier, BindingIdentifier,
-    BindingPattern, BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind,
-    Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody,
-    JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectProperty,
-    ObjectPropertyKind, Program, ReturnStatement, SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType,
-    TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
+    AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause, CatchParameter,
+    ClassBody, Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
+    ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
+    JSXOpeningElement, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement, SimpleAssignmentTarget, Statement,
+    SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -779,8 +780,8 @@ impl<'a> Visit<'a> for Made<'_> {
     // (`let job; job = () => …`); any other binds it to data.
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         if self.makes_fn(&it.right) {
-            if it.operator == oxc_ast::ast::AssignmentOperator::Assign
-                && let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+            if it.operator == AssignmentOperator::Assign
+                && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
             {
                 self.names.insert(id.name.to_string());
             }
