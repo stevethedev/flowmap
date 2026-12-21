@@ -4607,7 +4607,9 @@ impl<'a> Run<'_, 'a> {
         }
         if !inline && self.stack.len() >= MAX_DEPTH {
             self.limited = true;
-            self.depth_cut.extend(self.stack.iter().skip(1).cloned());
+            // Most cut-offs repeat a stack already cut: only boxes not yet held are copied.
+            let new: Vec<_> = self.stack.iter().skip(1).filter(|b| !self.depth_cut.contains(*b)).cloned().collect();
+            self.depth_cut.extend(new);
             return Val::Unknown;
         }
         // A call like an earlier one reuses its walk (Rule 5.1).

@@ -349,7 +349,7 @@ fn forget_removed(state: &App, root: &std::path::Path, removed: Option<&str>, un
     // Released before `analysis` is locked: `export` holds that one and then locks the case.
     let (shown, cleared) = {
         let mut case = lock(&state.case);
-        let cleared = removed.is_some() && case.as_deref() == removed;
+        let cleared = removed.is_some_and(|r| case.as_deref() == Some(r));
         if cleared {
             *case = None;
         }
@@ -1106,6 +1106,21 @@ mod tests {
         assert_eq!(*lock(&state.case), None);
         assert!(lock(&state.analysis).is_none());
         assert!(!crate::keeps_compiler(generation, state.generation.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn a_removed_use_case_that_finished_opening_leaves_another_opening_be() {
+        // "a" finished opening after the removal read the use cases, and "c" is opening now.
+        let state = App::default();
+        *lock(&state.case) = Some("a".into());
+        let root = PathBuf::from("/project");
+        *lock(&state.root) = Some(root.clone());
+        let opening = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&state.analyzing) = Some((opening, "c".into()));
+        forget_removed(&state, &root, Some("a"), false);
+        assert_eq!(*lock(&state.case), None);
+        assert_eq!(state.generation.load(Ordering::SeqCst), opening);
+        assert_eq!(*lock(&state.analyzing), Some((opening, "c".into())));
     }
 
     #[test]
