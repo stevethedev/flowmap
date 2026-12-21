@@ -511,7 +511,8 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         let handed = if handler.is_some() {
             1
         } else {
-            it.arguments.iter().filter_map(|a| a.as_expression()).filter(|e| self.names.hands_fn(e)).count()
+            // A spread may always hand one (`...[h]`), as the walk reads it (`flow::Run::may_hand_fn`).
+            it.arguments.iter().filter(|a| a.as_expression().is_none_or(|e| self.names.hands_fn(e))).count()
         };
         // A key belongs to the first call with it that is handed a function, made there or not
         // (`queue.consume("mail", cb)`): a later call's function keeps its line (Rule 6.16).
@@ -1193,6 +1194,15 @@ mod tests {
         // With no handler of that name, the key is offered.
         let other = text.replace("onClick={save}", "onClick={() => 1}");
         assert_eq!(health(&[("App.tsx", &other)], "App.tsx#App", "App.tsx:4").key_site.as_deref(), Some("App.tsx:save"));
+    }
+
+    /// A spread argument may hand a function (`queue.process("digest", ...[h])`), so its key is a site, as
+    /// the walk reads it (`flow::Run::may_hand_fn`).
+    #[test]
+    fn a_key_handed_a_function_in_a_spread_is_found() {
+        let text = "import * as queue from \"queueish\";\nexport function main(): void {\n  queue.process(\"digest\", ...[(job: string) => job]);\n}\n";
+        let h = health(&[("worker.ts", text)], "worker.ts#main", "worker.ts:digest");
+        assert_eq!(h.problem, None, "{h:?}");
     }
 
     /// A function handed in an array (`app.get("/jobs", [h])`) takes the call's key in the walk.
