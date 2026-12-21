@@ -194,3 +194,10 @@ export function startBlockReassigned(): void {
     registerJob('block-reassigned', job)
   }
 }
+
+// A local a plain `=` assigns a function after it is declared: offered, as the walk runs it.
+export function startAssigned(): void {
+  let job
+  job = async () => fetch('/assigned')
+  registerJob('assigned', job)
+}

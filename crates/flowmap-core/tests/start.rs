@@ -938,6 +938,52 @@ fn a_key_a_recursion_cut_decided_starts_at_its_line() {
     drop(std::fs::remove_dir_all(dir));
 }
 
+/// A depth cut-off counts as a recursion cut does: from `main`, `w63` is one call too deep
+/// (`MAX_DEPTH`, 64) and its function is never handed, so `register`'s takes the key. Walked as the
+/// entry `register`, the stack is one shorter, `w63` runs and hands its own function with that key
+/// first, so `register`'s starts at its line (Rule 6.16).
+#[test]
+fn a_key_above_a_depth_cut_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-depth-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let mut worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register();\n",
+        "}\n",
+        "export function register(): void {\n",
+        "  w1();\n",
+        "  queue.process(\"digest\", (b: string) => save(b));\n",
+        "}\n",
+    )
+    .to_owned();
+    worker.extend((1..63).map(|i| format!("function w{i}(): void {{ w{}(); }}\n", i + 1)));
+    worker.push_str("function w63(): void { queue.process(\"digest\", (a: string) => erase(a)); }\n");
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> = model
+        .unknown_calls()
+        .iter()
+        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+        .filter(|(_, entry, _)| entry == "worker.ts#register")
+        .collect();
+    assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:8".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:8".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    // The key would have started the wrong function.
+    let keyed = Entry { site: Some("worker.ts:digest".into()), ..started };
+    let trace = analyze_model(&dir, &keyed, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// A walk that met a recursion cut (`w4` calls `main`, which runs) reused for a later call
 /// (Rule 5.1): `keep` reaches `w4` through the same last three calls as `digest`, so `w4` is not
 /// walked again, yet `keep` sits above the cut too and its function starts at its line. Walked as

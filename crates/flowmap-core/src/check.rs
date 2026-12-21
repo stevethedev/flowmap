@@ -307,7 +307,16 @@ impl Visitor<'_, '_, '_> {
         else {
             return None;
         };
-        handler.indexes().iter().copied().find(|&i| crate::suggest::handler_arg(&it.arguments, i).is_some_and(|e| self.names.hands_fn(e)))
+        // A name an earlier argument assigns what is no function is none there (`(cb = null, 'x'), cb`), as the walk reads it.
+        let rebound = |i: usize, e: &Expression<'_>| {
+            matches!(e.without_parentheses(), Expression::Identifier(id)
+                if crate::suggest::rebound_before(ws, self.names.file, &it.arguments, i, &id.name))
+        };
+        handler
+            .indexes()
+            .iter()
+            .copied()
+            .find(|&i| crate::suggest::handler_arg(&it.arguments, i).is_some_and(|e| self.names.hands_fn(e) && !rebound(i, e)))
     }
 
     fn inside(&self, at: u32) -> Option<String> {

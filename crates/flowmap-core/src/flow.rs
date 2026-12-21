@@ -624,6 +624,9 @@ struct Run<'w, 'a> {
     /// cut falls elsewhere in the cycle and the boxes run in another order, so a key there may find
     /// another function (Rule 6.16).
     cycled: HashSet<String>,
+    /// Boxes above the entry when a call met the depth cut-off (`MAX_DEPTH`): walked as an entry,
+    /// a deeper call runs and may hand a function with a key there first (Rule 6.16).
+    depth_cut: HashSet<String>,
     /// Per file, the names of the functions its DOM event and entry-point props hand
     /// (`onClick={save}`), read from the whole file once it is needed (`jsx_handler_named`).
     jsx_handlers: HashMap<usize, HashSet<String>>,
@@ -987,6 +990,7 @@ fn setup<'w, 'a>(
         supplied: Vec::new(),
         decided: HashSet::new(),
         cycled: HashSet::new(),
+        depth_cut: HashSet::new(),
         jsx_handlers: HashMap::new(),
         decisions: 0,
         pruned: BTreeSet::new(),
@@ -3000,8 +3004,10 @@ impl<'a> Run<'_, 'a> {
                         // A site already collected (a component rendered again) makes no new closure;
                         // another event on the same line is another handler. An inline function a site
                         // entry already collected as it was made (`closure`, by its bare site) is not.
-                        // A named site is one handler however many elements hand it (`App.tsx:save`).
-                        let collected = format!("{} {name}", named.as_deref().unwrap_or(&site));
+                        // A named site is one handler however many elements hand it (`App.tsx:save`). Without
+                        // one, a named handler is told apart on its line by its name (`onClick={save}`, `onClick={remove}`).
+                        let key = named.clone().unwrap_or_else(|| by_name.as_ref().map_or_else(|| site.clone(), |n| format!("{site} {n}")));
+                        let collected = format!("{key} {name}");
                         if wanted && !self.handler_sites.contains(&collected) && !self.handler_sites.contains(&site) {
                             let closure = match &v {
                                 Val::Closure(c) => Some(*c),
@@ -3221,10 +3227,12 @@ impl<'a> Run<'_, 'a> {
         handler([read, typed].into_iter().flatten().min_by_key(at)?)
     }
 
-    /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
+    /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`), unless an earlier
+    /// argument assigns that name what is no function (`(cb = null, 'x'), cb`), as discovery reads it.
     fn hands_fn(&self, frame: &Frame, args: &[Argument<'_>], i: usize) -> bool {
+        let rebound = |e: &Expression<'_>| matches!(e.without_parentheses(), Expression::Identifier(id) if crate::suggest::rebound_before(self.ws, frame.file, args, i, &id.name));
         crate::suggest::handler_arg(args, i)
-            .is_some_and(|e| crate::suggest::function_start(e).is_some() || self.peek_fn(frame, e).is_some())
+            .is_some_and(|e| crate::suggest::function_start(e).is_some() || (self.peek_fn(frame, e).is_some() && !rebound(e)))
     }
 
     /// A DOM event prop (Rule 6.1), or a prop a catalog entry point names (`props = "action"`,
@@ -3534,6 +3542,7 @@ impl<'a> Run<'_, 'a> {
                     if self.start_keys.get(k) == Some(&Some(place(*i)))
                         && !self.decided.contains(&self.closures.at(*i).box_id)
                         && !self.cycled.contains(&self.closures.at(*i).box_id)
+                        && !self.depth_cut.contains(&self.closures.at(*i).box_id)
                         && !self.jsx_handler_named(frame.file, k))
         });
         let mut out = Vec::new();
@@ -4921,6 +4930,7 @@ impl<'a> Run<'_, 'a> {
         }
         if !inline && self.stack.len() >= MAX_DEPTH {
             self.limited = true;
+            self.depth_cut.extend(self.stack.iter().skip(1).cloned());
             return Val::Unknown;
         }
         // A call like an earlier one reuses its walk (Rule 5.1).
