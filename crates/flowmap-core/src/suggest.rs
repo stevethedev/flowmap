@@ -938,7 +938,6 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
     struct Returns {
         found: bool,
         entered: bool,
-        held: BTreeSet<String>,
         bindings: BTreeMap<String, usize>,
         returned: Vec<String>,
     }
@@ -961,7 +960,7 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
             }
         }
     }
-    let held = body
+    let held: BTreeSet<&str> = body
         .statements
         .iter()
         .filter_map(|st| match st {
@@ -970,13 +969,13 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
         })
         .flatten()
         .filter_map(|d| match (&d.id, d.init.as_ref().map(Expression::without_parentheses)) {
-            (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(o))) if has_repeat(o) => Some(id.name.to_string()),
+            (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(o))) if has_repeat(o) => Some(id.name.as_str()),
             _ => None,
         })
         .collect();
-    let mut r = Returns { found: false, entered: false, held, bindings: BTreeMap::new(), returned: Vec::new() };
+    let mut r = Returns { found: false, entered: false, bindings: BTreeMap::new(), returned: Vec::new() };
     r.visit_function_body(body);
-    r.found || r.returned.iter().any(|n| r.held.contains(n) && r.bindings.get(n) == Some(&1))
+    r.found || r.returned.iter().any(|n| held.contains(n.as_str()) && r.bindings.get(n) == Some(&1))
 }
 
 /// The names a function calls by name, `later()`, by the named function made in it that makes
