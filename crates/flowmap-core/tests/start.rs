@@ -984,6 +984,45 @@ fn a_key_above_a_depth_cut_starts_at_its_line() {
     drop(std::fs::remove_dir_all(dir));
 }
 
+/// A function inside the handed one is made only once that one runs, so it never comes first on
+/// the line: above a recursion cut, `(b) => …` holding `(x) => x` still starts at its line, and
+/// that site runs `save` (Rule 6.16).
+#[test]
+fn a_function_inside_one_above_a_cut_does_not_take_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-cut-nested-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register();\n",
+        "  queue.later((a: string) => erase(a));\n",
+        "}\n",
+        "export function register(): void {\n",
+        "  main();\n",
+        "  queue.later((b: string) => save([b].map((x) => x)[0]));\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> = model
+        .unknown_calls()
+        .iter()
+        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+        .filter(|(_, entry, _)| entry == "worker.ts#register")
+        .collect();
+    assert_eq!(starts, [(0, "worker.ts#register".to_owned(), Some("worker.ts:9".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// A box above a cut offers its function's line only when no other function starts there: with
 /// `main` and `register` on one line, the walk from `main` makes `register`'s `b` first, but walked
 /// as the entry `register` the cut falls at `register`, `main` runs and its `a` is made first on
