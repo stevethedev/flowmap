@@ -15,8 +15,8 @@ use crate::updates::{self, UpdateOffer, UpdateProgress, UpdateSettings};
 use crate::upkeep::{self, NOT_OFFERED, Repoint};
 use crate::{
     Across, Analysis, Analyzed, App, CodeTarget, Earlier, EditorChoice, Job, Opened, Opening, Ranked, Renamed, Res, SUPERSEDED, Shown,
-    Started, Step, SuggestedUseCase, editor, forget_derived, fresh, job, lock, millis, open_watching, places, project, run_job, settled,
-    step, store_compiler, tsc, watch, write_atomic,
+    Started, Step, SuggestedUseCase, editor, forget_derived, forget_named, fresh, job, lock, millis, open_watching, places, project,
+    run_job, settled, step, store_compiler, tsc, watch, write_atomic,
 };
 use flowmap_core::catalog::Teach;
 use flowmap_core::check::Health;
@@ -220,7 +220,7 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
         names
     };
     a.model.rename(&names);
-    forget_derived(&state);
+    forget_named(&state);
     let set: BTreeSet<String> = open.into_iter().filter(|o| a.tree.nodes.contains_key(o)).collect();
     let label = a.model.label_of(&key);
     let view = view::view(&a.model, &a.tree, &set);

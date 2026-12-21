@@ -619,15 +619,18 @@ impl<'w, 'a> Schedules<'w, 'a> {
     }
 
     /// Whether the walk reads `it` as a sink call: a method some sink names, on a client it fits,
-    /// or on a value the function was handed or binds when a `module = "*"` sink names the method.
+    /// or on a value the function was handed or binds when a `module = "*"` sink names the method
+    /// (also a client no sink fits, as the walk falls back to that one).
     fn is_sink_call(&self, it: &CallExpression<'_>) -> bool {
         let Expression::StaticMemberExpression(m) = &it.callee else {
             return false;
         };
         let method = m.property.name.as_str();
         let of_method = || self.sinks.iter().filter(|s| names(s.method, method));
-        if let Some(c) = self.client_of(&m.object) {
-            return of_method().any(|s| self.client_fits(&c, s));
+        if let Some(c) = self.client_of(&m.object)
+            && of_method().any(|s| self.client_fits(&c, s))
+        {
+            return true;
         }
         let mut root = &m.object;
         while let Expression::StaticMemberExpression(inner) = root {
@@ -927,17 +930,27 @@ fn returns_repeat(def: &FnDef<'_>) -> bool {
     }
 }
 
-/// Whether a function body returns an object with a `repeat` key of its own; functions made in
-/// it return their own.
+/// Whether a function body returns an object with a `repeat` key of its own, whole or through a
+/// `const` of the body's own statements that holds one and no other binding shadows (`const opts =
+/// { repeat }; return opts`); functions made in it return their own.
 fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
     struct Returns {
         found: bool,
         entered: bool,
+        held: BTreeSet<String>,
+        bindings: BTreeMap<String, usize>,
+        returned: Vec<String>,
     }
     impl<'a> Visit<'a> for Returns {
         fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
-            self.found |=
-                matches!(it.argument.as_ref().map(Expression::without_parentheses), Some(Expression::ObjectExpression(o)) if has_repeat(o));
+            match it.argument.as_ref().map(Expression::without_parentheses) {
+                Some(Expression::ObjectExpression(o)) => self.found |= has_repeat(o),
+                Some(Expression::Identifier(id)) => self.returned.push(id.name.to_string()),
+                _ => {}
+            }
+        }
+        fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+            *self.bindings.entry(it.name.to_string()).or_default() += 1;
         }
         // Only the body asked about: a function made in it returns its own.
         fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
@@ -947,9 +960,22 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
             }
         }
     }
-    let mut r = Returns { found: false, entered: false };
+    let held = body
+        .statements
+        .iter()
+        .filter_map(|st| match st {
+            Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Const => Some(&d.declarations),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|d| match (&d.id, d.init.as_ref().map(Expression::without_parentheses)) {
+            (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(o))) if has_repeat(o) => Some(id.name.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut r = Returns { found: false, entered: false, held, bindings: BTreeMap::new(), returned: Vec::new() };
     r.visit_function_body(body);
-    r.found
+    r.found || r.returned.iter().any(|n| r.held.contains(n) && r.bindings.get(n) == Some(&1))
 }
 
 /// The names a function calls by name, `later()`, by the named function made in it that makes
@@ -1021,6 +1047,11 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
         self.visit_setup_jsx(it);
     }
 
+    // A class made in the function is not indexed: the walk never runs its methods.
+    fn visit_class_body(&mut self, it: &ClassBody<'a>) {
+        self.deferring(|v| walk::walk_class_body(v, it));
+    }
+
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let named = match it {
             Statement::FunctionDeclaration(func) => func.id.as_ref().map(|id| id.name.to_string()),
@@ -1072,6 +1103,16 @@ impl Setup<'_> for Callees<'_, '_, '_> {
 }
 
 impl<'a> Visit<'a> for Schedules<'_, 'a> {
+    // A class made in a function is not indexed: the walk never runs its methods. A top-level
+    // class's methods are entries of their own.
+    fn visit_class_body(&mut self, it: &ClassBody<'a>) {
+        if self.depth > 0 {
+            self.deferring(|v| walk::walk_class_body(v, it));
+        } else {
+            walk::walk_class_body(self, it);
+        }
+    }
+
     // An add in what the setup only makes (returns, an arrow's body, a loose object's property) is no schedule.
     fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
         self.made_there(it.argument.as_ref(), |v| walk::walk_return_statement(v, it));
@@ -1254,13 +1295,16 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             let client = self.client_of(&m.object);
             let method = m.property.name.as_str();
             let fits = |c: &Client, s: &ScheduleSink<'_>| names(s.method, method) && self.client_fits(c, s);
-            // The first sink fitting a client of a known type decides. A client a call made fits
-            // every sink of the method, and the walk finds one by a type the lookup does not know:
-            // the first that schedules the add, else one named by the method alone (`on_handed`).
+            // The first sink fitting a client of a known type decides; with none fitting, one named
+            // by the method alone does (`on_handed`), as the walk falls back to it. A client a call
+            // made fits every sink of the method, and the walk finds one by a type the lookup does
+            // not know: the first that schedules the add, else one named by the method alone.
             let queue = match &client {
-                Some(c) if c.made_by.is_some() || c.class.is_some() => {
-                    self.sinks.iter().find(|s| fits(c, s)).and_then(|s| self.scheduled(s, it, c.queue.as_ref()))
-                }
+                Some(c) if c.made_by.is_some() || c.class.is_some() => self
+                    .sinks
+                    .iter()
+                    .find(|s| fits(c, s))
+                    .map_or_else(|| self.on_handed(&m.object, it, method), |s| self.scheduled(s, it, c.queue.as_ref())),
                 Some(c) => self
                     .sinks
                     .iter()
@@ -3465,6 +3509,23 @@ mod tests {
         assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
     }
 
+    /// A client made by an outside class no sink names still takes a `module = "*"` sink of the
+    /// method, as the walk does when no class or interface sink fits (`flow::Run::sink`, Rule 6.14).
+    #[test]
+    fn a_wildcard_sink_names_the_queue_of_a_client_no_class_sink_fits() {
+        let catalog = "[[sink]]\nmodule = \"*\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        let main = "import { Client } from \"acme\";\nexport function main() {\n  const q = new Client(\"all\");\n  \
+                    q.add(\"digest\", {}, { repeat: 1 });\n}\n";
+        let files = [("main.ts", main)];
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
+        // A function handed to that add is not run, as the walk reads it as a sink call.
+        let handed = "import { Client } from \"acme\";\nexport function main() {\n  const q = new Client(\"all\");\n  \
+                      q.add(\"once\", () => {\n    q.add(\"digest\", {}, { repeat: 1 });\n  });\n}\n";
+        assert!(schedules(&[("main.ts", handed)], catalog).is_empty(), "{handed}");
+    }
+
     /// A class implementing an alias of the catalog's interface implements the interface: the alias
     /// is followed to what it names (`type Client = QueueClient`), and an alias cycle names nothing.
     #[test]
@@ -3787,6 +3848,63 @@ mod tests {
              const later = (options: () => object) => q.add(\"x\", {}, options());\n  later(() => ({}));",
         );
         assert!(schedules(&[("main.ts", &hidden)], "").is_empty(), "{hidden}");
+    }
+
+    /// Options a helper returns through a `const` of its own body repeat as an object it returns
+    /// does: `const opts = { repeat }; return opts`. A `let` it may assign again, or a `const` of
+    /// a function made in it, is not followed.
+    #[test]
+    fn options_a_helper_returns_through_its_own_const_repeat() {
+        let main = |body: &str| {
+            format!("import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n")
+        };
+        let returned = "function options() {\n  const opts = { repeat: { every: 1000 } };\n  return opts;\n}\n";
+        let top = format!("{returned}{}", main("  q.add(\"tick\", {}, options());"));
+        let local = main(&format!("  {}\n  q.add(\"tick\", {{}}, options());", returned.replace('\n', "\n  ").trim_end()));
+        for text in [&top, &local] {
+            let files = [("main.ts", text.as_str())];
+            assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+        for helper in [
+            "function options() {\n  let opts = { repeat: { every: 1000 } };\n  opts = {};\n  return opts;\n}\n",
+            "function options() {\n  const make = () => {\n    const opts = { repeat: { every: 1000 } };\n    return opts;\n  };\n  \
+             return opts;\n}\n",
+        ] {
+            let text = format!("{helper}{}", main("  q.add(\"tick\", {}, options());"));
+            assert!(schedules(&[("main.ts", &text)], "").is_empty(), "{text}");
+        }
+    }
+
+    /// A class made inside a function is not indexed, so the walk never runs its methods: an add in
+    /// one, or in a function only such a method calls, is no schedule, and the check finds no site.
+    /// A top-level class's method is an entry of its own and still schedules.
+    #[test]
+    fn an_add_in_a_nested_class_is_no_schedule() {
+        let main = |body: &str| {
+            format!("import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n")
+        };
+        let add = "q.add(\"t\", {}, { repeat: 1 })";
+        for body in [
+            format!("  class C {{\n    run() {{\n      {add};\n    }}\n  }}\n  new C().run();"),
+            format!(
+                "  function helper() {{\n    {add};\n  }}\n  class C {{\n    run() {{\n      helper();\n    }}\n  }}\n  new C().run();"
+            ),
+        ] {
+            let text = main(&body);
+            let files = [("main.ts", text.as_str())];
+            assert!(schedules(&files, "").is_empty(), "{text}");
+            let (problem, _) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert!(problem.is_some(), "{text}");
+        }
+        let top = format!(
+            "import {{ Queue }} from \"bullmq\";\nexport class Jobs {{\n  run() {{\n    const q = new Queue(\"mail\");\n    {add};\n  }}\n}}\n"
+        );
+        let files = [("main.ts", top.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{top}");
+        let (problem, to) = schedule_runs(&files, "", "main.ts#Jobs.run", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{top}");
     }
 
     /// A handler an entry point registers on a typed receiver (`jobs: Jobs`, `this.jobs` of a

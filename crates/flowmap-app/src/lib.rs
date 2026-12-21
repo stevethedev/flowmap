@@ -739,13 +739,18 @@ const GAVE_UP: &str = "the project kept changing while this use case opened; ope
 /// The error of a run a newer one replaced; the webview drops it without a word (`isSuperseded`).
 const SUPERSEDED: &str = "superseded by a newer analysis";
 
-/// Forgets what was made from the settings in use: the caches across use cases (`forget_caches`),
-/// the use case at an earlier commit (reused by commit and use case alone) and the upkeep checks
-/// (a check under way is not kept: the webview checks again).
+/// Forgets what was made from the settings in use: what names label (`forget_named`) and the upkeep
+/// checks (a check under way is not kept: the webview checks again).
 fn forget_derived(state: &App) {
+    forget_named(state);
+    lock(&state.health).clear();
+}
+
+/// Forgets what names label: the caches across use cases (`forget_caches`) and the use case at an
+/// earlier commit (reused by commit and use case alone). The upkeep checks read entries, not names.
+fn forget_named(state: &App) {
     state.forget_caches();
     *lock(&state.earlier) = None;
-    lock(&state.health).clear();
 }
 
 /// Reads the project's settings again after a `.flowmap/*.toml` file changed. True when
@@ -1290,6 +1295,34 @@ mod settings_tests {
         assert!(lock(&state.earlier).is_none());
         assert!(lock(&state.health).of(Some("/p"), "c").is_none());
         assert!(!lock(&state.health).finish(under_way, "/p", Some("/p"), Vec::new()));
+    }
+
+    #[test]
+    fn a_new_name_forgets_the_caches_but_keeps_the_upkeep_checks() {
+        let state = App::default();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
+        assert!(lock(&state.across).put(0, Arc::new(Across { facts: Vec::new(), complete: true, cases: Vec::new() })));
+        *lock(&state.earlier) =
+            Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1, src, like: None }, now: None });
+        let health = flowmap_core::check::Health {
+            id: "c".into(),
+            entry: "app.ts#onSubmit".into(),
+            site: None,
+            problem: Some("app.ts is not in the folder".into()),
+            candidates: Vec::new(),
+            key_site: None,
+        };
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health]));
+        forget_named(&state);
+        assert_eq!(lock(&state.system).get().map(drop), Err(1));
+        assert_eq!(lock(&state.across).get().map(drop), Err(1));
+        assert!(lock(&state.earlier).is_none());
+        assert!(lock(&state.health).of(Some("/p"), "c").is_some());
     }
 
     #[test]
