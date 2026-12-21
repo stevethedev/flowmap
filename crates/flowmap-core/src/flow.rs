@@ -2605,8 +2605,10 @@ impl<'a> Run<'_, 'a> {
                         // A site already collected (a component rendered again) makes no new closure;
                         // another event on the same line is another handler. An inline function a site
                         // entry already collected as it was made (`closure`, by its bare site) is not.
-                        // A named site is one handler however many elements hand it (`App.tsx:save`).
-                        let collected = format!("{} {name}", named.as_deref().unwrap_or(&site));
+                        // A named site is one handler however many elements hand it (`App.tsx:save`). Without
+                        // one, a named handler is told apart on its line by its name (`onClick={save}`, `onClick={remove}`).
+                        let key = named.clone().unwrap_or_else(|| by_name.as_ref().map_or_else(|| site.clone(), |n| format!("{site} {n}")));
+                        let collected = format!("{key} {name}");
                         if wanted && !self.handler_sites.contains(&collected) && !self.handler_sites.contains(&site) {
                             let closure = match &v {
                                 Val::Closure(c) => Some(*c),
@@ -2851,10 +2853,13 @@ impl<'a> Run<'_, 'a> {
         handler([read, typed].into_iter().flatten().min_by_key(at)?)
     }
 
-    /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`).
+    /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`), unless an earlier
+    /// argument assigns that name what is no function (`(cb = null, 'x'), cb`), as discovery reads it.
     fn hands_fn(&self, frame: &Frame, args: &[Argument<'_>], i: usize) -> bool {
+        let imports = &self.ws.files.at(frame.file).imports;
+        let rebound = |e: &Expression<'_>| matches!(e.without_parentheses(), Expression::Identifier(id) if crate::suggest::rebound_before(imports, args, i, &id.name));
         crate::suggest::handler_arg(args, i)
-            .is_some_and(|e| crate::suggest::function_start(e).is_some() || self.peek_fn(frame, e).is_some())
+            .is_some_and(|e| crate::suggest::function_start(e).is_some() || (self.peek_fn(frame, e).is_some() && !rebound(e)))
     }
 
     /// A DOM event prop (Rule 6.1), or a prop a catalog entry point names (`props = "action"`,

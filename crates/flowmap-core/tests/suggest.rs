@@ -101,6 +101,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "row-held-reset-save-click | RowHeldReset save Click | components/Row.tsx#RowHeldReset | User | Click | components/Row.tsx:save",
             // A block's function under a parameter's name, not a nested function's parameter inside the block (RowBlockShadowsParam).
             "row-block-shadows-param-save-click | RowBlockShadowsParam save Click | components/Row.tsx#RowBlockShadowsParam | User | Click | components/Row.tsx:save",
+            // A local a plain `=` assigns a function after it is declared (RowLetAssigned).
+            "row-let-assigned-save-click | RowLetAssigned save Click | components/Row.tsx#RowLetAssigned | User | Click | components/Row.tsx:save",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
@@ -147,6 +149,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // the walk collects first. Not a class's method by its bare name (startMethod), nor a local, or a block's,
             // assigned what is no function (startReassigned, startBlockReassigned).
             "register-job-called-same | registerJob called-same | jobs/factory.ts#startCalledSameKey | Queue | - | jobs/factory.ts:called-same",
+            // A local a plain `=` assigns a function after it is declared (startAssigned).
+            "register-job-assigned | registerJob assigned | jobs/factory.ts#startAssigned | Queue | - | jobs/factory.ts:assigned",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -164,6 +168,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "nightly-compact | nightly compact | jobs/nightly.ts#startNightly | Queue | - | jobs/nightly.ts:compact",
             // A private field's written type (`this.#jobs: Jobs`).
             "register-after-private | registerAfter private | jobs/private-field.ts#PrivateWorker.start | Queue | - | jobs/private-field.ts:private",
+            // A listed argument an earlier one assigns what is no function is not the job (`handler = [1, 2]`).
+            "schedule-job | scheduleJob | jobs/rebound-arg.ts#startRebound | Scheduler | - | jobs/rebound-arg.ts:15",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
             // A nested function's parameter or local hides the import only inside it (and startNestedLocal's `go`).
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
@@ -171,6 +177,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-0-7 | schedule 0 7 * * * | jobs/shadowed.ts#startBlock | Scheduler | - | jobs/shadowed.ts:42",
             // Names in types are not locals: they hide nothing.
             "schedule-0-3 | schedule 0 3 * * * | jobs/shadowed.ts#startTypedName | Scheduler | - | jobs/shadowed.ts:69",
+            // A block's function under a parameter's name (startBlockOverParam).
+            "register-job-block-over-param | registerJob block-over-param | jobs/shadowed.ts#startBlockOverParam | Queue | - | jobs/shadowed.ts:block-over-param",
             // A parameter's written type names the module (`jobs: Jobs`).
             "register-after-typed-param | registerAfter typed-param | jobs/typed-param.ts#startTyped | Queue | - | jobs/typed-param.ts:typed-param",
             // Not found: a parameter named as an import (jobs/shadowed.ts), a spread before the
@@ -199,6 +207,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         "row-top-let-top-let-save-click",
         // Nor a nested function's parameter inside a block that binds the name (`RowBlockShadowsParam`'s `map` callback).
         "row-block-shadows-param-save-blur",
+        // Nor a nested callback's parameter inside a block that binds the name (`startBlockOverParam`'s `forEach` callback).
+        "register-job-block-over-param-nested",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
@@ -306,6 +316,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         ("row-reset-later-save-click", "/reset-save"),
         ("row-held-reset-save-click", "/held-reset-save"),
         ("row-block-shadows-param-save-click", "/block-shadow-save"),
+        ("row-let-assigned-save-click", "/let-assigned-save"),
+        ("register-job-assigned", "/assigned"),
+        ("register-job-block-over-param", "/block-over-param"),
+        ("schedule-job", "/rebound-job"),
     ] {
         assert!(traces[id].contains(path), "{id}: {}", traces[id]);
     }
@@ -532,4 +546,17 @@ fn two_inline_dom_handlers_on_one_line_are_each_given_their_own_event() {
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(trace.contains("actor:User -> App.tsx#App : {Click}") && trace.contains("actor:User -> App.tsx#App : {Blur}"), "{trace}");
+}
+
+#[test]
+fn two_named_dom_handlers_on_one_line_each_run_without_a_site() {
+    // One line, one prop, two named handlers: run without a site, each is the User's, not only the first.
+    let root = PathBuf::from("/project/src");
+    let text = "function save() {\n  return fetch('/save')\n}\n\nfunction remove() {\n  return fetch('/remove')\n}\n\n\
+                export function App() {\n  return <div><button onClick={save} /><button onClick={remove} /></div>\n}\n";
+    let sources = flowmap_core::Sources::from_files(&root, vec![("App.tsx".into(), text.into())]);
+    let entry = flowmap_core::Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let trace = m.trace_at(Level::Function).to_string();
+    assert!(trace.contains("actor:User -> App.tsx#save : {Click}") && trace.contains("actor:User -> App.tsx#remove : {Click}"), "{trace}");
 }

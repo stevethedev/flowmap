@@ -425,6 +425,17 @@ fn made_in(f: &workspace::File<'_>, hidden: &BTreeSet<String>, def: &FnDef<'_>) 
     (made.names.difference(&made.rebound).cloned().collect(), made.rebound)
 }
 
+/// Whether an argument before argument `i` of a call assigns `name` what is no function (`(cb = null, 'x'), cb`), read
+/// as `Made` reads a body, not inside a nested function: the walk then reads no function there either, as discovery does.
+pub(crate) fn rebound_before(imports: &HashMap<String, workspace::Import>, args: &[Argument<'_>], i: usize, name: &str) -> bool {
+    let none = BTreeSet::new();
+    let mut made = Made { names: BTreeSet::new(), rebound: BTreeSet::new(), imports, hidden: &none };
+    for e in args.iter().take(i).filter_map(Argument::as_expression) {
+        made.visit_expression(e);
+    }
+    made.rebound.contains(name)
+}
+
 /// The dotted paths of the functions object literals hold that one registering function's own body
 /// binds to a name (`const handlers = { save: () => … }` holds `handlers.save`), not a nested function's.
 /// None under a name the body also binds to other data, in any block (`{ const handlers = props.actions }`).
@@ -763,9 +774,15 @@ impl<'a> Visit<'a> for Made<'_> {
         walk::walk_statement(self, it);
     }
 
-    // An assignment of a function keeps the name one (`save = useCallback(…)`); any other binds it to data.
+    // An assignment of a function keeps the name one (`save = useCallback(…)`), and a plain `=` makes it one
+    // (`let job; job = () => …`); any other binds it to data.
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         if self.makes_fn(&it.right) {
+            if it.operator == oxc_ast::ast::AssignmentOperator::Assign
+                && let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+            {
+                self.names.insert(id.name.to_string());
+            }
             self.visit_expression(&it.right);
         } else {
             walk::walk_assignment_expression(self, it);
@@ -1147,7 +1164,8 @@ impl<'a> Entries<'_, 'a> {
         let own = |name: &str| -> Option<String> {
             (self.file.fns.contains_key(name) && self.made.contains(name)).then(|| format!("{}#{name}", self.file.rel))
         };
-        let hidden = |name: &str| self.shadowed.iter().any(|s| s == name);
+        // A parameter's name, unless a block nearer than it binds the name (`{ const job = … }`).
+        let hidden = |name: &str| self.read_from_param(name);
         // The first listed argument that is a function: made there (`inline`), the file's
         // function by a name the registering function does not bind (`named_fn`), or for a
         // keyed site one it makes (`const run = async () => …`) unless a local that is no
