@@ -1531,7 +1531,9 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         let was = std::mem::replace(&mut self.holder, name.filter(|_| object));
         // A hook's function bound and called (`const install = useCallback(…); install()`) runs where it is called.
         let hook = match it.init.as_ref().map(Expression::without_parentheses) {
-            Some(Expression::CallExpression(c)) if called.is_some() && self.react_hook(&c.callee).is_some() => Some(c.span.start),
+            Some(Expression::CallExpression(c)) if called.is_some() && self.react_hook(&c.callee).is_some_and(|h| h == "useCallback") => {
+                Some(c.span.start)
+            }
             _ => None,
         };
         let was_hook = self.hook_run;
