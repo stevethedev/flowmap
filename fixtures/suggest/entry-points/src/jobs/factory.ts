@@ -253,3 +253,33 @@ export function startBlockAssigned(ready: boolean): void {
     registerJob('block-assigned', job)
   }
 }
+
+// One a plain `=` assigns and the function hands a registration runs later, as that registration's use case:
+// a route it registers is not this function's (`GET /assigned-later`).
+export function startAssignedLater(app: { get(path: string, run: () => unknown): void }): void {
+  let later
+  later = () => app.get('/assigned-later', async () => fetch('/assigned-later'))
+  registerJob('assigned-later', later)
+}
+
+// Nor one under a name the function defines twice: the walk runs the definition the name holds when it is
+// called, which a lookup does not follow, so neither is offered (`replaced-run`).
+export function startReplaced(): void {
+  let run = () => {
+    cron.schedule('replaced-run', async () => {
+      await fetch('/replaced-run')
+    })
+  }
+  run = () => {}
+  run()
+}
+
+// One kept by `useCallback` that the function calls runs there (`called-callback`).
+export function startCallbackCalled(): void {
+  const install = useCallback(() => {
+    cron.schedule('called-callback', async () => {
+      await fetch('/called-callback')
+    })
+  }, [])
+  install()
+}

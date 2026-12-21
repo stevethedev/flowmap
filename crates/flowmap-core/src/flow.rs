@@ -4428,16 +4428,18 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Whether `c` could hand a function: some argument is not a literal, nor a name or field
-    /// that holds no function.
+    /// that holds no function. A spread may always hand one (`...middlewares`).
     fn may_hand_fn(&self, frame: &Frame, c: &CallExpression<'_>) -> bool {
-        c.arguments.iter().filter_map(|a| a.as_expression()).any(|e| match e.without_parentheses() {
-            Expression::StringLiteral(_)
-            | Expression::NumericLiteral(_)
-            | Expression::BooleanLiteral(_)
-            | Expression::NullLiteral(_)
-            | Expression::TemplateLiteral(_) => false,
-            n @ (Expression::Identifier(_) | Expression::StaticMemberExpression(_)) => self.peek_fn(frame, n).is_some(),
-            _ => true,
+        c.arguments.iter().any(|a| {
+            a.as_expression().is_none_or(|e| match e.without_parentheses() {
+                Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+                | Expression::TemplateLiteral(_) => false,
+                n @ (Expression::Identifier(_) | Expression::StaticMemberExpression(_)) => self.peek_fn(frame, n).is_some(),
+                _ => true,
+            })
         })
     }
 
