@@ -3006,7 +3006,11 @@ impl<'a> Run<'_, 'a> {
                         // entry already collected as it was made (`closure`, by its bare site) is not.
                         // A named site is one handler however many elements hand it (`App.tsx:save`). Without
                         // one, a named handler is told apart on its line by its name (`onClick={save}`, `onClick={remove}`).
-                        let key = named.clone().unwrap_or_else(|| by_name.as_ref().map_or_else(|| site.clone(), |n| format!("{site} {n}")));
+                        let key = match (&named, &by_name) {
+                            (Some(n), _) => n.clone(),
+                            (None, Some(n)) => format!("{site} {n}"),
+                            (None, None) => site.clone(),
+                        };
                         let collected = format!("{key} {name}");
                         if wanted && !self.handler_sites.contains(&collected) && !self.handler_sites.contains(&site) {
                             let closure = match &v {
@@ -4930,7 +4934,9 @@ impl<'a> Run<'_, 'a> {
         }
         if !inline && self.stack.len() >= MAX_DEPTH {
             self.limited = true;
-            self.depth_cut.extend(self.stack.iter().skip(1).cloned());
+            // Most cut-offs repeat a stack already cut: only boxes not yet held are copied.
+            let new: Vec<_> = self.stack.iter().skip(1).filter(|b| !self.depth_cut.contains(*b)).cloned().collect();
+            self.depth_cut.extend(new);
             return Val::Unknown;
         }
         // A call like an earlier one reuses its walk (Rule 5.1).
