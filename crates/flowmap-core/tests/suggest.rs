@@ -206,6 +206,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         "register-job-block-over-param-nested",
         // Nor what a function an assignment makes registers when nothing calls it (`makeAssignedStarter`).
         "schedule-assigned-made",
+        // Nor what one an object's member or a `||=` is assigned registers, though the function calls it.
+        "schedule-member-assigned",
+        "schedule-or-assigned",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
