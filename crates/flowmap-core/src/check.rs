@@ -92,6 +92,9 @@ struct Places {
     /// Names and members a JSX attribute is given (`onClick={exportDrawing}`), each with the
     /// indexed function the attribute is in (empty at the top level) and its event (`Click`).
     jsx: BTreeSet<(String, String, String)>,
+    /// The JSX attributes given a name or member read from a parameter (`onClick={onSave}`, `actions.remove`), as
+    /// `jsx` holds them: a rendered component's props may hold a function its renderer hands it.
+    jsx_props: BTreeSet<(String, String, String)>,
     /// By line: the JSX attributes there handed a function, each with the indexed function it is
     /// in, its event, and the name it is given by (none for one made inline). The walk finds a
     /// line site with an event by its attribute's line (`flow::site_match`).
@@ -410,7 +413,8 @@ impl Visitor<'_, '_, '_> {
         // A name bound from a workspace call is read from what the callee returns, as discovery reads it.
         let names = self.scopes.last().map(|(s, _)| {
             let hidden = |n: &str| param(n) || s.local(n);
-            block.names(&|e| s.makes_fn(imports, &param, e), &|v| crate::suggest::bound_from_call(ws, file, &hidden, v))
+            let made = |e: &Expression<'_>| s.makes_fn(imports, &param, e) || s.names_fn(ws, file, &|n| self.read_from_param(n), e);
+            block.names(&made, &|v| crate::suggest::bound_from_call(ws, file, &hidden, v))
         });
         let was = names.and_then(|names| self.scopes.last_mut().map(|(s, _)| s.enter(names, depth)));
         read(self);
@@ -666,7 +670,10 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             let handed = match c.expression.as_expression().map(Expression::without_parentheses) {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop,
                 // unless a block's binding nearer the prop hides the parameter in turn (`read_from_param`).
-                Some(Expression::Identifier(id)) if self.read_from_param(id.name.as_str()) => None,
+                Some(Expression::Identifier(id)) if self.read_from_param(id.name.as_str()) => {
+                    self.out.jsx_props.insert((inside.clone(), id.name.to_string(), event.clone()));
+                    None
+                }
                 // A name the component binds to data (`const save = props.onSave`) is that data.
                 Some(Expression::Identifier(id)) if self.scopes.last().is_some_and(|(s, _)| s.local_data(id.name.as_str())) => None,
                 Some(Expression::Identifier(id)) => {
@@ -677,7 +684,10 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 }
                 // `handlers.remove` is named `remove`, as the walk names it; read from a parameter
                 // (`actions.remove` of a prop), it is the renderer's, as discovery reads it.
-                Some(Expression::StaticMemberExpression(m)) if self.root_shadowed(&m.object) => None,
+                Some(Expression::StaticMemberExpression(m)) if self.root_shadowed(&m.object) => {
+                    self.out.jsx_props.insert((inside.clone(), m.property.name.to_string(), event.clone()));
+                    None
+                }
                 Some(Expression::StaticMemberExpression(m)) => {
                     self.members.insert((line, inside.clone(), event.clone(), m.property.name.to_string()));
                     Some(Some(m.property.name.to_string()))
@@ -817,8 +827,12 @@ impl Lookup<'_, '_> {
         } else {
             p.is_some_and(|p| p.keys.contains_key(at) || p.jsx_in(name, at, None)) || self.ws.files.at(sf).fns.contains_key(at)
         };
-        // A schedule on a client only the walk can name may be any of the file's unnamed ones.
-        let unsettled = event.is_none() && at.ends_with(":schedule") && p.is_some_and(|p| p.unnamed_schedules);
+        // A schedule on a client only the walk can name may be any of the file's unnamed ones; a prop of a
+        // component the entry renders, not the entry's own, may hold any function its renderer hands it.
+        let prop = |event: &str| {
+            p.is_some_and(|p| p.jsx_props.iter().any(|(i, n, ev)| n == at && ev == event && renders(i) && (sf, i.as_str()) != (file, name)))
+        };
+        let unsettled = event.map_or_else(|| at.ends_with(":schedule") && p.is_some_and(|p| p.unnamed_schedules), prop);
         if !found && !unsettled {
             h.problem = Some(format!("nothing in {srel} is handed by {at}"));
             h.candidates = event.map_or_else(|| self.same_key(sf, at), |event| self.same_prop(at, event));
@@ -1458,6 +1472,66 @@ mod tests {
             let h = health_of(&[("Comp.tsx", &comp(body))], "Comp.tsx#Comp", "Comp.tsx:onClick", Some("Click"));
             assert!(h.problem.is_some(), "{body}: {h:?}");
         }
+    }
+
+    /// A rendered component's handler read from its props (`onClick={onSave}`) may hold a function its
+    /// renderer hands it (`<Child onSave={save} />`), which the walk runs and a lookup cannot name: unsettled,
+    /// not broken. The entry's own props are what its actor gives, which the walk finds nothing in (Rule 6.17).
+    #[test]
+    fn a_rendered_components_prop_handler_is_unsettled() {
+        let app = "import { Child } from \"./Child\";\nfunction save() {}\nexport function App() {\n  \
+                   return <Child onSave={save} actions={{ remove: save }} />;\n}\n";
+        let child = "export function Child({ onSave, actions }) {\n  \
+                     return <div><a onClick={onSave} /><b onClick={actions.remove} /></div>;\n}\n";
+        let files = [("App.tsx", app), ("Child.tsx", child)];
+        for site in ["Child.tsx:onSave", "Child.tsx:remove"] {
+            let h = health_of(&files, "App.tsx#App", site, Some("Click"));
+            assert_eq!(h.problem, None, "{site}: {h:?}");
+            let h = health_of(&files, "Child.tsx#Child", site, Some("Click"));
+            assert!(h.problem.is_some(), "{site}: {h:?}");
+        }
+        // Another event's prop is not that site's.
+        let h = health_of(&files, "App.tsx#App", "Child.tsx:onSave", Some("Change"));
+        assert!(h.problem.is_some(), "{h:?}");
+    }
+
+    /// An alias a block makes of a function (`if (ready) { const onClick = save; … }`) is that function, as in the
+    /// body: the file's, the component's, or one the block made before it. An alias of a block's data is data (Rule 6.17).
+    #[test]
+    fn a_dom_event_site_on_an_alias_in_a_block_is_found() {
+        let comp = |body: &str| {
+            format!(
+                "function save() {{}}\nexport function Comp(props) {{\n  const local = () => 1;\n  if (props.ready) {{\n{body}    \
+                 return <button onClick={{onClick}} />;\n  }}\n}}\n"
+            )
+        };
+        for body in ["    const onClick = save;\n", "    const onClick = local;\n", "    const own = () => 2;\n    const onClick = own;\n"]
+        {
+            let h = health_of(&[("Comp.tsx", &comp(body))], "Comp.tsx#Comp", "Comp.tsx:onClick", Some("Click"));
+            assert_eq!(h.problem, None, "{body}: {h:?}");
+        }
+        for body in ["    const save = props.x;\n    const onClick = save;\n", "    const onClick = props;\n"] {
+            let h = health_of(&[("Comp.tsx", &comp(body))], "Comp.tsx#Comp", "Comp.tsx:onClick", Some("Click"));
+            assert!(h.problem.is_some(), "{body}: {h:?}");
+        }
+    }
+
+    /// An alias made after its function's name was rebound to data is that data, as the walk reads
+    /// the name by then; one made before the rebinding is still the function (Rule 6.17).
+    #[test]
+    fn an_alias_of_a_name_rebound_to_data_is_data() {
+        let comp = |body: &str| {
+            format!("function save() {{}}\nexport function Comp(props) {{\n{body}  return <button onClick={{onClick}} />;\n}}\n")
+        };
+        for body in
+            ["  let local = () => 1;\n  local = undefined;\n  const onClick = local;\n", "  save = undefined;\n  const onClick = save;\n"]
+        {
+            let h = health_of(&[("Comp.tsx", &comp(body))], "Comp.tsx#Comp", "Comp.tsx:onClick", Some("Click"));
+            assert!(h.problem.is_some(), "{body}: {h:?}");
+        }
+        let before = "  let local = () => 1;\n  const onClick = local;\n  local = undefined;\n";
+        let h = health_of(&[("Comp.tsx", &comp(before))], "Comp.tsx#Comp", "Comp.tsx:onClick", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
     }
 
     /// React's `useCallback` of a function written in the attribute is that function, made on its

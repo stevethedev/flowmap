@@ -741,7 +741,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
                     Expression::Identifier(id) if !self.is_bound(id.name.as_str()) => self.ws.resolve_class(self.file, id.name.as_str()),
                     _ => None,
                 };
-                let made_by = self.class_of(&n.callee);
+                // The walk types a `new` value by its class only for an outside one (`Run::outside_class`).
+                let made_by = if class.is_none() { self.class_of(&n.callee) } else { None };
                 if made_by.is_none() && class.is_none() {
                     return None;
                 }
@@ -1996,6 +1997,18 @@ impl Scopes {
         is_fn(imports, &|n| param(n) || self.local(n), e)
     }
 
+    /// Whether `e` names a function where the visit is, as the walk reads an alias of one (`const onClick = save`,
+    /// `Made::aliases_fn`): a binding of a block around or of the body made one, else, when no parameter around
+    /// binds the name (`param`), the file or the workspace makes one under it.
+    pub(crate) fn names_fn(&self, ws: &Workspace<'_>, file: usize, param: &dyn Fn(&str) -> bool, e: &Expression<'_>) -> bool {
+        let Expression::Identifier(id) = e.without_parentheses() else { return false };
+        let n = id.name.as_str();
+        if param(n) {
+            return false;
+        }
+        self.local_fn(n).unwrap_or_else(|| ws.resolve(file, n).is_some_and(|(f, name)| ws.files.at(f).fns.contains_key(&name)))
+    }
+
     /// Whether `name` is bound where the visit is: in the body, or in a block around it.
     pub(crate) fn local(&self, name: &str) -> bool {
         self.locals.contains(name) || self.scoped.iter().any(|(n, ..)| n == name)
@@ -2059,11 +2072,11 @@ impl Opens<'_, '_> {
         match self {
             Self::Block(b) => lexical(is_fn, from_call, &b.body),
             Self::For(f) => match &f.init {
-                Some(ForStatementInit::VariableDeclaration(d)) => block_declared(is_fn, from_call, d),
+                Some(ForStatementInit::VariableDeclaration(d)) => block_declared(is_fn, from_call, d, &[]),
                 _ => Vec::new(),
             },
             Self::ForIn(ForInStatement { left, .. }) | Self::ForOf(ForOfStatement { left, .. }) => match left {
-                ForStatementLeft::VariableDeclaration(d) => block_declared(is_fn, from_call, d),
+                ForStatementLeft::VariableDeclaration(d) => block_declared(is_fn, from_call, d, &[]),
                 _ => Vec::new(),
             },
             Self::Catch(c) => {
@@ -2079,38 +2092,49 @@ pub(crate) type FromCall<'f> = dyn Fn(&VariableDeclarator<'_>) -> Option<Vec<(St
 
 /// The names a block's own declarations bind (`let`, `const`, classes, functions).
 fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, from_call: &FromCall<'_>, stmts: &[Statement<'_>]) -> Vec<Scoped> {
-    stmts
-        .iter()
-        .flat_map(|st| match st {
-            Statement::VariableDeclaration(d) => block_declared(is_fn, from_call, d),
+    stmts.iter().fold(Vec::new(), |mut out, st| {
+        let names: Vec<Scoped> = match st {
+            Statement::VariableDeclaration(d) => block_declared(is_fn, from_call, d, &out),
             Statement::ClassDeclaration(c) => c.id.iter().map(|id| (id.name.to_string(), None, Kind::Data)).collect(),
             Statement::FunctionDeclaration(f) => f.id.iter().map(|id| (id.name.to_string(), None, Kind::Fn)).collect(),
             _ => Vec::new(),
-        })
-        .collect()
+        };
+        out.extend(names);
+        out
+    })
 }
 
 /// What a `let` or `const` binds, for the block it is in; nothing for a `var`, the function's. A
-/// name bound from a workspace call is what the callee returns (`from_call`), as in the body.
-fn block_declared(is_fn: &dyn Fn(&Expression<'_>) -> bool, from_call: &FromCall<'_>, d: &VariableDeclaration<'_>) -> Vec<Scoped> {
+/// name bound from a workspace call is what the callee returns (`from_call`), as in the body. An
+/// alias of a name the block bound before it (`earlier`, then this declaration's) is what that name is.
+fn block_declared(
+    is_fn: &dyn Fn(&Expression<'_>) -> bool,
+    from_call: &FromCall<'_>,
+    d: &VariableDeclaration<'_>,
+    earlier: &[Scoped],
+) -> Vec<Scoped> {
+    let mut out: Vec<Scoped> = Vec::new();
     if d.kind == VariableDeclarationKind::Var {
-        return Vec::new();
+        return out;
     }
-    d.declarations
-        .iter()
-        .flat_map(|v| {
-            let t = match &v.id {
-                BindingPattern::BindingIdentifier(_) => workspace::type_name(v.type_annotation.as_deref()),
-                _ => None,
-            };
-            let kinds: Vec<(String, Kind)> = match (&v.id, &v.init) {
-                (BindingPattern::BindingIdentifier(id), Some(init)) if is_fn(init) => vec![(id.name.to_string(), Kind::Fn)],
-                _ => from_call(v)
-                    .unwrap_or_else(|| v.id.get_binding_identifiers().into_iter().map(|id| (id.name.to_string(), Kind::Data)).collect()),
-            };
-            kinds.into_iter().map(move |(n, k)| (n, t.clone(), k))
-        })
-        .collect()
+    for v in &d.declarations {
+        let t = match &v.id {
+            BindingPattern::BindingIdentifier(_) => workspace::type_name(v.type_annotation.as_deref()),
+            _ => None,
+        };
+        let bound = |n: &str| earlier.iter().chain(&out).rev().find(|(b, ..)| b == n).map(|(.., k)| *k);
+        let made = |init: &Expression<'_>| match init.without_parentheses() {
+            Expression::Identifier(id) => bound(id.name.as_str()).map_or_else(|| is_fn(init), |k| k == Kind::Fn),
+            _ => is_fn(init),
+        };
+        let kinds: Vec<(String, Kind)> = match (&v.id, &v.init) {
+            (BindingPattern::BindingIdentifier(id), Some(init)) if made(init) => vec![(id.name.to_string(), Kind::Fn)],
+            _ => from_call(v)
+                .unwrap_or_else(|| v.id.get_binding_identifiers().into_iter().map(|id| (id.name.to_string(), Kind::Data)).collect()),
+        };
+        out.extend(kinds.into_iter().map(|(n, k)| (n, t.clone(), k)));
+    }
+    out
 }
 
 /// The names functions are made under (`made_fns`), as a handler may name them.
@@ -2213,10 +2237,14 @@ impl Made<'_, '_> {
     /// Whether `e` names a function: one made under that name earlier in the visit, or one of the
     /// file or the workspace that no name bound where the visit is hides. The walk reads an alias
     /// of it (`const onClick = save`) as that function's closure; an alias of a parameter or of
-    /// other data stays data.
+    /// other data stays data, and so does a name the visit has already seen rebound to data (`save = undefined`),
+    /// which the walk reads as that data by then.
     fn aliases_fn(&self, e: &Expression<'_>) -> bool {
         let Expression::Identifier(id) = e.without_parentheses() else { return false };
         let n = id.name.as_str();
+        if self.rebound.contains(n) {
+            return false;
+        }
         self.out.names.contains(n)
             || (!self.hidden.contains(n)
                 && self.ws.resolve(self.file, n).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name)))
@@ -2868,7 +2896,8 @@ impl<'a> Entries<'_, 'a> {
     /// Visits what a block binds in.
     fn scope(&mut self, block: &Opens<'_, '_>, visit: impl FnOnce(&mut Self)) {
         let hidden = |n: &str| self.shadowed.iter().any(|s| s == n) || self.local(n);
-        let names = block.names(&|e| self.makes_fn(e), &|v| bound_from_call(self.ws, self.index, &hidden, v));
+        let made = |e: &Expression<'_>| self.makes_fn(e) || self.scopes.names_fn(self.ws, self.index, &|n| self.read_from_param(n), e);
+        let names = block.names(&made, &|v| bound_from_call(self.ws, self.index, &hidden, v));
         let was = self.scopes.enter(names, self.shadowed.len());
         visit(self);
         self.scopes.leave(was);
@@ -3618,6 +3647,27 @@ mod tests {
         assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
     }
 
+    /// A workspace class's own sink names no client of it, as the walk types a `new` of a workspace
+    /// class only by its interfaces (`interface_sink`): `Adapter.add` with `repeat_arg` makes no
+    /// schedule when the interface's `Client.add` has none (Rule 6.18).
+    #[test]
+    fn a_workspace_class_is_a_client_by_its_interfaces_only() {
+        let own = "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"Adapter.add\"\npayload = 1\nactor = \"Queue\"\nrepeat_arg = 2\n";
+        let client = "[[sink]]\nmodule = \"@acme/queue\"\nfunction = \"Client.add\"\npayload = 1\nactor = \"Queue\"\n";
+        let catalog = format!("{own}{client}");
+        let main = "import { Adapter } from \"@acme/queue\";\nexport function main() {\n  const q = new Adapter(\"digest\");\n  \
+                    q.add(\"x\", {}, { repeat: 1 });\n}\n";
+        let package = "{ \"name\": \"@acme/queue\", \"main\": \"src/index.ts\" }";
+        let index = "export interface Client {\n  add(job: string, data: object, options: object): void;\n}\n\
+                     export class Adapter implements Client {\n  constructor(readonly name: string) {}\n  \
+                     add(job: string, data: object, options: object): void {}\n}\n";
+        let files = [("main.ts", main), ("queue/package.json", package), ("queue/src/index.ts", index)];
+        assert!(schedules(&files, &catalog).is_empty(), "{:?}", schedules(&files, &catalog));
+        // The walk finds no such schedule; the check calls a repeatable add it cannot name unsettled.
+        let (_, to) = schedule_runs(&files, &catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!(to, [Some("no handler at site `main.ts:digest:schedule`: has the code moved?".to_owned())]);
+    }
+
     /// A client made by an outside class no sink names still takes a `module = "*"` sink of the
     /// method, as the walk does when no class or interface sink fits (`flow::Run::sink`, Rule 6.14).
     #[test]
@@ -3763,6 +3813,23 @@ mod tests {
                     export async function main(provider: QueueProvider) {\n  await provider.createQueue(\"mail\").add({}, { repeat: 1 });\n}\n";
         let files = [("main.ts", main), ("q/package.json", package), ("q/src/index.ts", index)];
         assert_eq!(schedules(&files, catalog), ["mail schedule | main.ts:mail:schedule"]);
+        let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+    }
+
+    /// A seam method is the one the package exports: a private interface of the same name in another of
+    /// its files (`a.ts`, read first) does not decide what `createQueue` returns (`Workspace::seam_method`).
+    #[test]
+    fn a_seam_is_read_from_the_package_entry_before_a_private_namesake() {
+        let catalog = "[[sink]]\nmodule = \"@acme/q\"\nfunction = \"QueueClient.add\"\npayload = 0\nactor = \"Queue\"\nrepeat_arg = 1\n";
+        let package = "{ \"name\": \"@acme/q\", \"main\": \"src/index.ts\" }";
+        let index = "export interface QueueClient {\n  add(data: object, options?: object): Promise<void>;\n}\n\
+                     export interface QueueProvider {\n  createQueue(name: string): QueueClient;\n}\n";
+        let private = "interface Other {\n  add(data: object, options?: object): Promise<void>;\n}\n\
+                       interface QueueProvider {\n  createQueue(name: string): Other;\n}\nexport const x = 1;\n";
+        let main = "import type { QueueProvider } from \"@acme/q\";\n\
+                    export async function main(provider: QueueProvider) {\n  await provider.createQueue(\"mail\").add({}, { repeat: 1 });\n}\n";
+        let files = [("main.ts", main), ("q/package.json", package), ("q/src/a.ts", private), ("q/src/index.ts", index)];
         let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:mail:schedule");
         assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
     }

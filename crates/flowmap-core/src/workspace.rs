@@ -603,26 +603,24 @@ impl<'a> Workspace<'a> {
         let [first, fields @ .., method] = names.as_slice() else {
             return None;
         };
-        let declares = |f: &File<'_>, n: &str| f.types.contains_key(n) || f.classes.contains_key(n);
-        (0..self.files.len())
-            .filter_map(|i| {
-                let f = self.files.at(i);
-                let exported = declares(f, first) || f.exports.contains_key(*first) || f.reexports.contains_key(*first);
-                if !exported || self.package_of(i).as_deref() != Some(module) {
-                    return None;
-                }
-                // Exported under another name (`export { Provider as QueueProvider }`, from `./types`
-                // too, or imported from there first): found where it is declared; the call keeps the public name.
-                let (t, local) = self.follow_by(i, first, 0, &reaches_type)?;
-                self.type_at(t, &local)
-            })
-            .find_map(|start| {
-                let mut at = Some(start);
-                for field in fields {
-                    at = at.and_then(|(f, t)| self.field_type(f, &t, field));
-                }
-                at.and_then(|(f, t)| self.interface_method(f, &t, method))
-            })
+        let in_package: Vec<usize> = (0..self.files.len()).filter(|&i| self.package_of(i).as_deref() == Some(module)).collect();
+        // Exported under another name (`export { Provider as QueueProvider }`, from `./types`
+        // too, or imported from there first): found where it is declared; the call keeps the public name.
+        let start = |i: usize| self.follow_by(i, first, 0, &reaches_type).and_then(|(t, local)| self.type_at(t, &local));
+        // The package's entry decides, as `public_type_name` reads it; one with no root entry (only subpaths)
+        // by what any of its files exports, never a private namesake.
+        let entry = in_package.first().and_then(|&i| resolve_specifier(&self.files.at(i).rel, module, &self.lookup));
+        let exported = |i: usize| self.files.at(i).exports.contains_key(*first) || self.files.at(i).reexports.contains_key(*first);
+        let starts: Vec<(usize, String)> = entry
+            .and_then(start)
+            .map_or_else(|| in_package.iter().filter(|&&i| exported(i)).filter_map(|&i| start(i)).collect(), |s| vec![s]);
+        starts.into_iter().find_map(|start| {
+            let mut at = Some(start);
+            for field in fields {
+                at = at.and_then(|(f, t)| self.field_type(f, &t, field));
+            }
+            at.and_then(|(f, t)| self.interface_method(f, &t, method))
+        })
     }
 
     /// The type a field of class or interface `ty` (declared in `file`) is written with, where
