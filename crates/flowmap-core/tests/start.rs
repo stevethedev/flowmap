@@ -524,7 +524,7 @@ fn a_line_a_caller_decided_with_a_pruned_function_offers_no_start() {
 }
 
 /// A line a caller's constant decided, where the pruned branch calls a function written on the same
-/// line, finds that function's function first when the box runs as an entry: `before` runs then,
+/// line, finds the function that one makes first when the box runs as an entry: `before` runs then,
 /// and `(a) => …` is made before `(b) => …`, so neither is offered (Rule 6.16).
 #[test]
 fn a_line_a_caller_decided_with_a_pruned_call_to_a_function_on_it_offers_no_start() {

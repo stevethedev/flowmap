@@ -3616,8 +3616,7 @@ impl<'a> Run<'_, 'a> {
     /// Whether a function other than the one made at `at` (ending at byte `end`) starts on its line
     /// in the text: walked as an entry, a box above a recursion or depth cut runs what the cut
     /// skipped, and a decided box another branch, so a function there may be the first made on the
-    /// line (Rule 6.16). Functions
-    /// inside it do not count: they are made only once it runs.
+    /// line (Rule 6.16). Functions inside it do not count: they are made only once it runs.
     fn line_has_other_fn(&mut self, at: (usize, u32), end: usize) -> bool {
         let (file, start) = at;
         let Some((from, to)) = self.line_bounds(file, start) else {
