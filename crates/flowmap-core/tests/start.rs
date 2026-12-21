@@ -171,6 +171,29 @@ fn a_function_in_an_object_argument_starts_by_the_call_key() {
     drop(std::fs::remove_dir_all(dir));
 }
 
+/// A spread argument may hand a function, so a call whose function comes through one still
+/// reads its key, and a saved key site finds that function (Rule 6.16).
+#[test]
+fn a_function_in_a_spread_argument_runs_by_the_call_key() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-spread-arg-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
+    let worker = concat!(
+        "import * as queue from \"queueish\";\n",
+        "import { save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  queue.process(\"digest\", ...[(job: string) => save(job)]);\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let started = Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) };
+    let opts = Options::new(Tier::One, Level::Function);
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// An object argument with two functions names neither: which one runs is not known, so
 /// neither is offered (Rule 6.16).
 #[test]
