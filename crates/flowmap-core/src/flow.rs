@@ -2607,7 +2607,11 @@ impl<'a> Run<'_, 'a> {
                         // entry already collected as it was made (`closure`, by its bare site) is not.
                         // A named site is one handler however many elements hand it (`App.tsx:save`). Without
                         // one, a named handler is told apart on its line by its name (`onClick={save}`, `onClick={remove}`).
-                        let key = named.clone().unwrap_or_else(|| by_name.as_ref().map_or_else(|| site.clone(), |n| format!("{site} {n}")));
+                        let key = match (&named, &by_name) {
+                            (Some(n), _) => n.clone(),
+                            (None, Some(n)) => format!("{site} {n}"),
+                            (None, None) => site.clone(),
+                        };
                         let collected = format!("{key} {name}");
                         if wanted && !self.handler_sites.contains(&collected) && !self.handler_sites.contains(&site) {
                             let closure = match &v {
