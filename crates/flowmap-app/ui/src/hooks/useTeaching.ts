@@ -25,6 +25,8 @@ export interface Teaching {
   readonly reset: () => void;
   /** Whether the canvas shows a preview rather than the analysis. */
   readonly previewing: boolean;
+  /** Whether Back is putting the diagram back: until it is drawn, the preview's boxes are still on screen. */
+  readonly restoring: boolean;
   /** The preview's marks against the diagram without the entry. */
   readonly since: Since | null;
   /** The preview, why there is none, or null when it was let go before it landed. */
@@ -104,6 +106,7 @@ export function useTeaching(
   const session = useRef(0);
   // The diagram Back is putting back: a Back meanwhile finds nothing shown, and waits for this one instead.
   const restoring = useRef<Promise<void> | null>(null);
+  const [restoringShown, setRestoringShown] = useState(false);
 
   const letGo = useCallback((): void => {
     request.current += 1;
@@ -183,10 +186,14 @@ export function useTeaching(
         return;
       }
       restoring.current = redraw;
+      setRestoringShown(true);
       try {
         await redraw;
       } finally {
-        if (restoring.current === redraw) restoring.current = null;
+        if (restoring.current === redraw) {
+          restoring.current = null;
+          setRestoringShown(false);
+        }
       }
     },
     [show],
@@ -270,5 +277,19 @@ export function useTeaching(
     if (!visible && taught) void stop();
   }, [visible, taught, stop]);
 
-  return { unknown, teaching, editing, start, stop, reset: forget, previewing, since: shown?.since ?? null, preview, back, drop, save };
+  return {
+    unknown,
+    teaching,
+    editing,
+    start,
+    stop,
+    reset: forget,
+    previewing,
+    restoring: restoringShown,
+    since: shown?.since ?? null,
+    preview,
+    back,
+    drop,
+    save,
+  };
 }

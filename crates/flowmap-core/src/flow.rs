@@ -590,6 +590,9 @@ struct Run<'w, 'a> {
     /// Per file, the names of the functions its DOM event and entry-point props hand
     /// (`onClick={save}`), read from the whole file once it is needed (`jsx_handler_named`).
     jsx_handlers: HashMap<usize, HashSet<String>>,
+    /// Per file, where every function and arrow in its text starts, sorted, read once it is
+    /// needed (`line_has_other_fn`).
+    fn_starts: HashMap<usize, Vec<u32>>,
     /// How many times `decided` was extended: a walk that moved it decided its callers, and a
     /// reuse of it decides the callers it has then (`Summary::decides`).
     decisions: usize,
@@ -914,6 +917,7 @@ fn setup<'w, 'a>(
         cycled: HashSet::new(),
         depth_cut: HashSet::new(),
         jsx_handlers: HashMap::new(),
+        fn_starts: HashMap::new(),
         decisions: 0,
         pruned: BTreeSet::new(),
         entry_actor: entry.actor.clone(),
@@ -3316,7 +3320,7 @@ impl<'a> Run<'_, 'a> {
     fn starts(&mut self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
         self.read_jsx_handlers(frame.file);
         let is_fn = |v: &&Val| matches!(v, Val::Func(..) | Val::Closure(_));
-        let handed: Vec<Option<&Val>> = handed
+        let handed: Vec<Option<Val>> = handed
             .iter()
             .map(|v| match v {
                 Val::Group(items, ..) => match items.iter().map(|(_, v)| v).filter(is_fn).collect::<Vec<_>>()[..] {
@@ -3330,6 +3334,7 @@ impl<'a> Run<'_, 'a> {
                 },
                 v => Some(v).filter(is_fn),
             })
+            .map(Option::<&Val>::cloned)
             .collect();
         let Some(first) = handed.iter().position(Option::is_some) else {
             return Vec::new();
@@ -3354,11 +3359,14 @@ impl<'a> Run<'_, 'a> {
                 Some(Val::Func(file, name)) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
                 Some(Val::Closure(i)) if self.deferred_closures.contains(i) => {}
                 Some(Val::Closure(i)) => {
-                    let at = place(*i);
+                    let cl = self.closures.at(*i);
+                    let (at, cut) =
+                        ((cl.file, cl.def.span_start()), self.cycled.contains(&cl.box_id) || self.depth_cut.contains(&cl.box_id));
                     let site = if arg == first && keyed.is_some() {
                         keyed.clone()
                     } else {
-                        (self.first_on_line(at) && !self.shares_pruned_line(*i)).then(|| self.line_of(at.0, at.1))
+                        (self.first_on_line(at) && !self.shares_pruned_line(*i) && !(cut && self.line_has_other_fn(at)))
+                            .then(|| self.line_of(at.0, at.1))
                     };
                     if let Some(site) = site {
                         out.push(crate::unknown::Start { arg, entry: self.closures.at(*i).box_id.clone(), site: Some(site) });
@@ -3400,6 +3408,23 @@ impl<'a> Run<'_, 'a> {
             return false;
         };
         self.made.range((file, from)..(file, to)).min_by_key(|(_, order)| **order).map(|(made, _)| *made) == Some(at)
+    }
+
+    /// Whether a function other than the one made at `at` starts on its line in the text: walked as
+    /// an entry, a box above a recursion or depth cut runs what the cut skipped, and a function
+    /// there may be the first made on the line (Rule 6.16).
+    fn line_has_other_fn(&mut self, at: (usize, u32)) -> bool {
+        let (file, start) = at;
+        let Some((from, to)) = self.line_bounds(file, start) else {
+            return true;
+        };
+        let starts = self.fn_starts.entry(file).or_insert_with(|| {
+            let mut v = FnStarts(Vec::new());
+            v.visit_program(self.ws.files.at(file).program);
+            v.0.sort_unstable();
+            v.0
+        });
+        starts.iter().skip_while(|s| **s < from).take_while(|s| **s < to).any(|s| *s != start)
     }
 
     /// Whether closure `i`'s box was decided and a function a branch it skipped starts on the
