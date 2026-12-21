@@ -152,3 +152,10 @@ export function RowBlockShadowsParam(save: unknown) {
     )
   }
 }
+
+// A local a plain `=` assigns a function after it is declared: offered.
+export function RowLetAssigned() {
+  let save
+  save = () => fetch('/let-assigned-save')
+  return <button onClick={save}>Save</button>
+}

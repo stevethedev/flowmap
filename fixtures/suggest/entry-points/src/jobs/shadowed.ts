@@ -81,3 +81,17 @@ export function startNestedLocal(): void {
   }
   go()
 }
+
+// Imported here, at the end, so the lines above stay where tests cite them.
+import { registerJob } from '@acme/jobs'
+
+// A block's function under a parameter's name hides the parameter: offered. A nested callback's parameter of that
+// name inside the block is the caller's again: not offered.
+export function startBlockOverParam(job: unknown): void {
+  void job
+  {
+    const job = async () => fetch('/block-over-param')
+    registerJob('block-over-param', job)
+    ;[job].forEach((job) => registerJob('block-over-param-nested', job))
+  }
+}
