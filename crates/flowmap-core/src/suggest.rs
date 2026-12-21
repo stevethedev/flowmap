@@ -131,6 +131,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 made: &made,
                 called: &called,
                 order_at: None,
+                hook_run: None,
                 held: &held,
                 holder: None,
                 locals: &locals,
@@ -348,6 +349,19 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
             return;
         }
         walk::walk_variable_declarator(self, it);
+    }
+
+    // A plain `=` gives a handed name its function as a declarator does (`later = () => …`): only the target is read.
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        let none = |_: &str| false;
+        if let (AssignmentTarget::AssignmentTargetIdentifier(id), AssignmentOperator::Assign) = (&it.left, it.operator)
+            && self.handed.contains(id.name.as_str())
+            && is_fn(&self.file.imports, &none, &it.right)
+        {
+            self.visit_assignment_target(&it.left);
+            return;
+        }
+        walk::walk_assignment_expression(self, it);
     }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
@@ -849,6 +863,7 @@ fn top_level(
         made,
         called: &no_calls,
         order_at: None,
+        hook_run: None,
         held: &none,
         holder: None,
         locals: &none,
@@ -946,6 +961,9 @@ struct Entries<'f, 'a> {
     /// Where the function being visited is first called, when it is one the registering function makes
     /// and calls: what it registers is collected in that order (`push`), not where it is written.
     order_at: Option<u32>,
+    /// Where the React hook call starts whose result the registering function calls (`const install =
+    /// useCallback(…); install()`): the walk runs the function it keeps there, so it is read, not deferred.
+    hook_run: Option<u32>,
     /// The dotted paths of functions its body's object literals hold (`held_in`: `handlers.save`).
     held: &'f BTreeSet<String>,
     /// The dotted name of the object literal being visited, when a name holds it (`const jobs = { … }`).
@@ -985,21 +1003,43 @@ struct Entries<'f, 'a> {
 }
 
 /// The dotted callees a function's body calls (`run`, `jobs.run`), outside the functions it makes,
-/// which may never run, each with where it is first called.
+/// which may never run, each with where it is first called. A name the body gives a value twice
+/// (`let run = …; run = …`) is none of them: which definition a call runs is not read without a walk.
 fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
-    let mut c = Called(BTreeMap::new());
+    let mut c = Called::default();
     walk_own_body(&mut c, def);
-    c.0
+    let Called { mut calls, defined } = c;
+    calls.retain(|name, _| defined.get(name).is_none_or(|n| *n < 2));
+    calls
 }
 
-struct Called(BTreeMap<String, u32>);
+#[derive(Default)]
+struct Called {
+    calls: BTreeMap<String, u32>,
+    /// How many times the body gives each name a value: a declarator's initializer or an assignment.
+    defined: BTreeMap<String, usize>,
+}
 
 impl<'a> Visit<'a> for Called {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Some((root, rest)) = callee_path(&it.callee) {
-            self.0.entry(std::iter::once(root).chain(rest).collect::<Vec<_>>().join(".")).or_insert(it.span.start);
+            self.calls.entry(std::iter::once(root).chain(rest).collect::<Vec<_>>().join(".")).or_insert(it.span.start);
         }
         walk::walk_call_expression(self, it);
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let (BindingPattern::BindingIdentifier(id), Some(_)) = (&it.id, &it.init) {
+            *self.defined.entry(id.name.to_string()).or_default() += 1;
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
+            *self.defined.entry(id.name.to_string()).or_default() += 1;
+        }
+        walk::walk_assignment_expression(self, it);
     }
 
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
@@ -1406,7 +1446,8 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             Some(handler) => vec![handler],
             // A React hook's functions run when React calls them, which the walk does not (it makes
             // them only), except `useMemo`'s, which runs while rendering.
-            None if self.react_hook(&it.callee).is_some_and(|h| h != "useMemo") => it
+            // One whose result the registering function calls runs there (`hook_run`).
+            None if self.hook_run != Some(it.span.start) && self.react_hook(&it.callee).is_some_and(|h| h != "useMemo") => it
                 .arguments
                 .iter()
                 .enumerate()
@@ -1489,7 +1530,15 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         let called = name.clone().filter(|_| self.inside.is_some() && bound_fn);
         let object = it.init.as_ref().is_some_and(|e| matches!(e.without_parentheses(), Expression::ObjectExpression(_)));
         let was = std::mem::replace(&mut self.holder, name.filter(|_| object));
+        // A hook's function bound and called (`const install = useCallback(…); install()`) runs where it is called.
+        let hook = match it.init.as_ref().map(Expression::without_parentheses) {
+            Some(Expression::CallExpression(c)) if called.is_some() && self.react_hook(&c.callee).is_some() => Some(c.span.start),
+            _ => None,
+        };
+        let was_hook = self.hook_run;
+        self.hook_run = hook.or(was_hook);
         self.called_at(called.as_deref(), |e| walk::walk_variable_declarator(e, it));
+        self.hook_run = was_hook;
         self.holder = was;
     }
 
