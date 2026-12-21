@@ -2072,11 +2072,11 @@ impl Opens<'_, '_> {
         match self {
             Self::Block(b) => lexical(is_fn, from_call, &b.body),
             Self::For(f) => match &f.init {
-                Some(ForStatementInit::VariableDeclaration(d)) => block_declared(is_fn, from_call, d, &[]),
+                Some(ForStatementInit::VariableDeclaration(d)) => block_declared(is_fn, from_call, d, &[], &|_| false),
                 _ => Vec::new(),
             },
             Self::ForIn(ForInStatement { left, .. }) | Self::ForOf(ForOfStatement { left, .. }) => match left {
-                ForStatementLeft::VariableDeclaration(d) => block_declared(is_fn, from_call, d, &[]),
+                ForStatementLeft::VariableDeclaration(d) => block_declared(is_fn, from_call, d, &[], &|_| false),
                 _ => Vec::new(),
             },
             Self::Catch(c) => {
@@ -2090,11 +2090,15 @@ impl Opens<'_, '_> {
 /// What each name a declarator binds from a workspace call is, when it is bound from one (`bound_from_call`).
 pub(crate) type FromCall<'f> = dyn Fn(&VariableDeclarator<'_>) -> Option<Vec<(String, Kind)>> + 'f;
 
-/// The names a block's own declarations bind (`let`, `const`, classes, functions).
+/// The names a block's own declarations bind (`let`, `const`, classes, functions). A `let` with no value is made a
+/// function by a plain `=` of one in a later statement directly in the block (`let job; job = async () => …`), as
+/// `Made` reads one at a function's level.
 fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, from_call: &FromCall<'_>, stmts: &[Statement<'_>]) -> Vec<Scoped> {
-    stmts.iter().fold(Vec::new(), |mut out, st| {
+    stmts.iter().enumerate().fold(Vec::new(), |mut out, (i, st)| {
         let names: Vec<Scoped> = match st {
-            Statement::VariableDeclaration(d) => block_declared(is_fn, from_call, d, &out),
+            Statement::VariableDeclaration(d) => {
+                block_declared(is_fn, from_call, d, &out, &|name| assigns_fn(is_fn, stmts.get(i + 1..).unwrap_or_default(), name))
+            }
             Statement::ClassDeclaration(c) => c.id.iter().map(|id| (id.name.to_string(), None, Kind::Data)).collect(),
             Statement::FunctionDeclaration(f) => f.id.iter().map(|id| (id.name.to_string(), None, Kind::Fn)).collect(),
             _ => Vec::new(),
@@ -2104,14 +2108,27 @@ fn lexical(is_fn: &dyn Fn(&Expression<'_>) -> bool, from_call: &FromCall<'_>, st
     })
 }
 
+/// Whether one of `stmts` is a plain `=` of a function to `name` (`job = () => …`).
+fn assigns_fn(is_fn: &dyn Fn(&Expression<'_>) -> bool, stmts: &[Statement<'_>], name: &str) -> bool {
+    stmts.iter().any(|st| {
+        matches!(st, Statement::ExpressionStatement(e)
+            if matches!(&e.expression, Expression::AssignmentExpression(a)
+                if a.operator == AssignmentOperator::Assign
+                    && matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(id) if id.name == name)
+                    && is_fn(&a.right)))
+    })
+}
+
 /// What a `let` or `const` binds, for the block it is in; nothing for a `var`, the function's. A
 /// name bound from a workspace call is what the callee returns (`from_call`), as in the body. An
-/// alias of a name the block bound before it (`earlier`, then this declaration's) is what that name is.
+/// alias of a name the block bound before it (`earlier`, then this declaration's) is what that name is. A binding
+/// with no value is a function when `assigned` says a later statement assigns it one.
 fn block_declared(
     is_fn: &dyn Fn(&Expression<'_>) -> bool,
     from_call: &FromCall<'_>,
     d: &VariableDeclaration<'_>,
     earlier: &[Scoped],
+    assigned: &dyn Fn(&str) -> bool,
 ) -> Vec<Scoped> {
     let mut out: Vec<Scoped> = Vec::new();
     if d.kind == VariableDeclarationKind::Var {
@@ -2129,6 +2146,7 @@ fn block_declared(
         };
         let kinds: Vec<(String, Kind)> = match (&v.id, &v.init) {
             (BindingPattern::BindingIdentifier(id), Some(init)) if made(init) => vec![(id.name.to_string(), Kind::Fn)],
+            (BindingPattern::BindingIdentifier(id), None) if assigned(&id.name) => vec![(id.name.to_string(), Kind::Fn)],
             _ => from_call(v)
                 .unwrap_or_else(|| v.id.get_binding_identifiers().into_iter().map(|id| (id.name.to_string(), Kind::Data)).collect()),
         };

@@ -523,6 +523,38 @@ fn a_line_a_caller_decided_with_a_pruned_function_offers_no_start() {
     }
 }
 
+/// A line a caller's constant decided, where the pruned branch calls a function written on the same
+/// line, finds that function's function first when the box runs as an entry: `before` runs then,
+/// and `(a) => …` is made before `(b) => …`, so neither is offered (Rule 6.16).
+#[test]
+fn a_line_a_caller_decided_with_a_pruned_call_to_a_function_on_it_offers_no_start() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-decided-call-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register(false);\n",
+        "}\n",
+        "function before(): void { queue.later((a: string) => erase(a)); } ",
+        "export function register(flag: boolean): void { if (flag) before(); queue.later((b: string) => save(b)); }\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> = model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| s.site.clone())).collect();
+    assert_eq!(starts, Vec::<Option<String>>::new(), "{:#?}", model.unknown_calls());
+    // The line would have started the wrong function.
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:6".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
 /// A line a caller's constant decided, where the pruned branch makes no function, still finds
 /// the line's own function first when the box runs as an entry: it starts there (Rule 6.16).
 #[test]
@@ -975,6 +1007,51 @@ fn a_key_above_a_depth_cut_starts_at_its_line() {
         .collect();
     assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:8".to_owned()))], "{:#?}", model.unknown_calls());
     let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:8".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    // The key would have started the wrong function.
+    let keyed = Entry { site: Some("worker.ts:digest".into()), ..started };
+    let trace = analyze_model(&dir, &keyed, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// An inline cut-off counts as a depth cut does: from `main`, `register` runs under `go`, one
+/// closure deep, so `c32` is one closure too deep (`MAX_INLINE`, 32) and its function is never
+/// handed, so `register`'s takes the key. Walked as the entry `register`, `c32` runs and hands its
+/// own function with that key first, so `register`'s starts at its line (Rule 6.16).
+#[test]
+fn a_key_above_an_inline_cut_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-inline-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let mut worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  const go = (): void => register();\n",
+        "  go();\n",
+        "}\n",
+        "export function register(): void {\n",
+        "  const c32 = (): void => queue.process(\"digest\", (a: string) => erase(a));",
+    )
+    .to_owned();
+    worker.extend((1..32).rev().map(|i| format!(" const c{i} = (): void => c{}();", i + 1)));
+    worker.push_str("\n  c1();\n  queue.process(\"digest\", (b: string) => save(b));\n}\n");
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> = model
+        .unknown_calls()
+        .iter()
+        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+        .filter(|(_, entry, _)| entry == "worker.ts#register")
+        .collect();
+    assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:10".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()) };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     // The key would have started the wrong function.

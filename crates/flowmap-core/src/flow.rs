@@ -624,8 +624,8 @@ struct Run<'w, 'a> {
     /// cut falls elsewhere in the cycle and the boxes run in another order, so a key there may find
     /// another function (Rule 6.16).
     cycled: HashSet<String>,
-    /// Boxes above the entry when a call met the depth cut-off (`MAX_DEPTH`): walked as an entry,
-    /// a deeper call runs and may hand a function with a key there first (Rule 6.16).
+    /// Boxes above the entry when a call met the depth or inline cut-off (`MAX_DEPTH`, `MAX_INLINE`):
+    /// walked as an entry, a deeper call runs and may hand a function with a key there first (Rule 6.16).
     depth_cut: HashSet<String>,
     /// Per file, the names of the functions its DOM event and entry-point props hand
     /// (`onClick={save}`), read from the whole file once it is needed (`jsx_handler_named`).
@@ -3562,7 +3562,9 @@ impl<'a> Run<'_, 'a> {
                 Some(Val::Closure(i)) => {
                     let cl = self.closures.at(*i);
                     let (at, cl_end) = ((cl.file, cl.def.span_start()), cl.def.span_end());
-                    let cut = self.cycled.contains(&cl.box_id) || self.depth_cut.contains(&cl.box_id);
+                    // A decided box runs another branch as an entry, which may call a function written on
+                    // this line: any other function on it may come first (Rule 6.16).
+                    let cut = self.cycled.contains(&cl.box_id) || self.depth_cut.contains(&cl.box_id) || self.decided.contains(&cl.box_id);
                     let site = if arg == first && keyed.is_some() {
                         keyed.clone()
                     } else {
@@ -3613,7 +3615,8 @@ impl<'a> Run<'_, 'a> {
 
     /// Whether a function other than the one made at `at` (ending at byte `end`) starts on its line
     /// in the text: walked as an entry, a box above a recursion or depth cut runs what the cut
-    /// skipped, and a function there may be the first made on the line (Rule 6.16). Functions
+    /// skipped, and a decided box another branch, so a function there may be the first made on the
+    /// line (Rule 6.16). Functions
     /// inside it do not count: they are made only once it runs.
     fn line_has_other_fn(&mut self, at: (usize, u32), end: usize) -> bool {
         let (file, start) = at;
@@ -4943,6 +4946,13 @@ impl<'a> Run<'_, 'a> {
         out
     }
 
+    /// Marks the boxes above the entry as cut by a depth or inline cut-off (`depth_cut`).
+    fn depth_cut_here(&mut self) {
+        // Most cut-offs repeat a stack already cut: only boxes not yet held are copied.
+        let new: Vec<_> = self.stack.iter().skip(1).filter(|b| !self.depth_cut.contains(*b)).cloned().collect();
+        self.depth_cut.extend(new);
+    }
+
     #[expect(clippy::too_many_lines, reason = "entering a function binds, runs and returns in one place, in order")]
     fn enter(&mut self, frame: &mut Frame, t: Target<'a>, args: &[Val]) -> Val {
         let quiet = std::mem::take(&mut self.quiet);
@@ -4960,6 +4970,7 @@ impl<'a> Run<'_, 'a> {
         }
         if inline && self.inline_depth >= MAX_INLINE {
             self.limited = true;
+            self.depth_cut_here();
             return Val::Unknown;
         }
         // A box reached again while it runs is not entered again (Rule 1.12).
@@ -4975,9 +4986,7 @@ impl<'a> Run<'_, 'a> {
         }
         if !inline && self.stack.len() >= MAX_DEPTH {
             self.limited = true;
-            // Most cut-offs repeat a stack already cut: only boxes not yet held are copied.
-            let new: Vec<_> = self.stack.iter().skip(1).filter(|b| !self.depth_cut.contains(*b)).cloned().collect();
-            self.depth_cut.extend(new);
+            self.depth_cut_here();
             return Val::Unknown;
         }
         // A call like an earlier one reuses its walk (Rule 5.1).
