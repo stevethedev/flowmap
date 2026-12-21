@@ -11,8 +11,8 @@ use crate::workspace::{File, FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, BindingPattern, BlockStatement, CallExpression, CatchClause, Expression, ForInStatement,
-    ForOfStatement, ForStatement, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName, JSXAttributeValue, ObjectPropertyKind,
-    Statement, SwitchStatement, TSTypeAnnotation, VariableDeclarator,
+    ForOfStatement, ForStatement, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName, JSXAttributeValue, JSXElementName,
+    JSXOpeningElement, ObjectPropertyKind, Statement, SwitchStatement, TSTypeAnnotation, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
@@ -96,6 +96,12 @@ struct Places {
     /// in, its event, and the name it is given by (none for one made inline). The walk finds a
     /// line site with an event by its attribute's line (`flow::site_match`).
     jsx_lines: BTreeSet<(usize, String, String, Option<String>)>,
+    /// The components each indexed function renders by a name (`<Child />`): the walk collects a
+    /// site's handlers in each (`flow::eval_jsx`).
+    renders: BTreeSet<(String, String)>,
+    /// The indexed functions that render a component the lookup cannot name (`<ui.Child />`, a
+    /// local or a parameter of that name): one of them may render any.
+    renders_unnamed: BTreeSet<String>,
     /// Whether the file has a repeatable add whose queue the lookup cannot name (`suggest::Schedules::read`):
     /// a missing `<queue>:schedule` key is then unsettled, not broken.
     unnamed_schedules: bool,
@@ -330,6 +336,14 @@ impl Visitor<'_, '_, '_> {
         self.nested += usize::from(nested);
         read(self);
         self.nested -= usize::from(nested);
+    }
+
+    /// Whether `e` makes a function where the visit is (`Scopes::makes_fn`): outside an indexed
+    /// function no body binds anything, so only the parameters around hide React's `useCallback`.
+    fn makes_fn(&self, e: &Expression<'_>) -> bool {
+        let outside = crate::suggest::Scopes::default();
+        let scope = self.scopes.last().map_or(&outside, |(s, _)| s);
+        scope.makes_fn(&self.names.ws.files.at(self.names.file).imports, &|n| self.read_from_param(n), e)
     }
 
     /// Whether `name` is read from a parameter of a function around: one a block's binding nearer it does not hide,
@@ -623,6 +637,23 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         self.made_around.truncate(made_was);
     }
 
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        let inside = self.inside(it.span.start).unwrap_or_default();
+        match &it.name {
+            JSXElementName::Identifier(_) => {}
+            // A local or a parameter of the name is what the walk renders, which no lookup names.
+            JSXElementName::IdentifierReference(r)
+                if !self.read_from_param(&r.name) && !self.scopes.last().is_some_and(|(s, _)| s.local(&r.name)) =>
+            {
+                self.out.renders.insert((inside, r.name.to_string()));
+            }
+            _ => {
+                self.out.renders_unnamed.insert(inside);
+            }
+        }
+        walk::walk_jsx_opening_element(self, it);
+    }
+
     fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
         if let Some(JSXAttributeValue::ExpressionContainer(c)) = &it.value {
             let event = match &it.name {
@@ -656,6 +687,11 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                     self.made(it.span.start, None);
                     Some(None)
                 }
+                // So is React's `useCallback` of one, read as the walk reads the hook (`Scopes::makes_fn`).
+                Some(e @ Expression::CallExpression(_)) if self.makes_fn(e) => {
+                    self.made(it.span.start, None);
+                    Some(None)
+                }
                 _ => None,
             };
             if let Some(name) = handed {
@@ -677,6 +713,31 @@ struct Lookup<'l, 'a> {
 impl Lookup<'_, '_> {
     fn file(&self, rel: &str) -> Option<usize> {
         self.ws.files.iter().position(|f| f.rel == rel)
+    }
+
+    /// The indexed functions the walk renders from `name` in `file`, it among them, by the components
+    /// each renders by a name that resolves to one (`Workspace::resolve`, as `flow::eval_jsx` follows
+    /// them); with whether one renders a component the lookup cannot name: a name resolving to no
+    /// indexed function nor an import (a package's component, which the walk does not enter).
+    fn rendered(&self, file: usize, name: &str) -> (BTreeSet<(usize, String)>, bool) {
+        let mut seen = BTreeSet::from([(file, name.to_owned())]);
+        let mut next = vec![(file, name.to_owned())];
+        let mut blind = false;
+        while let Some((f, inside)) = next.pop() {
+            let Some(p) = self.places.get(f) else { continue };
+            blind |= p.renders_unnamed.contains(&inside);
+            for (_, tag) in p.renders.iter().filter(|(i, _)| *i == inside) {
+                match self.ws.resolve(f, tag) {
+                    Some((t, n)) if self.ws.files.at(t).fns.contains_key(&n) => {
+                        if seen.insert((t, n.clone())) {
+                            next.push((t, n));
+                        }
+                    }
+                    _ => blind |= !self.ws.files.at(f).imports.contains_key(tag),
+                }
+            }
+        }
+        (seen, blind)
     }
 
     fn health(&self, id: &str, e: &Entry) -> Health {
@@ -717,17 +778,21 @@ impl Lookup<'_, '_> {
             return h;
         };
         let p = self.places.get(sf);
+        // A site with an event is any component's the entry renders (`flow::eval_jsx`), in the site's file.
+        let (rendered, blind) = self.rendered(file, name);
+        let renders = |inside: &String| rendered.contains(&(sf, inside.clone()));
         if let (Ok(line), Some(event)) = (at.parse::<usize>(), e.event.as_deref()) {
             // A line site with an event is found by an inline handler of that event on the line; a named
             // one only by its name (`flow::site_match`).
-            let attrs = || p.into_iter().flat_map(|p| &p.jsx_lines).filter(|(_, i, ev, _)| i == name && ev == event);
-            if !attrs().any(|(l, _, _, n)| *l == line && n.is_none()) {
+            let attrs = || p.into_iter().flat_map(|p| &p.jsx_lines).filter(|(_, i, ev, _)| renders(i) && ev == event);
+            if !attrs().any(|(l, _, _, n)| *l == line && n.is_none()) && !blind {
                 h.problem = Some(format!("no {event} handler is at {site}"));
-                let sites: BTreeSet<String> =
-                    attrs().map(|(l, _, _, n)| n.as_ref().map_or_else(|| format!("{srel}:{l}"), |n| format!("{srel}:{n}"))).collect();
+                let sites: BTreeSet<(String, &str)> = attrs()
+                    .map(|(l, i, _, n)| (n.as_ref().map_or_else(|| format!("{srel}:{l}"), |n| format!("{srel}:{n}")), i.as_str()))
+                    .collect();
                 h.candidates = sites
                     .into_iter()
-                    .map(|s| Candidate { entry: e.entry.clone(), site: Some(s), why: format!("{event} in {name}") })
+                    .map(|(s, i)| Candidate { entry: e.entry.clone(), site: Some(s), why: format!("{event} in {i}") })
                     .collect();
             }
             return h;
@@ -748,7 +813,7 @@ impl Lookup<'_, '_> {
         // A site with an event is found only by its own prop (`flow::its_event`).
         let event = e.event.as_deref();
         let found = if event.is_some() {
-            p.is_some_and(|p| p.jsx_in(name, at, event))
+            blind || p.is_some_and(|p| p.jsx.iter().any(|(i, n, _)| n == at && renders(i) && p.jsx_in(i, at, event)))
         } else {
             p.is_some_and(|p| p.keys.contains_key(at) || p.jsx_in(name, at, None)) || self.ws.files.at(sf).fns.contains_key(at)
         };
@@ -1375,5 +1440,68 @@ mod tests {
             let h = health(&[("main.ts", &text)], "main.ts#main", "main.ts:alpha:schedule");
             assert_eq!(h.problem.as_deref(), Some("nothing in main.ts is handed by alpha:schedule"), "{text}: {h:?}");
         }
+    }
+
+    /// A local bound to a function the component or file makes (`const onClick = save`) is that
+    /// function, as the walk reads the local's closure: its DOM event site is found. A local bound
+    /// to a parameter, or rebound to data, is still data (Rule 6.17).
+    #[test]
+    fn a_dom_event_site_on_an_alias_of_a_made_function_is_found() {
+        let comp = |body: &str| {
+            format!("function save() {{}}\nexport function Comp(props) {{\n{body}  return <button onClick={{onClick}} />;\n}}\n")
+        };
+        for body in ["  const onClick = save;\n", "  const local = () => 1;\n  const onClick = local;\n"] {
+            let h = health_of(&[("Comp.tsx", &comp(body))], "Comp.tsx#Comp", "Comp.tsx:onClick", Some("Click"));
+            assert_eq!(h.problem, None, "{body}: {h:?}");
+        }
+        for body in ["  const onClick = props;\n", "  let onClick = save;\n  onClick = null;\n"] {
+            let h = health_of(&[("Comp.tsx", &comp(body))], "Comp.tsx#Comp", "Comp.tsx:onClick", Some("Click"));
+            assert!(h.problem.is_some(), "{body}: {h:?}");
+        }
+    }
+
+    /// React's `useCallback` of a function written in the attribute is that function, made on its
+    /// line, as the walk reads the hook: by the name the file imports it under, or through React's
+    /// default import. A local of the name hides the import (Rule 6.17).
+    #[test]
+    fn a_line_site_on_an_inline_use_callback_is_found() {
+        let comp = |import: &str, hook: &str, local: &str| {
+            format!("{import}\nexport function Comp() {{\n{local}  return <button onClick={{{hook}(() => fetch(\"/x\"), [])}} />;\n}}\n")
+        };
+        for (import, hook) in [
+            ("import { useCallback } from \"react\";", "useCallback"),
+            ("import { useCallback as useCb } from \"react\";", "useCb"),
+            ("import React from \"react\";", "React.useCallback"),
+        ] {
+            let text = comp(import, hook, "");
+            let h = health_of(&[("Comp.tsx", &text)], "Comp.tsx#Comp", "Comp.tsx:3", Some("Click"));
+            assert_eq!(h.problem, None, "{text}: {h:?}");
+        }
+        let hidden = comp("import { useCallback } from \"react\";", "useCallback", "  const useCallback = (f, d) => d;\n");
+        let h = health_of(&[("Comp.tsx", &hidden)], "Comp.tsx#Comp", "Comp.tsx:4", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+    }
+
+    /// The walk collects a site's handler in every component the entry renders (`flow::eval_jsx`):
+    /// a site in a rendered component's file is found, named or by its line. One no render from the
+    /// entry reaches is broken, unless the entry renders a component the lookup cannot name (Rule 6.17).
+    #[test]
+    fn an_event_site_in_a_rendered_component_is_found() {
+        let app = "import { Child } from \"./Child\";\nexport function App() {\n  return <main><Child /></main>;\n}\n";
+        let child = "function save() {}\nexport function Child() {\n  return <div><a onClick={save} /><b onClick={() => 1} /></div>;\n}\n\
+                     export function Other() {\n  return <i onClick={() => 2} />;\n}\n";
+        let files = [("App.tsx", app), ("Child.tsx", child)];
+        for site in ["Child.tsx:save", "Child.tsx:3"] {
+            let h = health_of(&files, "App.tsx#App", site, Some("Click"));
+            assert_eq!(h.problem, None, "{site}: {h:?}");
+        }
+        // Another component of that file, which App does not render.
+        let h = health_of(&files, "App.tsx#App", "Child.tsx:6", Some("Click"));
+        assert_eq!(h.problem.as_deref(), Some("no Click handler is at Child.tsx:6"), "{h:?}");
+        assert_eq!(sites(&h), [("App.tsx#App", Some("Child.tsx:3")), ("App.tsx#App", Some("Child.tsx:save"))], "{h:?}");
+        // A component App renders through a prop may be any: the miss is unsettled.
+        let held = "export function App(props) {\n  const Shown = props.as;\n  return <Shown />;\n}\n";
+        let h = health_of(&[("App.tsx", held), ("Child.tsx", child)], "App.tsx#App", "Child.tsx:6", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
     }
 }

@@ -476,27 +476,29 @@ pub(crate) async fn check_use_cases(state: State<'_, App>) -> Res<Vec<Health>> {
     })
     .await
     .map_err(|e| e.to_string())?;
-    for h in &mut found {
-        if h.key_site.is_some() && state.with_store(|s| s.setting(&upkeep::declined(&root, &h.id))).flatten().is_some() {
-            h.key_site = None;
-        }
-    }
     found.sort_by(|a, b| a.id.cmp(&b.id));
     // A newer check, or another project, may have come since: then this one is not kept.
     let now = state.root();
-    publish_check(&state, seq, &root, now.as_deref(), found.clone());
+    publish_check(&state, seq, &root, now.as_deref(), &mut found);
     Ok(found)
 }
 
 /// Keeps what check `seq` of project `root` found, when it is still the newest of the project
 /// open now (`now`), and lets go a repair tried at a place it no longer offers. Health is held
 /// until the try is cleared (health, then trying, as `keep_repair` takes them), so a newer check
-/// cannot finish in between and have its own offered try cleared by this one.
-fn publish_check(state: &App, seq: u64, root: &str, now: Option<&str>, found: Vec<Health>) -> bool {
+/// cannot finish in between and have its own offered try cleared by this one. A key site the
+/// person turned down is dropped from `found` under the same lock: `decline_key_site` saves the
+/// choice before it takes health, so whichever comes second sees the other's work.
+fn publish_check(state: &App, seq: u64, root: &str, now: Option<&str>, found: &mut [Health]) -> bool {
     let mut health = lock(&state.health);
+    for h in &mut *found {
+        if h.key_site.is_some() && state.with_store(|s| s.setting(&upkeep::declined(root, &h.id))).flatten().is_some() {
+            h.key_site = None;
+        }
+    }
     let mut trying = lock(&state.trying);
-    let let_go = trying.as_ref().is_some_and(|t| upkeep::stale_repair(&t.id, &found));
-    let kept = health.finish(seq, root, now, found);
+    let let_go = trying.as_ref().is_some_and(|t| upkeep::stale_repair(&t.id, found));
+    let kept = health.finish(seq, root, now, found.to_vec());
     if kept && let_go {
         *trying = None;
     }
@@ -1629,18 +1631,42 @@ mod tests {
         keep_try(&state, at, find::Trying::run(&id, &job).unwrap()).unwrap();
         // A check that still offers the place keeps the try.
         let seq = lock(&state.health).begin();
-        assert!(publish_check(&state, seq, "/p", Some("/p"), vec![health(vec![offered.clone()])]));
+        assert!(publish_check(&state, seq, "/p", Some("/p"), &mut [health(vec![offered.clone()])]));
         assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id.clone()));
         // An older check, overtaken by a newer one, is not kept and leaves the try alone.
         let older = lock(&state.health).begin();
         let newer = lock(&state.health).begin();
-        assert!(publish_check(&state, newer, "/p", Some("/p"), vec![health(vec![offered])]));
-        assert!(!publish_check(&state, older, "/p", Some("/p"), vec![health(Vec::new())]));
+        assert!(publish_check(&state, newer, "/p", Some("/p"), &mut [health(vec![offered])]));
+        assert!(!publish_check(&state, older, "/p", Some("/p"), &mut [health(Vec::new())]));
         assert_eq!(lock(&state.trying).as_ref().map(|t| t.id.clone()), Some(id));
         // A check that no longer offers it lets it go.
         let seq = lock(&state.health).begin();
-        assert!(publish_check(&state, seq, "/p", Some("/p"), vec![health(Vec::new())]));
+        assert!(publish_check(&state, seq, "/p", Some("/p"), &mut [health(Vec::new())]));
         assert!(lock(&state.trying).is_none());
+    }
+
+    #[test]
+    fn a_key_site_declined_while_a_check_runs_is_not_offered_again() {
+        let state = App::default();
+        let db = std::env::temp_dir().join(format!("flowmap-app-declined-{}.sqlite", std::process::id()));
+        drop(std::fs::remove_file(&db));
+        *lock(&state.store) = Some(Store::open(&db).unwrap());
+        let seq = lock(&state.health).begin();
+        // The person declines after the check read the setting, before it is published.
+        state.with_store(|s| s.set_setting(&upkeep::declined("/p", "a"), "1")).unwrap();
+        let offered = Health {
+            id: "a".into(),
+            entry: "app.ts#main".into(),
+            site: Some("app.ts:3".into()),
+            problem: None,
+            candidates: Vec::new(),
+            key_site: Some("app.ts:save".into()),
+        };
+        let mut found = [offered];
+        assert!(publish_check(&state, seq, "/p", Some("/p"), &mut found));
+        assert_eq!(lock(&state.health).of(Some("/p"), "a").map(|h| h.key_site.clone()), Some(None));
+        assert_eq!(found.first().map(|h| h.key_site.clone()), Some(None));
+        drop(std::fs::remove_file(db));
     }
 
     /// A run over the system fixture, with the queue client a sink, as a try would make it.

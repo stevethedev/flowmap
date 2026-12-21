@@ -611,10 +611,17 @@ impl<'w, 'a> Schedules<'w, 'a> {
         self.registered(it).map(Later::Arg)
     }
 
-    /// The client a sink call's receiver is: a local naming one, or one an expression makes.
+    /// The client a sink call's receiver is: a local naming one, one an expression makes, or a
+    /// name bound with a written type (`q: Queue`), as the walk looks up its type's sink first
+    /// (`flow::Run::sink`): the innermost binding decides, and an untyped one names no client.
     fn client_of(&self, receiver: &Expression<'_>) -> Option<Client> {
         match receiver.without_parentheses() {
-            Expression::Identifier(id) => self.clients.get(id.name.as_str()).cloned(),
+            Expression::Identifier(id) => self.clients.get(id.name.as_str()).cloned().or_else(|| {
+                let ty = self.bound.iter().rev().find(|(b, _)| b == id.name.as_str())?.1.as_deref()?;
+                let made_by = self.class_named(ty);
+                let class = self.ws.resolve_class(self.file, ty);
+                (made_by.is_some() || class.is_some()).then_some(Client { queue: None, made_by, class })
+            }),
             o => self.made_for(o),
         }
     }
@@ -770,11 +777,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
         let imports = &self.ws.files.at(self.file).imports;
         match callee.without_parentheses() {
             Expression::Identifier(id) if self.is_bound(id.name.as_str()) => None,
-            // A whole module's import is named by its local name, as the walk names it (`Run::outside_class`).
-            Expression::Identifier(id) => imports.get(id.name.as_str()).map(|i| {
-                let name = if i.name == "default" || i.name == "*" { id.name.to_string() } else { i.name.clone() };
-                (i.module.clone(), name)
-            }),
+            Expression::Identifier(id) => self.class_named(id.name.as_str()),
             Expression::StaticMemberExpression(m) => match &m.object {
                 Expression::Identifier(o) if self.is_bound(o.name.as_str()) => None,
                 Expression::Identifier(o) => imports
@@ -785,6 +788,15 @@ impl<'w, 'a> Schedules<'w, 'a> {
             },
             _ => None,
         }
+    }
+
+    /// The module and exported name of an imported class or type the file names `name`: a whole
+    /// module's import by its local name, as the walk names it (`Run::outside_class`).
+    fn class_named(&self, name: &str) -> Option<(String, String)> {
+        self.ws.files.at(self.file).imports.get(name).map(|i| {
+            let class = if i.name == "default" || i.name == "*" { name.to_owned() } else { i.name.clone() };
+            (i.module.clone(), class)
+        })
     }
 
     /// Whether a client may be the receiver of `s`: made by the sink's class of its module, or by
@@ -881,9 +893,13 @@ impl<'w, 'a> Schedules<'w, 'a> {
 
     /// Whether options repeat: `{ repeat: … }`, a `const` local holding one (`repeat_locals`), or
     /// a call to a workspace function whose returned object has a `repeat` key of its own, awaited or not.
+    /// An object spreading such options repeats too (`{ ...opts }`), as the walk flattens the spread.
     fn repeats(&self, options: &Expression<'_>) -> bool {
         match options.without_parentheses() {
-            Expression::ObjectExpression(o) => has_repeat(o),
+            Expression::ObjectExpression(o) => {
+                has_repeat(o)
+                    || o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(s) if self.repeats(&s.argument)))
+            }
             Expression::Identifier(id) => self.repeat_locals.contains(id.name.as_str()),
             // `await options()`, as the walk reads it: what is awaited.
             Expression::AwaitExpression(a) => self.repeats(&a.argument),
@@ -2149,6 +2165,18 @@ impl Made<'_, '_> {
     fn is_fn(&self, e: &Expression<'_>) -> bool {
         is_fn(&self.ws.files.at(self.file).imports, &|n| self.hidden.contains(n), e)
     }
+
+    /// Whether `e` names a function: one made under that name earlier in the visit, or one of the
+    /// file or the workspace that no name bound where the visit is hides. The walk reads an alias
+    /// of it (`const onClick = save`) as that function's closure; an alias of a parameter or of
+    /// other data stays data.
+    fn aliases_fn(&self, e: &Expression<'_>) -> bool {
+        let Expression::Identifier(id) = e.without_parentheses() else { return false };
+        let n = id.name.as_str();
+        self.out.names.contains(n)
+            || (!self.hidden.contains(n)
+                && self.ws.resolve(self.file, n).is_some_and(|(f, name)| self.ws.files.at(f).fns.contains_key(&name)))
+    }
 }
 
 /// The function the workspace makes that `e` calls, awaited or not, with its file (`Made::callee`):
@@ -2223,7 +2251,7 @@ fn is_use_callback(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn
 impl<'a> Visit<'a> for Made<'_, '_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
-            && self.is_fn(init)
+            && (self.is_fn(init) || self.aliases_fn(init))
         {
             self.out.names.insert(id.name.to_string());
         } else if let Some(init) = &it.init
@@ -2973,7 +3001,8 @@ impl<'a> Entries<'_, 'a> {
                 Expression::Identifier(id) if self.made.named(id.name.as_str()) => named(id.name.as_str()),
                 // The last name of a member path may be an object's key (`handlers.remove`), as the walk reads it.
                 Expression::StaticMemberExpression(m) if self.made.member(m.property.name.as_str()) => named(m.property.name.as_str()),
-                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                // An inline function, or React's `useCallback` of one (`makes_fn`), is found by its line.
+                inline if self.makes_fn(inline) => {
                     let at = line(self.file.text, attr.span.start);
                     // A component handed one for the prop earlier on the line: the line site runs that one.
                     if self.covered.contains(&(at, prop.to_owned())) {
@@ -3542,6 +3571,60 @@ mod tests {
         let handed = "import { Client } from \"acme\";\nexport function main() {\n  const q = new Client(\"all\");\n  \
                       q.add(\"once\", () => {\n    q.add(\"digest\", {}, { repeat: 1 });\n  });\n}\n";
         assert!(schedules(&[("main.ts", handed)], catalog).is_empty(), "{handed}");
+    }
+
+    /// A parameter's written type picks its class's sink before one named by the method alone, as the
+    /// walk's lookup does (`flow::Run::sink`): `q: Queue` of bullmq adds to the queue its callers made
+    /// it for, which the lookup cannot name (unsettled, no suggestion). Untyped, or of a type no sink
+    /// fits, the wildcard names the queue by its argument.
+    #[test]
+    fn a_typed_parameter_takes_its_class_sink_before_the_wildcard() {
+        let catalog = "[[sink]]\nmodule = \"*\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        let main = |param: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ Other }} from \"acme\";\nexport function main({param}) {{\n  \
+                 q.add(\"digest\", {{}}, {{ repeat: 1 }});\n}}\n"
+            )
+        };
+        let typed = main("q: Queue");
+        assert!(schedules(&[("main.ts", &typed)], catalog).is_empty(), "{typed}");
+        let (problem, to) = schedule_runs(&[("main.ts", &typed)], catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!(problem, None, "{typed}");
+        assert!(to.iter().flatten().any(|e| e.contains("digest:schedule")), "the walk finds no such site either: {to:?}");
+        for param in ["q", "q: Other"] {
+            let text = main(param);
+            assert_eq!(schedules(&[("main.ts", &text)], catalog), ["digest schedule | main.ts:digest:schedule"], "{text}");
+        }
+    }
+
+    /// Options spread from repeating ones repeat (`{ ...opts }`), as the walk flattens the spread: a
+    /// `const` holding them, a nested literal, a helper's result. Spread from options that do not
+    /// repeat, or from a `let` assigned again, they do not (Rule 6.18).
+    #[test]
+    fn options_spread_from_a_repeating_const_repeat() {
+        let main = |before: &str, options: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n{before}  \
+                 q.add(\"x\", {{}}, {options});\n}}\n"
+            )
+        };
+        for (before, options) in [
+            ("  const opts = { repeat: { every: 1000 } };\n", "{ ...opts }"),
+            ("  const opts = { repeat: { every: 1000 } };\n  const more = { ...opts, jobId: \"a\" };\n", "more"),
+            ("", "{ ...{ repeat: { every: 1000 } } }"),
+        ] {
+            let text = main(before, options);
+            assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+        for (before, options) in [
+            ("  const opts = { delay: 1 };\n", "{ ...opts }"),
+            ("  let opts = { repeat: { every: 1000 } };\n  opts = { delay: 1 };\n", "{ ...opts }"),
+        ] {
+            let text = main(before, options);
+            assert!(schedules(&[("main.ts", &text)], "").is_empty(), "{text}");
+        }
     }
 
     /// A class implementing an alias of the catalog's interface implements the interface: the alias

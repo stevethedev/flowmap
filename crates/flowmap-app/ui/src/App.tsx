@@ -1177,6 +1177,8 @@ function Workspace(): React.JSX.Element {
                     await backend.declineKeySite(id);
                     if (!mine.project()) return null;
                     setHealth((all) => all.map((h) => (h.id === id ? { ...h, key_site: null } : h)));
+                    // A check begun before the choice was saved may still offer it: a newer one supersedes it.
+                    recheck();
                     return null;
                   } catch (e) {
                     return String(e);

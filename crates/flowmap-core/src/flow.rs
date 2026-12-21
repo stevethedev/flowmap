@@ -4198,15 +4198,30 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Whether an options value says the job repeats: an object with a `repeat` key, as
-    /// written or as a function returned it (Rule 6.18).
+    /// written or as a function returned it, or spreading one that does (`{ ...opts }`, Rule 6.18).
     fn repeats(&self, v: &Val) -> bool {
         match v {
-            Val::Group(items, ..) => items.iter().any(|(k, _)| k == "repeat"),
+            Val::Group(items, ..) => items.iter().any(|(k, v)| k == "repeat" || (k == "..." && self.repeats(v))),
             // An object a function returned keeps its keys, only those it was written with:
             // reading `repeat` from one that lacks it is no repeat.
-            Val::Data(ds) => ds.iter().any(|d| self.data.at(*d).fields.iter().any(|(k, _)| k == "repeat")),
+            Val::Data(ds) => {
+                let mut seen = BTreeSet::new();
+                ds.iter().any(|d| self.datum_repeats(*d, &mut seen))
+            }
             _ => false,
         }
+    }
+
+    /// Whether datum `d` has a `repeat` key, or spreads one that does (`{ ...opts }` stored), each
+    /// datum read once.
+    fn datum_repeats(&self, d: D, seen: &mut BTreeSet<D>) -> bool {
+        seen.insert(d)
+            && self
+                .data
+                .at(d)
+                .fields
+                .iter()
+                .any(|(k, inner)| k == "repeat" || (k == "..." && inner.iter().any(|i| self.datum_repeats(*i, seen))))
     }
 
     /// The name a value is read by, for naming queues: the last key of a member path, or what

@@ -1,0 +1,3 @@
+actor User : dom-event onClick Child.tsx:6
+exchange actor:User -> Child.tsx#Child : {Click} -> {drawing}
+annotate Child.tsx#Child : delivers {drawing}

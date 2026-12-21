@@ -62,6 +62,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "get-users-id | GET /users/[id] | app/users/[id]/route.ts#GET | Client | - | -",
             "post-users-id | POST /users/[id] | app/users/[id]/route.ts#POST | Client | - | -",
             "delete-users-id | DELETE /users/[id] | app/users/[id]/route.ts#remove | Client | - | -",
+            // A local bound to a function the file makes, and React's `useCallback` of one in the attribute.
+            "aliased-on-save-click | Aliased onSave Click | components/Aliased.tsx#Aliased | User | Click | components/Aliased.tsx:onSave",
+            "aliased-b-click | Aliased b Click | components/Aliased.tsx#Aliased | User | Click | components/Aliased.tsx:14",
             // An inline DOM handler: what it registers runs on the click only, so is not offered.
             "deferred-button-click | Deferred button Click | components/Deferred.tsx#Deferred | User | Click | components/Deferred.tsx:9",
             // Nor a route one registers (`GET /later-click`).
