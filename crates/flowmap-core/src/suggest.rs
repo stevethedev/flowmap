@@ -1098,6 +1098,14 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
         self.within(held.name, |v| walk::walk_object_property(v, it));
         self.holder = was;
     }
+
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        match self.assigned_fn(it) {
+            Assigned::NoFn => walk::walk_assignment_expression(self, it),
+            Assigned::Never => self.deferring(|v| walk::walk_assignment_expression(v, it)),
+            Assigned::Named(name, _) => self.within(Some(name), |v| walk::walk_assignment_expression(v, it)),
+        }
+    }
 }
 
 impl Setup<'_> for Callees<'_, '_, '_> {
@@ -1271,6 +1279,15 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         walk::walk_simple_assignment_target(self, it);
     }
 
+    // A function an assignment makes runs when called by the name a plain `=` gives it, else never (`Setup::assigned_fn`).
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        match self.assigned_fn(it) {
+            Assigned::NoFn => walk::walk_assignment_expression(self, it),
+            Assigned::Never => self.deferring(|v| walk::walk_assignment_expression(v, it)),
+            Assigned::Named(name, span) => self.within(Some((name, span)), |v| walk::walk_assignment_expression(v, it)),
+        }
+    }
+
     // `({ q } = …)`.
     fn visit_assignment_target_property_identifier(&mut self, it: &AssignmentTargetPropertyIdentifier<'a>) {
         self.reassigned(&it.binding.name);
@@ -1357,6 +1374,16 @@ impl<'a> Setup<'a> for Schedules<'_, 'a> {
     fn loose(&mut self) -> &mut BTreeSet<u32> {
         &mut self.loose
     }
+}
+
+/// What an assignment makes of a function it assigns (`Setup::assigned_fn`).
+enum Assigned {
+    /// It assigns no function, or an indexed one, which is an entry of its own.
+    NoFn,
+    /// A plain `=` to a name, with the function's span: it runs when called by that name.
+    Named(String, (u32, u32)),
+    /// Any other target or operator: the walk never runs it.
+    Never,
 }
 
 /// What a call hands that the walk does not run in setup.
@@ -1461,6 +1488,23 @@ trait Setup<'a>: Visit<'a> + Sized {
                 }
                 _ => self.visit_object_property_kind(p),
             }
+        }
+    }
+
+    /// What an assignment makes of the function it assigns, when that is not itself an indexed one:
+    /// as the walk runs it (`Entries::visit_assignment_expression`), a plain `=` to a name
+    /// (`start = () => …`) runs when the function calls `start()`; any other target or operator
+    /// (`jobs.run = …`, `run ||= …`) never runs.
+    fn assigned_fn(&self, it: &AssignmentExpression<'_>) -> Assigned {
+        let right = it.right.without_parentheses();
+        if function_start(right).is_none_or(|start| self.indexed().contains(&start)) {
+            return Assigned::NoFn;
+        }
+        match (&it.left, it.operator) {
+            (AssignmentTarget::AssignmentTargetIdentifier(id), AssignmentOperator::Assign) => {
+                Assigned::Named(id.name.to_string(), (right.span().start, right.span().end))
+            }
+            _ => Assigned::Never,
         }
     }
 
@@ -3906,6 +3950,34 @@ mod tests {
         assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{made}");
         let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
         assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]));
+    }
+
+    /// A function an assignment makes runs only when a plain `=` gives it a name the function
+    /// calls, as the walk runs it (and `Entries` reads it): one never called, a member's, or one
+    /// assigned by another operator makes no schedule.
+    #[test]
+    fn an_assigned_function_schedules_only_when_called_by_its_name() {
+        let main = |body: &str| {
+            format!("import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n{body}\n}}\n")
+        };
+        let add = "{ q.add(\"x\", {}, { repeat: { every: 1000 } }); }";
+        let called = main(&format!("  let start;\n  start = () => {add};\n  start();"));
+        let files = [("main.ts", called.as_str())];
+        assert_eq!(schedules(&files, ""), ["mail schedule | main.ts:mail:schedule"], "{called}");
+        let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{called}");
+        for body in [
+            format!("  let start;\n  start = () => {add};"),
+            format!("  const jobs: {{ run?: () => void }} = {{}};\n  jobs.run = () => {add};\n  jobs.run();"),
+            format!("  let run: (() => void) | undefined;\n  run ||= () => {add};\n  run();"),
+        ] {
+            let text = main(&body);
+            let files = [("main.ts", text.as_str())];
+            let (problem, to) = schedule_runs(&files, "", "main.ts#main", "main.ts:mail:schedule");
+            assert!(matches!(to.as_slice(), [Some(e)] if e.contains("no handler at site")), "the walk runs it: {text}");
+            assert!(problem.is_some(), "{text}");
+            assert!(schedules(&files, "").is_empty(), "{text}");
+        }
     }
 
     /// A loop head's, a `switch` case's and a `catch` parameter's names hide options of their
