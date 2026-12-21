@@ -1203,6 +1203,9 @@ mod tests {
         let text = "import * as queue from \"queueish\";\nexport function main(): void {\n  queue.process(\"digest\", ...[(job: string) => job]);\n}\n";
         let h = health(&[("worker.ts", text)], "worker.ts#main", "worker.ts:digest");
         assert_eq!(h.problem, None, "{h:?}");
+        // Its line finds it too.
+        let line = health(&[("worker.ts", text)], "worker.ts#main", "worker.ts:3");
+        assert_eq!(line.problem, None, "{line:?}");
     }
 
     /// A function handed in an array (`app.get("/jobs", [h])`) takes the call's key in the walk.
