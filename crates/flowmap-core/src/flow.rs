@@ -3360,12 +3360,12 @@ impl<'a> Run<'_, 'a> {
                 Some(Val::Closure(i)) if self.deferred_closures.contains(i) => {}
                 Some(Val::Closure(i)) => {
                     let cl = self.closures.at(*i);
-                    let (at, cut) =
-                        ((cl.file, cl.def.span_start()), self.cycled.contains(&cl.box_id) || self.depth_cut.contains(&cl.box_id));
+                    let (at, cl_end) = ((cl.file, cl.def.span_start()), cl.def.span_end());
+                    let cut = self.cycled.contains(&cl.box_id) || self.depth_cut.contains(&cl.box_id);
                     let site = if arg == first && keyed.is_some() {
                         keyed.clone()
                     } else {
-                        (self.first_on_line(at) && !self.shares_pruned_line(*i) && !(cut && self.line_has_other_fn(at)))
+                        (self.first_on_line(at) && !self.shares_pruned_line(*i) && !(cut && self.line_has_other_fn(at, cl_end)))
                             .then(|| self.line_of(at.0, at.1))
                     };
                     if let Some(site) = site {
@@ -3410,10 +3410,11 @@ impl<'a> Run<'_, 'a> {
         self.made.range((file, from)..(file, to)).min_by_key(|(_, order)| **order).map(|(made, _)| *made) == Some(at)
     }
 
-    /// Whether a function other than the one made at `at` starts on its line in the text: walked as
-    /// an entry, a box above a recursion or depth cut runs what the cut skipped, and a function
-    /// there may be the first made on the line (Rule 6.16).
-    fn line_has_other_fn(&mut self, at: (usize, u32)) -> bool {
+    /// Whether a function other than the one made at `at` (ending at byte `end`) starts on its line
+    /// in the text: walked as an entry, a box above a recursion or depth cut runs what the cut
+    /// skipped, and a function there may be the first made on the line (Rule 6.16). Functions
+    /// inside it do not count: they are made only once it runs.
+    fn line_has_other_fn(&mut self, at: (usize, u32), end: usize) -> bool {
         let (file, start) = at;
         let Some((from, to)) = self.line_bounds(file, start) else {
             return true;
@@ -3424,7 +3425,7 @@ impl<'a> Run<'_, 'a> {
             v.0.sort_unstable();
             v.0
         });
-        starts.iter().skip_while(|s| **s < from).take_while(|s| **s < to).any(|s| *s != start)
+        starts.iter().skip_while(|s| **s < from).take_while(|s| **s < to).any(|s| *s < start || usize::try_from(*s).is_ok_and(|s| s >= end))
     }
 
     /// Whether closure `i`'s box was decided and a function a branch it skipped starts on the
