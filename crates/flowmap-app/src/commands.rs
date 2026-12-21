@@ -324,7 +324,7 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
     };
     let unshown = was_shown && o.last_case.is_none();
     if unshown || removed.is_some() {
-        forget_removed(state, removed, unshown);
+        forget_removed(state, root, removed, unshown);
     }
     // The system view, the per-key reach and the earlier commit were made with the old use cases.
     forget_derived(state);
@@ -338,12 +338,24 @@ fn reread(state: &App, root: &std::path::Path, took: &Took<'_>) -> Res<Opened> {
 /// case opening is left be: its own generation already superseded any re-analysis of the
 /// removed one, and it is what the webview waits for. One that finished opening since
 /// (`analyze` stores its analysis and case under `analyzing`, held here too) is on screen now,
-/// and its analysis stays.
-fn forget_removed(state: &App, removed: Option<&str>, unshown: bool) {
-    let root = lock(&state.root);
+/// and its analysis stays; the removed one, finished since the use cases were read, goes as if
+/// shown. `root` is the project the removal was in: one opened since is left as it is.
+fn forget_removed(state: &App, root: &std::path::Path, removed: Option<&str>, unshown: bool) {
+    let root_guard = lock(&state.root);
+    if root_guard.as_deref() != Some(root) {
+        return;
+    }
     let mut analyzing = lock(&state.analyzing);
     // Released before `analysis` is locked: `export` holds that one and then locks the case.
-    let shown = lock(&state.case).is_some();
+    let (shown, cleared) = {
+        let mut case = lock(&state.case);
+        let cleared = removed.is_some() && case.as_deref() == removed;
+        if cleared {
+            *case = None;
+        }
+        (case.is_some(), cleared)
+    };
+    let unshown = unshown || cleared;
     let opening_removed = analyzing.as_ref().is_some_and(|(_, case)| Some(case.as_str()) == removed);
     if opening_removed || (unshown && !shown && analyzing.is_none()) {
         state.generation.fetch_add(1, Ordering::SeqCst);
@@ -353,7 +365,7 @@ fn forget_removed(state: &App, removed: Option<&str>, unshown: bool) {
         *lock(&state.analysis) = None;
     }
     drop(analyzing);
-    drop(root);
+    drop(root_guard);
 }
 
 /// The use case that would start at a function's box or at a function an unknown call is
@@ -1028,6 +1040,7 @@ mod tests {
         std::fs::write(dir.join(project::CONFIG), config).unwrap();
         let state = App::default();
         *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        *lock(&state.root) = Some(root_of(&state));
         // "b" is on screen while "a" opens: removing "b" must not supersede "a".
         *lock(&state.case) = Some("b".into());
         let opening = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1068,10 +1081,45 @@ mod tests {
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src, like: None });
         *lock(&state.case) = Some("b".into());
+        let root = PathBuf::from("/project");
+        *lock(&state.root) = Some(root.clone());
         let generation = state.generation.load(Ordering::SeqCst);
-        forget_removed(&state, Some("a"), true);
+        forget_removed(&state, &root, Some("a"), true);
         assert!(lock(&state.analysis).is_some());
         assert_eq!(state.generation.load(Ordering::SeqCst), generation);
+    }
+
+    #[test]
+    fn a_removed_use_case_that_finished_opening_before_the_cleanup_is_forgotten() {
+        // "a" was opening while "b" was shown; it stored its analysis after the removal read the use cases.
+        let state = App::default();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src, like: None });
+        *lock(&state.case) = Some("a".into());
+        let root = PathBuf::from("/project");
+        *lock(&state.root) = Some(root.clone());
+        let generation = state.generation.load(Ordering::SeqCst);
+        forget_removed(&state, &root, Some("a"), false);
+        assert_eq!(*lock(&state.case), None);
+        assert!(lock(&state.analysis).is_none());
+        assert!(!crate::keeps_compiler(generation, state.generation.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn a_cleanup_leaves_a_project_opened_since_alone() {
+        // The removal was in an older project; the one opened since is opening its own "b".
+        let state = App::default();
+        *lock(&state.root) = Some(PathBuf::from("/opened-since"));
+        *lock(&state.case) = Some("a".into());
+        let opening = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&state.analyzing) = Some((opening, "b".into()));
+        forget_removed(&state, std::path::Path::new("/removed-in"), Some("b"), true);
+        assert_eq!(state.generation.load(Ordering::SeqCst), opening);
+        assert_eq!(*lock(&state.analyzing), Some((opening, "b".into())));
+        assert_eq!(lock(&state.case).as_deref(), Some("a"));
     }
 
     #[test]
@@ -1085,6 +1133,7 @@ mod tests {
         std::fs::write(dir.join(project::CONFIG), config).unwrap();
         let state = App::default();
         *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        *lock(&state.root) = Some(root_of(&state));
         *lock(&state.case) = Some("b".into());
         // Its analysis is on screen, and a re-analysis of it may be running.
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
@@ -1212,6 +1261,7 @@ mod tests {
         std::fs::write(dir.join(project::CONFIG), config).unwrap();
         let state = App::default();
         *lock(&state.project) = Some(project::Project::open(&dir).unwrap());
+        *lock(&state.root) = Some(root_of(&state));
         (dir, state)
     }
 
