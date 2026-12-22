@@ -1063,12 +1063,41 @@ impl<'a> Visit<'a> for Called {
         walk::walk_declaration(self, it);
     }
 
+    // A loop's or a catch's own binding is a value of its own too (`for (const run of callbacks) run()`).
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.bind_head(&it.left);
+        walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.bind_head(&it.left);
+        walk::walk_for_in_statement(self, it);
+    }
+
+    fn visit_catch_parameter(&mut self, it: &CatchParameter<'a>) {
+        for id in it.pattern.get_binding_identifiers() {
+            *self.defined.entry(id.name.to_string()).or_default() += 1;
+        }
+        walk::walk_catch_parameter(self, it);
+    }
+
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
 
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
 
     // A class's fields and methods run only when it is made or called, which a lookup does not follow (`task = install()`).
     fn visit_class_body(&mut self, _: &ClassBody<'a>) {}
+}
+
+impl Called {
+    /// The names a loop head declares (`for (const run of …)`), each given a value of its own.
+    fn bind_head(&mut self, left: &ForStatementLeft<'_>) {
+        if let ForStatementLeft::VariableDeclaration(d) = left {
+            for id in d.declarations.iter().flat_map(|v| v.id.get_binding_identifiers()) {
+                *self.defined.entry(id.name.to_string()).or_default() += 1;
+            }
+        }
+    }
 }
 
 /// A callee's root name and the dotted names after it, calls in a chain skipped.
@@ -1107,6 +1136,25 @@ pub(crate) fn entry_point_of<'c>(
     type_of: impl Fn(&str) -> Option<String>,
     callee: &Expression<'_>,
 ) -> Option<(&'c EntryPoint, String)> {
+    entry_point_named(ws, catalog_name(ws, file, class, is_local, type_of, callee)?)
+}
+
+/// A callee as the catalog names it: its module (by the root's type, field type or import) and the dotted names
+/// after it, with the root as written.
+struct CatalogName {
+    module: Option<String>,
+    names: Vec<String>,
+    root: String,
+}
+
+fn catalog_name(
+    ws: &Workspace<'_>,
+    file: &workspace::File<'_>,
+    class: Option<&str>,
+    is_local: impl Fn(&str) -> bool,
+    type_of: impl Fn(&str) -> Option<String>,
+    callee: &Expression<'_>,
+) -> Option<CatalogName> {
     let (root, rest) = callee_path(callee)?;
     // `this.jobs.registerAfter(…)`, `jobs: Jobs`: named by the type, as the walk names it.
     let field_type = (root == "this")
@@ -1128,6 +1176,11 @@ pub(crate) fn entry_point_of<'c>(
         (None, Some(imp)) => (Some(imp.module.clone()), std::iter::once(imp.name.clone()).chain(rest).collect()),
         (None, None) => (None, std::iter::once(root.clone()).chain(rest).collect()),
     };
+    Some(CatalogName { module, names, root })
+}
+
+/// The first catalog entry point a callee so named calls, and the name its suggestions are titled by.
+fn entry_point_named<'c>(ws: &'c Workspace<'_>, CatalogName { module, names, root }: CatalogName) -> Option<(&'c EntryPoint, String)> {
     let path: Vec<&str> = names.iter().map(String::as_str).collect();
     let point = ws.catalog.entry_point.iter().find(|p| p.calls(module.as_deref(), &path))?;
     // A default import is titled by the name the file gives it.
@@ -1191,6 +1244,14 @@ impl<'a> Entries<'_, 'a> {
         }
     }
 
+    /// A function value nothing calls: its body is not read, but a hook call that makes it is, which defers its
+    /// function and runs its other arguments while rendering (`useCallback(() => …, [cron.schedule(…)])`).
+    fn visit_uncalled(&mut self, e: &Expression<'a>) {
+        if let Expression::CallExpression(c) = e.get_inner_expression() {
+            self.visit_call_expression(c);
+        }
+    }
+
     /// Reads with `hook`, when there is one, as the hook call whose function runs (`hook_run`).
     fn hooked(&mut self, hook: Option<u32>, read: impl FnOnce(&mut Self)) {
         let was = self.hook_run;
@@ -1243,7 +1304,8 @@ impl<'a> Entries<'_, 'a> {
     /// Offers the registration `it` is, when an entry point names it. Returns the argument of an
     /// inline handler it matched, offered or not: the walk runs that function later, as its own
     /// use case, so what it registers in turn is never met (Rule 6.15).
-    fn call(&mut self, it: &CallExpression<'_>) -> Option<usize> {
+    /// A callee as the catalog names it, read by the registering function's types and names.
+    fn catalog_name(&self, callee: &Expression<'_>) -> Option<CatalogName> {
         let class = self.inside.and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
         let is_local = |root: &str| self.shadowed.iter().any(|s| s == root) || self.local(root);
         // A block's or a nested function's name of the root hides the registering function's type for it.
@@ -1256,8 +1318,20 @@ impl<'a> Entries<'_, 'a> {
             let nested = self.shadowed.get(self.own..).unwrap_or_default();
             if nested.iter().any(|s| s == root) { None } else { self.types.get(root).cloned() }
         };
+        catalog_name(self.ws, self.file, class, is_local, type_of, callee)
+    }
+
+    /// Whether a catalog `[[handler]]` entry takes the call's function arguments (`app.post(url, handler)`): the
+    /// framework calls them later, and the walk only learns their parameters' types (`Run::typed_call`).
+    fn handler_entry(&self, it: &CallExpression<'_>) -> bool {
+        self.catalog_name(&it.callee).is_some_and(|CatalogName { module, names, .. }| {
+            module.is_some_and(|m| self.ws.catalog.handler(&m, &names.join(".")).is_some_and(|h| h.option.is_none()))
+        })
+    }
+
+    fn call(&mut self, it: &CallExpression<'_>) -> Option<usize> {
         let Some((EntryPoint::Call { handler, title, actor, .. }, last)) =
-            entry_point_of(self.ws, self.file, class, is_local, type_of, &it.callee)
+            self.catalog_name(&it.callee).and_then(|n| entry_point_named(self.ws, n))
         else {
             return None;
         };
@@ -1483,27 +1557,34 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        let skipped: Vec<usize> = match self.call(it) {
-            Some(handler) => vec![handler],
+        let fn_args = || -> Vec<usize> {
+            it.arguments.iter().enumerate().filter(|(_, a)| a.as_expression().and_then(function_start).is_some()).map(|(i, _)| i).collect()
+        };
+        // Whether the skipped functions are deferred for every walk too: a registration's and a hook's are, but a
+        // catalog handler entry's (`app.post(url, async () => …)`) is the route itself, which `Routes` offers.
+        let (skipped, deferred): (Vec<usize>, bool) = match self.call(it) {
+            Some(handler) => (vec![handler], true),
             // A React hook's functions run when React calls them, which the walk does not (it makes
             // them only), except `useMemo`'s, which runs while rendering.
             // One whose result the registering function calls runs there (`hook_run`).
-            None if self.hook_run != Some(it.span.start) && self.react_hook(&it.callee).is_some_and(|h| h != "useMemo") => it
-                .arguments
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| a.as_expression().and_then(function_start).is_some())
-                .map(|(i, _)| i)
-                .collect(),
-            None => Vec::new(),
+            None if self.hook_run != Some(it.span.start) && self.react_hook(&it.callee).is_some_and(|h| h != "useMemo") => {
+                (fn_args(), true)
+            }
+            // A catalog handler entry's run when the framework calls them; the walk only learns their parameters'
+            // types (`Run::typed_call`). Its options form's object value is a function the object holds, which
+            // `visit_object_property` already leaves unrun.
+            None if self.handler_entry(it) => (fn_args(), false),
+            None => (Vec::new(), false),
         };
         if skipped.is_empty() {
             walk::walk_call_expression(self, it);
             return;
         }
         // A deferred inline function's body is skipped; the callee and other arguments are read.
-        for a in skipped.iter().filter_map(|&i| it.arguments.get(i)) {
-            self.deferred.push((a.span().start, a.span().end));
+        if deferred {
+            for a in skipped.iter().filter_map(|&i| it.arguments.get(i)) {
+                self.deferred.push((a.span().start, a.span().end));
+            }
         }
         self.visit_expression(&it.callee);
         if let Some(t) = &it.type_arguments {
@@ -1566,6 +1647,9 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         };
         let bound_fn = it.init.as_ref().is_some_and(|e| self.makes_fn(e));
         if self.inside.is_some() && bound_fn && !name.as_ref().is_some_and(|n| self.called.contains_key(n)) {
+            if let Some(init) = &it.init {
+                self.visit_uncalled(init);
+            }
             return;
         }
         let called = name.clone().filter(|_| self.inside.is_some() && bound_fn);
@@ -1588,12 +1672,12 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             (AssignmentTarget::AssignmentTargetIdentifier(id), AssignmentOperator::Assign) => Some(id.name.as_str()),
             _ => None,
         };
-        match name.filter(|n| self.called.contains_key(*n)) {
-            Some(n) => {
-                let hook = self.called_hook(&it.right, true);
-                self.hooked(hook, |e| e.called_at(Some(n), |e| walk::walk_assignment_expression(e, it)));
-            }
-            None => self.visit_assignment_target(&it.left),
+        if let Some(n) = name.filter(|n| self.called.contains_key(*n)) {
+            let hook = self.called_hook(&it.right, true);
+            self.hooked(hook, |e| e.called_at(Some(n), |e| walk::walk_assignment_expression(e, it)));
+        } else {
+            self.visit_assignment_target(&it.left);
+            self.visit_uncalled(&it.right);
         }
     }
 
@@ -1605,6 +1689,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         let path = self.holder.as_ref().zip(key.as_ref()).map(|(h, k)| format!("{h}.{k}"));
         let bound_fn = self.inside.is_some() && self.makes_fn(&it.value);
         if bound_fn && !path.as_ref().is_some_and(|p| self.called.contains_key(p)) {
+            self.visit_uncalled(&it.value);
             return;
         }
         let called = path.clone().filter(|_| bound_fn);
