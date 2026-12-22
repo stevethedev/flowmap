@@ -705,6 +705,16 @@ fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
     }
 }
 
+/// The name a value or a member read of one starts from (`job`, `jobs.run`, `jobs["run"]`).
+fn member_root<'x>(e: &'x Expression<'x>) -> Option<&'x str> {
+    match e.without_parentheses() {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(m) => member_root(&m.object),
+        Expression::ComputedMemberExpression(m) => member_root(&m.object),
+        _ => None,
+    }
+}
+
 /// Whether `b`, `a` remapped, holds the same data and functions: remapping makes a function
 /// again only when what it closes over moved.
 fn same_val(a: &Val, b: &Val) -> bool {
@@ -4200,8 +4210,8 @@ impl<'a> Run<'_, 'a> {
         let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
         // Pushed first, so a registration's own handler is held to it, not to one around it.
         let handler_span = handler_expr.map(|e| e.without_parentheses().span());
-        let by_value = handler_expr
-            .is_some_and(|e| matches!(e.without_parentheses(), Expression::Identifier(id) if frame.locals.contains_key(id.name.as_str())));
+        // A local's value, or a member of one (`jobs.run`), which `peek_fn` reads through the object.
+        let by_value = handler_expr.and_then(member_root).is_some_and(|root| frame.locals.contains_key(root));
         self.call_keys.push(CallAt { key: key.clone(), handler: handler_span, by_value, span: c.span, file: frame.file });
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
