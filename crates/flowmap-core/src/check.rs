@@ -835,8 +835,9 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
 }
 
 /// Whether a call inside `args` that is handed a function (`hands`) has the key `key` (`queue.make("digest", f)` in
-/// `queue.process("digest", …)`), as the walk makes it while evaluating them; not one in a function they hold, which
-/// runs later.
+/// `queue.process("digest", …)`), as the walk makes it while evaluating them. Not one in a function that is itself an
+/// argument, which runs later; but one in an IIFE or a function handed to another call is read, since the walk may run
+/// those while it evaluates the arguments (Rules 1.12, 1.17).
 fn argument_calls_key(text: &str, args: &[oxc_ast::ast::Argument<'_>], key: &str, hands: &dyn Fn(&Expression<'_>) -> bool) -> bool {
     struct Keys<'t> {
         text: &'t str,
@@ -850,11 +851,9 @@ fn argument_calls_key(text: &str, args: &[oxc_ast::ast::Argument<'_>], key: &str
             self.found |= handed && call_key_in(self.text, it).as_deref() == Some(self.key);
             walk::walk_call_expression(self, it);
         }
-        fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
-        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
     }
     let mut keys = Keys { text, key, hands, found: false };
-    for a in args {
+    for a in args.iter().filter(|a| !a.as_expression().is_some_and(|e| is_fn(e.get_inner_expression()))) {
         keys.visit_argument(a);
     }
     keys.found
@@ -1346,6 +1345,16 @@ mod tests {
             "    \"x\",\n    () => { queue.make(\"digest\", () => first()); second(); },\n",
         );
         offered(&later, "/second");
+        // But one the walk runs while it reads the arguments claims it: an IIFE, or a function handed to a callee it
+        // does not know (Rules 1.12, 1.17).
+        for nested in ["(() => queue.make(\"digest\", () => first()))()", "wrap(() => queue.make(\"digest\", () => first()))"] {
+            let text = format!(
+                "{}function wrap(f: () => unknown) {{\n  return f();\n}}\n",
+                text.replace("queue.make(\"digest\", () => first())", nested)
+            );
+            let h = health(&[("jobs.ts", &text)], "jobs.ts#main", "jobs.ts:6");
+            assert_eq!(h.key_site, None, "{nested}: {h:?}");
+        }
     }
 
     /// A spread argument may hand a function (`queue.process("digest", ...[h])`), so its key is a site, as
