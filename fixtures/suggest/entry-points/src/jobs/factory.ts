@@ -283,3 +283,17 @@ export function startCallbackCalled(): void {
   }, [])
   install()
 }
+
+// Nor one an object holds under a name the function gives a value twice: `jobs.run()` runs the
+// replacement's `run` (`replaced-holder`).
+export function startReplacedHolder(): void {
+  let jobs = {
+    run: () => {
+      cron.schedule('replaced-holder', async () => {
+        await fetch('/replaced-holder')
+      })
+    },
+  }
+  jobs = { run: () => {} }
+  jobs.run()
+}

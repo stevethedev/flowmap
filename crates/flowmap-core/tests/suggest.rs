@@ -159,7 +159,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-job-block-assigned | registerJob block-assigned | jobs/factory.ts#startBlockAssigned | Queue | - | jobs/factory.ts:block-assigned",
             // A plain `=` assigns one the function hands a registration: not a route it registers (`GET /assigned-later`).
             "register-job-assigned-later | registerJob assigned-later | jobs/factory.ts#startAssignedLater | Queue | - | jobs/factory.ts:assigned-later",
-            // Not one under a name defined twice (startReplaced); one `useCallback` keeps and the function calls (startCallbackCalled).
+            // Not one under a name defined twice, or held by one (startReplaced, startReplacedHolder); one `useCallback` keeps
+            // and the function calls (startCallbackCalled).
             "schedule-called-callback | schedule called-callback | jobs/factory.ts#startCallbackCalled | Scheduler | - | jobs/factory.ts:called-callback",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
