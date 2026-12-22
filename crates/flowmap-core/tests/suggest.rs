@@ -107,6 +107,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "row-held-class-field-save-click | RowHeldClassField save Click | components/Row.tsx#RowHeldClassField | User | Click | components/Row.tsx:save",
             // One behind a type-only wrapper (RowWrapped).
             "row-wrapped-save-click | RowWrapped save Click | components/Row.tsx#RowWrapped | User | Click | components/Row.tsx:save",
+            // A holder behind a type-only wrapper (RowHeldWrapped).
+            "row-held-wrapped-save-click | RowHeldWrapped save Click | components/Row.tsx#RowHeldWrapped | User | Click | components/Row.tsx:save",
             "saver-save-all-click | Saver saveAll Click | components/Saver.tsx#Saver | User | Click | components/Saver.tsx:saveAll",
             "saver-save-one-click | Saver saveOne Click | components/Saver.tsx#Saver | User | Click | components/Saver.tsx:saveOne",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
@@ -349,6 +351,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         ("row-class-field-save-click", "/class-field-save"),
         ("row-held-class-field-save-click", "/held-class-field-save"),
         ("row-wrapped-save-click", "/wrapped-save"),
+        ("row-held-wrapped-save-click", "/held-wrapped-save"),
         ("register-job-block-assigned", "/block-assigned"),
         ("register-job-assigned-later", "/assigned-later"),
         ("schedule-called-callback", "/called-callback"),
