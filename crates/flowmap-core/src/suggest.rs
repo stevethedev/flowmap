@@ -749,9 +749,10 @@ impl<'w, 'a> Schedules<'w, 'a> {
         (v.out, v.unnamed)
     }
 
-    /// The client `e` makes: for its first argument, a name or an enum member.
+    /// The client `e` makes: for its first argument, a name or an enum member. A type-only wrapper is what it wraps
+    /// (`new Queue("mail") as Queue`), as the walk reads it.
     fn made_for(&self, e: &Expression<'_>) -> Option<Client> {
-        let (args, made_by, class) = match e.without_parentheses() {
+        let (args, made_by, class) = match e.get_inner_expression() {
             Expression::AwaitExpression(a) => return self.made_for(&a.argument),
             // `new X(…)` of a class the file neither imports nor declares is no queue client; a
             // workspace class the file declares or imports is one by its interfaces.
@@ -3986,6 +3987,21 @@ mod tests {
         }
         let plain = main("function opts() {\n  const base = { delay: 1000 };\n  return { ...base };\n}");
         assert_eq!(schedules(&[("main.ts", &plain)], ""), Vec::<String>::new(), "{plain}");
+    }
+
+    /// A queue client behind a type-only wrapper (`new Queue("mail") as Queue`) is the client it wraps, as the walk
+    /// reads it.
+    #[test]
+    fn a_wrapped_queue_client_schedules() {
+        for made in ["new Queue(\"mail\") as Queue", "new Queue(\"mail\") satisfies Queue", "new Queue(\"mail\")!"] {
+            let text = format!(
+                "import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = {made};\n  \
+                 q.add(\"tick\", {{}}, {{ repeat: {{ every: 1000 }} }});\n}}\n"
+            );
+            assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
     }
 
     /// A helper that returns another helper's call (`return defaults()`) repeats when that one does, as the walk calls

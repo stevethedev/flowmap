@@ -570,7 +570,9 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         // The key names a function made here only when the call is handed no other: the walk
         // runs every function `queue.retry("audit", a, b)` is handed, so its key is neither's,
         // and a later `queue.process("audit", …)` does not get it either.
-        let own = key.filter(|_| handed == 1 && first);
+        // Nor when a call in its arguments has the same key (`queue.make("digest", f)`): the walk makes that one's
+        // function first, and it claims the key.
+        let own = key.filter(|k| handed == 1 && first && !argument_calls_key(self.text, &it.arguments, k));
         for (i, e) in it.arguments.iter().enumerate().filter_map(|(i, a)| Some((i, a.as_expression()?))) {
             if handler.is_some_and(|h| h != i) {
                 continue;
@@ -633,13 +635,19 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     // A function bound to a name, by a declarator, an assignment or an object property, runs only where it is called:
     // calls in it are nested (`bound_fn`).
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        // An alias of an alias holds what that one does (`const second = first`).
         if let (BindingPattern::BindingIdentifier(id), Some(Expression::Identifier(t))) =
             (&it.id, it.init.as_ref().map(Expression::get_inner_expression))
             && !self.read_from_param(&t.name)
-            && !self.scopes.last().is_some_and(|(s, _)| s.local(&t.name))
             && let Some(inside) = self.inside(it.span.start)
         {
-            self.aliases.insert((inside, id.name.to_string()), t.name.to_string());
+            let target = match self.aliases.get(&(inside.clone(), t.name.to_string())) {
+                Some(held) => Some(held.clone()),
+                None => (!self.scopes.last().is_some_and(|(s, _)| s.local(&t.name))).then(|| t.name.to_string()),
+            };
+            if let Some(target) = target {
+                self.aliases.insert((inside, id.name.to_string()), target);
+            }
         }
         let start = it.init.as_ref().and_then(|e| self.bound_fn(e));
         self.nest(start, |v| walk::walk_variable_declarator(v, it));
@@ -755,8 +763,19 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             };
             let inside = self.inside(it.span.start).unwrap_or_default();
             let line = self.line(it.span.start);
-            // `onClick={(save)}` is `save`, and a type-only wrapper what it wraps, as discovery and the walk read it.
-            let handed = match c.expression.as_expression().map(Expression::get_inner_expression) {
+            // `onClick={(save)}` is `save`, as discovery and the walk name it (`flow::handler_name`). Behind a type-only
+            // wrapper (`save as Handler`) a value is what it wraps, but the walk finds it by its line, not its name.
+            let raw = c.expression.as_expression().map(Expression::without_parentheses);
+            let wrapped = raw.is_some_and(|e| {
+                matches!(
+                    e,
+                    Expression::TSAsExpression(_)
+                        | Expression::TSSatisfiesExpression(_)
+                        | Expression::TSNonNullExpression(_)
+                        | Expression::TSTypeAssertion(_)
+                )
+            });
+            let handed = match raw.map(Expression::get_inner_expression) {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop,
                 // unless a block's binding nearer the prop hides the parameter in turn (`read_from_param`).
                 Some(Expression::Identifier(id)) if self.read_from_param(id.name.as_str()) => {
@@ -765,7 +784,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 }
                 // A name the component binds to data (`const save = props.onSave`) is that data.
                 Some(Expression::Identifier(id)) if self.scopes.last().is_some_and(|(s, _)| s.local_data(id.name.as_str())) => None,
-                Some(Expression::Identifier(id)) => {
+                Some(Expression::Identifier(id)) if !wrapped => {
                     if self.made_around.iter().any(|m| m == id.name.as_str()) {
                         self.made_unindexed.insert((inside.clone(), id.name.to_string()));
                     }
@@ -777,6 +796,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                     self.out.jsx_props.insert((inside.clone(), m.property.name.to_string(), event.clone()));
                     None
                 }
+                Some(Expression::Identifier(_) | Expression::StaticMemberExpression(_)) if wrapped => Some(None),
                 Some(Expression::StaticMemberExpression(m)) => {
                     self.members.insert((line, inside.clone(), event.clone(), m.property.name.to_string()));
                     Some(Some(m.property.name.to_string()))
@@ -812,6 +832,26 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         }
         walk::walk_jsx_attribute(self, it);
     }
+}
+
+/// Whether a call inside `args` has the key `key` (`queue.make("digest", f)` in `queue.process("digest", …)`).
+fn argument_calls_key(text: &str, args: &[oxc_ast::ast::Argument<'_>], key: &str) -> bool {
+    struct Keys<'t> {
+        text: &'t str,
+        key: &'t str,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Keys<'_> {
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            self.found |= call_key_in(self.text, it).as_deref() == Some(self.key);
+            walk::walk_call_expression(self, it);
+        }
+    }
+    let mut keys = Keys { text, key, found: false };
+    for a in args {
+        keys.visit_argument(a);
+    }
+    keys.found
 }
 
 struct Lookup<'l, 'a> {
@@ -1266,6 +1306,22 @@ mod tests {
         // With no handler of that name, the key is offered.
         let other = text.replace("onClick={save}", "onClick={() => 1}");
         assert_eq!(health(&[("App.tsx", &other)], "App.tsx#App", "App.tsx:4").key_site.as_deref(), Some("App.tsx:save"));
+    }
+
+    /// A call holding a nested call with its own key (`queue.process("digest", queue.make("digest", f), g)`) offers
+    /// no key site for its function's line: the walk gives the key to the nested call's function, made first.
+    #[test]
+    fn a_key_a_nested_argument_call_also_names_is_not_offered() {
+        let text = "import * as queue from \"bullish\";\nexport function main() {\n  queue.process(\n    \"digest\",\n    \
+                    queue.make(\"digest\", () => first()),\n    () => second(),\n  );\n}\nfunction first() {\n  fetch(\"/first\");\n}\nfunction second() {\n  fetch(\"/second\");\n}\n";
+        let h = health(&[("jobs.ts", text)], "jobs.ts#main", "jobs.ts:6");
+        assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, None), "{h:?}");
+        // The key runs the nested call's function, not the line's.
+        let sources = workspace::Sources::from_files(Path::new("/src"), vec![("jobs.ts".to_owned(), text.to_owned())]);
+        let e = Entry { entry: "jobs.ts#main".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:digest".into()) };
+        let trace = crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function))
+            .map(|m| m.trace_at(crate::Level::Function).to_string());
+        assert!(trace.as_ref().is_ok_and(|t| t.contains("/first") && !t.contains("/second")), "{trace:?}");
     }
 
     /// A spread argument may hand a function (`queue.process("digest", ...[h])`), so its key is a site, as
@@ -1835,6 +1891,32 @@ mod tests {
         assert!(h.problem.is_some(), "{h:?}");
     }
 
+    /// A handler name behind a type-only wrapper (`onClick={save as Handler}`) is found by the attribute's line, as the
+    /// walk names it (`flow::handler_name` strips parentheses only), not by the name.
+    #[test]
+    fn a_wrapped_handler_name_is_found_by_its_line() {
+        let app = "export function App() {\n  const save = () => fetch(\"/save\");\n  const handlers = { remove: () => fetch(\"/remove\") };\n  \
+                   return <main>\n    <button onClick={save as () => void}>Save</button>\n    \
+                   <button onClick={handlers.remove!}>Remove</button>\n  </main>;\n}\n";
+        let files = [("App.tsx", app)];
+        let sources =
+            workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        let walk = |site: &str| {
+            let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+            crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function)).is_ok()
+        };
+        for site in ["App.tsx:5", "App.tsx:6"] {
+            let h = health_of(&files, "App.tsx#App", site, Some("Click"));
+            assert_eq!(h.problem, None, "{site}: {h:?}");
+            assert!(walk(site), "{site}: the walk finds it");
+        }
+        for site in ["App.tsx:save", "App.tsx:remove"] {
+            let h = health_of(&files, "App.tsx#App", site, Some("Click"));
+            assert!(h.problem.is_some(), "{site}: {h:?}");
+            assert!(!walk(site), "{site}: nor does the walk");
+        }
+    }
+
     /// So does a workspace function called through a local alias (`const render = renderButton; render()`), as the
     /// walk calls what the name holds; the walk agrees.
     #[test]
@@ -1844,6 +1926,16 @@ mod tests {
         let files = [("App.tsx", app)];
         let h = health_of(&files, "App.tsx#App", "App.tsx:save", Some("Click"));
         assert_eq!(h.problem, None, "{h:?}");
+        // Nor through an alias of an alias (`const second = first`).
+        let chained = "function save() {}\nfunction renderButton() {\n  return <button onClick={save}>Save</button>;\n}\n\
+                       export function App() {\n  const first = renderButton;\n  const second = first;\n  return <main>{second()}</main>;\n}\n";
+        let h = health_of(&[("App.tsx", chained)], "App.tsx#App", "App.tsx:save", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+        let chained_sources = workspace::Sources::from_files(Path::new("/src"), vec![("App.tsx".to_owned(), chained.to_owned())]);
+        let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("App.tsx:save".into()) };
+        let walked =
+            crate::analyze_sources(&chained_sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+        assert!(walked.is_ok(), "the walk finds it through both");
         // A parameter of the alias's name in a function it makes is not the alias (`items.map((render) => render())`).
         let shadowed = "function save() {}\nfunction renderButton() {\n  return <button onClick={save}>Save</button>;\n}\n\
                         export function App({ items }) {\n  const render = renderButton;\n  return <main>{items.map((render) => render())}</main>;\n}\n";
