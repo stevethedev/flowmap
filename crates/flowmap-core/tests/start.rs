@@ -1434,6 +1434,7 @@ fn a_line_an_entry_points_other_argument_shares_offers_no_start() {
             .filter(|u| u.site == "worker.ts:8")
             .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
             .collect();
+        assert!(model.unknown_calls().iter().any(|u| u.site == "worker.ts:8"), "{handler}: queue.later is listed");
         // Whatever is offered must run `save` when reopened, never `erase`.
         for (_, e, site) in &starts {
             let Some(site) = site else { continue };

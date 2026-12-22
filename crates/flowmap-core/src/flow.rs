@@ -705,12 +705,14 @@ fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
     }
 }
 
-/// The name a value or a member read of one starts from (`job`, `jobs.run`, `jobs["run"]`).
+/// The name a value, or a member of one, is read from, in the shapes `peek_fn` reads (`job`, `jobs.run`).
 fn member_root<'x>(e: &'x Expression<'x>) -> Option<&'x str> {
     match e.without_parentheses() {
         Expression::Identifier(id) => Some(id.name.as_str()),
-        Expression::StaticMemberExpression(m) => member_root(&m.object),
-        Expression::ComputedMemberExpression(m) => member_root(&m.object),
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            _ => None,
+        },
         _ => None,
     }
 }
