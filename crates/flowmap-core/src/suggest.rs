@@ -1020,7 +1020,7 @@ fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
 #[derive(Default)]
 struct Called {
     calls: BTreeMap<String, u32>,
-    /// How many times the body gives each name a value: a declarator's initializer or an assignment.
+    /// How many times the body gives each name a value: a declarator's initializer, a function it declares, or an assignment.
     defined: BTreeMap<String, usize>,
 }
 
@@ -1046,9 +1046,22 @@ impl<'a> Visit<'a> for Called {
         walk::walk_assignment_expression(self, it);
     }
 
+    // A declared function gives its name a value too (`function run() {…}`, then `run = …`).
+    fn visit_declaration(&mut self, it: &Declaration<'a>) {
+        if let Declaration::FunctionDeclaration(f) = it
+            && let Some(id) = &f.id
+        {
+            *self.defined.entry(id.name.to_string()).or_default() += 1;
+        }
+        walk::walk_declaration(self, it);
+    }
+
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
 
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    // A class's fields and methods run only when it is made or called, which a lookup does not follow (`task = install()`).
+    fn visit_class_body(&mut self, _: &ClassBody<'a>) {}
 }
 
 /// A callee's root name and the dotted names after it, calls in a chain skipped.
@@ -1160,6 +1173,23 @@ impl<'a> Entries<'_, 'a> {
     /// The React hook `callee` calls, as the walk reads it, unless a name bound where the visit is hides it.
     fn react_hook(&self, callee: &Expression<'_>) -> Option<String> {
         workspace::react_hook(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n) || self.local(n), callee)
+    }
+
+    /// Where `e`, a value the registering function binds and calls, is React's `useCallback` keeping a function
+    /// (`const install = useCallback(…); install()`, assigned or held in an object too): the walk runs it where it is called.
+    fn called_hook(&self, e: &Expression<'_>, called: bool) -> Option<u32> {
+        match e.without_parentheses() {
+            Expression::CallExpression(c) if called && self.react_hook(&c.callee).is_some_and(|h| h == "useCallback") => Some(c.span.start),
+            _ => None,
+        }
+    }
+
+    /// Reads with `hook`, when there is one, as the hook call whose function runs (`hook_run`).
+    fn hooked(&mut self, hook: Option<u32>, read: impl FnOnce(&mut Self)) {
+        let was = self.hook_run;
+        self.hook_run = hook.or(was);
+        read(self);
+        self.hook_run = was;
     }
 
     /// For a name the registering function binds where the visit is, whether it makes it a
@@ -1534,17 +1564,8 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         let called = name.clone().filter(|_| self.inside.is_some() && bound_fn);
         let object = it.init.as_ref().is_some_and(|e| matches!(e.without_parentheses(), Expression::ObjectExpression(_)));
         let was = std::mem::replace(&mut self.holder, name.filter(|_| object));
-        // A hook's function bound and called (`const install = useCallback(…); install()`) runs where it is called.
-        let hook = match it.init.as_ref().map(Expression::without_parentheses) {
-            Some(Expression::CallExpression(c)) if called.is_some() && self.react_hook(&c.callee).is_some_and(|h| h == "useCallback") => {
-                Some(c.span.start)
-            }
-            _ => None,
-        };
-        let was_hook = self.hook_run;
-        self.hook_run = hook.or(was_hook);
-        self.called_at(called.as_deref(), |e| walk::walk_variable_declarator(e, it));
-        self.hook_run = was_hook;
+        let hook = it.init.as_ref().and_then(|e| self.called_hook(e, called.is_some()));
+        self.hooked(hook, |e| e.called_at(called.as_deref(), |e| walk::walk_variable_declarator(e, it)));
         self.holder = was;
     }
 
@@ -1561,7 +1582,10 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             _ => None,
         };
         match name.filter(|n| self.called.contains_key(*n)) {
-            Some(n) => self.called_at(Some(n), |e| walk::walk_assignment_expression(e, it)),
+            Some(n) => {
+                let hook = self.called_hook(&it.right, true);
+                self.hooked(hook, |e| e.called_at(Some(n), |e| walk::walk_assignment_expression(e, it)));
+            }
             None => self.visit_assignment_target(&it.left),
         }
     }
@@ -1581,7 +1605,8 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         let was_holder = std::mem::replace(&mut self.holder, path.filter(|_| object));
         let was = self.prop.take();
         self.prop = key.map(|k| (it.value.span().start, k));
-        self.called_at(called.as_deref(), |e| walk::walk_object_property(e, it));
+        let hook = self.called_hook(&it.value, called.is_some());
+        self.hooked(hook, |e| e.called_at(called.as_deref(), |e| walk::walk_object_property(e, it)));
         self.prop = was;
         self.holder = was_holder;
     }

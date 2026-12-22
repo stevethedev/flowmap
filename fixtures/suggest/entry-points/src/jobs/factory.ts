@@ -297,3 +297,49 @@ export function startReplacedHolder(): void {
   jobs = { run: () => {} }
   jobs.run()
 }
+
+// Nor a declared function the function then assigns again: `run()` runs the replacement (`declared-replaced`).
+export function startDeclaredReplaced(): void {
+  function run(): void {
+    cron.schedule('declared-replaced', async () => {
+      await fetch('/declared-replaced')
+    })
+  }
+  // @ts-expect-error -- a declared function assigned again, as plain JavaScript may.
+  run = () => {}
+  run()
+}
+
+// Nor one a class field's initializer calls: the walk only makes the class (`class-field`).
+export function startClassField(): void {
+  const install = () =>
+    cron.schedule('class-field', async () => {
+      await fetch('/class-field')
+    })
+  class Worker {
+    task = install()
+  }
+  void Worker
+}
+
+// One `useCallback` keeps, assigned later or held in an object, that the function calls runs there.
+export function startCallbackAssigned(): void {
+  let install: () => void
+  install = useCallback(() => {
+    cron.schedule('assigned-callback', async () => {
+      await fetch('/assigned-callback')
+    })
+  }, [])
+  install()
+}
+
+export function startCallbackHeld(): void {
+  const jobs = {
+    install: useCallback(() => {
+      cron.schedule('held-callback', async () => {
+        await fetch('/held-callback')
+      })
+    }, []),
+  }
+  jobs.install()
+}
