@@ -161,6 +161,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // Not one under a name defined twice, or held by one (startReplaced, startReplacedHolder); one `useCallback` keeps
             // and the function calls (startCallbackCalled).
             "schedule-called-callback | schedule called-callback | jobs/factory.ts#startCallbackCalled | Scheduler | - | jobs/factory.ts:called-callback",
+            // Nor a declared function assigned again, nor one a class field calls (startDeclaredReplaced, startClassField);
+            // one `useCallback` keeps, assigned later or held in an object, and the function calls.
+            "schedule-assigned-callback | schedule assigned-callback | jobs/factory.ts#startCallbackAssigned | Scheduler | - | jobs/factory.ts:assigned-callback",
+            "schedule-held-callback | schedule held-callback | jobs/factory.ts#startCallbackHeld | Scheduler | - | jobs/factory.ts:held-callback",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -340,6 +344,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         ("register-job-block-assigned", "/block-assigned"),
         ("register-job-assigned-later", "/assigned-later"),
         ("schedule-called-callback", "/called-callback"),
+        ("schedule-assigned-callback", "/assigned-callback"),
+        ("schedule-held-callback", "/held-callback"),
     ] {
         assert!(traces[id].contains(path), "{id}: {}", traces[id]);
     }
