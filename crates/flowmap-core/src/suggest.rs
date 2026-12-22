@@ -1831,6 +1831,9 @@ impl<'a> Visit<'a> for HeldPaths<'_> {
 
     // An expression-bodied arrow too (`() => (save = null)`): what it assigns binds nothing until it is called.
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    // Nor a class it only declares: its fields run when it is made (`class Reset { field = (save = null) }`).
+    fn visit_class_body(&mut self, _: &ClassBody<'a>) {}
 }
 
 /// The name an assignment's target binds again, when it is a name (`x = …`, `x++`, `for (x of …)`),
@@ -2436,9 +2439,9 @@ pub(crate) fn bound_from_call(
 /// name the file imports it under (`useCallback as useCb`), or as a member of an import from React
 /// (`React.useCallback`). Another `useCallback` is any call (`hooks.useCallback`), and so is an
 /// imported one a name `hidden` says is bound where it is called hides (`const useCallback = …`
-/// inside the function).
+/// inside the function). A type-only wrapper (`as`, `satisfies`, `!`) is what it wraps, as the walk reads it.
 fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> bool, e: &Expression<'_>) -> bool {
-    match e.without_parentheses() {
+    match e.get_inner_expression() {
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
         Expression::CallExpression(c) => {
             is_use_callback(imports, hidden, &c.callee)
@@ -2548,6 +2551,15 @@ impl<'a> Visit<'a> for Made<'_, '_> {
         if self.deep {
             self.nested += 1;
             walk::walk_arrow_function_expression(self, it);
+            self.nested -= 1;
+        }
+    }
+
+    /// Nor a class it only declares: its fields run when it is made (`class Reset { field = (save = null) }`).
+    fn visit_class_body(&mut self, it: &ClassBody<'a>) {
+        if self.deep {
+            self.nested += 1;
+            walk::walk_class_body(self, it);
             self.nested -= 1;
         }
     }
