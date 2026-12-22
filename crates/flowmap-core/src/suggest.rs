@@ -1089,12 +1089,17 @@ impl<'a> Visit<'a> for Called {
 }
 
 impl Called {
-    /// The names a loop head declares (`for (const run of …)`), each given a value of its own.
+    /// The names a loop head declares or assigns (`for (const run of …)`, `for (run of …)`), each given a value of its own.
     fn bind_head(&mut self, left: &ForStatementLeft<'_>) {
-        if let ForStatementLeft::VariableDeclaration(d) = left {
-            for id in d.declarations.iter().flat_map(|v| v.id.get_binding_identifiers()) {
-                *self.defined.entry(id.name.to_string()).or_default() += 1;
+        let names: Vec<String> = match left {
+            ForStatementLeft::VariableDeclaration(d) => {
+                d.declarations.iter().flat_map(|v| v.id.get_binding_identifiers()).map(|id| id.name.to_string()).collect()
             }
+            ForStatementLeft::AssignmentTargetIdentifier(id) => vec![id.name.to_string()],
+            _ => Vec::new(),
+        };
+        for n in names {
+            *self.defined.entry(n).or_default() += 1;
         }
     }
 }
@@ -1300,9 +1305,6 @@ impl<'a> Entries<'_, 'a> {
         self.order_at = was;
     }
 
-    /// Offers the registration `it` is, when an entry point names it. Returns the argument of an
-    /// inline handler it matched, offered or not: the walk runs that function later, as its own
-    /// use case, so what it registers in turn is never met (Rule 6.15).
     /// A callee as the catalog names it, read by the registering function's types and names.
     fn catalog_name(&self, callee: &Expression<'_>) -> Option<CatalogName> {
         let class = self.inside.and_then(|f| f.rsplit_once('.')).map(|(c, _)| c);
@@ -1328,6 +1330,9 @@ impl<'a> Entries<'_, 'a> {
         })
     }
 
+    /// Offers the registration `it` is, when an entry point names it. Returns the argument of an
+    /// inline handler it matched, offered or not: the walk runs that function later, as its own
+    /// use case, so what it registers in turn is never met (Rule 6.15).
     fn call(&mut self, it: &CallExpression<'_>) -> Option<usize> {
         let Some((EntryPoint::Call { handler, title, actor, .. }, last)) =
             self.catalog_name(&it.callee).and_then(|n| entry_point_named(self.ws, n))

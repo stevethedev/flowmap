@@ -356,6 +356,15 @@ export function startLoopShadowed(callbacks: Array<() => void>): void {
   void run
 }
 
+export function startLoopAssigned(callbacks: Array<() => void>): void {
+  let run = () => {
+    cron.schedule('loop-assigned', async () => {
+      await fetch('/loop-assigned')
+    })
+  }
+  for (run of callbacks) run()
+}
+
 export function startCatchShadowed(): void {
   const run = () => {
     cron.schedule('catch-shadowed', async () => {
