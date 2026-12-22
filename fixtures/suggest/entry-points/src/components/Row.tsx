@@ -195,3 +195,9 @@ export function RowWrapped() {
   const save = (() => fetch('/wrapped-save')) as () => Promise<Response>
   return <button onClick={save}>Save</button>
 }
+
+// A holder behind a type-only wrapper is the object it wraps.
+export function RowHeldWrapped() {
+  const handlers = { save: () => fetch('/held-wrapped-save') } as { save: () => Promise<Response> }
+  return <button onClick={handlers.save}>Save</button>
+}
