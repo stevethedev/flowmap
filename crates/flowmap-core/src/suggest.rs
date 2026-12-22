@@ -994,12 +994,17 @@ fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
                 walk::walk_function_body(self, it);
             }
         }
-        // A function it declares binds its name here (its body is its own, and `entered` skips it).
+        // A function or class it declares binds its name here (a function's body is its own, and `entered` skips it).
         fn visit_statement(&mut self, it: &Statement<'a>) {
-            if let Statement::FunctionDeclaration(f) = it {
-                self.bound.extend(f.id.as_ref().map(|id| id.name.to_string()));
+            match it {
+                Statement::FunctionDeclaration(f) => self.bound.extend(f.id.as_ref().map(|id| id.name.to_string())),
+                Statement::ClassDeclaration(c) => self.bound.extend(c.id.as_ref().map(|id| id.name.to_string())),
+                _ => {}
             }
             walk::walk_statement(self, it);
+        }
+        fn visit_catch_parameter(&mut self, it: &CatchParameter<'a>) {
+            self.bound.extend(it.pattern.get_binding_identifiers().into_iter().map(|id| id.name.to_string()));
         }
         fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
     }
@@ -4011,6 +4016,8 @@ mod tests {
             "function options(defaults = () => ({})) {\n  return defaults();\n}",
             "function options() {\n  const defaults = () => ({});\n  return defaults();\n}",
             "function options() {\n  function defaults() {\n    return {};\n  }\n  return defaults();\n}",
+            "function options() {\n  try {\n    return {};\n  } catch (defaults) {\n    return defaults();\n  }\n}",
+            "function options() {\n  class defaults {}\n  return defaults();\n}",
         ] {
             let text = main(&format!("{defaults}{helper}"));
             assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
