@@ -10,10 +10,10 @@ use crate::suggest::{MadeFns, Opens, def_span};
 use crate::workspace::{File, FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, BindingPattern, BlockStatement, CallExpression, CatchClause,
-    Expression, ForInStatement, ForOfStatement, ForStatement, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName,
-    JSXAttributeValue, JSXElementName, JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement, SwitchStatement, TSTypeAnnotation,
-    VariableDeclarator,
+    ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, BindingPattern, BlockStatement,
+    CallExpression, CatchClause, Expression, ForInStatement, ForOfStatement, ForStatement, FormalParameters, FunctionBody, JSXAttribute,
+    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement, SwitchStatement,
+    TSTypeAnnotation, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
@@ -158,7 +158,8 @@ impl Names<'_, '_> {
     /// the file's own (`this.handle`, `.bind` too), or a member some file makes a function under,
     /// at any depth (`routes.jobs.handler`).
     fn hands_fn(&self, e: &Expression<'_>) -> bool {
-        match e.without_parentheses() {
+        // A type-only wrapper (`as`, `satisfies`, `!`) hands what it wraps, as the walk reads it.
+        match e.get_inner_expression() {
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
             Expression::Identifier(id) => {
                 let n = id.name.as_str();
@@ -179,11 +180,15 @@ impl Names<'_, '_> {
                 Expression::StaticMemberExpression(m) if m.property.name == "bind" => self.hands_fn(&m.object),
                 _ => false,
             },
+            // Spread into a literal too (`{ ...{ handler } }`, `[...[h]]`), which the walk flattens.
             Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
                 ObjectPropertyKind::ObjectProperty(p) => self.hands_fn(&p.value),
-                ObjectPropertyKind::SpreadProperty(_) => false,
+                ObjectPropertyKind::SpreadProperty(s) => self.hands_fn(&s.argument),
             }),
-            Expression::ArrayExpression(a) => a.elements.iter().filter_map(|e| e.as_expression()).any(|e| self.hands_fn(e)),
+            Expression::ArrayExpression(a) => a.elements.iter().any(|e| match e {
+                ArrayExpressionElement::SpreadElement(s) => self.hands_fn(&s.argument),
+                e => e.as_expression().is_some_and(|e| self.hands_fn(e)),
+            }),
             _ => false,
         }
     }
@@ -469,28 +474,34 @@ const fn is_fn(e: &Expression<'_>) -> bool {
 /// Where the functions in an object or array literal start, at any depth but not inside one of
 /// them: `{ checks: { before }, handler }` holds two.
 fn literal_fns(e: &Expression<'_>, out: &mut Vec<u32>) {
-    match e.without_parentheses() {
+    match e.get_inner_expression() {
         e if is_fn(e) => out.push(e.span().start),
         Expression::ObjectExpression(o) => {
             for p in &o.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = p {
-                    literal_fns(&p.value, out);
+                match p {
+                    ObjectPropertyKind::ObjectProperty(p) => literal_fns(&p.value, out),
+                    ObjectPropertyKind::SpreadProperty(s) => literal_fns(&s.argument, out),
                 }
             }
         }
         Expression::ArrayExpression(a) => {
-            for e in a.elements.iter().filter_map(|e| e.as_expression()) {
-                literal_fns(e, out);
+            for e in &a.elements {
+                match e {
+                    ArrayExpressionElement::SpreadElement(s) => literal_fns(&s.argument, out),
+                    e => e.as_expression().into_iter().for_each(|e| literal_fns(e, out)),
+                }
             }
         }
         _ => {}
     }
 }
 
-/// A name, or a dotted path from one (`views.renderButton`), with its root: what `Workspace::resolve` follows.
+/// A name, or a dotted path from one (`views.renderButton`, `this.renderButton`), with its root: what `Workspace::resolve`,
+/// or for `this` the class's method, follows.
 fn named_path<'e>(e: &'e Expression<'_>) -> Option<(&'e str, String)> {
     match e.without_parentheses() {
         Expression::Identifier(id) => Some((id.name.as_str(), id.name.to_string())),
+        Expression::ThisExpression(_) => Some(("this", "this".to_owned())),
         Expression::StaticMemberExpression(m) => named_path(&m.object).map(|(root, path)| (root, format!("{path}.{}", m.property.name))),
         _ => None,
     }
@@ -554,7 +565,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             if handler.is_some_and(|h| h != i) {
                 continue;
             }
-            match e.without_parentheses() {
+            match e.get_inner_expression() {
                 e if is_fn(e) => self.made(e.span().start, own.clone()),
                 // `route({ url, handler })`: the key names the object's one function, and neither of
                 // two, however deep the other (`checks: { before }`), which the walk makes first.
@@ -799,7 +810,13 @@ impl Lookup<'_, '_> {
             let rendered = p.renders.iter().filter(|(i, _)| *i == inside).map(|(_, n)| (n, true));
             let called = p.calls_named.iter().filter(|(i, _)| *i == inside).map(|(_, n)| (n, false));
             for (tag, component) in rendered.chain(called) {
-                match self.ws.resolve(f, tag) {
+                // `this.renderButton()` in a method: the class's own method, or one it inherits, as the walk calls it.
+                let own = tag
+                    .strip_prefix("this.")
+                    .filter(|m| !m.contains('.'))
+                    .zip(inside.split_once('.').map(|(class, _)| class))
+                    .and_then(|(m, class)| self.ws.method(f, class, m));
+                match own.or_else(|| self.ws.resolve(f, tag)) {
                     Some((t, n)) if self.ws.files.at(t).fns.contains_key(&n) => {
                         if seen.insert((t, n.clone())) {
                             next.push((t, n));
@@ -1232,6 +1249,32 @@ mod tests {
         // Its line finds it too.
         let line = health(&[("worker.ts", text)], "worker.ts#main", "worker.ts:3");
         assert_eq!(line.problem, None, "{line:?}");
+    }
+
+    /// So is one behind a type-only wrapper (`(job => job) as Handler`), or spread into an object or array the call is
+    /// handed (`{ path, ...{ handler } }`, `[...[h]]`), as the walk reads each; the walk agrees.
+    #[test]
+    fn a_key_handed_a_wrapped_or_spread_function_is_found() {
+        for arg in [
+            "\"digest\", ((job: string) => job) as Handler",
+            "\"digest\", ((job: string) => job) satisfies Handler",
+            "{ path: \"digest\", ...{ handler: (job: string) => job } }",
+            "\"digest\", [...[(job: string) => job]]",
+        ] {
+            let text = format!(
+                "import * as queue from \"queueish\";\ntype Handler = (job: string) => string;\nexport function main(): void {{\n  \
+                 queue.process({arg});\n}}\n"
+            );
+            let files = [("worker.ts", text.as_str())];
+            let h = health(&files, "worker.ts#main", "worker.ts:digest");
+            assert_eq!(h.problem, None, "{arg}: {h:?}");
+            let sources =
+                workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+            let e = Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) };
+            let walked =
+                crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+            assert!(walked.is_ok(), "{arg}: the walk finds it");
+        }
     }
 
     /// A function handed in an array (`app.get("/jobs", [h])`) takes the call's key in the walk.
@@ -1716,6 +1759,28 @@ mod tests {
                 crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
             assert_eq!(walked.is_ok(), found, "{site}");
         }
+    }
+
+    /// And a method of the entry's own class called through `this` (`this.renderButton()`), which the walk follows to
+    /// the class's method; the walk agrees.
+    #[test]
+    fn an_event_site_in_a_method_called_through_this_is_found() {
+        let app = "function save() {}\nexport class App {\n  render() {\n    return <main>{this.renderButton()}</main>;\n  }\n  \
+                   renderButton() {\n    return <button onClick={save}>Save</button>;\n  }\n}\n";
+        let files = [("App.tsx", app)];
+        let h = health_of(&files, "App.tsx#App.render", "App.tsx:save", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+        let sources =
+            workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        let e = Entry {
+            entry: "App.tsx#App.render".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("App.tsx:save".into()),
+        };
+        let walked =
+            crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+        assert!(walked.is_ok(), "the walk finds it");
     }
 
     /// The walk collects a site's handler in a workspace function the entry calls, or hands to a

@@ -832,8 +832,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
     }
 
     /// Whether an add at `start` runs when the indexed function holding it runs: each named
-    /// function between them is called by name in it. An inline callback runs where it is
-    /// handed (Rule 1.17).
+    /// function between them is called by name in it, under a name it gives a value once (`called_in`: the walk
+    /// calls the replacement of `let run = …; run = …`). An inline callback runs where it is handed (Rule 1.17).
     fn runs(&self, start: u32) -> bool {
         let f = self.ws.files.at(self.file);
         let Some((_, def)) = innermost_fn(f, start) else {
@@ -863,7 +863,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
             FnDef::Arrow(arrow) => callees.visit_arrow_function_expression(arrow),
         }
         let reached = callees.reached();
-        inner.iter().all(|n| reached.contains(*n))
+        let twice = defined_twice(def);
+        inner.iter().all(|n| reached.contains(*n) && !twice.contains(*n))
     }
 
     /// Reads with `named`, when there is one, as the innermost named function.
@@ -955,22 +956,38 @@ fn has_repeat(o: &ObjectExpression<'_>) -> bool {
         .any(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if crate::flow::key_text(&p.key).as_deref() == Some("repeat")))
 }
 
-/// Whether a function returns an object with a `repeat` key of its own.
+/// Whether an object literal has a `repeat` key, of its own or spread from a nested literal (`{ ...{ repeat } }`),
+/// as the walk flattens it; the names it spreads go to `spread` (`{ ...base }`), for the caller to resolve.
+fn literal_repeats(o: &ObjectExpression<'_>, spread: &mut Vec<String>) -> bool {
+    let mut found = has_repeat(o);
+    for p in &o.properties {
+        if let ObjectPropertyKind::SpreadProperty(s) = p {
+            match s.argument.get_inner_expression() {
+                Expression::ObjectExpression(inner) => found |= literal_repeats(inner, spread),
+                Expression::Identifier(id) => spread.push(id.name.to_string()),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Whether a function returns an object with a `repeat` key, of its own or spread (`literal_repeats`).
 fn returns_repeat(def: &FnDef<'_>) -> bool {
     match def {
         FnDef::Func(func) => func.body.as_ref().is_some_and(|b| body_returns_repeat(b)),
         FnDef::Arrow(a) => match &a.body {
             ArrowFunctionBody::FunctionBody(b) => body_returns_repeat(b),
             other => {
-                matches!(other.as_expression().map(Expression::get_inner_expression), Some(Expression::ObjectExpression(o)) if has_repeat(o))
+                matches!(other.as_expression().map(Expression::get_inner_expression), Some(Expression::ObjectExpression(o)) if literal_repeats(o, &mut Vec::new()))
             }
         },
     }
 }
 
-/// Whether a function body returns an object with a `repeat` key of its own, whole or through a
-/// `const` of the body's own statements that holds one and no other binding shadows (`const opts =
-/// { repeat }; return opts`); functions made in it return their own.
+/// Whether a function body returns an object with a `repeat` key, whole or through a `const` of the body's own
+/// statements that holds one and no other binding shadows, returned or spread into what is returned (`const opts =
+/// { repeat }; return opts`, `return { ...opts, jobId }`); functions made in it return their own.
 fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
     struct Returns {
         found: bool,
@@ -981,7 +998,7 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
     impl<'a> Visit<'a> for Returns {
         fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
             match it.argument.as_ref().map(Expression::get_inner_expression) {
-                Some(Expression::ObjectExpression(o)) => self.found |= has_repeat(o),
+                Some(Expression::ObjectExpression(o)) => self.found |= literal_repeats(o, &mut self.returned),
                 Some(Expression::Identifier(id)) => self.returned.push(id.name.to_string()),
                 _ => {}
             }
@@ -2828,6 +2845,13 @@ struct Entries<'f, 'a> {
     handed: BTreeSet<String>,
 }
 
+/// The names a function's body gives a value twice or more, outside the functions it makes (`Called::defined`).
+fn defined_twice(def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut c = Called::default();
+    walk_own_body(&mut c, def);
+    c.defined.into_iter().filter(|(_, n)| *n > 1).map(|(name, _)| name).collect()
+}
+
 /// The dotted callees a function's body calls (`run`, `jobs.run`), outside the functions it makes,
 /// which may never run, each with where it is first called. A name the body gives a value twice
 /// (`let run = …; run = …`) is none of them, nor is a path from it (`jobs.run` after `jobs = …` twice):
@@ -3820,6 +3844,49 @@ mod tests {
             let text = main(param);
             assert_eq!(schedules(&[("main.ts", &text)], catalog), ["digest schedule | main.ts:digest:schedule"], "{text}");
         }
+    }
+
+    /// A helper that returns options spread from repeating ones repeats, as the walk flattens the spread: a `const`
+    /// of its own holding them (`return { ...base, jobId }`), or a nested literal. One spread from options that do not
+    /// repeat does not.
+    #[test]
+    fn a_helper_returning_spread_options_repeats() {
+        let main = |helper: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\n{helper}\nexport function main() {{\n  const q = new Queue(\"mail\");\n  \
+                 q.add(\"x\", {{}}, opts());\n}}\n"
+            )
+        };
+        for helper in [
+            "function opts() {\n  const base = { repeat: { every: 1000 } };\n  return { ...base, jobId: \"digest\" };\n}",
+            "function opts() {\n  return { ...{ repeat: { every: 1000 } }, jobId: \"digest\" };\n}",
+            "const opts = () => ({ ...{ repeat: { every: 1000 } } });",
+        ] {
+            let text = main(helper);
+            assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+        let plain = main("function opts() {\n  const base = { delay: 1000 };\n  return { ...base };\n}");
+        assert_eq!(schedules(&[("main.ts", &plain)], ""), Vec::<String>::new(), "{plain}");
+    }
+
+    /// A schedule in a function under a name the setup gives a value twice (`let run = …; run = …; run()`) is not
+    /// found: the walk calls the replacement, so the site would name nothing. Called once, it is.
+    #[test]
+    fn a_schedule_in_a_replaced_function_is_not_found() {
+        let main = |replace: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n  \
+                 let run = () => q.add(\"tick\", {{}}, {{ repeat: {{ every: 1000 }} }});\n{replace}  run();\n}}\n"
+            )
+        };
+        let kept = main("");
+        assert_eq!(schedules(&[("main.ts", &kept)], ""), ["mail schedule | main.ts:mail:schedule"], "{kept}");
+        let replaced = main("  run = () => {};\n");
+        assert_eq!(schedules(&[("main.ts", &replaced)], ""), Vec::<String>::new(), "{replaced}");
+        let (problem, _) = schedule_runs(&[("main.ts", &replaced)], "", "main.ts#main", "main.ts:mail:schedule");
+        assert!(problem.is_some(), "the walk finds none: {replaced}");
     }
 
     /// Options behind a type-only wrapper (`as const`, `satisfies`, `!`) repeat, as the walk reads through it, in
