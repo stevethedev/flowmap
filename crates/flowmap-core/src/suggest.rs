@@ -18,12 +18,12 @@ use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern, BlockStatement, CallExpression, CatchClause, CatchParameter,
-    ClassBody, Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
-    ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement,
-    SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator,
+    AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
+    BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression,
+    ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem,
+    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, Program, ReturnStatement, SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType,
+    TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -2983,9 +2983,7 @@ impl<'a> Visit<'a> for Called {
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            *self.defined.entry(id.name.to_string()).or_default() += 1;
-        }
+        self.bind_target(&it.left);
         walk::walk_assignment_expression(self, it);
     }
 
@@ -3026,17 +3024,52 @@ impl<'a> Visit<'a> for Called {
 }
 
 impl Called {
-    /// The names a loop head declares or assigns (`for (const run of …)`, `for (run of …)`), each given a value of its own.
+    /// The names a loop head declares or assigns (`for (const run of …)`, `for (run of …)`, `for ([run] of …)`), each given a value
+    /// of its own.
     fn bind_head(&mut self, left: &ForStatementLeft<'_>) {
-        let names: Vec<String> = match left {
-            ForStatementLeft::VariableDeclaration(d) => {
-                d.declarations.iter().flat_map(|v| v.id.get_binding_identifiers()).map(|id| id.name.to_string()).collect()
+        if let ForStatementLeft::VariableDeclaration(d) = left {
+            for id in d.declarations.iter().flat_map(|v| v.id.get_binding_identifiers()) {
+                *self.defined.entry(id.name.to_string()).or_default() += 1;
             }
-            ForStatementLeft::AssignmentTargetIdentifier(id) => vec![id.name.to_string()],
-            _ => Vec::new(),
-        };
-        for n in names {
-            *self.defined.entry(n).or_default() += 1;
+        } else if let Some(target) = left.as_assignment_target() {
+            self.bind_target(target);
+        }
+    }
+
+    /// The names an assignment gives a value, destructuring included (`run = …`, `[run] = …`, `({ run } = …)`); a member is not a name.
+    fn bind_target(&mut self, target: &AssignmentTarget<'_>) {
+        match target {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => *self.defined.entry(id.name.to_string()).or_default() += 1,
+            AssignmentTarget::ArrayAssignmentTarget(a) => {
+                for element in a.elements.iter().flatten() {
+                    self.bind_maybe_default(element);
+                }
+                if let Some(rest) = &a.rest {
+                    self.bind_target(&rest.target);
+                }
+            }
+            AssignmentTarget::ObjectAssignmentTarget(o) => {
+                for property in &o.properties {
+                    match property {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            *self.defined.entry(p.binding.name.to_string()).or_default() += 1;
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => self.bind_maybe_default(&p.binding),
+                    }
+                }
+                if let Some(rest) = &o.rest {
+                    self.bind_target(&rest.target);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_maybe_default(&mut self, element: &AssignmentTargetMaybeDefault<'_>) {
+        if let AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) = element {
+            self.bind_target(&d.binding);
+        } else if let Some(target) = element.as_assignment_target() {
+            self.bind_target(target);
         }
     }
 }

@@ -365,6 +365,26 @@ export function startLoopAssigned(callbacks: Array<() => void>): void {
   for (run of callbacks) run()
 }
 
+export function startLoopDestructured(lists: Array<Array<() => void>>, holders: Array<{ run: () => void }>): void {
+  let run = () => {
+    cron.schedule('loop-destructured', async () => {
+      await fetch('/loop-destructured')
+    })
+  }
+  for ([run] of lists) run()
+  for ({ run } of holders) run()
+}
+
+export function startDestructureAssigned(lists: Array<Array<() => void>>): void {
+  let run = () => {
+    cron.schedule('destructure-assigned', async () => {
+      await fetch('/destructure-assigned')
+    })
+  }
+  ;[run] = lists[0] ?? []
+  run()
+}
+
 export function startCatchShadowed(): void {
   const run = () => {
     cron.schedule('catch-shadowed', async () => {
