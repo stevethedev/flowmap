@@ -343,3 +343,54 @@ export function startCallbackHeld(): void {
   }
   jobs.install()
 }
+
+// Nor a function a loop's or a catch's own binding hides: `run()` there calls what the loop or the error holds
+// (`loop-shadowed`, `catch-shadowed`).
+export function startLoopShadowed(callbacks: Array<() => void>): void {
+  const run = () => {
+    cron.schedule('loop-shadowed', async () => {
+      await fetch('/loop-shadowed')
+    })
+  }
+  for (const run of callbacks) run()
+  void run
+}
+
+export function startCatchShadowed(): void {
+  const run = () => {
+    cron.schedule('catch-shadowed', async () => {
+      await fetch('/catch-shadowed')
+    })
+  }
+  try {
+    void run
+  } catch (run: any) {
+    run()
+  }
+}
+
+// A `useCallback` nothing calls keeps its function unrun, but its dependency list runs while rendering
+// (`callback-dep`, `callback-dep-assigned`, `callback-dep-held`).
+export function startCallbackDeps(): void {
+  const run = useCallback(() => {}, [
+    cron.schedule('callback-dep', async () => {
+      await fetch('/callback-dep')
+    }),
+  ])
+  let later: unknown
+  later = useCallback(() => {}, [
+    cron.schedule('callback-dep-assigned', async () => {
+      await fetch('/callback-dep-assigned')
+    }),
+  ])
+  const jobs = {
+    run: useCallback(() => {}, [
+      cron.schedule('callback-dep-held', async () => {
+        await fetch('/callback-dep-held')
+      }),
+    ]),
+  }
+  void run
+  void later
+  void jobs
+}

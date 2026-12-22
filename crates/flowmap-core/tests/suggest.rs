@@ -172,6 +172,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // one `useCallback` keeps, assigned later or held in an object, and the function calls.
             "schedule-assigned-callback | schedule assigned-callback | jobs/factory.ts#startCallbackAssigned | Scheduler | - | jobs/factory.ts:assigned-callback",
             "schedule-held-callback | schedule held-callback | jobs/factory.ts#startCallbackHeld | Scheduler | - | jobs/factory.ts:held-callback",
+            // A `useCallback` nothing calls still runs its dependency list (startCallbackDeps).
+            "schedule-callback-dep | schedule callback-dep | jobs/factory.ts#startCallbackDeps | Scheduler | - | jobs/factory.ts:callback-dep",
+            "schedule-callback-dep-assigned | schedule callback-dep-assigned | jobs/factory.ts#startCallbackDeps | Scheduler | - | jobs/factory.ts:callback-dep-assigned",
+            "schedule-callback-dep-held | schedule callback-dep-held | jobs/factory.ts#startCallbackDeps | Scheduler | - | jobs/factory.ts:callback-dep-held",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -192,6 +196,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // A listed argument an earlier one assigns what is no function is not the job (`handler = [1, 2]`).
             "schedule-job | scheduleJob | jobs/rebound-arg.ts#startRebound | Scheduler | - | jobs/rebound-arg.ts:15",
             "enqueue-after-late | enqueueAfter late | jobs/registry.ts#startRegistry | Queue | - | jobs/registry.ts:late",
+            // Routes a catalog handler entry takes; their handlers' registrations run later, never in the setup (route-deferred.ts).
+            "start | POST /start | jobs/route-deferred.ts#startRoutes | Client | - | jobs/route-deferred.ts:/start",
+            "opt | POST /opt | jobs/route-deferred.ts#startRoutes | Client | - | jobs/route-deferred.ts:/opt",
             // A nested function's parameter or local hides the import only inside it (and startNestedLocal's `go`).
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
             // And a block's, a loop's or a catch's only inside it.

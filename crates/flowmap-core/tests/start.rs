@@ -1400,44 +1400,48 @@ fn a_true_test_without_an_else_a_caller_decided_starts_at_its_line() {
 /// walked as an entry the job is unknown, so the line may find the other first. No start is offered at it.
 #[test]
 fn a_line_an_entry_points_other_argument_shares_offers_no_start() {
-    let dir = std::env::temp_dir().join(format!("flowmap-start-other-arg-line-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
-    std::fs::write(dir.join("store.ts"), store).unwrap();
-    let worker = concat!(
-        "import * as queue from \"bullish\";\n",
-        "import { registerAfter } from \"@acme/jobs\";\n",
-        "import { erase, save } from \"./store\";\n",
-        "export function main(): void {\n",
-        "  register(save);\n",
-        "}\n",
-        "export function register(job: (a: string) => string): void {\n",
-        "  registerAfter(\"daily\", () => erase(\"wrong\"), job); queue.later((b: string) => save(b));\n",
-        "}\n",
-    );
-    std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let catalog = flowmap_core::catalog::Catalog::parse(
-        "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n",
-    )
-    .unwrap();
-    let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = flowmap_core::catalog::Catalog::builtin().with(catalog);
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
-    let model = analyze_model(&dir, &entry, &opts).unwrap();
-    let starts: Vec<_> = model
-        .unknown_calls()
-        .iter()
-        .filter(|u| u.site == "worker.ts:8")
-        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
-        .collect();
-    // Whatever is offered must run `save` when reopened, never `erase`.
-    for (_, e, site) in &starts {
-        let Some(site) = site else { continue };
-        let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()) };
-        let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
-        assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{site}: {trace}");
+    // The handler a local's value, or a field of a local object (`jobs.run`), which the walk reads by value too.
+    for (n, (call, param, handler)) in [
+        ("register(save)", "job: (a: string) => string", "job"),
+        ("register({ run: save })", "jobs: { run: (a: string) => string }", "jobs.run"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = std::env::temp_dir().join(format!("flowmap-start-other-arg-line-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+        std::fs::write(dir.join("store.ts"), store).unwrap();
+        let worker = format!(
+            "import * as queue from \"bullish\";\nimport {{ registerAfter }} from \"@acme/jobs\";\nimport {{ erase, save }} from \"./store\";\n\
+             export function main(): void {{\n  {call};\n}}\nexport function register({param}): void {{\n  \
+             registerAfter(\"daily\", () => erase(\"wrong\"), {handler}); queue.later((b: string) => save(b));\n}}\n"
+        );
+        std::fs::write(dir.join("worker.ts"), worker).unwrap();
+        let catalog = flowmap_core::catalog::Catalog::parse(
+            "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n",
+        )
+        .unwrap();
+        let mut opts = Options::new(Tier::One, Level::Function);
+        opts.catalog = flowmap_core::catalog::Catalog::builtin().with(catalog);
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let model = analyze_model(&dir, &entry, &opts).unwrap();
+        let starts: Vec<_> = model
+            .unknown_calls()
+            .iter()
+            .filter(|u| u.site == "worker.ts:8")
+            .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+            .collect();
+        // Whatever is offered must run `save` when reopened, never `erase`.
+        for (_, e, site) in &starts {
+            let Some(site) = site else { continue };
+            let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()) };
+            let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+            assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{handler} {site}: {trace}");
+        }
+        assert!(!starts.iter().any(|(_, _, s)| s.as_deref() == Some("worker.ts:8")), "{handler}: {starts:?}");
+        drop(std::fs::remove_dir_all(dir));
     }
-    assert!(!starts.iter().any(|(_, _, s)| s.as_deref() == Some("worker.ts:8")), "{starts:?}");
-    drop(std::fs::remove_dir_all(dir));
 }
