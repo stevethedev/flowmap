@@ -475,7 +475,7 @@ struct HeldPaths<'f> {
 impl<'a> Visit<'a> for HeldPaths<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         let name = if let (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(_))) =
-            (&it.id, it.init.as_ref().map(Expression::without_parentheses))
+            (&it.id, it.init.as_ref().map(Expression::get_inner_expression))
         {
             Some(id.name.to_string())
         } else {
@@ -1568,7 +1568,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             return;
         }
         let called = name.clone().filter(|_| self.inside.is_some() && bound_fn);
-        let object = it.init.as_ref().is_some_and(|e| matches!(e.without_parentheses(), Expression::ObjectExpression(_)));
+        let object = it.init.as_ref().is_some_and(|e| matches!(e.get_inner_expression(), Expression::ObjectExpression(_)));
         let was = std::mem::replace(&mut self.holder, name.filter(|_| object));
         let hook = it.init.as_ref().and_then(|e| self.called_hook(e, called.is_some()));
         self.hooked(hook, |e| e.called_at(called.as_deref(), |e| walk::walk_variable_declarator(e, it)));
