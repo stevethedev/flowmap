@@ -100,6 +100,9 @@ struct Places {
     /// in, its event, and the name it is given by (none for one made inline). The walk finds a
     /// line site with an event by its attribute's line (`flow::site_match`).
     jsx_lines: BTreeSet<(usize, String, String, Option<String>)>,
+    /// The line, function and event of each entry-prop attribute whose value is a call that is no React hook of a function
+    /// (`onClick={makeHandler()}`): it may return one, which a lookup cannot know, so a line site there is unsettled.
+    jsx_calls: BTreeSet<(usize, String, String)>,
     /// The components each indexed function renders by a name (`<Child />`): the walk collects a
     /// site's handlers in each (`flow::eval_jsx`).
     renders: BTreeSet<(String, String)>,
@@ -242,6 +245,7 @@ impl Places {
             members: BTreeSet::new(),
             made_around: Vec::new(),
             made_unindexed: BTreeSet::new(),
+            aliases: BTreeMap::new(),
             out: Self::default(),
         };
         v.visit_program(program);
@@ -307,6 +311,9 @@ struct Visitor<'t, 'n, 'a> {
     /// The handlers named by one of `made_around`, each with the indexed function holding it: the
     /// walk runs an IIFE's `const save = () => …` as its component's (Rule 1.12).
     made_unindexed: BTreeSet<(String, String)>,
+    /// The locals each indexed function binds to a name the file resolves (`const render = renderButton`), by function and
+    /// local: the walk calls what the local holds (`render()`).
+    aliases: BTreeMap<(String, String), String>,
     out: Places,
 }
 
@@ -515,17 +522,19 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             Some(Expression::Identifier(id)) => Some((id.name.as_str(), id.name.to_string())),
             _ => None,
         });
-        // A parameter or a local of the root's name is not the workspace function it would resolve to.
+        // A parameter or a local of the root's name is not the workspace function it would resolve to, unless the local
+        // holds that name (`const render = renderButton`).
+        let inside = self.inside(it.span.start).unwrap_or_default();
+        #[expect(clippy::needless_collect, reason = "the filter borrows self, and the extend below needs self.out mutably")]
         let named: Vec<String> = named_path(&it.callee)
             .into_iter()
             .chain(args)
-            .filter(|(root, _)| !self.read_from_param(root) && !self.scopes.last().is_some_and(|(s, _)| s.local(root)))
-            .map(|(_, path)| path)
+            .filter_map(|(root, path)| match self.aliases.get(&(inside.clone(), root.to_owned())) {
+                Some(target) => Some(path.strip_prefix(root).map_or_else(|| target.clone(), |rest| format!("{target}{rest}"))),
+                None => (!self.read_from_param(root) && !self.scopes.last().is_some_and(|(s, _)| s.local(root))).then_some(path),
+            })
             .collect();
-        if !named.is_empty() {
-            let inside = self.inside(it.span.start).unwrap_or_default();
-            self.out.calls_named.extend(named.into_iter().map(|n| (inside.clone(), n)));
-        }
+        self.out.calls_named.extend(named.into_iter().map(|n| (inside.clone(), n)));
         let key = call_key_in(self.text, it);
         // A call entry point runs only its handler, the first argument it lists that is a
         // function, as the walk reads it (`flow::Run::entry_point_handler`).
@@ -623,6 +632,14 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     // A function bound to a name, by a declarator, an assignment or an object property, runs only where it is called:
     // calls in it are nested (`bound_fn`).
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let (BindingPattern::BindingIdentifier(id), Some(Expression::Identifier(t))) =
+            (&it.id, it.init.as_ref().map(Expression::get_inner_expression))
+            && !self.read_from_param(&t.name)
+            && !self.scopes.last().is_some_and(|(s, _)| s.local(&t.name))
+            && let Some(inside) = self.inside(it.span.start)
+        {
+            self.aliases.insert((inside, id.name.to_string()), t.name.to_string());
+        }
         let start = it.init.as_ref().and_then(|e| self.bound_fn(e));
         self.nest(start, |v| walk::walk_variable_declarator(v, it));
     }
@@ -737,8 +754,8 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             };
             let inside = self.inside(it.span.start).unwrap_or_default();
             let line = self.line(it.span.start);
-            // `onClick={(save)}` is `save`, as discovery and the walk read it.
-            let handed = match c.expression.as_expression().map(Expression::without_parentheses) {
+            // `onClick={(save)}` is `save`, and a type-only wrapper what it wraps, as discovery and the walk read it.
+            let handed = match c.expression.as_expression().map(Expression::get_inner_expression) {
                 // A parameter of that name hides what the file makes: `Button({ save })`'s `save` is a prop,
                 // unless a block's binding nearer the prop hides the parameter in turn (`read_from_param`).
                 Some(Expression::Identifier(id)) if self.read_from_param(id.name.as_str()) => {
@@ -772,6 +789,16 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 Some(e @ Expression::CallExpression(_)) if self.makes_fn(e) => {
                     self.made(it.span.start, None);
                     Some(None)
+                }
+                // Any other call of a name the file resolves (`makeHandler()`) may return a function only a walk sees; a
+                // local's or a parameter's is read where it is bound (`const useCallback = (f, d) => d`).
+                Some(Expression::CallExpression(c))
+                    if named_path(&c.callee).is_some_and(|(root, _)| {
+                        !self.read_from_param(root) && !self.scopes.last().is_some_and(|(s, _)| s.local(root))
+                    }) =>
+                {
+                    self.out.jsx_calls.insert((line, inside.clone(), event.clone()));
+                    None
                 }
                 _ => None,
             };
@@ -874,7 +901,8 @@ impl Lookup<'_, '_> {
             // A line site with an event is found by an inline handler of that event on the line; a named
             // one only by its name (`flow::site_match`).
             let attrs = || p.into_iter().flat_map(|p| &p.jsx_lines).filter(|(_, i, ev, _)| renders(i) && ev == event);
-            if !attrs().any(|(l, _, _, n)| *l == line && n.is_none()) && !blind {
+            let called = p.is_some_and(|p| p.jsx_calls.iter().any(|(l, i, ev)| *l == line && renders(i) && ev == event));
+            if !attrs().any(|(l, _, _, n)| *l == line && n.is_none()) && !blind && !called {
                 h.problem = Some(format!("no {event} handler is at {site}"));
                 let sites: BTreeSet<(String, &str)> = attrs()
                     .map(|(l, i, _, n)| (n.as_ref().map_or_else(|| format!("{srel}:{l}"), |n| format!("{srel}:{n}")), i.as_str()))
@@ -1778,6 +1806,46 @@ mod tests {
             event: Some("Click".into()),
             site: Some("App.tsx:save".into()),
         };
+        let walked =
+            crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+        assert!(walked.is_ok(), "the walk finds it");
+    }
+
+    /// An inline handler behind a type-only wrapper (`(() => …) as () => void`) is found by its line, as the walk reads
+    /// it; one a call returns (`onClick={makeHandler()}`) may be a function only a walk sees: unsettled, never broken.
+    #[test]
+    fn a_wrapped_or_called_inline_handler_is_not_broken() {
+        let app = "function makeHandler() {\n  return () => fetch(\"/made\");\n}\nexport function App() {\n  return <main>\n    \
+                   <button onClick={(() => fetch(\"/save\")) as () => void}>Save</button>\n    \
+                   <button onClick={makeHandler()}>Made</button>\n  </main>;\n}\n";
+        let files = [("App.tsx", app)];
+        let sources =
+            workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        for site in ["App.tsx:6", "App.tsx:7"] {
+            let h = health_of(&files, "App.tsx#App", site, Some("Click"));
+            assert_eq!(h.problem, None, "{site}: {h:?}");
+            let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+            let walked =
+                crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+            assert!(walked.is_ok(), "{site}: the walk finds it");
+        }
+        // A line with no handler stays broken.
+        let h = health_of(&files, "App.tsx#App", "App.tsx:5", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+    }
+
+    /// So does a workspace function called through a local alias (`const render = renderButton; render()`), as the
+    /// walk calls what the name holds; the walk agrees.
+    #[test]
+    fn an_event_site_in_a_function_called_through_an_alias_is_found() {
+        let app = "function save() {}\nfunction renderButton() {\n  return <button onClick={save}>Save</button>;\n}\n\
+                   export function App() {\n  const render = renderButton;\n  return <main>{render()}</main>;\n}\n";
+        let files = [("App.tsx", app)];
+        let h = health_of(&files, "App.tsx#App", "App.tsx:save", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+        let sources =
+            workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("App.tsx:save".into()) };
         let walked =
             crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
         assert!(walked.is_ok(), "the walk finds it");

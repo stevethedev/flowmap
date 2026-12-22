@@ -936,12 +936,69 @@ impl<'w, 'a> Schedules<'w, 'a> {
                 }
                 self.ws
                     .resolve(self.file, id.name.as_str())
-                    .and_then(|(file, name)| self.ws.files.at(file).fns.get(&name))
-                    .is_some_and(returns_repeat)
+                    .and_then(|(file, name)| self.ws.files.at(file).fns.get(&name).map(|def| (file, def)))
+                    .is_some_and(|(file, def)| repeats_through(self.ws, file, def, HELPER_DEPTH))
             }
             _ => false,
         }
     }
+}
+
+/// How many helpers deep a helper's returned call is followed (`return defaults()`): a cycle stops there.
+const HELPER_DEPTH: usize = 4;
+
+/// Whether workspace function `def` of `file` returns repeating options (`returns_repeat`), or returns a call to a
+/// workspace function that does, `depth` helpers deep, as the walk calls through them.
+fn repeats_through(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, depth: usize) -> bool {
+    returns_repeat(def)
+        || depth > 0
+            && returned_callees(def).iter().any(|n| {
+                ws.resolve(file, n)
+                    .and_then(|(f, name)| ws.files.at(f).fns.get(&name).map(|d| (f, d)))
+                    .is_some_and(|(f, d)| repeats_through(ws, f, d, depth - 1))
+            })
+}
+
+/// The names a function's returns call (`return defaults()`, awaited too), not those of the functions it makes.
+fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
+    fn callee(e: &Expression<'_>) -> Option<String> {
+        let e = match e.get_inner_expression() {
+            Expression::AwaitExpression(a) => a.argument.get_inner_expression(),
+            e => e,
+        };
+        match e {
+            Expression::CallExpression(c) => match c.callee.without_parentheses() {
+                Expression::Identifier(id) => Some(id.name.to_string()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    struct Calls {
+        calls: Vec<String>,
+        entered: bool,
+    }
+    impl<'a> Visit<'a> for Calls {
+        fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+            self.calls.extend(it.argument.as_ref().and_then(callee));
+        }
+        fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+            if !self.entered {
+                self.entered = true;
+                walk::walk_function_body(self, it);
+            }
+        }
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let mut c = Calls { calls: Vec::new(), entered: false };
+    match def {
+        FnDef::Func(func) => func.body.iter().for_each(|b| c.visit_function_body(b)),
+        FnDef::Arrow(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => c.visit_function_body(b),
+            other => c.calls.extend(other.as_expression().and_then(callee)),
+        },
+    }
+    c.calls
 }
 
 /// Whether a sink's class or method names `name`, `*` any, as the catalog matches them (`Catalog::sink`).
@@ -3894,6 +3951,29 @@ mod tests {
         }
         let plain = main("function opts() {\n  const base = { delay: 1000 };\n  return { ...base };\n}");
         assert_eq!(schedules(&[("main.ts", &plain)], ""), Vec::<String>::new(), "{plain}");
+    }
+
+    /// A helper that returns another helper's call (`return defaults()`) repeats when that one does, as the walk calls
+    /// it through, a few helpers deep; one that cycles does not.
+    #[test]
+    fn a_helper_returning_a_helpers_options_repeats() {
+        let main = |helpers: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\n{helpers}\nexport function main() {{\n  const q = new Queue(\"mail\");\n  \
+                 q.add(\"x\", {{}}, options());\n}}\n"
+            )
+        };
+        for helpers in [
+            "function defaults() {\n  return { repeat: { every: 1000 } };\n}\nfunction options() {\n  return defaults();\n}",
+            "const defaults = () => ({ repeat: { every: 1000 } });\nconst options = async () => await defaults();",
+        ] {
+            let text = main(helpers);
+            assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+        let cycle = main("function a(): object {\n  return options();\n}\nfunction options(): object {\n  return a();\n}");
+        assert_eq!(schedules(&[("main.ts", &cycle)], ""), Vec::<String>::new(), "{cycle}");
     }
 
     /// A schedule in a function under a name the setup gives a value twice (`let run = …; run = …; run()`) is not
