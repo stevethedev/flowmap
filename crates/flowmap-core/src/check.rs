@@ -530,8 +530,9 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             .into_iter()
             .chain(args)
             .filter_map(|(root, path)| match self.aliases.get(&(inside.clone(), root.to_owned())) {
+                _ if self.read_from_param(root) => None,
                 Some(target) => Some(path.strip_prefix(root).map_or_else(|| target.clone(), |rest| format!("{target}{rest}"))),
-                None => (!self.read_from_param(root) && !self.scopes.last().is_some_and(|(s, _)| s.local(root))).then_some(path),
+                None => (!self.scopes.last().is_some_and(|(s, _)| s.local(root))).then_some(path),
             })
             .collect();
         self.out.calls_named.extend(named.into_iter().map(|n| (inside.clone(), n)));
@@ -1843,6 +1844,16 @@ mod tests {
         let files = [("App.tsx", app)];
         let h = health_of(&files, "App.tsx#App", "App.tsx:save", Some("Click"));
         assert_eq!(h.problem, None, "{h:?}");
+        // A parameter of the alias's name in a function it makes is not the alias (`items.map((render) => render())`).
+        let shadowed = "function save() {}\nfunction renderButton() {\n  return <button onClick={save}>Save</button>;\n}\n\
+                        export function App({ items }) {\n  const render = renderButton;\n  return <main>{items.map((render) => render())}</main>;\n}\n";
+        let h = health_of(&[("App.tsx", shadowed)], "App.tsx#App", "App.tsx:save", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+        let sources = workspace::Sources::from_files(Path::new("/src"), vec![("App.tsx".to_owned(), shadowed.to_owned())]);
+        let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("App.tsx:save".into()) };
+        let walked =
+            crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+        assert!(walked.is_err(), "nor does the walk find it");
         let sources =
             workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
         let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("App.tsx:save".into()) };

@@ -959,7 +959,8 @@ fn repeats_through(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, depth: usiz
             })
 }
 
-/// The names a function's returns call (`return defaults()`, awaited too), not those of the functions it makes.
+/// The names a function's returns call (`return defaults()`, awaited too), not those of the functions it makes, nor
+/// a parameter or local of its own, which holds what the walk calls (`function options(defaults) { return defaults() }`).
 fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
     fn callee(e: &Expression<'_>) -> Option<String> {
         let e = match e.get_inner_expression() {
@@ -967,20 +968,25 @@ fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
             e => e,
         };
         match e {
-            Expression::CallExpression(c) => match c.callee.without_parentheses() {
+            Expression::CallExpression(c) => match c.callee.get_inner_expression() {
                 Expression::Identifier(id) => Some(id.name.to_string()),
                 _ => None,
             },
             _ => None,
         }
     }
-    struct Calls {
+    struct Returns {
         calls: Vec<String>,
+        bound: BTreeSet<String>,
         entered: bool,
     }
-    impl<'a> Visit<'a> for Calls {
+    impl<'a> Visit<'a> for Returns {
         fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
             self.calls.extend(it.argument.as_ref().and_then(callee));
+        }
+        fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+            self.bound.extend(it.id.get_binding_identifiers().into_iter().map(|id| id.name.to_string()));
+            walk::walk_variable_declarator(self, it);
         }
         fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
             if !self.entered {
@@ -988,9 +994,20 @@ fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
                 walk::walk_function_body(self, it);
             }
         }
+        // A function it declares binds its name here (its body is its own, and `entered` skips it).
+        fn visit_statement(&mut self, it: &Statement<'a>) {
+            if let Statement::FunctionDeclaration(f) = it {
+                self.bound.extend(f.id.as_ref().map(|id| id.name.to_string()));
+            }
+            walk::walk_statement(self, it);
+        }
         fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
     }
-    let mut c = Calls { calls: Vec::new(), entered: false };
+    let params = match def {
+        FnDef::Func(func) => &func.params,
+        FnDef::Arrow(a) => &a.params,
+    };
+    let mut c = Returns { calls: Vec::new(), bound: params_of(params).into_iter().collect(), entered: false };
     match def {
         FnDef::Func(func) => func.body.iter().for_each(|b| c.visit_function_body(b)),
         FnDef::Arrow(a) => match &a.body {
@@ -998,7 +1015,8 @@ fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
             other => c.calls.extend(other.as_expression().and_then(callee)),
         },
     }
-    c.calls
+    let Returns { calls, bound, .. } = c;
+    calls.into_iter().filter(|n| !bound.contains(n)).collect()
 }
 
 /// Whether a sink's class or method names `name`, `*` any, as the catalog matches them (`Catalog::sink`).
@@ -3986,6 +4004,17 @@ mod tests {
         }
         let cycle = main("function a(): object {\n  return options();\n}\nfunction options(): object {\n  return a();\n}");
         assert_eq!(schedules(&[("main.ts", &cycle)], ""), Vec::<String>::new(), "{cycle}");
+        // A parameter or local of the helper's name is not the workspace helper: the walk calls what it holds.
+        let defaults = "function defaults() {\n  return { repeat: { every: 1000 } };\n}\n";
+        for helper in [
+            "function options(defaults?: () => object) {\n  return defaults?.() ?? {};\n}",
+            "function options(defaults = () => ({})) {\n  return defaults();\n}",
+            "function options() {\n  const defaults = () => ({});\n  return defaults();\n}",
+            "function options() {\n  function defaults() {\n    return {};\n  }\n  return defaults();\n}",
+        ] {
+            let text = main(&format!("{defaults}{helper}"));
+            assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
+        }
     }
 
     /// A schedule in a function under a name the setup gives a value twice (`let run = …; run = …; run()`) is not
