@@ -913,9 +913,10 @@ impl<'w, 'a> Schedules<'w, 'a> {
 
     /// Whether options repeat: `{ repeat: … }`, a `const` local holding one (`repeat_locals`), or
     /// a call to a workspace function whose returned object has a `repeat` key of its own, awaited or not.
-    /// An object spreading such options repeats too (`{ ...opts }`), as the walk flattens the spread.
+    /// An object spreading such options repeats too (`{ ...opts }`), as the walk flattens the spread. A type-only
+    /// wrapper (`as const`, `satisfies`, `!`) is read through, as the walk evaluates it.
     fn repeats(&self, options: &Expression<'_>) -> bool {
-        match options.without_parentheses() {
+        match options.get_inner_expression() {
             Expression::ObjectExpression(o) => {
                 has_repeat(o)
                     || o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(s) if self.repeats(&s.argument)))
@@ -961,7 +962,7 @@ fn returns_repeat(def: &FnDef<'_>) -> bool {
         FnDef::Arrow(a) => match &a.body {
             ArrowFunctionBody::FunctionBody(b) => body_returns_repeat(b),
             other => {
-                matches!(other.as_expression().map(Expression::without_parentheses), Some(Expression::ObjectExpression(o)) if has_repeat(o))
+                matches!(other.as_expression().map(Expression::get_inner_expression), Some(Expression::ObjectExpression(o)) if has_repeat(o))
             }
         },
     }
@@ -979,7 +980,7 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
     }
     impl<'a> Visit<'a> for Returns {
         fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
-            match it.argument.as_ref().map(Expression::without_parentheses) {
+            match it.argument.as_ref().map(Expression::get_inner_expression) {
                 Some(Expression::ObjectExpression(o)) => self.found |= has_repeat(o),
                 Some(Expression::Identifier(id)) => self.returned.push(id.name.to_string()),
                 _ => {}
@@ -1004,7 +1005,7 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
             _ => None,
         })
         .flatten()
-        .filter_map(|d| match (&d.id, d.init.as_ref().map(Expression::without_parentheses)) {
+        .filter_map(|d| match (&d.id, d.init.as_ref().map(Expression::get_inner_expression)) {
             (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(o))) if has_repeat(o) => Some(id.name.as_str()),
             _ => None,
         })
@@ -3824,6 +3825,30 @@ mod tests {
     /// Options spread from repeating ones repeat (`{ ...opts }`), as the walk flattens the spread: a
     /// `const` holding them, a nested literal, a helper's result. Spread from options that do not
     /// repeat, or from a `let` assigned again, they do not (Rule 6.18).
+    /// Options behind a type-only wrapper (`as const`, `satisfies`, `!`) repeat, as the walk reads through it, in
+    /// discovery and the check alike.
+    #[test]
+    fn options_behind_a_type_assertion_repeat() {
+        let main = |before: &str, options: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nexport function main() {{\n  const q = new Queue(\"mail\");\n{before}  \
+                 q.add(\"x\", {{}}, {options});\n}}\n"
+            )
+        };
+        for (before, options) in [
+            ("", "{ repeat: { every: 1000 } } as const"),
+            ("", "{ repeat: { every: 1000 } } satisfies object"),
+            ("", "{ ...({ repeat: { every: 1000 } } as const) }"),
+            ("  const opts = { repeat: { every: 1000 } } as const;\n", "opts"),
+            ("  const opts = { repeat: { every: 1000 } };\n", "opts!"),
+        ] {
+            let text = main(before, options);
+            assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+    }
+
     #[test]
     fn options_spread_from_a_repeating_const_repeat() {
         let main = |before: &str, options: &str| {

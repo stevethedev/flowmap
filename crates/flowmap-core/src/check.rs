@@ -10,9 +10,10 @@ use crate::suggest::{MadeFns, Opens, def_span};
 use crate::workspace::{File, FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    ArrowFunctionBody, ArrowFunctionExpression, BindingPattern, BlockStatement, CallExpression, CatchClause, Expression, ForInStatement,
-    ForOfStatement, ForStatement, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, ObjectPropertyKind, Statement, SwitchStatement, TSTypeAnnotation, VariableDeclarator,
+    ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, BindingPattern, BlockStatement, CallExpression, CatchClause,
+    Expression, ForInStatement, ForOfStatement, ForStatement, FormalParameters, FunctionBody, JSXAttribute, JSXAttributeName,
+    JSXAttributeValue, JSXElementName, JSXOpeningElement, ObjectProperty, ObjectPropertyKind, Statement, SwitchStatement, TSTypeAnnotation,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
@@ -102,7 +103,8 @@ struct Places {
     /// The components each indexed function renders by a name (`<Child />`): the walk collects a
     /// site's handlers in each (`flow::eval_jsx`).
     renders: BTreeSet<(String, String)>,
-    /// The names each indexed function calls (`renderButton()`) or hands a call (`items.map(renderRow)`):
+    /// The names each indexed function calls, or dotted paths from one (`renderButton()`, `views.renderButton()`), or
+    /// hands a call by a bare name (`items.map(renderRow)`):
     /// the walk enters the workspace functions they resolve to, and collects a site's handlers there too.
     /// One resolving to none (`fetch()`) is not entered, so it hides nothing, unlike a component.
     calls_named: BTreeSet<(String, String)>,
@@ -480,22 +482,29 @@ fn literal_fns(e: &Expression<'_>, out: &mut Vec<u32>) {
     }
 }
 
+/// A name, or a dotted path from one (`views.renderButton`), with its root: what `Workspace::resolve` follows.
+fn named_path<'e>(e: &'e Expression<'_>) -> Option<(&'e str, String)> {
+    match e.without_parentheses() {
+        Expression::Identifier(id) => Some((id.name.as_str(), id.name.to_string())),
+        Expression::StaticMemberExpression(m) => named_path(&m.object).map(|(root, path)| (root, format!("{path}.{}", m.property.name))),
+        _ => None,
+    }
+}
+
 impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        let callee = match it.callee.without_parentheses() {
-            Expression::Identifier(id) => Some(id),
-            _ => None,
-        };
+        // A function handed by a bare name runs (`items.map(renderRow)`); the walk does not run one handed through a
+        // namespace (`items.map(views.renderRow)`), though it calls one (`views.renderButton()`).
         let args = it.arguments.iter().filter_map(|a| match a.as_expression().map(Expression::without_parentheses) {
-            Some(Expression::Identifier(id)) => Some(id),
+            Some(Expression::Identifier(id)) => Some((id.name.as_str(), id.name.to_string())),
             _ => None,
         });
-        // A parameter or a local of the name is not the workspace function it would resolve to.
-        let named: Vec<String> = callee
+        // A parameter or a local of the root's name is not the workspace function it would resolve to.
+        let named: Vec<String> = named_path(&it.callee)
             .into_iter()
             .chain(args)
-            .filter(|id| !self.read_from_param(&id.name) && !self.scopes.last().is_some_and(|(s, _)| s.local(&id.name)))
-            .map(|id| id.name.to_string())
+            .filter(|(root, _)| !self.read_from_param(root) && !self.scopes.last().is_some_and(|(s, _)| s.local(root)))
+            .map(|(_, path)| path)
             .collect();
         if !named.is_empty() {
             let inside = self.inside(it.span.start).unwrap_or_default();
@@ -595,9 +604,21 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         self.nest(start, |v| walk::walk_statement(v, it));
     }
 
+    // A function bound to a name, by a declarator (React's `useCallback` keeping one too), an assignment or an object
+    // property, runs only where it is called: calls in it are nested.
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        let start = it.init.as_ref().map(Expression::without_parentheses).filter(|e| is_fn(e)).map(|e| e.span().start);
+        let start = it.init.as_ref().map(Expression::without_parentheses).filter(|e| is_fn(e) || self.makes_fn(e)).map(|e| e.span().start);
         self.nest(start, |v| walk::walk_variable_declarator(v, it));
+    }
+
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        let start = Some(it.right.without_parentheses()).filter(|e| is_fn(e)).map(|e| e.span().start);
+        self.nest(start, |v| walk::walk_assignment_expression(v, it));
+    }
+
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let start = Some(it.value.without_parentheses()).filter(|e| is_fn(e)).map(|e| e.span().start);
+        self.nest(start, |v| walk::walk_object_property(v, it));
     }
 
     // A function's parameters, read just before its body, hide what the file makes under their
@@ -1234,6 +1255,25 @@ mod tests {
         assert_eq!(sites, [Some("jobs/main.ts:3"), Some("jobs/main.ts:4"), Some("jobs/main.ts:6")], "{lost:?}");
     }
 
+    /// So it is when that function is made by assignment, held in an object, or kept by `useCallback`: each runs
+    /// only where it is called, so the key names neither handler.
+    #[test]
+    fn a_key_in_an_assigned_held_or_callback_function_run_later_is_not_offered() {
+        for (decl, open, close, call) in [
+            ("let later: () => void;", "later = () => {", "};", "later();"),
+            ("void 0;", "const jobs = { later: () => {", "} };", "jobs.later();"),
+            ("void 0;", "const later = useCallback(() => {", "}, []);", "later();"),
+        ] {
+            let text = format!(
+                "import * as queue from \"bullish\";\nimport {{ useCallback }} from \"react\";\nexport function main(): void {{\n  {decl}\n  \
+                 {open}\n    queue.consume(\"digest\", (job: string) => job);\n  {close}\n  \
+                 queue.consume(\"digest\", (job: string) => job + \"!\");\n  {call}\n}}\n"
+            );
+            let h = health(&[("jobs/main.ts", &text)], "jobs/main.ts#main", "jobs/main.ts:6");
+            assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, None), "{open}: {h:?}");
+        }
+    }
+
     /// Functions made on one line in different functions: the line's key is the first one's,
     /// which the walk running the other never meets, so no key is offered there, and a lost
     /// site is offered the line.
@@ -1641,6 +1681,34 @@ mod tests {
         let held = "export function App(props) {\n  const Shown = props.as;\n  return <Shown />;\n}\n";
         let h = health_of(&[("App.tsx", held), ("Child.tsx", child)], "App.tsx#App", "Child.tsx:6", Some("Click"));
         assert_eq!(h.problem, None, "{h:?}");
+    }
+
+    /// So does a function called through a namespace import (`views.renderButton()`), which `Workspace::resolve`
+    /// follows; a parameter of the root's name is not it. One handed through it (`items.map(views.renderRow)`) the
+    /// walk does not run, and the check agrees.
+    #[test]
+    fn an_event_site_in_a_function_called_through_a_namespace_is_found() {
+        let app = "import * as views from \"./views\";\nexport function App(items: string[]) {\n  \
+                   return <main>{views.renderButton()}{items.map(views.renderRow)}</main>;\n}\n\
+                   export function Shadowed(views: { renderButton(): unknown }) {\n  return <main>{views.renderButton()}</main>;\n}\n";
+        let views = "function save() {}\nexport function renderButton() {\n  return <button onClick={save}>Save</button>;\n}\n\
+                     export function renderRow(item: string) {\n  return <li onClick={() => item}>{item}</li>;\n}\n";
+        let files = [("App.tsx", app), ("views.tsx", views)];
+        let h = health_of(&files, "App.tsx#App", "views.tsx:save", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+        let h = health_of(&files, "App.tsx#App", "views.tsx:6", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+        let h = health_of(&files, "App.tsx#Shadowed", "views.tsx:save", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+        // And the walk finds each.
+        let sources =
+            workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        for (site, found) in [("views.tsx:save", true), ("views.tsx:6", false)] {
+            let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+            let walked =
+                crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+            assert_eq!(walked.is_ok(), found, "{site}");
+        }
     }
 
     /// The walk collects a site's handler in a workspace function the entry calls, or hands to a
