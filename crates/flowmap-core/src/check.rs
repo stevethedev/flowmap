@@ -359,6 +359,11 @@ impl Visitor<'_, '_, '_> {
         scope.makes_fn(&self.names.ws.files.at(self.names.file).imports, &|n| self.read_from_param(n), e)
     }
 
+    /// Where the function `e` makes starts, when it makes one: a literal, or React's `useCallback` keeping one.
+    fn bound_fn(&self, e: &Expression<'_>) -> Option<u32> {
+        Some(e.without_parentheses()).filter(|e| is_fn(e) || self.makes_fn(e)).map(|e| e.span().start)
+    }
+
     /// Whether `name` is read from a parameter of a function around: one a block's binding nearer it does not hide,
     /// as discovery reads it (`suggest::Scopes::params_hidden`).
     fn read_from_param(&self, name: &str) -> bool {
@@ -604,20 +609,20 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         self.nest(start, |v| walk::walk_statement(v, it));
     }
 
-    // A function bound to a name, by a declarator (React's `useCallback` keeping one too), an assignment or an object
-    // property, runs only where it is called: calls in it are nested.
+    // A function bound to a name, by a declarator, an assignment or an object property, runs only where it is called:
+    // calls in it are nested (`bound_fn`).
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        let start = it.init.as_ref().map(Expression::without_parentheses).filter(|e| is_fn(e) || self.makes_fn(e)).map(|e| e.span().start);
+        let start = it.init.as_ref().and_then(|e| self.bound_fn(e));
         self.nest(start, |v| walk::walk_variable_declarator(v, it));
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        let start = Some(it.right.without_parentheses()).filter(|e| is_fn(e)).map(|e| e.span().start);
+        let start = self.bound_fn(&it.right);
         self.nest(start, |v| walk::walk_assignment_expression(v, it));
     }
 
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
-        let start = Some(it.value.without_parentheses()).filter(|e| is_fn(e)).map(|e| e.span().start);
+        let start = self.bound_fn(&it.value);
         self.nest(start, |v| walk::walk_object_property(v, it));
     }
 
@@ -1263,6 +1268,8 @@ mod tests {
             ("let later: () => void;", "later = () => {", "};", "later();"),
             ("void 0;", "const jobs = { later: () => {", "} };", "jobs.later();"),
             ("void 0;", "const later = useCallback(() => {", "}, []);", "later();"),
+            ("let later: () => void;", "later = useCallback(() => {", "}, []);", "later();"),
+            ("void 0;", "const jobs = { later: useCallback(() => {", "}, []) };", "jobs.later();"),
         ] {
             let text = format!(
                 "import * as queue from \"bullish\";\nimport {{ useCallback }} from \"react\";\nexport function main(): void {{\n  {decl}\n  \

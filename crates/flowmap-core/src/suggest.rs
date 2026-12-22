@@ -3822,9 +3822,6 @@ mod tests {
         }
     }
 
-    /// Options spread from repeating ones repeat (`{ ...opts }`), as the walk flattens the spread: a
-    /// `const` holding them, a nested literal, a helper's result. Spread from options that do not
-    /// repeat, or from a `let` assigned again, they do not (Rule 6.18).
     /// Options behind a type-only wrapper (`as const`, `satisfies`, `!`) repeat, as the walk reads through it, in
     /// discovery and the check alike.
     #[test]
@@ -3849,6 +3846,9 @@ mod tests {
         }
     }
 
+    /// Options spread from repeating ones repeat (`{ ...opts }`), as the walk flattens the spread: a
+    /// `const` holding them, a nested literal, a helper's result. Spread from options that do not
+    /// repeat, or from a `let` assigned again, they do not (Rule 6.18).
     #[test]
     fn options_spread_from_a_repeating_const_repeat() {
         let main = |before: &str, options: &str| {
