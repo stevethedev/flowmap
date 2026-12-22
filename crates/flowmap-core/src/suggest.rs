@@ -1004,12 +1004,16 @@ struct Entries<'f, 'a> {
 
 /// The dotted callees a function's body calls (`run`, `jobs.run`), outside the functions it makes,
 /// which may never run, each with where it is first called. A name the body gives a value twice
-/// (`let run = …; run = …`) is none of them: which definition a call runs is not read without a walk.
+/// (`let run = …; run = …`) is none of them, nor is a path from it (`jobs.run` after `jobs = …` twice):
+/// which definition a call runs is not read without a walk.
 fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
     let mut c = Called::default();
     walk_own_body(&mut c, def);
     let Called { mut calls, defined } = c;
-    calls.retain(|name, _| defined.get(name).is_none_or(|n| *n < 2));
+    calls.retain(|path, _| {
+        let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
+        defined.get(root).is_none_or(|n| *n < 2)
+    });
     calls
 }
 
