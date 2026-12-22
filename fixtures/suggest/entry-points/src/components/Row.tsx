@@ -169,3 +169,29 @@ export function RowBlockLetAssigned(ready: boolean) {
   }
   return null
 }
+
+// A class it only declares does not run its fields: one that assigns the handler leaves it a function. Offered.
+export function RowClassField() {
+  let save = () => fetch('/class-field-save')
+  class Reset {
+    field = (save = null as never)
+  }
+  void Reset
+  return <button onClick={save}>Save</button>
+}
+
+// The same for an object holding the handler.
+export function RowHeldClassField() {
+  let handlers = { save: () => fetch('/held-class-field-save') }
+  class Reset {
+    field = (handlers = null as never)
+  }
+  void Reset
+  return <button onClick={handlers.save}>Save</button>
+}
+
+// A handler behind a type-only wrapper is the function it wraps, as the walk reads it: offered.
+export function RowWrapped() {
+  const save = (() => fetch('/wrapped-save')) as () => Promise<Response>
+  return <button onClick={save}>Save</button>
+}

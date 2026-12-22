@@ -521,6 +521,9 @@ impl<'a> Visit<'a> for HeldPaths<'_> {
 
     // An expression-bodied arrow too (`() => (save = null)`): what it assigns binds nothing until it is called.
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    // Nor a class it only declares: its fields run when it is made (`class Reset { field = (save = null) }`).
+    fn visit_class_body(&mut self, _: &ClassBody<'a>) {}
 }
 
 /// The name an assignment's target binds again, when it is a name (`x = …`, `x++`, `for (x of …)`),
@@ -771,9 +774,10 @@ struct Made<'f> {
 
 /// A function, or React's `useCallback` of one (`useCallback(f)`, `React.useCallback(f)`), as
 /// the walk reads the hook (`hook_name`); another `useCallback` is any call, and so is an imported
-/// one a local `hidden` names hides (`const useCallback = …` inside a function).
+/// one a local `hidden` names hides (`const useCallback = …` inside a function). A type-only wrapper (`as`,
+/// `satisfies`, `!`) is what it wraps, as the walk reads it.
 fn is_fn(imports: &HashMap<String, workspace::Import>, hidden: &dyn Fn(&str) -> bool, e: &Expression<'_>) -> bool {
-    match e.without_parentheses() {
+    match e.get_inner_expression() {
         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
         Expression::CallExpression(c) => {
             let hook = workspace::react_hook(imports, hidden, &c.callee).is_some_and(|h| h == "useCallback");
@@ -837,6 +841,9 @@ impl<'a> Visit<'a> for Made<'_> {
 
     // An expression-bodied arrow too (`() => (save = null)`): what it assigns binds nothing until it is called.
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    // Nor a class it only declares: its fields run when it is made (`class Reset { field = (save = null) }`).
+    fn visit_class_body(&mut self, _: &ClassBody<'a>) {}
 }
 
 /// Where something starts and ends in its file's text.
