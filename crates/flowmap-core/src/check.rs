@@ -572,7 +572,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         // and a later `queue.process("audit", …)` does not get it either.
         // Nor when a call in its arguments has the same key (`queue.make("digest", f)`): the walk makes that one's
         // function first, and it claims the key.
-        let own = key.filter(|k| handed == 1 && first && !argument_calls_key(self.text, &it.arguments, k));
+        let own = key.filter(|k| handed == 1 && first && !argument_calls_key(self.text, &it.arguments, k, &|e| self.names.hands_fn(e)));
         for (i, e) in it.arguments.iter().enumerate().filter_map(|(i, a)| Some((i, a.as_expression()?))) {
             if handler.is_some_and(|h| h != i) {
                 continue;
@@ -834,20 +834,26 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     }
 }
 
-/// Whether a call inside `args` has the key `key` (`queue.make("digest", f)` in `queue.process("digest", …)`).
-fn argument_calls_key(text: &str, args: &[oxc_ast::ast::Argument<'_>], key: &str) -> bool {
+/// Whether a call inside `args` that is handed a function (`hands`) has the key `key` (`queue.make("digest", f)` in
+/// `queue.process("digest", …)`), as the walk makes it while evaluating them; not one in a function they hold, which
+/// runs later.
+fn argument_calls_key(text: &str, args: &[oxc_ast::ast::Argument<'_>], key: &str, hands: &dyn Fn(&Expression<'_>) -> bool) -> bool {
     struct Keys<'t> {
         text: &'t str,
         key: &'t str,
+        hands: &'t dyn Fn(&Expression<'_>) -> bool,
         found: bool,
     }
     impl<'a> Visit<'a> for Keys<'_> {
         fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-            self.found |= call_key_in(self.text, it).as_deref() == Some(self.key);
+            let handed = it.arguments.iter().any(|a| a.as_expression().is_none_or(|e| (self.hands)(e)));
+            self.found |= handed && call_key_in(self.text, it).as_deref() == Some(self.key);
             walk::walk_call_expression(self, it);
         }
+        fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
     }
-    let mut keys = Keys { text, key, found: false };
+    let mut keys = Keys { text, key, hands, found: false };
     for a in args {
         keys.visit_argument(a);
     }
@@ -1322,6 +1328,24 @@ mod tests {
         let trace = crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function))
             .map(|m| m.trace_at(crate::Level::Function).to_string());
         assert!(trace.as_ref().is_ok_and(|t| t.contains("/first") && !t.contains("/second")), "{trace:?}");
+        // A nested call handed no function claims nothing, nor does one in a function the call is handed, which runs
+        // later: the key is the line's, and offered.
+        let offered = |text: &str, wants: &str| {
+            let h = health(&[("jobs.ts", text)], "jobs.ts#main", "jobs.ts:6");
+            assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, Some("jobs.ts:digest")), "{text}: {h:?}");
+            let sources = workspace::Sources::from_files(Path::new("/src"), vec![("jobs.ts".to_owned(), text.to_owned())]);
+            let trace =
+                crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function))
+                    .map(|m| m.trace_at(crate::Level::Function).to_string());
+            assert!(trace.as_ref().is_ok_and(|t| t.contains(wants)), "{text}: {trace:?}");
+        };
+        let unhanded = text.replace("queue.make(\"digest\", () => first())", "queue.make(\"digest\", \"x\")");
+        offered(&unhanded, "/second");
+        let later = text.replace(
+            "    queue.make(\"digest\", () => first()),\n    () => second(),\n",
+            "    \"x\",\n    () => { queue.make(\"digest\", () => first()); second(); },\n",
+        );
+        offered(&later, "/second");
     }
 
     /// A spread argument may hand a function (`queue.process("digest", ...[h])`), so its key is a site, as
