@@ -187,8 +187,14 @@ fn a_function_in_a_spread_argument_runs_by_the_call_key() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let started = Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) };
     let opts = Options::new(Tier::One, Level::Function);
+    // Diagnostics offers it, at the spread's argument: the start that runs it.
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> =
+        model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+    assert_eq!(starts, [(1, "worker.ts#main".to_owned(), Some("worker.ts:digest".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -1350,5 +1356,88 @@ fn a_key_a_module_level_jsx_handler_shares_starts_at_its_line() {
     let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:5".into()) };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#persist") && !trace.contains("store.ts#save"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A test a caller decided true with no `else` decides its box too: walked as an entry, the
+/// flag is unknown and `helper()` runs, registering the key first, so the start is the line (Rule 6.16).
+#[test]
+fn a_true_test_without_an_else_a_caller_decided_starts_at_its_line() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-true-no-else-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register(true);\n",
+        "}\n",
+        "export function register(flag: boolean): void {\n",
+        "  if (flag || helper()) queue.process(\"digest\", (b: string) => save(b));\n",
+        "}\n",
+        "function helper(): boolean {\n",
+        "  queue.process(\"digest\", (a: string) => erase(a));\n",
+        "  return true;\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> =
+        model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
+    assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:7".to_owned()))], "{:#?}", model.unknown_calls());
+    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:7".into()) };
+    let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+    assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A line that holds a call entry point's other argument (`registerAfter("daily", () => …, job)`) and a function
+/// handed to an unknown call: walked from a caller, the job is a function and the other argument does not run, but
+/// walked as an entry the job is unknown, so the line may find the other first. No start is offered at it.
+#[test]
+fn a_line_an_entry_points_other_argument_shares_offers_no_start() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-other-arg-line-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { registerAfter } from \"@acme/jobs\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "export function main(): void {\n",
+        "  register(save);\n",
+        "}\n",
+        "export function register(job: (a: string) => string): void {\n",
+        "  registerAfter(\"daily\", () => erase(\"wrong\"), job); queue.later((b: string) => save(b));\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let catalog = flowmap_core::catalog::Catalog::parse(
+        "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n",
+    )
+    .unwrap();
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = flowmap_core::catalog::Catalog::builtin().with(catalog);
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> = model
+        .unknown_calls()
+        .iter()
+        .filter(|u| u.site == "worker.ts:8")
+        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+        .collect();
+    // Whatever is offered must run `save` when reopened, never `erase`.
+    for (_, e, site) in &starts {
+        let Some(site) = site else { continue };
+        let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()) };
+        let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+        assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{site}: {trace}");
+    }
+    assert!(!starts.iter().any(|(_, _, s)| s.as_deref() == Some("worker.ts:8")), "{starts:?}");
     drop(std::fs::remove_dir_all(dir));
 }

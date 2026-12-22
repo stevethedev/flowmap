@@ -332,6 +332,9 @@ struct CallAt {
     key: Option<String>,
     /// The argument a call entry point names as its handler, when it names one.
     handler: Option<Span>,
+    /// That handler is a local's value (`registerAfter("x", () => …, job)`), not a function written there: walked as
+    /// an entry, a parameter may hold none, and the call's other arguments then run.
+    by_value: bool,
     span: Span,
     file: usize,
 }
@@ -2170,10 +2173,14 @@ impl<'a> Run<'_, 'a> {
     /// `yes` and `no` are the branches, so the one pruned is kept too (`pruned`).
     fn prune<B: Branch>(&mut self, frame: &Frame, test: &Expression<'_>, yes: &B, no: Option<&B>) -> Option<bool> {
         let d = self.decide(frame, test);
-        match d {
-            Some(true) => no.into_iter().for_each(|s| self.mark_decided(frame, s)),
-            Some(false) => self.mark_decided(frame, yes),
-            None => {}
+        match (d, no) {
+            (Some(true), Some(no)) => self.mark_decided(frame, no),
+            // No branch skipped, but the test may have been cut short (`flag || helper()`): walked as an entry it runs.
+            (Some(true), None) => {
+                self.decide_callers(&frame.box_id);
+            }
+            (Some(false), _) => self.mark_decided(frame, yes),
+            (None, _) => {}
         }
         d
     }
@@ -2292,6 +2299,9 @@ impl<'a> Run<'_, 'a> {
         if outside {
             let order = self.made.len();
             self.made.entry(at).or_insert(order);
+        } else if self.by_value_other_arg(frame.file, start) && self.decide_callers(&frame.box_id) {
+            // Walked as an entry, the handler may be unknown and this one run: it may be first on its line (Rule 6.16).
+            self.pruned.insert(at);
         }
         if self.site_handler
             && outside
@@ -2320,6 +2330,17 @@ impl<'a> Run<'_, 'a> {
             }
         }
         true
+    }
+
+    /// Whether `start` is in another argument than the handler of the nearest call entry point around it, one whose
+    /// handler is a local's value (`CallAt::by_value`).
+    fn by_value_other_arg(&self, file: usize, start: u32) -> bool {
+        self.call_keys
+            .iter()
+            .rev()
+            .filter(|c| c.file == file && (c.span.start..c.span.end).contains(&start))
+            .find(|c| c.handler.is_some())
+            .is_some_and(|c| c.by_value && c.handler.is_some_and(|h| !(h.start..h.end).contains(&start)))
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per kind of expression; the rules for each sit side by side")]
@@ -3335,6 +3356,10 @@ impl<'a> Run<'_, 'a> {
                 v => Some(v).filter(is_fn),
             })
             .map(Option::<&Val>::cloned)
+            .zip(&c.arguments)
+            // A spread of an array written with one function (`...[job => save(job)]`) hands that function, which the
+            // array's datum does not carry: the closure made there, the latest.
+            .map(|(v, a)| v.or_else(|| self.spread_fn(frame.file, a)))
             .collect();
         let Some(first) = handed.iter().position(Option::is_some) else {
             return Vec::new();
@@ -3378,6 +3403,20 @@ impl<'a> Run<'_, 'a> {
             }
         }
         out
+    }
+
+    /// The function a spread argument's written array holds, when it holds one and nothing else could be one
+    /// (`...[job => save(job)]`): the latest closure the walk made there.
+    fn spread_fn(&self, file: usize, a: &Argument<'_>) -> Option<Val> {
+        let Argument::SpreadElement(s) = a else { return None };
+        let Expression::ArrayExpression(arr) = s.argument.without_parentheses() else { return None };
+        let [ArrayExpressionElement::ArrowFunctionExpression(_) | ArrayExpressionElement::FunctionExpression(_)] = arr.elements.as_slice()
+        else {
+            return None;
+        };
+        let start = arr.elements.first().map(GetSpan::span)?.start;
+        let i = self.closures.iter().rposition(|cl| cl.file == file && cl.def.span_start() == start)?;
+        Some(Val::Closure(i))
     }
 
     /// Whether a DOM event or entry-point prop anywhere in `file` hands a function by the name a
@@ -4161,7 +4200,9 @@ impl<'a> Run<'_, 'a> {
         let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
         // Pushed first, so a registration's own handler is held to it, not to one around it.
         let handler_span = handler_expr.map(|e| e.without_parentheses().span());
-        self.call_keys.push(CallAt { key: key.clone(), handler: handler_span, span: c.span, file: frame.file });
+        let by_value = handler_expr
+            .is_some_and(|e| matches!(e.without_parentheses(), Expression::Identifier(id) if frame.locals.contains_key(id.name.as_str())));
+        self.call_keys.push(CallAt { key: key.clone(), handler: handler_span, by_value, span: c.span, file: frame.file });
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         // Not a call inside another argument of a registration around it (`wrap("x", before)`).
