@@ -28,3 +28,26 @@ export function DeferredNamed({ app }: { app: { get(path: string, handler: () =>
   const later = () => app.get('/later-named', async () => fetch('/later-named'))
   return <button onClick={later}>Later</button>
 }
+
+// An inline DOM handler behind a type-only wrapper runs on its event too.
+export function DeferredWrapped() {
+  return (
+    <button
+      onClick={
+        (() =>
+          cron.schedule(DAILY, async () => {
+            await fetch('/wrapped-deferred')
+          })) as () => void
+      }
+    >
+      Later
+    </button>
+  )
+}
+
+// A function an object holds and hands an element's event prop runs on the event: its route is not the component's
+// (`GET /held-later`).
+export function DeferredHeld({ app }: { app: { get(path: string, handler: () => Promise<Response>): void } }) {
+  const handlers = { save: () => app.get('/held-later', async () => fetch('/held-later')) }
+  return <button onClick={handlers.save}>Later</button>
+}

@@ -68,6 +68,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "deferred-route-button-click | DeferredRoute button Click | components/Deferred.tsx#DeferredRoute | User | Click | components/Deferred.tsx:22",
             // Nor one a function it makes under a name and hands the element registers (`GET /later-named`).
             "deferred-named-later-click | DeferredNamed later Click | components/Deferred.tsx#DeferredNamed | User | Click | components/Deferred.tsx:later",
+            "deferred-wrapped-button-click | DeferredWrapped button Click | components/Deferred.tsx#DeferredWrapped | User | Click | components/Deferred.tsx:36",
+            "deferred-held-save-click | DeferredHeld save Click | components/Deferred.tsx#DeferredHeld | User | Click | components/Deferred.tsx:save",
             // A React hook's callback runs when React calls it: what it registers is not offered, but
             // `useMemo`'s runs while rendering (not `effect`, `GET /effect` or `layout`).
             "schedule-memo | schedule memo | components/Effect.tsx#Effect | Scheduler | - | components/Effect.tsx:memo",
@@ -107,6 +109,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "row-held-wrapped-save-click | RowHeldWrapped save Click | components/Row.tsx#RowHeldWrapped | User | Click | components/Row.tsx:save",
             "row-named-wrapped-save-click | RowNamedWrapped save Click | components/Row.tsx#RowNamedWrapped | User | Click | components/Row.tsx:208",
             "row-kept-hook-save-click | RowKeptHook save Click | components/Row.tsx#RowKeptHook | User | Click | components/Row.tsx:save",
+            "row-default-reset-save-click | RowDefaultReset save Click | components/Row.tsx#RowDefaultReset | User | Click | components/Row.tsx:save",
+            "row-held-default-reset-save-click | RowHeldDefaultReset save Click | components/Row.tsx#RowHeldDefaultReset | User | Click | components/Row.tsx:save",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
@@ -117,6 +121,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "register-after-digest | registerAfter digest | jobs/after.ts#startAfter | Queue | - | jobs/after.ts:digest",
             "register-after-inline-digest | registerAfter inline-digest | jobs/after.ts#startInline | Queue | - | jobs/after.ts:inline-digest",
             "register-after-digest-job | registerAfter digest job | jobs/after.ts#startSpaced | Queue | - | jobs/after.ts:25",
+            "register-after-wrapped-job | registerAfter wrapped-job | jobs/after.ts#startWrappedJob | Queue | - | jobs/after.ts:wrapped-job",
+            "register-after-wrapped-named | registerAfter wrapped-named | jobs/after.ts#startWrappedNamed | Queue | - | jobs/after.ts:wrapped-named",
             // A written type that is a local alias, followed to the import it names.
             "register-after-aliased | registerAfter aliased | jobs/aliased.ts#startAliased | Queue | - | jobs/aliased.ts:aliased",
             // A registration inside the argument that runs first: offered, and the nearest registration decides.
@@ -251,6 +257,14 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         // Nor what a hook's function behind a type-only wrapper registers (`startWrappedHookRoutes`, `startWrappedEffect`).
         "wrapped-kept",
         "schedule-wrapped-effect",
+        // Nor what an inline DOM handler behind a type-only wrapper registers, or a held one an element is handed
+        // (`DeferredWrapped`, `DeferredHeld`).
+        "schedule-daily-2",
+        "held-later",
+        // Nor what an uncalled function registers: a block's destructured `run` is another binding, and a nested
+        // function's parameter default runs only when it is called (`startDestructuredBlock`, `startDefaultParam`).
+        "schedule-destructured-ghost",
+        "schedule-default-ghost",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
@@ -278,6 +292,17 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // A line site is held to the argument the entry point names too, when the call has no key.
     let spaced = &traces["register-after-digest-job"];
     assert!(spaced.contains("jobs/send.ts#sendDigest") && !spaced.contains("jobs/after.ts#before"), "{spaced}");
+    // Argument 2 behind a type-only wrapper is still the job, inline or named.
+    let wrapped = &traces["register-after-wrapped-job"];
+    assert!(wrapped.contains("jobs/send.ts#sendDigest") && !wrapped.contains("jobs/after.ts#before"), "{wrapped}");
+    let wrapped = &traces["register-after-wrapped-named"];
+    assert!(wrapped.contains("jobs/after.ts#digest") && !wrapped.contains("jobs/after.ts#before"), "{wrapped}");
+    // A nested function's parameter default does not reset the handler.
+    for (id, path) in
+        [("row-default-reset-save-click", "/default-reset-save"), ("row-held-default-reset-save-click", "/held-default-reset-save")]
+    {
+        assert!(traces[id].contains(path), "{id}: {}", traces[id]);
+    }
     // A hook's dependencies register where they are written, before a later registration of the key.
     let order = &traces["schedule-dep-order"];
     assert!(order.contains("/dep-order-first") && !order.contains("/dep-order-second"), "{order}");
