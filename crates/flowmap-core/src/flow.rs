@@ -3478,7 +3478,13 @@ impl<'a> Run<'_, 'a> {
             v.0.sort_unstable();
             v.0
         });
-        starts.iter().skip_while(|s| **s < from).take_while(|s| **s < to).any(|s| *s < start || usize::try_from(*s).is_ok_and(|s| s >= end))
+        let first = starts.partition_point(|s| *s < from);
+        starts
+            .get(first..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|s| **s < to)
+            .any(|s| *s < start || usize::try_from(*s).is_ok_and(|s| s >= end))
     }
 
     /// Whether closure `i`'s box was decided and a function a branch it skipped starts on the
