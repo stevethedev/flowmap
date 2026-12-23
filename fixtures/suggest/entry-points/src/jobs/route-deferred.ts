@@ -29,3 +29,14 @@ export function startHookRoutes(app: FastifyInstance): void {
   assigned = useCallback(() => {}, [app.get('/hook-dep-assigned', async () => fetch('/hook-dep-assigned'))])
   cron.schedule('hook-assigned', assigned)
 }
+
+// A kept function behind a type-only wrapper is still the hook's function: its route is not this setup's.
+export function startWrappedHookRoutes(app: FastifyInstance): void {
+  const later = useCallback(
+    (() => {
+      app.get('/wrapped-kept', async () => fetch('/wrapped-kept'))
+    }) as () => void,
+    [],
+  )
+  cron.schedule('hook-wrapped', later)
+}
