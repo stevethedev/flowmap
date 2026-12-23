@@ -44,7 +44,7 @@ export function RowParen() {
 }
 
 // Imported here, below the components above, so their lines stay where tests cite them.
-import { Component } from 'react'
+import { Component, useCallback } from 'react'
 import * as imported from './handlers'
 
 // Not a class's method or prop (`this.save`, `this.props.onSave`): the walk does not read a method as a value.
@@ -203,4 +203,25 @@ export function RowWrapped() {
 export function RowHeldWrapped() {
   const handlers = { save: () => fetch('/held-wrapped-save') } as { save: () => Promise<Response> }
   return <button onClick={handlers.save}>Save</button>
+}
+
+// A named handler behind a type-only wrapper runs by its line, as the walk finds it.
+export function RowNamedWrapped() {
+  const save = () => fetch('/named-wrapped')
+  return <button onClick={save as () => void}>Save</button>
+}
+
+// A block's own `useCallback` hides React's for the block's functions: `save` is null, not offered.
+export function RowBlockHook() {
+  {
+    const useCallback = (f: () => unknown) => (f ? null : null)
+    const save = useCallback(() => fetch('/block-hook'))
+    return <button onClick={save}>Save</button>
+  }
+}
+
+// React's, outside such a block, still keeps its function: offered.
+export function RowKeptHook() {
+  const save = useCallback(() => fetch('/kept-hook'), [])
+  return <button onClick={save}>Save</button>
 }

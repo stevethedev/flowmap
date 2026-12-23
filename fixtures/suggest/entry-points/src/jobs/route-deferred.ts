@@ -1,5 +1,6 @@
 import cron from 'node-cron'
 import type { FastifyInstance } from 'fastify'
+import { useCallback } from 'react'
 
 // A function a catalog handler entry is handed runs later, when the framework calls it: the setup
 // never runs its registrations (`route-deferred`, `route-option-deferred`).
@@ -18,4 +19,13 @@ export function startRoutes(app: FastifyInstance): void {
       })
     },
   })
+}
+
+// A hook a registration is handed keeps its function for later, but its dependencies run here (`/hook-dep`).
+export function startHookRoutes(app: FastifyInstance): void {
+  const later = useCallback(() => {}, [app.get('/hook-dep', async () => fetch('/hook-dep'))])
+  cron.schedule('hook-handed', later)
+  let assigned: () => void
+  assigned = useCallback(() => {}, [app.get('/hook-dep-assigned', async () => fetch('/hook-dep-assigned'))])
+  cron.schedule('hook-assigned', assigned)
 }
