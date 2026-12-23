@@ -1452,43 +1452,52 @@ fn a_line_an_entry_points_other_argument_shares_offers_no_start() {
 /// start is not the key, and whatever is offered runs only the function it was offered for (Rule 6.16).
 #[test]
 fn a_key_a_callers_object_decided_is_not_offered() {
-    let dir = std::env::temp_dir().join(format!("flowmap-start-dispatch-key-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
-    std::fs::write(dir.join("store.ts"), store).unwrap();
-    let worker = concat!(
-        "import * as queue from \"bullish\";\n",
-        "import { erase, save } from \"./store\";\n",
-        "class Worker {\n",
-        "  discard(_f: () => void): void {}\n",
-        "}\n",
-        "export function main(): void {\n",
-        "  register(new Worker());\n",
-        "}\n",
-        "export function register(w: { discard(f: () => void): void }): void {\n",
-        "  w.discard(() => queue.process(\"digest\", (a: string) => erase(a)));\n",
-        "  queue.process(\"digest\", (b: string) => save(b));\n",
-        "}\n",
-    );
-    std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
-    let opts = Options::new(Tier::One, Level::Function);
-    let model = analyze_model(&dir, &entry, &opts).unwrap();
-    let starts: Vec<_> = model
-        .unknown_calls()
-        .iter()
-        .filter(|u| u.site == "worker.ts:11")
-        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
-        .collect();
-    assert!(starts.iter().all(|(.., site)| site.as_deref() != Some("worker.ts:digest")), "{starts:?}");
-    for (_, e, site) in &starts {
-        let Some(site) = site else { continue };
-        let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()) };
-        let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
-        assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{site}: {trace}");
+    // The object a class's (`new Worker()`), an object literal with the function in a field, or one a function returns,
+    // whose functions the walk calls through the datum (`fn_fields`, Rule 1.21).
+    for (n, made) in ["new Worker()", "{ discard: (_f: () => void) => {} }", "makeWorker()"].into_iter().enumerate() {
+        let dir = std::env::temp_dir().join(format!("flowmap-start-dispatch-key-{}-{n}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+        std::fs::write(dir.join("store.ts"), store).unwrap();
+        let worker = [
+            "import * as queue from \"bullish\";\n",
+            "import { erase, save } from \"./store\";\n",
+            "class Worker {\n",
+            "  discard(_f: () => void): void {}\n",
+            "}\n",
+            "export function main(): void {\n",
+            &format!("  register({made});\n"),
+            "}\n",
+            "export function register(w: { discard(f: () => void): void }): void {\n",
+            "  w.discard(() => queue.process(\"digest\", (a: string) => erase(a)));\n",
+            "  queue.process(\"digest\", (b: string) => save(b));\n",
+            "}\n",
+            "function makeWorker() {\n",
+            "  return { discard: (_f: () => void) => {} };\n",
+            "}\n",
+        ]
+        .concat();
+        std::fs::write(dir.join("worker.ts"), worker).unwrap();
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let opts = Options::new(Tier::One, Level::Function);
+        let model = analyze_model(&dir, &entry, &opts).unwrap();
+        let starts: Vec<_> = model
+            .unknown_calls()
+            .iter()
+            .filter(|u| u.site == "worker.ts:11")
+            .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+            .collect();
+        assert!(starts.iter().all(|(.., site)| site.as_deref() != Some("worker.ts:digest")), "{made}: {starts:?}");
+        for (_, e, site) in &starts {
+            let Some(site) = site else { continue };
+            let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()) };
+            let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+            assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{site}: {trace}");
+        }
+        drop(std::fs::remove_dir_all(dir));
     }
-    drop(std::fs::remove_dir_all(dir));
 }
 
 /// A DOM event prop on the line whose handler is matched by its line, not its name (`onClick={save as F}`), is

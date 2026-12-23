@@ -3890,7 +3890,8 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Whether the object `e` names came from outside the box: a local whose data the box did not make, or a
-    /// member of one (`w`, `w.jobs` for a parameter `w`). `this` and its fields have the class's own.
+    /// member of one (`w`, `w.jobs` for a parameter `w`). `this` and its fields have the class's own. Walked as an entry,
+    /// the box may know neither its class nor its functions (`fn_fields`).
     fn received_class(&self, frame: &Frame, e: &Expression<'_>) -> bool {
         match e.without_parentheses() {
             Expression::Identifier(id) => matches!(frame.locals.get(id.name.as_str()), Some(Val::Data(ds))
@@ -4664,6 +4665,10 @@ impl<'a> Run<'_, 'a> {
             && let Some(f) = self.fn_field(&ds.clone(), &m.property.name)
             && let Some(t) = self.target(f)
         {
+            // A caller's object, as for a class's method (`member_call`): walked as an entry, the call is an unknown one.
+            if self.received_class(frame, &m.object) {
+                self.decide_callers(&frame.box_id);
+            }
             let args = self.registering_args(frame, c);
             self.call_at = at;
             return self.invoke(frame, t, &args);
