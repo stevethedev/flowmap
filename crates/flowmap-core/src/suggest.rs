@@ -967,8 +967,6 @@ impl<'w, 'a> Schedules<'w, 'a> {
         s.target_arg.map_or_else(|| made_for.cloned(), |t| arg(t).and_then(|e| self.queue_of(e)))
     }
 
-    /// Whether `it` is an add some sink of `method` with an actor would schedule, its options repeating,
-    /// whatever its client: what `unnamed` holds when the queue is not known.
     /// Whether `name(…)` calls an imported function a sink names (`add` of `jobs`, no class) with repeating options: it has no
     /// client to name its queue by, so the add is one the lookup cannot name.
     fn sink_fn_repeats(&self, name: &str, it: &CallExpression<'_>) -> bool {
@@ -988,6 +986,8 @@ impl<'w, 'a> Schedules<'w, 'a> {
         })
     }
 
+    /// Whether `it` is an add some sink of `method` with an actor would schedule, its options repeating,
+    /// whatever its client: what `unnamed` holds when the queue is not known.
     fn repeatable(&self, it: &CallExpression<'_>, method: &str) -> bool {
         let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
         self.sinks.iter().any(|s| names(s.method, method) && s.actor && s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e)))
