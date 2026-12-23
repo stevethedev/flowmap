@@ -188,6 +188,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-dep-order | schedule dep-order | jobs/factory.ts#startHookDepsOrder | Scheduler | - | jobs/factory.ts:dep-order",
             "schedule-returned-dep | schedule returned-dep | jobs/factory.ts#startReturnedHookDeps | Scheduler | - | jobs/factory.ts:returned-dep",
             "schedule-arrow-dep | schedule arrow-dep | jobs/factory.ts#startArrowHookDeps | Scheduler | - | jobs/factory.ts:arrow-dep",
+            "schedule-wrapped-hook-run | schedule wrapped-hook-run | jobs/factory.ts#startWrappedHookRun | Scheduler | - | jobs/factory.ts:wrapped-hook-run",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -272,6 +273,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         // function's parameter default runs only when it is called (`startDestructuredBlock`, `startDefaultParam`).
         "schedule-destructured-ghost",
         "schedule-default-ghost",
+        // Nor what one registers when a block's own `let` of its name, given no value there, is what is called
+        // (`startUninitShadow`).
+        "schedule-uninit-ghost",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
@@ -301,6 +305,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     assert!(wrapped.contains("jobs/send.ts#sendDigest") && !wrapped.contains("jobs/after.ts#before"), "{wrapped}");
     let wrapped = &traces["register-after-wrapped-named"];
     assert!(wrapped.contains("jobs/after.ts#digest") && !wrapped.contains("jobs/after.ts#before"), "{wrapped}");
+    // A kept function behind a type-only wrapper runs where its name is called.
+    let hooked = &traces["schedule-wrapped-hook-run"];
+    assert!(hooked.contains("/wrapped-hook-run"), "{hooked}");
     // A nested function's parameter default does not reset the handler.
     for (id, path) in
         [("row-default-reset-save-click", "/default-reset-save"), ("row-held-default-reset-save-click", "/held-default-reset-save")]

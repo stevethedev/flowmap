@@ -489,3 +489,28 @@ export function startDefaultParam(): void {
   }
   void unused
 }
+
+// A block's own `let run`, though not given a value there, is another binding: the outer `run` is never called.
+export function startUninitShadow(): void {
+  const run = () =>
+    cron.schedule('uninit-ghost', async () => {
+      await fetch('/uninit-ghost')
+    })
+  void run
+  {
+    let run: (() => void) | undefined
+    run?.()
+  }
+}
+
+// A kept function behind a type-only wrapper runs where its name is called.
+export function startWrappedHookRun(): void {
+  const install = useCallback(
+    () =>
+      cron.schedule('wrapped-hook-run', async () => {
+        await fetch('/wrapped-hook-run')
+      }),
+    [],
+  ) as () => void
+  install()
+}
