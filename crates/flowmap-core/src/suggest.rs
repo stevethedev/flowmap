@@ -608,16 +608,35 @@ impl<'w, 'a> Schedules<'w, 'a> {
     }
 
     /// Notes the functions `stmts` declare that return repeating options (`repeat_fns`): hoisted, so
-    /// before anything in them is read.
+    /// before anything in them is read. One returning another's call sees only those declared before it,
+    /// as the walk's closure does.
     fn declare_repeat_fns(&mut self, stmts: &[Statement<'_>]) {
         for st in stmts {
             if let Statement::FunctionDeclaration(func) = st
                 && let Some(id) = &func.id
-                && returns_repeat(&FnDef::Func(func))
+                && self.local_repeats(&FnDef::Func(func))
             {
                 self.repeat_fns.insert(id.name.to_string());
             }
         }
+    }
+
+    /// Whether a local function returns repeating options: as written (`returns_repeat`), or by returning a helper's
+    /// call (`return defaults()`), a local of that name by `repeat_fns` and else the workspace's (`helper_repeats`).
+    fn local_repeats(&self, def: &FnDef<'_>) -> bool {
+        returns_repeat(def) || returned_callees(def).iter().any(|n| self.helper_repeats(n, HELPER_DEPTH.saturating_sub(1)))
+    }
+
+    /// Whether a call to `name` where the visit is returns repeating options: a parameter or local of the name hides
+    /// the file's helper, the walk calling that, a local function returning repeating options too (`repeat_fns`).
+    fn helper_repeats(&self, name: &str, depth: usize) -> bool {
+        if self.is_bound(name) {
+            return self.repeat_fns.contains(name);
+        }
+        self.ws
+            .resolve(self.file, name)
+            .and_then(|(file, name)| self.ws.files.at(file).fns.get(&name).map(|def| (file, def)))
+            .is_some_and(|(file, def)| repeats_through(self.ws, file, def, depth))
     }
 
     fn is_bound(&self, name: &str) -> bool {
@@ -946,15 +965,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
                 let Expression::Identifier(id) = call.callee.without_parentheses() else {
                     return false;
                 };
-                // A parameter or local of the helper's name hides it: the walk calls that, a local
-                // function returning repeating options too (`repeat_fns`).
-                if self.is_bound(id.name.as_str()) {
-                    return self.repeat_fns.contains(id.name.as_str());
-                }
-                self.ws
-                    .resolve(self.file, id.name.as_str())
-                    .and_then(|(file, name)| self.ws.files.at(file).fns.get(&name).map(|def| (file, def)))
-                    .is_some_and(|(file, def)| repeats_through(self.ws, file, def, HELPER_DEPTH))
+                self.helper_repeats(id.name.as_str(), HELPER_DEPTH)
             }
             _ => false,
         }
@@ -1327,7 +1338,7 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             };
             if let BindingPattern::BindingIdentifier(id) = &it.id
                 && self.in_const
-                && helper.is_some_and(|d| returns_repeat(&d))
+                && helper.is_some_and(|d| self.local_repeats(&d))
             {
                 self.repeat_fns.insert(id.name.to_string());
             }
@@ -1554,7 +1565,8 @@ struct Held {
 impl Held {
     fn of(holder: Option<&str>, it: &ObjectProperty<'_>) -> Self {
         let path = holder.zip(crate::flow::key_text(&it.key)).map(|(h, k)| format!("{h}.{k}"));
-        let value = it.value.without_parentheses();
+        // Behind a type-only wrapper too (`run: (() => …) as Job`), as the walk evaluates it.
+        let value = it.value.get_inner_expression();
         if function_start(value).is_some() {
             Self { name: path, holder: None }
         } else {
@@ -1564,7 +1576,7 @@ impl Held {
 
     /// The name a declarator binds an object literal to.
     fn declared(it: &VariableDeclarator<'_>) -> Option<String> {
-        match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+        match (&it.id, it.init.as_ref().map(Expression::get_inner_expression)) {
             (BindingPattern::BindingIdentifier(id), Some(Expression::ObjectExpression(_))) => Some(id.name.to_string()),
             _ => None,
         }
@@ -1611,24 +1623,16 @@ trait Setup<'a>: Visit<'a> + Sized {
         }
     }
 
-    /// Marks `e` `loose` when it is an object or an array.
+    /// Marks `e` `loose` when it is an object, behind a type-only wrapper too (`{ … } as const`).
     fn note_loose(&mut self, e: Option<&Expression<'_>>) {
-        match e.map(Expression::without_parentheses) {
-            Some(Expression::ObjectExpression(o)) => {
-                self.loose().insert(o.span.start);
-            }
-            Some(Expression::ArrayExpression(a)) => {
-                self.loose().insert(a.span.start);
-            }
-            _ => {}
+        if let Some(Expression::ObjectExpression(o)) = e.map(Expression::get_inner_expression) {
+            self.loose().insert(o.span.start);
         }
     }
 
-    /// An array: a loose one's functions are only made (`register([() => q.add(…)])`), as the walk never runs them.
+    /// An array: its functions are only made (`register([() => q.add(…)])`, `const tasks = [() => q.add(…)]`), as the
+    /// walk never runs them in setup; its other elements are evaluated where it is.
     fn visit_setup_array(&mut self, it: &ArrayExpression<'a>) {
-        if !self.loose().remove(&it.span.start) {
-            return walk::walk_array_expression(self, it);
-        }
         for element in &it.elements {
             match element.as_expression() {
                 Some(e) if self.only_made(e) => self.deferring(|v| v.visit_array_expression_element(element)),
@@ -1657,7 +1661,8 @@ trait Setup<'a>: Visit<'a> + Sized {
     /// (`start = () => …`) runs when the function calls `start()`; any other target or operator
     /// (`jobs.run = …`, `run ||= …`) never runs.
     fn assigned_fn(&self, it: &AssignmentExpression<'_>) -> Assigned {
-        let right = it.right.without_parentheses();
+        // Behind a type-only wrapper too (`later = (() => …) as Job`), as the walk evaluates it.
+        let right = it.right.get_inner_expression();
         if function_start(right).is_none_or(|start| self.indexed().contains(&start)) {
             return Assigned::NoFn;
         }
@@ -4231,16 +4236,32 @@ mod tests {
             format!("const later = (() => {add}) as () => unknown;\n  void later;"),
             format!("const later = (() => {add}) satisfies () => unknown;\n  void later;"),
             format!("register([() => {add}]);"),
+            // Behind type-only wrappers: an object's function or the object itself, a loose object, a returned one, and
+            // an assigned function.
+            format!("const jobs = {{ run: (() => {add}) as () => unknown }};\n  void jobs;"),
+            format!("const jobs = {{ run: () => {add} }} as {{ run: () => unknown }};\n  void jobs;"),
+            format!("register({{ run: () => {add} }} as const);"),
+            format!("return {{ run: () => {add} }} as const;"),
+            format!("let later: () => unknown;\n  later = (() => {add}) as () => unknown;\n  void later;"),
+            // An array a name holds: nothing calls its function in setup.
+            format!("const tasks = [() => {add}];\n  void tasks;"),
         ] {
             let text = main(&body);
             assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
             let (_, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
             assert!(to.iter().all(|t| t.as_deref() != Some("mail")), "{text}: {to:?}");
         }
-        let text = main(&format!("useCallback(() => {{}}, [{add}]);"));
-        assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
-        let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
-        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        // A hook's dependencies run, and so does a wrapped function its name calls.
+        for body in [
+            format!("useCallback(() => {{}}, [{add}]);"),
+            format!("const jobs = {{ run: (() => {add}) as () => unknown }};\n  jobs.run();"),
+            format!("let later: () => unknown;\n  later = (() => {add}) as () => unknown;\n  later();"),
+        ] {
+            let text = main(&body);
+            assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
     }
 
     /// A helper that returns another helper's call (`return defaults()`) repeats when that one does, as the walk calls
@@ -4262,6 +4283,25 @@ mod tests {
             let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
             assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
         }
+        // A local helper returning one's call too, the file's or another local's declared before it.
+        for (top, local) in [
+            ("function defaults() {\n  return { repeat: { every: 1000 } };\n}\n", "function options() {\n    return defaults();\n  }"),
+            ("", "function inner() {\n    return { repeat: { every: 1000 } };\n  }\n  function options() {\n    return inner();\n  }"),
+            ("", "const inner = () => ({ repeat: { every: 1000 } });\n  const options = () => inner();"),
+        ] {
+            let text = format!(
+                "import {{ Queue }} from \"bullmq\";\n{top}export function main() {{\n  const q = new Queue(\"mail\");\n  {local}\n  \
+                 q.add(\"x\", {{}}, options());\n}}\n"
+            );
+            assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+        // A parameter of the called helper's name hides the file's: the walk calls what it holds.
+        let hidden = "import { Queue } from \"bullmq\";\nfunction defaults() {\n  return { repeat: { every: 1000 } };\n}\n\
+                      export function main(defaults: () => object) {\n  const q = new Queue(\"mail\");\n  \
+                      function options() {\n    return defaults();\n  }\n  q.add(\"x\", {}, options());\n}\n";
+        assert_eq!(schedules(&[("main.ts", hidden)], ""), Vec::<String>::new(), "{hidden}");
         let cycle = main("function a(): object {\n  return options();\n}\nfunction options(): object {\n  return a();\n}");
         assert_eq!(schedules(&[("main.ts", &cycle)], ""), Vec::<String>::new(), "{cycle}");
         // A parameter or local of the helper's name is not the workspace helper: the walk calls what it holds.
