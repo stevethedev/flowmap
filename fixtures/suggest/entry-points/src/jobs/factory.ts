@@ -1,5 +1,5 @@
 import cron from 'node-cron'
-import { useCallback } from 'react'
+import { useCallback, useEffect } from 'react'
 
 // Registrations inside functions the factory makes: the factory never runs them.
 export function makeStarter(): () => void {
@@ -454,4 +454,13 @@ export function startArrowHookDeps(items: number[]): void {
       }),
     ]),
   )
+}
+
+// A hook's function behind a type-only wrapper runs when React calls it, which the walk does not.
+export function startWrappedEffect(): void {
+  useEffect((() => {
+    cron.schedule('wrapped-effect', async () => {
+      await fetch('/wrapped-effect')
+    })
+  }) as () => void)
 }

@@ -209,6 +209,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-hook-handed | schedule hook-handed | jobs/route-deferred.ts#startHookRoutes | Scheduler | - | jobs/route-deferred.ts:hook-handed",
             "hook-dep-assigned | GET /hook-dep-assigned | jobs/route-deferred.ts#startHookRoutes | Client | - | jobs/route-deferred.ts:/hook-dep-assigned",
             "schedule-hook-assigned | schedule hook-assigned | jobs/route-deferred.ts#startHookRoutes | Scheduler | - | jobs/route-deferred.ts:hook-assigned",
+            "schedule-hook-wrapped | schedule hook-wrapped | jobs/route-deferred.ts#startWrappedHookRoutes | Scheduler | - | jobs/route-deferred.ts:hook-wrapped",
             // A nested function's parameter or local hides the import only inside it (and startNestedLocal's `go`).
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
             // And a block's, a loop's or a catch's only inside it.
@@ -254,6 +255,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         "schedule-or-assigned",
         // Nor a handler a block's own `useCallback` makes, which hides React's (`RowBlockHook`).
         "row-block-hook-save-click",
+        // Nor what a hook's function behind a type-only wrapper registers (`startWrappedHookRoutes`, `startWrappedEffect`).
+        "wrapped-kept",
+        "schedule-wrapped-effect",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }

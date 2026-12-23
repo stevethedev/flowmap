@@ -331,6 +331,11 @@ impl Routes<'_, '_> {
     }
 }
 
+/// Where a function an argument makes starts, behind a type-only wrapper too (`(() => …) as F`), as the walk reads it.
+fn argument_fn_start(a: &Argument<'_>) -> Option<u32> {
+    a.as_expression().map(Expression::get_inner_expression).and_then(function_start)
+}
+
 pub(crate) fn function_start(e: &Expression<'_>) -> Option<u32> {
     match e.without_parentheses() {
         Expression::ArrowFunctionExpression(a) => Some(a.span.start),
@@ -345,7 +350,7 @@ impl<'a> Routes<'_, 'a> {
     fn visit_kept(&mut self, e: &Expression<'a>) {
         if let Expression::CallExpression(c) = e.get_inner_expression() {
             self.visit_expression(&c.callee);
-            for a in c.arguments.iter().filter(|a| a.as_expression().and_then(function_start).is_none()) {
+            for a in c.arguments.iter().filter(|a| argument_fn_start(a).is_none()) {
                 self.visit_argument(a);
             }
         }
@@ -1337,7 +1342,6 @@ impl<'a> Entries<'_, 'a> {
         self.shadowed.get(depth..).unwrap_or_default().iter().any(|s| s == root)
     }
 
-    /// Visits what a block binds `names` in.
     /// Reads `read` with `names` bound, as a block's own names are while its statements are read.
     fn hiding<T>(&mut self, names: Vec<Scoped>, read: impl FnOnce(&Self) -> T) -> T {
         let was = self.scoped.len();
@@ -1348,6 +1352,7 @@ impl<'a> Entries<'_, 'a> {
         out
     }
 
+    /// Visits what a block binds `names` in.
     fn scope(&mut self, names: Vec<Scoped>, visit: impl FnOnce(&mut Self)) {
         let was = self.scoped.len();
         let depth = self.shadowed.len();
@@ -1644,7 +1649,7 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         if self.hook_run == Some(it.span.start) {
             self.visit_expression(&it.callee);
             for a in &it.arguments {
-                if a.as_expression().and_then(function_start).is_some() {
+                if argument_fn_start(a).is_some() {
                     self.visit_argument(a);
                 } else {
                     let was = std::mem::replace(&mut self.order_at, self.hook_order);
@@ -1654,9 +1659,8 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
             }
             return;
         }
-        let fn_args = || -> Vec<usize> {
-            it.arguments.iter().enumerate().filter(|(_, a)| a.as_expression().and_then(function_start).is_some()).map(|(i, _)| i).collect()
-        };
+        let fn_args =
+            || -> Vec<usize> { it.arguments.iter().enumerate().filter(|(_, a)| argument_fn_start(a).is_some()).map(|(i, _)| i).collect() };
         // Whether the skipped functions are deferred for every walk too: a registration's and a hook's are, but a
         // catalog handler entry's (`app.post(url, async () => …)`) is the route itself, which `Routes` offers.
         let (skipped, deferred): (Vec<usize>, bool) = match self.call(it) {
