@@ -782,8 +782,6 @@ impl<'a> Visit<'a> for FnStarts {
     }
 }
 
-/// Each JSX attribute's prop and the name of the function it hands (`handler_name`), in what
-/// is visited.
 /// A file's props and the handler names they hand (`onClick={save}`), and the props whose handler a line site
 /// finds by its line, not a name, without its being made there (`onClick={save as Handler}`), with where each starts.
 #[derive(Default)]
