@@ -101,7 +101,8 @@ struct Places {
     /// line site with an event by its attribute's line (`flow::site_match`).
     jsx_lines: BTreeSet<(usize, String, String, Option<String>)>,
     /// The line, function and event of each entry-prop attribute whose value is a call that is no React hook of a function
-    /// (`onClick={makeHandler()}`): it may return one, which a lookup cannot know, so a line site there is unsettled.
+    /// (`onClick={makeHandler()}`), a choice or a sequence: it may give one, which a lookup cannot know, so a line site there
+    /// is unsettled.
     jsx_calls: BTreeSet<(usize, String, String)>,
     /// The components each indexed function renders by a name (`<Child />`): the walk collects a
     /// site's handlers in each (`flow::eval_jsx`).
@@ -192,6 +193,9 @@ impl Names<'_, '_> {
                 ArrayExpressionElement::SpreadElement(s) => self.hands_fn(&s.argument),
                 e => e.as_expression().is_some_and(|e| self.hands_fn(e)),
             }),
+            // A choice may hand either branch (the walk prunes a test it can decide), a sequence its last value.
+            Expression::ConditionalExpression(c) => self.hands_fn(&c.consequent) || self.hands_fn(&c.alternate),
+            Expression::SequenceExpression(s) => s.expressions.last().is_some_and(|e| self.hands_fn(e)),
             _ => false,
         }
     }
@@ -822,6 +826,11 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                     self.out.jsx_calls.insert((line, inside.clone(), event.clone()));
                     None
                 }
+                // So may a choice or a sequence (`ready ? save : undefined`, `(track(), save)`), as the walk works it out.
+                Some(Expression::ConditionalExpression(_) | Expression::SequenceExpression(_)) => {
+                    self.out.jsx_calls.insert((line, inside.clone(), event.clone()));
+                    None
+                }
                 _ => None,
             };
             if let Some(name) = handed {
@@ -1203,6 +1212,10 @@ mod tests {
         assert_eq!(given("\"digest\", fromThere"), None);
         assert_eq!(given("\"digest\", h.run"), None);
         assert_eq!(given("{ path: \"digest\", handler: named }"), None);
+        // A choice hands either branch, a sequence its last expression, as the walk reads them.
+        assert_eq!(given("\"digest\", true ? (job: string) => job : undefined"), None);
+        assert_eq!(given("\"digest\", (config, named)"), None);
+        assert_eq!(given("\"digest\", (named, config)"), Some("nothing in jobs/digest.ts is handed by digest".into()));
     }
 
     /// The walk also finds a method handed through `this`, a member of a member, and a local a
@@ -1938,6 +1951,23 @@ mod tests {
         }
         // A line with no handler stays broken.
         let h = health_of(&files, "App.tsx#App", "App.tsx:5", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+    }
+
+    /// A choice or a sequence (`onClick={(track(), save)}`, `onClick={ready ? save : undefined}`) hands what the walk works
+    /// out of it, which a lookup cannot know: a line site there is unsettled, never broken.
+    #[test]
+    fn a_chosen_or_sequenced_handler_is_not_broken() {
+        let app = "export function App({ ready }: { ready: boolean }) {\n  const save = () => fetch(\"/save\");\n  \
+                   const track = () => 1;\n  return <main>\n    <button onClick={(track(), save)}>Save</button>\n    \
+                   <button onClick={ready ? save : undefined}>Maybe</button>\n  </main>;\n}\n";
+        let files = [("App.tsx", app)];
+        for site in ["App.tsx:5", "App.tsx:6"] {
+            let h = health_of(&files, "App.tsx#App", site, Some("Click"));
+            assert_eq!(h.problem, None, "{site}: {h:?}");
+        }
+        // A line with no handler stays broken.
+        let h = health_of(&files, "App.tsx#App", "App.tsx:4", Some("Click"));
         assert!(h.problem.is_some(), "{h:?}");
     }
 

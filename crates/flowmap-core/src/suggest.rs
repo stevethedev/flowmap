@@ -969,6 +969,25 @@ impl<'w, 'a> Schedules<'w, 'a> {
 
     /// Whether `it` is an add some sink of `method` with an actor would schedule, its options repeating,
     /// whatever its client: what `unnamed` holds when the queue is not known.
+    /// Whether `name(…)` calls an imported function a sink names (`add` of `jobs`, no class) with repeating options: it has no
+    /// client to name its queue by, so the add is one the lookup cannot name.
+    fn sink_fn_repeats(&self, name: &str, it: &CallExpression<'_>) -> bool {
+        if self.is_bound(name) || self.params.iter().any(|(p, _)| p == name) {
+            return false;
+        }
+        let Some(import) = self.ws.files.at(self.file).imports.get(name) else {
+            return false;
+        };
+        let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
+        self.sinks.iter().any(|s| {
+            s.class.is_empty()
+                && s.actor
+                && names(s.method, &import.name)
+                && crate::catalog::module_is(s.module, &import.module)
+                && s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e))
+        })
+    }
+
     fn repeatable(&self, it: &CallExpression<'_>, method: &str) -> bool {
         let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
         self.sinks.iter().any(|s| names(s.method, method) && s.actor && s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e)))
@@ -1014,7 +1033,7 @@ fn repeats_through(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, depth: usiz
 }
 
 /// The names a function's returns call (`return defaults()`, awaited too), not those of the functions it makes, nor
-/// a parameter or local of its own, which holds what the walk calls (`function options(defaults) { return defaults() }`).
+/// a parameter, local or name it assigns, which holds what the walk calls (`function options(defaults) { return defaults() }`).
 fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
     fn callee(e: &Expression<'_>) -> Option<String> {
         let e = match e.get_inner_expression() {
@@ -1059,6 +1078,15 @@ fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
         }
         fn visit_catch_parameter(&mut self, it: &CatchParameter<'a>) {
             self.bound.extend(it.pattern.get_binding_identifiers().into_iter().map(|id| id.name.to_string()));
+        }
+        // A name it gives another value (`defaults = …`, `({ defaults } = …)`) holds that, which the walk calls.
+        fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+            rebind(&mut self.bound, it);
+            walk::walk_simple_assignment_target(self, it);
+        }
+        fn visit_assignment_target_property_identifier(&mut self, it: &AssignmentTargetPropertyIdentifier<'a>) {
+            self.bound.insert(it.binding.name.to_string());
+            walk::walk_assignment_target_property_identifier(self, it);
         }
         fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
     }
@@ -1534,6 +1562,12 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                     None => {}
                 }
             }
+        } else if let Expression::Identifier(id) = it.callee.without_parentheses()
+            && self.deferred == 0
+            && self.runs(it.span.start)
+            && self.sink_fn_repeats(id.name.as_str(), it)
+        {
+            self.unnamed.push(it.span.start);
         }
         self.visit_setup_call(it);
     }
@@ -2727,7 +2761,8 @@ fn returned(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>) -> Returned {
     }
     impl Returns<'_> {
         fn add(&mut self, e: Option<&Expression<'_>>) {
-            let Some(e) = e.map(Expression::without_parentheses) else {
+            // A type-only wrapper (`{ … } as const`) returns what it wraps, as the walk evaluates it.
+            let Some(e) = e.map(Expression::get_inner_expression) else {
                 self.out.whole = self.out.whole.or(Kind::Data);
                 self.out.objects.push((BTreeMap::new(), false));
                 return;
@@ -4189,6 +4224,22 @@ mod tests {
         assert_eq!(to, [Some("no handler at site `main.ts:digest:schedule`: has the code moved?".to_owned())]);
     }
 
+    /// A sink that is a plain function (`add` of `jobs`) has no client to name its queue by: its repeatable call is no
+    /// suggestion, and a `<queue>:schedule` site there is unsettled, never broken.
+    #[test]
+    fn a_repeatable_call_to_a_sink_function_is_unsettled() {
+        let catalog = "[[sink]]\nmodule = \"jobs\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        let main = "import { add } from \"jobs\";\nexport function main() {\n  add(\"digest\", {}, { repeat: 1 });\n}\n";
+        let files = [("main.ts", main)];
+        assert!(schedules(&files, catalog).is_empty(), "{:?}", schedules(&files, catalog));
+        let (problem, _) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!(problem, None);
+        // Once only, it is no schedule, and the site is broken.
+        let once = "import { add } from \"jobs\";\nexport function main() {\n  add(\"digest\", {}, {});\n}\n";
+        let (problem, _) = schedule_runs(&[("main.ts", once)], catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert!(problem.is_some());
+    }
+
     /// A client made by an outside class no sink names still takes a `module = "*"` sink of the
     /// method, as the walk does when no class or interface sink fits (`flow::Run::sink`, Rule 6.14).
     #[test]
@@ -4363,6 +4414,11 @@ mod tests {
             "function options() {\n  function defaults() {\n    return {};\n  }\n  return defaults();\n}",
             "function options() {\n  try {\n    return {};\n  } catch (defaults) {\n    return defaults();\n  }\n}",
             "function options() {\n  class defaults {}\n  return defaults();\n}",
+            // Nor is a name the helper gives another value, destructuring too: the walk calls that.
+            "function options() {\n  defaults = () => ({});\n  return defaults();\n}",
+            "function options() {\n  [defaults] = [() => ({})];\n  return defaults();\n}",
+            "function options() {\n  ({ defaults } = { defaults: () => ({}) });\n  return defaults();\n}",
+            "function options() {\n  ({ d: defaults = () => ({}) } = {});\n  return defaults();\n}",
         ] {
             let text = main(&format!("{defaults}{helper}"));
             assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
@@ -5090,6 +5146,16 @@ mod tests {
             site: Some("Page.tsx:mark".into()),
         };
         let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
+        crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
+        // Behind a type-only wrapper (`{ … } as const`) the object is what it wraps, as the walk evaluates it.
+        let wrapped = "export function useMarker() {\n  return { mark: () => \"marked\" } as const;\n}\n";
+        let files = [("useMarker.ts", wrapped), ("Page.tsx", ours.as_str())];
+        let (found, problem) = dom_events(&files, "Page.tsx#Page", "Page.tsx:mark");
+        assert_eq!((found, problem), (vec!["page-mark-click | Page.tsx:mark".to_owned()], None));
+        let sources = crate::workspace::Sources::from_files(
+            Path::new("/src"),
+            files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
+        );
         crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
         let theirs = page("outside-hooks");
         let (found, problem) = dom_events(&[("Page.tsx", theirs.as_str())], "Page.tsx#Page", "Page.tsx:mark");
