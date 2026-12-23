@@ -1446,3 +1446,74 @@ fn a_line_an_entry_points_other_argument_shares_offers_no_start() {
         drop(std::fs::remove_dir_all(dir));
     }
 }
+
+/// A method call that a caller's object answers (`w.discard(…)`, a method that runs nothing) is an unknown call
+/// when the box is walked as an entry: the function it is handed then runs and may register the key first. The
+/// start is not the key, and whatever is offered runs only the function it was offered for (Rule 6.16).
+#[test]
+fn a_key_a_callers_object_decided_is_not_offered() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-dispatch-key-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function erase(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let worker = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { erase, save } from \"./store\";\n",
+        "class Worker {\n",
+        "  discard(_f: () => void): void {}\n",
+        "}\n",
+        "export function main(): void {\n",
+        "  register(new Worker());\n",
+        "}\n",
+        "export function register(w: { discard(f: () => void): void }): void {\n",
+        "  w.discard(() => queue.process(\"digest\", (a: string) => erase(a)));\n",
+        "  queue.process(\"digest\", (b: string) => save(b));\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("worker.ts"), worker).unwrap();
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    let starts: Vec<_> = model
+        .unknown_calls()
+        .iter()
+        .filter(|u| u.site == "worker.ts:11")
+        .flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone())))
+        .collect();
+    assert!(starts.iter().all(|(.., site)| site.as_deref() != Some("worker.ts:digest")), "{starts:?}");
+    for (_, e, site) in &starts {
+        let Some(site) = site else { continue };
+        let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()) };
+        let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
+        assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{site}: {trace}");
+    }
+    drop(std::fs::remove_dir_all(dir));
+}
+
+/// A DOM event prop on the line whose handler is matched by its line, not its name (`onClick={save as F}`), is
+/// collected by a line site too: a function handed to an unknown call on that line offers no start there (Rule 6.16).
+#[test]
+fn a_line_a_wrapped_jsx_handler_shares_offers_no_start() {
+    let dir = std::env::temp_dir().join(format!("flowmap-start-jsx-wrapped-line-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = "export function save(a: string): string {\n  return a;\n}\nexport function persist(a: string): string {\n  return a;\n}\n";
+    std::fs::write(dir.join("store.ts"), store).unwrap();
+    let app = concat!(
+        "import * as queue from \"bullish\";\n",
+        "import { persist, save } from \"./store\";\n",
+        "export function App() {\n",
+        "  const b = <button onClick={save as () => string}>Go</button>; queue.later((job: string) => persist(job));\n",
+        "  return b;\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("app.tsx"), app).unwrap();
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let opts = Options::new(Tier::One, Level::Function);
+    let model = analyze_model(&dir, &entry, &opts).unwrap();
+    assert!(model.unknown_calls().iter().any(|u| u.site == "app.tsx:4"), "{:#?}", model.unknown_calls());
+    let starts: Vec<_> = model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.entry.clone(), s.site.clone()))).collect();
+    assert!(starts.iter().all(|(_, site)| site.as_deref() != Some("app.tsx:4")), "{starts:?}");
+    drop(std::fs::remove_dir_all(dir));
+}

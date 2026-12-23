@@ -643,6 +643,9 @@ struct Run<'w, 'a> {
     /// Per file, the names of the functions its DOM event and entry-point props hand
     /// (`onClick={save}`), read from the whole file once it is needed (`jsx_handler_named`).
     jsx_handlers: HashMap<usize, HashSet<String>>,
+    /// Per file, where its DOM event and entry-point props start whose handler a line site finds by the line
+    /// without its being made there (`onClick={save as Handler}`), read with `jsx_handlers`.
+    jsx_lines: HashMap<usize, Vec<u32>>,
     /// Per file, where every function and arrow in its text starts, sorted, read once it is
     /// needed (`line_has_other_fn`).
     fn_starts: HashMap<usize, Vec<u32>>,
@@ -868,15 +871,25 @@ impl<'a> Visit<'a> for FnStarts {
 
 /// Each JSX attribute's prop and the name of the function it hands (`handler_name`), in what
 /// is visited.
-struct JsxHandlers(Vec<(String, String)>);
+/// A file's props and the handler names they hand (`onClick={save}`), and the props whose handler a line site
+/// finds by its line, not a name, without its being made there (`onClick={save as Handler}`), with where each starts.
+#[derive(Default)]
+struct JsxHandlers {
+    named: Vec<(String, String)>,
+    by_line: Vec<(String, u32)>,
+}
 
 impl<'a> Visit<'a> for JsxHandlers {
     fn enter_node(&mut self, kind: AstKind<'a>) {
-        if let AstKind::JSXAttribute(a) = kind
-            && let JSXAttributeName::Identifier(n) = &a.name
-            && let Some(h) = handler_name(a)
+        let AstKind::JSXAttribute(a) = kind else { return };
+        let JSXAttributeName::Identifier(n) = &a.name else { return };
+        if let Some(h) = handler_name(a) {
+            self.named.push((n.name.to_string(), h.to_owned()));
+        } else if let Some(JSXAttributeValue::ExpressionContainer(x)) = &a.value
+            && let Some(e) = x.expression.as_expression()
+            && !matches!(e.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
         {
-            self.0.push((n.name.to_string(), h.to_owned()));
+            self.by_line.push((n.name.to_string(), a.span.start));
         }
     }
 }
@@ -1020,6 +1033,7 @@ fn setup<'w, 'a>(
         cycled: HashSet::new(),
         depth_cut: HashSet::new(),
         jsx_handlers: HashMap::new(),
+        jsx_lines: HashMap::new(),
         fn_starts: HashMap::new(),
         decisions: 0,
         pruned: BTreeSet::new(),
@@ -3595,6 +3609,11 @@ impl<'a> Run<'_, 'a> {
                         && !self.depth_cut.contains(&self.closures.at(*i).box_id)
                         && !self.jsx_handler_named(frame.file, k))
         });
+        for v in handed.iter().flatten() {
+            if let Val::Closure(i) = v {
+                self.read_jsx_handlers(self.closures.at(*i).file);
+            }
+        }
         let mut out = Vec::new();
         for (arg, v) in handed.iter().enumerate() {
             match v {
@@ -3609,8 +3628,10 @@ impl<'a> Run<'_, 'a> {
                     let site = if arg == first && keyed.is_some() {
                         keyed.clone()
                     } else {
-                        (self.first_on_line(at) && !self.shares_pruned_line(*i) && !(cut && self.line_has_other_fn(at, cl_end)))
-                            .then(|| self.line_of(at.0, at.1))
+                        // Another function the line may find first: one a pruned branch makes, a prop's handler, or one a cut skipped.
+                        let shared =
+                            self.shares_pruned_line(*i) || self.jsx_claims_line(at.0, at.1) || (cut && self.line_has_other_fn(at, cl_end));
+                        (self.first_on_line(at) && !shared).then(|| self.line_of(at.0, at.1))
                     };
                     if let Some(site) = site {
                         out.push(crate::unknown::Start { arg, entry: self.closures.at(*i).box_id.clone(), site: Some(site) });
@@ -3652,10 +3673,19 @@ impl<'a> Run<'_, 'a> {
         if self.jsx_handlers.contains_key(&file) {
             return;
         }
-        let mut v = JsxHandlers(Vec::new());
+        let mut v = JsxHandlers::default();
         v.visit_program(self.ws.files.at(file).program);
-        let names = v.0.into_iter().filter(|(prop, _)| self.is_entry_prop(prop)).map(|(_, h)| h).collect();
+        let names = v.named.into_iter().filter(|(prop, _)| self.is_entry_prop(prop)).map(|(_, h)| h).collect();
+        let lines = v.by_line.into_iter().filter(|(prop, _)| self.is_entry_prop(prop)).map(|(_, at)| at).collect();
         self.jsx_handlers.insert(file, names);
+        self.jsx_lines.insert(file, lines);
+    }
+
+    /// Whether a prop on the line of byte `start` of `file` hands a handler a line site finds by that line
+    /// (`jsx_lines`): a site walk would collect it too, so the line is not one function's (Rule 6.16).
+    fn jsx_claims_line(&self, file: usize, start: u32) -> bool {
+        self.line_bounds(file, start)
+            .is_some_and(|(from, to)| self.jsx_lines.get(&file).is_some_and(|at| at.iter().any(|a| (from..to).contains(a))))
     }
 
     /// Whether the function made at `at` is the first the walk made on its line, so the line
@@ -3858,6 +3888,19 @@ impl<'a> Run<'_, 'a> {
                 self.field_class(cf, &class, &field)
             }
             _ => None,
+        }
+    }
+
+    /// Whether the object `e` names came from outside the box: a local whose data the box did not make, or a
+    /// member of one (`w`, `w.jobs` for a parameter `w`). `this` and its fields have the class's own.
+    fn received_class(&self, frame: &Frame, e: &Expression<'_>) -> bool {
+        match e.without_parentheses() {
+            Expression::Identifier(id) => matches!(frame.locals.get(id.name.as_str()), Some(Val::Data(ds))
+                if ds.iter().all(|d| self.data.at(*d).created_in.as_deref() != Some(frame.box_id.as_str()))),
+            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_) => {
+                member_of(e).is_some_and(|(obj, _)| self.received_class(frame, obj))
+            }
+            _ => false,
         }
     }
 
@@ -4085,6 +4128,11 @@ impl<'a> Run<'_, 'a> {
                 return Some(self.catalog_sink(frame, c, &sk, &function, &receiver));
             }
             if let Some((f, m)) = self.ws.method(cf, &class, &name) {
+                // A caller's object: walked as an entry, the box may not know its class, and the call is then an unknown
+                // one that runs what it is handed, so a key there may find another function (Rule 6.16).
+                if self.received_class(frame, obj) {
+                    self.decide_callers(&frame.box_id);
+                }
                 let args = self.registering_args(frame, c);
                 if self.ws.files.at(f).getters.contains(&m) {
                     // `c.text(body)`: run the getter for its function, then call that.

@@ -188,7 +188,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             if let Some(s) = stage(f, name, def) {
                 found.insert((f.rel.clone(), span.0), (span.1 - span.0, span.0, s));
             }
-            let mut routes = Routes { file: f, handed: &handed, out: Vec::new() };
+            let mut routes = Routes { file: f, handed: &handed, holder: None, out: Vec::new() };
             match def {
                 FnDef::Func(func) => {
                     if let Some(b) = &func.body {
@@ -348,6 +348,8 @@ struct Routes<'f, 'a> {
     /// The names of functions the registering function makes and only hands to an entry point's
     /// registration (`Entries::handed`, less what it calls): their bodies are not read.
     handed: &'f BTreeSet<String>,
+    /// The dotted path of the object literal being visited, when a name holds it (`handlers`, `handlers.jobs`).
+    holder: Option<String>,
     /// Where the handler starts, a title, the route's key and the actor that calls it.
     out: Vec<(u32, String, String, &'static str)>,
 }
@@ -399,7 +401,31 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
             self.visit_kept(init);
             return;
         }
+        let name = match (&it.id, &it.init) {
+            (BindingPattern::BindingIdentifier(id), Some(init))
+                if matches!(init.get_inner_expression(), Expression::ObjectExpression(_)) =>
+            {
+                Some(id.name.to_string())
+            }
+            _ => None,
+        };
+        let was = std::mem::replace(&mut self.holder, name);
         walk::walk_variable_declarator(self, it);
+        self.holder = was;
+    }
+
+    // A function an object holds under a handed path (`handlers.save`) is one too: only what keeps it is read.
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let none = |_: &str| false;
+        let path = self.holder.as_ref().zip(crate::flow::key_text(&it.key)).map(|(h, k)| format!("{h}.{k}"));
+        if path.as_ref().is_some_and(|p| self.handed.contains(p)) && is_fn(&self.file.imports, &none, &it.value) {
+            self.visit_kept(&it.value);
+            return;
+        }
+        let object = matches!(it.value.get_inner_expression(), Expression::ObjectExpression(_));
+        let was = std::mem::replace(&mut self.holder, path.filter(|_| object));
+        walk::walk_object_property(self, it);
+        self.holder = was;
     }
 
     // A plain `=` gives a handed name its function as a declarator does (`later = () => …`): only the target is read.
@@ -1896,6 +1922,9 @@ impl<'a> Visit<'a> for HeldPaths<'_> {
 
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
 
+    // Nor a nested function's parameter defaults (`function reset(x = (save = null)) {}`), which run when it is called.
+    fn visit_formal_parameters(&mut self, _: &FormalParameters<'a>) {}
+
     // An expression-bodied arrow too (`() => (save = null)`): what it assigns binds nothing until it is called.
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
 
@@ -2625,6 +2654,15 @@ impl<'a> Visit<'a> for Made<'_, '_> {
         }
     }
 
+    /// So are a nested function's parameter defaults (`function reset(x = (save = null)) {}`), which run when it is called.
+    fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
+        if self.deep {
+            self.nested += 1;
+            walk::walk_formal_parameters(self, it);
+            self.nested -= 1;
+        }
+    }
+
     /// An expression-bodied arrow's body is inside a function too.
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
         if self.deep {
@@ -3033,9 +3071,12 @@ impl<'a> Visit<'a> for Called {
         walk::walk_call_expression(self, it);
     }
 
+    // Every name it binds, destructuring included (`const { run } = callbacks`).
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if let (BindingPattern::BindingIdentifier(id), Some(_)) = (&it.id, &it.init) {
-            *self.defined.entry(id.name.to_string()).or_default() += 1;
+        if it.init.is_some() {
+            for id in it.id.get_binding_identifiers() {
+                *self.defined.entry(id.name.to_string()).or_default() += 1;
+            }
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -3074,6 +3115,9 @@ impl<'a> Visit<'a> for Called {
     }
 
     fn visit_function_body(&mut self, _: &FunctionBody<'a>) {}
+
+    // Nor its parameters' defaults (`function unused(x = install()) {}`), which run when it is called.
+    fn visit_formal_parameters(&mut self, _: &FormalParameters<'a>) {}
 
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
 
@@ -3220,13 +3264,13 @@ fn entry_point_named<'c>(ws: &'c Workspace<'_>, CatalogName { module, names, roo
     Some((point, last))
 }
 
-/// The argument at `i`, read as written: none when a spread comes at or before it, since which
-/// argument lands at `i` is then not known (`registerJob(...names, job)`).
+/// The argument at `i`, read as written and behind a type-only wrapper (`(() => job()) as Job`) as what it wraps: none
+/// when a spread comes at or before it, since which argument lands at `i` is then not known (`registerJob(...names, job)`).
 pub(crate) fn handler_arg<'x, 'a>(args: &'x [Argument<'a>], i: usize) -> Option<&'x Expression<'a>> {
     if args.iter().take(i + 1).any(|a| matches!(a, Argument::SpreadElement(_))) {
         return None;
     }
-    args.get(i)?.as_expression()
+    args.get(i)?.as_expression().map(Expression::get_inner_expression)
 }
 
 impl<'a> Entries<'_, 'a> {
@@ -3374,7 +3418,7 @@ impl<'a> Entries<'_, 'a> {
         // keyed site one it makes (`const run = async () => …`) unless a local that is no
         // function hides it (`made_fn`).
         let (index, inline, named_fn) = handler.indexes().iter().find_map(|&i| {
-            let h = handler_arg(&it.arguments, i)?.without_parentheses();
+            let h = handler_arg(&it.arguments, i)?;
             let named_fn = match h {
                 Expression::Identifier(id) if !hidden(id.name.as_str()) && !self.local(id.name.as_str()) => own(id.name.as_str()),
                 _ => None,
@@ -3385,7 +3429,7 @@ impl<'a> Entries<'_, 'a> {
             (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
         })?;
         // A name it makes (not the file's own function, an entry of its own) is deferred like an inline one.
-        if let Some(Expression::Identifier(id)) = handler_arg(&it.arguments, index).map(Expression::without_parentheses)
+        if let Some(Expression::Identifier(id)) = handler_arg(&it.arguments, index)
             && named_fn.is_none()
             && self.local_fn(id.name.as_str()) == Some(true)
         {
@@ -3439,7 +3483,8 @@ impl<'a> Entries<'_, 'a> {
         let (JSXAttributeName::Identifier(name), Some(JSXAttributeValue::ExpressionContainer(value))) = (&attr.name, &attr.value) else {
             return None;
         };
-        let e = value.expression.as_expression().filter(|e| function_start(e).is_some())?;
+        // Behind a type-only wrapper too (`(() => …) as Handler`), as `dom` reads it.
+        let e = value.expression.as_expression().map(Expression::get_inner_expression).filter(|e| function_start(e).is_some())?;
         self.dom_actor(name.name.as_str())?;
         Some((line(self.file.text, attr.span.start), name.name.to_string(), (e.span().start, e.span().end)))
     }
@@ -3492,11 +3537,16 @@ impl<'a> Entries<'_, 'a> {
             if !self.names_fn(e) {
                 continue;
             }
-            // A function it makes under a name runs on the event, as that use case: `Routes` skips its body.
-            if let Expression::Identifier(id) = e
-                && self.local_fn(id.name.as_str()) == Some(true)
-            {
-                self.handed.insert(id.name.to_string());
+            // A function it makes under a name, or holds in an object it makes (`handlers.save`), runs on the event, as
+            // that use case: `Routes` skips its body.
+            match e {
+                Expression::Identifier(id) if self.local_fn(id.name.as_str()) == Some(true) => {
+                    self.handed.insert(id.name.to_string());
+                }
+                member @ Expression::StaticMemberExpression(_) => self
+                    .handed
+                    .extend(callee_path(member).map(|(root, rest)| std::iter::once(root).chain(rest).collect::<Vec<_>>().join("."))),
+                _ => {}
             }
             let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
             let rel = &self.file.rel;

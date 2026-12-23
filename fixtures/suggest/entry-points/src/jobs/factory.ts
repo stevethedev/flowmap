@@ -464,3 +464,28 @@ export function startWrappedEffect(): void {
     })
   }) as () => void)
 }
+
+// A block's destructured `run` is a binding of its own: the outer `run` is never called, so its schedule is not offered.
+export function startDestructuredBlock(callbacks: { run: () => void }): void {
+  const run = () =>
+    cron.schedule('destructured-ghost', async () => {
+      await fetch('/destructured-ghost')
+    })
+  void run
+  {
+    const { run } = callbacks
+    run()
+  }
+}
+
+// A nested function's parameter default runs only when that function is called: `install` is not.
+export function startDefaultParam(): void {
+  const install = () =>
+    cron.schedule('default-ghost', async () => {
+      await fetch('/default-ghost')
+    })
+  function unused(x = install()): void {
+    void x
+  }
+  void unused
+}

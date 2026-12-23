@@ -225,3 +225,23 @@ export function RowKeptHook() {
   const save = useCallback(() => fetch('/kept-hook'), [])
   return <button onClick={save}>Save</button>
 }
+
+// A nested function's parameter default assigns only when that function is called: `save` is still the handler.
+export function RowDefaultReset() {
+  let save = () => fetch('/default-reset-save')
+  function reset(x = (save = null as unknown as () => Promise<Response>)): void {
+    void x
+  }
+  void reset
+  return <button onClick={save}>Save</button>
+}
+
+// So is a held one's.
+export function RowHeldDefaultReset(props: { other: { save: () => Promise<Response> } }) {
+  let handlers = { save: () => fetch('/held-default-reset-save') }
+  function reset(x = (handlers = props.other)): void {
+    void x
+  }
+  void reset
+  return <button onClick={handlers.save}>Save</button>
+}
