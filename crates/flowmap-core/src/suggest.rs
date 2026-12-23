@@ -17,7 +17,7 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
+    Argument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
     AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
     BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression,
     ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem,
@@ -613,8 +613,10 @@ impl<'w, 'a> Schedules<'w, 'a> {
     /// What call `it` hands that the walk does not run in setup, with `named_callbacks` the
     /// `useCallback` calls bound to a name where the visit is (`named_callback`).
     fn later_with(&self, it: &CallExpression<'_>, named_callbacks: &BTreeSet<u32>) -> Option<Later> {
+        // `useCallback(() => …)` bound to no name: the walk never calls its function in setup, but its
+        // dependencies run while rendering (`useCallback(() => {}, [q.add(…)])`).
         if self.is_use_callback(&it.callee) && !named_callbacks.contains(&it.span.start) {
-            return Some(Later::Whole);
+            return Some(Later::Fns);
         }
         // A React hook's functions run when React calls them, which the walk does not (it makes
         // them only), except `useMemo`'s, which runs while rendering, and those `useCallback`,
@@ -1169,6 +1171,10 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
         self.visit_setup_object(it);
     }
 
+    fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
+        self.visit_setup_array(it);
+    }
+
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if self.deferred == 0
             && let Some(callee) = dotted(&it.callee)
@@ -1196,7 +1202,7 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
     }
 
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+        let named = match (&it.id, it.init.as_ref().map(Expression::get_inner_expression)) {
             (BindingPattern::BindingIdentifier(id), Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))) => {
                 Some(id.name.to_string())
             }
@@ -1269,6 +1275,10 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         self.visit_setup_object(it);
     }
 
+    fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
+        self.visit_setup_array(it);
+    }
+
     fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
         let was = std::mem::replace(&mut self.in_const, it.kind == VariableDeclarationKind::Const);
         walk::walk_variable_declaration(self, it);
@@ -1313,7 +1323,8 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
             };
             self.bound.extend(it.id.get_binding_identifiers().iter().map(|id| (id.name.to_string(), ty.clone())));
         }
-        let named = match (&it.id, it.init.as_ref().map(Expression::without_parentheses)) {
+        // Behind a type-only wrapper (`(() => …) as F`) it is the function it wraps, as the walk reads it.
+        let named = match (&it.id, it.init.as_ref().map(Expression::get_inner_expression)) {
             (BindingPattern::BindingIdentifier(id), Some(e)) if function_start(e).is_some() => {
                 Some((id.name.to_string(), (e.span().start, e.span().end)))
             }
@@ -1508,8 +1519,6 @@ enum Assigned {
 /// What a call hands that the walk does not run in setup.
 #[derive(Clone, Copy)]
 enum Later {
-    /// `useCallback(() => …)` bound to no name: the walk never calls its function in setup.
-    Whole,
     /// The argument a call entry point registers (`Schedules::registered`): it runs later, as its
     /// own use case (Rule 6.15, as `flow::Run::note_unknown` finds it).
     Arg(usize),
@@ -1574,7 +1583,7 @@ trait Setup<'a>: Visit<'a> + Sized {
     /// an arrow's body or a loose object's property, it is only made, and the walk of the function
     /// holding it does not run it.
     fn only_made(&self, e: &Expression<'_>) -> bool {
-        function_start(e).is_some_and(|start| !self.indexed().contains(&start))
+        function_start(e.get_inner_expression()).is_some_and(|start| !self.indexed().contains(&start))
     }
 
     /// Reads `read`, where `made` is returned or an arrow's body: as a function the walk does not
@@ -1588,10 +1597,29 @@ trait Setup<'a>: Visit<'a> + Sized {
         }
     }
 
-    /// Marks `e` `loose` when it is an object.
+    /// Marks `e` `loose` when it is an object or an array.
     fn note_loose(&mut self, e: Option<&Expression<'_>>) {
-        if let Some(Expression::ObjectExpression(o)) = e.map(Expression::without_parentheses) {
-            self.loose().insert(o.span.start);
+        match e.map(Expression::without_parentheses) {
+            Some(Expression::ObjectExpression(o)) => {
+                self.loose().insert(o.span.start);
+            }
+            Some(Expression::ArrayExpression(a)) => {
+                self.loose().insert(a.span.start);
+            }
+            _ => {}
+        }
+    }
+
+    /// An array: a loose one's functions are only made (`register([() => q.add(…)])`), as the walk never runs them.
+    fn visit_setup_array(&mut self, it: &ArrayExpression<'a>) {
+        if !self.loose().remove(&it.span.start) {
+            return walk::walk_array_expression(self, it);
+        }
+        for element in &it.elements {
+            match element.as_expression() {
+                Some(e) if self.only_made(e) => self.deferring(|v| v.visit_array_expression_element(element)),
+                _ => self.visit_array_expression_element(element),
+            }
         }
     }
 
@@ -1638,11 +1666,7 @@ trait Setup<'a>: Visit<'a> + Sized {
         for arg in &it.arguments {
             self.note_loose(arg.as_expression());
         }
-        let later = match self.later(it) {
-            None => return walk::walk_call_expression(self, it),
-            Some(Later::Whole) => return self.deferring(|v| walk::walk_call_expression(v, it)),
-            Some(later) => later,
-        };
+        let Some(later) = self.later(it) else { return walk::walk_call_expression(self, it) };
         self.visit_expression(&it.callee);
         if let Some(t) = &it.type_arguments {
             self.visit_ts_type_parameter_instantiation(t);
@@ -1650,7 +1674,7 @@ trait Setup<'a>: Visit<'a> + Sized {
         for (i, arg) in it.arguments.iter().enumerate() {
             let deferred = match later {
                 Later::Arg(registered) => i == registered,
-                Later::Fns | Later::Whole => arg.as_expression().and_then(function_start).is_some(),
+                Later::Fns => arg.as_expression().map(Expression::get_inner_expression).and_then(function_start).is_some(),
             };
             if deferred {
                 self.deferring(|v| v.visit_argument(arg));
@@ -4125,6 +4149,34 @@ mod tests {
             let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
             assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
         }
+    }
+
+    /// A function setup only makes is no schedule, behind a type-only wrapper (`(() => q.add(…)) as F`) or held in an
+    /// array a call is handed (`register([() => q.add(…)])`), as the walk never runs it; but a hook's dependencies run
+    /// while rendering (`useCallback(() => {}, [q.add(…)])`).
+    #[test]
+    fn a_wrapped_or_stored_function_is_no_schedule_and_a_hooks_dependencies_are() {
+        let add = "q.add(\"tick\", {}, { repeat: { every: 1000 } })";
+        let main = |body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nimport {{ useCallback }} from \"react\";\nimport {{ register }} from \"registry\";\n\
+                 export function main() {{\n  const q = new Queue(\"mail\");\n  {body}\n}}\n"
+            )
+        };
+        for body in [
+            format!("const later = (() => {add}) as () => unknown;\n  void later;"),
+            format!("const later = (() => {add}) satisfies () => unknown;\n  void later;"),
+            format!("register([() => {add}]);"),
+        ] {
+            let text = main(&body);
+            assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
+            let (_, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert!(to.iter().all(|t| t.as_deref() != Some("mail")), "{text}: {to:?}");
+        }
+        let text = main(&format!("useCallback(() => {{}}, [{add}]);"));
+        assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+        let (problem, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
     }
 
     /// A helper that returns another helper's call (`return defaults()`) repeats when that one does, as the walk calls

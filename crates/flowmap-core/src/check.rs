@@ -750,17 +750,18 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     }
 
     fn visit_jsx_attribute(&mut self, it: &JSXAttribute<'a>) {
-        if let JSXAttributeName::Identifier(n) = &it.name
-            && crate::flow::is_entry_prop(self.names.ws.catalog, &n.name)
+        // Only a catalog entry prop's handler runs as a site (`flow::is_entry_prop`): another prop names nothing.
+        let entry_prop = match &it.name {
+            JSXAttributeName::Identifier(n) if crate::flow::is_entry_prop(self.names.ws.catalog, &n.name) => Some(n.name.as_str()),
+            _ => None,
+        };
+        if entry_prop.is_some()
             && let Some(h) = crate::flow::handler_name(it)
         {
             self.out.jsx_names.insert(h.to_owned());
         }
-        if let Some(JSXAttributeValue::ExpressionContainer(c)) = &it.value {
-            let event = match &it.name {
-                JSXAttributeName::Identifier(n) => n.name.strip_prefix("on").unwrap_or(&n.name).to_owned(),
-                JSXAttributeName::NamespacedName(_) => String::new(),
-            };
+        if let (Some(prop), Some(JSXAttributeValue::ExpressionContainer(c))) = (entry_prop, &it.value) {
+            let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
             let inside = self.inside(it.span.start).unwrap_or_default();
             let line = self.line(it.span.start);
             // `onClick={(save)}` is `save`, as discovery and the walk name it (`flow::handler_name`). Behind a type-only
@@ -1354,6 +1355,22 @@ mod tests {
             );
             let h = health(&[("jobs.ts", &text)], "jobs.ts#main", "jobs.ts:6");
             assert_eq!(h.key_site, None, "{nested}: {h:?}");
+        }
+    }
+
+    /// A JSX site is a catalog entry prop's only: with no entry for `action`, `<form action={save}>` names nothing the
+    /// walk runs, by name or by line.
+    #[test]
+    fn a_jsx_site_without_its_entry_prop_is_broken() {
+        let named = "export function App() {\n  const save = () => fetch(\"/save\");\n  return <form action={save} />;\n}\n";
+        let inline = "export function App() {\n  return <form action={() => fetch(\"/save\")} />;\n}\n";
+        let entry = "[[entry_point]]\nform = \"jsx\"\nprops = \"action\"\nactor = \"User\"\n";
+        let taught = Catalog::builtin().with(Catalog::parse(entry).unwrap());
+        for (text, site) in [(named, "App.tsx:save"), (inline, "App.tsx:2")] {
+            let h = health_with(&[("App.tsx", text)], &taught, "App.tsx#App", site, Some("action"));
+            assert_eq!(h.problem, None, "{site}: {h:?}");
+            let h = health_with(&[("App.tsx", text)], &Catalog::builtin(), "App.tsx#App", site, Some("action"));
+            assert!(h.problem.is_some(), "{site}: {h:?}");
         }
     }
 
