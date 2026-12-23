@@ -423,3 +423,35 @@ export function startCallbackDeps(): void {
   void later
   void jobs
 }
+
+// A hook's dependencies run while rendering, where they are written, even when its function runs later, is
+// returned, or an arrow handed to a call makes it.
+export function startHookDepsOrder(): void {
+  const install = useCallback(() => {}, [
+    cron.schedule('dep-order', async () => {
+      await fetch('/dep-order-first')
+    }),
+  ])
+  registerJob('dep-order', async () => {
+    await fetch('/dep-order-second')
+  })
+  install()
+}
+
+export function startReturnedHookDeps(): () => void {
+  return useCallback(() => {}, [
+    cron.schedule('returned-dep', async () => {
+      await fetch('/returned-dep')
+    }),
+  ])
+}
+
+export function startArrowHookDeps(items: number[]): void {
+  items.forEach(() =>
+    useCallback(() => {}, [
+      cron.schedule('arrow-dep', async () => {
+        await fetch('/arrow-dep')
+      }),
+    ]),
+  )
+}
