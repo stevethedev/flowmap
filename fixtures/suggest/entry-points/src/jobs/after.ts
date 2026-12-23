@@ -24,3 +24,12 @@ export function startInline(): void {
 export function startSpaced(): void {
   registerAfter('digest job', () => before(), () => digest())
 }
+
+// A handler behind a type-only wrapper is still argument 2, inline or named.
+export function startWrappedJob(): void {
+  registerAfter('wrapped-job', () => before(), (() => digest()) as () => Promise<void>)
+}
+
+export function startWrappedNamed(): void {
+  registerAfter('wrapped-named', before, digest as () => Promise<void>)
+}
