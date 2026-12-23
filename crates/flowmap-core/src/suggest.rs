@@ -1072,10 +1072,10 @@ struct Entries<'f, 'a> {
 fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
     let mut c = Called::default();
     walk_own_body(&mut c, def);
-    let Called { mut calls, defined } = c;
+    let Called { mut calls, defined, declared } = c;
     calls.retain(|path, _| {
         let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
-        defined.get(root).is_none_or(|n| *n < 2)
+        defined.get(root).is_none_or(|n| *n < 2) && declared.get(root).is_none_or(|n| *n < 2)
     });
     calls
 }
@@ -1085,6 +1085,9 @@ struct Called {
     calls: BTreeMap<String, u32>,
     /// How many times the body gives each name a value: a declarator's initializer, a function it declares, or an assignment.
     defined: BTreeMap<String, usize>,
+    /// How many times the body declares each name, given a value there or not (`{ let run; run?.() }`): two bindings of
+    /// one name are not told apart by spelling, while `let run; run = …` is still one.
+    declared: BTreeMap<String, usize>,
 }
 
 impl<'a> Visit<'a> for Called {
@@ -1097,8 +1100,9 @@ impl<'a> Visit<'a> for Called {
 
     // Every name it binds, destructuring included (`const { run } = callbacks`).
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if it.init.is_some() {
-            for id in it.id.get_binding_identifiers() {
+        for id in it.id.get_binding_identifiers() {
+            *self.declared.entry(id.name.to_string()).or_default() += 1;
+            if it.init.is_some() {
                 *self.defined.entry(id.name.to_string()).or_default() += 1;
             }
         }
@@ -1338,7 +1342,8 @@ impl<'a> Entries<'_, 'a> {
     /// Where `e`, a value the registering function binds and calls, is React's `useCallback` keeping a function
     /// (`const install = useCallback(…); install()`, assigned or held in an object too): the walk runs it where it is called.
     fn called_hook(&self, e: &Expression<'_>, called: bool) -> Option<u32> {
-        match e.without_parentheses() {
+        // Behind a type-only wrapper too (`useCallback(…) as () => void`), as `makes_fn` reads it.
+        match e.get_inner_expression() {
             Expression::CallExpression(c) if called && self.react_hook(&c.callee).is_some_and(|h| h == "useCallback") => Some(c.span.start),
             _ => None,
         }
