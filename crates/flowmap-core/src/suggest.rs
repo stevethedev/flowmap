@@ -132,6 +132,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
                 called: &called,
                 order_at: None,
                 hook_run: None,
+                hook_order: None,
                 held: &held,
                 holder: None,
                 locals: &locals,
@@ -339,6 +340,19 @@ pub(crate) fn function_start(e: &Expression<'_>) -> Option<u32> {
     }
 }
 
+impl<'a> Routes<'_, 'a> {
+    /// A handed function's value: a hook call that keeps it (`useCallback(() => …, [app.get(…)])`) runs its other
+    /// arguments here, but not the function.
+    fn visit_kept(&mut self, e: &Expression<'a>) {
+        if let Expression::CallExpression(c) = e.get_inner_expression() {
+            self.visit_expression(&c.callee);
+            for a in c.arguments.iter().filter(|a| a.as_expression().and_then(function_start).is_none()) {
+                self.visit_argument(a);
+            }
+        }
+    }
+}
+
 impl<'a> Visit<'a> for Routes<'_, 'a> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         let none = |_: &str| false;
@@ -346,6 +360,7 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
             && self.handed.contains(id.name.as_str())
             && is_fn(&self.file.imports, &none, init)
         {
+            self.visit_kept(init);
             return;
         }
         walk::walk_variable_declarator(self, it);
@@ -359,6 +374,7 @@ impl<'a> Visit<'a> for Routes<'_, 'a> {
             && is_fn(&self.file.imports, &none, &it.right)
         {
             self.visit_assignment_target(&it.left);
+            self.visit_kept(&it.right);
             return;
         }
         walk::walk_assignment_expression(self, it);
@@ -871,6 +887,7 @@ fn top_level(
         called: &no_calls,
         order_at: None,
         hook_run: None,
+        hook_order: None,
         held: &none,
         holder: None,
         locals: &none,
@@ -968,6 +985,8 @@ struct Entries<'f, 'a> {
     /// Where the function being visited is first called, when it is one the registering function makes
     /// and calls: what it registers is collected in that order (`push`), not where it is written.
     order_at: Option<u32>,
+    /// `order_at` where the hook call `hook_run` names is written: its other arguments run there.
+    hook_order: Option<u32>,
     /// Where the React hook call starts whose result the registering function calls (`const install =
     /// useCallback(…); install()`): the walk runs the function it keeps there, so it is read, not deferred.
     hook_run: Option<u32>,
@@ -1293,9 +1312,14 @@ impl<'a> Entries<'_, 'a> {
     /// Reads with `hook`, when there is one, as the hook call whose function runs (`hook_run`).
     fn hooked(&mut self, hook: Option<u32>, read: impl FnOnce(&mut Self)) {
         let was = self.hook_run;
+        let was_order = self.hook_order;
+        if hook.is_some() {
+            self.hook_order = self.order_at;
+        }
         self.hook_run = hook.or(was);
         read(self);
         self.hook_run = was;
+        self.hook_order = was_order;
     }
 
     /// For a name the registering function binds where the visit is, whether it makes it a
@@ -1315,6 +1339,16 @@ impl<'a> Entries<'_, 'a> {
     }
 
     /// Visits what a block binds `names` in.
+    /// Reads `read` with `names` bound, as a block's own names are while its statements are read.
+    fn hiding<T>(&mut self, names: Vec<Scoped>, read: impl FnOnce(&Self) -> T) -> T {
+        let was = self.scoped.len();
+        let depth = self.shadowed.len();
+        self.scoped.extend(names.into_iter().map(|(n, t, f)| (n, t, f, depth)));
+        let out = read(self);
+        self.scoped.truncate(was);
+        out
+    }
+
     fn scope(&mut self, names: Vec<Scoped>, visit: impl FnOnce(&mut Self)) {
         let was = self.scoped.len();
         let depth = self.shadowed.len();
@@ -1486,7 +1520,11 @@ impl<'a> Entries<'_, 'a> {
             let prop = name.name.as_str();
             let Some(actor) = self.dom_actor(prop) else { continue };
             let Some(JSXAttributeValue::ExpressionContainer(value)) = &attr.value else { continue };
-            let Some(e) = value.expression.as_expression() else { continue };
+            let Some(raw) = value.expression.as_expression() else { continue };
+            // Behind a type-only wrapper (`save as Handler`) a value is what it wraps, but the walk finds it by its line,
+            // not its name (`flow::handler_name`).
+            let e = raw.get_inner_expression();
+            let wrapped = !std::ptr::eq(e, raw.without_parentheses());
             // Read from a parameter (a prop, `actions.remove`, or a nested function's): the caller's
             // function, which the walk does not run.
             if callee_path(e).is_some_and(|(root, _)| self.read_from_param(&root)) {
@@ -1498,25 +1536,29 @@ impl<'a> Entries<'_, 'a> {
                 continue;
             }
             // A function it makes under a name runs on the event, as that use case: `Routes` skips its body.
-            if let Expression::Identifier(id) = e.without_parentheses()
+            if let Expression::Identifier(id) = e
                 && self.local_fn(id.name.as_str()) == Some(true)
             {
                 self.handed.insert(id.name.to_string());
             }
             let event = prop.strip_prefix("on").unwrap_or(prop).to_owned();
             let rel = &self.file.rel;
-            let (site, what) = match e.without_parentheses() {
-                Expression::Identifier(id) => (format!("{rel}:{}", id.name), id.name.to_string()),
-                Expression::StaticMemberExpression(m) => (format!("{rel}:{}", m.property.name), m.property.name.to_string()),
-                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+            let named = match e {
+                Expression::Identifier(id) => Some(id.name.to_string()),
+                Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => None,
+                _ => continue,
+            };
+            let (site, what) = match named {
+                Some(name) if !wrapped => (format!("{rel}:{name}"), name),
+                named => {
                     let at = line(self.file.text, attr.span.start);
                     // A component handed one for the prop earlier on the line: the line site runs that one.
                     if self.covered.contains(&(at, prop.to_owned())) {
                         continue;
                     }
-                    (format!("{rel}:{at}"), tag.name.to_string())
+                    (format!("{rel}:{at}"), named.unwrap_or_else(|| tag.name.to_string()))
                 }
-                _ => continue,
             };
             let title = format!("{component} {what} {event}");
             let entry = Entry { entry: format!("{rel}#{component}"), actor, event: Some(event), site: Some(site) };
@@ -1542,10 +1584,12 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     // As a bound one, a function the registering function returns is only made: the walk never runs
-    // it (`return () => cron.schedule(…)`), nor one an arrow's body makes (`() => () => …`).
+    // it (`return () => cron.schedule(…)`), nor one an arrow's body makes (`() => () => …`). A hook
+    // call that makes it still runs its other arguments (`return useCallback(…, [cron.schedule(…)])`).
     fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
-        if self.inside.is_none() || !it.argument.as_ref().is_some_and(|e| self.makes_fn(e)) {
-            walk::walk_return_statement(self, it);
+        match &it.argument {
+            Some(e) if self.inside.is_some() && self.makes_fn(e) => self.visit_uncalled(e),
+            _ => walk::walk_return_statement(self, it),
         }
     }
 
@@ -1553,8 +1597,10 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     // an expression body too (`const make = () => () => cron.schedule(…)`): `find` scans each
     // indexed function. Inside, one that only makes a function is only made.
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        if self.inside.is_some() && !it.get_expression().is_some_and(|e| self.makes_fn(e)) {
-            walk::walk_arrow_function_expression(self, it);
+        match it.get_expression() {
+            _ if self.inside.is_none() => {}
+            Some(e) if self.makes_fn(e) => self.visit_uncalled(e),
+            _ => walk::walk_arrow_function_expression(self, it),
         }
     }
 
@@ -1595,6 +1641,20 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        // A kept hook whose function runs where it is called: its other arguments run where it is written.
+        if self.hook_run == Some(it.span.start) {
+            self.visit_expression(&it.callee);
+            for a in &it.arguments {
+                if a.as_expression().and_then(function_start).is_some() {
+                    self.visit_argument(a);
+                } else {
+                    let was = std::mem::replace(&mut self.order_at, self.hook_order);
+                    self.visit_argument(a);
+                    self.order_at = was;
+                }
+            }
+            return;
+        }
         let fn_args = || -> Vec<usize> {
             it.arguments.iter().enumerate().filter(|(_, a)| a.as_expression().and_then(function_start).is_some()).map(|(i, _)| i).collect()
         };
@@ -1637,7 +1697,9 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
 
     // A block's names, a loop head's and a `catch`'s hide the file's own inside it only.
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
-        self.scope(lexical(&|e| self.makes_fn(e), &it.body), |e| walk::walk_block_statement(e, it));
+        // Its names hide imports while its own functions are told apart (`const useCallback = …` in it).
+        let names = self.hiding(lexical(&|_| false, &it.body), |e| lexical(&|x| e.makes_fn(x), &it.body));
+        self.scope(names, |e| walk::walk_block_statement(e, it));
     }
 
     fn visit_for_statement(&mut self, it: &ForStatement<'a>) {

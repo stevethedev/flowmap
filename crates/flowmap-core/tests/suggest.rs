@@ -105,6 +105,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "row-wrapped-save-click | RowWrapped save Click | components/Row.tsx#RowWrapped | User | Click | components/Row.tsx:save",
             // A holder behind a type-only wrapper (RowHeldWrapped).
             "row-held-wrapped-save-click | RowHeldWrapped save Click | components/Row.tsx#RowHeldWrapped | User | Click | components/Row.tsx:save",
+            "row-named-wrapped-save-click | RowNamedWrapped save Click | components/Row.tsx#RowNamedWrapped | User | Click | components/Row.tsx:208",
+            "row-kept-hook-save-click | RowKeptHook save Click | components/Row.tsx#RowKeptHook | User | Click | components/Row.tsx:save",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
@@ -170,6 +172,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-callback-dep | schedule callback-dep | jobs/factory.ts#startCallbackDeps | Scheduler | - | jobs/factory.ts:callback-dep",
             "schedule-callback-dep-assigned | schedule callback-dep-assigned | jobs/factory.ts#startCallbackDeps | Scheduler | - | jobs/factory.ts:callback-dep-assigned",
             "schedule-callback-dep-held | schedule callback-dep-held | jobs/factory.ts#startCallbackDeps | Scheduler | - | jobs/factory.ts:callback-dep-held",
+            "schedule-dep-order | schedule dep-order | jobs/factory.ts#startHookDepsOrder | Scheduler | - | jobs/factory.ts:dep-order",
+            "schedule-returned-dep | schedule returned-dep | jobs/factory.ts#startReturnedHookDeps | Scheduler | - | jobs/factory.ts:returned-dep",
+            "schedule-arrow-dep | schedule arrow-dep | jobs/factory.ts#startArrowHookDeps | Scheduler | - | jobs/factory.ts:arrow-dep",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -193,6 +198,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // Routes a catalog handler entry takes; their handlers' registrations run later, never in the setup (route-deferred.ts).
             "start | POST /start | jobs/route-deferred.ts#startRoutes | Client | - | jobs/route-deferred.ts:/start",
             "opt | POST /opt | jobs/route-deferred.ts#startRoutes | Client | - | jobs/route-deferred.ts:/opt",
+            "hook-dep | GET /hook-dep | jobs/route-deferred.ts#startHookRoutes | Client | - | jobs/route-deferred.ts:/hook-dep",
+            "schedule-hook-handed | schedule hook-handed | jobs/route-deferred.ts#startHookRoutes | Scheduler | - | jobs/route-deferred.ts:hook-handed",
+            "hook-dep-assigned | GET /hook-dep-assigned | jobs/route-deferred.ts#startHookRoutes | Client | - | jobs/route-deferred.ts:/hook-dep-assigned",
+            "schedule-hook-assigned | schedule hook-assigned | jobs/route-deferred.ts#startHookRoutes | Scheduler | - | jobs/route-deferred.ts:hook-assigned",
             // A nested function's parameter or local hides the import only inside it (and startNestedLocal's `go`).
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
             // And a block's, a loop's or a catch's only inside it.
@@ -236,6 +245,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         // Nor what one an object's member or a `||=` is assigned registers, though the function calls it.
         "schedule-member-assigned",
         "schedule-or-assigned",
+        // Nor a handler a block's own `useCallback` makes, which hides React's (`RowBlockHook`).
+        "row-block-hook-save-click",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
@@ -263,6 +274,12 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // A line site is held to the argument the entry point names too, when the call has no key.
     let spaced = &traces["register-after-digest-job"];
     assert!(spaced.contains("jobs/send.ts#sendDigest") && !spaced.contains("jobs/after.ts#before"), "{spaced}");
+    // A hook's dependencies register where they are written, before a later registration of the key.
+    let order = &traces["schedule-dep-order"];
+    assert!(order.contains("/dep-order-first") && !order.contains("/dep-order-second"), "{order}");
+    // A named handler behind a type-only wrapper runs by its line.
+    let wrapped = &traces["row-named-wrapped-save-click"];
+    assert!(wrapped.contains("/named-wrapped"), "{wrapped}");
     // A function an object in parentheses holds is the one its site runs.
     let paren = &traces["row-paren-save-click"];
     assert!(paren.contains("/paren-save"), "{paren}");
