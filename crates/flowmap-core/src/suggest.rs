@@ -1098,7 +1098,8 @@ fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
 struct Called {
     /// Where each dotted callee is called, in the order the body is read.
     calls: BTreeMap<String, Vec<u32>>,
-    /// Where a declarator or an assignment gives each name its value (the first, if more than one).
+    /// Where a declarator or an assignment gives each name its value, at its end: its own value is read first
+    /// (`run = useCallback(…, [run?.()])`). The first, if more than one.
     given: BTreeMap<String, u32>,
     /// How many times the body gives each name a value: a declarator's initializer, a function it declares, or an assignment.
     defined: BTreeMap<String, usize>,
@@ -1120,14 +1121,14 @@ impl<'a> Visit<'a> for Called {
         for id in it.id.get_binding_identifiers() {
             *self.declared.entry(id.name.to_string()).or_default() += 1;
             if it.init.is_some() {
-                self.give(&id.name, id.span.start);
+                self.give(&id.name, it.span.end);
             }
         }
         walk::walk_variable_declarator(self, it);
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        self.bind_target(&it.left);
+        self.bind_target(&it.left, it.span.end);
         walk::walk_assignment_expression(self, it);
     }
 
@@ -1179,31 +1180,31 @@ impl Called {
                 *self.defined.entry(id.name.to_string()).or_default() += 1;
             }
         } else if let Some(target) = left.as_assignment_target() {
-            self.bind_target(target);
+            self.bind_target(target, left.span().end);
         }
     }
 
     /// The names an assignment gives a value, destructuring included (`run = …`, `[run] = …`, `({ run } = …)`); a member is not a name.
-    fn bind_target(&mut self, target: &AssignmentTarget<'_>) {
+    fn bind_target(&mut self, target: &AssignmentTarget<'_>, at: u32) {
         match target {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => self.give(&id.name, id.span.start),
+            AssignmentTarget::AssignmentTargetIdentifier(id) => self.give(&id.name, at),
             AssignmentTarget::ArrayAssignmentTarget(a) => {
                 for element in a.elements.iter().flatten() {
-                    self.bind_maybe_default(element);
+                    self.bind_maybe_default(element, at);
                 }
                 if let Some(rest) = &a.rest {
-                    self.bind_target(&rest.target);
+                    self.bind_target(&rest.target, at);
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(o) => {
                 for property in &o.properties {
                     match property {
-                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => self.give(&p.binding.name, p.binding.span.start),
-                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => self.bind_maybe_default(&p.binding),
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => self.give(&p.binding.name, at),
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => self.bind_maybe_default(&p.binding, at),
                     }
                 }
                 if let Some(rest) = &o.rest {
-                    self.bind_target(&rest.target);
+                    self.bind_target(&rest.target, at);
                 }
             }
             _ => {}
@@ -1216,11 +1217,11 @@ impl Called {
         self.given.entry(name.to_owned()).or_insert(at);
     }
 
-    fn bind_maybe_default(&mut self, element: &AssignmentTargetMaybeDefault<'_>) {
+    fn bind_maybe_default(&mut self, element: &AssignmentTargetMaybeDefault<'_>, at: u32) {
         if let AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) = element {
-            self.bind_target(&d.binding);
+            self.bind_target(&d.binding, at);
         } else if let Some(target) = element.as_assignment_target() {
-            self.bind_target(target);
+            self.bind_target(target, at);
         }
     }
 }

@@ -563,3 +563,15 @@ export function startCalledFirst(): (() => void) | undefined {
   }
   return run
 }
+
+// A call in the value an assignment gives runs before the name has that value: what the kept function registers
+// is not offered.
+export function startCalledInValue(): (() => void) | undefined {
+  let rerun: (() => void) | undefined
+  rerun = useCallback(() => {
+    cron.schedule('value-ghost', async () => {
+      await fetch('/value-ghost')
+    })
+  }, [rerun?.()])
+  return rerun
+}

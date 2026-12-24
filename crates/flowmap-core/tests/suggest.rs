@@ -278,6 +278,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         "schedule-logical-ghost",
         // Nor what a function registers that the registering function calls only before it has it (`startCalledFirst`).
         "schedule-order-ghost",
+        // Nor one called only in the value its name is given (`rerun = useCallback(…, [rerun?.()])`: `startCalledInValue`).
+        "schedule-value-ghost",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
