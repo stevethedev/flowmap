@@ -187,6 +187,10 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-kept-called | schedule kept-called | jobs/factory.ts#startKeptCalled | Scheduler | - | jobs/factory.ts:kept-called",
             "schedule-kept-assigned | schedule kept-assigned | jobs/factory.ts#startKeptAssigned | Scheduler | - | jobs/factory.ts:kept-assigned",
             "schedule-kept-chained | schedule kept-chained | jobs/factory.ts#startKeptChained | Scheduler | - | jobs/factory.ts:kept-chained",
+            // A class expression's own name hides no import outside it (startClassNamed), and a static field runs
+            // when the module loads (`Sweeper.nightly`).
+            "schedule-class-named | schedule class-named | jobs/factory.ts#startClassNamed | Scheduler | - | jobs/factory.ts:class-named",
+            "schedule-static-field | schedule static-field | jobs/factory.ts#sweep | Scheduler | - | -",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -293,6 +297,14 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         "schedule-kept-new",
         "register-job-before-value",
         "row-before-value-save-click",
+        // Nor what a function `void` only evaluates registers (`startVoided`), an instance field (`Sweeper.task`), a
+        // parameter default, which the walk never evaluates (`unusedDefault`, `startNestedDefault`), or a function a
+        // destructuring default makes (`startDestructuredDefault`).
+        "schedule-voided-ghost",
+        "schedule-field-ghost",
+        "schedule-param-ghost",
+        "schedule-nested-default-ghost",
+        "schedule-default-fn-ghost",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
