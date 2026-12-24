@@ -575,3 +575,23 @@ export function startCalledInValue(): (() => void) | undefined {
   }, [rerun?.()])
   return rerun
 }
+
+// The function a kept hook is handed by name runs where the hook's result is called (`kept-called`).
+export function startKeptCalled(): void {
+  const install = () => {
+    cron.schedule('kept-called', async () => {
+      await fetch('/kept-called')
+    })
+  }
+  const stable = useCallback(install, [])
+  stable()
+}
+
+// A registration handed a name before it has its function gets nothing, as in the walk (`before-value`).
+export function startHandedBeforeValue(): void {
+  let job: (() => Promise<void>) | undefined
+  registerJob('before-value', job!)
+  job = async () => {
+    await fetch('/before-value')
+  }
+}

@@ -151,7 +151,8 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             let scopes = Scopes::with_locals(ws, index, def, bound_in(def, params));
             let made = MadeFns::of(&scopes, &top);
             let shadowed = params_of(params);
-            let called = called_in(def);
+            let called = through_kept(called_in(def), &scopes.kept);
+            let kept = scopes.kept.clone();
             let hidden: BTreeSet<String> = scopes.locals.iter().chain(&shadowed).cloned().collect();
             let held = held_in(ws, index, &hidden, def);
             let mut entries = Entries {
@@ -177,9 +178,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             };
             entries.visit_def(def);
             deferred.append(&mut entries.deferred);
-            // A function it makes under a name and hands a registration runs later, as that one's
-            // use case, unless it also calls it (`run()`): what it registers is not this entry's.
-            let handed: BTreeSet<String> = entries.handed.iter().filter(|n| !called.contains_key(*n)).cloned().collect();
+            let handed = handed_later(&entries.handed, &kept, &called);
             for (start, order, s) in entries.out {
                 let at = (f.rel.clone(), start);
                 if found.get(&at).is_none_or(|(s, ..)| size < *s) {
@@ -1940,8 +1939,7 @@ fn indexed(f: &workspace::File<'_>) -> MadeFns {
     MadeFns {
         names: bare.into_iter().cloned().collect(),
         keys: dotted.into_iter().filter_map(|k| k.rsplit('.').next()).map(str::to_owned).collect(),
-        maybe: BTreeSet::new(),
-        maybe_keys: BTreeSet::new(),
+        ..MadeFns::default()
     }
 }
 
@@ -2270,6 +2268,10 @@ pub(crate) struct Scopes {
     scoped: Vec<(String, Option<String>, Kind, usize)>,
     /// The written types of its parameters and of what its body declares with one (`bound_in`).
     types: BTreeMap<String, String>,
+    /// Where its own body first gives each name its function (`MadeFns::ready`).
+    ready: BTreeMap<String, u32>,
+    /// The names its own body binds to `useCallback` of a named function, with that name (`MadeFns::kept`).
+    kept: BTreeMap<String, String>,
 }
 
 impl Scopes {
@@ -2280,9 +2282,9 @@ impl Scopes {
 
     /// As `of`, with what its body binds (`bound_in`) already read.
     fn with_locals(ws: &Workspace<'_>, file: usize, def: &FnDef<'_>, bound: Bound) -> Self {
-        let (MadeFns { names: local_fns, keys: local_keys, maybe: local_maybe, .. }, rebound) =
+        let (MadeFns { names: local_fns, keys: local_keys, maybe: local_maybe, ready, kept, .. }, rebound) =
             made_in_reading(ws, file, def, &bound.names, true);
-        Self { locals: bound.names, local_fns, local_keys, local_maybe, rebound, scoped: Vec::new(), types: bound.types }
+        Self { locals: bound.names, local_fns, local_keys, local_maybe, rebound, scoped: Vec::new(), types: bound.types, ready, kept }
     }
 
     /// The written type of `root` where the visit is, as discovery and upkeep read a call on it
@@ -2488,17 +2490,21 @@ pub(crate) struct MadeFns {
     /// Keys of an object a workspace call returns, bound whole (`const actions = useMarker()`), whose
     /// value cannot be read (`{ later: build() }`): `actions.later` is no handler discovery offers, none the check reports broken.
     pub(crate) maybe_keys: BTreeSet<String>,
+    /// Where a declarator or an assignment of one body first gives each name its function, at its end: before it the
+    /// walk reads the name as what it held (`let job; registerJob("x", job); job = …` hands nothing). A declared
+    /// function is hoisted, so it has none. Not `extend`ed: another body's positions say nothing here.
+    ready: BTreeMap<String, u32>,
+    /// The names one body binds to React's `useCallback` of a function made under a name (`const stable =
+    /// useCallback(install, [])`), each with that name: the walk's hook returns it, so calling or handing `stable`
+    /// calls or hands `install`. Not `extend`ed either.
+    kept: BTreeMap<String, String>,
 }
 
 impl MadeFns {
     /// A function's own body's, as `Scopes` read it once (`made_in`), and the file's top level's.
     fn of(scopes: &Scopes, top: &Self) -> Self {
-        let mut made = Self {
-            names: scopes.local_fns.clone(),
-            keys: scopes.local_keys.clone(),
-            maybe: scopes.local_maybe.clone(),
-            maybe_keys: BTreeSet::new(),
-        };
+        let mut made =
+            Self { names: scopes.local_fns.clone(), keys: scopes.local_keys.clone(), maybe: scopes.local_maybe.clone(), ..Self::default() };
         made.extend(top);
         made
     }
@@ -2599,6 +2605,22 @@ impl Made<'_, '_> {
                     && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|a| self.aliases_fn(a)))
     }
 
+    /// The name `e` keeps when it is React's `useCallback` of a function made under one (`useCallback(install, [])`,
+    /// `aliases_fn`).
+    fn kept_name(&self, e: &Expression<'_>) -> Option<String> {
+        let Expression::CallExpression(c) = e.get_inner_expression() else { return None };
+        if !is_use_callback(&self.ws.files.at(self.file).imports, &|n| self.hidden.contains(n), &c.callee) {
+            return None;
+        }
+        match c.arguments.first().and_then(|a| a.as_expression()) {
+            Some(a) if self.aliases_fn(a) => match a.get_inner_expression() {
+                Expression::Identifier(id) => Some(id.name.to_string()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Whether `e` names a function: one made under that name earlier in the visit, or one of the
     /// file or the workspace that no name bound where the visit is hides. The walk reads an alias
     /// of it (`const onClick = save`) as that function's closure; an alias of a parameter or of
@@ -2692,7 +2714,11 @@ impl<'a> Visit<'a> for Made<'_, '_> {
         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
             && (self.is_fn(init) || self.aliases_fn(init))
         {
+            if let Some(k) = self.kept_name(init) {
+                self.out.kept.insert(id.name.to_string(), k);
+            }
             self.out.names.insert(id.name.to_string());
+            self.out.ready.entry(id.name.to_string()).or_insert(it.span.end);
         } else if let Some(init) = &it.init
             && matches!(it.id, BindingPattern::BindingIdentifier(_) | BindingPattern::ObjectPattern(_))
             && let Some((file, def)) = self.callee(init)
@@ -2746,6 +2772,7 @@ impl<'a> Visit<'a> for Made<'_, '_> {
                 && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
             {
                 self.out.names.insert(id.name.to_string());
+                self.out.ready.entry(id.name.to_string()).or_insert(it.span.end);
             }
             self.visit_expression(&it.right);
         } else {
@@ -3203,6 +3230,25 @@ fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
         .collect()
 }
 
+/// The functions a registering function makes under a name and hands a registration: each runs later, as that one's
+/// use case, unless it also calls it (`run()`), so what it registers is not this entry's. One a kept hook holds is
+/// handed with it (`cron.schedule(x, stable)`, `stable = useCallback(later, [])`).
+fn handed_later(handed: &BTreeSet<String>, kept: &BTreeMap<String, String>, called: &BTreeMap<String, u32>) -> BTreeSet<String> {
+    handed.iter().flat_map(|n| std::iter::once(n).chain(kept.get(n))).filter(|n| !called.contains_key(*n)).cloned().collect()
+}
+
+/// `calls` with, for each name a kept hook holds (`stable = useCallback(install, [])`), the function it keeps: calling
+/// `stable()` runs `install` there, as the walk's hook returns it.
+fn through_kept(mut calls: BTreeMap<String, u32>, kept: &BTreeMap<String, String>) -> BTreeMap<String, u32> {
+    for (holder, inner) in kept {
+        if let Some(at) = calls.get(holder).copied() {
+            let first = calls.entry(inner.clone()).or_insert(at);
+            *first = (*first).min(at);
+        }
+    }
+    calls
+}
+
 #[derive(Default)]
 struct Called {
     /// Where each dotted callee is called, in the order the body is read.
@@ -3462,6 +3508,12 @@ impl<'a> Entries<'_, 'a> {
         self.scopes.local_fn(name)
     }
 
+    /// Whether a name the registering function gives its function by a declarator or an assignment has it by `at`
+    /// (`MadeFns::ready`); a declared function is hoisted, and other names are not the body's to say.
+    fn ready_at(&self, name: &str, at: u32) -> bool {
+        self.scopes.ready.get(name).is_none_or(|r| *r <= at)
+    }
+
     /// Whether `e` makes a function (`is_fn`), React's `useCallback` hidden where the visit binds the name.
     fn makes_fn(&self, e: &Expression<'_>) -> bool {
         self.scopes.makes_fn(&self.file.imports, &|n| self.shadowed.iter().any(|s| s == n), e)
@@ -3593,6 +3645,7 @@ impl<'a> Entries<'_, 'a> {
                 _ => None,
             };
             let made_fn = matches!(h, Expression::Identifier(id) if !hidden(id.name.as_str())
+                && self.ready_at(id.name.as_str(), it.span.start)
                 && self.local_fn(id.name.as_str()).unwrap_or_else(|| self.made.named(id.name.as_str())));
             let inline = function_start(h);
             (inline.is_some() || named_fn.is_some() || made_fn).then_some((i, inline, named_fn))
@@ -3600,6 +3653,7 @@ impl<'a> Entries<'_, 'a> {
         // A name it makes (not the file's own function, an entry of its own) is deferred like an inline one.
         if let Some(Expression::Identifier(id)) = handler_arg(&it.arguments, index)
             && named_fn.is_none()
+            && self.ready_at(id.name.as_str(), it.span.start)
             && self.local_fn(id.name.as_str()) == Some(true)
         {
             self.handed.insert(id.name.to_string());
@@ -3705,6 +3759,12 @@ impl<'a> Entries<'_, 'a> {
             // A name or member that holds no function the code makes (`undefined`, a package's `noop`,
             // `const remove = actions.remove`): data to the walk, which collects no handler from it.
             if !self.names_fn(e) {
+                continue;
+            }
+            // Nor a name given its function only after the prop is read (`let save; <b onClick={save} />; save = …`).
+            if let Expression::Identifier(id) = e
+                && !self.ready_at(id.name.as_str(), attr.span.start)
+            {
                 continue;
             }
             // A function it makes under a name, or holds in an object it makes (`handlers.save`), runs on the event, as
