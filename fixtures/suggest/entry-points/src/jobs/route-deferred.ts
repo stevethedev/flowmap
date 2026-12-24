@@ -50,3 +50,13 @@ export function startKeptRoutes(app: FastifyInstance): void {
   const stable = useCallback(later, [])
   cron.schedule('kept-hook', stable)
 }
+
+// A hook keeping a kept hook hands its function with it: the route is not offered (`/kept-chain-route`).
+export function startKeptChainRoutes(app: FastifyInstance): void {
+  const later = () => {
+    app.get('/kept-chain-route', async () => fetch('/kept-chain-route'))
+  }
+  const a = useCallback(later, [])
+  const z = useCallback(a, [])
+  cron.schedule('kept-chain', z)
+}

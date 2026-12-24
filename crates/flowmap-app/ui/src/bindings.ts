@@ -259,7 +259,12 @@ export type Draft = { entry: string, site: string | null,
 /**
  * The function's name, or the call's and its key: what the person sees first.
  */
-title: string, };
+title: string, 
+/**
+ * The handed function as written, for a call's: a line site names whatever is on that line, so another
+ * function put there since is told apart by its text. None for a box, which its entry names.
+ */
+code: string | null, };
 
 export type Started = { id: string, opened: Opened, };
 

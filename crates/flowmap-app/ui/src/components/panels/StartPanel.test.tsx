@@ -7,7 +7,7 @@ import { StartPanel } from "./StartPanel";
 
 afterEach(cleanup);
 
-const draft: Draft = { entry: "worker.ts#main", site: "worker.ts:digest", title: "process digest" };
+const draft: Draft = { entry: "worker.ts#main", site: "worker.ts:digest", title: "process digest", code: "async (job) => save(job)" };
 
 describe("StartPanel", () => {
   it("says where the use case starts and names it after the function", () => {

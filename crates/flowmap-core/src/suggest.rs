@@ -151,7 +151,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             let scopes = Scopes::with_locals(ws, index, def, bound_in(def, params));
             let made = MadeFns::of(&scopes, &top);
             let shadowed = params_of(params);
-            let called = through_kept(called_in(def), &scopes.kept);
+            let called = through_kept(called_in(def), &scopes.kept, &given_twice(def));
             let kept = scopes.kept.clone();
             let hidden: BTreeSet<String> = scopes.locals.iter().chain(&shadowed).cloned().collect();
             let held = held_in(ws, index, &hidden, def);
@@ -956,7 +956,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             FnDef::Arrow(arrow) => callees.visit_arrow_function_expression(arrow),
         }
         let reached = callees.reached();
-        let twice = defined_twice(def);
+        let twice = given_twice(def);
         let before = called_only_before(def);
         // A path runs the definition its root holds (`jobs.run` after `jobs = …` twice is unknown).
         inner.iter().all(|n| reached.contains(*n) && !twice.contains(path_root(n)) && !before.contains(*n))
@@ -2823,6 +2823,9 @@ impl<'a> Visit<'a> for Made<'_, '_> {
             if it.operator == AssignmentOperator::Assign
                 && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
             {
+                if let Some(k) = self.kept_name(&it.right) {
+                    self.out.kept.insert(id.name.to_string(), k);
+                }
                 self.out.names.insert(id.name.to_string());
                 self.out.ready.entry(id.name.to_string()).or_insert(it.span.end);
             }
@@ -3236,14 +3239,6 @@ struct Entries<'f, 'a> {
     handed: BTreeSet<String>,
 }
 
-/// The names a function's body gives a value, or declares, twice or more, outside the functions it makes
-/// (`Called::defined`, `Called::declared`): a block's `let run` is another binding than the body's `const run`.
-fn defined_twice(def: &FnDef<'_>) -> BTreeSet<String> {
-    let mut c = Called::default();
-    walk_own_body(&mut c, def);
-    c.defined.into_iter().chain(c.declared).filter(|(_, n)| *n > 1).map(|(name, _)| name).collect()
-}
-
 /// The dotted callees a function's body calls only before their root is given its value (`let run; run?.(); run = …`):
 /// those calls run nothing (`Called::given`).
 fn called_only_before(def: &FnDef<'_>) -> BTreeSet<String> {
@@ -3284,22 +3279,43 @@ fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
 }
 
 /// The functions a registering function makes under a name and hands a registration: each runs later, as that one's
-/// use case, unless it also calls it (`run()`), so what it registers is not this entry's. One a kept hook holds is
-/// handed with it (`cron.schedule(x, stable)`, `stable = useCallback(later, [])`).
+/// use case, unless it also calls it (`run()`), so what it registers is not this entry's. Those a kept hook holds are
+/// handed with it, through hooks of hooks (`cron.schedule(x, z)`, `z = useCallback(a, [])`, `a = useCallback(later, [])`).
 fn handed_later(handed: &BTreeSet<String>, kept: &BTreeMap<String, String>, called: &BTreeMap<String, u32>) -> BTreeSet<String> {
-    handed.iter().flat_map(|n| std::iter::once(n).chain(kept.get(n))).filter(|n| !called.contains_key(*n)).cloned().collect()
+    handed.iter().flat_map(|n| kept_chain(kept, n)).filter(|n| !called.contains_key(*n)).cloned().collect()
 }
 
-/// `calls` with, for each name a kept hook holds (`stable = useCallback(install, [])`), the function it keeps: calling
-/// `stable()` runs `install` there, as the walk's hook returns it.
-fn through_kept(mut calls: BTreeMap<String, u32>, kept: &BTreeMap<String, String>) -> BTreeMap<String, u32> {
-    for (holder, inner) in kept {
-        if let Some(at) = calls.get(holder).copied() {
+/// `calls` with, for each name a kept hook holds (`stable = useCallback(install, [])`), the functions it keeps, through
+/// hooks of hooks: calling `stable()` runs `install` there, as the walk's hook returns it. Not past a name the body gives
+/// a value twice (`given_twice`): which function the hook kept is not read without a walk.
+fn through_kept(mut calls: BTreeMap<String, u32>, kept: &BTreeMap<String, String>, twice: &BTreeSet<String>) -> BTreeMap<String, u32> {
+    let holders: Vec<(String, u32)> = kept.keys().filter_map(|h| calls.get(h).map(|at| (h.clone(), *at))).collect();
+    for (holder, at) in holders {
+        for inner in kept_chain(kept, &holder).into_iter().skip(1).take_while(|n| !twice.contains(*n)) {
             let first = calls.entry(inner.clone()).or_insert(at);
             *first = (*first).min(at);
         }
     }
     calls
+}
+
+/// `name`, then the function each kept hook in turn keeps (`z`, `a`, `install` for `z = useCallback(a)`,
+/// `a = useCallback(install)`), until a name comes again.
+fn kept_chain<'k>(kept: &'k BTreeMap<String, String>, name: &'k String) -> Vec<&'k String> {
+    let mut chain = vec![name];
+    while let Some(next) = chain.last().and_then(|n| kept.get(*n)).filter(|n| !chain.contains(n)) {
+        chain.push(next);
+    }
+    chain
+}
+
+/// The names a function's body gives a value, or declares, twice or more, outside the functions it makes
+/// (`Called::defined`, `Called::declared`): `called_in` follows none of them, and a block's `let run` is another binding
+/// than the body's `const run`.
+fn given_twice(def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut c = Called::default();
+    walk_own_body(&mut c, def);
+    c.defined.into_iter().chain(c.declared).filter(|(_, n)| *n > 1).map(|(name, _)| name).collect()
 }
 
 #[derive(Default)]

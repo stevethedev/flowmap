@@ -595,3 +595,44 @@ export function startHandedBeforeValue(): void {
     await fetch('/before-value')
   }
 }
+
+// A hook kept by an assignment keeps the function too: calling it runs `install` (`kept-assigned`).
+export function startKeptAssigned(): void {
+  const install = () => {
+    cron.schedule('kept-assigned', async () => {
+      await fetch('/kept-assigned')
+    })
+  }
+  let stable: () => void
+  stable = useCallback(install, [])
+  stable()
+}
+
+// A hook that keeps a kept hook keeps its function, however the names sort (`kept-chained`).
+export function startKeptChained(): void {
+  const install = () => {
+    cron.schedule('kept-chained', async () => {
+      await fetch('/kept-chained')
+    })
+  }
+  const a = useCallback(install, [])
+  const z = useCallback(a, [])
+  z()
+}
+
+// A kept function whose name is given another later is not followed: which one the hook kept is not read
+// without a walk (`kept-old`, `kept-new`).
+export function startKeptRedefined(): void {
+  let install = () => {
+    cron.schedule('kept-old', async () => {
+      await fetch('/kept-old')
+    })
+  }
+  const stable = useCallback(install, [])
+  install = () => {
+    cron.schedule('kept-new', async () => {
+      await fetch('/kept-new')
+    })
+  }
+  stable()
+}
