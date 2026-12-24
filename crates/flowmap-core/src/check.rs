@@ -321,7 +321,8 @@ struct Visitor<'t, 'n, 'a> {
     /// local: the walk calls what the local holds (`render()`).
     aliases: BTreeMap<(String, String), String>,
     /// The locals each indexed function binds to an object it makes or a module it imports (`const views = await
-    /// import("./views")`), by function and local: a call through one may reach what the lookup cannot name.
+    /// import("./views")`), by function (`""` for the file's top level) and local: a call through one may reach what the
+    /// lookup cannot name.
     opaque: BTreeSet<(String, String)>,
     out: Places,
 }
@@ -540,7 +541,8 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         if let Some((root, path)) = named_path(&it.callee)
             && path.contains('.')
             && !self.read_from_param(root)
-            && self.opaque.contains(&(inside.clone(), root.to_owned()))
+            && (self.opaque.contains(&(inside.clone(), root.to_owned()))
+                || !self.scopes.last().is_some_and(|(s, _)| s.local(root)) && self.opaque.contains(&(String::new(), root.to_owned())))
         {
             self.out.renders_unnamed.insert(inside.clone());
         }
@@ -673,10 +675,9 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
                 Expression::AwaitExpression(a) => a.argument.get_inner_expression(),
                 e => e,
             };
-            if matches!(value, Expression::ObjectExpression(_) | Expression::ImportExpression(_))
-                && let Some(inside) = self.inside(it.span.start)
-            {
-                self.opaque.insert((inside, id.name.to_string()));
+            // At the file's top level, under no function (`""`).
+            if matches!(value, Expression::ObjectExpression(_) | Expression::ImportExpression(_)) {
+                self.opaque.insert((self.inside(it.span.start).unwrap_or_default(), id.name.to_string()));
             }
         }
         let start = it.init.as_ref().and_then(|e| self.bound_fn(e));
@@ -1949,6 +1950,11 @@ mod tests {
             let h = health_of(&[("App.tsx", &app), ("views.tsx", views)], "App.tsx#App", "views.tsx:save", Some("Click"));
             assert_eq!(h.problem, None, "{local}: {h:?}");
         }
+        // Bound at the file's top level too.
+        let app = "import { renderButton } from \"./views\";\nconst helpers = { renderButton };\nexport function App() {\n  \
+                   return <main>{helpers.renderButton()}</main>;\n}\n";
+        let h = health_of(&[("App.tsx", app), ("views.tsx", views)], "App.tsx#App", "views.tsx:save", Some("Click"));
+        assert_eq!(h.problem, None, "top level: {h:?}");
         let app = "export function App() {\n  const helpers = [1];\n  return <main>{helpers.join()}</main>;\n}\n";
         let h = health_of(&[("App.tsx", app), ("views.tsx", views)], "App.tsx#App", "views.tsx:save", Some("Click"));
         assert!(h.problem.is_some(), "{h:?}");
