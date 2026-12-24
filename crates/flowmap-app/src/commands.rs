@@ -105,7 +105,7 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         saved.iter().flat_map(|v| v.open.iter().cloned()).filter(|o| analysis.tree.nodes.contains_key(o)).collect();
     let v = view::view(&analysis.model, &analysis.tree, &open);
     let diagnostics = analysis.model.diagnostics.clone();
-    *lock(&state.analysis) = Some(analysis);
+    state.show(analysis);
     *lock(&state.case) = Some(case);
     *analyzing = None;
     drop(analyzing);
@@ -376,9 +376,14 @@ fn forget_removed(state: &App, root: &std::path::Path, removed: Option<&str>, un
 /// handed, in the analysis on screen (design: Teaching Flowmap).
 #[tauri::command]
 pub(crate) fn draft_use_case(state: State<'_, App>, from: StartFrom) -> Res<Draft> {
+    draft_shown(&state, &from)
+}
+
+/// The draft for `from` in the analysis on screen, under its `shown` number (read with the analysis held).
+fn draft_shown(state: &App, from: &StartFrom) -> Res<Draft> {
     let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let d = start::draft(&a.model, &a.tree, &from);
+    let d = start::draft(&a.model, &a.tree, from, state.shown.load(Ordering::SeqCst));
     drop(guard);
     d
 }
@@ -404,7 +409,7 @@ fn start_case(state: &App, from: &StartFrom, expect: &Draft, title: &str, actor:
     let (draft, analyzed, src, case) = {
         let guard = lock(&state.analysis);
         let a = guard.as_ref().ok_or("nothing is analyzed")?;
-        let d = start::draft(&a.model, &a.tree, from)?;
+        let d = start::draft(&a.model, &a.tree, from, state.shown.load(Ordering::SeqCst))?;
         let (analyzed, src) = (a.like.clone(), a.src.clone());
         let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
         drop(guard);
@@ -1377,12 +1382,7 @@ mod tests {
         *lock(&state.case) = Some("a".into());
         let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
         // Shown before an edit: the call's function then started at its line.
-        let shown = Draft {
-            entry: "worker.ts#main".into(),
-            site: Some("worker.ts:7".into()),
-            title: "process".into(),
-            code: Some("async (job: { id: string }) => { return save(job.id); }".into()),
-        };
+        let shown = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:7".into()), title: "process".into(), shown: 0 };
         assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
         assert!(!std::fs::read_to_string(dir.join(project::CONFIG)).unwrap().contains("digest"));
         let now = Draft { site: Some("worker.ts:digest".into()), title: "process digest".into(), ..shown };
@@ -1391,24 +1391,32 @@ mod tests {
     }
 
     #[test]
-    fn a_start_is_refused_when_another_function_took_its_line() {
+    fn a_start_is_refused_once_the_analysis_it_was_drawn_from_is_replaced() {
         let (dir, state) = installed("start-retargeted");
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/start/project/src");
         let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "worker.ts#main", "actor": "Host"}"#).unwrap();
-        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
-        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
-        let key = model.unknown_calls().iter().find(|u| u.site == "worker.ts:10").and_then(|u| u.keys.first().cloned()).unwrap();
-        let like = lock(&state.project).as_ref().unwrap().cases.get("a").cloned();
         let analyzed = lock(&state.project).as_ref().unwrap().inside("src").unwrap();
-        let from = StartFrom::Call { site: "worker.ts:10".into(), key, arg: 0 };
-        let now = start::draft(&model, &tree, &from).unwrap();
-        *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src: analyzed, like });
+        let like = lock(&state.project).as_ref().unwrap().cases.get("a").cloned();
+        let analysis = || {
+            let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+            let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+            Analysis { model, tree, tier: 1, src: analyzed.clone(), like: like.clone() }
+        };
+        state.show(analysis());
         *lock(&state.case) = Some("a".into());
-        // Shown before an edit put another call to `queue.later` on that line: same entry, site and title.
-        let shown = Draft { code: Some("async (b: string) => erase(b)".into()), ..now.clone() };
+        let key = lock(&state.analysis)
+            .as_ref()
+            .and_then(|a| a.model.unknown_calls().iter().find(|u| u.site == "worker.ts:10").and_then(|u| u.keys.first().cloned()))
+            .unwrap();
+        let from = StartFrom::Call { site: "worker.ts:10".into(), key, arg: 0 };
+        let then = draft_shown(&state, &from).unwrap();
+        // A re-analysis since: its line may hold another function now (`queue.later(b => erase(b))` put there),
+        // drafted with the same entry, site, title and text for its argument.
+        state.show(analysis());
         let before = std::fs::read_to_string(dir.join(project::CONFIG)).unwrap();
-        assert!(start_case(&state, &from, &shown, "Later", "Queue").is_err());
+        assert!(start_case(&state, &from, &then, "Later", "Queue").is_err());
         assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);
+        let now = draft_shown(&state, &from).unwrap();
         assert_eq!(start_case(&state, &from, &now, "Later", "Queue").unwrap().id, "later");
         drop(std::fs::remove_dir_all(dir));
     }
@@ -1428,12 +1436,8 @@ mod tests {
         *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src: analyzed, like: Some(then) });
         *lock(&state.case) = Some("a".into());
         let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
-        let shown = Draft {
-            entry: "worker.ts#main".into(),
-            site: Some("worker.ts:digest".into()),
-            title: "process digest".into(),
-            code: Some("async (job: { id: string }) => { return save(job.id); }".into()),
-        };
+        let shown =
+            Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into(), shown: 0 };
         let before = std::fs::read_to_string(dir.join(project::CONFIG)).unwrap();
         assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
         assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);
@@ -1459,12 +1463,8 @@ mod tests {
         *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src: analyzed, like });
         *lock(&state.case) = Some("a".into());
         let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
-        let shown = Draft {
-            entry: "worker.ts#main".into(),
-            site: Some("worker.ts:digest".into()),
-            title: "process digest".into(),
-            code: Some("async (job: { id: string }) => { return save(job.id); }".into()),
-        };
+        let shown =
+            Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into(), shown: 0 };
         let before = std::fs::read_to_string(dir.join(project::CONFIG)).unwrap();
         assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
         assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);

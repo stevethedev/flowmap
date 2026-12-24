@@ -26,13 +26,14 @@ pub(crate) struct Draft {
     pub site: Option<String>,
     /// The function's name, or the call's and its key: what the person sees first.
     pub title: String,
-    /// The handed function as written, for a call's: a line site names whatever is on that line, so another
-    /// function put there since is told apart by its text. None for a box, which its entry names.
-    pub code: Option<String>,
+    /// The analysis it was drawn from (`App::shown`): a line site names whatever is on that line, so a draft from
+    /// an analysis since replaced may name another function there, and is refused.
+    #[ts(type = "number")]
+    pub shown: u64,
 }
 
-/// The draft for `from` in the analysis on screen.
-pub(crate) fn draft(model: &Model, tree: &Tree, from: &StartFrom) -> Result<Draft, String> {
+/// The draft for `from` in the analysis on screen, numbered `shown`.
+pub(crate) fn draft(model: &Model, tree: &Tree, from: &StartFrom, shown: u64) -> Result<Draft, String> {
     match from {
         StartFrom::Box { id } => {
             let node = tree.nodes.get(id).ok_or("no such box")?;
@@ -40,7 +41,7 @@ pub(crate) fn draft(model: &Model, tree: &Tree, from: &StartFrom) -> Result<Draf
                 return Err("a use case starts at a function".into());
             }
             let name = id.split_once('#').map_or(id.as_str(), |(_, n)| n);
-            Ok(Draft { entry: id.clone(), site: None, title: name.to_owned(), code: None })
+            Ok(Draft { entry: id.clone(), site: None, title: name.to_owned(), shown })
         }
         StartFrom::Call { site, key, arg } => {
             let call = model
@@ -59,7 +60,7 @@ pub(crate) fn draft(model: &Model, tree: &Tree, from: &StartFrom) -> Result<Draf
                     _ => callee.to_owned(),
                 },
             );
-            Ok(Draft { entry: start.entry.clone(), site: start.site.clone(), title, code: call.args.get(start.arg).cloned() })
+            Ok(Draft { entry: start.entry.clone(), site: start.site.clone(), title, shown })
         }
     }
 }
@@ -112,51 +113,31 @@ mod tests {
     #[test]
     fn a_function_box_starts_a_use_case_named_after_it() {
         let (m, tree) = shown();
-        let d = draft(&m, &tree, &StartFrom::Box { id: "worker.ts#main".into() }).unwrap();
-        assert_eq!(d, Draft { entry: "worker.ts#main".into(), site: None, title: "main".into(), code: None });
-        draft(&m, &tree, &StartFrom::Box { id: "worker.ts".into() }).unwrap_err();
-        draft(&m, &tree, &StartFrom::Box { id: "nowhere.ts#x".into() }).unwrap_err();
+        let d = draft(&m, &tree, &StartFrom::Box { id: "worker.ts#main".into() }, 0).unwrap();
+        assert_eq!(d, Draft { entry: "worker.ts#main".into(), site: None, title: "main".into(), shown: 0 });
+        draft(&m, &tree, &StartFrom::Box { id: "worker.ts".into() }, 0).unwrap_err();
+        draft(&m, &tree, &StartFrom::Box { id: "nowhere.ts#x".into() }, 0).unwrap_err();
     }
 
     #[test]
     fn a_function_handed_to_an_unknown_call_starts_at_its_site() {
         let (m, tree) = shown();
-        let keyed = draft(&m, &tree, &call("worker.ts:7", ("bullish", "process"), 1)).unwrap();
-        let want = Draft {
-            entry: "worker.ts#main".into(),
-            site: Some("worker.ts:digest".into()),
-            title: "process digest".into(),
-            code: Some("async (job: { id: string }) => { return save(job.id); }".into()),
-        };
+        let keyed = draft(&m, &tree, &call("worker.ts:7", ("bullish", "process"), 1), 0).unwrap();
+        let want =
+            Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into(), shown: 0 };
         assert_eq!(keyed, want);
-        let lined = draft(&m, &tree, &call("worker.ts:10", ("bullish", "later"), 0)).unwrap();
-        assert_eq!(
-            lined,
-            Draft {
-                entry: "worker.ts#main".into(),
-                site: Some("worker.ts:10".into()),
-                title: "later".into(),
-                code: Some("async (at: string) => { return save(at); }".into())
-            }
-        );
-        let named = draft(&m, &tree, &call("worker.ts:13", ("signals-lite", "onSignal"), 1)).unwrap();
-        assert_eq!(
-            named,
-            Draft { entry: "worker.ts#shutdown".into(), site: None, title: "shutdown".into(), code: Some("shutdown".into()) }
-        );
+        let lined = draft(&m, &tree, &call("worker.ts:10", ("bullish", "later"), 0), 0).unwrap();
+        assert_eq!(lined, Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:10".into()), title: "later".into(), shown: 0 });
+        let named = draft(&m, &tree, &call("worker.ts:13", ("signals-lite", "onSignal"), 1), 0).unwrap();
+        assert_eq!(named, Draft { entry: "worker.ts#shutdown".into(), site: None, title: "shutdown".into(), shown: 0 });
         // "SIGTERM" is not a function; nor is there a call at line 3.
-        draft(&m, &tree, &call("worker.ts:13", ("signals-lite", "onSignal"), 0)).unwrap_err();
-        draft(&m, &tree, &call("worker.ts:3", ("bullish", "process"), 0)).unwrap_err();
+        draft(&m, &tree, &call("worker.ts:13", ("signals-lite", "onSignal"), 0), 0).unwrap_err();
+        draft(&m, &tree, &call("worker.ts:3", ("bullish", "process"), 0), 0).unwrap_err();
         // Two calls on one line: the key says which.
-        let second = draft(&m, &tree, &call("worker.ts:14", ("bullish", "once"), 1)).unwrap();
+        let second = draft(&m, &tree, &call("worker.ts:14", ("bullish", "once"), 1), 0).unwrap();
         assert_eq!(
             second,
-            Draft {
-                entry: "worker.ts#main".into(),
-                site: Some("worker.ts:closed".into()),
-                title: "once closed".into(),
-                code: Some("async (b: string) => erase(b)".into())
-            }
+            Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:closed".into()), title: "once closed".into(), shown: 0 }
         );
     }
 
@@ -170,9 +151,9 @@ mod tests {
         let m = flowmap_core::analyze_sources(&sources, std::path::Path::new("/src"), &entry, &Options::new(Tier::One, Level::Function))
             .unwrap();
         let tree = Tree::from_trace(&m.trace_at(Level::Function), "src");
-        let on = draft(&m, &tree, &call("worker.ts:3", ("bullish", "on"), 1)).unwrap();
+        let on = draft(&m, &tree, &call("worker.ts:3", ("bullish", "on"), 1), 0).unwrap();
         assert_eq!((on.site.as_deref(), on.title.as_str()), (Some("worker.ts:digest:completed"), "on digest:completed"));
-        let get = draft(&m, &tree, &call("worker.ts:4", ("bullish", "get"), 1)).unwrap();
+        let get = draft(&m, &tree, &call("worker.ts:4", ("bullish", "get"), 1), 0).unwrap();
         assert_eq!((get.site.as_deref(), get.title.as_str()), (Some("worker.ts:/users/:id"), "get /users/:id"));
     }
 
@@ -189,7 +170,7 @@ mod tests {
     fn the_table_sits_beside_the_use_case_it_started_from() {
         let like: UseCase =
             toml::from_str("source = \"app\"\ntsconfig = \"app/tsconfig.json\"\nentry = \"worker.ts#main\"\nactor = \"Host\"\n").unwrap();
-        let d = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: String::new(), code: None };
+        let d = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: String::new(), shown: 0 };
         let text = table("digest", "Digest \"jobs\"", "Queue", &like, &d).unwrap();
         let read: toml::Table = toml::from_str(&text).unwrap();
         let case: UseCase = read["digest"].clone().try_into().unwrap();

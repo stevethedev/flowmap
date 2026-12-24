@@ -45,6 +45,8 @@ struct App {
     /// Bumped by every analysis; a run whose number is no longer current is dropped
     /// (design: Concurrency).
     generation: AtomicU64,
+    /// Bumped each time the analysis on screen is replaced (`show`): a start drafted from an earlier one is refused.
+    shown: AtomicU64,
     /// Watches the use case's source folder; replaced with each analysis.
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     /// Personal view state; `None` if the app data folder could not be opened.
@@ -103,6 +105,14 @@ struct Compiler {
 }
 
 impl App {
+    /// Puts `analysis` on screen under a new `shown` number, so a start drafted from the one before is no longer it.
+    fn show(&self, analysis: Analysis) {
+        let mut guard = lock(&self.analysis);
+        // Under the lock, so a draft reads the number with the analysis it names.
+        self.shown.fetch_add(1, Ordering::SeqCst);
+        *guard = Some(analysis);
+    }
+
     /// Runs `f` on the store, ignoring failures: view state is a convenience.
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> rusqlite::Result<T>) -> Option<T> {
         lock(&self.store).as_ref().and_then(|s| f(s).ok())
@@ -858,7 +868,7 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> 
         }
         Ok((analysis, tier)) => {
             let d = analysis.model.diagnostics.clone();
-            *lock(&state.analysis) = Some(analysis);
+            state.show(analysis);
             stored = true;
             Updated { tier, millis: millis(started), problem: None, stale: !d.broken.is_empty(), diagnostics: Some(d) }
         }

@@ -261,10 +261,10 @@ export type Draft = { entry: string, site: string | null,
  */
 title: string, 
 /**
- * The handed function as written, for a call's: a line site names whatever is on that line, so another
- * function put there since is told apart by its text. None for a box, which its entry names.
+ * The analysis it was drawn from (`App::shown`): a line site names whatever is on that line, so a draft from
+ * an analysis since replaced may name another function there, and is refused.
  */
-code: string | null, };
+shown: number, };
 
 export type Started = { id: string, opened: Opened, };
 

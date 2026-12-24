@@ -636,3 +636,63 @@ export function startKeptRedefined(): void {
   }
   stable()
 }
+
+// A class expression's own name binds inside the class only: `cron` is still the import here.
+export function startClassNamed(): void {
+  const Worker = class cron {}
+  void Worker
+  cron.schedule('class-named', async () => {
+    await fetch('/class-named')
+  })
+}
+
+// A function `void` only evaluates is never called (`voided-ghost`).
+export function startVoided(): void {
+  void (() =>
+    cron.schedule('voided-ghost', async () => {
+      await fetch('/voided-ghost')
+    }))
+}
+
+async function sweep(): Promise<void> {
+  await fetch('/sweep')
+}
+
+// A class's instance field runs only when it is constructed (`field-ghost`); a static one when the module loads.
+class Sweeper {
+  task = cron.schedule('field-ghost', sweep)
+  static nightly = cron.schedule('static-field', sweep)
+}
+void Sweeper
+
+// A parameter default the walk never evaluates, at the top level or in a function called (`param-ghost`,
+// `nested-default-ghost`), nor a destructuring default that is a function (`default-fn-ghost`).
+async function sweepAll(): Promise<void> {
+  await fetch('/sweep-all')
+}
+
+export function unusedDefault(x = cron.schedule('param-ghost', sweepAll)): void {
+  void x
+}
+
+export function startNestedDefault(): void {
+  function later(
+    x = cron.schedule('nested-default-ghost', async () => {
+      await fetch('/nested-default-ghost')
+    }),
+  ): void {
+    void x
+  }
+  later()
+}
+
+export function startDestructuredDefault(options: { run?: () => void }): () => void {
+  const {
+    run = () => {
+      cron.schedule('default-fn-ghost', async () => {
+        await fetch('/default-fn-ghost')
+      })
+    },
+  } = options
+  return run
+}
