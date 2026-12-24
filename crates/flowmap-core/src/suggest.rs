@@ -3196,12 +3196,12 @@ impl<'a> Visit<'a> for Called {
 
     // A loop's or a catch's own binding is a value of its own too (`for (const run of callbacks) run()`).
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
-        self.bind_head(&it.left);
+        self.bind_head(&it.left, it.right.span().end);
         walk::walk_for_of_statement(self, it);
     }
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
-        self.bind_head(&it.left);
+        self.bind_head(&it.left, it.right.span().end);
         walk::walk_for_in_statement(self, it);
     }
 
@@ -3225,14 +3225,14 @@ impl<'a> Visit<'a> for Called {
 
 impl Called {
     /// The names a loop head declares or assigns (`for (const run of …)`, `for (run of …)`, `for ([run] of …)`), each given a value
-    /// of its own.
-    fn bind_head(&mut self, left: &ForStatementLeft<'_>) {
+    /// of its own at `at`, after the value iterated (`for (run of [run?.()])` calls nothing).
+    fn bind_head(&mut self, left: &ForStatementLeft<'_>, at: u32) {
         if let ForStatementLeft::VariableDeclaration(d) = left {
             for id in d.declarations.iter().flat_map(|v| v.id.get_binding_identifiers()) {
                 *self.defined.entry(id.name.to_string()).or_default() += 1;
             }
         } else if let Some(target) = left.as_assignment_target() {
-            self.bind_target(target, left.span().end);
+            self.bind_target(target, at);
         }
     }
 
