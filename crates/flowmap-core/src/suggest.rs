@@ -1206,14 +1206,22 @@ fn literal_test(e: &Expression<'_>) -> Option<bool> {
             };
             Some((constant(&b.left)? == constant(&b.right)?) == eq)
         }
-        Expression::LogicalExpression(l) => match (l.operator, literal_test(&l.left), literal_test(&l.right)) {
-            (LogicalOperator::Or, Some(true), _) | (LogicalOperator::Or, _, Some(true)) => Some(true),
-            (LogicalOperator::Or, Some(false), Some(false)) | (LogicalOperator::And, Some(true), Some(true)) => {
-                Some(l.operator == LogicalOperator::And)
+        Expression::LogicalExpression(l) => {
+            let (a, b) = (literal_test(&l.left), literal_test(&l.right));
+            match l.operator {
+                LogicalOperator::Or => match (a, b) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                },
+                LogicalOperator::And => match (a, b) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                },
+                LogicalOperator::Coalesce => None,
             }
-            (LogicalOperator::And, Some(false), _) | (LogicalOperator::And, _, Some(false)) => Some(false),
-            _ => None,
-        },
+        }
         _ => None,
     }
 }
