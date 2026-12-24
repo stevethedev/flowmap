@@ -2612,11 +2612,9 @@ impl Made<'_, '_> {
         if !is_use_callback(&self.ws.files.at(self.file).imports, &|n| self.hidden.contains(n), &c.callee) {
             return None;
         }
-        match c.arguments.first().and_then(|a| a.as_expression()) {
-            Some(a) if self.aliases_fn(a) => match a.get_inner_expression() {
-                Expression::Identifier(id) => Some(id.name.to_string()),
-                _ => None,
-            },
+        let kept = c.arguments.first().and_then(Argument::as_expression).filter(|a| self.aliases_fn(a))?;
+        match kept.get_inner_expression() {
+            Expression::Identifier(id) => Some(id.name.to_string()),
             _ => None,
         }
     }
