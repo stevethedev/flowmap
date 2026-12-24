@@ -15,7 +15,7 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
+    Argument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
     AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
     BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression,
     ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem,
@@ -1788,6 +1788,20 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
     fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
         let names = it.cases.iter().flat_map(|c| lexical(&|e| self.makes_fn(e), &c.consequent)).collect();
         self.scope(names, |e| walk::walk_switch_statement(e, it));
+    }
+
+    // A function an array holds inside the registering function is only made, as the walk reads it
+    // (`const pending = [() => …]`); its other elements, a hook's dependencies included, are read.
+    fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
+        if self.inside.is_none() {
+            return walk::walk_array_expression(self, it);
+        }
+        for element in &it.elements {
+            match element.as_expression() {
+                Some(e) if self.makes_fn(e) => self.visit_uncalled(e),
+                _ => self.visit_array_expression_element(element),
+            }
+        }
     }
 
     // As a declared one, a function bound to a name (`const start = () => …`, or kept by

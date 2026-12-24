@@ -514,3 +514,14 @@ export function startWrappedHookRun(): void {
   ) as () => void
   install()
 }
+
+// Functions an array holds are only made, as the walk reads them: what they register is never offered.
+export function startArrayHeld(): Array<() => void> {
+  const pending = [
+    () =>
+      cron.schedule('array-ghost', async () => {
+        await fetch('/array-ghost')
+      }),
+  ]
+  return pending
+}
