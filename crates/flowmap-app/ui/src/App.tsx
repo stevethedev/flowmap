@@ -516,10 +516,12 @@ function Workspace(): React.JSX.Element {
         if (opening) void runCase(id.slice(CASE_PREFIX.length));
         return;
       }
+      // Taken before the backend is asked: a try, draw, project or use case (the last one removed) that took the
+      // screen meanwhile wins, so this layout must not land over it.
+      const screen = sameScreen(drawing, openedScreen(opens, shown), () => true);
       try {
         const s = await backend.toggle(open, id, opening);
-        // A try started meanwhile took the canvas: this layout must not land over it.
-        const ours = (): boolean => !tryOwns();
+        const ours = (): boolean => screen() && !tryOwns();
         await show(s.view, s.open, opening ? id : undefined, false, ours);
         if (ours()) setSel({ kind: "box", id });
       } catch (e) {
@@ -839,6 +841,9 @@ function Workspace(): React.JSX.Element {
       if (runs.current !== n) return null;
       const next = afterRemoving(before, p.cases, useCase);
       if (next === null) {
+        // A box toggle or redraw still on its way must not draw the removed use case back.
+        shown.current = { ...shown.current, useCase: "" };
+        claim(drawing);
         setUseCase("");
         setView(null);
       } else void runCase(next);
