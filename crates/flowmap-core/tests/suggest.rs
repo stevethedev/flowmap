@@ -275,6 +275,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         // Nor what one registers when a block's own `let` of its name, given no value there, is what is called
         // (`startUninitShadow`).
         "schedule-uninit-ghost",
+        // Nor what a function an array holds registers (`startArrayHeld`): the walk only makes it.
+        "schedule-array-ghost",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }

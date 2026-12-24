@@ -3780,6 +3780,20 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         self.scope(&Opens::Switch(it), |e| walk::walk_switch_statement(e, it));
     }
 
+    // A function an array holds inside the registering function is only made, as the walk reads it
+    // (`const pending = [() => …]`); its other elements, a hook's dependencies included, are read.
+    fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
+        if self.inside.is_none() {
+            return walk::walk_array_expression(self, it);
+        }
+        for element in &it.elements {
+            match element.as_expression() {
+                Some(e) if self.makes_fn(e) => self.visit_uncalled(e),
+                _ => self.visit_array_expression_element(element),
+            }
+        }
+    }
+
     // As a declared one, a function bound to a name (`const start = () => …`, or kept by
     // `useCallback`) inside the registering function; functions handed to calls are still read.
     // One it calls by that name runs (`run()`).
