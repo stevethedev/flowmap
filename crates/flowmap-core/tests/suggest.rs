@@ -192,6 +192,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-wrapped-hook-run | schedule wrapped-hook-run | jobs/factory.ts#startWrappedHookRun | Scheduler | - | jobs/factory.ts:wrapped-hook-run",
             "schedule-wrapped-key | schedule wrapped-key | jobs/factory.ts#startWrappedKey | Scheduler | - | jobs/factory.ts:531",
             "schedule-kept-called | schedule kept-called | jobs/factory.ts#startKeptCalled | Scheduler | - | jobs/factory.ts:kept-called",
+            "schedule-kept-assigned | schedule kept-assigned | jobs/factory.ts#startKeptAssigned | Scheduler | - | jobs/factory.ts:kept-assigned",
+            "schedule-kept-chained | schedule kept-chained | jobs/factory.ts#startKeptChained | Scheduler | - | jobs/factory.ts:kept-chained",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -221,6 +223,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-hook-assigned | schedule hook-assigned | jobs/route-deferred.ts#startHookRoutes | Scheduler | - | jobs/route-deferred.ts:hook-assigned",
             "schedule-hook-wrapped | schedule hook-wrapped | jobs/route-deferred.ts#startWrappedHookRoutes | Scheduler | - | jobs/route-deferred.ts:hook-wrapped",
             "schedule-kept-hook | schedule kept-hook | jobs/route-deferred.ts#startKeptRoutes | Scheduler | - | jobs/route-deferred.ts:kept-hook",
+            "schedule-kept-chain | schedule kept-chain | jobs/route-deferred.ts#startKeptChainRoutes | Scheduler | - | jobs/route-deferred.ts:kept-chain",
             // A nested function's parameter or local hides the import only inside it (and startNestedLocal's `go`).
             "schedule-0-4 | schedule 0 4 * * * | jobs/shadowed.ts#startHelper | Scheduler | - | jobs/shadowed.ts:23",
             // And a block's, a loop's or a catch's only inside it.
@@ -292,6 +295,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         // Nor a route a function kept by name registers when the hook is handed out (`startKeptRoutes`), nor a
         // registration or a prop handed a name before its function (`startHandedBeforeValue`, `RowBeforeValue`).
         "kept-route",
+        "kept-chain-route",
+        "schedule-kept-old",
+        "schedule-kept-new",
         "register-job-before-value",
         "row-before-value-save-click",
     ] {
