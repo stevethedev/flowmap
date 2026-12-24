@@ -19,11 +19,12 @@ use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
     AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
-    BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, Declaration, ExportDefaultDeclarationKind, Expression,
-    ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem,
-    JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement, MethodDefinition, ObjectExpression, ObjectProperty,
-    ObjectPropertyKind, Program, ReturnStatement, SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType,
-    TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, ConditionalExpression, Declaration,
+    ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft,
+    FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement,
+    LogicalExpression, MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement,
+    SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration,
+    VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -2548,8 +2549,15 @@ impl Made<'_, '_> {
         }
     }
 
+    /// A function, or React's `useCallback` kept of one: made inline, or a function it is handed by a name that
+    /// names one (`useCallback(save, [])`, `aliases_fn`), as the walk returns the hook's first argument.
     fn is_fn(&self, e: &Expression<'_>) -> bool {
-        is_fn(&self.ws.files.at(self.file).imports, &|n| self.hidden.contains(n), e)
+        let imports = &self.ws.files.at(self.file).imports;
+        let hidden = |n: &str| self.hidden.contains(n);
+        is_fn(imports, &hidden, e)
+            || matches!(e.get_inner_expression(), Expression::CallExpression(c)
+                if is_use_callback(imports, &hidden, &c.callee)
+                    && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|a| self.aliases_fn(a)))
     }
 
     /// Whether `e` names a function: one made under that name earlier in the visit, or one of the
@@ -3120,21 +3128,30 @@ fn defined_twice(def: &FnDef<'_>) -> BTreeSet<String> {
 /// The dotted callees a function's body calls (`run`, `jobs.run`), outside the functions it makes,
 /// which may never run, each with where it is first called. A name the body gives a value twice
 /// (`let run = …; run = …`) is none of them, nor is a path from it (`jobs.run` after `jobs = …` twice):
-/// which definition a call runs is not read without a walk.
+/// which definition a call runs is not read without a walk. A name a declarator or an assignment gives its value is
+/// called only by a call after it (`let run; run?.(); run = …` calls nothing); a declared function is hoisted.
 fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
     let mut c = Called::default();
     walk_own_body(&mut c, def);
-    let Called { mut calls, defined, declared } = c;
-    calls.retain(|path, _| {
-        let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
-        defined.get(root).is_none_or(|n| *n < 2) && declared.get(root).is_none_or(|n| *n < 2)
-    });
+    let Called { calls, defined, declared, given } = c;
     calls
+        .into_iter()
+        .filter_map(|(path, at)| {
+            let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
+            let once = defined.get(root).is_none_or(|n| *n < 2) && declared.get(root).is_none_or(|n| *n < 2);
+            let after = given.get(root).copied();
+            let first = at.into_iter().find(|a| after.is_none_or(|g| *a > g))?;
+            once.then_some((path, first))
+        })
+        .collect()
 }
 
 #[derive(Default)]
 struct Called {
-    calls: BTreeMap<String, u32>,
+    /// Where each dotted callee is called, in the order the body is read.
+    calls: BTreeMap<String, Vec<u32>>,
+    /// Where a declarator or an assignment gives each name its value (the first, if more than one).
+    given: BTreeMap<String, u32>,
     /// How many times the body gives each name a value: a declarator's initializer, a function it declares, or an assignment.
     defined: BTreeMap<String, usize>,
     /// How many times the body declares each name, given a value there or not (`{ let run; run?.() }`): two bindings of
@@ -3145,7 +3162,7 @@ struct Called {
 impl<'a> Visit<'a> for Called {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Some((root, rest)) = callee_path(&it.callee) {
-            self.calls.entry(std::iter::once(root).chain(rest).collect::<Vec<_>>().join(".")).or_insert(it.span.start);
+            self.calls.entry(std::iter::once(root).chain(rest).collect::<Vec<_>>().join(".")).or_default().push(it.span.start);
         }
         walk::walk_call_expression(self, it);
     }
@@ -3155,7 +3172,7 @@ impl<'a> Visit<'a> for Called {
         for id in it.id.get_binding_identifiers() {
             *self.declared.entry(id.name.to_string()).or_default() += 1;
             if it.init.is_some() {
-                *self.defined.entry(id.name.to_string()).or_default() += 1;
+                self.give(&id.name, id.span.start);
             }
         }
         walk::walk_variable_declarator(self, it);
@@ -3221,7 +3238,7 @@ impl Called {
     /// The names an assignment gives a value, destructuring included (`run = …`, `[run] = …`, `({ run } = …)`); a member is not a name.
     fn bind_target(&mut self, target: &AssignmentTarget<'_>) {
         match target {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => *self.defined.entry(id.name.to_string()).or_default() += 1,
+            AssignmentTarget::AssignmentTargetIdentifier(id) => self.give(&id.name, id.span.start),
             AssignmentTarget::ArrayAssignmentTarget(a) => {
                 for element in a.elements.iter().flatten() {
                     self.bind_maybe_default(element);
@@ -3233,9 +3250,7 @@ impl Called {
             AssignmentTarget::ObjectAssignmentTarget(o) => {
                 for property in &o.properties {
                     match property {
-                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
-                            *self.defined.entry(p.binding.name.to_string()).or_default() += 1;
-                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => self.give(&p.binding.name, p.binding.span.start),
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => self.bind_maybe_default(&p.binding),
                     }
                 }
@@ -3245,6 +3260,12 @@ impl Called {
             }
             _ => {}
         }
+    }
+
+    /// `name` is given a value at `at`, by a declarator or an assignment.
+    fn give(&mut self, name: &str, at: u32) {
+        *self.defined.entry(name.to_owned()).or_default() += 1;
+        self.given.entry(name.to_owned()).or_insert(at);
     }
 
     fn bind_maybe_default(&mut self, element: &AssignmentTargetMaybeDefault<'_>) {
@@ -3411,6 +3432,15 @@ impl<'a> Entries<'_, 'a> {
         }
     }
 
+    /// Reads `e`, or only makes it when it is a function (`visit_uncalled`).
+    fn visit_maybe_made(&mut self, e: &Expression<'a>) {
+        if self.makes_fn(e) {
+            self.visit_uncalled(e);
+        } else {
+            self.visit_expression(e);
+        }
+    }
+
     /// Reads with `hook`, when there is one, as the hook call whose function runs (`hook_run`).
     fn hooked(&mut self, hook: Option<u32>, read: impl FnOnce(&mut Self)) {
         let was = self.hook_run;
@@ -3524,9 +3554,10 @@ impl<'a> Entries<'_, 'a> {
         match self.inside {
             Some(f) => {
                 // The key the walk names a site by: the first argument's text, when it is not the
-                // handler and holds no space (`registerJob("rebuild-index", fn)`).
+                // handler and holds no space (`registerJob("rebuild-index", fn)`). Read as written, parentheses
+                // aside, as `Run::call_key` reads it: behind a type-only wrapper (`'daily' as const`) it is none.
                 let key = (index != 0)
-                    .then(|| handler_arg(&it.arguments, 0).and_then(|a| self.text(a)))
+                    .then(|| it.arguments.first().and_then(Argument::as_expression).and_then(|a| self.text(a.without_parentheses())))
                     .flatten()
                     .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace));
                 if let Some(k) = key {
@@ -3824,6 +3855,25 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
                 _ => self.visit_array_expression_element(element),
             }
         }
+    }
+
+    // A function a choice or a logical operand gives inside the registering function is only made: the walk makes the
+    // choice one new value (`const pending = on ? () => … : () => {}`), never running either. The test is read.
+    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        if self.inside.is_none() {
+            return walk::walk_conditional_expression(self, it);
+        }
+        self.visit_expression(&it.test);
+        self.visit_maybe_made(&it.consequent);
+        self.visit_maybe_made(&it.alternate);
+    }
+
+    fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
+        if self.inside.is_none() {
+            return walk::walk_logical_expression(self, it);
+        }
+        self.visit_maybe_made(&it.left);
+        self.visit_maybe_made(&it.right);
     }
 
     // As a declared one, a function bound to a name (`const start = () => …`, or kept by
