@@ -122,7 +122,7 @@ fn find(ws: &Workspace<'_>, programs: &[Program<'_>]) -> Vec<Suggestion> {
             let hidden = locals.iter().cloned().chain(shadowed.iter().cloned()).collect();
             let MadeIn { fns: local_fns, rebound, ready, kept } = made_in(f, &hidden, def);
             let made: BTreeSet<String> = top.union(&local_fns).cloned().collect();
-            let called = through_kept(called_in(def), &kept);
+            let called = through_kept(called_in(def), &kept, &given_twice(def));
             let held = held_in(f, &hidden, def);
             let mut entries = Entries {
                 ws,
@@ -913,6 +913,9 @@ impl<'a> Visit<'a> for Made<'_> {
             if it.operator == AssignmentOperator::Assign
                 && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
             {
+                if let Some(k) = self.kept_name(&it.right) {
+                    self.kept.insert(id.name.to_string(), k);
+                }
                 self.names.insert(id.name.to_string());
                 self.ready.entry(id.name.to_string()).or_insert(it.span.end);
             }
@@ -1135,22 +1138,42 @@ fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
 }
 
 /// The functions a registering function makes under a name and hands a registration: each runs later, as that one's
-/// use case, unless it also calls it (`run()`), so what it registers is not this entry's. One a kept hook holds is
-/// handed with it (`cron.schedule(x, stable)`, `stable = useCallback(later, [])`).
+/// use case, unless it also calls it (`run()`), so what it registers is not this entry's. Those a kept hook holds are
+/// handed with it, through hooks of hooks (`cron.schedule(x, z)`, `z = useCallback(a, [])`, `a = useCallback(later, [])`).
 fn handed_later(handed: &BTreeSet<String>, kept: &BTreeMap<String, String>, called: &BTreeMap<String, u32>) -> BTreeSet<String> {
-    handed.iter().flat_map(|n| std::iter::once(n).chain(kept.get(n))).filter(|n| !called.contains_key(*n)).cloned().collect()
+    handed.iter().flat_map(|n| kept_chain(kept, n)).filter(|n| !called.contains_key(*n)).cloned().collect()
 }
 
-/// `calls` with, for each name a kept hook holds (`stable = useCallback(install, [])`), the function it keeps: calling
-/// `stable()` runs `install` there, as the walk's hook returns it.
-fn through_kept(mut calls: BTreeMap<String, u32>, kept: &BTreeMap<String, String>) -> BTreeMap<String, u32> {
-    for (holder, inner) in kept {
-        if let Some(at) = calls.get(holder).copied() {
+/// `calls` with, for each name a kept hook holds (`stable = useCallback(install, [])`), the functions it keeps, through
+/// hooks of hooks: calling `stable()` runs `install` there, as the walk's hook returns it. Not past a name the body gives
+/// a value twice (`given_twice`): which function the hook kept is not read without a walk.
+fn through_kept(mut calls: BTreeMap<String, u32>, kept: &BTreeMap<String, String>, twice: &BTreeSet<String>) -> BTreeMap<String, u32> {
+    let holders: Vec<(String, u32)> = kept.keys().filter_map(|h| calls.get(h).map(|at| (h.clone(), *at))).collect();
+    for (holder, at) in holders {
+        for inner in kept_chain(kept, &holder).into_iter().skip(1).take_while(|n| !twice.contains(*n)) {
             let first = calls.entry(inner.clone()).or_insert(at);
             *first = (*first).min(at);
         }
     }
     calls
+}
+
+/// `name`, then the function each kept hook in turn keeps (`z`, `a`, `install` for `z = useCallback(a)`,
+/// `a = useCallback(install)`), until a name comes again.
+fn kept_chain<'k>(kept: &'k BTreeMap<String, String>, name: &'k String) -> Vec<&'k String> {
+    let mut chain = vec![name];
+    while let Some(next) = chain.last().and_then(|n| kept.get(*n)).filter(|n| !chain.contains(n)) {
+        chain.push(next);
+    }
+    chain
+}
+
+/// The names a function's body gives a value, or declares, twice or more, outside the functions it makes
+/// (`Called::defined`, `Called::declared`): `called_in` follows none of them.
+fn given_twice(def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut c = Called::default();
+    walk_own_body(&mut c, def);
+    c.defined.into_iter().chain(c.declared).filter(|(_, n)| *n > 1).map(|(name, _)| name).collect()
 }
 
 #[derive(Default)]
