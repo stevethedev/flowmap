@@ -36,8 +36,9 @@ export function siteDiff(before: string | null, after: string | null): string[] 
   return [...(before === null ? [] : [`- site = ${quoted(before)}`]), ...(after === null ? [] : [`+ site = ${quoted(after)}`])];
 }
 
-/** What the canvas does once a use case is removed: the system view is drawn again, the removed one gives way to its
- * neighbour, another one stays, and with none left nothing is shown. */
+/** What the canvas does once a use case is removed: the system view is drawn again while two or more are left (the
+ * picker offers it no longer with one), the removed one gives way to its neighbour, another one stays, and with none
+ * left nothing is shown. */
 export type AfterRemove =
   { readonly kind: "system" } | { readonly kind: "run"; readonly id: string } | { readonly kind: "stay" } | { readonly kind: "none" };
 
@@ -47,7 +48,11 @@ export function afterRemove(
   shown: string,
   inSystem: boolean,
 ): AfterRemove {
-  if (inSystem) return { kind: "system" };
+  if (inSystem) {
+    if (now.length > 1) return { kind: "system" };
+    const left = now.at(0);
+    return left === undefined ? { kind: "none" } : { kind: "run", id: left.id };
+  }
   const next = afterRemoving(before, now, shown);
   if (next === null) return { kind: "none" };
   return next === shown ? { kind: "stay" } : { kind: "run", id: next };

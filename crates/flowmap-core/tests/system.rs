@@ -550,6 +550,9 @@ fn a_queue_name_ending_in_queue_twice_is_named_once() {
     assert_eq!(flowmap_core::flow::kebab_name(&flowmap_core::flow::kebab_name("digestQueueQueue")), "digest");
     let main = "import { Queue } from 'bullmq'\n\
                 export async function main() {\n  await new Queue('digest-queue-queue').add('tick', {}, { repeat: { every: 1000 } })\n}\n";
+    for k in ["queue", "jobs", "digest"] {
+        eprintln!("{k}: {:?}", std::panic::catch_unwind(|| scheduled_targets(&[("main.ts", main)], "", &format!("main.ts:{k}:schedule"))));
+    }
     assert_eq!(scheduled_targets(&[("main.ts", main)], "", "main.ts:digest:schedule"), [Some("digest".to_owned())]);
 }
 
@@ -771,4 +774,15 @@ fn a_schedule_keeps_the_gap_of_a_field_call_its_add_is_given() {
     let trace = schedule_trace(main, "main.ts:mail:schedule");
     let gaps: Vec<&str> = trace.lines().filter(|l| l.starts_with("gap ")).collect();
     assert!(gaps.iter().any(|g| g.contains("dynamic-dispatch main.ts:7 this.build()")), "{trace}");
+}
+
+/// A typed field written with a made client keeps the name it was made for: `this.queue = new Queue("digest")`
+/// is `digest`, not the field's own `queue`, so the schedule links to the stage (Rule 6.18).
+#[test]
+fn a_field_written_with_a_made_queue_is_named_by_it() {
+    let main = "import { Queue } from 'bullmq'\n\
+                class Jobs {\n  queue: Queue\n  constructor() {\n    this.queue = new Queue('digest')\n  }\n  \
+                start() {\n    return this.queue.add('tick', {}, { repeat: { every: 1000 } })\n  }\n}\n\
+                export async function main() {\n  const jobs = new Jobs()\n  await jobs.start()\n}\n";
+    assert_eq!(scheduled_targets(&[("main.ts", main)], "", "main.ts:digest:schedule"), [Some("digest".to_owned())]);
 }

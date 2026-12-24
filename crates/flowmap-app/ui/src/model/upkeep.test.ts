@@ -216,8 +216,11 @@ describe("checking again", () => {
 describe("after a use case is removed", () => {
   const cases = (...ids: string[]): { id: string }[] => ids.map((id) => ({ id }));
 
-  it("keeps the system view on screen, to be drawn again", () => {
-    expect(afterRemove(cases("a", "b"), cases("b"), "__system__", true)).toEqual({ kind: "system" });
+  it("keeps the system view on screen, to be drawn again, while the picker still offers it", () => {
+    expect(afterRemove(cases("a", "b", "c"), cases("b", "c"), "__system__", true)).toEqual({ kind: "system" });
+    // One use case left: the picker offers no system view, so the one left is shown.
+    expect(afterRemove(cases("a", "b"), cases("b"), "__system__", true)).toEqual({ kind: "run", id: "b" });
+    expect(afterRemove(cases("a"), cases(), "__system__", true)).toEqual({ kind: "none" });
   });
 
   it("shows its neighbour when it was on screen, and stays on another", () => {

@@ -18,13 +18,13 @@ use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
-    BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, ConditionalExpression, Declaration,
+    AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BinaryOperator, BindingIdentifier,
+    BindingPattern, BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, ConditionalExpression, Declaration,
     ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft,
-    FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement,
-    LogicalExpression, MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement,
-    SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator,
+    FormalParameters, FunctionBody, IfStatement, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement,
+    LogicalExpression, LogicalOperator, MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement,
+    SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, UnaryOperator,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -1100,6 +1100,9 @@ fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
                 walk::walk_function_body(self, it);
             }
         }
+        fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+            visit_live_branch(self, it);
+        }
         // A function or class it declares binds its name here (a function's body is its own, and `entered` skips it).
         fn visit_statement(&mut self, it: &Statement<'a>) {
             match it {
@@ -1167,6 +1170,54 @@ fn literal_repeats(o: &ObjectExpression<'_>, spread: &mut Vec<String>) -> bool {
     found
 }
 
+/// Reads an `if` as the walk runs it (`flow::Run::decide`): a test decided by literals alone (`if (false)`, `!true`,
+/// `1 === 2`, `&&` and `||` of them) reads only the branch it keeps; any other reads both.
+fn visit_live_branch<'a, V: Visit<'a>>(v: &mut V, it: &IfStatement<'a>) {
+    match literal_test(&it.test) {
+        Some(true) => v.visit_statement(&it.consequent),
+        Some(false) => {
+            if let Some(alternate) = &it.alternate {
+                v.visit_statement(alternate);
+            }
+        }
+        None => walk::walk_if_statement(v, it),
+    }
+}
+
+/// A test's value when literals alone decide it, as the walk's `decide` does without its locals.
+fn literal_test(e: &Expression<'_>) -> Option<bool> {
+    fn constant(e: &Expression<'_>) -> Option<String> {
+        match e.without_parentheses() {
+            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+            Expression::NumericLiteral(n) => Some(n.value.to_string()),
+            Expression::BooleanLiteral(b) => Some(b.value.to_string()),
+            Expression::NullLiteral(_) => Some("null".into()),
+            _ => None,
+        }
+    }
+    match e.without_parentheses() {
+        Expression::BooleanLiteral(b) => Some(b.value),
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => literal_test(&u.argument).map(|b| !b),
+        Expression::BinaryExpression(b) => {
+            let eq = match b.operator {
+                BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
+                BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
+                _ => return None,
+            };
+            Some((constant(&b.left)? == constant(&b.right)?) == eq)
+        }
+        Expression::LogicalExpression(l) => match (l.operator, literal_test(&l.left), literal_test(&l.right)) {
+            (LogicalOperator::Or, Some(true), _) | (LogicalOperator::Or, _, Some(true)) => Some(true),
+            (LogicalOperator::Or, Some(false), Some(false)) | (LogicalOperator::And, Some(true), Some(true)) => {
+                Some(l.operator == LogicalOperator::And)
+            }
+            (LogicalOperator::And, Some(false), _) | (LogicalOperator::And, _, Some(false)) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether a function returns an object with a `repeat` key, of its own or spread (`literal_repeats`).
 fn returns_repeat(def: &FnDef<'_>) -> bool {
     match def {
@@ -1207,6 +1258,9 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
                 self.entered = true;
                 walk::walk_function_body(self, it);
             }
+        }
+        fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+            visit_live_branch(self, it);
         }
     }
     let held: BTreeSet<&str> = body
@@ -3182,11 +3236,12 @@ struct Entries<'f, 'a> {
     handed: BTreeSet<String>,
 }
 
-/// The names a function's body gives a value twice or more, outside the functions it makes (`Called::defined`).
+/// The names a function's body gives a value, or declares, twice or more, outside the functions it makes
+/// (`Called::defined`, `Called::declared`): a block's `let run` is another binding than the body's `const run`.
 fn defined_twice(def: &FnDef<'_>) -> BTreeSet<String> {
     let mut c = Called::default();
     walk_own_body(&mut c, def);
-    c.defined.into_iter().filter(|(_, n)| *n > 1).map(|(name, _)| name).collect()
+    c.defined.into_iter().chain(c.declared).filter(|(_, n)| *n > 1).map(|(name, _)| name).collect()
 }
 
 /// The dotted callees a function's body calls only before their root is given its value (`let run; run?.(); run = …`):
@@ -4577,6 +4632,8 @@ mod tests {
             format!("register({{ ...{{ run: () => {add} }} }});"),
             // A holder given a value twice: `jobs.run()` runs the replacement's.
             format!("let jobs = {{ run: () => {add} }};\n  jobs = {{ run: () => {{}} }};\n  jobs.run();"),
+            // A block's own binding of the name is another function: `run?.()` there calls that one.
+            format!("const run = () => {add};\n  {{\n    let run: (() => unknown) | undefined;\n    run?.();\n  }}"),
             // A call before the name has its function runs nothing.
             format!("let run: (() => unknown) | undefined;\n  run?.();\n  run = () => {add};"),
             // A choice or a logical operand makes its functions; nothing calls them.
@@ -4645,6 +4702,21 @@ mod tests {
         assert_eq!(schedules(&[("main.ts", hidden)], ""), Vec::<String>::new(), "{hidden}");
         let cycle = main("function a(): object {\n  return options();\n}\nfunction options(): object {\n  return a();\n}");
         assert_eq!(schedules(&[("main.ts", &cycle)], ""), Vec::<String>::new(), "{cycle}");
+        // A return in a branch the walk prunes by its literal test returns nothing, directly or through a helper.
+        for helpers in [
+            "function options(): object {\n  if (false) {\n    return { repeat: { every: 1000 } };\n  }\n  return {};\n}",
+            "function options(): object {\n  if (!true || 1 === 2) return { repeat: { every: 1000 } };\n  return {};\n}",
+            "function options(): object {\n  if (true) return {};\n  else return { repeat: { every: 1000 } };\n}",
+            "function defaults() {\n  return { repeat: { every: 1000 } };\n}\nfunction options(): object {\n  if (false) return defaults();\n  return {};\n}",
+        ] {
+            let text = main(helpers);
+            assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
+        }
+        // One in the branch it keeps still returns the options.
+        let kept = main("function options(): object {\n  if (true) return { repeat: { every: 1000 } };\n  return {};\n}");
+        assert_eq!(schedules(&[("main.ts", &kept)], ""), ["mail schedule | main.ts:mail:schedule"], "{kept}");
+        let (problem, to) = schedule_runs(&[("main.ts", &kept)], "", "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{kept}");
         // A parameter or local of the helper's name is not the workspace helper: the walk calls what it holds.
         let defaults = "function defaults() {\n  return { repeat: { every: 1000 } };\n}\n";
         for helper in [

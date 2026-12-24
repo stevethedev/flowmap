@@ -4483,6 +4483,10 @@ impl<'a> Run<'_, 'a> {
             if !seen.insert(d) || depth > 6 {
                 continue;
             }
+            // A client made from a name and written to the field: `this.queue = new Queue("digest")`.
+            if let Some(p) = self.made_by.get(&d) {
+                return Some(self.queue_name(p));
+            }
             if let Some(k) = &self.data.at(d).part_key
                 && k != "[]"
             {

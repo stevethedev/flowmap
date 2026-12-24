@@ -877,7 +877,8 @@ function Workspace(): React.JSX.Element {
         if (opens.current !== p0) return null;
         setProject(p);
         // Switched to the system view meanwhile: it may have been made from the cases before this edit.
-        const redrawn = shown.current.useCase === SYSTEM_CASE;
+        // Not with one use case left: the picker no longer offers the system view, and that one is shown instead.
+        const redrawn = shown.current.useCase === SYSTEM_CASE && p.cases.length > 1;
         if (redrawn) void redrawSystem();
         setPanel("inspector");
         say("Removed from .flowmap/use-cases.toml");
