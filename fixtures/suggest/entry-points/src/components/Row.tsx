@@ -242,3 +242,12 @@ export function RowHeldDefaultReset(props: { other: { save: () => Promise<Respon
   void reset
   return <button onClick={handlers.save}>Save</button>
 }
+
+// A kept function the hook is handed by name is that function, as the walk returns it.
+import { useCallback } from 'react'
+
+export function RowNamedHook() {
+  const save = () => fetch('/named-hook-save')
+  const stable = useCallback(save, [])
+  return <button onClick={stable}>Save</button>
+}
