@@ -50,7 +50,8 @@ pub(crate) fn draft(model: &Model, tree: &Tree, from: &StartFrom) -> Result<Draf
             // A function of its own by its name; `file:KEY` as the call and its key; `file:line` as the call alone.
             let title = start.site.as_ref().map_or_else(
                 || start.entry.split_once('#').map_or(start.entry.as_str(), |(_, n)| n).to_owned(),
-                |s| match s.rsplit_once(':') {
+                // The key is all after the file, colons too (`digest:completed`), as a site is read.
+                |s| match s.split_once(':') {
                     Some((_, k)) if k.parse::<u32>().is_err() => format!("{callee} {k}"),
                     _ => callee.to_owned(),
                 },
@@ -130,6 +131,22 @@ mod tests {
         // Two calls on one line: the key says which.
         let second = draft(&m, &tree, &call("worker.ts:14", ("bullish", "once"), 1)).unwrap();
         assert_eq!(second, Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:closed".into()), title: "once closed".into() });
+    }
+
+    /// A key may hold colons (`"digest:completed"`, a route's `/users/:id`): the title keeps all of it.
+    #[test]
+    fn a_keyed_start_is_titled_by_its_whole_key() {
+        let text = "import * as queue from \"bullish\";\nexport function main(): void {\n  \
+                    queue.on(\"digest:completed\", async (a: string) => a);\n  queue.get(\"/users/:id\", async (b: string) => b);\n}\n";
+        let sources = flowmap_core::Sources::from_files(std::path::Path::new("/src"), vec![("worker.ts".to_owned(), text.to_owned())]);
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "Host".into(), event: None, site: None };
+        let m = flowmap_core::analyze_sources(&sources, std::path::Path::new("/src"), &entry, &Options::new(Tier::One, Level::Function))
+            .unwrap();
+        let tree = Tree::from_trace(&m.trace_at(Level::Function), "src");
+        let on = draft(&m, &tree, &call("worker.ts:3", ("bullish", "on"), 1)).unwrap();
+        assert_eq!((on.site.as_deref(), on.title.as_str()), (Some("worker.ts:digest:completed"), "on digest:completed"));
+        let get = draft(&m, &tree, &call("worker.ts:4", ("bullish", "get"), 1)).unwrap();
+        assert_eq!((get.site.as_deref(), get.title.as_str()), (Some("worker.ts:/users/:id"), "get /users/:id"));
     }
 
     #[test]
