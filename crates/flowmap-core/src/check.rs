@@ -116,7 +116,8 @@ struct Places {
     /// bound, as the walk reads them (`flow::JsxHandlers`): a key of one of them is no one function's.
     jsx_names: BTreeSet<String>,
     /// The indexed functions that render a component the lookup cannot name (`<ui.Child />`, a
-    /// local or a parameter of that name): one of them may render any.
+    /// local or a parameter of that name), or call through a local it cannot follow (`helpers.renderButton()` of
+    /// `const helpers = { renderButton }`): one of them may render any.
     renders_unnamed: BTreeSet<String>,
     /// Whether the file has a repeatable add whose queue the lookup cannot name (`suggest::Schedules::read`):
     /// a missing `<queue>:schedule` key is then unsettled, not broken.
@@ -250,6 +251,7 @@ impl Places {
             made_around: Vec::new(),
             made_unindexed: BTreeSet::new(),
             aliases: BTreeMap::new(),
+            opaque: BTreeSet::new(),
             out: Self::default(),
         };
         v.visit_program(program);
@@ -318,6 +320,9 @@ struct Visitor<'t, 'n, 'a> {
     /// The locals each indexed function binds to a name the file resolves (`const render = renderButton`), by function and
     /// local: the walk calls what the local holds (`render()`).
     aliases: BTreeMap<(String, String), String>,
+    /// The locals each indexed function binds to an object it makes or a module it imports (`const views = await
+    /// import("./views")`), by function and local: a call through one may reach what the lookup cannot name.
+    opaque: BTreeSet<(String, String)>,
     out: Places,
 }
 
@@ -507,13 +512,15 @@ fn literal_fns(e: &Expression<'_>, out: &mut Vec<u32>) {
     }
 }
 
-/// A name, or a dotted path from one (`views.renderButton`, `this.renderButton`), with its root: what `Workspace::resolve`,
+/// A name, or a dotted path from one (`views.renderButton`, `this.renderButton`, `this.#renderButton`), with its root: what `Workspace::resolve`,
 /// or for `this` the class's method, follows.
 fn named_path<'e>(e: &'e Expression<'_>) -> Option<(&'e str, String)> {
     match e.without_parentheses() {
         Expression::Identifier(id) => Some((id.name.as_str(), id.name.to_string())),
         Expression::ThisExpression(_) => Some(("this", "this".to_owned())),
         Expression::StaticMemberExpression(m) => named_path(&m.object).map(|(root, path)| (root, format!("{path}.{}", m.property.name))),
+        // A private member is named `#name`, as the workspace indexes a private method (`this.#renderButton`).
+        Expression::PrivateFieldExpression(m) => named_path(&m.object).map(|(root, path)| (root, format!("{path}.#{}", m.field.name))),
         _ => None,
     }
 }
@@ -529,6 +536,14 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
         // A parameter or a local of the root's name is not the workspace function it would resolve to, unless the local
         // holds that name (`const render = renderButton`).
         let inside = self.inside(it.span.start).unwrap_or_default();
+        // Through a local object or module (`helpers.renderButton()`) the walk may reach any function: the lookup is blind there.
+        if let Some((root, path)) = named_path(&it.callee)
+            && path.contains('.')
+            && !self.read_from_param(root)
+            && self.opaque.contains(&(inside.clone(), root.to_owned()))
+        {
+            self.out.renders_unnamed.insert(inside.clone());
+        }
         #[expect(clippy::needless_collect, reason = "the filter borrows self, and the extend below needs self.out mutably")]
         let named: Vec<String> = named_path(&it.callee)
             .into_iter()
@@ -651,6 +666,17 @@ impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
             };
             if let Some(target) = target {
                 self.aliases.insert((inside, id.name.to_string()), target);
+            }
+        }
+        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
+            let value = match init.get_inner_expression() {
+                Expression::AwaitExpression(a) => a.argument.get_inner_expression(),
+                e => e,
+            };
+            if matches!(value, Expression::ObjectExpression(_) | Expression::ImportExpression(_))
+                && let Some(inside) = self.inside(it.span.start)
+            {
+                self.opaque.insert((inside, id.name.to_string()));
             }
         }
         let start = it.init.as_ref().and_then(|e| self.bound_fn(e));
@@ -1909,26 +1935,48 @@ mod tests {
         }
     }
 
-    /// And a method of the entry's own class called through `this` (`this.renderButton()`), which the walk follows to
-    /// the class's method; the walk agrees.
+    /// A call through a local the lookup cannot follow, an object it makes (`const helpers = { renderButton }`) or a module
+    /// it imports (`const views = await import("./views")`), may reach a site the walk finds: a miss there is unsettled.
+    /// A call through a plain local holding data still reaches nothing.
+    #[test]
+    fn an_event_site_behind_a_local_object_or_module_is_unsettled() {
+        let views = "function save() {}\nexport function renderButton() {\n  return <button onClick={save}>Save</button>;\n}\n";
+        for local in ["const helpers = { renderButton };", "const helpers = await import(\"./views\");"] {
+            let app = format!(
+                "import {{ renderButton }} from \"./views\";\nexport async function App() {{\n  {local}\n  \
+                 return <main>{{helpers.renderButton()}}</main>;\n}}\n"
+            );
+            let h = health_of(&[("App.tsx", &app), ("views.tsx", views)], "App.tsx#App", "views.tsx:save", Some("Click"));
+            assert_eq!(h.problem, None, "{local}: {h:?}");
+        }
+        let app = "export function App() {\n  const helpers = [1];\n  return <main>{helpers.join()}</main>;\n}\n";
+        let h = health_of(&[("App.tsx", app), ("views.tsx", views)], "App.tsx#App", "views.tsx:save", Some("Click"));
+        assert!(h.problem.is_some(), "{h:?}");
+    }
+
+    /// And a method of the entry's own class called through `this` (`this.renderButton()`, a private `this.#renderButton()`
+    /// too), which the walk follows to the class's method; the walk agrees.
     #[test]
     fn an_event_site_in_a_method_called_through_this_is_found() {
-        let app = "function save() {}\nexport class App {\n  render() {\n    return <main>{this.renderButton()}</main>;\n  }\n  \
-                   renderButton() {\n    return <button onClick={save}>Save</button>;\n  }\n}\n";
-        let files = [("App.tsx", app)];
-        let h = health_of(&files, "App.tsx#App.render", "App.tsx:save", Some("Click"));
-        assert_eq!(h.problem, None, "{h:?}");
-        let sources =
-            workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-        let e = Entry {
-            entry: "App.tsx#App.render".into(),
-            actor: "User".into(),
-            event: Some("Click".into()),
-            site: Some("App.tsx:save".into()),
-        };
-        let walked =
-            crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
-        assert!(walked.is_ok(), "the walk finds it");
+        for method in ["renderButton", "#renderButton"] {
+            let app = format!(
+                "function save() {{}}\nexport class App {{\n  render() {{\n    return <main>{{this.{method}()}}</main>;\n  }}\n  \
+                 {method}() {{\n    return <button onClick={{save}}>Save</button>;\n  }}\n}}\n"
+            );
+            let files = [("App.tsx", app.as_str())];
+            let h = health_of(&files, "App.tsx#App.render", "App.tsx:save", Some("Click"));
+            assert_eq!(h.problem, None, "{method}: {h:?}");
+            let sources = workspace::Sources::from_files(Path::new("/src"), vec![("App.tsx".to_owned(), app.clone())]);
+            let e = Entry {
+                entry: "App.tsx#App.render".into(),
+                actor: "User".into(),
+                event: Some("Click".into()),
+                site: Some("App.tsx:save".into()),
+            };
+            let walked =
+                crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+            assert!(walked.is_ok(), "{method}: the walk finds it");
+        }
     }
 
     /// An inline handler behind a type-only wrapper (`(() => …) as () => void`) is found by its line, as the walk reads

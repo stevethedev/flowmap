@@ -1701,7 +1701,8 @@ trait Setup<'a>: Visit<'a> + Sized {
         }
     }
 
-    /// An object: a loose one's functions are only made.
+    /// An object: a loose one's functions are only made, and so are those of an object it holds or spreads
+    /// (`{ nested: { run: () => … } }`).
     fn visit_setup_object(&mut self, it: &ObjectExpression<'a>) {
         if !self.loose().remove(&it.span.start) {
             return walk::walk_object_expression(self, it);
@@ -1711,7 +1712,14 @@ trait Setup<'a>: Visit<'a> + Sized {
                 ObjectPropertyKind::ObjectProperty(prop) if self.only_made(&prop.value) => {
                     self.deferring(|v| v.visit_object_property(prop));
                 }
-                _ => self.visit_object_property_kind(p),
+                ObjectPropertyKind::ObjectProperty(prop) => {
+                    self.note_loose(Some(&prop.value));
+                    self.visit_object_property(prop);
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    self.note_loose(Some(&spread.argument));
+                    self.visit_spread_element(spread);
+                }
             }
         }
     }
@@ -2538,8 +2546,9 @@ fn called_fn<'w, 'a>(
     hidden: &dyn Fn(&str) -> bool,
     e: &Expression<'_>,
 ) -> Option<(usize, &'w FnDef<'a>)> {
-    let call = match e.without_parentheses() {
-        Expression::AwaitExpression(a) => a.argument.without_parentheses(),
+    // Behind type-only wrappers too (`useMarker() as Actions`, `(await useMarker())!`), as the walk evaluates them.
+    let call = match e.get_inner_expression() {
+        Expression::AwaitExpression(a) => a.argument.get_inner_expression(),
         e => e,
     };
     let Expression::CallExpression(c) = call else { return None };
@@ -4351,6 +4360,9 @@ mod tests {
             format!("let later: () => unknown;\n  later = (() => {add}) as () => unknown;\n  void later;"),
             // An array a name holds: nothing calls its function in setup.
             format!("const tasks = [() => {add}];\n  void tasks;"),
+            // An object a loose one holds, or spreads, is loose too.
+            format!("register({{ nested: {{ run: () => {add} }} }});"),
+            format!("register({{ ...{{ run: () => {add} }} }});"),
         ] {
             let text = main(&body);
             assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
@@ -5194,6 +5206,20 @@ mod tests {
         let (found, problem) = run("later");
         assert!(found.is_empty(), "{found:?}");
         assert_eq!(problem, None);
+        // Behind type-only wrappers, the call's or what it awaits, as the walk evaluates them.
+        for (asyncness, init) in [
+            ("", "useMarker() as { mark: () => string }"),
+            ("", "useMarker()!"),
+            ("async ", "(await useMarker()) as { mark: () => string }"),
+            ("async ", "await (useMarker() as { mark: () => string })"),
+        ] {
+            let text = format!(
+                "import {{ useMarker }} from \"./useMarker\";\nexport {asyncness}function Page() {{\n  const actions = {init};\n  \
+                 return <button onClick={{actions.mark}}>x</button>;\n}}\n"
+            );
+            let found = dom_events(&[("useMarker.ts", hook), ("Page.tsx", text.as_str())], "Page.tsx#Page", "Page.tsx:mark");
+            assert_eq!(found, (vec!["page-mark-click | Page.tsx:mark".to_owned()], None), "{init}");
+        }
         // And the walk runs the function the key holds.
         let text = "import { useMarker } from \"./useMarker\";\nexport function Page() {\n  const actions = useMarker();\n  \
                     return <button onClick={actions.mark}>x</button>;\n}\n";
