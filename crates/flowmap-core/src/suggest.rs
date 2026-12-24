@@ -15,14 +15,14 @@ use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
 use oxc_ast::ast::{
-    Argument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingIdentifier, BindingPattern,
-    BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, ConditionalExpression, Declaration,
-    ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft,
-    FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName, JSXOpeningElement,
-    LogicalExpression, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement, SimpleAssignmentTarget, Statement,
-    SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind,
-    VariableDeclarator,
+    Argument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentPattern,
+    AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingIdentifier,
+    BindingPattern, BlockStatement, CallExpression, CatchClause, CatchParameter, ClassBody, ClassElement, ConditionalExpression,
+    Declaration, ExportDefaultDeclarationKind, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
+    ForStatementLeft, FormalParameters, FunctionBody, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName,
+    JSXOpeningElement, LogicalExpression, MethodDefinition, ObjectProperty, ObjectPropertyKind, Program, ReturnStatement,
+    SimpleAssignmentTarget, Statement, SwitchStatement, TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, UnaryExpression,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
@@ -740,8 +740,9 @@ impl<'a> Visit<'a> for Bound {
         self.in_block(|b| walk::walk_switch_statement(b, it));
     }
 
+    // A function's or a class's own name, given in an expression, binds inside it only (`const W = class cron {}`).
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        if !matches!(it, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) {
+        if !matches!(it, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) | Expression::ClassExpression(_)) {
             walk::walk_expression(self, it);
         }
     }
@@ -1807,10 +1808,39 @@ impl<'a> Visit<'a> for Entries<'_, 'a> {
         self.shadowed.truncate(was);
     }
 
-    // A class the registering function declares or returns is only made: the walk never runs its methods.
+    // A class the registering function declares or returns is only made: the walk never runs its methods. At the top
+    // level its static fields and blocks run as the module loads; instance fields only when it is constructed.
     fn visit_class_body(&mut self, it: &ClassBody<'a>) {
-        if self.inside.is_none() {
-            walk::walk_class_body(self, it);
+        if self.inside.is_some() {
+            return;
+        }
+        for element in &it.body {
+            match element {
+                ClassElement::StaticBlock(b) => self.visit_static_block(b),
+                ClassElement::PropertyDefinition(p) if p.r#static => {
+                    if let Some(v) = &p.value {
+                        self.visit_expression(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // A parameter's default, which the walk never evaluates (`function unused(x = cron.schedule(…))`), nor a
+    // destructuring default (`const { run = () => cron.schedule(…) } = options`): only what it binds is read.
+    fn visit_formal_parameters(&mut self, _: &FormalParameters<'a>) {}
+
+    fn visit_assignment_pattern(&mut self, it: &AssignmentPattern<'a>) {
+        self.visit_binding_pattern(&it.left);
+    }
+
+    // A function a unary operator only evaluates is only made inside the registering function (`void (() => …)`).
+    fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+        if self.inside.is_some() {
+            self.visit_maybe_made(&it.argument);
+        } else {
+            walk::walk_unary_expression(self, it);
         }
     }
 
