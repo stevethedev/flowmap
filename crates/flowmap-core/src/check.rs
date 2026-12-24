@@ -1124,11 +1124,12 @@ impl Lookup<'_, '_> {
     /// The key in the files that hand it now: only the site moved, so the entry stays as it is when the walk running it
     /// reaches the function the call is made in (`rendered`: `register()`, imported or in its own file), or the call is
     /// made at the top level of its own file or one it imports, which runs as it loads; else the function the call is
-    /// made in is the entry. Where the reach is blind (a component it cannot name), an import is taken for reaching.
+    /// made in is the entry, and beside it the entry too in its own file or one it imports, since the lookup does not
+    /// follow everything the walk does (`new Worker()` runs its constructor).
     /// A site with an event is its prop's, in a component the entry renders.
     fn moved_key(&self, entry: &str, name: &str, key: &str, event: Option<&str>) -> Vec<Candidate> {
         let from = entry.split_once('#').and_then(|(rel, n)| self.file(rel).map(|f| (f, n)));
-        let (reach, blind) = from.map(|(f, n)| self.rendered(f, n)).unwrap_or_default();
+        let (reach, _) = from.map(|(f, n)| self.rendered(f, n)).unwrap_or_default();
         let imports = |i: usize| from.is_some_and(|(f, _)| f == i || self.ws.files.at(f).imports.values().any(|imp| imp.file == Some(i)));
         let mut out: Vec<Candidate> = self
             .ws
@@ -1144,9 +1145,12 @@ impl Lookup<'_, '_> {
                         .get(key)
                         .into_iter()
                         .flatten()
-                        .filter_map(|inside| {
-                            let reached = reach.contains(&(i, inside.clone())) || ((inside.is_empty() || blind) && imports(i));
-                            if reached { Some(entry.to_owned()) } else { (!inside.is_empty()).then(|| format!("{}#{inside}", f.rel)) }
+                        .flat_map(|inside| {
+                            let reached = reach.contains(&(i, inside.clone())) || (inside.is_empty() && imports(i));
+                            // Not followed (`new Worker()`, a component it cannot name) in a file it loads: either may be it.
+                            let maybe = !reached && imports(i);
+                            let owner = (!reached && !inside.is_empty()).then(|| format!("{}#{inside}", f.rel));
+                            (reached || maybe).then(|| entry.to_owned()).into_iter().chain(owner)
                         })
                         .collect(),
                     _ => BTreeSet::new(),
@@ -1577,16 +1581,29 @@ mod tests {
         assert_eq!(sites(&h), [("jobs/digest.ts#main", Some("jobs/digest.ts:rebuild"))], "{h:?}");
     }
 
-    /// Not when the entry never calls the function that registers it, in its own file or one it imports.
+    /// A class the entry makes (`new Worker()`) is not followed by the lookup, though the walk runs its constructor: for a
+    /// file the entry imports, both are offered.
+    #[test]
+    fn a_key_site_moved_into_a_class_the_entry_makes_offers_both() {
+        let worker = "import * as q from \"bullish\";\nexport class Worker {\n  constructor() {\n    \
+                      q.process(\"rebuild\", (job: string) => job);\n  }\n}\n";
+        let main = "import { Worker } from \"./worker\";\nexport function main(): void {\n  void new Worker();\n}\n";
+        let h = health(&[("jobs/worker.ts", worker), ("jobs/main.ts", main)], "jobs/main.ts#main", "old.ts:rebuild");
+        assert!(h.candidates.iter().any(|c| c.entry == "jobs/main.ts#main"), "{h:?}");
+    }
+
+    /// Not alone when the entry never calls the function that registers it, in its own file or one it imports.
     #[test]
     fn a_key_site_moved_beside_an_entry_that_never_calls_it_names_its_registering_function() {
         let digest = "import * as q from \"bullish\";\nexport function start(): void {\n  q.process(\"rebuild\", (job: string) => job);\n}\n\
                       export function main(): void {}\n";
         let h = health(&[("jobs/digest.ts", digest)], "jobs/digest.ts#main", "old.ts:rebuild");
-        assert_eq!(sites(&h), [("jobs/digest.ts#start", Some("jobs/digest.ts:rebuild"))], "{h:?}");
+        let both = [("jobs/digest.ts#main", Some("jobs/digest.ts:rebuild")), ("jobs/digest.ts#start", Some("jobs/digest.ts:rebuild"))];
+        assert_eq!(sites(&h), both, "{h:?}");
         let main = "import { start } from \"./digest\";\nexport function main(): void {\n  void start;\n}\n";
         let h = health(&[("jobs/digest.ts", digest), ("jobs/main.ts", main)], "jobs/main.ts#main", "old.ts:rebuild");
-        assert_eq!(sites(&h), [("jobs/digest.ts#start", Some("jobs/digest.ts:rebuild"))], "{h:?}");
+        let both = [("jobs/digest.ts#start", Some("jobs/digest.ts:rebuild")), ("jobs/main.ts#main", Some("jobs/digest.ts:rebuild"))];
+        assert_eq!(sites(&h), both, "{h:?}");
     }
 
     /// A call entry point runs only its handler argument (Rule 6.15): a function in another
