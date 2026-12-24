@@ -111,6 +111,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "row-kept-hook-save-click | RowKeptHook save Click | components/Row.tsx#RowKeptHook | User | Click | components/Row.tsx:save",
             "row-default-reset-save-click | RowDefaultReset save Click | components/Row.tsx#RowDefaultReset | User | Click | components/Row.tsx:save",
             "row-held-default-reset-save-click | RowHeldDefaultReset save Click | components/Row.tsx#RowHeldDefaultReset | User | Click | components/Row.tsx:save",
+            "row-named-hook-stable-click | RowNamedHook stable Click | components/Row.tsx#RowNamedHook | User | Click | components/Row.tsx:stable",
             "toolbar-export-drawing-click | Toolbar exportDrawing Click | components/Toolbar.tsx#Toolbar | User | Click | components/Toolbar.tsx:exportDrawing",
             "toolbar-input-change | Toolbar input Change | components/Toolbar.tsx#Toolbar | User | Change | components/Toolbar.tsx:8",
             "save-button-save-click | SaveButton save Click | components/Toolbar.tsx#SaveButton | User | Click | components/Toolbar.tsx:save",
@@ -182,6 +183,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             "schedule-returned-dep | schedule returned-dep | jobs/factory.ts#startReturnedHookDeps | Scheduler | - | jobs/factory.ts:returned-dep",
             "schedule-arrow-dep | schedule arrow-dep | jobs/factory.ts#startArrowHookDeps | Scheduler | - | jobs/factory.ts:arrow-dep",
             "schedule-wrapped-hook-run | schedule wrapped-hook-run | jobs/factory.ts#startWrappedHookRun | Scheduler | - | jobs/factory.ts:wrapped-hook-run",
+            "schedule-wrapped-key | schedule wrapped-key | jobs/factory.ts#startWrappedKey | Scheduler | - | jobs/factory.ts:531",
             // A local `useCallback` is not React's: what it is handed runs.
             "schedule-0-10 | schedule 0 10 * * * | jobs/local-hook.ts#startLocalHook | Scheduler | - | jobs/local-hook.ts:13",
             // Two registrations under one key for two actors: the first, which the site runs whatever its actor.
@@ -271,6 +273,11 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         "schedule-uninit-ghost",
         // Nor what a function an array holds registers (`startArrayHeld`): the walk only makes it.
         "schedule-array-ghost",
+        // Nor what a function a choice or a logical operand gives registers (`startChosenHeld`).
+        "schedule-chosen-ghost",
+        "schedule-logical-ghost",
+        // Nor what a function registers that the registering function calls only before it has it (`startCalledFirst`).
+        "schedule-order-ghost",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }

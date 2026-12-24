@@ -525,3 +525,41 @@ export function startArrayHeld(): Array<() => void> {
   ]
   return pending
 }
+
+// A key behind a type-only wrapper is no key the walk reads: the registration keeps its line.
+export function startWrappedKey(): void {
+  cron.schedule('wrapped-key' as const, async () => {
+    await fetch('/wrapped-key')
+  })
+}
+
+// A function a choice or a logical operand gives is only made, as the walk reads it: what it registers is not offered.
+export function startChosenHeld(enabled: boolean): Array<(() => void) | false> {
+  const pending = enabled
+    ? () => {
+        cron.schedule('chosen-ghost', async () => {
+          await fetch('/chosen-ghost')
+        })
+      }
+    : () => {}
+  const later =
+    enabled &&
+    (() => {
+      cron.schedule('logical-ghost', async () => {
+        await fetch('/logical-ghost')
+      })
+    })
+  return [pending, later]
+}
+
+// A call before the name has its value runs nothing, as in the walk: what the later function registers is not offered.
+export function startCalledFirst(): (() => void) | undefined {
+  let run: (() => void) | undefined
+  run?.()
+  run = () => {
+    cron.schedule('order-ghost', async () => {
+      await fetch('/order-ghost')
+    })
+  }
+  return run
+}
