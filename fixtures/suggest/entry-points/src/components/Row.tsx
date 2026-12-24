@@ -251,3 +251,13 @@ export function RowNamedHook() {
   const stable = useCallback(save, [])
   return <button onClick={stable}>Save</button>
 }
+
+// A prop handed a name before it has its function gets nothing, as in the walk.
+export function RowBeforeValue() {
+  let save: (() => void) | undefined
+  const button = <button onClick={save}>Save</button>
+  save = () => {
+    void fetch('/before-value')
+  }
+  return button
+}
