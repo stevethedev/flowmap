@@ -105,10 +105,14 @@ struct Compiler {
 }
 
 impl App {
-    /// Puts `analysis` on screen under a new `shown` number, so a start drafted from the one before is no longer it.
-    fn show(&self, analysis: Analysis) {
+    /// Puts `analysis` on screen under a new `shown` number, so a start drafted from the one before is no longer it, and
+    /// with it `case` when another use case is opened. Both under the analysis lock, which a start holds while it reads
+    /// them: it never pairs the new analysis with the old use case, nor its number with the analysis before.
+    fn show(&self, analysis: Analysis, case: Option<String>) {
         let mut guard = lock(&self.analysis);
-        // Under the lock, so a draft reads the number with the analysis it names.
+        if let Some(case) = case {
+            *lock(&self.case) = Some(case);
+        }
         self.shown.fetch_add(1, Ordering::SeqCst);
         *guard = Some(analysis);
     }
@@ -868,7 +872,7 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> 
         }
         Ok((analysis, tier)) => {
             let d = analysis.model.diagnostics.clone();
-            state.show(analysis);
+            state.show(analysis, None);
             stored = true;
             Updated { tier, millis: millis(started), problem: None, stale: !d.broken.is_empty(), diagnostics: Some(d) }
         }

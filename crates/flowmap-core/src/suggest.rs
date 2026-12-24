@@ -1414,8 +1414,13 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
         self.deferring(|v| walk::walk_class_body(v, it));
     }
 
-    // Nor parameter defaults, which it never evaluates (`function main(x = install())`).
+    // Nor parameter or destructuring defaults, which it never evaluates (`function main(x = install())`,
+    // `const { a = install() } = o`).
     fn visit_formal_parameters(&mut self, _: &FormalParameters<'a>) {}
+
+    fn visit_assignment_pattern(&mut self, it: &AssignmentPattern<'a>) {
+        self.visit_binding_pattern(&it.left);
+    }
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let named = match it {
@@ -1672,6 +1677,11 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         } else {
             self.in_params_scope(|v| walk::walk_arrow_function_body(v, it));
         }
+    }
+
+    // Nor a destructuring default (`const { a = q.add(…) } = o`): only what it binds.
+    fn visit_assignment_pattern(&mut self, it: &AssignmentPattern<'a>) {
+        self.visit_binding_pattern(&it.left);
     }
 
     // Its defaults are not read: the walk never evaluates one (`function main(x = q.add(…))`), and what they would
@@ -4786,6 +4796,9 @@ mod tests {
             main("", &format!("function install() {{\n    {add};\n  }}\n  void (false ? install() : undefined);")),
             main("", &format!("function install() {{\n    {add};\n  }}\n  if (false) {{\n    install();\n  }}")),
             main("", &format!("if (false) {{\n    {add};\n  }}")),
+            // A destructuring default, which the walk never evaluates either, directly or through a local helper.
+            main("o: { a?: unknown }", &format!("const {{ a = {add} }} = o;\n  void a;")),
+            main("o: { a?: unknown }", &format!("function install() {{\n    {add};\n  }}\n  const {{ a = install() }} = o;\n  void a;")),
             // An object a choice or a logical operand gives is loose: nothing calls its functions.
             main("", &format!("const tasks = Math.random() > 0.5 ? {{ run: () => {add} }} : {{}};\n  void tasks;")),
             main("on: boolean", &format!("const tasks = on && {{ run: () => {add} }};\n  void tasks;")),

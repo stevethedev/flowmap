@@ -1121,12 +1121,12 @@ impl Lookup<'_, '_> {
         sites.into_iter().map(|s| Candidate { entry: entry.to_owned(), site: Some(s), why: format!("made in {name}") }).collect()
     }
 
-    /// The key in the files that hand it now: only the site moved, so the entry stays as it is when its file imports
-    /// that one (`register()` from it); else the walk running the entry may never reach the call, and the function the
+    /// The key in the files that hand it now: only the site moved, so the entry stays as it is when that file is its own
+    /// or one it imports (`register()` from it); else the walk running the entry may never reach the call, and the function the
     /// call is made in is the entry. A site with an event is its prop's, in a component the entry renders.
     fn moved_key(&self, entry: &str, name: &str, key: &str, event: Option<&str>) -> Vec<Candidate> {
         let from = entry.split_once('#').and_then(|(rel, _)| self.file(rel));
-        let imports = |i: usize| from.is_some_and(|f| self.ws.files.at(f).imports.values().any(|imp| imp.file == Some(i)));
+        let imports = |i: usize| from.is_some_and(|f| f == i || self.ws.files.at(f).imports.values().any(|imp| imp.file == Some(i)));
         let mut out: Vec<Candidate> = self
             .ws
             .files
@@ -1557,6 +1557,15 @@ mod tests {
         let h = health(&[("jobs/digest.ts", digest), ("other/rebuild.ts", rebuild)], "jobs/digest.ts#main", "old.ts:rebuild");
         assert_eq!(h.problem.as_deref(), Some("old.ts is not in the folder"));
         assert_eq!(sites(&h), [("other/rebuild.ts#start", Some("other/rebuild.ts:rebuild"))], "{h:?}");
+    }
+
+    /// One moved into the entry's own file is reached as before: the entry stays.
+    #[test]
+    fn a_key_site_moved_into_the_entrys_own_file_keeps_the_entry() {
+        let digest = "import * as q from \"bullish\";\nfunction start(): void {\n  q.process(\"rebuild\", (job: string) => job);\n}\n\
+                      export function main(): void {\n  start();\n}\n";
+        let h = health(&[("jobs/digest.ts", digest)], "jobs/digest.ts#main", "old.ts:rebuild");
+        assert_eq!(sites(&h), [("jobs/digest.ts#main", Some("jobs/digest.ts:rebuild"))], "{h:?}");
     }
 
     /// A call entry point runs only its handler argument (Rule 6.15): a function in another
