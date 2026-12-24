@@ -685,7 +685,7 @@ impl<'w, 'a> Schedules<'w, 'a> {
             return Some(Later::Fns);
         }
         // A sink takes the functions it is handed and runs none (`flow::Run::catalog_sink`).
-        if self.is_sink_call(it) {
+        if self.is_sink_call(it) || self.is_handler_call(it) {
             return Some(Later::Fns);
         }
         self.registered(it).map(Later::Arg)
@@ -708,8 +708,11 @@ impl<'w, 'a> Schedules<'w, 'a> {
 
     /// Whether the walk reads `it` as a sink call: a method some sink names, on a client it fits,
     /// or on a value the function was handed or binds when a `module = "*"` sink names the method
-    /// (also a client no sink fits, as the walk falls back to that one).
+    /// (also a client no sink fits, as the walk falls back to that one), or a sink named by an import (`imported_sink`).
     fn is_sink_call(&self, it: &CallExpression<'_>) -> bool {
+        if self.imported_sink(&it.callee) {
+            return true;
+        }
         let Expression::StaticMemberExpression(m) = &it.callee else {
             return false;
         };
@@ -726,6 +729,34 @@ impl<'w, 'a> Schedules<'w, 'a> {
         }
         matches!(root.without_parentheses(), Expression::Identifier(id) if self.is_bound(id.name.as_str()))
             && of_method().any(|s| s.module == "*" && s.class.is_empty())
+    }
+
+    /// Whether a catalog `[[handler]]` entry takes the call's functions (`app.post(url, handler)`, `app: FastifyInstance`):
+    /// the framework calls them later, and the walk, naming the receiver by its type, only learns their parameters' types
+    /// (`Run::typed_call`). A receiver by a written type or `new`; one a call made (`fastify()`) has no type here.
+    fn is_handler_call(&self, it: &CallExpression<'_>) -> bool {
+        let Expression::StaticMemberExpression(m) = &it.callee else {
+            return false;
+        };
+        let Some((module, class)) = self.client_of(&m.object).and_then(|c| c.made_by) else {
+            return false;
+        };
+        self.ws.catalog.handler(&module, &format!("{class}.{}", m.property.name)).is_some_and(|h| h.option.is_none())
+    }
+
+    /// Whether `callee` is a sink the catalog names by an outside import, called directly or on its module object
+    /// (`writeFile(…)`, `fs.writeFile(…)`), as the walk's `boundary_name` reads it; a binding of the name hides the import.
+    fn imported_sink(&self, callee: &Expression<'_>) -> bool {
+        let file = self.ws.files.at(self.file);
+        let Some(CatalogName { module: Some(module), names, root }) =
+            catalog_name(self.ws, file, None, |n| self.is_bound(n), |_| None, callee)
+        else {
+            return false;
+        };
+        // A workspace module's member is the code's own, not a package's (`boundary_name`); its function called directly is named.
+        let direct = matches!(callee.without_parentheses(), Expression::Identifier(_));
+        let outside = file.imports.get(&root).is_some_and(|imp| imp.file.is_none() || direct);
+        outside && self.ws.catalog.sink(&module, &names.join(".")).is_some()
     }
 
     /// `const save = useCallback(() => …)`: the function runs when `save()` is called, as the
@@ -2527,7 +2558,8 @@ impl Made<'_, '_> {
     /// other data stays data, and so does a name the visit has already seen rebound to data (`save = undefined`),
     /// which the walk reads as that data by then.
     fn aliases_fn(&self, e: &Expression<'_>) -> bool {
-        let Expression::Identifier(id) = e.without_parentheses() else { return false };
+        // Behind a type-only wrapper too (`const onSave = save as () => void`), as the walk reads it.
+        let Expression::Identifier(id) = e.get_inner_expression() else { return false };
         let n = id.name.as_str();
         if self.rebound.contains(n) {
             return false;

@@ -15,3 +15,9 @@ export function Aliased() {
     </div>
   )
 }
+
+// A local bound to that function behind a type-only wrapper is that function too.
+export function AliasedCast() {
+  const onSave = save as () => Promise<Response>
+  return <a onClick={onSave} />
+}

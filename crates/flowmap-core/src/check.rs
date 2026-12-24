@@ -529,8 +529,9 @@ fn named_path<'e>(e: &'e Expression<'_>) -> Option<(&'e str, String)> {
 impl<'a> Visit<'a> for Visitor<'_, '_, '_> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         // A function handed by a bare name runs (`items.map(renderRow)`); the walk does not run one handed through a
-        // namespace (`items.map(views.renderRow)`), though it calls one (`views.renderButton()`).
-        let args = it.arguments.iter().filter_map(|a| match a.as_expression().map(Expression::without_parentheses) {
+        // namespace (`items.map(views.renderRow)`), though it calls one (`views.renderButton()`). A type-only wrapper
+        // hands the function too (`items.map(renderRow as …)`).
+        let args = it.arguments.iter().filter_map(|a| match a.as_expression().map(Expression::get_inner_expression) {
             Some(Expression::Identifier(id)) => Some((id.name.as_str(), id.name.to_string())),
             _ => None,
         });
@@ -2118,5 +2119,22 @@ mod tests {
             crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function))
                 .unwrap_or_else(|e| panic!("{site}: {e}"));
         }
+    }
+
+    /// A function handed behind a type-only wrapper runs as one handed bare (`items.map(renderRow as …)`), as the walk reads it.
+    #[test]
+    fn an_event_site_in_a_function_handed_behind_a_cast_is_found() {
+        let app = "import { renderRow } from \"./rows\";\nexport function App(items: string[]) {\n  \
+                   return <main>{items.map(renderRow as (item: string) => JSX.Element)}</main>;\n}\n";
+        let rows = "export function renderRow(item: string) {\n  return <li onClick={() => item}>{item}</li>;\n}\n";
+        let files = [("App.tsx", app), ("rows.tsx", rows)];
+        let h = health_of(&files, "App.tsx#App", "rows.tsx:2", Some("Click"));
+        assert_eq!(h.problem, None, "{h:?}");
+        let sources =
+            workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("rows.tsx:2".into()) };
+        let walked =
+            crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
+        assert!(walked.is_ok(), "the walk finds it: {:?}", walked.err());
     }
 }

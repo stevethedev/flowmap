@@ -65,6 +65,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
             // A local bound to a function the file makes, and React's `useCallback` of one in the attribute.
             "aliased-on-save-click | Aliased onSave Click | components/Aliased.tsx#Aliased | User | Click | components/Aliased.tsx:onSave",
             "aliased-b-click | Aliased b Click | components/Aliased.tsx#Aliased | User | Click | components/Aliased.tsx:14",
+            "aliased-cast-on-save-click | AliasedCast onSave Click | components/Aliased.tsx#AliasedCast | User | Click | components/Aliased.tsx:onSave",
             // An inline DOM handler: what it registers runs on the click only, so is not offered.
             "deferred-button-click | Deferred button Click | components/Deferred.tsx#Deferred | User | Click | components/Deferred.tsx:9",
             // Nor a route one registers (`GET /later-click`).
@@ -441,6 +442,7 @@ fn repeatable_jobs_are_suggested_as_scheduler_use_cases() {
         [
             "archive-schedule | archive schedule | worker/bulk.ts#startBulk | Scheduler | worker/bulk.ts:archive:schedule",
             "digest-schedule | digest schedule | worker/direct.ts#startDirect | Scheduler | worker/direct.ts:digest:schedule",
+            "later | POST /later | worker/handled.ts#startHandled | Client | worker/handled.ts:/later",
             "digest-schedule-2 | digest schedule | worker/local.ts#startLocal | Scheduler | worker/local.ts:digest:schedule",
             "coverage-export-schedule | coverage-export schedule | worker/main.ts#main | Scheduler | worker/main.ts:coverage-export:schedule",
             "digest-schedule-3 | digest schedule | worker/main.ts#main | Scheduler | worker/main.ts:digest:schedule",
