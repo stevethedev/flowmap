@@ -40,3 +40,13 @@ export function startWrappedHookRoutes(app: FastifyInstance): void {
   )
   cron.schedule('hook-wrapped', later)
 }
+
+// A function a kept hook is handed by name is that hook's: handed to a registration, it runs later, so a route it
+// registers is not offered (`/kept-route`).
+export function startKeptRoutes(app: FastifyInstance): void {
+  const later = () => {
+    app.get('/kept-route', async () => fetch('/kept-route'))
+  }
+  const stable = useCallback(later, [])
+  cron.schedule('kept-hook', stable)
+}
