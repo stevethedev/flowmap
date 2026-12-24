@@ -1459,14 +1459,14 @@ impl<'a> Entries<'_, 'a> {
         self.hook_order = was_order;
     }
 
-    /// For a name the registering function binds where the visit is, whether it makes it a
-    /// function: the nearest block's binding decides (`{ const job = null }`), else its body's.
     /// Whether a name the registering function gives its function by a declarator or an assignment has it by `at`
     /// (`Made::ready`); a declared function is hoisted, and other names are not the body's to say.
     fn ready_at(&self, name: &str, at: u32) -> bool {
         self.ready.get(name).is_none_or(|r| *r <= at)
     }
 
+    /// For a name the registering function binds where the visit is, whether it makes it a
+    /// function: the nearest block's binding decides (`{ const job = null }`), else its body's.
     fn local_fn(&self, name: &str) -> Option<bool> {
         if let Some((.., made, _)) = self.scoped.iter().rev().find(|(n, ..)| n == name) {
             return Some(*made && !self.rebound.contains(name));
