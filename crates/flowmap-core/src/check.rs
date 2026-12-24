@@ -1121,21 +1121,29 @@ impl Lookup<'_, '_> {
         sites.into_iter().map(|s| Candidate { entry: entry.to_owned(), site: Some(s), why: format!("made in {name}") }).collect()
     }
 
-    /// The key in the files that hand it now, the entry as it is: only the site moved.
+    /// The key in the files that hand it now: only the site moved, so the entry stays as it is when its file imports
+    /// that one (`register()` from it); else the walk running the entry may never reach the call, and the function the
+    /// call is made in is the entry. A site with an event is its prop's, in a component the entry renders.
     fn moved_key(&self, entry: &str, name: &str, key: &str, event: Option<&str>) -> Vec<Candidate> {
+        let from = entry.split_once('#').and_then(|(rel, _)| self.file(rel));
+        let imports = |i: usize| from.is_some_and(|f| self.ws.files.at(f).imports.values().any(|imp| imp.file == Some(i)));
         let mut out: Vec<Candidate> = self
             .ws
             .files
             .iter()
             .zip(self.places)
-            .filter(|(_, p)| match event {
-                Some(_) => p.jsx_in(name, key, event),
-                None => p.keys.contains_key(key) && !p.unordered(key),
-            })
-            .map(|(f, _)| Candidate {
-                entry: entry.to_owned(),
-                site: Some(format!("{}:{key}", f.rel)),
-                why: format!("{key} is handed in {}", f.rel),
+            .enumerate()
+            .flat_map(|(i, (f, p))| {
+                let entries: Vec<String> = match event {
+                    Some(_) if p.jsx_in(name, key, event) => vec![entry.to_owned()],
+                    None if p.keys.contains_key(key) && !p.unordered(key) && imports(i) => vec![entry.to_owned()],
+                    None if !p.unordered(key) => {
+                        p.keys.get(key).into_iter().flatten().filter(|n| !n.is_empty()).map(|n| format!("{}#{n}", f.rel)).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let (site, why) = (format!("{}:{key}", f.rel), format!("{key} is handed in {}", f.rel));
+                entries.into_iter().map(move |entry| Candidate { entry, site: Some(site.clone()), why: why.clone() })
             })
             .collect();
         out.sort();
@@ -1537,6 +1545,18 @@ mod tests {
         assert_eq!(h.problem.as_deref(), Some("routes/old.ts is not in the folder"));
         let c: Vec<(&str, Option<&str>)> = h.candidates.iter().map(|c| (c.entry.as_str(), c.site.as_deref())).collect();
         assert_eq!(c, [("bootstrap.ts#main", Some("routes/new.ts:digest"))], "{h:?}");
+    }
+
+    /// One in a file the entry's file does not import may never be reached by it: it is offered with the function
+    /// that registers it as the entry.
+    #[test]
+    fn a_key_site_whose_file_is_gone_names_its_registering_function_when_the_entry_does_not_import_it() {
+        let digest = "export function main(): void {}\n";
+        let rebuild =
+            "import * as q from \"bullish\";\nexport function start(): void {\n  q.process(\"rebuild\", (job: string) => job);\n}\n";
+        let h = health(&[("jobs/digest.ts", digest), ("other/rebuild.ts", rebuild)], "jobs/digest.ts#main", "old.ts:rebuild");
+        assert_eq!(h.problem.as_deref(), Some("old.ts is not in the folder"));
+        assert_eq!(sites(&h), [("other/rebuild.ts#start", Some("other/rebuild.ts:rebuild"))], "{h:?}");
     }
 
     /// A call entry point runs only its handler argument (Rule 6.15): a function in another

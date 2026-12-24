@@ -955,9 +955,10 @@ impl<'w, 'a> Schedules<'w, 'a> {
             }
             FnDef::Arrow(arrow) => callees.visit_arrow_function_expression(arrow),
         }
-        let reached = callees.reached();
         let twice = given_twice(def);
         let before = called_only_before(def);
+        let kept = Scopes::with_locals(self.ws, self.file, def, bound_in(def, def_params(def))).kept;
+        let reached = callees.reached(&kept, |n| twice.contains(n) || before.contains(n));
         // A path runs the definition its root holds (`jobs.run` after `jobs = …` twice is unknown).
         inner.iter().all(|n| reached.contains(*n) && !twice.contains(path_root(n)) && !before.contains(*n))
     }
@@ -1184,6 +1185,21 @@ fn visit_live_branch<'a, V: Visit<'a>>(v: &mut V, it: &IfStatement<'a>) {
     }
 }
 
+/// Whether running `st` always leaves the function, as the walk decides it: a `return` or `throw` outside any branch
+/// whose test literals do not decide (`frame.done`), so `if (x) return a; else return b;` does not.
+fn ends(st: &Statement<'_>) -> bool {
+    match st {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(ends),
+        Statement::IfStatement(i) => match literal_test(&i.test) {
+            Some(true) => ends(&i.consequent),
+            Some(false) => i.alternate.as_ref().is_some_and(ends),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 /// A test's value when literals alone decide it, as the walk's `decide` does without its locals.
 fn literal_test(e: &Expression<'_>) -> Option<bool> {
     fn constant(e: &Expression<'_>) -> Option<String> {
@@ -1246,11 +1262,16 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
     struct Returns {
         found: bool,
         entered: bool,
+        /// Whether a statement before ended the function (`ends`): a return after it is never reached.
+        ended: bool,
         bindings: BTreeMap<String, usize>,
         returned: Vec<String>,
     }
     impl<'a> Visit<'a> for Returns {
         fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+            if self.ended {
+                return;
+            }
             match it.argument.as_ref().map(Expression::get_inner_expression) {
                 Some(Expression::ObjectExpression(o)) => self.found |= literal_repeats(o, &mut self.returned),
                 Some(Expression::Identifier(id)) => self.returned.push(id.name.to_string()),
@@ -1270,6 +1291,15 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
         fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
             visit_live_branch(self, it);
         }
+        // Every statement is read for the names it binds, but returns only until one ends the list.
+        fn visit_statements(&mut self, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
+            let was = self.ended;
+            for st in it {
+                self.visit_statement(st);
+                self.ended |= ends(st);
+            }
+            self.ended = was;
+        }
     }
     let held: BTreeSet<&str> = body
         .statements
@@ -1284,7 +1314,7 @@ fn body_returns_repeat(body: &FunctionBody<'_>) -> bool {
             _ => None,
         })
         .collect();
-    let mut r = Returns { found: false, entered: false, bindings: BTreeMap::new(), returned: Vec::new() };
+    let mut r = Returns { found: false, entered: false, ended: false, bindings: BTreeMap::new(), returned: Vec::new() };
     r.visit_function_body(body);
     r.found || r.returned.iter().any(|n| held.contains(n.as_str()) && r.bindings.get(n) == Some(&1))
 }
@@ -1309,13 +1339,17 @@ struct Callees<'s, 'w, 'a> {
 
 impl Callees<'_, '_, '_> {
     /// The names called when the function runs: its own calls, and those of each named function
-    /// they reach.
-    fn reached(&self) -> BTreeSet<String> {
+    /// they reach. A name a kept hook holds runs what it keeps (`stable = useCallback(install, []); stable()` runs
+    /// `install`, `kept_chain`), as `through_kept` reads it, unless `stops` the name: then which one is not read.
+    fn reached(&self, kept: &BTreeMap<String, String>, stops: impl Fn(&str) -> bool) -> BTreeSet<String> {
         let mut reached = BTreeSet::new();
         let mut next: Vec<&String> = self.calls.get(&None).into_iter().flatten().collect();
         while let Some(n) = next.pop() {
             if reached.insert(n.clone()) {
                 next.extend(self.calls.get(&Some(n.clone())).into_iter().flatten());
+                if !stops(n) {
+                    next.extend(kept_chain(kept, n).into_iter().skip(1).take_while(|k| !stops(k)));
+                }
             }
         }
         reached
@@ -1350,9 +1384,11 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
     }
 
     fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
-        self.visit_expression(&it.test);
-        self.visit_setup_operand(&it.consequent);
-        self.visit_setup_operand(&it.alternate);
+        self.visit_setup_choice(it);
+    }
+
+    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+        visit_live_branch(self, it);
     }
 
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
@@ -1377,6 +1413,9 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
     fn visit_class_body(&mut self, it: &ClassBody<'a>) {
         self.deferring(|v| walk::walk_class_body(v, it));
     }
+
+    // Nor parameter defaults, which it never evaluates (`function main(x = install())`).
+    fn visit_formal_parameters(&mut self, _: &FormalParameters<'a>) {}
 
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let named = match it {
@@ -1465,9 +1504,11 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     }
 
     fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
-        self.visit_expression(&it.test);
-        self.visit_setup_operand(&it.consequent);
-        self.visit_setup_operand(&it.alternate);
+        self.visit_setup_choice(it);
+    }
+
+    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+        visit_live_branch(self, it);
     }
 
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
@@ -1633,12 +1674,9 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         }
     }
 
-    // Its defaults run only when it is called, in its own scope: what they assign holds around it
-    // as before (`(x = (q = …)) => x` leaves `q`'s client).
+    // Its defaults are not read: the walk never evaluates one (`function main(x = q.add(…))`), and what they would
+    // assign leaves the clients around it as they were (`(x = (q = …)) => x` leaves `q`'s). Only its names and types are.
     fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
-        let around = (self.clients.clone(), self.repeat_locals.clone(), self.repeat_fns.clone());
-        walk::walk_formal_parameters(self, it);
-        (self.clients, self.repeat_locals, self.repeat_fns) = around;
         let types = param_types(it);
         self.params = params_of(it).into_iter().map(|n| (n.clone(), types.get(&n).cloned())).collect();
     }
@@ -1864,9 +1902,25 @@ trait Setup<'a>: Visit<'a> + Sized {
         }
     }
 
+    /// A choice: its test, and the branch literals leave it, both when they do not (`true ? undefined : q.add(…)` is
+    /// `undefined`), as the walk decides it.
+    fn visit_setup_choice(&mut self, it: &ConditionalExpression<'a>) {
+        self.visit_expression(&it.test);
+        match literal_test(&it.test) {
+            Some(true) => self.visit_setup_operand(&it.consequent),
+            Some(false) => self.visit_setup_operand(&it.alternate),
+            None => {
+                self.visit_setup_operand(&it.consequent);
+                self.visit_setup_operand(&it.alternate);
+            }
+        }
+    }
+
     /// A choice's branch or a logical operand: a function there is only made, as the walk makes the
-    /// choice one value and runs neither (`on ? () => … : () => {}`, `on && (() => …)`).
+    /// choice one value and runs neither (`on ? () => … : () => {}`, `on && (() => …)`), and so are an
+    /// object's there, which is loose (`on ? { run: () => … } : {}`).
     fn visit_setup_operand(&mut self, e: &Expression<'a>) {
+        self.note_loose(Some(e));
         if self.only_made(e) {
             self.deferring(|v| v.visit_expression(e));
         } else {
@@ -4689,6 +4743,54 @@ mod tests {
     /// A helper that returns another helper's call (`return defaults()`) repeats when that one does, as the walk calls
     /// it through, a few helpers deep; one that cycles does not.
     #[test]
+    fn what_the_walk_prunes_or_never_evaluates_is_no_schedule() {
+        let add = "q.add(\"tick\", {}, { repeat: { every: 1000 } })";
+        let main = |params: &str, body: &str| {
+            format!(
+                "import {{ Queue }} from \"bullmq\";\nexport function main({params}) {{\n  const q = new Queue(\"mail\");\n  {body}\n}}\n"
+            )
+        };
+        for text in [
+            // A choice its literal test decides, directly or through a local helper; a literal `if` too.
+            main("", &format!("const task = true ? undefined : {add};\n  void task;")),
+            main("", &format!("function install() {{\n    {add};\n  }}\n  void (false ? install() : undefined);")),
+            main("", &format!("function install() {{\n    {add};\n  }}\n  if (false) {{\n    install();\n  }}")),
+            main("", &format!("if (false) {{\n    {add};\n  }}")),
+            // An object a choice or a logical operand gives is loose: nothing calls its functions.
+            main("", &format!("const tasks = Math.random() > 0.5 ? {{ run: () => {add} }} : {{}};\n  void tasks;")),
+            main("on: boolean", &format!("const tasks = on && {{ run: () => {add} }};\n  void tasks;")),
+            // A parameter's default, which the walk never evaluates.
+            "import { Queue } from \"bullmq\";\nexport function main(x = new Queue(\"mail\").add(\"tick\", {}, { repeat: { every: 1000 } })) {\n  \
+             void x;\n}\n"
+                .to_owned(),
+        ] {
+            assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
+            let (_, to) = schedule_runs(&[("main.ts", &text)], "", "main.ts#main", "main.ts:mail:schedule");
+            assert!(to.iter().all(|t| t.as_deref() != Some("mail")), "{text}: {to:?}");
+        }
+        // The branch a literal test keeps still schedules.
+        let kept = main("", &format!("const task = true ? {add} : undefined;\n  void task;"));
+        assert_eq!(schedules(&[("main.ts", &kept)], ""), ["mail schedule | main.ts:mail:schedule"], "{kept}");
+        let (problem, to) = schedule_runs(&[("main.ts", &kept)], "", "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{kept}");
+    }
+
+    #[test]
+    fn a_function_kept_by_use_callback_runs_where_its_hook_is_called() {
+        let text = "import { Queue } from \"bullmq\";\nimport { useCallback } from \"react\";\nexport function main() {\n  \
+                    const q = new Queue(\"mail\");\n  const install = () => q.add(\"tick\", {}, { repeat: { every: 1000 } });\n  \
+                    const stable = useCallback(install, []);\n  stable();\n}\n";
+        let (problem, to) = schedule_runs(&[("main.ts", text)], "", "main.ts#main", "main.ts:mail:schedule");
+        assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        assert_eq!(schedules(&[("main.ts", text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
+        // Not past a name given a value twice: which function the hook kept is not read without a walk.
+        let twice = "import { Queue } from \"bullmq\";\nimport { useCallback } from \"react\";\nexport function main() {\n  \
+                     const q = new Queue(\"mail\");\n  let install = () => q.add(\"tick\", {}, { repeat: { every: 1000 } });\n  \
+                     const stable = useCallback(install, []);\n  install = () => undefined;\n  stable();\n}\n";
+        assert_eq!(schedules(&[("main.ts", twice)], ""), Vec::<String>::new(), "{twice}");
+    }
+
+    #[test]
     fn a_helper_returning_a_helpers_options_repeats() {
         let main = |helpers: &str| {
             format!(
@@ -4732,6 +4834,10 @@ mod tests {
             "function options(): object {\n  if (!true || 1 === 2) return { repeat: { every: 1000 } };\n  return {};\n}",
             "function options(): object {\n  if (true) return {};\n  else return { repeat: { every: 1000 } };\n}",
             "function defaults() {\n  return { repeat: { every: 1000 } };\n}\nfunction options(): object {\n  if (false) return defaults();\n  return {};\n}",
+            // Nor one after a return that always ends the helper, or a literal `if` whose live branch returns.
+            "function options(): object {\n  return {};\n  return { repeat: { every: 1000 } };\n}",
+            "function options(): object {\n  if (true) return {};\n  return { repeat: { every: 1000 } };\n}",
+            "function options(): object {\n  if (false) {\n  } else {\n    throw new Error(\"no\");\n  }\n  return { repeat: { every: 1000 } };\n}",
         ] {
             let text = main(helpers);
             assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
