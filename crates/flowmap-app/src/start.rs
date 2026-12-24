@@ -123,28 +123,13 @@ mod tests {
     fn a_function_handed_to_an_unknown_call_starts_at_its_site() {
         let (m, tree) = shown();
         let keyed = draft(&m, &tree, &call("worker.ts:7", ("bullish", "process"), 1), 0).unwrap();
-        let want = Draft {
-            entry: "worker.ts#main".into(),
-            site: Some("worker.ts:digest".into()),
-            title: "process digest".into(),
-            shown: 0,
-        };
+        let want =
+            Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into(), shown: 0 };
         assert_eq!(keyed, want);
         let lined = draft(&m, &tree, &call("worker.ts:10", ("bullish", "later"), 0), 0).unwrap();
-        assert_eq!(
-            lined,
-            Draft {
-                entry: "worker.ts#main".into(),
-                site: Some("worker.ts:10".into()),
-                title: "later".into(),
-                shown: 0
-            }
-        );
+        assert_eq!(lined, Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:10".into()), title: "later".into(), shown: 0 });
         let named = draft(&m, &tree, &call("worker.ts:13", ("signals-lite", "onSignal"), 1), 0).unwrap();
-        assert_eq!(
-            named,
-            Draft { entry: "worker.ts#shutdown".into(), site: None, title: "shutdown".into(), shown: 0 }
-        );
+        assert_eq!(named, Draft { entry: "worker.ts#shutdown".into(), site: None, title: "shutdown".into(), shown: 0 });
         // "SIGTERM" is not a function; nor is there a call at line 3.
         draft(&m, &tree, &call("worker.ts:13", ("signals-lite", "onSignal"), 0), 0).unwrap_err();
         draft(&m, &tree, &call("worker.ts:3", ("bullish", "process"), 0), 0).unwrap_err();
@@ -152,12 +137,7 @@ mod tests {
         let second = draft(&m, &tree, &call("worker.ts:14", ("bullish", "once"), 1), 0).unwrap();
         assert_eq!(
             second,
-            Draft {
-                entry: "worker.ts#main".into(),
-                site: Some("worker.ts:closed".into()),
-                title: "once closed".into(),
-                shown: 0
-            }
+            Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:closed".into()), title: "once closed".into(), shown: 0 }
         );
     }
 

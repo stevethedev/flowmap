@@ -103,8 +103,7 @@ pub(crate) async fn analyze(app: AppHandle, state: State<'_, App>, case: String)
         saved.iter().flat_map(|v| v.open.iter().cloned()).filter(|o| analysis.tree.nodes.contains_key(o)).collect();
     let v = view::view(&analysis.model, &analysis.tree, &open);
     let diagnostics = analysis.model.diagnostics.clone();
-    state.show(analysis);
-    *lock(&state.case) = Some(case);
+    state.show(analysis, Some(case));
     *analyzing = None;
     drop(analyzing);
     // The whole project: the compiler reads files outside the use case's source folder
@@ -1208,12 +1207,7 @@ mod tests {
         *lock(&state.case) = Some("a".into());
         let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
         // Shown before an edit: the call's function then started at its line.
-        let shown = Draft {
-            entry: "worker.ts#main".into(),
-            site: Some("worker.ts:7".into()),
-            title: "process".into(),
-            shown: 0,
-        };
+        let shown = Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:7".into()), title: "process".into(), shown: 0 };
         assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
         assert!(!std::fs::read_to_string(dir.join(project::CONFIG)).unwrap().contains("digest"));
         let now = Draft { site: Some("worker.ts:digest".into()), title: "process digest".into(), ..shown };
@@ -1233,8 +1227,7 @@ mod tests {
             let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
             Analysis { model, tree, tier: 1, src: analyzed.clone(), like: like.clone() }
         };
-        state.show(analysis());
-        *lock(&state.case) = Some("a".into());
+        state.show(analysis(), Some("a".into()));
         let key = lock(&state.analysis)
             .as_ref()
             .and_then(|a| a.model.unknown_calls().iter().find(|u| u.site == "worker.ts:10").and_then(|u| u.keys.first().cloned()))
@@ -1243,7 +1236,7 @@ mod tests {
         let then = draft_shown(&state, &from).unwrap();
         // A re-analysis since: its line may hold another function now (`queue.later(b => erase(b))` put there),
         // drafted with the same entry, site, title and text for its argument.
-        state.show(analysis());
+        state.show(analysis(), None);
         let before = std::fs::read_to_string(dir.join(project::CONFIG)).unwrap();
         assert!(start_case(&state, &from, &then, "Later", "Queue").is_err());
         assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);
@@ -1267,12 +1260,8 @@ mod tests {
         *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src: analyzed, like: Some(then) });
         *lock(&state.case) = Some("a".into());
         let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
-        let shown = Draft {
-            entry: "worker.ts#main".into(),
-            site: Some("worker.ts:digest".into()),
-            title: "process digest".into(),
-            shown: 0,
-        };
+        let shown =
+            Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into(), shown: 0 };
         let before = std::fs::read_to_string(dir.join(project::CONFIG)).unwrap();
         assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
         assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);
@@ -1298,12 +1287,8 @@ mod tests {
         *lock(&state.analysis) = Some(Analysis { model, tree, tier: 1, src: analyzed, like });
         *lock(&state.case) = Some("a".into());
         let from = StartFrom::Call { site: "worker.ts:7".into(), key, arg: 1 };
-        let shown = Draft {
-            entry: "worker.ts#main".into(),
-            site: Some("worker.ts:digest".into()),
-            title: "process digest".into(),
-            shown: 0,
-        };
+        let shown =
+            Draft { entry: "worker.ts#main".into(), site: Some("worker.ts:digest".into()), title: "process digest".into(), shown: 0 };
         let before = std::fs::read_to_string(dir.join(project::CONFIG)).unwrap();
         assert!(start_case(&state, &from, &shown, "Digest", "Queue").is_err());
         assert_eq!(std::fs::read_to_string(dir.join(project::CONFIG)).unwrap(), before);
