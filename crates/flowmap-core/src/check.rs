@@ -1121,12 +1121,15 @@ impl Lookup<'_, '_> {
         sites.into_iter().map(|s| Candidate { entry: entry.to_owned(), site: Some(s), why: format!("made in {name}") }).collect()
     }
 
-    /// The key in the files that hand it now: only the site moved, so the entry stays as it is when that file is its own
-    /// or one it imports (`register()` from it); else the walk running the entry may never reach the call, and the function the
-    /// call is made in is the entry. A site with an event is its prop's, in a component the entry renders.
+    /// The key in the files that hand it now: only the site moved, so the entry stays as it is when the walk running it
+    /// reaches the function the call is made in (`rendered`: `register()`, imported or in its own file), or the call is
+    /// made at the top level of its own file or one it imports, which runs as it loads; else the function the call is
+    /// made in is the entry. Where the reach is blind (a component it cannot name), an import is taken for reaching.
+    /// A site with an event is its prop's, in a component the entry renders.
     fn moved_key(&self, entry: &str, name: &str, key: &str, event: Option<&str>) -> Vec<Candidate> {
-        let from = entry.split_once('#').and_then(|(rel, _)| self.file(rel));
-        let imports = |i: usize| from.is_some_and(|f| f == i || self.ws.files.at(f).imports.values().any(|imp| imp.file == Some(i)));
+        let from = entry.split_once('#').and_then(|(rel, n)| self.file(rel).map(|f| (f, n)));
+        let (reach, blind) = from.map(|(f, n)| self.rendered(f, n)).unwrap_or_default();
+        let imports = |i: usize| from.is_some_and(|(f, _)| f == i || self.ws.files.at(f).imports.values().any(|imp| imp.file == Some(i)));
         let mut out: Vec<Candidate> = self
             .ws
             .files
@@ -1134,13 +1137,19 @@ impl Lookup<'_, '_> {
             .zip(self.places)
             .enumerate()
             .flat_map(|(i, (f, p))| {
-                let entries: Vec<String> = match event {
-                    Some(_) if p.jsx_in(name, key, event) => vec![entry.to_owned()],
-                    None if p.keys.contains_key(key) && !p.unordered(key) && imports(i) => vec![entry.to_owned()],
-                    None if !p.unordered(key) => {
-                        p.keys.get(key).into_iter().flatten().filter(|n| !n.is_empty()).map(|n| format!("{}#{n}", f.rel)).collect()
-                    }
-                    _ => Vec::new(),
+                let entries: BTreeSet<String> = match event {
+                    Some(_) if p.jsx_in(name, key, event) => BTreeSet::from([entry.to_owned()]),
+                    None if !p.unordered(key) => p
+                        .keys
+                        .get(key)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|inside| {
+                            let reached = reach.contains(&(i, inside.clone())) || ((inside.is_empty() || blind) && imports(i));
+                            if reached { Some(entry.to_owned()) } else { (!inside.is_empty()).then(|| format!("{}#{inside}", f.rel)) }
+                        })
+                        .collect(),
+                    _ => BTreeSet::new(),
                 };
                 let (site, why) = (format!("{}:{key}", f.rel), format!("{key} is handed in {}", f.rel));
                 entries.into_iter().map(move |entry| Candidate { entry, site: Some(site.clone()), why: why.clone() })
@@ -1566,6 +1575,18 @@ mod tests {
                       export function main(): void {\n  start();\n}\n";
         let h = health(&[("jobs/digest.ts", digest)], "jobs/digest.ts#main", "old.ts:rebuild");
         assert_eq!(sites(&h), [("jobs/digest.ts#main", Some("jobs/digest.ts:rebuild"))], "{h:?}");
+    }
+
+    /// Not when the entry never calls the function that registers it, in its own file or one it imports.
+    #[test]
+    fn a_key_site_moved_beside_an_entry_that_never_calls_it_names_its_registering_function() {
+        let digest = "import * as q from \"bullish\";\nexport function start(): void {\n  q.process(\"rebuild\", (job: string) => job);\n}\n\
+                      export function main(): void {}\n";
+        let h = health(&[("jobs/digest.ts", digest)], "jobs/digest.ts#main", "old.ts:rebuild");
+        assert_eq!(sites(&h), [("jobs/digest.ts#start", Some("jobs/digest.ts:rebuild"))], "{h:?}");
+        let main = "import { start } from \"./digest\";\nexport function main(): void {\n  void start;\n}\n";
+        let h = health(&[("jobs/digest.ts", digest), ("jobs/main.ts", main)], "jobs/main.ts#main", "old.ts:rebuild");
+        assert_eq!(sites(&h), [("jobs/digest.ts#start", Some("jobs/digest.ts:rebuild"))], "{h:?}");
     }
 
     /// A call entry point runs only its handler argument (Rule 6.15): a function in another
