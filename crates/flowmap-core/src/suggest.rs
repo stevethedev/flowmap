@@ -958,7 +958,9 @@ impl<'w, 'a> Schedules<'w, 'a> {
         }
         let reached = callees.reached();
         let twice = defined_twice(def);
-        inner.iter().all(|n| reached.contains(*n) && !twice.contains(*n))
+        let before = called_only_before(def);
+        // A path runs the definition its root holds (`jobs.run` after `jobs = …` twice is unknown).
+        inner.iter().all(|n| reached.contains(*n) && !twice.contains(path_root(n)) && !before.contains(*n))
     }
 
     /// Reads with `named`, when there is one, as the innermost named function.
@@ -1286,6 +1288,17 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
         self.visit_setup_array(it);
     }
 
+    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        self.visit_expression(&it.test);
+        self.visit_setup_operand(&it.consequent);
+        self.visit_setup_operand(&it.alternate);
+    }
+
+    fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
+        self.visit_setup_operand(&it.left);
+        self.visit_setup_operand(&it.right);
+    }
+
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if self.deferred == 0
             && let Some(callee) = dotted(&it.callee)
@@ -1388,6 +1401,17 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
 
     fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
         self.visit_setup_array(it);
+    }
+
+    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        self.visit_expression(&it.test);
+        self.visit_setup_operand(&it.consequent);
+        self.visit_setup_operand(&it.alternate);
+    }
+
+    fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
+        self.visit_setup_operand(&it.left);
+        self.visit_setup_operand(&it.right);
     }
 
     fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
@@ -1548,8 +1572,12 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
         }
     }
 
+    // Its defaults run only when it is called, in its own scope: what they assign holds around it
+    // as before (`(x = (q = …)) => x` leaves `q`'s client).
     fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
+        let around = (self.clients.clone(), self.repeat_locals.clone(), self.repeat_fns.clone());
         walk::walk_formal_parameters(self, it);
+        (self.clients, self.repeat_locals, self.repeat_fns) = around;
         let types = param_types(it);
         self.params = params_of(it).into_iter().map(|n| (n.clone(), types.get(&n).cloned())).collect();
     }
@@ -1726,6 +1754,7 @@ trait Setup<'a>: Visit<'a> + Sized {
     /// walk never runs them in setup; its other elements are evaluated where it is.
     fn visit_setup_array(&mut self, it: &ArrayExpression<'a>) {
         for element in &it.elements {
+            self.note_loose(element.as_expression());
             match element.as_expression() {
                 Some(e) if self.only_made(e) => self.deferring(|v| v.visit_array_expression_element(element)),
                 _ => self.visit_array_expression_element(element),
@@ -1771,6 +1800,16 @@ trait Setup<'a>: Visit<'a> + Sized {
                 Assigned::Named(id.name.to_string(), (right.span().start, right.span().end))
             }
             _ => Assigned::Never,
+        }
+    }
+
+    /// A choice's branch or a logical operand: a function there is only made, as the walk makes the
+    /// choice one value and runs neither (`on ? () => … : () => {}`, `on && (() => …)`).
+    fn visit_setup_operand(&mut self, e: &Expression<'a>) {
+        if self.only_made(e) {
+            self.deferring(|v| v.visit_expression(e));
+        } else {
+            self.visit_expression(e);
         }
     }
 
@@ -3125,6 +3164,24 @@ fn defined_twice(def: &FnDef<'_>) -> BTreeSet<String> {
     c.defined.into_iter().filter(|(_, n)| *n > 1).map(|(name, _)| name).collect()
 }
 
+/// The dotted callees a function's body calls only before their root is given its value (`let run; run?.(); run = …`):
+/// those calls run nothing (`Called::given`).
+fn called_only_before(def: &FnDef<'_>) -> BTreeSet<String> {
+    let mut c = Called::default();
+    walk_own_body(&mut c, def);
+    let Called { calls, given, .. } = c;
+    calls
+        .into_iter()
+        .filter(|(path, at)| given.get(path_root(path)).is_some_and(|g| at.iter().all(|a| a <= g)))
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// The name a dotted path starts with (`jobs` of `jobs.run`).
+fn path_root(path: &str) -> &str {
+    path.split_once('.').map_or(path, |(root, _)| root)
+}
+
 /// The dotted callees a function's body calls (`run`, `jobs.run`), outside the functions it makes,
 /// which may never run, each with where it is first called. A name the body gives a value twice
 /// (`let run = …; run = …`) is none of them, nor is a path from it (`jobs.run` after `jobs = …` twice):
@@ -3137,7 +3194,7 @@ fn called_in(def: &FnDef<'_>) -> BTreeMap<String, u32> {
     calls
         .into_iter()
         .filter_map(|(path, at)| {
-            let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
+            let root = path_root(&path);
             let once = defined.get(root).is_none_or(|n| *n < 2) && declared.get(root).is_none_or(|n| *n < 2);
             let after = given.get(root).copied();
             let first = at.into_iter().find(|a| after.is_none_or(|g| *a > g))?;
@@ -4460,6 +4517,15 @@ mod tests {
             // An object a loose one holds, or spreads, is loose too.
             format!("register({{ nested: {{ run: () => {add} }} }});"),
             format!("register({{ ...{{ run: () => {add} }} }});"),
+            // A holder given a value twice: `jobs.run()` runs the replacement's.
+            format!("let jobs = {{ run: () => {add} }};\n  jobs = {{ run: () => {{}} }};\n  jobs.run();"),
+            // A call before the name has its function runs nothing.
+            format!("let run: (() => unknown) | undefined;\n  run?.();\n  run = () => {add};"),
+            // A choice or a logical operand makes its functions; nothing calls them.
+            format!("const task = Math.random() > 0.5 ? () => {add} : () => {{}};\n  void task;"),
+            format!("const task = Math.random() > 0.5 && (() => {add});\n  void task;"),
+            // An object an array holds is loose: its functions are only made.
+            format!("const tasks = [{{ run: () => {add} }}];\n  void tasks;"),
         ] {
             let text = main(&body);
             assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");
@@ -4471,6 +4537,8 @@ mod tests {
             format!("useCallback(() => {{}}, [{add}]);"),
             format!("const jobs = {{ run: (() => {add}) as () => unknown }};\n  jobs.run();"),
             format!("let later: () => unknown;\n  later = (() => {add}) as () => unknown;\n  later();"),
+            // An uncalled function's parameter default runs only when it is called: the client stays.
+            format!("const unused = (x = (q = undefined as never)) => x;\n  void unused;\n  {add};"),
         ] {
             let text = main(&body);
             assert_eq!(schedules(&[("main.ts", &text)], ""), ["mail schedule | main.ts:mail:schedule"], "{text}");
