@@ -58,6 +58,12 @@ export function afterRemove(
   return next === shown ? { kind: "stay" } : { kind: "run", id: next };
 }
 
+/** What a removal shows once a newer run took the canvas meanwhile: that canvas stays (`null`), unless it is the system
+ * view (`systemShown`) with one use case left or none, which the picker no longer offers. */
+export function afterRemoveSuperseded(now: readonly { id: string }[], systemShown: boolean): AfterRemove | null {
+  return systemShown && now.length <= 1 ? afterRemove(now, now, "", true) : null;
+}
+
 /** Whether a re-pointed use case is run again: a key site changes nothing on screen unless it is the one shown. */
 export function rerunsAfterRepoint(to: Repoint, id: string, shown: string): boolean {
   return to.kind !== "key" || id === shown;

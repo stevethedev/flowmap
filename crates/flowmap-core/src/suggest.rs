@@ -1086,10 +1086,23 @@ fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
         calls: Vec<String>,
         bound: BTreeSet<String>,
         entered: bool,
+        /// Whether a statement before ended the function (`ends`): a return after it is never reached.
+        ended: bool,
     }
     impl<'a> Visit<'a> for Returns {
         fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
-            self.calls.extend(it.argument.as_ref().and_then(callee));
+            if !self.ended {
+                self.calls.extend(it.argument.as_ref().and_then(callee));
+            }
+        }
+        // Every statement is read for the names it binds, but returns only until one ends the list.
+        fn visit_statements(&mut self, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
+            let was = self.ended;
+            for st in it {
+                self.visit_statement(st);
+                self.ended |= ends(st);
+            }
+            self.ended = was;
         }
         fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
             self.bound.extend(it.id.get_binding_identifiers().into_iter().map(|id| id.name.to_string()));
@@ -1131,7 +1144,7 @@ fn returned_callees(def: &FnDef<'_>) -> Vec<String> {
         FnDef::Func(func) => &func.params,
         FnDef::Arrow(a) => &a.params,
     };
-    let mut c = Returns { calls: Vec::new(), bound: params_of(params).into_iter().collect(), entered: false };
+    let mut c = Returns { calls: Vec::new(), bound: params_of(params).into_iter().collect(), entered: false, ended: false };
     match def {
         FnDef::Func(func) => func.body.iter().for_each(|b| c.visit_function_body(b)),
         FnDef::Arrow(a) => match &a.body {
@@ -1197,6 +1210,18 @@ fn ends(st: &Statement<'_>) -> bool {
             None => false,
         },
         _ => false,
+    }
+}
+
+/// Visits a statement list as the walk runs it: up to the first statement that always ends the function (`ends`), that
+/// one included, then only the functions declared after it, which are hoisted (`install(); return; function install() {}`).
+fn visit_live_statements<'a, V: Visit<'a>>(v: &mut V, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
+    let mut ended = false;
+    for st in it {
+        if !ended || matches!(st, Statement::FunctionDeclaration(_)) {
+            v.visit_statement(st);
+        }
+        ended |= ends(st);
     }
 }
 
@@ -1391,6 +1416,11 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
         visit_live_branch(self, it);
     }
 
+    // Nor what follows a statement that always ends the function (`return; q.add(…)`).
+    fn visit_statements(&mut self, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        visit_live_statements(self, it);
+    }
+
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
         self.visit_setup_operand(&it.left);
         self.visit_setup_operand(&it.right);
@@ -1514,6 +1544,11 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
 
     fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
         visit_live_branch(self, it);
+    }
+
+    // Nor what follows a statement that always ends the function (`return; q.add(…)`).
+    fn visit_statements(&mut self, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        visit_live_statements(self, it);
     }
 
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
@@ -4799,6 +4834,10 @@ mod tests {
             // A destructuring default, which the walk never evaluates either, directly or through a local helper.
             main("o: { a?: unknown }", &format!("const {{ a = {add} }} = o;\n  void a;")),
             main("o: { a?: unknown }", &format!("function install() {{\n    {add};\n  }}\n  const {{ a = install() }} = o;\n  void a;")),
+            // What follows a statement that always ends the function, directly or in a local helper called.
+            main("", &format!("return;\n  {add};")),
+            main("", &format!("if (true) {{\n    throw new Error(\"no\");\n  }}\n  {add};")),
+            main("", &format!("function install() {{\n    return;\n    {add};\n  }}\n  install();")),
             // An object a choice or a logical operand gives is loose: nothing calls its functions.
             main("", &format!("const tasks = Math.random() > 0.5 ? {{ run: () => {add} }} : {{}};\n  void tasks;")),
             main("on: boolean", &format!("const tasks = on && {{ run: () => {add} }};\n  void tasks;")),
@@ -4881,6 +4920,8 @@ mod tests {
             "function options(): object {\n  return {};\n  return { repeat: { every: 1000 } };\n}",
             "function options(): object {\n  if (true) return {};\n  return { repeat: { every: 1000 } };\n}",
             "function options(): object {\n  if (false) {\n  } else {\n    throw new Error(\"no\");\n  }\n  return { repeat: { every: 1000 } };\n}",
+            // A helper's call returned after one too (`return {}; return defaults()`).
+            "function defaults() {\n  return { repeat: { every: 1000 } };\n}\nfunction options(): object {\n  return {};\n  return defaults();\n}",
         ] {
             let text = main(helpers);
             assert_eq!(schedules(&[("main.ts", &text)], ""), Vec::<String>::new(), "{text}");

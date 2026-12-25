@@ -40,6 +40,7 @@ import { callOf, formOf } from "./model/catalog";
 import { actorChoices, canStartOn, draftFor, type Starting } from "./model/start";
 import {
   afterRemove,
+  afterRemoveSuperseded,
   attention,
   begun,
   broken,
@@ -882,8 +883,12 @@ function Workspace(): React.JSX.Element {
         if (redrawn) void redrawSystem();
         setPanel("inspector");
         say("Removed from .flowmap/use-cases.toml");
-        if (runs.current !== n) return null;
-        const next = afterRemove(before, p.cases, useCase, inSystem);
+        // A newer run took the canvas meanwhile: it stays, unless it is a system view the picker no longer offers.
+        const next =
+          runs.current === n
+            ? afterRemove(before, p.cases, useCase, inSystem)
+            : afterRemoveSuperseded(p.cases, shown.current.useCase === SYSTEM_CASE);
+        if (next === null) return null;
         if (next.kind === "system") {
           if (!redrawn) void redrawSystem();
         } else if (next.kind === "run") void runCase(next.id);

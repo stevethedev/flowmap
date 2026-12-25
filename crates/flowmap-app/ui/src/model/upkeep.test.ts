@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Health } from "../types";
 import {
   afterRemove,
+  afterRemoveSuperseded,
   attention,
   attentionLabel,
   begun,
@@ -227,6 +228,15 @@ describe("after a use case is removed", () => {
     expect(afterRemove(cases("a", "b"), cases("b"), "a", false)).toEqual({ kind: "run", id: "b" });
     expect(afterRemove(cases("a", "b"), cases("a"), "a", false)).toEqual({ kind: "stay" });
     expect(afterRemove(cases("a"), cases(), "a", false)).toEqual({ kind: "none" });
+  });
+
+  it("leaves a canvas taken meanwhile, unless it is a system view the picker no longer offers", () => {
+    // Another use case, or the system view with two or more left, was picked while the removal ran: it stays.
+    expect(afterRemoveSuperseded(cases("b"), false)).toBeNull();
+    expect(afterRemoveSuperseded(cases("b", "c"), true)).toBeNull();
+    // The system view picked meanwhile, with one left: that one is shown; with none, nothing.
+    expect(afterRemoveSuperseded(cases("b"), true)).toEqual({ kind: "run", id: "b" });
+    expect(afterRemoveSuperseded(cases(), true)).toEqual({ kind: "none" });
   });
 });
 
