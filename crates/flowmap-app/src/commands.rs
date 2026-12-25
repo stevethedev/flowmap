@@ -400,38 +400,36 @@ fn start_case(state: &App, from: &StartFrom, expect: &Draft, title: &str, actor:
     if actor.is_empty() || !actor.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return Err(format!("actor `{actor}` must be one word"));
     }
-    // The use case is read with the analysis it names (analysis, then case, as `export` takes them).
-    let (draft, analyzed, src, case) = {
-        let guard = lock(&state.analysis);
-        let a = guard.as_ref().ok_or("nothing is analyzed")?;
-        let d = start::draft(&a.model, &a.tree, from, state.shown.load(Ordering::SeqCst))?;
-        let (analyzed, src) = (a.like.clone(), a.src.clone());
-        let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
-        drop(guard);
-        (d, analyzed, src, case)
-    };
+    // The use case is read with the analysis it names (analysis, then case, as `export` takes them), and the entry is
+    // written under that lock: a re-analysis landing between the check and the write would leave the line naming
+    // another handler. Then the project, as `toggle` takes them; released before `reread`.
+    let guard = lock(&state.analysis);
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    let draft = start::draft(&a.model, &a.tree, from, state.shown.load(Ordering::SeqCst))?;
     if draft != *expect {
         return Err("that function changed since it was shown; look at it again".into());
     }
-    let (root, id, table) = {
-        let guard = lock(&state.project);
-        let p = guard.as_ref().ok_or("no project is open")?;
+    let case = lock(&state.case).clone().ok_or("nothing is analyzed")?;
+    let (root, id) = {
+        let held = lock(&state.project);
+        let p = held.as_ref().ok_or("no project is open")?;
         let like = p.cases.get(&case).ok_or("no such use case")?;
         // The entry is relative to the folder that was analyzed: written under another, it would name nothing.
-        if analyzed.as_ref().is_none_or(|a| a.source != like.source || a.tsconfig != like.tsconfig) {
+        if a.like.as_ref().is_none_or(|l| l.source != like.source || l.tsconfig != like.tsconfig) {
             return Err("the use case changed since it was analyzed; wait for its new diagram".into());
         }
         // The same use case in another project opened meanwhile names another folder.
-        if p.inside(&like.source).ok() != Some(src) {
+        if p.inside(&like.source).ok().as_ref() != Some(&a.src) {
             return Err("another project was opened since this was analyzed; wait for its diagram".into());
         }
         let id = start::id_for(title, |id| project::is_reserved(id) || p.cases.contains_key(id));
         let table = start::table(&id, title, actor, like, &draft).map_err(|e| e.to_string())?;
         let root = p.root.clone();
-        drop(guard);
-        (root, id, table)
+        drop(held);
+        project::append_use_cases(&root, &[(id.as_str(), table.as_str())]).map_err(|e| e.to_string())?;
+        (root, id)
     };
-    project::append_use_cases(&root, &[(id.as_str(), table.as_str())]).map_err(|e| e.to_string())?;
+    drop(guard);
     let opened = reread(state, &root, &Took::Started(&id))?;
     Ok(Started { id, opened })
 }
