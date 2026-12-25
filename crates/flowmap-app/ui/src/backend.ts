@@ -8,6 +8,7 @@ import type {
   Comparison,
   DatumPath,
   Draft,
+  Health,
   Hit,
   Key,
   Line,
@@ -18,6 +19,7 @@ import type {
   Ranked,
   Reach,
   Renamed,
+  Repoint,
   SavedView,
   Shown,
   StartFrom,
@@ -93,6 +95,13 @@ export const backend = {
     invoke<Started>("start_use_case", { from, expect, title, actor }),
   renameUseCase: (id: string, title: string): Promise<Opened> => invoke<Opened>("rename_use_case", { id, title }),
   removeUseCase: (id: string): Promise<Opened> => invoke<Opened>("remove_use_case", { id }),
+  /** Whether each use case still finds its code (design: Teaching Flowmap, Upkeep). */
+  checkUseCases: (): Promise<Health[]> => invoke<Health[]>("check_use_cases"),
+  /** A repair's diagram, named by its key (`repairKey`): Rust finds the candidate it points at in its own check. */
+  tryRepair: (id: string, open: readonly string[], toggle: Toggle | null): Promise<Shown> =>
+    invoke<Shown>("try_repair", { id, open, toggle }),
+  repointUseCase: (useCase: string, to: Repoint): Promise<Opened> => invoke<Opened>("repoint_use_case", { case: useCase, to }),
+  declineKeySite: (useCase: string): Promise<null> => invoke<null>("decline_key_site", { case: useCase }),
   /**
    * A suggestion's diagram before it is added, a throwaway Tier 1 run kept while it is tried. With a
    * `toggle`, Rust opens or closes that box in the try's own tree, as `toggle` does for a use case.
@@ -131,6 +140,11 @@ export const backend = {
   onProject: (f: (p: Opened) => void): Promise<UnlistenFn> =>
     listen<Opened>("flowmap://project", (e) => {
       f(e.payload);
+    }),
+  /** Called when source files changed, before any re-analysis: what was checked may be out of date. */
+  onSources: (f: () => void): Promise<UnlistenFn> =>
+    listen<null>("flowmap://sources", () => {
+      f();
     }),
   /** Called after the backend re-analyzed a source change. */
   onUpdated: (f: (u: Updated) => void): Promise<UnlistenFn> =>

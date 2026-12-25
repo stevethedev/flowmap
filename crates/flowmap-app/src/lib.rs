@@ -12,6 +12,7 @@ mod start;
 mod store;
 mod teach;
 mod updates;
+mod upkeep;
 
 use flowmap_core::diagnostics::Diagnostics;
 use flowmap_core::flow::Model;
@@ -73,6 +74,8 @@ struct App {
     /// The use case at an earlier commit, and now at the same tier, for comparing them
     /// (design: Comparing commits).
     earlier: Mutex<Option<Earlier>>,
+    /// What the last upkeep check found, by use case, for a repair to name a candidate by its place.
+    health: Mutex<upkeep::Checks>,
     /// The newer release the last check found, for Install to download.
     update: Mutex<Option<tauri_plugin_updater::Update>>,
     /// The last read of the settings failed, so reading the ones in use again is news.
@@ -303,6 +306,7 @@ fn opened(state: &App, root: &std::path::Path) -> Opened {
     lock(&state.suggestions).clear();
     find::stop(&state.trying, &state.try_generation);
     lock(&state.ranking).store(true, Ordering::SeqCst);
+    lock(&state.health).clear();
     match Project::open(root) {
         Ok(p) => {
             let key = p.root.to_string_lossy().into_owned();
@@ -505,6 +509,11 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
                 }
                 state.forget_caches();
                 drop(open);
+                // Upkeep checks again on any source change, whatever is on screen: the System
+                // view re-analyzes nothing, so no `flowmap://updated` follows.
+                if !changes.is_empty() {
+                    drop(app.emit("flowmap://sources", ()));
+                }
                 reanalyze(&app, &root, &changes);
             }
         }
@@ -744,9 +753,16 @@ const GAVE_UP: &str = "the project kept changing while this use case opened; ope
 /// The error of a run a newer one replaced; the webview drops it without a word (`isSuperseded`).
 const SUPERSEDED: &str = "superseded by a newer analysis";
 
-/// Forgets what was made from the settings in use: the caches across use cases (`forget_caches`)
-/// and the use case at an earlier commit (reused by commit and use case alone).
+/// Forgets what was made from the settings in use: what names label (`forget_named`) and the upkeep
+/// checks (a check under way is not kept: the webview checks again).
 fn forget_derived(state: &App) {
+    forget_named(state);
+    lock(&state.health).clear();
+}
+
+/// Forgets what names label: the caches across use cases (`forget_caches`) and the use case at an
+/// earlier commit (reused by commit and use case alone). The upkeep checks read entries, not names.
+fn forget_named(state: &App) {
     state.forget_caches();
     *lock(&state.earlier) = None;
 }
@@ -1014,6 +1030,10 @@ pub fn run() -> tauri::Result<()> {
             commands::start_use_case,
             commands::rename_use_case,
             commands::remove_use_case,
+            commands::check_use_cases,
+            commands::try_repair,
+            commands::repoint_use_case,
+            commands::decline_key_site,
             commands::try_suggestion,
             commands::stop_trying,
             commands::rank_suggestions,
@@ -1090,6 +1110,9 @@ mod bindings {
             Shown::decl(&cfg),
             Renamed::decl(&cfg),
             start::StartFrom::decl(&cfg),
+            flowmap_core::check::Health::decl(&cfg),
+            flowmap_core::check::Candidate::decl(&cfg),
+            upkeep::Repoint::decl(&cfg),
             start::Draft::decl(&cfg),
             Started::decl(&cfg),
             SuggestedUseCase::decl(&cfg),
@@ -1269,10 +1292,51 @@ mod settings_tests {
         assert!(lock(&state.across).put(0, Arc::new(Across { facts: Vec::new(), complete: true, cases: Vec::new() })));
         *lock(&state.earlier) =
             Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1, src, like: None }, now: None });
+        let health = flowmap_core::check::Health {
+            id: "c".into(),
+            entry: "app.ts#onSubmit".into(),
+            site: None,
+            problem: Some("app.ts is not in the folder".into()),
+            candidates: Vec::new(),
+            key_site: None,
+        };
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health]));
+        let under_way = lock(&state.health).begin();
         forget_derived(&state);
         assert_eq!(lock(&state.system).get().map(drop), Err(1));
         assert_eq!(lock(&state.across).get().map(drop), Err(1));
         assert!(lock(&state.earlier).is_none());
+        assert!(lock(&state.health).of(Some("/p"), "c").is_none());
+        assert!(!lock(&state.health).finish(under_way, "/p", Some("/p"), Vec::new()));
+    }
+
+    #[test]
+    fn a_new_name_forgets_the_caches_but_keeps_the_upkeep_checks() {
+        let state = App::default();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/basic/src");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSubmit", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&src, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
+        assert!(lock(&state.across).put(0, Arc::new(Across { facts: Vec::new(), complete: true, cases: Vec::new() })));
+        *lock(&state.earlier) =
+            Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1, src, like: None }, now: None });
+        let health = flowmap_core::check::Health {
+            id: "c".into(),
+            entry: "app.ts#onSubmit".into(),
+            site: None,
+            problem: Some("app.ts is not in the folder".into()),
+            candidates: Vec::new(),
+            key_site: None,
+        };
+        let seq = lock(&state.health).begin();
+        assert!(lock(&state.health).finish(seq, "/p", Some("/p"), vec![health]));
+        forget_named(&state);
+        assert_eq!(lock(&state.system).get().map(drop), Err(1));
+        assert_eq!(lock(&state.across).get().map(drop), Err(1));
+        assert!(lock(&state.earlier).is_none());
+        assert!(lock(&state.health).of(Some("/p"), "c").is_some());
     }
 
     #[test]

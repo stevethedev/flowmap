@@ -452,8 +452,14 @@ mod tests {
 
     #[test]
     fn a_sink_entry_covers_a_template_tag() {
-        let teach =
-            Teach::Sink { module: "sql-tag".into(), function: "sql".into(), payload: 0, actor: Some("Database".into()), target_arg: None };
+        let teach = Teach::Sink {
+            module: "sql-tag".into(),
+            function: "sql".into(),
+            payload: 0,
+            actor: Some("Database".into()),
+            target_arg: None,
+            repeat_arg: None,
+        };
         let origin = key("sql-tag", "sql");
         let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:31", &origin)).unwrap();
         assert!(p.covers_origin);
@@ -477,7 +483,8 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("use-case.json"), r#"{ "entry": "stage.ts#handle", "actor": "Queue" }"#).unwrap();
         let job = Job { src: dir.join("src"), entry: flowmap_core::Entry::load(&dir.join("use-case.json")).unwrap(), ..job() };
-        let teach = Teach::Sink { module: "*".into(), function: "dispatch".into(), payload: 1, actor: None, target_arg: Some(0) };
+        let teach =
+            Teach::Sink { module: "*".into(), function: "dispatch".into(), payload: 1, actor: None, target_arg: Some(0), repeat_arg: None };
         let origin = key("queue-sdk", "Queue.dispatch");
         let p = preview(&job, &teach, &BTreeSet::new(), ("stage.ts:3", &origin));
         std::fs::remove_dir_all(&dir).unwrap();

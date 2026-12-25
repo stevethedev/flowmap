@@ -7,6 +7,7 @@ import { Outline } from "./components/Outline";
 import { CatalogPanel } from "./components/panels/CatalogPanel";
 import { DiagnosticsPanel } from "./components/panels/DiagnosticsPanel";
 import { Inspector } from "./components/panels/Inspector";
+import { RepairPanel } from "./components/panels/RepairPanel";
 import { StartPanel } from "./components/panels/StartPanel";
 import { SuggestionsPanel } from "./components/panels/SuggestionsPanel";
 import { TeachPanel } from "./components/panels/TeachPanel";
@@ -37,14 +38,45 @@ import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorChoices, canStartOn, draftFor, type Starting } from "./model/start";
+import {
+  afterRemove,
+  afterRemoveSuperseded,
+  attention,
+  begun,
+  broken,
+  endsOnSave,
+  isRepairKey,
+  keyOffers,
+  newestOnly,
+  repairKey,
+  rerunsAfterRepoint,
+  restoreIfOwned,
+  staleRepair,
+} from "./model/upkeep";
 import { actorsOf, unknownOf } from "./model/teach";
 import { markOf, shownTrace, type Selection, type Trace } from "./model/selection";
 import { comparable, marksUnknown } from "./model/since";
-import type { BoxKind, CatalogRow, Diagnostics, Draft, Hit, Opened, StartFrom, UnknownCall, Updated, UpdateSettings, View } from "./types";
+import type {
+  BoxKind,
+  CatalogRow,
+  Diagnostics,
+  Health,
+  Draft,
+  Hit,
+  Opened,
+  Repoint,
+  Shown,
+  StartFrom,
+  Toggle,
+  UnknownCall,
+  Updated,
+  UpdateSettings,
+  View,
+} from "./types";
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase" | "repair";
 
 /**
  * What a redraw after a saved file let go: whether a try or a preview, and the boxes open and the
@@ -62,6 +94,14 @@ interface Leftover {
 
 /** A use case's box in the system view opens that use case. */
 const CASE_PREFIX = "case:";
+
+/** Trying a suggestion, or a repair by its key (design: Teaching Flowmap): one canvas preview at a time. */
+const TRY_API = {
+  trySuggestion: (id: string, open: readonly string[], toggle: Toggle | null): Promise<Shown> => {
+    return isRepairKey(id) ? backend.tryRepair(id, open, toggle) : backend.trySuggestion(id, open, toggle);
+  },
+  stopTrying: backend.stopTrying,
+};
 
 /** Where the update checks and installs go. */
 const UPDATE_API: UpdateApi = { check: backend.checkUpdate, install: backend.installUpdate };
@@ -159,7 +199,7 @@ function Workspace(): React.JSX.Element {
     (v: View, o: readonly string[], isCurrent: () => boolean) => show(v, o, undefined, false, isCurrent),
     [show],
   );
-  const trying = useTrying(backend, { view, open, sel, select: setSel, show: showTried, clear: clearCanvas });
+  const trying = useTrying(TRY_API, { view, open, sel, select: setSel, show: showTried, clear: clearCanvas });
   const dropTry = trying.drop;
   const tryBack = trying.back;
   // A tried suggestion is not the saved use case: nothing compares it, and its boxes get no marks.
@@ -361,6 +401,7 @@ function Workspace(): React.JSX.Element {
         return;
       }
       if (u.problem) {
+        // The use case's function may have moved: the source change that led here has already asked for a check.
         setStatus({ text: `Not updated: ${u.problem}`, tone: "error" });
         return;
       }
@@ -820,38 +861,143 @@ function Workspace(): React.JSX.Element {
     },
     [useCase, say, redrawIfSystem],
   );
-  const removeCase = useCallback(async (): Promise<string | null> => {
-    // Another project opened meanwhile changes nothing here, not even while a try gives way.
-    // Another use case picked keeps the canvas.
-    const [n, p0] = [runs.current, opens.current];
-    try {
-      // A try on screen goes first: Back would otherwise draw the use case removed. Superseded
-      // (a newer try or a switch took the canvas meanwhile): nothing is removed.
-      if (!(await trying.back())) return null;
-      // A preview's diagram still being put back (the Teach panel closed for this one) lands before the removal.
-      await teach.back().catch(() => undefined);
-      if (opens.current !== p0) return null;
-      const before = project?.cases ?? [];
-      const p = await backend.removeUseCase(useCase);
-      if (opens.current !== p0) return null;
-      setProject(p);
-      redrawIfSystem();
-      setPanel("inspector");
-      say("Removed from .flowmap/use-cases.toml");
-      if (runs.current !== n) return null;
-      const next = afterRemoving(before, p.cases, useCase);
-      if (next === null) {
-        // A box toggle or redraw still on its way must not draw the removed use case back.
-        shown.current = { ...shown.current, useCase: "" };
-        claim(drawing);
-        setUseCase("");
-        setView(null);
-      } else void runCase(next);
-      return null;
-    } catch (e) {
-      return String(e);
+  const removeCase = useCallback(
+    async (id: string): Promise<string | null> => {
+      // Another project opened meanwhile changes nothing here, not even while a try gives way: `id`
+      // is this one's. Another use case picked keeps the canvas.
+      const [n, p0] = [runs.current, opens.current];
+      try {
+        // A try on screen goes first (a repair may be of the use case removed): Back would otherwise
+        // draw it. Superseded (a newer try or a switch took the canvas meanwhile): nothing is removed.
+        if (!(await trying.back())) return null;
+        // A preview's diagram still being put back (the Teach panel closed for this one) lands before the removal.
+        await teach.back().catch(() => undefined);
+        if (opens.current !== p0) return null;
+        const before = project?.cases ?? [];
+        const p = await backend.removeUseCase(id);
+        if (opens.current !== p0) return null;
+        setProject(p);
+        // Switched to the system view meanwhile: it may have been made from the cases before this edit.
+        // Not with one use case left: the picker no longer offers the system view, and that one is shown instead.
+        const redrawn = shown.current.useCase === SYSTEM_CASE && p.cases.length > 1;
+        if (redrawn) void redrawSystem();
+        setPanel("inspector");
+        say("Removed from .flowmap/use-cases.toml");
+        // A newer run took the canvas meanwhile: it stays, unless it is a system view the picker no longer offers.
+        const next =
+          runs.current === n
+            ? afterRemove(before, p.cases, useCase, inSystem)
+            : afterRemoveSuperseded(p.cases, shown.current.useCase === SYSTEM_CASE);
+        if (next === null) return null;
+        if (next.kind === "system") {
+          if (!redrawn) void redrawSystem();
+        } else if (next.kind === "run") void runCase(next.id);
+        else if (next.kind === "none") {
+          // A box toggle or redraw still on its way must not draw the removed use case back.
+          shown.current = { ...shown.current, useCase: "" };
+          claim(drawing);
+          setUseCase("");
+          setView(null);
+        }
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [project, useCase, inSystem, runCase, redrawSystem, say, trying.back, teach.back],
+  );
+
+  // Upkeep (design: Teaching Flowmap): every use case is checked when the project is read and after
+  // each save, a lookup in Rust; broken ones are marked and repaired with a preview.
+  const [health, setHealth] = useState<readonly Health[]>([]);
+  // Only the newest check's answer is taken: an older one may end after another project opened.
+  const checks = useRef(newestOnly<readonly Health[]>());
+  // Read when a check ends, not when `recheck` was made.
+  const tryingNow = useRef(trying);
+  tryingNow.current = trying;
+  const recheck = useCallback((): void => {
+    checks.current.ask(
+      () => backend.checkUseCases(),
+      (found) => {
+        setHealth(found);
+        // Rust lets go of a repair the check no longer offers: its preview goes too.
+        if (staleRepair(tryingNow.current.tried, found)) void tryingNow.current.back().catch(() => undefined);
+      },
+      () => {
+        setHealth([]);
+      },
+    );
+  }, []);
+  useEffect(() => {
+    if (project && project.cases.length > 0) recheck();
+    else {
+      checks.current.drop();
+      setHealth([]);
     }
-  }, [project, useCase, runCase, say, trying.back, teach.back, redrawIfSystem]);
+  }, [project, recheck]);
+  const recheckSoon = useRef(recheck);
+  recheckSoon.current = recheck;
+  // The repair being started, until its try is shown or given up.
+  const repairStarting = useRef<string | null>(null);
+  // A saved source can move any use case's code, whatever is on screen (the System view
+  // re-analyzes nothing): the check runs again, and a repair preview ends, as its code may be stale.
+  useEffect(() => {
+    const off = backend.onSources(() => {
+      if (endsOnSave(tryingNow.current.tried, repairStarting.current)) void tryingNow.current.back().catch(() => undefined);
+      recheckSoon.current();
+    });
+    return (): void => {
+      void off.then((f) => {
+        f();
+      });
+    };
+  }, []);
+  const [pointing, setPointing] = useState<string | null>(null);
+  // A pick begun in another project is not this one's to point.
+  useEffect(() => {
+    setPointing(null);
+  }, [projectKey]);
+  const titleOf = useCallback((id: string): string => project?.cases.find((c) => c.id === id)?.title ?? id, [project]);
+  const repoint = useCallback(
+    async (id: string, to: Repoint): Promise<string | null> => {
+      // Another project opened meanwhile changes nothing here; another use case picked keeps the canvas.
+      const mine = begun({ runs, projects: opens });
+      try {
+        const p = await backend.repointUseCase(id, to);
+        if (!mine.project()) return null;
+        // The diagram from before a repair's preview comes back first: a key site of another use
+        // case runs nothing, and the preview must not stay on screen. The re-point is saved by
+        // now, so a diagram that fails to come back does not undo what the project shows. Back runs only while
+        // this re-point owns the canvas: another use case run meanwhile may have started its own preview.
+        const owned = await restoreIfOwned(mine, trying.back);
+        if (!mine.project()) return null;
+        setPointing(null);
+        setProject(p);
+        say(to.kind === "key" ? `${titleOf(id)} now starts by its key` : `Re-pointed ${titleOf(id)}`);
+        if (!owned) return null;
+        if (rerunsAfterRepoint(to, id, useCase)) {
+          setPanel("inspector");
+          void runCase(id);
+        }
+        return null;
+      } catch (e) {
+        return String(e);
+      }
+    },
+    [trying.back, say, titleOf, useCase, runCase],
+  );
+  const healthBar = useMemo(() => {
+    const label = attention(health);
+    return label === null
+      ? null
+      : {
+          broken: new Set(broken(health).map((h) => h.id)),
+          label,
+          onOpen: (): void => {
+            openPanel("repair");
+          },
+        };
+  }, [health, openPanel]);
   const shownCase = project?.cases.find((c) => c.id === useCase);
 
   // Teaching a call, from Diagnostics or the catalog: a try gives way first, since a preview analyzes
@@ -896,6 +1042,7 @@ function Workspace(): React.JSX.Element {
         onUseCase={() => {
           openPanel("usecase");
         }}
+        health={healthBar}
         updates={updateItems}
       />
       <main>
@@ -1002,7 +1149,66 @@ function Workspace(): React.JSX.Element {
                 }}
               />
             ) : panel === "usecase" && shownCase ? (
-              <UseCasePanel key={shownCase.id} summary={shownCase} onRename={renameCase} onRemove={removeCase} onClose={backToInspector} />
+              <UseCasePanel
+                key={shownCase.id}
+                summary={shownCase}
+                onRename={renameCase}
+                onRemove={() => removeCase(shownCase.id)}
+                onClose={backToInspector}
+              />
+            ) : panel === "repair" ? (
+              <RepairPanel
+                broken={broken(health)}
+                offers={keyOffers(health)}
+                titleOf={titleOf}
+                tried={trying.tried !== null && isRepairKey(trying.tried) ? trying.tried : null}
+                busy={busy || redrawing || redrawingSystem}
+                onTry={async (id, to) => {
+                  // As a suggestion's try: the analysis would take the canvas from under the preview.
+                  if (busy || redrawing || redrawingSystem) return "Wait for the analysis to finish.";
+                  const key = repairKey(id, to);
+                  repairStarting.current = key;
+                  try {
+                    const e = await trying.start(key);
+                    if (!e) say("Preview, not saved");
+                    return e;
+                  } finally {
+                    if (repairStarting.current === key) repairStarting.current = null;
+                  }
+                }}
+                onBack={() => {
+                  void trying.back();
+                  say("");
+                }}
+                onRepoint={repoint}
+                onRemove={removeCase}
+                onPick={(id) => {
+                  // The diagram from before a preview comes back first, so search and "Point … here" show;
+                  // not once another project opened, another use case ran or another preview started meanwhile.
+                  const mine = begun({ runs, projects: opens });
+                  void restoreIfOwned(mine, trying.back).then((owned) => {
+                    if (!owned) return;
+                    setPointing(id);
+                    setPanel("inspector");
+                    say(`Find the function with search, then choose Point ${titleOf(id)} here`);
+                  });
+                }}
+                onDecline={async (id) => {
+                  // Another project opened meanwhile has its own use cases, maybe of the same id.
+                  const mine = begun({ runs, projects: opens });
+                  try {
+                    await backend.declineKeySite(id);
+                    if (!mine.project()) return null;
+                    setHealth((all) => all.map((h) => (h.id === id ? { ...h, key_site: null } : h)));
+                    // A check begun before the choice was saved may still offer it: a newer one supersedes it.
+                    recheck();
+                    return null;
+                  } catch (e) {
+                    return String(e);
+                  }
+                }}
+                onClose={backToInspector}
+              />
             ) : panel === "teach" && teach.teaching ? (
               <TeachPanel
                 key={`${teach.teaching.site} ${teach.teaching.callee} ${teach.editing ? "edit" : "teach"}`}
@@ -1045,6 +1251,18 @@ function Workspace(): React.JSX.Element {
                 boxOf={boxOf}
                 onSelect={setSel}
                 onStart={canStartHere ? (id): void => void startHere({ kind: "box", id }) : undefined}
+                pointing={
+                  pointing !== null && canStartHere
+                    ? {
+                        title: titleOf(pointing),
+                        point: (id): void => {
+                          void repoint(pointing, { kind: "box", id }).then((e) => {
+                            if (e !== null) setStatus({ text: e, tone: "error" });
+                          });
+                        },
+                      }
+                    : undefined
+                }
               />
             ) : (
               <aside />

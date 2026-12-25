@@ -1,11 +1,14 @@
 import { noop } from '@acme/ui'
 
-// A handler read from a prop is the caller's, which the walk does not run: not offered.
-export function Row({ actions, onPick }: { actions: { remove: () => void }; onPick: () => void }) {
+// `onActivate` is a prop: the function is made by whoever renders Row, so Row's click is not
+// a use case of its own (the caller's is, through its callback prop, Rule 7).
+export function Row({ onActivate, actions }: { onActivate: () => void; actions: { open: () => void } }) {
+  const handlers = { remove: () => actions.open() }
   return (
     <div>
-      <button onClick={actions.remove}>Remove</button>
-      <a onClick={onPick}>Pick</a>
+      <button onClick={onActivate}>Go</button>
+      <button onClick={actions.open}>Open</button>
+      <button onClick={handlers.remove}>Remove</button>
     </div>
   )
 }

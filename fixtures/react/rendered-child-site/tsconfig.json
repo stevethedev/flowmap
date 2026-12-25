@@ -1,0 +1,1 @@
+{ "extends": "../../_stubs/tsconfig.base.json", "files": ["../../_stubs/react.d.ts", "../../_stubs/browser-fs-access.d.ts"], "include": ["src"] }

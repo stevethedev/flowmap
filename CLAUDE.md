@@ -25,11 +25,15 @@ zoomable **data flow diagram** (DFD). It is not a dependency graph and not a seq
 ## Layout
 
 ```
-crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk), view.rs (views)
-crates/flowmap-cli    `flowmap` command: analyze (--open <box>, --format mermaid|markdown|json prints a view), check-trace, fmt-trace
+crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk), view.rs (views);
+                      catalog.rs, suggest.rs, unknown.rs, check.rs (teaching Flowmap: entries, use cases, upkeep)
+crates/flowmap-cli    `flowmap` command: analyze (--open <box>, --format mermaid|markdown|json prints a view), suggest, unknown,
+                      system, commits, compare, check-trace, fmt-trace
 crates/flowmap-app    Tauri shell; ui/ is the webview (React Flow, ELK in a worker). Not a default member:
-                      it embeds ui/dist, so build the UI first
-fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace
+                      it embeds ui/dist, so build the UI first. project.rs writes `.flowmap/`; teach.rs, find.rs, start.rs
+                      and upkeep.rs back the teaching panels
+fixtures/             one folder per spec fixture: src/, tsconfig.json, entry.json, expected*.trace; folders without
+                      entry.json (system, suggest, compare, unknown, start, upkeep) are read by their own tests in tests/
 fixtures/PENDING      fixtures expected to fail; delete a line when its fixture passes
 sidecar/              dev-only npm package: pins TypeScript 7.1 (fixture typecheck, and the native tsc for Tier 2 tests)
 scripts/              check-fixtures.mjs, stage-tsc.mjs, make-icons.mjs; release scripts (sync-version, tag-release, release-draft,
@@ -37,7 +41,9 @@ scripts/              check-fixtures.mjs, stage-tsc.mjs, make-icons.mjs; release
 package.json          root: release tooling only (changesets); the version every crate and the app take
 ```
 
-Planned: SQLite cache, incremental analysis.
+Planned, if a corpus needs it: parsing only the files a use case reaches (memory on vscode, `tests/scale.rs`) and
+re-parsing only changed files (oxc re-parses all of them on each save, about 70 ms on excalidraw). Built: incremental
+Tier 2 (the kept compiler) and SQLite for saved views (`views.sqlite`). Not planned: a per-file fact cache (see Cold start).
 
 ## Commands
 
@@ -259,7 +265,9 @@ npm run changeset                                # a changelog note for a change
    catalog entry covers where it gives up on them (Rule 1.6), not as gaps: `Model::unknown_calls()` (site, box, candidate
    keys narrowest first: `OpenAI.responses.create`, `OpenAI.responses.*`, `OpenAI.*.*`), `unknown::group` across use
    cases (sites, use cases, calls each key matches), CLI `flowmap unknown <src> --entry …`. `[[ignore]]` catalog entries
-   dismiss a call. Globals, workspace modules and methods of the code's own values are not listed. `import * as x` is now
+   dismiss a call. Globals, workspace modules and methods of the code's own values are not listed, except a method a
+   workspace interface declares that nothing runs, named by package and type (`@acme/crm` `Providers.hubspot.createDeal`,
+   `Workspace::declares_method`; Rule 1.20, tests/unknown.rs on actors/crm-delivery). `import * as x` is now
    recorded as an import (`name = "*"`, as `require` was). Fixture fixtures/unknown/project (`use-case.json`),
    tests/unknown.rs. The app watches `.flowmap/` and reads the project again when a `*.toml` there changes
    (`project::is_config`, `Project::same_settings`): only a real change replaces the settings, sends `flowmap://project`
@@ -309,6 +317,21 @@ npm run changeset                                # a changelog note for a change
    remove_use_case}`, toml_edit, comments kept). Webview: `model/start.ts`, `StartPanel`, `UseCasePanel` (the toolbar's ⋯
    beside the picker, a native select), Start in the Inspector for a function box and in Diagnostics per handed function.
    `Suggestion::to_toml` now writes `event`. Fixture start/project, tests/start.rs.
+   Upkeep (design: Teaching Flowmap, PR 7 of 7; Rule 6.17): `flowmap_core::check` (a lookup, not a walk: `Health` with
+   `problem`, `candidates` from names in the code, `key_site` for a line site a key would keep). App `upkeep.rs`
+   (`Repoint`: a candidate by place, a box on screen of the same folder, or the key site; `declined` settings key, so a
+   key site is offered once), commands `check_use_cases` (each folder once, kept in `App.health`), `try_repair` (a
+   `repair:<case>:<nth>` try, as a suggestion's), `repoint_use_case` (`project::repoint_use_case`), `decline_key_site`.
+   Webview: `model/upkeep.ts`, `RepairPanel`, the toolbar's "N use cases need attention" and marks in the picker,
+   "Point … here" in the Inspector; checked when the project is read and after each update. Fixture upkeep/project.
+   Schedules (Rule 6.18): a `[[sink]]` may name its options argument (`repeat_arg`); an add whose options have `repeat`
+   (inline, or in an object a function returns) is a Scheduler use case, site `file:<queue>:schedule`, kept by `finish` from
+   the shared setup (`Scheduled`, `keep_schedules`). Built in: bullmq `Queue.add`. `suggest::Schedules` finds them without a
+   walk (also check.rs's keys). A `new` value is made for its first argument's name (`made_by`, read by `queue_key`); a sink
+   on a workspace interface's method covers the classes that implement it (`Workspace::implemented`, `receiver_sink`), and
+   `add` there is a sink, not a mutation. Subpath exports (`@acme/queue/memory`) resolve (`subpath_entries`). Fixture
+   actors/schedules, tests/system.rs, tests/suggest.rs. change-outreach with `repeat_arg = 2`: 21 schedules, 47 of 50
+   consumed queues linked (was 33).
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.
@@ -387,7 +410,7 @@ npm run changeset                                # a changelog note for a change
      The toolbar's controls are quiet (no border or fill at rest): the mark, the project's name as a menu (Open folder,
      Find use cases), the use case, search, Diagram/Outline as a segmented track, Compare (a chip with × once a commit
      is chosen), a hairline, then Diagnostics (its gap count in red), Export, More (updates) and the panel toggle. At
-     1100 px the project, Compare and Export show only their icons. At 900 px (`useNarrow`; below it the actions and a
+     1100 px the project, Compare and Export show only their icons. At 960 px (`useNarrow`; below it the actions and a
      use case no longer fit beside search: `bars.test.ts`) search becomes a button that opens the field over the
      toolbar (`/`, ⌘K; `isSearchKey`), the modes one toggle, and Export moves into More. The side panel stays
      docked (floating it hid the zoom controls and minimap, and the camera centred boxes behind it). The window's

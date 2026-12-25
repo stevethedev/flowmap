@@ -197,6 +197,163 @@ fn a_catalog_callback_that_gives_nothing_back_is_covered() {
     assert!(rows.is_empty(), "{rows:?}");
 }
 
+/// A call through a workspace interface that nothing in the code implements runs nothing:
+/// it is listed as unknown, named by package and type as the catalog names it, until an
+/// entry covers it (design: Teaching Flowmap).
+#[test]
+fn calls_through_a_workspace_interface_with_no_implementation_are_listed() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/crm-delivery");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let plain = analyze_model(&dir.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+    let rows: Vec<String> = plain
+        .unknown_calls()
+        .iter()
+        .map(|u| {
+            let keys: Vec<String> = u.keys.iter().map(|k| format!("{} {}", k.module, k.function)).collect();
+            format!("{} | {} | {} | {}", u.site, u.box_id, u.callee, keys.join(", "))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        ["packages/crm/src/index.ts:16 | packages/crm/src/index.ts#CreateDealCommand.invoke | providers.hubspot.createDeal | \
+             @acme/crm Providers.hubspot.createDeal, @acme/crm Providers.hubspot.*, @acme/crm Providers.*.*"],
+        "{rows:#?}"
+    );
+    // The project's entry covers it, so it is no longer unknown.
+    let mut opts = Options::new(Tier::One, Level::Function);
+    opts.catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let taught = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
+    assert!(taught.unknown_calls().is_empty(), "{:?}", taught.unknown_calls());
+}
+
+/// A method a workspace package's interface declares and nothing runs is listed, named by the
+/// package, though the package exports only subpaths (Rule 1.20).
+#[test]
+fn a_seam_of_a_package_with_only_subpath_exports_is_listed() {
+    let root = PathBuf::from("/project/src");
+    let package = r#"{ "name": "@acme/q", "exports": { "./types": { "types": "./dist/types.d.ts" } } }"#;
+    let types = "export interface QueueProvider {\n  createQueue(name: string): void\n}\n";
+    let main = "import type { QueueProvider } from '@acme/q/types'\n\
+                export async function main(provider: QueueProvider) {\n  provider.createQueue('mail')\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/types.ts", types), ("main.ts", main)];
+    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
+    let rows: Vec<String> = model
+        .unknown_calls()
+        .iter()
+        .map(|u| format!("{} | {}", u.site, u.keys.first().map(|k| format!("{} {}", k.module, k.function)).unwrap_or_default()))
+        .collect();
+    assert_eq!(rows, ["main.ts:3 | @acme/q QueueProvider.createQueue"], "{rows:#?}");
+}
+
+/// A seam's type imported under another name is named by its export, as the package declares
+/// it, so the call is still listed (Rule 1.20).
+#[test]
+fn a_seam_typed_by_an_aliased_import_is_listed_by_its_exported_name() {
+    let root = PathBuf::from("/project/src");
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let types = "export interface QueueProvider {\n  createQueue(name: string): void\n}\n";
+    let main = "import type { QueueProvider as Provider } from '@acme/q'\n\
+                export async function main(provider: Provider) {\n  provider.createQueue('mail')\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", types), ("main.ts", main)];
+    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
+    let rows: Vec<String> = model
+        .unknown_calls()
+        .iter()
+        .map(|u| format!("{} | {}", u.site, u.keys.first().map(|k| format!("{} {}", k.module, k.function)).unwrap_or_default()))
+        .collect();
+    assert_eq!(rows, ["main.ts:3 | @acme/q QueueProvider.createQueue"], "{rows:#?}");
+}
+
+/// A method a seam's interface inherits (`QueueProvider extends BaseProvider`) is declared by it
+/// too: the call is listed by the interface it is called on, and interfaces that extend each
+/// other end the lookup (Rule 1.20).
+#[test]
+fn a_seam_method_an_interface_inherits_is_listed() {
+    let root = PathBuf::from("/project/src");
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let types = "export interface BaseProvider {\n  createQueue(name: string): void\n}\n\
+                 export interface QueueProvider extends BaseProvider {\n  close(): void\n}\n\
+                 export interface A extends B {}\nexport interface B extends A {}\n";
+    let main = "import type { QueueProvider, A } from '@acme/q'\n\
+                export async function main(provider: QueueProvider, a: A) {\n  provider.createQueue('mail')\n  a.missing()\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", types), ("main.ts", main)];
+    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
+    let rows: Vec<String> = model
+        .unknown_calls()
+        .iter()
+        .map(|u| format!("{} | {}", u.site, u.keys.first().map(|k| format!("{} {}", k.module, k.function)).unwrap_or_default()))
+        .collect();
+    assert_eq!(rows, ["main.ts:3 | @acme/q QueueProvider.createQueue"], "{rows:#?}");
+}
+
+/// A seam's interface exported under another name (`export type { Provider as QueueProvider }`,
+/// re-exported so from `./types`, or imported from there and exported so) is found where it is
+/// declared, and the call is listed by the public name, the catalog's (Rule 1.20).
+#[test]
+fn a_seam_exported_under_another_name_is_listed_by_its_public_name() {
+    let root = PathBuf::from("/project/src");
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let provider = "interface Provider {\n  createQueue(name: string): void\n}\n";
+    let main = "import type { QueueProvider } from '@acme/q'\n\
+                export async function main(provider: QueueProvider) {\n  provider.createQueue('mail')\n}\n";
+    let local = format!("{provider}export type {{ Provider as QueueProvider }}\n");
+    let types = format!("export {provider}");
+    let layouts: [Vec<(&str, &str)>; 3] = [
+        vec![("packages/q/package.json", package), ("packages/q/src/index.ts", &local), ("main.ts", main)],
+        vec![
+            ("packages/q/package.json", package),
+            ("packages/q/src/types.ts", &types),
+            ("packages/q/src/index.ts", "export type { Provider as QueueProvider } from './types'\n"),
+            ("main.ts", main),
+        ],
+        vec![
+            ("packages/q/package.json", package),
+            ("packages/q/src/types.ts", &types),
+            ("packages/q/src/index.ts", "import type { Provider } from './types'\nexport type { Provider as QueueProvider }\n"),
+            ("main.ts", main),
+        ],
+    ];
+    for files in layouts {
+        let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+        let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
+        let rows: Vec<String> = model
+            .unknown_calls()
+            .iter()
+            .map(|u| format!("{} | {}", u.site, u.keys.first().map(|k| format!("{} {}", k.module, k.function)).unwrap_or_default()))
+            .collect();
+        assert_eq!(rows, ["main.ts:3 | @acme/q QueueProvider.createQueue"], "{files:?}");
+    }
+}
+
+/// A parameter typed by a seam's interface hides an import of its name: the call is the
+/// interface's, and listed (Rule 1.20).
+#[test]
+fn a_seam_on_a_parameter_hiding_an_import_is_listed() {
+    let root = PathBuf::from("/project/src");
+    let package = r#"{ "name": "@acme/q", "main": "dist/index.js" }"#;
+    let types = "export interface QueueProvider {\n  createQueue(name: string): void\n}\n";
+    let other = "export const provider = {}\n";
+    let main = "import type { QueueProvider } from '@acme/q'\nimport { provider } from './other'\n\
+                export async function main(provider: QueueProvider) {\n  provider.createQueue('mail')\n}\n";
+    let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", types), ("other.ts", other), ("main.ts", main)];
+    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
+    let rows: Vec<String> = model
+        .unknown_calls()
+        .iter()
+        .map(|u| format!("{} | {}", u.site, u.keys.first().map(|k| format!("{} {}", k.module, k.function)).unwrap_or_default()))
+        .collect();
+    assert_eq!(rows, ["main.ts:4 | @acme/q QueueProvider.createQueue"], "{rows:#?}");
+}
+
 #[test]
 fn a_call_is_known_only_by_the_first_entry_point_it_matches() {
     // The built-in `*.query` (handler 0) comes before the project's `client.query` (handler 1),
