@@ -266,6 +266,7 @@ mod tests {
             name: "src".into(),
             catalog: Catalog::builtin(),
             names: flowmap_core::flow::Names::default(),
+            like: None,
         }
     }
 
@@ -493,6 +494,7 @@ mod tests {
             keys: flowmap_core::unknown::widen("openai", function),
             callee: String::new(),
             args: Vec::new(),
+            starts: Vec::new(),
         };
         let case = |id: &str, source: &str, unknown| Facts { id: id.into(), source: source.into(), unknown, hits: Vec::new() };
         let cases = vec![

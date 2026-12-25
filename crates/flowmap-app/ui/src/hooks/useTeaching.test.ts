@@ -11,6 +11,7 @@ const call: UnknownCall = {
   keys: [{ module: "openai", function: "OpenAI.responses.create" }],
   callee: "client.responses.create",
   args: ["req"],
+  starts: [],
 };
 const before = view({ boxes: [box("f")] });
 const after = view({ boxes: [box("f"), box("actor:OpenAI", { kind: "actor", label: "OpenAI" })] });
@@ -39,6 +40,7 @@ const edited: UnknownCall = {
   keys: [{ module: "clsx", function: "default" }],
   callee: "clsx default",
   args: [],
+  starts: [],
 };
 
 function api(over: Partial<TeachApi> = {}): TeachApi {
@@ -123,6 +125,38 @@ describe("useTeaching", () => {
     });
     expect(show).toHaveBeenLastCalledWith(before, ["f"], current);
     expect(hook.result.current.previewing).toBe(false);
+  });
+
+  it("says it is restoring while Back's redraw is on its way: the preview's boxes are still on screen", async () => {
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    // The second Back's guard says no (a run overtook it): its restore still ends.
+    for (const current of [undefined, (): boolean => false]) {
+      await act(async () => {
+        await hook.result.current.preview("[[ignore]]");
+      });
+      expect(hook.result.current.restoring).toBe(false);
+      let redrawn = (): void => {};
+      show.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          redrawn = resolve;
+        }),
+      );
+      let back: Promise<void> = Promise.resolve();
+      act(() => {
+        back = hook.result.current.back(current);
+      });
+      expect(hook.result.current.previewing).toBe(false);
+      expect(hook.result.current.restoring).toBe(true);
+      await act(async () => {
+        redrawn();
+        await back;
+      });
+      expect(hook.result.current.restoring).toBe(false);
+    }
   });
 
   it("drop then Back in the same tick draws nothing: another project's diagram does not come back", async () => {
@@ -533,6 +567,47 @@ describe("useTeaching", () => {
     });
     expect(hook.result.current.previewing).toBe(false);
     expect(hook.result.current.teaching).toBeNull();
+  });
+
+  it("makes a Back after the panel went away wait for the diagram that is being put back", async () => {
+    // Removing the use case waits on Back: a restoration landing after the removal would draw the removed one.
+    const a = api();
+    const { show, hook } = setup(a);
+    act(() => {
+      hook.result.current.start(call);
+    });
+    await act(async () => {
+      await hook.result.current.preview("[[ignore]]");
+    });
+    let redrawn = (): void => {};
+    const pending = new Promise<void>((resolve) => {
+      redrawn = resolve;
+    });
+    show.mockReturnValue(pending);
+    await act(async () => {
+      hook.rerender({ v: after, scope: "case-a", visible: false });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(show).toHaveBeenCalledWith(before, ["f"], undefined);
+    });
+    let done = false;
+    let waited: Promise<void> = Promise.resolve();
+    act(() => {
+      waited = hook.result.current.back().then(() => {
+        done = true;
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(done).toBe(false);
+    await act(async () => {
+      redrawn();
+      await waited;
+    });
+    expect(done).toBe(true);
+    expect(show).toHaveBeenCalledTimes(2);
   });
 
   it("replaces the call taught with the one read again after an update, keeping the session", async () => {

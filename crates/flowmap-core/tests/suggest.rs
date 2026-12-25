@@ -44,15 +44,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         .iter()
         .map(|s| {
             let e = &s.entry;
-            format!(
-                "{} | {} | {} | {} | {} | {}",
-                s.id,
-                s.title,
-                e.entry,
-                e.actor,
-                e.event.as_deref().unwrap_or("-"),
-                e.site.as_deref().unwrap_or("-")
-            )
+            let (event, site) = (e.event.as_deref().unwrap_or("-"), e.site.as_deref().unwrap_or("-"));
+            format!("{} | {} | {} | {} | {event} | {site}", s.id, s.title, e.entry, e.actor)
         })
         .collect();
     assert_eq!(
@@ -330,6 +323,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         let m = analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
         traces.insert(s.id.clone(), m.trace_at(Level::Function).to_string());
     }
+    // Added, a DOM event keeps its event: without it the User would not be clicking.
+    let click = found.iter().find(|s| s.id == "toolbar-export-drawing-click").unwrap();
+    assert!(click.to_toml(".").unwrap().contains("\nevent = \"Click\"\n"), "{}", click.to_toml(".").unwrap());
     // The handler is the argument the entry point names (`handler = 2`), not the first function handed.
     let after = &traces["register-after-digest"];
     assert!(after.contains("jobs/after.ts#digest") && !after.contains("jobs/after.ts#before"), "{after}");

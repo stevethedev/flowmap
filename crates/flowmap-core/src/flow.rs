@@ -7,14 +7,16 @@
 //! components, hooks and callback props (Rule 7). Event handlers met on the way become their
 //! own use cases. Then writes the trace.
 
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryOperator,
     BindingPattern, CallExpression, ChainElement, Expression, ForStatementLeft, JSXAttribute, JSXAttributeItem, JSXAttributeName,
-    JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span, Statement,
+    JSXAttributeValue, JSXChild, JSXElement, JSXElementName, LogicalOperator, ObjectPropertyKind, PropertyKey, Span, Statement, SwitchCase,
     TSSignature, TSType, TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, UnaryOperator, VariableDeclaration,
 };
+use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use std::path::Path;
 
 use crate::arena::Arena;
@@ -307,6 +309,8 @@ struct Closure<'a> {
     file: usize,
     box_id: String,
     env: HashMap<String, Val>,
+    /// The run of its maker's box it was made in (`Frame::inv`).
+    inv: u64,
 }
 
 /// Something callable, ready to enter.
@@ -317,6 +321,8 @@ struct Target<'a> {
     env: HashMap<String, Val>,
     /// A function expression: entered from its own box, it runs inline.
     closure: bool,
+    /// For a closure, the run of its maker's box it was made in (`Frame::inv`).
+    inv: u64,
 }
 
 /// A call being evaluated, for naming the handlers made in it (Rule 6.15).
@@ -326,6 +332,9 @@ struct CallAt {
     key: Option<String>,
     /// The argument a call entry point names as its handler, when it names one.
     handler: Option<Span>,
+    /// That handler is a local's value (`registerAfter("x", () => …, job)`), not a function written there: walked as
+    /// an entry, a parameter may hold none, and the call's other arguments then run.
+    by_value: bool,
     span: Span,
     file: usize,
 }
@@ -344,6 +353,8 @@ struct Handler {
 struct Frame {
     file: usize,
     box_id: String,
+    /// Which run of a box's own body this is (`Run::live`): a closure's frame keeps its maker's.
+    inv: u64,
     /// Class of a method's box, for `this` (Rule 3.1).
     class: Option<String>,
     locals: HashMap<String, Val>,
@@ -371,6 +382,7 @@ impl Frame {
         Self {
             file,
             box_id,
+            inv: 0,
             class,
             locals: HashMap::new(),
             ret: Vec::new(),
@@ -510,6 +522,14 @@ struct Run<'w, 'a> {
     gaps: BTreeSet<(String, String)>,
     /// Calls out of the workspace no catalog entry covers, by site and exact key (design: Teaching Flowmap).
     unknown: BTreeMap<(String, crate::unknown::Key), crate::unknown::UnknownCall>,
+    /// Each call key (`file:KEY`) and the function the walk would find by it: the first one a
+    /// call with that key is handed, as the site walk does (Rule 6.16). `None`: one made
+    /// elsewhere, or named, so no start is offered by the key.
+    start_keys: HashMap<String, Option<(usize, u32)>>,
+    /// Where each function a line site can find starts (file and offset), and in what order the
+    /// walk first made it: a line site finds the first one made on its line (Rule 6.16). Not
+    /// another argument of a call entry point than its handler (Rule 6.15).
+    made: BTreeMap<(usize, u32), usize>,
     /// The catalog entries applied, and where (design: Teaching Flowmap).
     hits: BTreeSet<HitAt>,
     data: Arena<Datum>,
@@ -542,6 +562,50 @@ struct Run<'w, 'a> {
     call_at: Option<(usize, u32)>,
     /// The entry names a function by its line, not a DOM event: any function made there.
     site_handler: bool,
+    /// The box of the event or site handler running: a function made in it now runs only inside
+    /// that handler, and an entry holds one site, so it offers no start (Rule 6.16).
+    deferred: Option<String>,
+    /// Functions made while their box ran as a handler (`deferred`), or while the run of their
+    /// box's own body they were made in had ended (`live`), by index into `closures`: they offer no start.
+    deferred_closures: HashSet<usize>,
+    /// The runs of boxes' own bodies going on now (the entry's, and functions entered that are not
+    /// closures), each by its own number (`Frame::inv`). A closure that runs after the run that made
+    /// it returned is not live, even while a later run of its maker is, and a function made in it is
+    /// never made when the maker is walked as an entry (Rule 6.16).
+    live: HashSet<u64>,
+    /// The number the last run of a box's own body took (`live`).
+    last_inv: u64,
+    /// While a closure an earlier run made is called in a later one, the runs that did not make it
+    /// (after the first, up to the second): walked as an entry, such a run was handed it and does not
+    /// know it, so a function made in one of them during the call offers no start (Rule 6.16).
+    supplied: Vec<(u64, u64)>,
+    /// Boxes, other than the entry, where constants pruned a branch (`prune`) or a `switch`'s
+    /// cases, and the boxes that called them there: walked as an entry they may run another branch,
+    /// so a key there may find another function (Rule 6.16).
+    decided: HashSet<String>,
+    /// Boxes above a box a recursion cut-off reached again (Rule 1.12): walked as an entry, the
+    /// cut falls elsewhere in the cycle and the boxes run in another order, so a key there may find
+    /// another function (Rule 6.16).
+    cycled: HashSet<String>,
+    /// Boxes above the entry when a call met the depth or inline cut-off (`MAX_DEPTH`, `MAX_INLINE`):
+    /// walked as an entry, a deeper call runs and may hand a function with a key there first (Rule 6.16).
+    depth_cut: HashSet<String>,
+    /// Per file, the names of the functions its DOM event and entry-point props hand
+    /// (`onClick={save}`), read from the whole file once it is needed (`jsx_handler_named`).
+    jsx_handlers: HashMap<usize, HashSet<String>>,
+    /// Per file, where its DOM event and entry-point props start whose handler a line site finds by the line
+    /// without its being made there (`onClick={save as Handler}`), read with `jsx_handlers`.
+    jsx_lines: HashMap<usize, Vec<u32>>,
+    /// Per file, where every function and arrow in its text starts, sorted, read once it is
+    /// needed (`line_has_other_fn`).
+    fn_starts: HashMap<usize, Vec<u32>>,
+    /// How many times `decided` was extended: a walk that moved it decided its callers, and a
+    /// reuse of it decides the callers it has then (`Summary::decides`).
+    decisions: usize,
+    /// Where the functions those decisions skipped start (file, start), once each however often
+    /// the walk passes: walked as an entry, one may be the first on a line that the function this
+    /// walk made there shares (Rule 6.16).
+    pruned: BTreeSet<(usize, u32)>,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
     /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
@@ -644,6 +708,18 @@ fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
     }
 }
 
+/// The name a value, or a member of one, is read from, in the shapes `peek_fn` reads (`job`, `jobs.run`).
+fn member_root<'x>(e: &'x Expression<'x>) -> Option<&'x str> {
+    match e.without_parentheses() {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `b`, `a` remapped, holds the same data and functions: remapping makes a function
 /// again only when what it closes over moved.
 fn same_val(a: &Val, b: &Val) -> bool {
@@ -662,6 +738,71 @@ fn first_handed_fn(listed: &[usize], written: &[Argument<'_>], vals: &[Val]) -> 
         .iter()
         .copied()
         .find(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
+}
+
+/// A branch constants may skip (`if`, `switch` case, conditional), and where the functions the
+/// walk could make in it start (Rule 6.16).
+trait Branch {
+    fn visit(&self, v: &mut FnStarts);
+    fn fn_starts(&self) -> Vec<u32> {
+        let mut v = FnStarts(Vec::new());
+        self.visit(&mut v);
+        v.0
+    }
+}
+
+impl Branch for Statement<'_> {
+    fn visit(&self, v: &mut FnStarts) {
+        v.visit_statement(self);
+    }
+}
+
+impl Branch for Expression<'_> {
+    fn visit(&self, v: &mut FnStarts) {
+        v.visit_expression(self);
+    }
+}
+
+impl Branch for SwitchCase<'_> {
+    fn visit(&self, v: &mut FnStarts) {
+        v.visit_switch_case(self);
+    }
+}
+
+/// Where the functions and arrows inside a visited node start, nested ones too.
+struct FnStarts(Vec<u32>);
+
+impl<'a> Visit<'a> for FnStarts {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        match kind {
+            AstKind::Function(f) => self.0.push(f.span.start),
+            AstKind::ArrowFunctionExpression(a) => self.0.push(a.span.start),
+            _ => {}
+        }
+    }
+}
+
+/// A file's props and the handler names they hand (`onClick={save}`), and the props whose handler a line site
+/// finds by its line, not a name, without its being made there (`onClick={save as Handler}`), with where each starts.
+#[derive(Default)]
+struct JsxHandlers {
+    named: Vec<(String, String)>,
+    by_line: Vec<(String, u32)>,
+}
+
+impl<'a> Visit<'a> for JsxHandlers {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        let AstKind::JSXAttribute(a) = kind else { return };
+        let JSXAttributeName::Identifier(n) = &a.name else { return };
+        if let Some(h) = handler_name(a) {
+            self.named.push((n.name.to_string(), h.to_owned()));
+        } else if let Some(JSXAttributeValue::ExpressionContainer(x)) = &a.value
+            && let Some(e) = x.expression.as_expression()
+            && !matches!(e.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+        {
+            self.by_line.push((n.name.to_string(), a.span.start));
+        }
+    }
 }
 
 /// After an undecided branch: a local holds what either side left in it.
@@ -770,6 +911,8 @@ fn setup<'w, 'a>(
         called: BTreeSet::new(),
         gaps: BTreeSet::new(),
         unknown: BTreeMap::new(),
+        start_keys: HashMap::new(),
+        made: BTreeMap::new(),
         hits: BTreeSet::new(),
         data: Arena::new(),
         intern: HashMap::new(),
@@ -791,6 +934,19 @@ fn setup<'w, 'a>(
         sites: Vec::new(),
         call_at: None,
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
+        deferred: None,
+        deferred_closures: HashSet::new(),
+        live: HashSet::new(),
+        last_inv: 0,
+        supplied: Vec::new(),
+        decided: HashSet::new(),
+        cycled: HashSet::new(),
+        depth_cut: HashSet::new(),
+        jsx_handlers: HashMap::new(),
+        jsx_lines: HashMap::new(),
+        fn_starts: HashMap::new(),
+        decisions: 0,
+        pruned: BTreeSet::new(),
         entry_actor: entry.actor.clone(),
         entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
@@ -872,7 +1028,8 @@ fn setup<'w, 'a>(
         }
     }
     frame.inset.extend(&given);
-    r.exec_body(&mut frame, def);
+    // Live only while its own body runs: the handlers `finish` runs come after (Rule 6.16).
+    r.walk_body(&mut frame, def, false);
     // A site the render never reaches (the code moved, or the name is wrong) is an error,
     // not an empty diagram.
     if let Some(site) = r.site.as_ref().filter(|_| r.handlers.is_empty()) {
@@ -1715,6 +1872,20 @@ impl<'a> Run<'_, 'a> {
 
     // ----- statements -----
 
+    /// `exec_body` for a function entered; one that is not a closure is a run of its own, live
+    /// while it runs. A closure runs in its maker's run (`Frame::inv`, set by the caller).
+    fn walk_body(&mut self, frame: &mut Frame, def: FnDef<'a>, closure: bool) {
+        if closure {
+            self.exec_body(frame, def);
+            return;
+        }
+        self.last_inv += 1;
+        frame.inv = self.last_inv;
+        self.live.insert(frame.inv);
+        self.exec_body(frame, def);
+        self.live.remove(&frame.inv);
+    }
+
     fn exec_body(&mut self, frame: &mut Frame, def: FnDef<'a>) {
         match def {
             FnDef::Func(f) => {
@@ -1796,7 +1967,7 @@ impl<'a> Run<'_, 'a> {
                 }
             }
             // A branch that constants rule out is pruned (Rule 8.2).
-            Statement::IfStatement(i) => match self.decide(frame, &i.test) {
+            Statement::IfStatement(i) => match self.prune(frame, &i.test, &i.consequent, i.alternate.as_ref()) {
                 Some(true) => self.exec(frame, &i.consequent),
                 Some(false) => {
                     if let Some(alt) = &i.alternate {
@@ -1840,6 +2011,8 @@ impl<'a> Run<'_, 'a> {
                     };
                     running |= matches;
                     if !running {
+                        // Constants skipped the case (Rule 8.2).
+                        self.mark_decided(frame, case);
                         continue;
                     }
                     let pushed = value.is_none() && case.test.is_some();
@@ -2019,6 +2192,55 @@ impl<'a> Run<'_, 'a> {
         v
     }
 
+    /// `decide`, for a branch it prunes: a box other than the entry that pruned one is kept
+    /// (`decided`), since walked as an entry its parameters are unknown and both branches run.
+    /// `yes` and `no` are the branches, so the one pruned is kept too (`pruned`).
+    fn prune<B: Branch>(&mut self, frame: &Frame, test: &Expression<'_>, yes: &B, no: Option<&B>) -> Option<bool> {
+        let d = self.decide(frame, test);
+        match (d, no) {
+            (Some(true), Some(no)) => self.mark_decided(frame, no),
+            // No branch skipped, but the test may have been cut short (`flag || helper()`): walked as an entry it runs.
+            (Some(true), None) => {
+                self.decide_callers(&frame.box_id);
+            }
+            (Some(false), _) => self.mark_decided(frame, yes),
+            (None, _) => {}
+        }
+        d
+    }
+
+    /// Notes that constants skipped `skipped` in `frame`'s box, unless that box is the entry,
+    /// which runs alike when walked on its own. The boxes on the stack above it, the entry's
+    /// own aside, are decided too: walked as an entry, the constant they passed down is unknown
+    /// (Rule 6.16). Where the skipped branch's functions start is kept in `pruned`: only a line
+    /// one starts on can find it first.
+    fn mark_decided<B: Branch>(&mut self, frame: &Frame, skipped: &B) {
+        if self.decide_callers(&frame.box_id) {
+            self.pruned.extend(skipped.fn_starts().into_iter().map(|start| (frame.file, start)));
+        }
+    }
+
+    /// Marks `at` and the boxes on the stack above it, the entry aside, decided; false when `at`
+    /// is the entry. A reused walk that decided (`Summary::decides`) decides the callers it has
+    /// now (Rule 6.16).
+    fn decide_callers(&mut self, at: &str) -> bool {
+        let Some((entry, above)) = self.stack.split_first() else { return false };
+        if entry == at {
+            return false;
+        }
+        self.decided.extend(above.iter().filter(|b| *b != entry).cloned());
+        self.decided.insert(at.to_owned());
+        self.decisions = self.decisions.wrapping_add(1);
+        true
+    }
+
+    /// A recursion cut-off at `b`, the box at `at` on the stack (Rule 1.12). The boxes above it
+    /// are `cycled`; a reused walk that met one (`Summary::needs`) cuts the callers it has now.
+    fn cut(&mut self, at: usize, b: &str) {
+        self.cuts.push((at, b.to_owned()));
+        self.cycled.extend(self.stack.iter().skip(at.saturating_add(1)).cloned());
+    }
+
     /// Whether constants decide `test`: `===`, `!==`, `==`, `!=`, `!`, literal booleans.
     fn decide(&mut self, frame: &Frame, test: &Expression<'_>) -> Option<bool> {
         match test {
@@ -2062,8 +2284,15 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn closure(&mut self, frame: &Frame, def: FnDef<'a>) -> Val {
-        self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone() });
+        self.closures.push(Closure { def, file: frame.file, box_id: frame.box_id.clone(), env: frame.locals.clone(), inv: frame.inv });
         let c = self.closures.len() - 1;
+        if self.deferred.as_deref() == Some(frame.box_id.as_str())
+            || !self.live.contains(&frame.inv)
+            || self.supplied.iter().any(|&(after, to)| frame.inv > after && frame.inv <= to)
+        {
+            self.deferred_closures.insert(c);
+        }
+        let at = (frame.file, def.span_start());
         // An entry whose site is a function made on that line, with no event: the function
         // is the use case, handed to something outside (`f.route({ handler })`) that calls it
         // (Rule 6.10).
@@ -2072,16 +2301,34 @@ impl<'a> Run<'_, 'a> {
         // A call entry point names only the argument it says is the handler, by key or by line, so
         // `registerAfter("x", () => before(), () => job())` names the second function.
         let start = def.span_start();
+        // Keys are read with their file (`call_here`), so a call in another file names nothing here.
+        // Only a function made inside the call takes its key: one a factory makes in its own body
+        // (`makeHandler("digest", {})`) is not what a later `process("digest", …)` hands.
         let by_key = self
             .call_keys
             .last()
-            .filter(|c| c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
-            .and_then(|c| c.key.as_ref())
-            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+            .filter(|c| c.file == frame.file && (c.span.start..c.span.end).contains(&start) && c.handler.is_none_or(|h| h.start == start))
+            .and_then(|c| c.key.clone());
         // Never one inside another argument of a registration around it, however deep
-        // (`wrap(() => before())`), by line or by key (`wrap("x", …)` in `registerAfter("x", …)`).
+        // (`wrap(() => before())`), by line or by key (`wrap("x", …)` in `registerAfter("x", …)`):
+        // one the handler makes is its own.
+        let outside = self.outside_other_args(frame.file, start);
+        if let Some(k) = &by_key
+            && outside
+            && !self.start_keys.contains_key(k)
+        {
+            self.start_keys.insert(k.clone(), Some(at));
+        }
+        // What a line site can find, in the order the walk makes it (`first_on_line`).
+        if outside {
+            let order = self.made.len();
+            self.made.entry(at).or_insert(order);
+        } else if self.by_value_other_arg(frame.file, start) && self.decide_callers(&frame.box_id) {
+            // Walked as an entry, the handler may be unknown and this one run: it may be first on its line (Rule 6.16).
+            self.pruned.insert(at);
+        }
         if self.site_handler
-            && self.outside_other_args(frame.file, start)
+            && outside
             && let Some(s) =
                 self.site_match(&self.line_of(frame.file, start)).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
             && self.handler_sites.insert(s.clone())
@@ -2107,6 +2354,17 @@ impl<'a> Run<'_, 'a> {
             }
         }
         true
+    }
+
+    /// Whether `start` is in another argument than the handler of the nearest call entry point around it, one whose
+    /// handler is a local's value (`CallAt::by_value`).
+    fn by_value_other_arg(&self, file: usize, start: u32) -> bool {
+        self.call_keys
+            .iter()
+            .rev()
+            .filter(|c| c.file == file && (c.span.start..c.span.end).contains(&start))
+            .find(|c| c.handler.is_some())
+            .is_some_and(|c| c.by_value && c.handler.is_some_and(|h| !(h.start..h.end).contains(&start)))
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per kind of expression; the rules for each sit side by side")]
@@ -2302,7 +2560,7 @@ impl<'a> Run<'_, 'a> {
                 Val::one(self.fresh(frame, b.span.start, deps))
             }
             Expression::ConditionalExpression(c) => {
-                match self.decide(frame, &c.test) {
+                match self.prune(frame, &c.test, &c.consequent, Some(&c.alternate)) {
                     Some(true) => return self.eval(frame, &c.consequent),
                     Some(false) => return self.eval(frame, &c.alternate),
                     None => {}
@@ -2420,7 +2678,7 @@ impl<'a> Run<'_, 'a> {
         if callback.is_none() && fluent.is_none() {
             let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
             // A template hands no function: never an entry point's registration (Rule 6.15).
-            self.note_unknown(frame, &t.tag, name, &given, None, t.span.start);
+            self.note_unknown(frame, &t.tag, name, &given, t.span.start, None);
         }
         // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
         let deps = args.iter().flat_map(Val::data).collect();
@@ -2617,7 +2875,7 @@ impl<'a> Run<'_, 'a> {
                             let closure = match &v {
                                 Val::Closure(c) => Some(*c),
                                 _ => self.target(v.clone()).map(|t| {
-                                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
+                                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env, inv: t.inv });
                                     self.closures.len() - 1
                                 }),
                             };
@@ -3026,10 +3284,10 @@ impl<'a> Run<'_, 'a> {
     /// dismisses it. Globals, workspace modules and methods of the code's own values are not
     /// listed (design: Teaching Flowmap).
     /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
-    /// `handed` are a call's arguments and the values they gave when the call ran, read for the
-    /// function an entry point registers (none for a tagged template). `named` is the callee's
-    /// `catalog_name`, read before the arguments run, as the receiver is
-    /// (`client.request((client = other))` is the first client's call).
+    /// `named` is the callee's `catalog_name`, read before the arguments run, as the receiver is
+    /// (`client.request((client = other))` is the first client's call). `call` is the call and the
+    /// values its arguments gave when it ran, for the functions a use case could start from and the
+    /// one an entry point registers; a tagged template has none.
     /// Returns the index of the argument an entry point registers, which the caller does not run (Rule 6.15).
     fn note_unknown(
         &mut self,
@@ -3037,8 +3295,8 @@ impl<'a> Run<'_, 'a> {
         callee: &Expression<'_>,
         named: Option<(String, String)>,
         args: &[Span],
-        handed: Option<(&[Argument<'_>], &[Val])>,
         start: u32,
+        call: Option<(&CallExpression<'_>, &[Val])>,
     ) -> Option<usize> {
         let (module, function) = named?;
         let outside = !module.is_empty()
@@ -3062,8 +3320,8 @@ impl<'a> Run<'_, 'a> {
         // The first entry that matches, as discovery takes it (`suggest::entry_point_of`).
         // The function it registers runs later, not in this call: the caller does not run it here.
         if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
-            && let Some((written, vals)) = handed
-            && let Some(registered) = first_handed_fn(handler.indexes(), written, vals)
+            && let Some((c, vals)) = call
+            && let Some(registered) = first_handed_fn(handler.indexes(), &c.arguments, vals)
         {
             return Some(registered);
         }
@@ -3075,14 +3333,206 @@ impl<'a> Run<'_, 'a> {
         let text = |span: Span| crate::unknown::one_line(file.source(span));
         let args = args.iter().map(|a| text(*a)).collect();
         let callee = text(callee.span());
-        self.unknown.entry((site.clone(), exact)).or_insert_with(|| crate::unknown::UnknownCall {
-            site,
-            box_id: frame.box_id.clone(),
-            keys,
-            callee,
-            args,
-        });
+        let starts = call.map_or_else(Vec::new, |(c, handed)| self.starts(frame, c, handed));
+        // Reached again, the call may be handed a function where it had none: one start per
+        // argument, the first function found keeps it. Another call on the line to the same
+        // callee is written otherwise: the row shows the first, so the other's starts stay out.
+        let u = match self.unknown.entry((site.clone(), exact)) {
+            btree_map::Entry::Vacant(e) => {
+                e.insert(crate::unknown::UnknownCall { site, box_id: frame.box_id.clone(), keys, callee, args, starts: Vec::new() })
+            }
+            btree_map::Entry::Occupied(e) if e.get().callee == callee && e.get().args == args => e.into_mut(),
+            btree_map::Entry::Occupied(_) => return None,
+        };
+        for s in starts {
+            if !u.starts.iter().any(|t| t.arg == s.arg) {
+                u.starts.push(s);
+            }
+        }
+        u.starts.sort_by_key(|s| s.arg);
         None
+    }
+
+    /// How a use case would start from each function `c` is handed (design: Teaching Flowmap):
+    /// a workspace function is its own entry; any other is the box that made it, at the site
+    /// the walk would find it by (Rule 6.10): the call's key when the call is handed that one
+    /// function and makes it, else the function's line. A site finds the first function the
+    /// walk meets there, in any call, known or not: a key finds the first function its call is
+    /// handed (`start_keys`), a line the first function made on it (`made`). A line or key is
+    /// offered only to the function that owns it (Rule 6.16). An object argument holding one
+    /// function (`route({ url, handler })`), written in the call or kept in a variable first, is
+    /// that function at that argument; one holding more offers none.
+    fn starts(&mut self, frame: &Frame, c: &CallExpression<'_>, handed: &[Val]) -> Vec<crate::unknown::Start> {
+        self.read_jsx_handlers(frame.file);
+        let is_fn = |v: &&Val| matches!(v, Val::Func(..) | Val::Closure(_));
+        let handed: Vec<Option<Val>> = handed
+            .iter()
+            .map(|v| match v {
+                Val::Group(items, ..) => match items.iter().map(|(_, v)| v).filter(is_fn).collect::<Vec<_>>()[..] {
+                    [f] => Some(f),
+                    _ => None,
+                },
+                // An object kept in a variable first: its functions are the datum's `fn_fields`.
+                Val::Data(ds) => match (ds.len(), ds.first().and_then(|d| self.fn_fields.get(d)).map(Vec::as_slice)) {
+                    (1, Some([(_, f)])) => Some(f).filter(is_fn),
+                    _ => None,
+                },
+                v => Some(v).filter(is_fn),
+            })
+            .map(Option::<&Val>::cloned)
+            .zip(&c.arguments)
+            // A spread of an array written with one function (`...[job => save(job)]`) hands that function, which the
+            // array's datum does not carry: the closure made there, the latest.
+            .map(|(v, a)| v.or_else(|| self.spread_fn(frame.file, a)))
+            .collect();
+        let Some(first) = handed.iter().position(Option::is_some) else {
+            return Vec::new();
+        };
+        let alone = handed.iter().flatten().count() == 1;
+        let place = |i: usize| {
+            let cl = self.closures.at(i);
+            (cl.file, cl.def.span_start())
+        };
+        let keyed = self.call_key(frame, c).map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel)).filter(|k| {
+            alone
+                && matches!(handed.get(first), Some(Some(Val::Closure(i)))
+                    if self.start_keys.get(k) == Some(&Some(place(*i)))
+                        && !self.decided.contains(&self.closures.at(*i).box_id)
+                        && !self.cycled.contains(&self.closures.at(*i).box_id)
+                        && !self.depth_cut.contains(&self.closures.at(*i).box_id)
+                        && !self.jsx_handler_named(frame.file, k))
+        });
+        for v in handed.iter().flatten() {
+            if let Val::Closure(i) = v {
+                self.read_jsx_handlers(self.closures.at(*i).file);
+            }
+        }
+        let mut out = Vec::new();
+        for (arg, v) in handed.iter().enumerate() {
+            match v {
+                Some(Val::Func(file, name)) => out.push(crate::unknown::Start { arg, entry: self.ws.box_id(*file, name), site: None }),
+                Some(Val::Closure(i)) if self.deferred_closures.contains(i) => {}
+                Some(Val::Closure(i)) => {
+                    let cl = self.closures.at(*i);
+                    let (at, cl_end) = ((cl.file, cl.def.span_start()), cl.def.span_end());
+                    // A decided box runs another branch as an entry, which may call a function written on
+                    // this line: any other function on it may come first (Rule 6.16).
+                    let cut = self.cycled.contains(&cl.box_id) || self.depth_cut.contains(&cl.box_id) || self.decided.contains(&cl.box_id);
+                    let site = if arg == first && keyed.is_some() {
+                        keyed.clone()
+                    } else {
+                        // Another function the line may find first: one a pruned branch makes, a prop's handler, or one a cut skipped.
+                        let shared =
+                            self.shares_pruned_line(*i) || self.jsx_claims_line(at.0, at.1) || (cut && self.line_has_other_fn(at, cl_end));
+                        (self.first_on_line(at) && !shared).then(|| self.line_of(at.0, at.1))
+                    };
+                    if let Some(site) = site {
+                        out.push(crate::unknown::Start { arg, entry: self.closures.at(*i).box_id.clone(), site: Some(site) });
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The function a spread argument's written array holds, when it holds one and nothing else could be one
+    /// (`...[job => save(job)]`): the latest closure the walk made there.
+    fn spread_fn(&self, file: usize, a: &Argument<'_>) -> Option<Val> {
+        let Argument::SpreadElement(s) = a else { return None };
+        let Expression::ArrayExpression(arr) = s.argument.without_parentheses() else { return None };
+        let [ArrayExpressionElement::ArrowFunctionExpression(_) | ArrayExpressionElement::FunctionExpression(_)] = arr.elements.as_slice()
+        else {
+            return None;
+        };
+        let start = arr.elements.first().map(GetSpan::span)?.start;
+        let i = self.closures.iter().rposition(|cl| cl.file == file && cl.def.span_start() == start)?;
+        Some(Val::Closure(i))
+    }
+
+    /// Whether a DOM event or entry-point prop anywhere in `file` hands a function by the name a
+    /// key site (`app.tsx:save`) gives: a site walk would collect that handler too, so the key is
+    /// not one function's (Rule 6.16). Read from the text (`read_jsx_handlers`, which `starts`
+    /// runs first), so the walk's order does not matter.
+    fn jsx_handler_named(&self, file: usize, key: &str) -> bool {
+        let rel = self.ws.files.at(file).rel.as_str();
+        key.strip_prefix(rel)
+            .and_then(|k| k.strip_prefix(':'))
+            .is_some_and(|name| self.jsx_handlers.get(&file).is_some_and(|names| names.contains(name)))
+    }
+
+    /// Reads `file`'s entry-prop handler names (`jsx_handlers`), once a run: the catalog is fixed.
+    fn read_jsx_handlers(&mut self, file: usize) {
+        if self.jsx_handlers.contains_key(&file) {
+            return;
+        }
+        let mut v = JsxHandlers::default();
+        v.visit_program(self.ws.files.at(file).program);
+        let names = v.named.into_iter().filter(|(prop, _)| self.is_entry_prop(prop)).map(|(_, h)| h).collect();
+        let lines = v.by_line.into_iter().filter(|(prop, _)| self.is_entry_prop(prop)).map(|(_, at)| at).collect();
+        self.jsx_handlers.insert(file, names);
+        self.jsx_lines.insert(file, lines);
+    }
+
+    /// Whether a prop on the line of byte `start` of `file` hands a handler a line site finds by that line
+    /// (`jsx_lines`): a site walk would collect it too, so the line is not one function's (Rule 6.16).
+    fn jsx_claims_line(&self, file: usize, start: u32) -> bool {
+        self.line_bounds(file, start)
+            .is_some_and(|(from, to)| self.jsx_lines.get(&file).is_some_and(|at| at.iter().any(|a| (from..to).contains(a))))
+    }
+
+    /// Whether the function made at `at` is the first the walk made on its line, so the line
+    /// finds it (Rule 6.16).
+    fn first_on_line(&self, at: (usize, u32)) -> bool {
+        let (file, start) = at;
+        let Some((from, to)) = self.line_bounds(file, start) else {
+            return false;
+        };
+        self.made.range((file, from)..(file, to)).min_by_key(|(_, order)| **order).map(|(made, _)| *made) == Some(at)
+    }
+
+    /// Whether a function other than the one made at `at` (ending at byte `end`) starts on its line
+    /// in the text: walked as an entry, a box above a recursion or depth cut runs what the cut
+    /// skipped, and a decided box another branch, so a function there may be the first made on the
+    /// line (Rule 6.16). Functions inside it do not count: they are made only once it runs.
+    fn line_has_other_fn(&mut self, at: (usize, u32), end: usize) -> bool {
+        let (file, start) = at;
+        let Some((from, to)) = self.line_bounds(file, start) else {
+            return true;
+        };
+        let starts = self.fn_starts.entry(file).or_insert_with(|| {
+            let mut v = FnStarts(Vec::new());
+            v.visit_program(self.ws.files.at(file).program);
+            v.0.sort_unstable();
+            v.0
+        });
+        let first = starts.partition_point(|s| *s < from);
+        starts
+            .get(first..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|s| **s < to)
+            .any(|s| *s < start || usize::try_from(*s).is_ok_and(|s| s >= end))
+    }
+
+    /// Whether closure `i`'s box was decided and a function a branch it skipped starts on the
+    /// closure's line: walked as an entry, that branch runs and its function may be the first there
+    /// (Rule 6.16).
+    fn shares_pruned_line(&self, i: usize) -> bool {
+        let cl = self.closures.at(i);
+        self.decided.contains(&cl.box_id)
+            && self
+                .line_bounds(cl.file, cl.def.span_start())
+                .is_some_and(|(from, to)| self.pruned.range((cl.file, from)..(cl.file, to)).next().is_some())
+    }
+
+    /// The start and end of the line holding byte `start` of `file`.
+    fn line_bounds(&self, file: usize, start: u32) -> Option<(u32, u32)> {
+        let text = self.ws.files.at(file).text;
+        let (before, after) = text.split_at_checked(start as usize)?;
+        let from = before.rfind('\n').map_or(0, |i| i + 1);
+        let to = after.find('\n').map_or(text.len(), |i| before.len() + i);
+        Some((u32::try_from(from).ok()?, u32::try_from(to).ok()?))
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -3246,6 +3696,20 @@ impl<'a> Run<'_, 'a> {
                 self.field_class(cf, &class, &field)
             }
             _ => None,
+        }
+    }
+
+    /// Whether the object `e` names came from outside the box: a local whose data the box did not make, or a
+    /// member of one (`w`, `w.jobs` for a parameter `w`). `this` and its fields have the class's own. Walked as an entry,
+    /// the box may know neither its class nor its functions (`fn_fields`).
+    fn received_class(&self, frame: &Frame, e: &Expression<'_>) -> bool {
+        match e.without_parentheses() {
+            Expression::Identifier(id) => matches!(frame.locals.get(id.name.as_str()), Some(Val::Data(ds))
+                if ds.iter().all(|d| self.data.at(*d).created_in.as_deref() != Some(frame.box_id.as_str()))),
+            Expression::StaticMemberExpression(_) | Expression::PrivateFieldExpression(_) => {
+                member_of(e).is_some_and(|(obj, _)| self.received_class(frame, obj))
+            }
+            _ => false,
         }
     }
 
@@ -3442,6 +3906,11 @@ impl<'a> Run<'_, 'a> {
         let (obj, name) = member_of(&c.callee)?;
         if let Some((cf, class)) = self.class_of(frame, obj) {
             if let Some((f, m)) = self.ws.method(cf, &class, &name) {
+                // A caller's object: walked as an entry, the box may not know its class, and the call is then an unknown
+                // one that runs what it is handed, so a key there may find another function (Rule 6.16).
+                if self.received_class(frame, obj) {
+                    self.decide_callers(&frame.box_id);
+                }
                 let args = self.registering_args(frame, c);
                 if self.ws.files.at(f).getters.contains(&m) {
                     // `c.text(body)`: run the getter for its function, then call that.
@@ -3523,11 +3992,11 @@ impl<'a> Run<'_, 'a> {
         match v {
             Val::Func(file, name) => {
                 let def = *self.ws.files.at(file).fns.get(&name)?;
-                Some(Target { def, file, box_id: self.ws.box_id(file, &name), env: HashMap::new(), closure: false })
+                Some(Target { def, file, box_id: self.ws.box_id(file, &name), env: HashMap::new(), closure: false, inv: 0 })
             }
             Val::Closure(c) => {
                 let cl = self.closures.at(c);
-                Some(Target { def: cl.def, file: cl.file, box_id: cl.box_id.clone(), env: cl.env.clone(), closure: true })
+                Some(Target { def: cl.def, file: cl.file, box_id: cl.box_id.clone(), env: cl.env.clone(), closure: true, inv: cl.inv })
             }
             _ => None,
         }
@@ -3749,6 +4218,22 @@ impl<'a> Run<'_, 'a> {
         text(first).filter(|k| !k.is_empty() && !k.contains(char::is_whitespace))
     }
 
+    /// Whether `c` could hand a function: some argument is not a literal, nor a name or field
+    /// that holds no function. A spread may always hand one (`...middlewares`).
+    fn may_hand_fn(&self, frame: &Frame, c: &CallExpression<'_>) -> bool {
+        c.arguments.iter().any(|a| {
+            a.as_expression().is_none_or(|e| match e.without_parentheses() {
+                Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+                | Expression::TemplateLiteral(_) => false,
+                n @ (Expression::Identifier(_) | Expression::StaticMemberExpression(_)) => self.peek_fn(frame, n).is_some(),
+                _ => true,
+            })
+        })
+    }
+
     fn call(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         // Every exchange made while this call runs was made in it, unless a call inside it
         // says otherwise.
@@ -3759,37 +4244,60 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn call_here(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
-        let key = if self.site_handler { self.call_key(frame, c) } else { None };
+        // A key is claimed by the first function a call with it is handed (`start_keys`), so a
+        // walk with no site reads keys only until they are claimed. Every walk reads them only
+        // for calls that could hand a function, so a site walk finds a key where the walk that
+        // offered it did, not in a call that hands nothing but makes a function deeper.
+        let may_hand = self.may_hand_fn(frame, c);
+        let key = self
+            .call_key(frame, c)
+            .filter(|_| may_hand)
+            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel))
+            .filter(|k| self.site_handler || !self.start_keys.contains_key(k));
         // A call entry point names the argument that is its handler (Rule 6.15): only that one,
         // the first it lists that is a function, whether a site names the call by its key or the
-        // handler by its line. Handed no function there, the call registers nothing (`db.query(sql, cb)`
-        // matches `*.query`), and any function it is handed may be the site's, as for any call.
-        let listed = if self.site_handler { self.entry_point_handler(frame, &c.callee) } else { None };
+        // handler by its line. Read in every walk that could meet a function here, so a start is
+        // offered only by a line that finds it. Handed no function there, the call registers nothing
+        // (`db.query(sql, cb)` matches `*.query`), and any function it is handed may be the site's, as
+        // for any call.
+        let listed = if may_hand { self.entry_point_handler(frame, &c.callee) } else { None };
         let handler_arg = listed.and_then(|all| all.iter().copied().find(|&i| self.hands_fn(frame, &c.arguments, i)));
         let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
         // Pushed first, so a registration's own handler is held to it, not to one around it.
         let handler_span = handler_expr.map(|e| e.without_parentheses().span());
-        self.call_keys.push(CallAt { key: key.clone(), handler: handler_span, span: c.span, file: frame.file });
+        // A local's value, or a member of one (`jobs.run`), which `peek_fn` reads through the object.
+        let by_value = handler_expr.and_then(member_root).is_some_and(|root| frame.locals.contains_key(root));
+        self.call_keys.push(CallAt { key: key.clone(), handler: handler_span, by_value, span: c.span, file: frame.file });
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
         // Not a call inside another argument of a registration around it (`wrap("x", before)`).
         if let Some(k) = &key
             && self.outside_other_args(frame.file, handler_span.map_or(c.span.start, |h| h.start))
-            && let Some(site) = self.site_match(&format!("{}:{k}", self.ws.files.at(frame.file).rel))
-            && !self.handler_sites.contains(&site)
         {
+            let site = self.site_match(k).filter(|s| self.site_handler && !self.handler_sites.contains(s));
+            let unclaimed = !self.start_keys.contains_key(k);
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
-            let handed = match (handler_arg, handler_expr) {
-                (Some(_), e) => e.and_then(|e| self.peek_fn(frame, e)),
-                (None, _) => c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e)),
+            let handed = if site.is_some() || unclaimed {
+                match (handler_arg, handler_expr) {
+                    (Some(_), e) => e.and_then(|e| self.peek_fn(frame, e)),
+                    (None, _) => c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e)),
+                }
+            } else {
+                None
             };
             if let Some(f) = handed
                 && let Some(t) = self.target(f)
             {
-                self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
-                self.handler_sites.insert(site.clone());
-                self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
+                // Made elsewhere: the key finds it, and no start offers it by the key.
+                if unclaimed {
+                    self.start_keys.insert(k.clone(), None);
+                }
+                if let Some(site) = site {
+                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env, inv: t.inv });
+                    self.handler_sites.insert(site.clone());
+                    self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
+                }
             }
         }
         self.note_arg_paths(frame, c.span.start, &c.arguments);
@@ -3848,6 +4356,10 @@ impl<'a> Run<'_, 'a> {
             && let Some(f) = self.fn_field(&ds.clone(), &m.property.name)
             && let Some(t) = self.target(f)
         {
+            // A caller's object, as for a class's method (`member_call`): walked as an entry, the call is an unknown one.
+            if self.received_class(frame, &m.object) {
+                self.decide_callers(&frame.box_id);
+            }
             let args = self.registering_args(frame, c);
             self.call_at = at;
             return self.invoke(frame, t, &args);
@@ -4112,7 +4624,7 @@ impl<'a> Run<'_, 'a> {
         let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
         let args = self.eval_args(frame, &c.arguments);
         let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
-        let noted = self.note_unknown(frame, &c.callee, named, &given, Some((&c.arguments, &args)), c.span.start);
+        let noted = self.note_unknown(frame, &c.callee, named, &given, c.span.start, Some((c, &args)));
         // The function an entry point registers, as discovery reads the call (a `module = "*"`
         // entry on a receiver with no catalog name too), else by the catalog's name for it.
         let registered = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args)).or(noted);
@@ -4188,10 +4700,26 @@ impl<'a> Run<'_, 'a> {
     /// this box runs inline and its effects stay in this box.
     fn invoke(&mut self, frame: &mut Frame, t: Target<'a>, args: &[Val]) -> Val {
         let at = self.call_at.take().unwrap_or((frame.file, u32::MAX));
+        // A closure an earlier run made, called in a later one: handed in, since only the run that
+        // made it and the ones before it know it (Rule 6.16).
+        let supplied = t.closure && t.inv < frame.inv;
+        if supplied {
+            self.supplied.push((t.inv, self.last_inv));
+        }
         self.sites.push(at);
         let out = self.enter(frame, t, args);
         self.sites.pop();
+        if supplied {
+            self.supplied.pop();
+        }
         out
+    }
+
+    /// Marks the boxes above the entry as cut by a depth or inline cut-off (`depth_cut`).
+    fn depth_cut_here(&mut self) {
+        // Most cut-offs repeat a stack already cut: only boxes not yet held are copied.
+        let new: Vec<_> = self.stack.iter().skip(1).filter(|b| !self.depth_cut.contains(*b)).cloned().collect();
+        self.depth_cut.extend(new);
     }
 
     #[expect(clippy::too_many_lines, reason = "entering a function binds, runs and returns in one place, in order")]
@@ -4211,11 +4739,12 @@ impl<'a> Run<'_, 'a> {
         }
         if inline && self.inline_depth >= MAX_INLINE {
             self.limited = true;
+            self.depth_cut_here();
             return Val::Unknown;
         }
         // A box reached again while it runs is not entered again (Rule 1.12).
         if !inline && let Some(at) = self.stack.iter().position(|b| *b == t.box_id) {
-            self.cuts.push((at, t.box_id.clone()));
+            self.cut(at, &t.box_id);
             let shown = self.shown_args(frame, args);
             let conds = frame.conds.clone();
             self.exchange_when(&frame.box_id, &t.box_id, shown, BTreeSet::new(), &conds);
@@ -4226,6 +4755,7 @@ impl<'a> Run<'_, 'a> {
         }
         if !inline && self.stack.len() >= MAX_DEPTH {
             self.limited = true;
+            self.depth_cut_here();
             return Val::Unknown;
         }
         // A call like an earlier one reuses its walk (Rule 5.1).
@@ -4260,6 +4790,7 @@ impl<'a> Run<'_, 'a> {
         let given: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
         let shown = if inline { BTreeSet::new() } else { self.shown_args(frame, args) };
         let mut callee = Frame::new(t.file, t.box_id.clone());
+        callee.inv = t.inv;
         callee.locals = t.env;
         // The parts a summarized call's parameters destructure are reached by its walk too.
         let parts_from = self.read_parts.len();
@@ -4328,6 +4859,9 @@ impl<'a> Run<'_, 'a> {
                 self.read_parts.truncate(parts_from);
             }
             let result = self.replay(s, map, &mut callee);
+            if s.decides {
+                self.decide_callers(&t.box_id);
+            }
             callee.ret = vec![result];
             callee.made_below = s.made_below.clone();
             callee.made_below.insert(s.born);
@@ -4341,7 +4875,7 @@ impl<'a> Run<'_, 'a> {
             callee.inset.extend(&frame.inset);
             callee.conds = frame.conds.clone();
             self.inline_depth += 1;
-            self.exec_body(&mut callee, t.def);
+            self.walk_body(&mut callee, t.def, t.closure);
             self.inline_depth -= 1;
         } else {
             let entry_len = self.stack.len();
@@ -4357,10 +4891,11 @@ impl<'a> Run<'_, 'a> {
             if self.recording > 0 {
                 self.entered.push(summary::box_hash(&t.box_id));
             }
+            let decisions = self.decisions;
             let outer_deepest = std::mem::replace(&mut self.deepest, entry_len);
             let outer_inline = self.deepest_inline.take();
             self.stack.push(t.box_id.clone());
-            self.exec_body(&mut callee, t.def);
+            self.walk_body(&mut callee, t.def, t.closure);
             self.stack.pop();
             let reach = summary::Reach {
                 calls: self.deepest.saturating_sub(entry_len),
@@ -4399,6 +4934,7 @@ impl<'a> Run<'_, 'a> {
                     queues: summary::first_seen(self.read_queues.get(queues..).unwrap_or_default()),
                     reach,
                     made: Box::default(),
+                    decides: self.decisions != decisions,
                 };
                 fresh = Some((key, summary));
             }
@@ -4590,7 +5126,7 @@ impl<'a> Run<'_, 'a> {
         // The walk it reuses needed these boxes running: so does the walk running this call.
         for b in &s.needs {
             if let Some(at) = self.stack.iter().position(|x| x == b) {
-                self.cuts.push((at, b.clone()));
+                self.cut(at, b);
             }
         }
         self.remap_val(map, &s.result, 0)
@@ -4904,15 +5440,20 @@ impl<'a> Run<'_, 'a> {
             }
             Val::Closure(c) if depth < summary::MAX_SHAPE_DEPTH && !map.pairs.is_empty() => {
                 let old = self.closures.at(*c);
-                let (def, file, box_id) = (old.def, old.file, old.box_id.clone());
+                let (def, file, box_id, inv) = (old.def, old.file, old.box_id.clone(), old.inv);
                 let was = old.env.clone();
                 let env: HashMap<String, Val> = was.iter().map(|(k, v)| (k.clone(), self.remap_val(map, v, depth + 1))).collect();
                 // Nothing it closes over moved: it is the same function.
                 if env.iter().all(|(k, v)| was.get(k).is_some_and(|w| same_val(w, v))) {
                     return Val::Closure(*c);
                 }
-                self.closures.push(Closure { def, file, box_id, env });
-                Val::Closure(self.closures.len() - 1)
+                self.closures.push(Closure { def, file, box_id, env, inv });
+                let made = self.closures.len() - 1;
+                // Made again, it still runs only after its maker returned (Rule 6.16).
+                if self.deferred_closures.contains(c) {
+                    self.deferred_closures.insert(made);
+                }
+                Val::Closure(made)
             }
             other => other.clone(),
         }
@@ -4938,13 +5479,16 @@ impl<'a> Run<'_, 'a> {
             if self.site.is_some() { self.entry_actor.clone() } else { self.ws.catalog.jsx_actor(&h.prop).unwrap_or("User").to_owned() };
         self.actors.push(format!("actor {actor} : dom-event {} {}", h.prop, h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
+        frame.inv = t.inv;
         frame.locals = t.env;
         if let Some(p) = t.def.params().items.first() {
             self.bind_pattern(&mut frame, &p.pattern, Val::one(ev), &Ty::default(), Bind::Param);
         }
         frame.inset.insert(ev);
         self.stack = vec![t.box_id.clone()];
+        let was = self.deferred.replace(t.box_id.clone());
         self.exec_body(&mut frame, t.def);
+        self.deferred = was;
         for (d, from) in std::mem::take(&mut frame.updated) {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }
@@ -5005,6 +5549,7 @@ impl<'a> Run<'_, 'a> {
         let actor = self.entry_actor.clone();
         self.actors.push(format!("actor {actor} : handler {}", h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
+        frame.inv = t.inv;
         frame.locals = t.env;
         let mut given = BTreeSet::new();
         let given_types = self.param_types.get(&h.closure).cloned();
@@ -5027,7 +5572,9 @@ impl<'a> Run<'_, 'a> {
         }
         frame.inset.extend(&given);
         self.stack = vec![t.box_id.clone()];
+        let was = self.deferred.replace(t.box_id.clone());
         self.exec_body(&mut frame, t.def);
+        self.deferred = was;
         for (d, from) in std::mem::take(&mut frame.updated) {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }

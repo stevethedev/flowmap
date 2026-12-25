@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claim, claimSystem, peek, sameScreen, savePaused } from "./drawing";
+import { claim, claimSystem, openedScreen, peek, sameScreen, savePaused } from "./drawing";
 
 describe("claim", () => {
   it("keeps only the newest draw current", () => {
@@ -80,6 +80,40 @@ describe("sameScreen", () => {
     const moved = sameScreen(drawing, shown, () => true);
     shown.current = { project: "b", useCase: "one" };
     expect(moved()).toBe(false);
+  });
+});
+
+describe("openedScreen", () => {
+  it("keeps a redraw current across a rename, which replaces the project object of the same open", () => {
+    const drawing = { current: 0 };
+    const opens = { current: 1 };
+    const shown = { current: { project: { name: "p", cases: ["Old"] }, useCase: "one" } };
+    const current = sameScreen(drawing, openedScreen(opens, shown), () => true);
+    shown.current = { ...shown.current, project: { name: "p", cases: ["New"] } };
+    expect(current()).toBe(true);
+  });
+
+  it("lets a box toggle's layout go once the last use case is removed and the canvas taken", () => {
+    const drawing = { current: 0 };
+    const opens = { current: 1 };
+    const shown = { current: { project: {}, useCase: "case" } };
+    const toggle = sameScreen(drawing, openedScreen(opens, shown), () => true);
+    expect(toggle()).toBe(true);
+    shown.current = { ...shown.current, useCase: "" };
+    claim(drawing);
+    expect(toggle()).toBe(false);
+  });
+
+  it("still gives way to another project opened, or another use case", () => {
+    const drawing = { current: 0 };
+    const opens = { current: 1 };
+    const shown = { current: { project: "a", useCase: "one" } };
+    const opened = sameScreen(drawing, openedScreen(opens, shown), () => true);
+    opens.current += 1;
+    expect(opened()).toBe(false);
+    const picked = sameScreen(drawing, openedScreen(opens, shown), () => true);
+    shown.current = { ...shown.current, useCase: "two" };
+    expect(picked()).toBe(false);
   });
 });
 

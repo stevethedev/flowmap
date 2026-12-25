@@ -302,6 +302,13 @@ npm run changeset                                # a changelog note for a change
    `on*` props. At a file's top level only named handlers are found. A call an entry point names is not an unknown call.
    `Teach::EntryPoint` (call form only); the webview's "Registers a function that runs later" effect (`whoLabel`).
    Catalog rows of the file and jsx forms are named by their pattern (`project::key_of`). Fixture suggest/entry-points.
+   Start a use case here (design: Teaching Flowmap, PR 6 of 7; Rule 6.16): `UnknownCall.starts` (core `unknown::Start`:
+   the argument, its entry, a key or line site as the walk finds sites). App `start.rs` (`StartFrom` box or call, `Draft`,
+   `id_for`, `table` beside the use case on screen); commands `draft_use_case`, `start_use_case` (Rust reads the entry from
+   the analysis; the webview sends ids), `rename_use_case`, `remove_use_case` (`project::{rename_use_case,
+   remove_use_case}`, toml_edit, comments kept). Webview: `model/start.ts`, `StartPanel`, `UseCasePanel` (the toolbar's ⋯
+   beside the picker, a native select), Start in the Inspector for a function box and in Diagnostics per handed function.
+   `Suggestion::to_toml` now writes `event`. Fixture start/project, tests/start.rs.
 8. Tauri app shell (`crates/flowmap-app`): **first version done**.
    - Core: `flow::run` returns a `Model`; `Model::trace(fold)` writes the trace for any set of open boxes
      (levels are folds). `view::{Tree, view, path}` turn it into what the webview draws.

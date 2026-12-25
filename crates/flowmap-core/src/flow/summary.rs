@@ -427,6 +427,9 @@ pub(super) struct Summary {
     /// What it made that its result carries, each with how it dispatched once the walk was
     /// done (`Run::made_state`): a call reuses it only while each still does.
     pub(super) made: Box<[(D, u64)]>,
+    /// Whether constants pruned a branch below the call, outside the entry (`Run::decided`): a
+    /// reuse decides the boxes running above it then (Rule 6.16).
+    pub(super) decides: bool,
 }
 
 /// How many calls, and how many inlined functions, deeper than the call a walk checked the

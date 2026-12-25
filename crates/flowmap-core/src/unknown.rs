@@ -30,6 +30,24 @@ pub struct UnknownCall {
     pub callee: String,
     /// Each argument as written, in order; an entry's `payload` is an index into these.
     pub args: Vec<String>,
+    /// The functions it is handed, each as a use case could start from it.
+    pub starts: Vec<Start>,
+}
+
+/// A use case that starts from a function handed to a call.
+///
+/// An entry and, for a function made in the call, the site that names it as the walk finds
+/// sites (Rule 6.10): by the call's key where it has one, since a key does not move when lines
+/// above it change.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Start {
+    /// Which argument, by index into the call's `args`.
+    pub arg: usize,
+    /// `file#function`: the function itself, or for one made in the call, the box making it.
+    pub entry: String,
+    /// `file:KEY` or `file:line`; none for a function of its own.
+    pub site: Option<String>,
 }
 
 /// Longest text kept for a callee or an argument; longer ones end in `…`.

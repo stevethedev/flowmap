@@ -7,6 +7,7 @@ import type {
   Commit,
   Comparison,
   DatumPath,
+  Draft,
   Hit,
   Key,
   Line,
@@ -19,6 +20,8 @@ import type {
   Renamed,
   SavedView,
   Shown,
+  StartFrom,
+  Started,
   SuggestedUseCase,
   Teach,
   Toggle,
@@ -83,6 +86,13 @@ export const backend = {
   suggestUseCases: (): Promise<SuggestedUseCase[]> => invoke<SuggestedUseCase[]>("suggest_use_cases"),
   /** Appends several suggested use cases in one write and reopens the project. */
   addUseCases: (ids: readonly string[]): Promise<Opened> => invoke<Opened>("add_use_cases", { ids }),
+  /** The use case that would start there (design: Teaching Flowmap); `from` names a box or a call, never a path. */
+  draftUseCase: (from: StartFrom): Promise<Draft> => invoke<Draft>("draft_use_case", { from }),
+  /** `expect` is the draft the person saw: Rust adds nothing when the call now drafts another. */
+  startUseCase: (from: StartFrom, expect: Draft, title: string, actor: string): Promise<Started> =>
+    invoke<Started>("start_use_case", { from, expect, title, actor }),
+  renameUseCase: (id: string, title: string): Promise<Opened> => invoke<Opened>("rename_use_case", { id, title }),
+  removeUseCase: (id: string): Promise<Opened> => invoke<Opened>("remove_use_case", { id }),
   /**
    * A suggestion's diagram before it is added, a throwaway Tier 1 run kept while it is tried. With a
    * `toggle`, Rust opens or closes that box in the try's own tree, as `toggle` does for a use case.

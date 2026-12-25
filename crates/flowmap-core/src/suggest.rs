@@ -290,7 +290,8 @@ fn stage(f: &workspace::File<'_>, name: &str, def: &FnDef<'_>) -> Option<Suggest
 }
 
 /// `create-enrichment-review` from `CreateEnrichmentReview`, `SUBMIT_ROUTE` or `/users/:id`.
-fn slug(s: &str) -> String {
+#[must_use]
+pub fn slug(s: &str) -> String {
     let mut out = String::new();
     let mut prev_lower = false;
     for c in s.chars() {

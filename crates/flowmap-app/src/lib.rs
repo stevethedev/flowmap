@@ -8,6 +8,7 @@ mod commands;
 mod editor;
 mod find;
 mod project;
+mod start;
 mod store;
 mod teach;
 mod updates;
@@ -43,6 +44,8 @@ struct App {
     /// Bumped by every analysis; a run whose number is no longer current is dropped
     /// (design: Concurrency).
     generation: AtomicU64,
+    /// Bumped each time the analysis on screen is replaced (`show`): a start drafted from an earlier one is refused.
+    shown: AtomicU64,
     /// Watches the use case's source folder; replaced with each analysis.
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     /// Personal view state; `None` if the app data folder could not be opened.
@@ -80,7 +83,8 @@ struct App {
     /// The generation of the `analyze` opening a use case now, if any. The watcher leaves a
     /// change to it rather than run the use case on screen (`rerun`); it is taken and cleared
     /// under this lock with the generation and the settings epoch, so neither side misses the other.
-    analyzing: Mutex<Option<u64>>,
+    /// The use case it opens goes with it: removing another one leaves it be (`reread`).
+    analyzing: Mutex<Option<(u64, String)>>,
 }
 
 struct Earlier {
@@ -98,6 +102,18 @@ struct Compiler {
 }
 
 impl App {
+    /// Puts `analysis` on screen under a new `shown` number, so a start drafted from the one before is no longer it, and
+    /// with it `case` when another use case is opened. Both under the analysis lock, which a start holds while it reads
+    /// them: it never pairs the new analysis with the old use case, nor its number with the analysis before.
+    fn show(&self, analysis: Analysis, case: Option<String>) {
+        let mut guard = lock(&self.analysis);
+        if let Some(case) = case {
+            *lock(&self.case) = Some(case);
+        }
+        self.shown.fetch_add(1, Ordering::SeqCst);
+        *guard = Some(analysis);
+    }
+
     /// Runs `f` on the store, ignoring failures: view state is a convenience.
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> rusqlite::Result<T>) -> Option<T> {
         lock(&self.store).as_ref().and_then(|s| f(s).ok())
@@ -213,7 +229,7 @@ struct Opening<'a> {
 impl Drop for Opening<'_> {
     fn drop(&mut self) {
         let mut analyzing = lock(&self.state.analyzing);
-        if *analyzing == Some(self.generation) {
+        if analyzing.as_ref().is_some_and(|(g, _)| *g == self.generation) {
             *analyzing = None;
         }
     }
@@ -229,12 +245,18 @@ struct Job {
     name: String,
     catalog: flowmap_core::catalog::Catalog,
     names: flowmap_core::flow::Names,
+    /// The use case as read when the job was made; none for a suggestion.
+    like: Option<project::UseCase>,
 }
 
 struct Analysis {
     model: Model,
     tree: Tree,
     tier: u8,
+    /// The folder analyzed (`Job::src`): a start beside it is written only to the project holding it.
+    src: PathBuf,
+    /// The use case as read for this analysis (`Job::like`): a start beside it takes its folder.
+    like: Option<project::UseCase>,
 }
 
 #[derive(Clone, Serialize, ts_rs::TS)]
@@ -359,6 +381,7 @@ fn job(state: &App, case: &str) -> Res<Job> {
         name,
         catalog: p.catalog.clone(),
         names: p.names.get(case).cloned().unwrap_or_default(),
+        like: Some(c.clone()),
     };
     drop(guard);
     Ok(job)
@@ -404,7 +427,7 @@ fn run_job(
     };
     let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
     let tier = if tier == Tier::Two { 2 } else { 1 };
-    (Ok((Analysis { model, tree, tier }, tier)), compiler)
+    (Ok((Analysis { model, tree, tier, src: job.src, like: job.like }, tier)), compiler)
 }
 
 fn millis(started: std::time::Instant) -> u32 {
@@ -635,7 +658,7 @@ const fn tell(now: Reread, failed_before: bool) -> bool {
 }
 
 /// The use case on screen, unless the settings no longer have it.
-fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> Option<String> {
+pub(crate) fn still_shown(case: Option<String>, has: impl Fn(&str) -> bool) -> Option<String> {
     case.filter(|c| has(c))
 }
 
@@ -833,7 +856,7 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> 
         }
         Ok((analysis, tier)) => {
             let d = analysis.model.diagnostics.clone();
-            *lock(&state.analysis) = Some(analysis);
+            state.show(analysis, None);
             stored = true;
             Updated { tier, millis: millis(started), problem: None, stale: !d.broken.is_empty(), diagnostics: Some(d) }
         }
@@ -855,6 +878,13 @@ struct Shown {
 struct Renamed {
     shown: Shown,
     label: Option<String>,
+}
+
+/// A use case just started (design: Teaching Flowmap): its id, and the project as it reads now.
+#[derive(Serialize, ts_rs::TS)]
+struct Started {
+    id: String,
+    opened: Opened,
 }
 
 /// How many temporary names `write_atomic` tries before it gives up.
@@ -980,6 +1010,10 @@ pub fn run() -> tauri::Result<()> {
             commands::rename,
             commands::suggest_use_cases,
             commands::add_use_cases,
+            commands::draft_use_case,
+            commands::start_use_case,
+            commands::rename_use_case,
+            commands::remove_use_case,
             commands::try_suggestion,
             commands::stop_trying,
             commands::rank_suggestions,
@@ -1036,6 +1070,7 @@ mod bindings {
             flowmap_core::compare::ExchangeChange::decl(&cfg),
             flowmap_core::compare::Comparison::decl(&cfg),
             flowmap_core::unknown::Key::decl(&cfg),
+            flowmap_core::unknown::Start::decl(&cfg),
             flowmap_core::unknown::UnknownCall::decl(&cfg),
             flowmap_core::catalog::Teach::decl(&cfg),
             teach::Preview::decl(&cfg),
@@ -1054,6 +1089,9 @@ mod bindings {
             Analyzed::decl(&cfg),
             Shown::decl(&cfg),
             Renamed::decl(&cfg),
+            start::StartFrom::decl(&cfg),
+            start::Draft::decl(&cfg),
+            Started::decl(&cfg),
             SuggestedUseCase::decl(&cfg),
             find::Rank::decl(&cfg),
             find::Toggle::decl(&cfg),
@@ -1187,7 +1225,7 @@ mod settings_tests {
         std::fs::create_dir_all(&root).unwrap();
         let state = App::default();
         let old = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *lock(&state.analyzing) = Some(old);
+        *lock(&state.analyzing) = Some((old, "a".into()));
         drop(opened(&state, &root));
         // The old folder's open sees a newer generation, and the new folder's watcher runs at once.
         assert!(!keeps_compiler(old, state.generation.load(Ordering::SeqCst)));
@@ -1229,7 +1267,8 @@ mod settings_tests {
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         assert!(lock(&state.system).put(0, flowmap_core::view::view(&model, &tree, &BTreeSet::new())));
         assert!(lock(&state.across).put(0, Arc::new(Across { facts: Vec::new(), complete: true, cases: Vec::new() })));
-        *lock(&state.earlier) = Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1 }, now: None });
+        *lock(&state.earlier) =
+            Some(Earlier { rev: "abcd".into(), case: "c".into(), then: Analysis { model, tree, tier: 1, src, like: None }, now: None });
         forget_derived(&state);
         assert_eq!(lock(&state.system).get().map(drop), Err(1));
         assert_eq!(lock(&state.across).get().map(drop), Err(1));
