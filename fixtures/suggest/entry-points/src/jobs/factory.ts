@@ -665,6 +665,27 @@ class Sweeper {
 }
 void Sweeper
 
+// Inside a class expression its own name is the class, not the import (`own-name-ghost`, `inner-name-ghost`).
+async function sweepOwn(): Promise<void> {
+  await fetch('/sweep-own')
+}
+
+const OwnName = class cron {
+  static schedule(_spec: string, _run: () => Promise<void>): void {}
+  static task = cron.schedule('own-name-ghost', sweepOwn)
+}
+void OwnName
+
+export function startOwnName(): void {
+  const Inner = class cron {
+    static schedule(_spec: string, _run: () => Promise<void>): void {}
+    static task = cron.schedule('inner-name-ghost', async () => {
+      await fetch('/inner-name-ghost')
+    })
+  }
+  void Inner
+}
+
 // A parameter default the walk never evaluates, at the top level or in a function called (`param-ghost`,
 // `nested-default-ghost`), nor a destructuring default that is a function (`default-fn-ghost`).
 async function sweepAll(): Promise<void> {
