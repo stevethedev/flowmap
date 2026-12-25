@@ -25,6 +25,11 @@ describe("ciVerdict", () => {
     assert.equal(verdictOf([]), "waiting");
   });
 
+  it("waits while a failed run will be retried, because a job found no runner", () => {
+    assert.equal(verdictOf([{ ...run("completed", "failure"), retrying: true }]), "waiting");
+    assert.equal(verdictOf([{ ...run("completed", "failure"), retrying: false }]), "failed");
+  });
+
   it("fails when every run on the commit finished without succeeding", () => {
     assert.equal(verdictOf([run("completed", "failure")]), "failed");
     assert.equal(verdictOf([run("completed", "cancelled"), run("completed", "timed_out")]), "failed");
