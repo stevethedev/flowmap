@@ -1019,15 +1019,12 @@ impl<'w, 'a> Schedules<'w, 'a> {
         else {
             return None;
         };
-        let method = called.join(".");
         let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
-        let s = self.sinks.iter().find(|s| {
-            s.class.is_empty()
-                && s.actor
-                && names(s.method, &method)
-                && crate::catalog::module_is(s.module, &module)
-                && s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e))
-        })?;
+        // The first sink of the name decides, as the walk takes it (`Catalog::sink`): one that does not repeat is no schedule.
+        let s = self.ws.catalog.sink(&module, &called.join("."))?;
+        if s.actor.is_none() || !s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e)) {
+            return None;
+        }
         Some(s.target_arg.and_then(|t| arg(t).and_then(|e| self.queue_of(e))).map_or(Imported::Unnamed, Imported::Queue))
     }
 
@@ -4866,6 +4863,20 @@ mod tests {
             let (problem, to) = schedule_runs(&[("main.ts", text)], catalog, "main.ts#main", "main.ts:mail:schedule");
             assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
         }
+    }
+
+    /// The first sink of the call decides, as the walk's `Catalog::sink` takes it: an earlier entry that does not repeat
+    /// makes the add no schedule, whatever a later one says.
+    #[test]
+    fn an_imported_sink_function_takes_the_first_entry_of_its_name() {
+        let entry = |repeat: &str| {
+            format!("[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\n{repeat}")
+        };
+        let catalog = entry("") + &entry("repeat_arg = 2\n");
+        let text = "import { add } from \"@acme/jobs\";\nexport function main() {\n  add(\"mail\", {}, { repeat: { every: 1000 } });\n}\n";
+        assert_eq!(schedules(&[("main.ts", text)], &catalog), Vec::<String>::new(), "{text}");
+        let (_, to) = schedule_runs(&[("main.ts", text)], &catalog, "main.ts#main", "main.ts:mail:schedule");
+        assert!(to.iter().all(|t| t.as_deref() != Some("mail")), "{to:?}");
     }
 
     #[test]
