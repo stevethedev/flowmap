@@ -33,6 +33,12 @@ export function untested(jobs) {
 const MAY_GO_UNRUN = /\(macos-/;
 
 /**
+ * How a run that may pass ended. A run cancelled by hand leaves its queued jobs looking like ones no runner took,
+ * and ci-retry.mjs never retries it: only a run that succeeded, or failed (a job found no runner), can pass.
+ */
+const MAY_PASS = new Set(["success", "failure"]);
+
+/**
  * What a finished run's jobs say, judged by the jobs rather than the run's conclusion: `ok` when every job passed
  * or was skipped, but for macOS jobs no runner took; `unrun`, those jobs' names; `untested`, of TESTS, what no
  * job that ran tested.
@@ -49,13 +55,13 @@ export function judged(jobs) {
 /**
  * What main's runs on the commit say. Each finished run carries `judged`'s `ok`, `unrun` and `untested`, and
  * `retrying`, whether ci-retry.mjs will run it again (a job found no runner).
- * `passed` once one is ok and done having run all of TESTS, with the jobs it went without (the fewest of any such
- * run); while any run is going or will be retried, `waiting`; then `skipped`, with the least any ok run left
- * untested, or `failed` when none is ok.
+ * `passed` once one that succeeded or failed (`MAY_PASS`) is ok and done having run all of TESTS, with the jobs it
+ * went without (the fewest of any such run); while any run is going or will be retried, `waiting`; then `skipped`,
+ * with the least any ok run left untested, or `failed` when none is ok.
  */
 export function ciVerdict(allRuns) {
   const runs = allRuns.filter(isMainRun);
-  const passed = runs.filter((r) => r.status === "completed" && r.ok && !r.retrying);
+  const passed = runs.filter((r) => r.status === "completed" && MAY_PASS.has(r.conclusion) && r.ok && !r.retrying);
   const full = passed.filter((r) => r.untested.length === 0);
   if (full.length > 0) return { verdict: "passed", unrun: full.map((r) => r.unrun).reduce((a, b) => (b.length < a.length ? b : a)) };
   if (runs.length === 0 || runs.some((r) => r.status !== "completed" || r.retrying)) return { verdict: "waiting" };
