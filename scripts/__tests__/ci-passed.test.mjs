@@ -51,6 +51,11 @@ describe("ciVerdict with macOS jobs no runner took", () => {
     assert.deepEqual(ciVerdict([noMac]), { verdict: "passed", unrun: ["Rust (macos-latest)", "App bundle (macos-latest)"] });
   });
 
+  it("never passes a run cancelled by hand, though its queued macOS jobs look like ones no runner took", () => {
+    assert.equal(verdictOf([{ ...noMac, conclusion: "cancelled" }]), "failed");
+    assert.equal(verdictOf([{ ...noMac, conclusion: "timed_out" }]), "failed");
+  });
+
   it("names the fewest jobs any such run went without", () => {
     const later = { ...noMac, unrun: ["App bundle (macos-latest)"] };
     assert.deepEqual(ciVerdict([noMac, later]), { verdict: "passed", unrun: ["App bundle (macos-latest)"] });
