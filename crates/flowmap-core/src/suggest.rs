@@ -4852,8 +4852,7 @@ mod tests {
         }
     }
 
-    /// A helper that returns another helper's call (`return defaults()`) repeats when that one does, as the walk calls
-    /// it through, a few helpers deep; one that cycles does not.
+    /// A sink's function imported by name or as a namespace schedules the queue its target argument names.
     #[test]
     fn an_imported_sink_function_names_its_queue_by_its_target_argument() {
         let catalog =
@@ -4929,6 +4928,8 @@ mod tests {
         assert_eq!(schedules(&[("main.ts", twice)], ""), Vec::<String>::new(), "{twice}");
     }
 
+    /// A helper that returns another helper's call (`return defaults()`) repeats when that one does, as the walk calls
+    /// it through, a few helpers deep; one that cycles does not.
     #[test]
     fn a_helper_returning_a_helpers_options_repeats() {
         let main = |helpers: &str| {
