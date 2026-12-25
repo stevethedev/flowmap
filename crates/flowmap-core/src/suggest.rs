@@ -1009,9 +1009,9 @@ impl<'w, 'a> Schedules<'w, 'a> {
         s.target_arg.map_or_else(|| made_for.cloned(), |t| arg(t).and_then(|e| self.queue_of(e)))
     }
 
-    /// What `it` schedules when it calls a function a sink names (no class) by an import, directly or on its module object
-    /// (`add(…)` of `@acme/jobs`, `jobs.add(…)` through `import * as jobs`), with repeating options: the queue its target
-    /// argument names, as the walk finds it (`flow::Run::sink_call`), else one unnamed, as it has no client.
+    /// What `it` schedules when it calls a function a sink names by an import, directly or on its module object (`add(…)`
+    /// of `@acme/jobs`, `jobs.add(…)` through `import * as jobs`), with repeating options: the queue its target argument
+    /// names, as the walk finds it (`flow::Run::sink_call`), else one unnamed, as it has no client.
     fn imported_schedule(&self, it: &CallExpression<'_>) -> Option<Imported> {
         let file = self.ws.files.at(self.file);
         let hidden = |n: &str| self.is_bound(n) || self.params.iter().any(|(p, _)| p == n);
