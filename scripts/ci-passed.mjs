@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// The release's gate: waits for ci.yml's run on the commit being released and fails unless it passed.
+// The release's gate: waits for ci.yml's run on the commit being released and fails unless its jobs passed.
 // The tag points at the merge of the "Version Packages" pull request, which the push to main has already
 // run through CI, so the release checks that result instead of running all of CI again.
 // Usage: GITHUB_REPOSITORY=owner/repo GITHUB_TOKEN=... node scripts/ci-passed.mjs <commit sha>
 import { fileURLToPath } from "node:url";
-import { retryable } from "./ci-retry.mjs";
+import { DONE, retryable, unplaced } from "./ci-retry.mjs";
 import { github } from "./release-draft.mjs";
 
 /**
@@ -27,15 +27,37 @@ export function untested(jobs) {
 }
 
 /**
- * What main's runs on the commit say. Each successful run carries `untested`, what it skipped of TESTS, and each
- * other finished one `retrying`, whether ci-retry.mjs will run it again (a job found no runner).
- * `passed` once one succeeded having run them all; while any run is going or will be retried, `waiting`; then
- * `skipped`, with the least any passing run left untested, or `failed` when none passed.
+ * macOS jobs may go without a runner, once ci-retry.mjs has given up, without failing the release: hosted macOS
+ * arm64 runs short, the release builds its own installers, and the other platforms still ran the tests.
+ */
+const MAY_GO_UNRUN = /\(macos-/;
+
+/**
+ * What a finished run's jobs say, judged by the jobs rather than the run's conclusion: `ok` when every job passed
+ * or was skipped, but for macOS jobs no runner took; `unrun`, those jobs' names; `untested`, of TESTS, what no
+ * job that ran tested.
+ */
+export function judged(jobs) {
+  const unrun = jobs.filter(unplaced);
+  return {
+    ok: jobs.every((j) => DONE.has(j.conclusion) || (unplaced(j) && MAY_GO_UNRUN.test(j.name))),
+    unrun: unrun.map((j) => j.name),
+    untested: untested(jobs.filter((j) => !unplaced(j))),
+  };
+}
+
+/**
+ * What main's runs on the commit say. Each finished run carries `judged`'s `ok`, `unrun` and `untested`, and
+ * `retrying`, whether ci-retry.mjs will run it again (a job found no runner).
+ * `passed` once one is ok and done having run all of TESTS, with the jobs it went without (the fewest of any such
+ * run); while any run is going or will be retried, `waiting`; then `skipped`, with the least any ok run left
+ * untested, or `failed` when none is ok.
  */
 export function ciVerdict(allRuns) {
   const runs = allRuns.filter(isMainRun);
-  const passed = runs.filter((r) => r.status === "completed" && r.conclusion === "success");
-  if (passed.some((r) => r.untested.length === 0)) return { verdict: "passed" };
+  const passed = runs.filter((r) => r.status === "completed" && r.ok && !r.retrying);
+  const full = passed.filter((r) => r.untested.length === 0);
+  if (full.length > 0) return { verdict: "passed", unrun: full.map((r) => r.unrun).reduce((a, b) => (b.length < a.length ? b : a)) };
   if (runs.length === 0 || runs.some((r) => r.status !== "completed" || r.retrying)) return { verdict: "waiting" };
   if (passed.length === 0) return { verdict: "failed" };
   const fewest = passed.map((r) => r.untested).reduce((a, b) => (b.length < a.length ? b : a));
@@ -64,13 +86,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       listed.map(async (r) => {
         if (!isMainRun(r) || r.status !== "completed") return r;
         const { jobs } = await github(`/repos/${repository}/actions/runs/${r.id}/jobs?per_page=100`);
-        return r.conclusion === "success" ? { ...r, untested: untested(jobs) } : { ...r, retrying: retryable(r, jobs) };
+        return { ...r, ...judged(jobs), retrying: retryable(r, jobs) };
       }),
     );
-    const { verdict, untested: skipped } = ciVerdict(runs);
+    const { verdict, untested: skipped, unrun } = ciVerdict(runs);
     const mainRuns = runs.filter(isMainRun).length;
     const waited = Date.now() - started;
     if (verdict === "passed") {
+      if (unrun.length > 0) {
+        console.log(`::warning title=Jobs without a runner::CI passed on ${sha} without ${unrun.join(", ")}: no runner took them.`);
+      }
       console.log(`CI passed on ${sha}.`);
       break;
     }

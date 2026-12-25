@@ -13,7 +13,8 @@ export const MAX_ATTEMPTS = 3;
 /** A job GitHub cancelled because no runner took it: it never had a runner and never ran a step. */
 export const unplaced = (job) => job.conclusion === "cancelled" && !job.runner_id && (job.steps ?? []).length === 0;
 
-const DONE = new Set(["success", "skipped", "neutral"]);
+/** Conclusions of a job that finished on its own terms. */
+export const DONE = new Set(["success", "skipped", "neutral"]);
 
 /**
  * Whether to run a finished run's failed jobs again: it failed, at least one job found no runner, every other
