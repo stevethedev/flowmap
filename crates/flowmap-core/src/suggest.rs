@@ -549,6 +549,14 @@ pub(crate) struct Schedules<'w, 'a> {
     unnamed: Vec<u32>,
 }
 
+/// What a call to a sink's function by an import schedules (`Schedules::imported_schedule`).
+enum Imported {
+    /// The queue its target argument names.
+    Queue(String),
+    /// A queue the lookup cannot name.
+    Unnamed,
+}
+
 struct ScheduleSink<'w> {
     module: &'w str,
     /// The class, `Queue` of `Queue.add`, and the method.
@@ -1001,23 +1009,26 @@ impl<'w, 'a> Schedules<'w, 'a> {
         s.target_arg.map_or_else(|| made_for.cloned(), |t| arg(t).and_then(|e| self.queue_of(e)))
     }
 
-    /// Whether `name(…)` calls an imported function a sink names (`add` of `jobs`, no class) with repeating options: it has no
-    /// client to name its queue by, so the add is one the lookup cannot name.
-    fn sink_fn_repeats(&self, name: &str, it: &CallExpression<'_>) -> bool {
-        if self.is_bound(name) || self.params.iter().any(|(p, _)| p == name) {
-            return false;
-        }
-        let Some(import) = self.ws.files.at(self.file).imports.get(name) else {
-            return false;
+    /// What `it` schedules when it calls a function a sink names (no class) by an import, directly or on its module object
+    /// (`add(…)` of `@acme/jobs`, `jobs.add(…)` through `import * as jobs`), with repeating options: the queue its target
+    /// argument names, as the walk finds it (`flow::Run::sink_call`), else one unnamed, as it has no client.
+    fn imported_schedule(&self, it: &CallExpression<'_>) -> Option<Imported> {
+        let file = self.ws.files.at(self.file);
+        let hidden = |n: &str| self.is_bound(n) || self.params.iter().any(|(p, _)| p == n);
+        let CatalogName { module: Some(module), names: called, .. } = catalog_name(self.ws, file, None, hidden, |_| None, &it.callee)?
+        else {
+            return None;
         };
+        let method = called.join(".");
         let arg = |i: usize| it.arguments.get(i).and_then(|a| a.as_expression());
-        self.sinks.iter().any(|s| {
+        let s = self.sinks.iter().find(|s| {
             s.class.is_empty()
                 && s.actor
-                && names(s.method, &import.name)
-                && crate::catalog::module_is(s.module, &import.module)
+                && names(s.method, &method)
+                && crate::catalog::module_is(s.module, &module)
                 && s.repeat_arg.and_then(arg).is_some_and(|e| self.repeats(e))
-        })
+        })?;
+        Some(s.target_arg.and_then(|t| arg(t).and_then(|e| self.queue_of(e))).map_or(Imported::Unnamed, Imported::Queue))
     }
 
     /// Whether `it` is an add some sink of `method` with an actor would schedule, its options repeating,
@@ -1421,6 +1432,15 @@ impl<'a> Visit<'a> for Callees<'_, '_, '_> {
         visit_live_statements(self, it);
     }
 
+    // A function `void` only evaluates is only made (`void (() => q.add(…))`).
+    fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+        if self.only_made(&it.argument) {
+            self.deferring(|v| walk::walk_unary_expression(v, it));
+        } else {
+            walk::walk_unary_expression(self, it);
+        }
+    }
+
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
         self.visit_setup_operand(&it.left);
         self.visit_setup_operand(&it.right);
@@ -1549,6 +1569,15 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
     // Nor what follows a statement that always ends the function (`return; q.add(…)`).
     fn visit_statements(&mut self, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
         visit_live_statements(self, it);
+    }
+
+    // A function `void` only evaluates is only made (`void (() => q.add(…))`).
+    fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+        if self.only_made(&it.argument) {
+            self.deferring(|v| walk::walk_unary_expression(v, it));
+        } else {
+            walk::walk_unary_expression(self, it);
+        }
     }
 
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
@@ -1757,7 +1786,10 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                     .filter(|s| fits(c, s))
                     .find_map(|s| self.scheduled(s, it, c.queue.as_ref()))
                     .or_else(|| self.on_handed(&m.object, it, method)),
-                None => self.on_handed(&m.object, it, method),
+                None => match self.imported_schedule(it) {
+                    Some(Imported::Queue(q)) => Some(q),
+                    Some(Imported::Unnamed) | None => self.on_handed(&m.object, it, method),
+                },
             };
             if self.deferred == 0 && self.runs(it.span.start) {
                 match queue {
@@ -1766,12 +1798,15 @@ impl<'a> Visit<'a> for Schedules<'_, 'a> {
                     None => {}
                 }
             }
-        } else if let Expression::Identifier(id) = it.callee.without_parentheses()
+        } else if let Expression::Identifier(_) = it.callee.without_parentheses()
             && self.deferred == 0
             && self.runs(it.span.start)
-            && self.sink_fn_repeats(id.name.as_str(), it)
+            && let Some(queue) = self.imported_schedule(it)
         {
-            self.unnamed.push(it.span.start);
+            match queue {
+                Imported::Queue(q) => self.out.push((it.span.start, q)),
+                Imported::Unnamed => self.unnamed.push(it.span.start),
+            }
         }
         self.visit_setup_call(it);
     }
@@ -1947,14 +1982,14 @@ trait Setup<'a>: Visit<'a> + Sized {
         }
     }
 
-    /// A choice: its test, and the branch literals leave it, both when they do not (`true ? undefined : q.add(…)` is
-    /// `undefined`), as the walk decides it.
+    /// A choice: the branch literals leave it, without its test (`true ? undefined : q.add(…)` is `undefined`), or its
+    /// test and both branches when they do not, as the walk decides it.
     fn visit_setup_choice(&mut self, it: &ConditionalExpression<'a>) {
-        self.visit_expression(&it.test);
         match literal_test(&it.test) {
             Some(true) => self.visit_setup_operand(&it.consequent),
             Some(false) => self.visit_setup_operand(&it.alternate),
             None => {
+                self.visit_expression(&it.test);
                 self.visit_setup_operand(&it.consequent);
                 self.visit_setup_operand(&it.alternate);
             }
@@ -4660,16 +4695,16 @@ mod tests {
         assert_eq!(to, [Some("no handler at site `main.ts:digest:schedule`: has the code moved?".to_owned())]);
     }
 
-    /// A sink that is a plain function (`add` of `jobs`) has no client to name its queue by: its repeatable call is no
-    /// suggestion, and a `<queue>:schedule` site there is unsettled, never broken.
+    /// A sink that is a plain function (`add` of `jobs`) has no client: its repeatable call schedules the queue its target
+    /// argument names, as the walk finds it, and a call made once is no schedule.
     #[test]
-    fn a_repeatable_call_to_a_sink_function_is_unsettled() {
+    fn a_repeatable_call_to_a_sink_function_is_a_schedule_of_the_queue_it_names() {
         let catalog = "[[sink]]\nmodule = \"jobs\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
         let main = "import { add } from \"jobs\";\nexport function main() {\n  add(\"digest\", {}, { repeat: 1 });\n}\n";
         let files = [("main.ts", main)];
-        assert!(schedules(&files, catalog).is_empty(), "{:?}", schedules(&files, catalog));
-        let (problem, _) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
-        assert_eq!(problem, None);
+        assert_eq!(schedules(&files, catalog), ["digest schedule | main.ts:digest:schedule"]);
+        let (problem, to) = schedule_runs(&files, catalog, "main.ts#main", "main.ts:digest:schedule");
+        assert_eq!((problem, to), (None, vec![Some("digest".to_owned())]));
         // Once only, it is no schedule, and the site is broken.
         let once = "import { add } from \"jobs\";\nexport function main() {\n  add(\"digest\", {}, {});\n}\n";
         let (problem, _) = schedule_runs(&[("main.ts", once)], catalog, "main.ts#main", "main.ts:digest:schedule");
@@ -4820,6 +4855,21 @@ mod tests {
     /// A helper that returns another helper's call (`return defaults()`) repeats when that one does, as the walk calls
     /// it through, a few helpers deep; one that cycles does not.
     #[test]
+    fn an_imported_sink_function_names_its_queue_by_its_target_argument() {
+        let catalog =
+            "[[sink]]\nmodule = \"@acme/jobs\"\nfunction = \"add\"\npayload = 1\nactor = \"Queue\"\ntarget_arg = 0\nrepeat_arg = 2\n";
+        // Imported by name or as a namespace, as the walk finds the sink (`flow::Run::sink_call`).
+        for text in [
+            "import { add } from \"@acme/jobs\";\nexport function main() {\n  add(\"mail\", {}, { repeat: { every: 1000 } });\n}\n",
+            "import * as jobs from \"@acme/jobs\";\nexport function main() {\n  jobs.add(\"mail\", {}, { repeat: { every: 1000 } });\n}\n",
+        ] {
+            assert_eq!(schedules(&[("main.ts", text)], catalog), ["mail schedule | main.ts:mail:schedule"], "{text}");
+            let (problem, to) = schedule_runs(&[("main.ts", text)], catalog, "main.ts#main", "main.ts:mail:schedule");
+            assert_eq!((problem, to), (None, vec![Some("mail".to_owned())]), "{text}");
+        }
+    }
+
+    #[test]
     fn what_the_walk_prunes_or_never_evaluates_is_no_schedule() {
         let add = "q.add(\"tick\", {}, { repeat: { every: 1000 } })";
         let main = |params: &str, body: &str| {
@@ -4836,6 +4886,11 @@ mod tests {
             // A destructuring default, which the walk never evaluates either, directly or through a local helper.
             main("o: { a?: unknown }", &format!("const {{ a = {add} }} = o;\n  void a;")),
             main("o: { a?: unknown }", &format!("function install() {{\n    {add};\n  }}\n  const {{ a = install() }} = o;\n  void a;")),
+            // A closure `void` only evaluates, directly or calling a local helper: the walk makes it and runs neither.
+            main("", &format!("void (() => {add});")),
+            main("", &format!("const install = () => {add};\n  void (() => install());")),
+            // A choice's test when literals decide it: the walk takes the branch without evaluating the test.
+            main("", &format!("const n = ({add} || true) ? 1 : 0;\n  void n;")),
             // What follows a statement that always ends the function, directly or in a local helper called.
             main("", &format!("return;\n  {add};")),
             main("", &format!("if (true) {{\n    throw new Error(\"no\");\n  }}\n  {add};")),
