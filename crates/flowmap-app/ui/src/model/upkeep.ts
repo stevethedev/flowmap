@@ -48,11 +48,7 @@ export function afterRemove(
   shown: string,
   inSystem: boolean,
 ): AfterRemove {
-  if (inSystem) {
-    if (now.length > 1) return { kind: "system" };
-    const left = now.at(0);
-    return left === undefined ? { kind: "none" } : { kind: "run", id: left.id };
-  }
+  if (inSystem) return now.length > 1 ? { kind: "system" } : afterSystemGone(now);
   const next = afterRemoving(before, now, shown);
   if (next === null) return { kind: "none" };
   return next === shown ? { kind: "stay" } : { kind: "run", id: next };
@@ -61,7 +57,13 @@ export function afterRemove(
 /** What a removal shows once a newer run took the canvas meanwhile: that canvas stays (`null`), unless it is the system
  * view (`systemShown`) with one use case left or none, which the picker no longer offers. */
 export function afterRemoveSuperseded(now: readonly { id: string }[], systemShown: boolean): AfterRemove | null {
-  return systemShown && now.length <= 1 ? afterRemove(now, now, "", true) : null;
+  return systemShown && now.length <= 1 ? afterSystemGone(now) : null;
+}
+
+/** With one use case left or none, the picker offers no system view: the one left is shown, or nothing. */
+function afterSystemGone(now: readonly { id: string }[]): AfterRemove {
+  const left = now.at(0);
+  return left === undefined ? { kind: "none" } : { kind: "run", id: left.id };
 }
 
 /** Whether a re-pointed use case is run again: a key site changes nothing on screen unless it is the one shown. */
