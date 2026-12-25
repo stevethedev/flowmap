@@ -312,6 +312,9 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
         "schedule-param-ghost",
         "schedule-nested-default-ghost",
         "schedule-default-fn-ghost",
+        // Nor a class expression's static field calling the class by its own name (`OwnName`, `startOwnName`).
+        "schedule-own-name-ghost",
+        "schedule-inner-name-ghost",
     ] {
         assert!(found.iter().all(|s| s.id != id), "{id}: {rows:#?}");
     }
