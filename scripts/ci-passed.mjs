@@ -4,6 +4,7 @@
 // run through CI, so the release checks that result instead of running all of CI again.
 // Usage: GITHUB_REPOSITORY=owner/repo GITHUB_TOKEN=... node scripts/ci-passed.mjs <commit sha>
 import { fileURLToPath } from "node:url";
+import { retryable } from "./ci-retry.mjs";
 import { github } from "./release-draft.mjs";
 
 /**
@@ -26,23 +27,27 @@ export function untested(jobs) {
 }
 
 /**
- * What main's runs on the commit say. Each successful run carries `untested`, what it skipped of TESTS.
- * `passed` once one succeeded having run them all; while any run is going, `waiting`; then `skipped`, with the
- * least any passing run left untested, or `failed` when none passed.
+ * What main's runs on the commit say. Each successful run carries `untested`, what it skipped of TESTS, and each
+ * other finished one `retrying`, whether ci-retry.mjs will run it again (a job found no runner).
+ * `passed` once one succeeded having run them all; while any run is going or will be retried, `waiting`; then
+ * `skipped`, with the least any passing run left untested, or `failed` when none passed.
  */
 export function ciVerdict(allRuns) {
   const runs = allRuns.filter(isMainRun);
   const passed = runs.filter((r) => r.status === "completed" && r.conclusion === "success");
   if (passed.some((r) => r.untested.length === 0)) return { verdict: "passed" };
-  if (runs.length === 0 || runs.some((r) => r.status !== "completed")) return { verdict: "waiting" };
+  if (runs.length === 0 || runs.some((r) => r.status !== "completed" || r.retrying)) return { verdict: "waiting" };
   if (passed.length === 0) return { verdict: "failed" };
   const fewest = passed.map((r) => r.untested).reduce((a, b) => (b.length < a.length ? b : a));
   return { verdict: "skipped", untested: fewest };
 }
 
 const POLL_MS = 30_000;
-/** CI on main takes about 10 minutes; longer than this, something is stuck. */
-const GIVE_UP_MS = 60 * 60_000;
+/**
+ * CI on main takes about 10 minutes, but a job no runner takes waits about 15 before it is cancelled and retried,
+ * up to ci-retry.mjs's MAX_ATTEMPTS; longer than this, something is stuck.
+ */
+const GIVE_UP_MS = 2 * 60 * 60_000;
 /** A run starts within seconds of the push; none by then means the commit was never pushed to a branch CI runs on. */
 const NO_RUN_MS = 10 * 60_000;
 
@@ -57,9 +62,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const { workflow_runs: listed } = await github(`/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=100`);
     const runs = await Promise.all(
       listed.map(async (r) => {
-        if (!isMainRun(r) || r.conclusion !== "success") return r;
+        if (!isMainRun(r) || r.status !== "completed") return r;
         const { jobs } = await github(`/repos/${repository}/actions/runs/${r.id}/jobs?per_page=100`);
-        return { ...r, untested: untested(jobs) };
+        return r.conclusion === "success" ? { ...r, untested: untested(jobs) } : { ...r, retrying: retryable(r, jobs) };
       }),
     );
     const { verdict, untested: skipped } = ciVerdict(runs);
@@ -83,7 +88,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       process.exit(1);
     }
     if (waited > GIVE_UP_MS) {
-      console.log(`::error title=CI still running::CI on ${sha} has not finished after an hour; re-run this job once it does.`);
+      console.log(`::error title=CI still running::CI on ${sha} has not finished after two hours; re-run this job once it does.`);
       process.exit(1);
     }
     console.log(`Waiting for CI on ${sha} (${Math.round(waited / 60_000)} min).`);

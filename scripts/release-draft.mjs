@@ -28,8 +28,10 @@ export async function github(path, { method = "GET", body } = {}) {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`);
-  return response.json();
+  const text = await response.text();
+  if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${text}`);
+  // Some endpoints, such as a re-run, answer with no body.
+  return text === "" ? null : JSON.parse(text);
 }
 
 /** Every release in the repository, drafts included (the by-tag endpoint can't see drafts). */

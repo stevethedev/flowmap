@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run, so that run stops holding, or queueing for, a macOS runner.
+# Runs on main each finish: the release reads the run on its commit.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Actions are pinned to a commit, with the release it is in a comment; Dependabot
 # (.github/dependabot.yml) proposes newer ones.
 
