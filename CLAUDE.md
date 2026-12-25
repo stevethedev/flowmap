@@ -443,7 +443,8 @@ npm run changeset                                # a changelog note for a change
      commit to pass with its Rust and acceptance jobs run, not skipped (`scripts/ci-passed.mjs`, polling the API),
      instead of running CI again, and waits through retries. GitHub cancels a job no hosted runner takes in about 15
      minutes (macOS arm64 runs short): `ci-retry.yml` runs such a run's failed jobs again, at most 3 attempts, never one
-     whose jobs ran and failed (`scripts/ci-retry.mjs`). A new push to a pull request cancels its older CI run.
+     whose jobs ran and failed (`scripts/ci-retry.mjs`). The gate judges a run by its jobs, not its conclusion: macOS jobs
+     no runner took, once retries are done, pass with a warning (`judged`). A new push to a pull request cancels its older CI run.
      It makes one draft release and builds on four runners, macOS arm64 and Intel apart
      because each packs its own native tsc. `check-release` must pass before the draft is published by hand.
      CI gates its costly jobs by the files changed (`scripts/ci-changes.mjs`, a `changes` job): `rust` when crates

@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ciVerdict, untested } from "../ci-passed.mjs";
+import { ciVerdict, judged, untested } from "../ci-passed.mjs";
 
-// A successful run carries what it left untested, as the CLI reads it from the run's jobs.
+// A finished run carries what `judged` read from its jobs: here, ok when it succeeded.
 const run = (status, conclusion = null, event = "push", head_branch = "main", untested = []) => ({
   status,
   conclusion,
   event,
   head_branch,
-  ...(conclusion === "success" ? { untested } : {}),
+  ...(status === "completed" ? { ok: conclusion === "success", untested, unrun: [], retrying: false } : {}),
 });
 const verdictOf = (runs) => ciVerdict(runs).verdict;
 
@@ -27,6 +27,7 @@ describe("ciVerdict", () => {
 
   it("waits while a failed run will be retried, because a job found no runner", () => {
     assert.equal(verdictOf([{ ...run("completed", "failure"), retrying: true }]), "waiting");
+    assert.equal(verdictOf([{ ...run("completed", "failure"), ok: true, retrying: true }]), "waiting");
     assert.equal(verdictOf([{ ...run("completed", "failure"), retrying: false }]), "failed");
   });
 
@@ -40,6 +41,20 @@ describe("ciVerdict", () => {
     assert.equal(verdictOf([run("completed", "success", "push", "feature")]), "waiting");
     assert.equal(verdictOf([run("completed", "success", "pull_request", "feature"), run("completed", "failure")]), "failed");
     assert.equal(verdictOf([run("completed", "success", "workflow_dispatch", "feature")]), "passed");
+  });
+});
+
+describe("ciVerdict with macOS jobs no runner took", () => {
+  const noMac = { ...run("completed", "failure"), ok: true, unrun: ["Rust (macos-latest)", "App bundle (macos-latest)"] };
+
+  it("passes a failed run whose only trouble was macOS jobs without a runner, once retries are done, naming them", () => {
+    assert.deepEqual(ciVerdict([noMac]), { verdict: "passed", unrun: ["Rust (macos-latest)", "App bundle (macos-latest)"] });
+  });
+
+  it("names the fewest jobs any such run went without", () => {
+    const later = { ...noMac, unrun: ["App bundle (macos-latest)"] };
+    assert.deepEqual(ciVerdict([noMac, later]), { verdict: "passed", unrun: ["App bundle (macos-latest)"] });
+    assert.deepEqual(ciVerdict([noMac, run("completed", "success")]), { verdict: "passed", unrun: [] });
   });
 });
 
@@ -58,6 +73,32 @@ describe("ciVerdict with tests a change skipped", () => {
   it("reports the passing run that skipped the least", () => {
     const some = run("completed", "success", "workflow_dispatch", "main", ["Acceptance"]);
     assert.deepEqual(ciVerdict([docsOnly, some]), { verdict: "skipped", untested: ["Acceptance"] });
+  });
+});
+
+describe("judged", () => {
+  const job = (name, conclusion = "success") => ({ name, conclusion, runner_id: 7, steps: [{ name: "Set up job" }] });
+  const noRunner = (name) => ({ name, conclusion: "cancelled", runner_id: 0, steps: [] });
+  const tests = [job("Rust (ubuntu-latest)"), job("Rust (windows-latest)"), job("Acceptance (excalidraw Export as PNG)"), job("UI (check, test and build)")];
+
+  it("is ok when every job passed or was skipped", () => {
+    assert.deepEqual(judged([...tests, job("Rust (macos-latest)"), job("App bundle (${{ matrix.os }})", "skipped")]), { ok: true, unrun: [], untested: [] });
+  });
+
+  it("is ok without macOS jobs no runner took, and the other platforms still count as testing Rust", () => {
+    const jobs = [...tests, noRunner("Rust (macos-latest)"), noRunner("App bundle (macos-latest)")];
+    assert.deepEqual(judged(jobs), { ok: true, unrun: ["Rust (macos-latest)", "App bundle (macos-latest)"], untested: [] });
+  });
+
+  it("is not ok when a job ran and failed, macOS included, or a job elsewhere found no runner", () => {
+    assert.equal(judged([...tests, job("Rust (macos-latest)", "failure")]).ok, false);
+    assert.equal(judged([...tests, job("UI (check, test and build)", "timed_out")]).ok, false);
+    assert.equal(judged([...tests, noRunner("Rust (ubuntu-latest)")]).ok, false);
+  });
+
+  it("does not count Rust as tested when no Rust job ran", () => {
+    const jobs = [noRunner("Rust (macos-latest)"), job("Acceptance (excalidraw Export as PNG)")];
+    assert.deepEqual(judged(jobs).untested, ["Rust"]);
   });
 });
 
