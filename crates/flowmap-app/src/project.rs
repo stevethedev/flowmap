@@ -54,15 +54,16 @@ fn here() -> String {
 }
 
 impl UseCase {
-    /// The use case's entry and site from the project's root, so two use cases match only when
-    /// they name the same function and handler, whatever their `source`.
+    /// The use case's entry and site from the project's root, with its event and actor, so two use
+    /// cases match only when they name the same function, handler, event and actor, whatever their `source`.
     pub(crate) fn root_key(&self) -> String {
         root_key(&self.source, &self.entry)
     }
 }
 
 /// `entry`'s `file#function` and site `file:…`, their files joined to `source` and written from
-/// the project's root (no `.` or `..` parts, `/` between parts).
+/// the project's root (no `.` or `..` parts, `/` between parts), then its event and actor: one
+/// element's Click and Blur are two use cases.
 pub(crate) fn root_key(source: &str, entry: &Entry) -> String {
     let rooted = |file: &str| {
         let mut parts = Vec::new();
@@ -82,7 +83,7 @@ pub(crate) fn root_key(source: &str, entry: &Entry) -> String {
         None => rooted(text),
     };
     let site = entry.site.as_deref().map(|s| joined(s, ':'));
-    format!("{}|{site:?}", joined(&entry.entry, '#'))
+    format!("{}|{site:?}|{:?}|{:?}", joined(&entry.entry, '#'), entry.event, entry.actor)
 }
 
 #[derive(Clone, Debug, Serialize, ts_rs::TS)]
@@ -252,6 +253,14 @@ pub(crate) struct CatalogRow {
     pub builtin: bool,
 }
 
+/// What names an entry: its `module` and `function`, or for an entry point of the file or jsx
+/// form, none and its `files` or `props` pattern.
+fn key_of(table: &toml_edit::Table) -> (&str, &str) {
+    let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str);
+    let function = field("function").or_else(|| field("files")).or_else(|| field("props"));
+    (field("module").unwrap_or_default(), function.unwrap_or_default())
+}
+
 /// One entry written alone, comment and all, as a row shows it.
 fn entry_text(kind: &str, table: &toml_edit::Table) -> String {
     let mut one = toml_edit::DocumentMut::new();
@@ -276,13 +285,13 @@ fn rows_of(text: &str, builtin: bool) -> Result<Vec<CatalogRow>, ProjectError> {
             },
         };
         for (index, table) in tables.iter().enumerate() {
-            let field = |k: &str| table.get(k).and_then(toml_edit::Item::as_str).unwrap_or_default().to_owned();
+            let (module, function) = key_of(table);
             let text = entry_text(kind, table);
             let row = CatalogRow {
                 kind: kind.to_owned(),
                 index,
-                module: field("module"),
-                function: field("function"),
+                module: module.to_owned(),
+                function: function.to_owned(),
                 teach: Teach::parse(&text).ok(),
                 text: text.trim().to_owned(),
                 builtin,
@@ -546,6 +555,14 @@ mod tests {
         assert_eq!(dot.root_key(), a.root_key());
         let up = case("apps/b/../a", "routes.ts#handler", Some("routes.ts:12"));
         assert_eq!(up.root_key(), a.root_key());
+        // One element's events, and one site's actors, are each their own use case.
+        let with = |event: Option<&str>, actor: &str| UseCase {
+            entry: Entry { event: event.map(Into::into), actor: actor.into(), ..a.entry.clone() },
+            ..a.clone()
+        };
+        assert_ne!(with(Some("Click"), "User").root_key(), with(Some("Blur"), "User").root_key());
+        assert_ne!(with(None, "User").root_key(), with(None, "Operator").root_key());
+        assert_eq!(with(Some("Click"), "User").root_key(), with(Some("Click"), "User").root_key());
     }
 
     #[test]
@@ -778,6 +795,25 @@ mod tests {
         assert!(text.contains("# Our own: the email client.\n[[sink]]"), "{text}");
         assert!(text.contains("[[handler]]"), "{text}");
         assert!(!Project::open(&dir).unwrap().catalog.ignored("clsx", "default"));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn entry_points_are_rows_named_by_their_call_files_or_props_and_can_be_removed() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, _) = project(case);
+        let text = "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerJob\"\nhandler = 1\nactor = \"Queue\"\n\n\
+                    [[entry_point]]\nform = \"file\"\nfiles = \"pages/**/*.ts\"\nexports = [\"default\"]\nactor = \"Client\"\n\n\
+                    [[entry_point]]\nform = \"jsx\"\nprops = \"on*\"\nactor = \"User\"\n";
+        std::fs::write(dir.join(CATALOG), text).unwrap();
+        let rows = catalog_rows(&dir).unwrap();
+        let brief: Vec<(usize, &str, &str, bool)> =
+            rows.iter().map(|r| (r.index, r.module.as_str(), r.function.as_str(), r.teach.is_some())).collect();
+        assert_eq!(brief, [(0, "@acme/jobs", "registerJob", true), (1, "", "pages/**/*.ts", false), (2, "", "on*", false)]);
+        remove_catalog_entry(&dir, "entry_point", 2, &rows[2].text).unwrap();
+        remove_catalog_entry(&dir, "entry_point", 1, &rows[1].text).unwrap();
+        let left = std::fs::read_to_string(dir.join(CATALOG)).unwrap();
+        assert!(left.contains("registerJob") && !left.contains("pages/") && !left.contains("on*"), "{left}");
         drop(std::fs::remove_dir_all(dir));
     }
 

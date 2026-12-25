@@ -243,6 +243,9 @@ pub(crate) struct File<'a> {
     pub stores: HashSet<String>,
     /// `export { Local as Exported }`: exported name to local name.
     pub exports: HashMap<String, String>,
+    /// The exported names that are types only (`export type { a as B }`, `export { type a as B }`):
+    /// kept in `exports` for naming types, but nothing calls them.
+    pub type_exports: HashSet<String>,
     /// `export { X as Y } from "./m"`: exported name to the file and its name there.
     pub reexports: HashMap<String, (Option<usize>, String)>,
     /// `export * from "./m"`.
@@ -266,7 +269,26 @@ pub(crate) enum TypeDef<'a> {
     Interface(&'a TSInterfaceBody<'a>),
 }
 
+/// How many local aliases deep a written type is followed (`type Again = Registry`, `type Registry = Jobs`).
+pub(crate) const MAX_ALIAS_DEPTH: u8 = 4;
+
 impl File<'_> {
+    /// The type a written type name stands for: local aliases followed, at most `MAX_ALIAS_DEPTH`
+    /// of them, while each names one type. `type Registry = Jobs` makes `Registry` read as `Jobs`.
+    pub(crate) fn alias_target(&self, name: &str) -> String {
+        let mut name = name.to_owned();
+        for _ in 0..MAX_ALIAS_DEPTH {
+            match self.types.get(name.as_str()) {
+                Some(TypeDef::Alias(t)) => match type_ref_name(t) {
+                    Some(next) => name = next,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        name
+    }
+
     /// The source text of a span oxc gave for this file.
     #[expect(clippy::string_slice, reason = "oxc's spans of this text fall on its char boundaries")]
     pub(crate) fn source(&self, span: oxc_span::Span) -> &str {
@@ -369,6 +391,7 @@ impl<'a> Workspace<'a> {
                 imports: HashMap::new(),
                 stores: HashSet::new(),
                 exports: HashMap::new(),
+                type_exports: HashSet::new(),
                 reexports: HashMap::new(),
                 star_exports: Vec::new(),
                 classes: HashMap::new(),
@@ -392,6 +415,13 @@ impl<'a> Workspace<'a> {
     /// above it that has one (Rule 1.14).
     pub fn package_of(&self, file: usize) -> Option<String> {
         self.package_at(&self.files.at(file).rel)
+    }
+
+    /// The module a type name in `file` comes from, for the catalog: a workspace file's
+    /// package by its `package.json` name, so `../providers.js` in packages/crm is
+    /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
+    pub(crate) fn type_module(&self, file: &File<'_>, name: &str) -> String {
+        file.imports.get(name).map_or_else(String::new, |i| i.file.and_then(|t| self.package_of(t)).unwrap_or_else(|| i.module.clone()))
     }
 
     /// The workspace package of the file at `rel`, as `package_of` reads it.
@@ -619,6 +649,9 @@ fn index_statement<'a>(file: &mut File<'a>, stmt: &'a Statement<'a>, by_rel: &Lo
         }
         Statement::ExportNamedDeclaration(e) => {
             for spec in &e.specifiers {
+                if e.export_kind.is_type() || spec.export_kind.is_type() {
+                    file.type_exports.insert(spec.exported.name().to_string());
+                }
                 file.exports.insert(spec.exported.name().to_string(), spec.local.name().to_string());
             }
         }
@@ -976,24 +1009,26 @@ fn prototype_of(file: &File<'_>, e: &Expression<'_>) -> Option<(String, String)>
 /// The name of a written type reference: `PrismaClient` in `p: PrismaClient`, or in
 /// `PrismaClient | undefined`.
 pub(crate) fn type_name(a: Option<&TSTypeAnnotation<'_>>) -> Option<String> {
-    fn of(t: &TSType<'_>) -> Option<String> {
-        match t {
-            TSType::TSTypeReference(r) => match &r.type_name {
-                TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
-                _ => None,
-            },
-            TSType::TSUnionType(u) => {
-                let named: Vec<String> = u.types.iter().filter_map(of).collect();
-                match named.as_slice() {
-                    [only] => Some(only.clone()),
-                    _ => None,
-                }
-            }
-            TSType::TSParenthesizedType(p) => of(&p.type_annotation),
+    type_ref_name(&a.as_ref()?.type_annotation)
+}
+
+/// The one type a written type names, as `type_name` reads an annotation.
+fn type_ref_name(t: &TSType<'_>) -> Option<String> {
+    match t {
+        TSType::TSTypeReference(r) => match &r.type_name {
+            TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
             _ => None,
+        },
+        TSType::TSUnionType(u) => {
+            let named: Vec<String> = u.types.iter().filter_map(type_ref_name).collect();
+            match named.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            }
         }
+        TSType::TSParenthesizedType(p) => type_ref_name(&p.type_annotation),
+        _ => None,
     }
-    of(&a.as_ref()?.type_annotation)
 }
 
 /// A class member's name: `name`, or `#name` for a private one.
@@ -1220,6 +1255,21 @@ impl<'a> Visit<'a> for Mutated<'_> {
 
 /// React wrappers whose first argument is the component itself (Rule 7.1).
 pub(crate) const WRAPPERS: [&str; 2] = ["memo", "forwardRef"];
+
+/// The React function `callee` names: one imported from `react` and called by its name
+/// (`useEffect`), or a member of React (`React.useEffect`), unless a local `hidden` names hides the name there.
+/// The walk reads hooks by it (Rule 7.2), and finding use cases does too (Rule 6.15).
+pub(crate) fn react_hook(imports: &HashMap<String, Import>, hidden: &dyn Fn(&str) -> bool, callee: &Expression<'_>) -> Option<String> {
+    let react = |name: &str| imports.get(name).filter(|i| i.module == "react");
+    match callee {
+        Expression::Identifier(id) if !hidden(id.name.as_str()) => react(id.name.as_str()).map(|i| i.name.clone()),
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(o) if !hidden(o.name.as_str()) && react(o.name.as_str()).is_some() => Some(m.property.name.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 fn unwrap_wrapper<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
     let Expression::CallExpression(c) = e else {

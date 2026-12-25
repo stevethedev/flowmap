@@ -1,0 +1,54 @@
+# The team's own wrapper, taught: argument 1 is the job, argument 0 names it.
+[[entry_point]]
+form = "call"
+module = "@acme/jobs"
+function = "registerJob"
+handler = 1
+title = 0
+actor = "Queue"
+
+# A default export, called directly: its function is `default`.
+[[entry_point]]
+form = "call"
+module = "@acme/nightly"
+function = "default"
+handler = 1
+title = 0
+actor = "Queue"
+
+# The job is argument 2; argument 1 runs before it.
+[[entry_point]]
+form = "call"
+module = "@acme/jobs"
+function = "registerAfter"
+handler = 2
+title = 0
+actor = "Queue"
+
+# A DOM event the team names its own actor for.
+[[entry_point]]
+form = "jsx"
+props = "onDoubleClick"
+actor = "Operator"
+
+# Any receiver, a parameter here: argument 2 is the job.
+[[entry_point]]
+form = "call"
+module = "*"
+function = "enqueueAfter"
+handler = 2
+title = 0
+actor = "Queue"
+
+# A default export is the file's handler.
+[[entry_point]]
+form = "file"
+files = "pages/api/**"
+exports = ["default"]
+actor = "Client"
+
+# A prop that is not `on` and a capital: a form's action.
+[[entry_point]]
+form = "jsx"
+props = "action"
+actor = "User"

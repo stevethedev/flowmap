@@ -230,7 +230,14 @@ pub(crate) fn rename(state: State<'_, App>, open: Vec<String>, datum: String, na
 #[tauri::command]
 pub(crate) async fn suggest_use_cases(state: State<'_, App>) -> Res<Vec<SuggestedUseCase>> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
-    let found = tauri::async_runtime::spawn_blocking(move || flowmap_core::suggest::suggest(&root))
+    // The project's own entry points find its own registrations, read from the folder when no
+    // project is open yet (a catalog before any use case, `project::catalog_of`).
+    let held = lock(&state.project).as_ref().map(|p| p.catalog.clone());
+    let catalog = match held {
+        Some(c) => c,
+        None => project::catalog_of(&root).map_err(|e| e.to_string())?,
+    };
+    let found = tauri::async_runtime::spawn_blocking(move || flowmap_core::suggest::suggest_with(&root, &catalog))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;

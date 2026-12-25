@@ -301,6 +301,18 @@ mod tests {
     }
 
     #[test]
+    fn a_taught_entry_point_does_not_cover_a_call_handed_no_function_and_changes_nothing_here() {
+        let teach =
+            Teach::EntryPoint { module: "lodash-es".into(), function: "kebabCase".into(), handler: 0, title: None, actor: "Queue".into() };
+        let origin = key("lodash-es", "kebabCase");
+        // `kebabCase(job.title)` is handed text, not a function: it registers nothing, so it stays unknown.
+        let p = preview(&job(), &teach, &BTreeSet::new(), ("stage.ts:26", &origin)).unwrap();
+        assert!(!p.covers_origin);
+        assert_eq!(p.matched_here, 0);
+        assert_eq!(p.gaps_before, p.gaps_after);
+    }
+
+    #[test]
     fn both_sides_of_a_preview_read_one_snapshot_of_the_sources() {
         // The sources held in memory, the folder gone from disk: a side reading the disk again fails.
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/unknown/project/src");

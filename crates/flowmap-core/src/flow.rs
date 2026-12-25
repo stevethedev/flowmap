@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::arena::Arena;
-use crate::catalog::Sink;
+use crate::catalog::{EntryPoint, Sink};
 use crate::trace::{EMPTY_SET, Trace};
 use crate::tsgo::{self, Tsgo, utf16_offset};
 use crate::workspace::{FieldValue, FnDef, WRAPPERS, Workspace};
@@ -319,6 +319,17 @@ struct Target<'a> {
     closure: bool,
 }
 
+/// A call being evaluated, for naming the handlers made in it (Rule 6.15).
+#[derive(Clone)]
+struct CallAt {
+    /// The call's key, when a site may name it by one.
+    key: Option<String>,
+    /// The argument a call entry point names as its handler, when it names one.
+    handler: Option<Span>,
+    span: Span,
+    file: usize,
+}
+
 #[derive(Clone)]
 struct Handler {
     closure: usize,
@@ -533,6 +544,9 @@ struct Run<'w, 'a> {
     site_handler: bool,
     /// The use case's actor, as the entry names it.
     entry_actor: String,
+    /// The DOM event an entry with a site names (`Blur`): only a prop for that event is its
+    /// handler, when one element hands one function to several (Rule 6.15).
+    entry_event: Option<String>,
     /// The names arguments were read by, per call site: `fastify.queues.enrichmentHubspotDelivery`
     /// is `enrichmentHubspotDelivery` (design: System view).
     arg_paths: HashMap<(usize, u32), Vec<Option<String>>>,
@@ -553,8 +567,8 @@ struct Run<'w, 'a> {
     cur: Option<(usize, u32)>,
     /// Where the expression a `return` gives starts, while it is evaluated (Rule 2.14).
     return_at: Option<u32>,
-    /// The keys of the calls being evaluated, innermost last, for naming handlers.
-    call_keys: Vec<Option<String>>,
+    /// The calls being evaluated, innermost last, for naming handlers (Rule 6.15).
+    call_keys: Vec<CallAt>,
     /// Parameter types the catalog gives a function handed to a framework (Rule 6.12).
     param_types: HashMap<usize, (String, Vec<String>)>,
     /// Results of sink calls, which the use case's actor does not get back.
@@ -623,7 +637,7 @@ fn handler_name<'x>(a: &'x JSXAttribute<'x>) -> Option<&'x str> {
     let Some(JSXAttributeValue::ExpressionContainer(x)) = &a.value else {
         return None;
     };
-    match x.expression.as_expression()? {
+    match x.expression.as_expression()?.without_parentheses() {
         Expression::Identifier(id) => Some(id.name.as_str()),
         Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
         _ => None,
@@ -639,6 +653,15 @@ fn same_val(a: &Val, b: &Val) -> bool {
         (Val::Closure(x), Val::Closure(y)) => x == y,
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
+}
+
+/// The first of `listed` that is written in a call (`suggest::handler_arg`) and gave a function
+/// when the call ran: the argument an entry point registers (Rule 6.15).
+fn first_handed_fn(listed: &[usize], written: &[Argument<'_>], vals: &[Val]) -> Option<usize> {
+    listed
+        .iter()
+        .copied()
+        .find(|&i| crate::suggest::handler_arg(written, i).is_some() && matches!(vals.get(i), Some(Val::Func(..) | Val::Closure(_))))
 }
 
 /// After an undecided branch: a local holds what either side left in it.
@@ -769,6 +792,7 @@ fn setup<'w, 'a>(
         call_at: None,
         site_handler: entry.event.is_none() && (entry.site.is_some() || shared),
         entry_actor: entry.actor.clone(),
+        entry_event: entry.event.clone().filter(|_| entry.site.is_some()),
         call_keys: Vec::new(),
         return_at: None,
         arg_paths: HashMap::new(),
@@ -2045,15 +2069,44 @@ impl<'a> Run<'_, 'a> {
         // (Rule 6.10).
         // A site names it by line, or by the key of the call it is handed to, which does not
         // move when lines above it change: `enrichment-queue.ts:SUBMIT_ROUTE`.
-        let by_key = self.call_keys.last().cloned().flatten().map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        // A call entry point names only the argument it says is the handler, by key or by line, so
+        // `registerAfter("x", () => before(), () => job())` names the second function.
+        let start = def.span_start();
+        let by_key = self
+            .call_keys
+            .last()
+            .filter(|c| c.file == frame.file && c.handler.is_none_or(|h| h.start == start))
+            .and_then(|c| c.key.as_ref())
+            .map(|k| format!("{}:{k}", self.ws.files.at(frame.file).rel));
+        // Never one inside another argument of a registration around it, however deep
+        // (`wrap(() => before())`), by line or by key (`wrap("x", …)` in `registerAfter("x", …)`).
         if self.site_handler
+            && self.outside_other_args(frame.file, start)
             && let Some(s) =
-                self.site_match(&self.line_of(frame.file, def.span_start())).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
+                self.site_match(&self.line_of(frame.file, start)).or_else(|| by_key.as_deref().and_then(|k| self.site_match(k)))
             && self.handler_sites.insert(s.clone())
         {
             self.handlers.push(Handler { closure: c, prop: String::new(), site: s, named: None });
         }
         Val::Closure(c)
+    }
+
+    /// Whether what starts at `start` in `file` is outside every other argument of the call entry
+    /// point registrations around it: in the handler a registration names, or in no registration
+    /// (Rule 6.15). The nearest registration that holds it decides: one the handler makes is its
+    /// own, and one made in an argument that runs first (`registerAfter("x", () => { registerJob("y", …) }, …)`)
+    /// is held to its own handler, not the outer one's.
+    fn outside_other_args(&self, file: usize, start: u32) -> bool {
+        for c in self.call_keys.iter().rev().filter(|c| c.file == file) {
+            let Some(h) = c.handler else { continue };
+            if (h.start..h.end).contains(&start) {
+                return true;
+            }
+            if (c.span.start..c.span.end).contains(&start) {
+                return false;
+            }
+        }
+        true
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per kind of expression; the rules for each sit side by side")]
@@ -2366,7 +2419,8 @@ impl<'a> Run<'_, 'a> {
         }
         if callback.is_none() && fluent.is_none() {
             let given: Vec<Span> = t.quasi.expressions.iter().map(GetSpan::span).collect();
-            self.note_unknown(frame, &t.tag, &given, &receiver, t.span.start);
+            // A template hands no function: never an entry point's registration (Rule 6.15).
+            self.note_unknown(frame, &t.tag, name, &given, None, t.span.start);
         }
         // Named like an unbound call result (Rule 2.6): `Prisma.sql`…`` is sql().
         let deps = args.iter().flat_map(Val::data).collect();
@@ -2523,18 +2577,23 @@ impl<'a> Run<'_, 'a> {
                         Some(JSXAttributeValue::Fragment(fr)) => Val::Data(self.eval_children(frame, &fr.children)),
                         None => Val::Unknown,
                     };
-                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2).
-                    if is_event_prop(&name)
-                        && let Val::Closure(c) = v
-                    {
+                    // A DOM event prop on an element is a User entry (Rule 6.1, 6.2). Its handler may be
+                    // a function made at the module's top level (`onClick={save}`), with a site or without.
+                    let wants_site = self.site.is_some() || !self.wanted.is_empty();
+                    if self.is_entry_prop(&name) && matches!(v, Val::Closure(_) | Val::Func(..)) {
                         let site = self.line_of(frame.file, a.span.start);
                         // `onClick={openFolder}` can be named `App.tsx:openFolder`, which does
                         // not move when lines above it change (Rule 6.2).
                         let by_name = handler_name(a).map(|h| format!("{}:{h}", self.ws.files.at(frame.file).rel));
-                        // An entry with a site runs only that handler, on any element;
-                        // otherwise DOM events on elements are User entries.
-                        let (wanted, named) = if self.site.is_some() || !self.wanted.is_empty() {
-                            if self.site_match(&site).is_some() {
+                        // An entry with a site runs only that handler, on any element, for its
+                        // own event; otherwise DOM events on elements are User entries.
+                        let its_event = self.entry_event.as_deref().is_none_or(|e| name.strip_prefix("on").unwrap_or(&name) == e);
+                        let (wanted, named) = if !its_event {
+                            (false, None)
+                        } else if wants_site {
+                            // A line site is an inline function's (`onClick={() => …}`); a named
+                            // handler is matched by its name only, as discovery offers it.
+                            if by_name.is_none() && self.site_match(&site).is_some() {
                                 (true, None)
                             } else {
                                 let n = by_name.as_deref().and_then(|n| self.site_match(n));
@@ -2543,8 +2602,29 @@ impl<'a> Run<'_, 'a> {
                         } else {
                             (component.is_none(), None)
                         };
-                        if wanted && self.handler_sites.insert(site.clone()) {
-                            self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
+                        // A site already collected (a component rendered again) makes no new closure;
+                        // another event on the same line is another handler. An inline function a site
+                        // entry already collected as it was made (`closure`, by its bare site) is not.
+                        // A named site is one handler however many elements hand it (`App.tsx:save`). Without
+                        // one, a named handler is told apart on its line by its name (`onClick={save}`, `onClick={remove}`).
+                        let key = match (&named, &by_name) {
+                            (Some(n), _) => n.clone(),
+                            (None, Some(n)) => format!("{site} {n}"),
+                            (None, None) => site.clone(),
+                        };
+                        let collected = format!("{key} {name}");
+                        if wanted && !self.handler_sites.contains(&collected) && !self.handler_sites.contains(&site) {
+                            let closure = match &v {
+                                Val::Closure(c) => Some(*c),
+                                _ => self.target(v.clone()).map(|t| {
+                                    self.closures.push(Closure { def: t.def, file: t.file, box_id: t.box_id, env: t.env });
+                                    self.closures.len() - 1
+                                }),
+                            };
+                            if let Some(c) = closure {
+                                self.handler_sites.insert(collected);
+                                self.handlers.push(Handler { closure: c, prop: name.clone(), site, named });
+                            }
                         }
                     }
                     items.push((name, v));
@@ -2576,19 +2656,7 @@ impl<'a> Run<'_, 'a> {
 
     /// The name of a React hook or wrapper when `callee` is one imported from `react`.
     fn hook_name(&self, frame: &Frame, callee: &Expression<'_>) -> Option<String> {
-        let file = self.ws.files.at(frame.file);
-        match callee {
-            Expression::Identifier(id) if !frame.locals.contains_key(id.name.as_str()) => {
-                file.imports.get(id.name.as_str()).filter(|i| i.module == "react").map(|i| i.name.clone())
-            }
-            Expression::StaticMemberExpression(m) => match &m.object {
-                Expression::Identifier(o) if file.imports.get(o.name.as_str()).is_some_and(|i| i.module == "react") => {
-                    Some(m.property.name.to_string())
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        crate::workspace::react_hook(&self.ws.files.at(frame.file).imports, &|n| frame.locals.contains_key(n), callee)
     }
 
     /// How the catalog would name `callee`: `(module, function)` for an imported function,
@@ -2758,6 +2826,58 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    /// The argument a call entry point says `callee` registers as its handler (Rule 6.15), read
+    /// first as discovery reads it (`suggest::entry_point_of`), so a `module = "*"` entry on a
+    /// parameter's method names the same argument here; then by the catalog's name for the
+    /// call (`boundary_name`), for a receiver known by its type (`this.jobs`, a typed local).
+    /// The arguments it may be, in the order the entry lists them (`handler = [1, 2]`).
+    fn entry_point_handler(&self, frame: &Frame, callee: &Expression<'_>) -> Option<&[usize]> {
+        fn handler(p: &EntryPoint) -> Option<&[usize]> {
+            match p {
+                EntryPoint::Call { handler, .. } => Some(handler.indexes()),
+                _ => None,
+            }
+        }
+        let file = self.ws.files.at(frame.file);
+        let is_local = |root: &str| frame.locals.contains_key(root);
+        let read = crate::suggest::entry_point_of(self.ws, file, frame.class.as_deref(), is_local, |_| None, callee).map(|(p, _)| p);
+        // Discovery reads a typed receiver by its type: a `module = "*"` entry is the one only
+        // when it comes before every entry that type matches, in the catalog's order.
+        if let Some(p) = read
+            && !matches!(p, EntryPoint::Call { module, .. } if module == "*")
+        {
+            return handler(p);
+        }
+        let typed = self.boundary_name(frame, callee).and_then(|(module, function)| {
+            let path: Vec<&str> = function.split('.').collect();
+            self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
+        });
+        let at = |p: &&EntryPoint| self.ws.catalog.entry_point.iter().position(|q| std::ptr::eq(q, *p));
+        // On a tie (the same entry) the first, discovery's.
+        handler([read, typed].into_iter().flatten().min_by_key(at)?)
+    }
+
+    /// Whether argument `i` of a call is a function: made there, or one it names (`peek_fn`), unless an earlier
+    /// argument assigns that name what is no function (`(cb = null, 'x'), cb`), as discovery reads it.
+    fn hands_fn(&self, frame: &Frame, args: &[Argument<'_>], i: usize) -> bool {
+        let imports = &self.ws.files.at(frame.file).imports;
+        let rebound = |e: &Expression<'_>| matches!(e.without_parentheses(), Expression::Identifier(id) if crate::suggest::rebound_before(imports, args, i, &id.name));
+        crate::suggest::handler_arg(args, i)
+            .is_some_and(|e| crate::suggest::function_start(e).is_some() || (self.peek_fn(frame, e).is_some() && !rebound(e)))
+    }
+
+    /// A DOM event prop (Rule 6.1), or a prop a catalog entry point names (`props = "action"`,
+    /// Rule 6.15), as discovery reads it.
+    fn is_entry_prop(&self, name: &str) -> bool {
+        is_event_prop(name)
+            || self
+                .ws
+                .catalog
+                .entry_point
+                .iter()
+                .any(|p| matches!(p, EntryPoint::Jsx { props, .. } if crate::catalog::prop_matches(props, name)))
+    }
+
     /// `candidate` when it is the entry's site, or one of the sites a shared setup collects.
     fn site_match(&self, candidate: &str) -> Option<String> {
         (self.site.as_deref() == Some(candidate) || self.wanted.contains(candidate)).then(|| candidate.to_owned())
@@ -2906,10 +3026,21 @@ impl<'a> Run<'_, 'a> {
     /// dismisses it. Globals, workspace modules and methods of the code's own values are not
     /// listed (design: Teaching Flowmap).
     /// `args` are the spans of what the call is given as written: its arguments, or a tagged template's values.
-    fn note_unknown(&mut self, frame: &Frame, callee: &Expression<'_>, args: &[Span], receiver: &BTreeSet<D>, start: u32) {
-        let Some((module, function)) = self.catalog_name(frame, callee, receiver) else {
-            return;
-        };
+    /// `handed` are a call's arguments and the values they gave when the call ran, read for the
+    /// function an entry point registers (none for a tagged template). `named` is the callee's
+    /// `catalog_name`, read before the arguments run, as the receiver is
+    /// (`client.request((client = other))` is the first client's call).
+    /// Returns the index of the argument an entry point registers, which the caller does not run (Rule 6.15).
+    fn note_unknown(
+        &mut self,
+        frame: &Frame,
+        callee: &Expression<'_>,
+        named: Option<(String, String)>,
+        args: &[Span],
+        handed: Option<(&[Argument<'_>], &[Val])>,
+        start: u32,
+    ) -> Option<usize> {
+        let (module, function) = named?;
         let outside = !module.is_empty()
             && module != "globalThis"
             && !module.starts_with('.')
@@ -2917,16 +3048,27 @@ impl<'a> Run<'_, 'a> {
             && !self.ws.is_workspace_specifier(&module)
             && self.ws.resolve_module(frame.file, &module).is_none();
         if !outside {
-            return;
+            return None;
         }
         if let Some(entry) = self.ws.catalog.ignore_entry(&module, &function).cloned() {
             self.hit(frame, "ignore", &entry.module, &entry.function, start);
-            return;
+            return None;
+        }
+        // A call that registers a use case's start is known: Find use cases lists what it
+        // registers (Rule 6.15). Only when it is handed a function where the entry point says:
+        // `db.query(sql)` matches tRPC's `*.query` but registers nothing. Read as the value the
+        // call was handed, after its arguments ran: `schedule("x", cb, (cb = null))` hands `cb`.
+        let path: Vec<&str> = function.split('.').collect();
+        // The first entry that matches, as discovery takes it (`suggest::entry_point_of`).
+        // The function it registers runs later, not in this call: the caller does not run it here.
+        if let Some(EntryPoint::Call { handler, .. }) = self.ws.catalog.entry_point.iter().find(|p| p.calls(Some(&module), &path))
+            && let Some((written, vals)) = handed
+            && let Some(registered) = first_handed_fn(handler.indexes(), written, vals)
+        {
+            return Some(registered);
         }
         let keys = crate::unknown::widen(crate::unknown::package_root(&module), &function);
-        let Some(exact) = keys.first().cloned() else {
-            return;
-        };
+        let exact = keys.first().cloned()?;
         let site = self.line_of(frame.file, start);
         // As written, on one line, so a person can point at an argument (design: Teaching Flowmap).
         let file = self.ws.files.at(frame.file);
@@ -2940,6 +3082,7 @@ impl<'a> Run<'_, 'a> {
             callee,
             args,
         });
+        None
     }
 
     /// The actor the catalog says answers `callee` (Rule 6.7).
@@ -2997,12 +3140,7 @@ impl<'a> Run<'_, 'a> {
     /// package by its `package.json` name, so `../providers.js` in packages/crm is
     /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
     fn type_module(&self, file: usize, name: &str) -> String {
-        self.ws
-            .files
-            .at(file)
-            .imports
-            .get(name)
-            .map_or_else(String::new, |i| i.file.and_then(|t| self.ws.package_of(t)).unwrap_or_else(|| i.module.clone()))
+        self.ws.type_module(self.ws.files.at(file), name)
     }
 
     /// The members an interface or type literal declares, each with its type.
@@ -3037,7 +3175,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn ty_in(&self, file: usize, t: &TSType<'_>, depth: u8) -> Ty {
-        use crate::workspace::TypeDef;
+        use crate::workspace::{MAX_ALIAS_DEPTH, TypeDef};
         let f = self.ws.files.at(file);
         let members_of = |sigs: &[TSSignature<'_>], depth: u8| self.members_ty(file, sigs, depth);
         match t {
@@ -3047,8 +3185,8 @@ impl<'a> Run<'_, 'a> {
                 };
                 let name = id.name.as_str();
                 match f.types.get(name) {
-                    Some(TypeDef::Alias(t)) if depth < 4 => self.ty_in(file, t, depth + 1),
-                    Some(TypeDef::Interface(body)) if depth < 4 => members_of(&body.body, depth),
+                    Some(TypeDef::Alias(t)) if depth < MAX_ALIAS_DEPTH => self.ty_in(file, t, depth + 1),
+                    Some(TypeDef::Interface(body)) if depth < MAX_ALIAS_DEPTH => members_of(&body.body, depth),
                     Some(_) => Ty::default(),
                     None => Ty {
                         named: Some((self.type_module(file, name), name.to_owned())),
@@ -3282,6 +3420,20 @@ impl<'a> Run<'_, 'a> {
         self.gaps.insert((frame.box_id.clone(), format!("dynamic-dispatch {site} {text}")));
     }
 
+    /// The arguments of a call into the workspace's own code. When an entry point names the call (a team's own
+    /// `registerJob`, a class's method or an object's function of that name), the function runs, but not the one
+    /// it registers: that runs later, as its own use case, so it is handed as unknown (Rule 6.15).
+    fn registering_args(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Vec<Val> {
+        let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
+        let mut args = self.eval_args(frame, &c.arguments);
+        if let Some(i) = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args))
+            && let Some(a) = args.get_mut(i)
+        {
+            *a = Val::Unknown;
+        }
+        args
+    }
+
     /// A method call on an object whose class the walk knows (Rule 1.11): a method, a getter
     /// that returns the function called, a function held in a field, or a method of an
     /// object held in a field. `None` when none of these applies.
@@ -3290,7 +3442,7 @@ impl<'a> Run<'_, 'a> {
         let (obj, name) = member_of(&c.callee)?;
         if let Some((cf, class)) = self.class_of(frame, obj) {
             if let Some((f, m)) = self.ws.method(cf, &class, &name) {
-                let args = self.eval_args(frame, &c.arguments);
+                let args = self.registering_args(frame, c);
                 if self.ws.files.at(f).getters.contains(&m) {
                     // `c.text(body)`: run the getter for its function, then call that.
                     self.quiet = true;
@@ -3314,7 +3466,7 @@ impl<'a> Run<'_, 'a> {
                 let Val::OneOf(fns, unknown) = self.field_functions(frame, &c.callee) else {
                     return None;
                 };
-                let args = self.eval_args(frame, &c.arguments);
+                let args = self.registering_args(frame, c);
                 return Some(self.call_one_of(frame, c, fns, unknown, &args));
             }
         }
@@ -3334,7 +3486,7 @@ impl<'a> Run<'_, 'a> {
         if !values.iter().any(|(vf, v)| matches!(v, FieldValue::New(n) if self.ws.resolve_class(*vf, n).is_some())) {
             return None;
         }
-        let args = self.eval_args(frame, &c.arguments);
+        let args = self.registering_args(frame, c);
         let mut out = BTreeSet::new();
         let mut called = false;
         let mut unknown = false;
@@ -3608,15 +3760,30 @@ impl<'a> Run<'_, 'a> {
 
     fn call_here(&mut self, frame: &mut Frame, c: &'a CallExpression<'a>) -> Val {
         let key = if self.site_handler { self.call_key(frame, c) } else { None };
+        // A call entry point names the argument that is its handler (Rule 6.15): only that one,
+        // the first it lists that is a function, whether a site names the call by its key or the
+        // handler by its line. Handed no function there, the call registers nothing (`db.query(sql, cb)`
+        // matches `*.query`), and any function it is handed may be the site's, as for any call.
+        let listed = if self.site_handler { self.entry_point_handler(frame, &c.callee) } else { None };
+        let handler_arg = listed.and_then(|all| all.iter().copied().find(|&i| self.hands_fn(frame, &c.arguments, i)));
+        let handler_expr = handler_arg.and_then(|i| crate::suggest::handler_arg(&c.arguments, i));
+        // Pushed first, so a registration's own handler is held to it, not to one around it.
+        let handler_span = handler_expr.map(|e| e.without_parentheses().span());
+        self.call_keys.push(CallAt { key: key.clone(), handler: handler_span, span: c.span, file: frame.file });
         // `.on("x:completed", handlers.filterCompleted)`, a site naming this call by its key:
         // the functions it is handed, made here or elsewhere, are the use case (Rule 6.10).
+        // Not a call inside another argument of a registration around it (`wrap("x", before)`).
         if let Some(k) = &key
+            && self.outside_other_args(frame.file, handler_span.map_or(c.span.start, |h| h.start))
             && let Some(site) = self.site_match(&format!("{}:{k}", self.ws.files.at(frame.file).rel))
             && !self.handler_sites.contains(&site)
         {
             // Read without running anything, so the setup is the same whichever sites it
             // collects; a function made in the call is found as it is made.
-            let handed = c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e));
+            let handed = match (handler_arg, handler_expr) {
+                (Some(_), e) => e.and_then(|e| self.peek_fn(frame, e)),
+                (None, _) => c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|e| self.peek_fn(frame, e)),
+            };
             if let Some(f) = handed
                 && let Some(t) = self.target(f)
             {
@@ -3625,7 +3792,6 @@ impl<'a> Run<'_, 'a> {
                 self.handlers.push(Handler { closure: self.closures.len() - 1, prop: String::new(), site, named: None });
             }
         }
-        self.call_keys.push(key);
         self.note_arg_paths(frame, c.span.start, &c.arguments);
         let v = self.call_inner(frame, c);
         self.call_keys.pop();
@@ -3682,7 +3848,7 @@ impl<'a> Run<'_, 'a> {
             && let Some(f) = self.fn_field(&ds.clone(), &m.property.name)
             && let Some(t) = self.target(f)
         {
-            let args = self.eval_args(frame, &c.arguments);
+            let args = self.registering_args(frame, c);
             self.call_at = at;
             return self.invoke(frame, t, &args);
         }
@@ -3696,7 +3862,7 @@ impl<'a> Run<'_, 'a> {
         if let Expression::Identifier(id) = &c.callee
             && let Some(Val::OneOf(fns, unknown)) = frame.locals.get(id.name.as_str()).cloned()
         {
-            let args = self.eval_args(frame, &c.arguments);
+            let args = self.registering_args(frame, c);
             return self.call_one_of(frame, c, fns, unknown, &args);
         }
         // A local that holds no function the walk knows: Tier 2 asks the checker for the
@@ -3821,7 +3987,7 @@ impl<'a> Run<'_, 'a> {
             return Val::Unknown;
         }
         if let Some(t) = callee.and_then(|v| self.target(v)) {
-            let args = self.eval_args(frame, &c.arguments);
+            let args = self.registering_args(frame, c);
             self.call_at = at;
             return self.invoke(frame, t, &args);
         }
@@ -3927,7 +4093,7 @@ impl<'a> Run<'_, 'a> {
             if receiver.iter().any(|r| self.data.at(*r).context) {
                 let args = self.eval_args(frame, &c.arguments);
                 let written: BTreeSet<D> = args.iter().flat_map(Val::data).collect();
-                self.mutate(frame, receiver.clone(), &written);
+                self.mutate(frame, receiver, &written);
                 return Val::Unknown;
             }
         }
@@ -3940,9 +4106,16 @@ impl<'a> Run<'_, 'a> {
             self.eval_args(frame, &c.arguments);
             return if receiver.is_empty() { Val::Unknown } else { Val::Data(receiver) };
         }
-        let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
-        self.note_unknown(frame, &c.callee, &given, &receiver, c.span.start);
+        // Named before the arguments run, which may rebind the receiver's name; so is the
+        // argument an entry point registers.
+        let named = self.catalog_name(frame, &c.callee, &receiver);
+        let listed: Option<Vec<usize>> = self.entry_point_handler(frame, &c.callee).map(<[usize]>::to_vec);
         let args = self.eval_args(frame, &c.arguments);
+        let given: Vec<Span> = c.arguments.iter().map(GetSpan::span).collect();
+        let noted = self.note_unknown(frame, &c.callee, named, &given, Some((&c.arguments, &args)), c.span.start);
+        // The function an entry point registers, as discovery reads the call (a `module = "*"`
+        // entry on a receiver with no catalog name too), else by the catalog's name for it.
+        let registered = listed.as_deref().and_then(|l| first_handed_fn(l, &c.arguments, &args)).or(noted);
         // Outside the workspace and in no catalog: the asker creates the result (Rule 1.6).
         let mut deps = receiver.clone();
         deps.extend(args.iter().flat_map(Val::data));
@@ -3956,9 +4129,13 @@ impl<'a> Run<'_, 'a> {
             self.data.at_mut(result).hint.get_or_insert_with(|| format!("{n}()"));
         }
         // A callback passed to it runs here: an array method hands it the elements, anything
-        // else the call's own result (`canvas.toBlob((blob) => …)`).
+        // else the call's own result (`canvas.toBlob((blob) => …)`). Not the function an entry point
+        // registers: it runs later, as its own use case (Rule 6.15).
         let elementwise = method.is_some_and(|m| ELEMENT_CALLBACKS.contains(&m.property.name.as_str()));
-        for a in &args {
+        for (i, a) in args.iter().enumerate() {
+            if registered == Some(i) {
+                continue;
+            }
             let Some(t) = self.target(a.clone()) else {
                 continue;
             };
@@ -4741,7 +4918,8 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// Runs one event handler as its own use case, actor User (Rule 6.2).
+    /// Runs one event handler as its own use case (Rule 6.2): the User's, unless the entry or a
+    /// jsx entry point names another actor (Rule 6.15).
     fn run_handler(&mut self, h: &Handler) {
         self.case += 1;
         let Some(t) = self.target(Val::Closure(h.closure)) else {
@@ -4752,8 +4930,13 @@ impl<'a> Run<'_, 'a> {
         }
         // An event prop: `on` and the event (`onClick`).
         let event = h.prop.strip_prefix("on").unwrap_or(&h.prop);
-        let ev = self.event_datum(&h.site, event);
-        self.actors.push(format!("actor User : dom-event {} {}", h.prop, h.site));
+        // By site and prop: two handlers on one line are given two events (`onClick`, `onBlur`).
+        let ev = self.event_datum(&format!("{} {}", h.site, h.prop), event);
+        // An entry with a site names its actor; otherwise the jsx entry point that names the prop
+        // does (Rule 6.15), or the User.
+        let actor =
+            if self.site.is_some() { self.entry_actor.clone() } else { self.ws.catalog.jsx_actor(&h.prop).unwrap_or("User").to_owned() };
+        self.actors.push(format!("actor {actor} : dom-event {} {}", h.prop, h.site));
         let mut frame = Frame::new(t.file, t.box_id.clone());
         frame.locals = t.env;
         if let Some(p) = t.def.params().items.first() {
@@ -4766,7 +4949,7 @@ impl<'a> Run<'_, 'a> {
             self.updates.entry((t.box_id.clone(), d)).or_default().extend(from);
         }
         let got = frame.delivered.clone();
-        self.exchange("actor:User", &t.box_id, BTreeSet::from([ev]), got);
+        self.exchange(&format!("actor:{actor}"), &t.box_id, BTreeSet::from([ev]), got);
     }
 }
 
