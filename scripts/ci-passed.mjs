@@ -55,9 +55,9 @@ export function judged(jobs) {
 /**
  * What main's runs on the commit say. Each finished run carries `judged`'s `ok`, `unrun` and `untested`, and
  * `retrying`, whether ci-retry.mjs will run it again (a job found no runner).
- * `passed` once one is ok and done having run all of TESTS, with the jobs it went without (the fewest of any such
- * run); while any run is going or will be retried, `waiting`; then `skipped`, with the least any ok run left
- * untested, or `failed` when none is ok.
+ * `passed` once one that succeeded or failed (`MAY_PASS`) is ok and done having run all of TESTS, with the jobs it
+ * went without (the fewest of any such run); while any run is going or will be retried, `waiting`; then `skipped`,
+ * with the least any ok run left untested, or `failed` when none is ok.
  */
 export function ciVerdict(allRuns) {
   const runs = allRuns.filter(isMainRun);
