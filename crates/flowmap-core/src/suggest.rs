@@ -3989,10 +3989,12 @@ impl<'a> Entries<'_, 'a> {
 impl<'a> Visit<'a> for Entries<'_, 'a> {
     // A function's parameters hide what the file makes under their names, inside it.
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        // And so do the names its own body binds (`const cron = …`), inside it only.
+        // And so do the names its own body binds (`const cron = …`), inside it only, as a class expression's own name
+        // does inside the class (`class cron { static task = cron.schedule(…) }` calls the class).
         let (params, bound) = match it {
             Expression::ArrowFunctionExpression(a) => (Some(&*a.params), bound_arrow(a).names),
             Expression::FunctionExpression(func) => (Some(&*func.params), func.body.as_deref().map(bound_body).unwrap_or_default().names),
+            Expression::ClassExpression(class) => (None, class.id.iter().map(|id| id.name.to_string()).collect()),
             _ => (None, BTreeSet::new()),
         };
         let was = self.shadowed.len();
