@@ -73,10 +73,11 @@ impl Languages {
         self.0.iter().any(|l| l.watches(path))
     }
 
-    /// Whether some language never watches folders called `name` (dependencies, build output).
+    /// Whether every language skips folders called `name` (dependencies, build output): a folder one language
+    /// reads is watched for it.
     #[must_use]
     pub fn skipped_dir(&self, name: &str) -> bool {
-        self.0.iter().any(|l| l.skipped_dir(name))
+        self.0.iter().all(|l| l.skipped_dir(name))
     }
 
     /// One use case, by its language; `session` as `Language::analyze` keeps it.
@@ -336,7 +337,7 @@ pub fn watches(path: &Path) -> bool {
     Languages::default().watches(path)
 }
 
-/// Whether the app's watcher skips folders called `name`, in any language.
+/// Whether the app's watcher skips folders called `name`: every language skips them.
 #[must_use]
 pub fn skipped_dir(name: &str) -> bool {
     Languages::default().skipped_dir(name)

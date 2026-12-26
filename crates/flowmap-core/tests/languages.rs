@@ -222,3 +222,13 @@ fn suggestion_ids_are_unique_across_languages() {
     assert_eq!(id_of("#a"), format!("{ts_id}-3"));
     drop(std::fs::remove_dir_all(src));
 }
+
+#[test]
+fn a_folder_goes_unwatched_only_when_every_language_skips_it() {
+    // TypeScript skips `node_modules`; the toy language reads `.toy` files there, so the watcher must watch it.
+    let ts_only = Languages::new(vec![Box::new(TypeScript::default())]);
+    assert!(ts_only.skipped_dir("node_modules"));
+    assert!(!both().skipped_dir("node_modules"));
+    // Both skip hidden folders.
+    assert!(both().skipped_dir(".git"));
+}

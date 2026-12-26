@@ -234,8 +234,8 @@ impl Language for Toy {
         path.extension().is_some_and(|x| x == "toy")
     }
 
-    fn skipped_dir(&self, _name: &str) -> bool {
-        false
+    fn skipped_dir(&self, name: &str) -> bool {
+        !self.enters(name)
     }
 
     fn analyze(
