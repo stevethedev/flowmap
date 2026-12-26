@@ -21,7 +21,8 @@ const JOBS = {
     /^fixtures\//,
     /^(clippy|rustfmt)\.toml$/,
   ],
-  acceptance: [/^crates\/flowmap-core\//, /^fixtures\/acceptance\//],
+  // The analyzer: the facade, the model and every language frontend.
+  acceptance: [/^crates\/flowmap-(core|model|lang-[a-z]+)\//, /^fixtures\/acceptance\//],
   bundle: [/^crates\/flowmap-app\//, /^scripts\/stage-tsc\.mjs$/],
 };
 

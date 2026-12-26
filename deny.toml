@@ -19,6 +19,13 @@ exceptions = [{ crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] }]
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Only the TypeScript frontend reads TypeScript (design: Languages): the model, the facade, the app and the
+# CLI reach oxc through it, never directly. A wrapper is a crate allowed to depend on the banned one.
+deny = [
+    { crate = "oxc_parser", wrappers = ["flowmap-lang-ts"], reason = "only flowmap-lang-ts parses TypeScript" },
+    { crate = "oxc_ast_visit", wrappers = ["flowmap-lang-ts"], reason = "only flowmap-lang-ts parses TypeScript" },
+    { crate = "oxc_ast", wrappers = ["flowmap-lang-ts", "oxc_ast_visit", "oxc_ecmascript", "oxc_parser"], reason = "only flowmap-lang-ts parses TypeScript" },
+]
 
 [sources]
 unknown-registry = "deny"

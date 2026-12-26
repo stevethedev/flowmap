@@ -1011,12 +1011,40 @@ dependencies = [
 name = "flowmap-core"
 version = "0.3.0"
 dependencies = [
- "gix",
+ "flowmap-lang-toy",
+ "flowmap-lang-ts",
+ "flowmap-model",
+ "serde_json",
+]
+
+[[package]]
+name = "flowmap-lang-toy"
+version = "0.3.0"
+dependencies = [
+ "flowmap-model",
+]
+
+[[package]]
+name = "flowmap-lang-ts"
+version = "0.3.0"
+dependencies = [
+ "flowmap-model",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
  "oxc_parser",
  "oxc_span",
+ "serde",
+ "serde_json",
+ "toml",
+ "ts-rs",
+]
+
+[[package]]
+name = "flowmap-model"
+version = "0.3.0"
+dependencies = [
+ "gix",
  "serde",
  "serde_json",
  "toml",

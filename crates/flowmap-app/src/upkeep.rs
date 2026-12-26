@@ -188,7 +188,7 @@ mod tests {
     use super::*;
 
     fn case(id: &str, entry: &str, site: Option<&str>) -> (String, Entry) {
-        (id.into(), Entry { entry: entry.into(), actor: "Queue".into(), event: None, site: site.map(str::to_owned) })
+        (id.into(), Entry { entry: entry.into(), actor: "Queue".into(), event: None, site: site.map(str::to_owned), language: None })
     }
 
     /// A folder that is gone, or does not read, marks its own use cases and leaves the others checked.

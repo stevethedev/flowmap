@@ -477,7 +477,8 @@ impl Teach {
 
 /// Whether an import specifier is a catalog module: the package itself or a path inside
 /// it (`fastify/types/instance.js` is `fastify`).
-pub(crate) fn module_is(entry: &str, module: &str) -> bool {
+#[must_use]
+pub fn module_is(entry: &str, module: &str) -> bool {
     module == entry || module.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
 }
 

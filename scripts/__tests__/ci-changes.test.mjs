@@ -15,7 +15,9 @@ describe("jobsFor", () => {
   });
 
   it("runs Rust and the acceptance test for the analyzer, not the installers", () => {
-    assert.deepEqual(jobsFor(["crates/flowmap-core/src/flow.rs"]), { rust: true, acceptance: true, bundle: false });
+    assert.deepEqual(jobsFor(["crates/flowmap-core/src/lib.rs"]), { rust: true, acceptance: true, bundle: false });
+    assert.deepEqual(jobsFor(["crates/flowmap-lang-ts/src/flow.rs"]), { rust: true, acceptance: true, bundle: false });
+    assert.deepEqual(jobsFor(["crates/flowmap-model/src/model.rs"]), { rust: true, acceptance: true, bundle: false });
     assert.deepEqual(jobsFor(["fixtures/identity/rename/expected.trace"]), { rust: true, acceptance: false, bundle: false });
   });
 

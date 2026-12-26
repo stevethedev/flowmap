@@ -12,6 +12,7 @@ edition = "2024"
 
 [workspace.dependencies]
 flowmap-core = { path = "crates/flowmap-core", version = "0.1.0" }
+flowmap-lang-ts = { path = "crates/flowmap-lang-ts", version = "0.1.0" }
 serde = { version = "0.1.0" }
 `;
 
@@ -19,6 +20,7 @@ serde = { version = "0.1.0" }
     const synced = cargoToml(toml, "0.2.0");
     assert.match(synced, /\[workspace\.package\]\nversion = "0\.2\.0"/);
     assert.match(synced, /flowmap-core = \{ path = "crates\/flowmap-core", version = "0\.2\.0" \}/);
+    assert.match(synced, /flowmap-lang-ts = \{ path = "crates\/flowmap-lang-ts", version = "0\.2\.0" \}/);
   });
 
   it("leaves other dependencies alone, even at the same version", () => {
@@ -43,6 +45,10 @@ name = "flowmap-core"
 version = "0.1.0"
 
 [[package]]
+name = "flowmap-lang-ts"
+version = "0.1.0"
+
+[[package]]
 name = "flowmap-other"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -52,6 +58,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     const synced = cargoLock(lock, "0.2.0");
     assert.match(synced, /name = "flowmap-app"\nversion = "0\.2\.0"/);
     assert.match(synced, /name = "flowmap-core"\nversion = "0\.2\.0"/);
+    assert.match(synced, /name = "flowmap-lang-ts"\nversion = "0\.2\.0"/);
     assert.match(synced, /name = "flowmap-other"\nversion = "0\.1\.0"/);
   });
 

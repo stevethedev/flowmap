@@ -16,6 +16,7 @@
 use crate::catalog::{Catalog, EntryPoint};
 use crate::workspace::{FnDef, WRAPPERS, Workspace};
 use crate::{AnalyzeError, Entry, workspace};
+pub use flowmap_model::suggestion::{Suggestion, slug};
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentPattern,
     AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BinaryOperator,
@@ -29,47 +30,7 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
 use std::path::Path;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Suggestion {
-    /// A key for `use-cases.toml`: letters, digits and `-`.
-    pub id: String,
-    pub title: String,
-    pub entry: Entry,
-    /// `file:line` of what was found, for sorting and for the person to look at.
-    pub at: String,
-    /// The workspace package the entry is in, for grouping (Rule 1.14); none outside one.
-    pub package: Option<String>,
-}
-
-impl Suggestion {
-    /// The suggestion as a `use-cases.toml` table, its source folder `source` relative to
-    /// the project.
-    ///
-    /// # Errors
-    ///
-    /// `fmt::Error` from writing the text, which writing to a `String` never gives.
-    pub fn to_toml(&self, source: &str) -> Result<String, std::fmt::Error> {
-        let q = |s: &str| toml::Value::String(s.to_owned()).to_string();
-        let mut out = format!(
-            "[{}]\ntitle = {}\nsource = {}\nentry = {}\nactor = {}\n",
-            q(&self.id),
-            q(&self.title),
-            q(source),
-            q(&self.entry.entry),
-            q(&self.entry.actor)
-        );
-        if let Some(event) = &self.entry.event {
-            writeln!(out, "event = {}", q(event))?;
-        }
-        if let Some(site) = &self.entry.site {
-            writeln!(out, "site = {}", q(site))?;
-        }
-        Ok(out)
-    }
-}
 
 const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options", "all"];
 
@@ -116,7 +77,7 @@ fn schedules(
             let s = Suggestion {
                 id: slug(&format!("{queue} schedule")),
                 title: format!("{queue} schedule"),
-                entry: Entry { entry, actor: "Scheduler".into(), event: None, site: Some(site) },
+                entry: Entry { entry, actor: "Scheduler".into(), event: None, site: Some(site), language: None },
                 at: format!("{}:{}", f.rel, line(f.text, start)),
                 package: None,
             };
@@ -263,7 +224,13 @@ fn route_suggestion(f: &workspace::File<'_>, name: &str, start: u32, title: Stri
     Suggestion {
         id: slug(key),
         title,
-        entry: Entry { entry: format!("{}#{name}", f.rel), actor: actor.into(), event: None, site: Some(format!("{}:{key}", f.rel)) },
+        entry: Entry {
+            entry: format!("{}#{name}", f.rel),
+            actor: actor.into(),
+            event: None,
+            site: Some(format!("{}:{key}", f.rel)),
+            language: None,
+        },
         at: format!("{}:{}", f.rel, line(f.text, start)),
         package: None,
     }
@@ -314,33 +281,10 @@ fn stage(f: &workspace::File<'_>, name: &str, def: &FnDef<'_>) -> Option<Suggest
     Some(Suggestion {
         id: slug(class),
         title: class.to_owned(),
-        entry: Entry { entry: format!("{}#{name}", f.rel), actor: "Queue".into(), event: None, site: None },
+        entry: Entry { entry: format!("{}#{name}", f.rel), actor: "Queue".into(), event: None, site: None, language: None },
         at: format!("{}:{}", f.rel, line(f.text, start)),
         package: None,
     })
-}
-
-/// `create-enrichment-review` from `CreateEnrichmentReview`, `SUBMIT_ROUTE` or `/users/:id`.
-#[must_use]
-pub fn slug(s: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            if c.is_ascii_uppercase() && prev_lower {
-                out.push('-');
-            }
-            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-            out.push(c.to_ascii_lowercase());
-        } else {
-            prev_lower = false;
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
-        }
-    }
-    let out = out.trim_matches('-').to_owned();
-    if out.is_empty() { "use-case".into() } else { out }
 }
 
 struct Routes<'f, 'a> {
@@ -3320,7 +3264,7 @@ fn files(f: &workspace::File<'_>, program: &Program<'_>, points: &[EntryPoint]) 
                 Suggestion {
                     id: slug(&format!("{names} {route}")),
                     title: format!("{names} /{route}"),
-                    entry: Entry { entry: format!("{}#{name}", f.rel), actor: actor.clone(), event: None, site: None },
+                    entry: Entry { entry: format!("{}#{name}", f.rel), actor: actor.clone(), event: None, site: None, language: None },
                     at: format!("{}:{}", f.rel, line(f.text, start)),
                     package: None,
                 },
@@ -3870,7 +3814,7 @@ impl<'a> Entries<'_, 'a> {
         let by_arg = title.and_then(|i| handler_arg(&it.arguments, i)).and_then(|a| self.text(a));
         let by_key = self.prop.as_ref().filter(|(at, _)| *at == it.span.start).map(|(_, k)| k.clone());
         let title = by_arg.or(by_key).map_or_else(|| last.clone(), |t| format!("{last} {t}"));
-        let entry = |entry: String, site: Option<String>| Entry { entry, actor: actor.clone(), event: None, site };
+        let entry = |entry: String, site: Option<String>| Entry { entry, actor: actor.clone(), event: None, site, language: None };
         let rel = &self.file.rel;
         match self.inside {
             Some(f) => {
@@ -4012,7 +3956,7 @@ impl<'a> Entries<'_, 'a> {
                 _ => continue,
             };
             let title = format!("{component} {what} {event}");
-            let entry = Entry { entry: format!("{rel}#{component}"), actor, event: Some(event), site: Some(site) };
+            let entry = Entry { entry: format!("{rel}#{component}"), actor, event: Some(event), site: Some(site), language: None };
             self.push(attr.span.start, attr.span.start, title, entry);
         }
     }
@@ -4523,6 +4467,7 @@ mod tests {
             actor: "User".into(),
             event: Some("Click".into()),
             site: Some("main.tsx:open".into()),
+            language: None,
         };
         let h = crate::check::check_sources(&sources, &[("open".to_owned(), e)], &catalog);
         assert!(h[0].problem.is_some(), "{h:?}");
@@ -4531,7 +4476,8 @@ mod tests {
     /// How the use case `main.ts#main` at `site` checks: its problem, if any.
     fn site_problem(main: &str, site: &str) -> Option<String> {
         let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
-        let e = crate::Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+        let e =
+            crate::Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()), language: None };
         crate::check::check_sources(&sources, &[("s".to_owned(), e)], &Catalog::builtin()).remove(0).problem
     }
 
@@ -4596,6 +4542,7 @@ mod tests {
             actor: "Scheduler".into(),
             event: None,
             site: Some("main.ts:digest:schedule".into()),
+            language: None,
         };
         let h = crate::check::check_sources(&sources, &[("digest".to_owned(), e.clone())], &catalog);
         assert_eq!(h[0].problem, None, "{h:?}");
@@ -4613,7 +4560,7 @@ mod tests {
             files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
         );
         let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
-        let e = crate::Entry { entry: entry.into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+        let e = crate::Entry { entry: entry.into(), actor: "Scheduler".into(), event: None, site: Some(site.into()), language: None };
         let h = crate::check::check_sources(&sources, &[("case".to_owned(), e.clone())], &catalog);
         let opts = crate::Options { catalog, ..crate::Options::new(crate::Tier::One, crate::Level::Function) };
         let to = crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).map_or_else(
@@ -5708,7 +5655,13 @@ mod tests {
         let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
         let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
         let found = super::find(&ws, &programs).into_iter().map(|s| format!("{} | {}", s.id, s.entry.site.unwrap_or_default())).collect();
-        let e = crate::Entry { entry: entry.into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+        let e = crate::Entry {
+            entry: entry.into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some(site.into()),
+            language: None,
+        };
         let h = crate::check::check_sources(&sources, &[("case".to_owned(), e)], &catalog);
         (found, h[0].problem.clone())
     }
@@ -5739,6 +5692,7 @@ mod tests {
             actor: "User".into(),
             event: Some("Click".into()),
             site: Some("Page.tsx:mark".into()),
+            language: None,
         };
         let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
         crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
@@ -5810,6 +5764,7 @@ mod tests {
             actor: "User".into(),
             event: Some("Click".into()),
             site: Some("Page.tsx:mark".into()),
+            language: None,
         };
         crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function)).unwrap();
     }
@@ -5860,6 +5815,7 @@ mod tests {
             actor: "User".into(),
             event: Some("Click".into()),
             site: Some("Page.tsx:save".into()),
+            language: None,
         };
         crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function)).unwrap();
     }
@@ -5885,6 +5841,7 @@ mod tests {
             actor: "User".into(),
             event: Some("Click".into()),
             site: Some("Page.tsx:save".into()),
+            language: None,
         };
         let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
         crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap_or_else(|err| panic!("{made}: {err}"));
@@ -5932,6 +5889,7 @@ mod tests {
                 actor: "User".into(),
                 event: Some("Click".into()),
                 site: Some(format!("Page.tsx:{name}")),
+                language: None,
             };
             let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
             crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap_or_else(|err| panic!("{text}: {err}"));
@@ -5979,6 +5937,7 @@ mod tests {
             actor: "User".into(),
             event: Some("Click".into()),
             site: Some("Component.tsx:save".into()),
+            language: None,
         };
         let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
         crate::analyze_sources(&sources, Path::new("/src"), &e, &opts).unwrap();
@@ -6045,6 +6004,7 @@ mod tests {
             actor: "User".into(),
             event: Some("Click".into()),
             site: Some("App.tsx:save".into()),
+            language: None,
         };
         let s = super::Suggestion { id: "save".into(), title: "Save".into(), entry, at: "App.tsx:3".into(), package: None };
         let toml = s.to_toml("src").unwrap();

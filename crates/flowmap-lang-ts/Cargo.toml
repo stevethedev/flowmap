@@ -1,0 +1,27 @@
+[package]
+name = "flowmap-lang-ts"
+description = "Flowmap's TypeScript and JavaScript frontend: oxc facts and the native TypeScript compiler, never running the code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flowmap-model.workspace = true
+oxc_allocator = "=0.158.0"
+oxc_ast = "=0.158.0"
+oxc_ast_visit = "=0.158.0"
+oxc_parser = "=0.158.0"
+oxc_span = "=0.158.0"
+serde.workspace = true
+serde_json.workspace = true
+toml = "1"
+ts-rs = { version = "12", optional = true }
+
+[features]
+# TypeScript declarations of the types the app's webview reads (crates/flowmap-app/ui/src/bindings.ts).
+ts = ["dep:ts-rs", "flowmap-model/ts"]
+
+[lints]
+workspace = true

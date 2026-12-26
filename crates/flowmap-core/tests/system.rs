@@ -14,7 +14,7 @@ fn a_job_one_use_case_adds_reaches_the_stage_that_runs_it() {
     opts.catalog = Catalog::builtin()
         .with(Catalog::parse("[[sink]]\nmodule = \"./queues\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\n").unwrap());
     let case = |id: &str, entry: &str, actor: &str| {
-        let e = Entry { entry: entry.into(), actor: actor.into(), event: None, site: None };
+        let e = Entry { entry: entry.into(), actor: actor.into(), event: None, site: None, language: None };
         Case { id: id.into(), title: id.into(), touches: analyze_model(&src, &e, &opts).unwrap().touches() }
     };
     let v = system(&[case("decide", "decide.ts#onDecide", "Client"), case("deliver", "deliver.ts#DeliveryStage.handle", "Queue")]);
@@ -29,7 +29,7 @@ fn many_use_cases_from_one_parse_match_each_on_its_own() {
     let entries: Vec<Entry> =
         [("decide.ts#onDecide", "Client"), ("deliver.ts#DeliveryStage.handle", "Queue"), ("decide.ts#onDecide", "Host")]
             .into_iter()
-            .map(|(e, a)| Entry { entry: e.into(), actor: a.into(), event: None, site: None })
+            .map(|(e, a)| Entry { entry: e.into(), actor: a.into(), event: None, site: None, language: None })
             .collect();
     // Enough cases for several threads, each with its own parse.
     let cases: Vec<_> = (0..20).map(|i| (entries[i % entries.len()].clone(), flowmap_core::flow::Names::default())).collect();
@@ -47,7 +47,7 @@ fn each_use_case_is_handed_on_as_it_is_walked_and_a_stop_ends_the_rest() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");
-    let e = Entry { entry: "decide.ts#onDecide".into(), actor: "Client".into(), event: None, site: None };
+    let e = Entry { entry: "decide.ts#onDecide".into(), actor: "Client".into(), event: None, site: None, language: None };
     let cases: Vec<_> = (0..20).map(|_| (e.clone(), flowmap_core::flow::Names::default())).collect();
     let catalog = Catalog::builtin();
     let seen = Mutex::new(Vec::new());
@@ -79,7 +79,13 @@ fn a_stage_event_hands_its_job_to_the_queue_it_names() {
     opts.catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let src = dir.join("src");
     let case = |event: &str| {
-        let e = Entry { entry: "main.ts#main".into(), actor: "Queue".into(), event: None, site: Some(format!("main.ts:{event}")) };
+        let e = Entry {
+            entry: "main.ts#main".into(),
+            actor: "Queue".into(),
+            event: None,
+            site: Some(format!("main.ts:{event}")),
+            language: None,
+        };
         Case { id: event.into(), title: event.into(), touches: analyze_model(&src, &e, &opts).unwrap().touches() }
     };
     let v = system(&[
@@ -110,7 +116,13 @@ fn stage_events_with_one_setup_read_as_each_alone() {
         .into_iter()
         .map(|ev| {
             (
-                Entry { entry: "main.ts#main".into(), actor: "Queue".into(), event: None, site: Some(format!("main.ts:{ev}")) },
+                Entry {
+                    entry: "main.ts#main".into(),
+                    actor: "Queue".into(),
+                    event: None,
+                    site: Some(format!("main.ts:{ev}")),
+                    language: None,
+                },
                 flowmap_core::flow::Names::default(),
             )
         })
@@ -135,7 +147,7 @@ fn a_schedule_gives_its_job_to_the_queue_its_stage_runs_from() {
     opts.catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let src = dir.join("src");
     let case = |id: &str, entry: &str, actor: &str, site: Option<&str>| {
-        let e = Entry { entry: entry.into(), actor: actor.into(), event: None, site: site.map(str::to_owned) };
+        let e = Entry { entry: entry.into(), actor: actor.into(), event: None, site: site.map(str::to_owned), language: None };
         Case { id: id.into(), title: id.into(), touches: analyze_model(&src, &e, &opts).unwrap_or_else(|e| panic!("{id}: {e}")).touches() }
     };
     let v = system(&[
@@ -170,6 +182,7 @@ fn a_schedule_gives_its_job_to_the_queue_its_stage_runs_from() {
         actor: "Scheduler".into(),
         event: None,
         site: Some("worker/main.ts:digest:schedule".into()),
+        language: None,
     };
     let trace = analyze_model(&src, &digest, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(!trace.contains("'now'"), "{trace}");
@@ -192,7 +205,13 @@ fn each_site_of_a_shared_setup_is_handed_on_as_it_finishes() {
         .into_iter()
         .map(|ev| {
             (
-                Entry { entry: "main.ts#main".into(), actor: "Queue".into(), event: None, site: Some(format!("main.ts:{ev}")) },
+                Entry {
+                    entry: "main.ts#main".into(),
+                    actor: "Queue".into(),
+                    event: None,
+                    site: Some(format!("main.ts:{ev}")),
+                    language: None,
+                },
                 flowmap_core::flow::Names::default(),
             )
         })
@@ -226,9 +245,9 @@ fn each_site_of_a_shared_setup_is_handed_on_as_it_finishes() {
 /// The targets of what a Scheduler use case of `files` at `site` hands to actors, with `catalog`.
 fn scheduled_targets(files: &[(&str, &str)], catalog: &str, site: &str) -> Vec<Option<String>> {
     let root = PathBuf::from("/project/src");
-    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let sources = flowmap_core::Files::new(files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
     let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
-    let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+    let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()), language: None };
     let m = flowmap_core::analyze_sources(&sources, &root, &e, &opts).unwrap_or_else(|e| panic!("{site}: {e}"));
     m.touches().into_iter().filter(|t| !t.from_actor && t.actor == "Queue").map(|t| t.target).collect()
 }
@@ -403,12 +422,12 @@ fn a_tagged_template_sink_goes_to_the_queue_its_value_names_from_its_own_line() 
     ]
     .join("\n");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".into(), src)]);
+    let sources = flowmap_core::Files::new(vec![("main.ts".into(), src)]);
     let mut opts = Options::new(Tier::One, Level::Function);
     opts.catalog = Catalog::builtin().with(
         Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\ntarget_arg = 0\nactor = \"Queue\"\n").unwrap(),
     );
-    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
     let model = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
     // The interpolation a sink's `target_arg` picks names the queue; one that names nothing is
     // nowhere known, not the receiver's queue (Rule 6.14).
@@ -435,7 +454,7 @@ fn a_tag_tries_the_catalog_in_a_calls_order_sink_then_callback_then_actor() {
     ]
     .join("\n");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".into(), src)]);
+    let sources = flowmap_core::Files::new(vec![("main.ts".into(), src)]);
     let mut opts = Options::new(Tier::One, Level::Function);
     opts.catalog = Catalog::builtin().with(
         Catalog::parse(concat!(
@@ -446,7 +465,7 @@ fn a_tag_tries_the_catalog_in_a_calls_order_sink_then_callback_then_actor() {
         ))
         .unwrap(),
     );
-    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
     let model = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
     let all = |b: &str| b.to_owned();
     assert_eq!(model.calls_between(&all, "main.ts#main", "actor:Queue"), ["main.ts:4", "main.ts:5"]);
@@ -459,7 +478,7 @@ fn queue_clients_made_alike_keep_their_own_queues_when_a_walk_is_reused() {
     let mut opts = Options::new(Tier::One, Level::Function);
     opts.catalog = Catalog::builtin()
         .with(Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"enqueue\"\npayload = 1\nactor = \"Queue\"\n").unwrap());
-    let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let targets: std::collections::BTreeSet<Option<String>> =
         analyze_model(&src, &e, &opts).unwrap().touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
     assert_eq!(targets, [Some("alpha".to_owned()), Some("beta".to_owned())].into_iter().collect(), "{targets:?}");
@@ -471,7 +490,7 @@ fn clients_naming_one_queue_keep_their_own_lines_when_a_walk_is_reused() {
     let mut opts = Options::new(Tier::One, Level::Function);
     opts.catalog = Catalog::builtin()
         .with(Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"enqueue\"\npayload = 1\nactor = \"Queue\"\n").unwrap());
-    let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let targets: std::collections::BTreeSet<Option<String>> =
         analyze_model(&src, &e, &opts).unwrap().touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
     let want = [Some("alpha".to_owned()), Some("beta".to_owned()), Some("gamma".to_owned())];
@@ -486,7 +505,7 @@ fn queue_targets(dir: &str) -> Vec<Option<String>> {
         Catalog::parse("[[sink]]\nmodule = \"./queues\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\n")
             .unwrap_or_default(),
     );
-    let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     analyze_model(&src, &e, &opts)
         .map(|m| m.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect())
         .unwrap_or_default()
@@ -562,12 +581,12 @@ fn a_dotted_sink_target_is_named_whole() {
     let main = "export async function main(context: { dispatch(q: string, job: unknown): Promise<void> }) {\n\
                 \x20 await context.dispatch('billing.digest', { id: 1 })\n}\n";
     let root = PathBuf::from("/project/src");
-    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".into(), main.into())]);
+    let sources = flowmap_core::Files::new(vec![("main.ts".into(), main.into())]);
     let mut opts = Options::new(Tier::One, Level::Function);
     opts.catalog = Catalog::builtin().with(
         Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\ntarget_arg = 0\nactor = \"Queue\"\n").unwrap(),
     );
-    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
     let model = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
     let targets: Vec<Option<String>> = model.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
     assert_eq!(targets, [Some("billing-digest".to_owned())]);
@@ -734,9 +753,15 @@ fn a_schedule_keeps_the_gap_of_an_unresolved_call_its_add_is_given() {
                 export async function main(build: () => object, other: () => object) {\n  const q = new Queue('mail')\n  \
                 other()\n  await q.add('tick', build(), { repeat: { every: 1000 } })\n}\n";
     let root = PathBuf::from("/project/src");
-    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".to_owned(), main.to_owned())]);
+    let sources = flowmap_core::Files::new(vec![("main.ts".to_owned(), main.to_owned())]);
     let opts = Options::new(Tier::One, Level::Function);
-    let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some("main.ts:mail:schedule".into()) };
+    let e = Entry {
+        entry: "main.ts#main".into(),
+        actor: "Scheduler".into(),
+        event: None,
+        site: Some("main.ts:mail:schedule".into()),
+        language: None,
+    };
     let trace = flowmap_core::analyze_sources(&sources, &root, &e, &opts).unwrap().trace_at(Level::Function).to_string();
     let gaps: Vec<&str> = trace.lines().filter(|l| l.starts_with("gap ")).collect();
     assert_eq!(gaps, ["gap main.ts#main : unbalanced {_}", "gap main.ts#main : unresolved-call build main.ts:5"], "{trace}");
@@ -745,9 +770,9 @@ fn a_schedule_keeps_the_gap_of_an_unresolved_call_its_add_is_given() {
 /// The trace of `main.ts#main` run by the Scheduler for `site`, one file at Tier 1.
 fn schedule_trace(main: &str, site: &str) -> String {
     let root = PathBuf::from("/project/src");
-    let sources = flowmap_core::Sources::from_files(&root, vec![("main.ts".to_owned(), main.to_owned())]);
+    let sources = flowmap_core::Files::new(vec![("main.ts".to_owned(), main.to_owned())]);
     let opts = Options::new(Tier::One, Level::Function);
-    let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()) };
+    let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()), language: None };
     flowmap_core::analyze_sources(&sources, &root, &e, &opts).unwrap().trace_at(Level::Function).to_string()
 }
 

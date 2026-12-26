@@ -7,7 +7,7 @@ use flowmap_core::{Entry, Level, Options, Tier, analyze_model};
 use std::path::{Path, PathBuf};
 
 fn entry(entry: &str, site: Option<&str>) -> Entry {
-    Entry { entry: entry.into(), actor: "Queue".into(), event: None, site: site.map(str::to_owned) }
+    Entry { entry: entry.into(), actor: "Queue".into(), event: None, site: site.map(str::to_owned), language: None }
 }
 
 fn brief(h: &Health) -> String {
@@ -92,6 +92,7 @@ fn a_dom_event_named_by_a_prop_is_broken() {
         actor: "User".into(),
         event: Some("Click".into()),
         site: Some(format!("components/Row.tsx:{site}")),
+        language: None,
     };
     let cases =
         vec![("prop".to_owned(), click("onActivate")), ("prop-member".to_owned(), click("open")), ("made".to_owned(), click("remove"))];

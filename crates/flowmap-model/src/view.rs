@@ -4,7 +4,7 @@
 //! Box ids: `.` is the system, `a/b/` a folder, `a/b/c.ts` a file, `a/b/c.ts#f` a function,
 //! `store:a/b/c.ts#S.x` a store, `actor:User` an actor.
 
-use crate::flow::Model;
+use crate::model::Model;
 use crate::trace::{Kind, Trace, split_set};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,7 +44,8 @@ pub struct Tree {
 }
 
 /// The chain of containers from the system down to `b`, `b` included.
-pub(crate) fn chain(b: &str) -> Vec<String> {
+#[must_use]
+pub fn chain(b: &str) -> Vec<String> {
     if b.starts_with("actor:") {
         return vec![b.to_owned()];
     }

@@ -24,7 +24,9 @@ fixtures/
 - **Blessing.** `--bless` rewrites `expected.trace`; the diff is reviewed like code.
 - **Scope.** One fixture exercises one rule, though its trace contains every fact the fixture produces. The reference trace under Acceptance exercises all rules together.
 
-In the listings below, a `// file.ts` line names the file and is not part of it; line numbers in traces count from the file's real first line. `entry.json` may also carry `"event"` (the datum an event actor gives) and `"site"` (`file:line` of the handler, when the entry box holds several).
+In the listings below, a `// file.ts` line names the file and is not part of it; line numbers in traces count from the file's real first line. `entry.json` may also carry `"event"` (the datum an event actor gives), `"site"` (`file:line` of the handler, when the entry box holds several) and `"language"` (the id of the language the code is in, `typescript`; left out, the language that reads the entry's file).
+
+The Rules describe the TypeScript and JavaScript frontend (`flowmap-lang-ts`). Another language's frontend writes the same trace format, so everything drawn from a trace is the same for every language (design: Languages); `crates/flowmap-core/tests/languages.rs` checks this with a test-only language.
 
 ## Output: the trace format
 

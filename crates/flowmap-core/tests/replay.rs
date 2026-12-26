@@ -82,7 +82,7 @@ fn excalidraw_history_replay() {
         }
         let started = std::time::Instant::now();
         // As the app does: a changed tsconfig or package.json starts the compiler afresh.
-        if changes.touches_config() {
+        if flowmap_core::tsgo::touches_config(&changes) {
             kept = flowmap_core::open_tsgo(&opts).unwrap();
             reopened += 1;
         } else {

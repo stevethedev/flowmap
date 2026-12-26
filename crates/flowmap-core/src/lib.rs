@@ -1,145 +1,249 @@
-//! Flowmap core: reads a TypeScript workspace without executing anything in it and
-//! produces the data flow trace defined in `docs/analyzer-spec.md`.
+//! Flowmap core: reads a codebase without executing anything in it and produces the data flow trace
+//! defined in `docs/analyzer-spec.md`.
+//!
+//! The analysis is a language's (`flowmap-lang-ts` for TypeScript and JavaScript); what it found, and everything
+//! drawn from it, is `flowmap-model`'s. This crate is the one place that names languages: [`Languages`] picks
+//! each use case's language and hands it the work (design: Languages).
 
-mod arena;
-pub mod catalog;
-pub mod check;
-pub mod compare;
-pub mod diagnostics;
-pub mod export;
-pub mod flow;
-#[cfg(feature = "git")]
-pub mod history;
-pub mod suggest;
-pub mod system;
-pub mod trace;
-pub mod tsgo;
-pub mod unknown;
-pub mod view;
-mod workspace;
-pub use workspace::Sources;
+pub use flowmap_lang_ts::*;
+pub use flowmap_model::lang::{Done, FileChanges, Files, Kept, Language, Session, Settings};
+pub use flowmap_model::{arena, catalog, compare, diagnostics, export, model, system, trace, unknown, view};
 
-use serde::Deserialize;
-use std::fmt;
-use std::path::{Path, PathBuf};
+use flowmap_model::health::Health;
+use flowmap_model::lang::entry_file;
+use flowmap_model::suggestion::Suggestion;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
-pub use trace::{Tier, Trace};
+/// The languages Flowmap reads, in the order a file's language is looked for.
+pub struct Languages(Vec<Box<dyn Language>>);
 
-/// A use case's entry, as written in a fixture's `entry.json` (spec: "How to use this spec").
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Entry {
-    /// `file#function`, relative to the workspace's `src/`.
-    pub entry: String,
-    /// `Host`, `User` or `Server`.
-    pub actor: String,
-    /// The datum an event actor gives, e.g. `Click`.
-    #[serde(default)]
-    pub event: Option<String>,
-    /// `file:line` of the handler, when the entry box holds several.
-    #[serde(default)]
-    pub site: Option<String>,
+impl std::fmt::Debug for Languages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|l| l.id())).finish()
+    }
 }
 
-impl Entry {
+impl Default for Languages {
+    /// Every language Flowmap has, at Tier 1.
+    fn default() -> Self {
+        Self::new(vec![Box::new(TypeScript::default())])
+    }
+}
+
+impl Languages {
+    /// These languages, the first that reads a file being its language.
+    #[must_use]
+    pub fn new(langs: Vec<Box<dyn Language>>) -> Self {
+        Self(langs)
+    }
+
+    /// Every language Flowmap has, with the Tier 2 tools `opts` names.
+    #[must_use]
+    pub fn for_options(opts: &Options) -> Self {
+        Self::new(vec![Box::new(TypeScript { tsc: opts.tsc.clone(), tsconfig: opts.tsconfig.clone() })])
+    }
+
+    /// The language of `entry`'s code: the one it names, else the first that reads its file as source.
+    ///
     /// # Errors
     ///
-    /// `AnalyzeError::Io` when `path` cannot be read, and `AnalyzeError::BadEntry` when it is not
-    /// an entry.
-    pub fn load(path: &Path) -> Result<Self, AnalyzeError> {
-        let text = std::fs::read_to_string(path).map_err(|e| AnalyzeError::Io(path.into(), e))?;
-        serde_json::from_str(&text).map_err(|e| AnalyzeError::BadEntry(path.into(), e.to_string()))
-    }
-}
-
-/// Granularity of the written trace (Rule 10).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Function,
-    File,
-    Folder,
-}
-
-impl Level {
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "fn" | "function" => Self::Function,
-            "file" => Self::File,
-            "folder" => Self::Folder,
-            _ => return None,
-        })
+    /// `AnalyzeError::NoLanguage` when it names a language Flowmap does not have, or none reads its file.
+    pub fn of(&self, entry: &Entry) -> Result<&dyn Language, AnalyzeError> {
+        let file = entry_file(entry);
+        let picks = |l: &dyn Language| entry.language.as_ref().map_or_else(|| l.keeps(file) == Kept::Source, |id| l.id() == id);
+        self.0
+            .iter()
+            .map(AsRef::as_ref)
+            .find(|l| picks(*l))
+            .ok_or_else(|| AnalyzeError::NoLanguage(entry.language.clone().unwrap_or_else(|| file.to_owned())))
     }
 
-    /// The suffix of this level's golden file: `expected.trace`, `expected.level-file.trace`.
+    /// Whether some language reads the file at `rel`, as loading the folder would: it keeps the file, and enters
+    /// every folder on the way to it.
     #[must_use]
-    pub const fn golden_name(self) -> &'static str {
-        match self {
-            Self::Function => "expected.trace",
-            Self::File => "expected.level-file.trace",
-            Self::Folder => "expected.level-folder.trace",
+    pub fn keeps(&self, rel: &str) -> bool {
+        let folders = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+        self.0.iter().any(|l| l.keeps(rel) != Kept::No && folders.split('/').filter(|f| !f.is_empty()).all(|f| l.enters(f)))
+    }
+
+    /// Whether a change to the file at `path` can change some language's trace.
+    #[must_use]
+    pub fn watches(&self, path: &Path) -> bool {
+        self.0.iter().any(|l| l.watches(path))
+    }
+
+    /// Whether every language skips folders called `name` (dependencies, build output): a folder one language
+    /// reads is watched for it.
+    #[must_use]
+    pub fn skipped_dir(&self, name: &str) -> bool {
+        self.0.iter().all(|l| l.skipped_dir(name))
+    }
+
+    /// One use case, by its language; `session` as `Language::analyze` keeps it.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::NoLanguage` when no language reads it, and the language's own errors.
+    pub fn analyze(
+        &self,
+        src: &Path,
+        entry: &Entry,
+        settings: &Settings,
+        session: &mut Option<Box<dyn Session>>,
+    ) -> Result<model::Model, AnalyzeError> {
+        self.of(entry)?.analyze(src, entry, settings, session)
+    }
+
+    /// One use case of files already read, at Tier 1.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::NoLanguage` when no language reads it, and the language's own errors.
+    pub fn analyze_files(&self, root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<model::Model, AnalyzeError> {
+        self.of(entry)?.analyze_files(root, files, entry, settings)
+    }
+
+    /// Several use cases at Tier 1, each language walking its own; each result goes to `done` with its index in
+    /// `cases`. A case no language reads gets `AnalyzeError::NoLanguage`.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn analyze_each(
+        &self,
+        src: &Path,
+        cases: &[(Entry, model::Names)],
+        catalog: &catalog::Catalog,
+        stop: &AtomicBool,
+        done: &Done<'_>,
+    ) -> Result<(), AnalyzeError> {
+        for (lang, picked) in self.split(cases.iter().map(|(e, _)| e), done) {
+            let mine: Vec<(Entry, model::Names)> = picked.iter().filter_map(|&i| cases.get(i).cloned()).collect();
+            lang.analyze_each(src, &mine, catalog, stop, &|k, m| {
+                if let Some(&i) = picked.get(k) {
+                    done(i, m);
+                }
+            })?;
         }
+        Ok(())
     }
-}
 
-#[derive(Clone, Debug)]
-pub struct Options {
-    pub tier: Tier,
-    pub level: Level,
-    /// The project's tsconfig, for Tier 2.
-    pub tsconfig: Option<PathBuf>,
-    /// The pinned native TypeScript compiler, for Tier 2 (`tsgo::dev_binary`, or the
-    /// app's bundled sidecar).
-    pub tsc: Option<PathBuf>,
-    /// What calls leaving the workspace mean: the built-in catalog, plus a project's.
-    pub catalog: catalog::Catalog,
-    /// Names given in the app (Rule 2.11).
-    pub names: flow::Names,
-}
-
-impl Options {
-    #[must_use]
-    pub fn new(tier: Tier, level: Level) -> Self {
-        Self { tier, level, tsconfig: None, tsc: None, catalog: catalog::Catalog::builtin(), names: flow::Names::default() }
+    /// As `analyze_each`, the results in the cases' order.
+    ///
+    /// # Errors
+    ///
+    /// As `analyze_each`.
+    pub fn analyze_many(
+        &self,
+        src: &Path,
+        cases: &[(Entry, model::Names)],
+        catalog: &catalog::Catalog,
+    ) -> Result<Vec<Result<model::Model, AnalyzeError>>, AnalyzeError> {
+        let walked = std::sync::Mutex::new(Vec::new());
+        self.analyze_each(src, cases, catalog, &AtomicBool::new(false), &|i, m| {
+            walked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, m));
+        })?;
+        let mut walked = walked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        walked.sort_by_key(|(i, _)| *i);
+        debug_assert!(walked.iter().map(|(i, _)| *i).eq(0..cases.len()), "each case has exactly one result");
+        Ok(walked.into_iter().map(|(_, m)| m).collect())
     }
-}
 
-#[derive(Debug)]
-pub enum AnalyzeError {
-    Io(PathBuf, std::io::Error),
-    BadEntry(PathBuf, String),
-    /// `entry.json` names a function the workspace does not define.
-    EntryNotFound(String),
-    /// The entry's `site` names no event handler its render sets up.
-    SiteNotFound(String),
-    /// The analysis stage named here has not been written yet.
-    NotImplemented(&'static str),
-    /// A Tier 2 run could not start the TypeScript compiler.
-    Tier2(String),
-}
-
-impl fmt::Display for AnalyzeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(p, e) => write!(f, "{}: {e}", p.display()),
-            Self::BadEntry(p, e) => write!(f, "{}: bad entry.json: {e}", p.display()),
-            Self::EntryNotFound(e) => write!(f, "entry `{e}` not found"),
-            Self::SiteNotFound(s) => {
-                write!(f, "no handler at site `{s}`: has the code moved?")
+    /// The use cases every language finds under `src` (Rule 6.13), language by language.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn suggest(&self, src: &Path, catalog: &catalog::Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
+        let mut all = Vec::new();
+        for lang in &self.0 {
+            all.extend(lang.suggest(src, catalog)?);
+        }
+        // Across languages a repeated `delivery-stage` is `delivery-stage-2`, or the next number no id has.
+        // Every id a language gave is taken first, so only repeats change. With `n` suggestions at most
+        // `n` ids are taken, so one of `-2` to `-(n + 1)` is free.
+        let free = 2..=all.len() + 1;
+        let mut taken: std::collections::BTreeSet<String> = all.iter().map(|s| s.id.clone()).collect();
+        let mut given = std::collections::BTreeSet::new();
+        for s in &mut all {
+            if !given.insert(s.id.clone()) {
+                let id = free.clone().map(|n| format!("{}-{n}", s.id)).find(|id| !taken.contains(id)).unwrap_or_default();
+                taken.insert(id.clone());
+                s.id = id;
             }
-            Self::NotImplemented(stage) => write!(f, "not implemented yet: {stage}"),
-            Self::Tier2(e) => write!(f, "Tier 2 unavailable: {e}"),
         }
+        Ok(all)
+    }
+
+    /// Whether each of `cases` still finds its code (Rule 6.17), in the cases' order. A case no language reads
+    /// needs attention as one whose code is gone does.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn check(&self, src: &Path, cases: &[(String, Entry)], catalog: &catalog::Catalog) -> Result<Vec<Health>, AnalyzeError> {
+        let mut all = Vec::new();
+        for lang in &self.0 {
+            let mine: Vec<(String, Entry)> = cases.iter().filter(|(_, e)| self.of(e).is_ok_and(|l| l.id() == lang.id())).cloned().collect();
+            if !mine.is_empty() {
+                all.extend(lang.check(src, &mine, catalog)?);
+            }
+        }
+        for (id, e) in cases {
+            if let Err(err) = self.of(e) {
+                all.push(Health {
+                    id: id.clone(),
+                    entry: e.entry.clone(),
+                    site: e.site.clone(),
+                    problem: Some(err.to_string()),
+                    candidates: Vec::new(),
+                    key_site: None,
+                });
+            }
+        }
+        all.sort_by_key(|h| cases.iter().position(|(id, _)| *id == h.id));
+        Ok(all)
+    }
+
+    /// The files of `src` some language reads.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when a folder, or a source file, cannot be read.
+    pub fn load(&self, src: &Path) -> Result<Files, AnalyzeError> {
+        let mut all = std::collections::BTreeMap::new();
+        for lang in &self.0 {
+            for (rel, text) in Files::load(src, lang.as_ref())?.into_vec() {
+                all.entry(rel).or_insert(text);
+            }
+        }
+        Ok(Files::new(all.into_iter().collect()))
+    }
+
+    /// Each language with the indices of the entries it reads; the rest get `AnalyzeError::NoLanguage` from `done`.
+    fn split<'e>(&self, entries: impl Iterator<Item = &'e Entry>, done: &Done<'_>) -> Vec<(&dyn Language, Vec<usize>)> {
+        let mut by: Vec<(&dyn Language, Vec<usize>)> = Vec::new();
+        for (i, entry) in entries.enumerate() {
+            match self.of(entry) {
+                Ok(lang) => match by.iter_mut().find(|(l, _)| l.id() == lang.id()) {
+                    Some((_, picked)) => picked.push(i),
+                    None => by.push((lang, vec![i])),
+                },
+                Err(e) => done(i, Err(e)),
+            }
+        }
+        by
     }
 }
 
-impl std::error::Error for AnalyzeError {}
+/// The settings every language takes, from `opts`.
+#[must_use]
+pub fn settings(opts: &Options) -> Settings {
+    Settings { tier: opts.tier, level: opts.level, catalog: opts.catalog.clone(), names: opts.names.clone() }
+}
 
-/// Analyzes the workspace rooted at `src` for one use case.
-///
-/// Pipeline (design doc, "Analysis pipeline"): per-file oxc facts, sidecar resolution
-/// (Tier 2 only), framework rules, function summaries, use-case slicing, then exchanges,
-/// identity, annotations and balance. Each stage lands with the fixtures that test it.
+/// Analyzes the folder `src` for one use case, in its language.
 ///
 /// # Errors
 ///
@@ -152,301 +256,151 @@ pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, Analy
 ///
 /// # Errors
 ///
-/// As `analyze_with`.
-pub fn analyze_model(src: &Path, entry: &Entry, opts: &Options) -> Result<flow::Model, AnalyzeError> {
-    analyze_with(src, entry, opts, None)
+/// `AnalyzeError::NoLanguage` when no language reads the entry, and its language's errors.
+pub fn analyze_model(src: &Path, entry: &Entry, opts: &Options) -> Result<model::Model, AnalyzeError> {
+    analyze_keeping(src, entry, opts, &mut None)
 }
 
-/// One use case of sources already read, such as the code at an earlier commit (design: Comparing commits).
-///
-/// Always Tier 1, whatever `opts.tier` says: no compiler reads them. `root` names the folder they are
-/// read as being in.
+/// Like `analyze_model`, with the session (TypeScript's compiler) in `slot`: one kept there is used, and at
+/// Tier 2 with an empty slot the one this run starts is left in it for the next run.
 ///
 /// # Errors
 ///
-/// `AnalyzeError::EntryNotFound` or `AnalyzeError::SiteNotFound` when the entry is not in
-/// the sources.
-pub fn analyze_sources(sources: &Sources, root: &Path, entry: &Entry, opts: &Options) -> Result<flow::Model, AnalyzeError> {
-    let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
-    let mut broken = Vec::new();
-    let programs = workspace::parse(sources, &allocs, &mut broken);
-    let ws = workspace::Workspace::index(sources, &programs, &opts.catalog);
-    let mut m = flow::run(&ws, entry, root, None)?;
-    m.rename(&opts.names);
-    m.diagnostics = diagnose(&ws, broken, Vec::new());
-    Ok(m)
+/// As `analyze_model`.
+pub fn analyze_keeping(
+    src: &Path,
+    entry: &Entry,
+    opts: &Options,
+    slot: &mut Option<Box<dyn Session>>,
+) -> Result<model::Model, AnalyzeError> {
+    Languages::for_options(opts).analyze(src, entry, &settings(opts), slot)
 }
 
-/// Opens the Tier 2 compiler for `opts`, to keep between analyses (`analyze_with`).
+/// One use case of files already read, such as the code at an earlier commit (design: Comparing commits).
+///
+/// Always Tier 1, whatever `opts.tier` says. `root` names the folder they are read as being in.
 ///
 /// # Errors
 ///
-/// `AnalyzeError::Tier2` when `opts` names no compiler or tsconfig, or the compiler does not
-/// open the project, and `AnalyzeError::Io` when the tsconfig cannot be found.
-pub fn open_tsgo(opts: &Options) -> Result<tsgo::Tsgo, AnalyzeError> {
-    let tsc = opts.tsc.as_deref().ok_or_else(|| AnalyzeError::Tier2("no tsc binary".into()))?;
-    let cfg = opts.tsconfig.as_deref().ok_or_else(|| AnalyzeError::Tier2("no tsconfig".into()))?;
-    let cfg = std::fs::canonicalize(cfg).map_err(|e| AnalyzeError::Io(cfg.into(), e))?;
-    tsgo::Tsgo::open(tsc, &cfg).map_err(|e| AnalyzeError::Tier2(e.to_string()))
+/// `AnalyzeError::NoLanguage` when no language reads the entry, `EntryNotFound` or `SiteNotFound` when it
+/// is not in the files.
+pub fn analyze_sources(files: &Files, root: &Path, entry: &Entry, opts: &Options) -> Result<model::Model, AnalyzeError> {
+    Languages::for_options(opts).analyze_files(root, files, entry, &settings(opts))
 }
 
-/// Files, syntax errors, import resolution and stage times, for the diagnostics panel.
-fn diagnose(ws: &workspace::Workspace<'_>, broken: Vec<diagnostics::Broken>, stages: Vec<diagnostics::Stage>) -> diagnostics::Diagnostics {
-    let mut d = diagnostics::Diagnostics { files: u32::try_from(ws.files.len()).unwrap_or(u32::MAX), broken, stages, ..Default::default() };
-    let mut packages = std::collections::BTreeSet::new();
-    for f in &ws.files {
-        let mut seen = std::collections::BTreeSet::new();
-        for imp in f.imports.values() {
-            if !seen.insert(imp.module.as_str()) {
-                continue;
-            }
-            // `./en.json`, `./font.woff2`: assets, not sources.
-            let last = imp.module.rsplit('/').next().unwrap_or("");
-            let asset =
-                last.rsplit_once('.').is_some_and(|(_, ext)| !matches!(ext, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts"))
-                    && !last.starts_with('.');
-            if asset && imp.file.is_none() {
-                continue;
-            }
-            if !ws.is_workspace_specifier(&imp.module) {
-                packages.insert(imp.module.as_str());
-                continue;
-            }
-            d.imports += 1;
-            if imp.file.is_some() {
-                d.resolved += 1;
-            } else if d.unresolved.len() < 50 {
-                d.unresolved.push(diagnostics::Unresolved { file: f.rel.clone(), specifier: imp.module.clone() });
-            }
-        }
+/// One TypeScript use case with the compiler `kept` from an earlier analysis (the Tier 2 tests' way in).
+///
+/// # Errors
+///
+/// `AnalyzeError::NoLanguage` when the entry is not TypeScript's, and `flowmap_lang_ts::analyze_with`'s errors.
+pub fn analyze_with(src: &Path, entry: &Entry, opts: &Options, kept: Option<&mut tsgo::Tsgo>) -> Result<model::Model, AnalyzeError> {
+    let langs = Languages::for_options(opts);
+    let lang = langs.of(entry)?;
+    if lang.id() != TypeScript::default().id() {
+        return Err(AnalyzeError::NoLanguage(lang.id().to_owned()));
     }
-    d.packages = u32::try_from(packages.len()).unwrap_or(u32::MAX);
-    d
+    flowmap_lang_ts::analyze_with(src, entry, opts, kept)
 }
 
-/// Like `analyze_model`, with a compiler kept from an earlier analysis at Tier 2.
-///
-/// The app updates it with the files that changed instead of starting it again. Its result must equal a
-/// fresh analysis (design: Incremental).
+/// Several use cases of one folder at Tier 1, for the system view (design: System view), in the cases' order.
 ///
 /// # Errors
 ///
-/// `AnalyzeError::Io` when `src` cannot be read, `AnalyzeError::Tier2` when the compiler
-/// cannot be opened or fails, and the entry errors of `flow::run`.
-pub fn analyze_with(src: &Path, entry: &Entry, opts: &Options, kept: Option<&mut tsgo::Tsgo>) -> Result<flow::Model, AnalyzeError> {
-    stages(src, entry, opts, kept).0
-}
-
-/// Like `analyze_with`, with the compiler in `slot`; at Tier 2 with an empty slot, the
-/// compiler this run starts is left in it for the next run.
-///
-/// # Errors
-///
-/// As `analyze_with`.
-pub fn analyze_keeping(src: &Path, entry: &Entry, opts: &Options, slot: &mut Option<tsgo::Tsgo>) -> Result<flow::Model, AnalyzeError> {
-    let (model, opened) = stages(src, entry, opts, slot.as_mut());
-    if opened.is_some() {
-        *slot = opened;
-    }
-    model
-}
-
-/// Several use cases of one folder at Tier 1, for the system view (design: System view).
-///
-/// The folder is loaded, parsed and indexed once, and each entry walked on its own. Each result is what
-/// `analyze_model` gives for that entry with those names.
-///
-/// # Errors
-///
-/// `AnalyzeError::Io` when `src` cannot be read; each entry's own result carries its errors.
-///
-/// # Panics
-///
-/// If a walk thread panics.
+/// `AnalyzeError::Io` when `src` cannot be read; each case's own result carries its errors.
 pub fn analyze_many(
     src: &Path,
-    cases: &[(Entry, flow::Names)],
+    cases: &[(Entry, model::Names)],
     catalog: &catalog::Catalog,
-) -> Result<Vec<Result<flow::Model, AnalyzeError>>, AnalyzeError> {
-    let walked: std::sync::Mutex<Vec<(usize, Result<flow::Model, AnalyzeError>)>> = std::sync::Mutex::new(Vec::new());
-    let go = std::sync::atomic::AtomicBool::new(false);
-    analyze_each(src, cases, catalog, &go, &|i, m| walked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, m)))?;
-    let mut walked = walked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    walked.sort_by_key(|(i, _)| *i);
-    debug_assert!(walked.iter().map(|(i, _)| *i).eq(0..cases.len()), "each case is in exactly one job");
-    Ok(walked.into_iter().map(|(_, m)| m).collect())
+) -> Result<Vec<Result<model::Model, AnalyzeError>>, AnalyzeError> {
+    Languages::default().analyze_many(src, cases, catalog)
 }
 
-/// As `analyze_many`, each result handed to `done` as soon as it is walked.
-///
-/// `done` gets the result's index in `cases`, from whichever thread walked it (design: Teaching
-/// Flowmap, ranking use cases). Once `stop` is set, the walks not yet started are skipped.
+/// As `analyze_many`, each result handed to `done` with its index in `cases` as soon as it is walked. Once
+/// `stop` is set, the walks not yet started are skipped.
 ///
 /// # Errors
 ///
 /// `AnalyzeError::Io` when `src` cannot be read.
-///
-/// # Panics
-///
-/// If a walk thread panics.
 pub fn analyze_each(
     src: &Path,
-    cases: &[(Entry, flow::Names)],
+    cases: &[(Entry, model::Names)],
     catalog: &catalog::Catalog,
-    stop: &std::sync::atomic::AtomicBool,
-    done: &(dyn Fn(usize, Result<flow::Model, AnalyzeError>) + Sync),
+    stop: &AtomicBool,
+    done: &Done<'_>,
 ) -> Result<(), AnalyzeError> {
-    type Job<'c> = Vec<(usize, &'c (Entry, flow::Names))>;
-    let sources = Sources::load(src)?;
-    let root = std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e))?;
-    // The parsed code cannot be shared across threads, so each thread parses its own copy
-    // of the shared text and walks its share of the cases: a parse costs less than a walk
-    // when there are many. At most four copies, to bound memory.
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(4).min(cases.len().div_ceil(8)).max(1);
-    // Use cases that are sites of one entry and actor (a worker's stage events) share one
-    // setup: a job is one such group, or one use case on its own. Each case keeps its index.
-    let mut groups: arena::Arena<Job<'_>> = arena::Arena::new();
-    let mut by_entry: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
-    for (i, case) in cases.iter().enumerate() {
-        let e = &case.0;
-        if e.site.is_some() && e.event.is_none() {
-            let g = *by_entry.entry((e.entry.as_str(), e.actor.as_str())).or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-            groups.at_mut(g).push((i, case));
-        } else {
-            groups.push(vec![(i, case)]);
-        }
-    }
-    let walk_share = |share: &[&Job<'_>]| {
-        if stop.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
-        let mut broken = Vec::new();
-        let programs = workspace::parse(&sources, &allocs, &mut broken);
-        let ws = workspace::Workspace::index(&sources, &programs, catalog);
-        // Each model says which files did not parse, as a single run's does: a diagram made
-        // without them is not trusted. No stage times: the parse is shared.
-        let diagnostics = diagnose(&ws, broken, Vec::new());
-        for job in share {
-            if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            let hand_on = |(i, (_, names)): &(usize, &(Entry, flow::Names)), m: Result<flow::Model, AnalyzeError>| {
-                done(
-                    *i,
-                    m.map(|mut m| {
-                        m.rename(names);
-                        m.diagnostics = diagnostics.clone();
-                        m
-                    }),
-                );
-            };
-            if let [one @ (_, (entry, _))] = job.as_slice() {
-                hand_on(one, flow::run(&ws, entry, &root, None));
-            } else {
-                // Each site is handed on as it is run, so progress does not wait for the group.
-                let entries: Vec<Entry> = job.iter().map(|(_, (e, _))| e.clone()).collect();
-                flow::run_sites_each(&ws, &entries, &root, &mut |k, m| {
-                    if let Some(case) = job.get(k) {
-                        hand_on(case, m);
-                    }
-                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        std::ops::ControlFlow::Break(())
-                    } else {
-                        std::ops::ControlFlow::Continue(())
-                    }
-                });
-            }
-        }
-    };
-    // Largest jobs first, each to the thread with the least work so far.
-    let mut order: Vec<&Job<'_>> = groups.iter().collect();
-    order.sort_by_key(|g| std::cmp::Reverse(g.len()));
-    let mut shares: Vec<(usize, Vec<&Job<'_>>)> = vec![(0, Vec::new()); threads];
-    for g in order {
-        if let Some((load, share)) = shares.iter_mut().min_by_key(|(load, _)| *load) {
-            // A shared setup costs about as much as a few use cases on their own.
-            *load += if g.len() == 1 { 1 } else { 4 + g.len() / 4 };
-            share.push(g);
-        }
-    }
-    if threads == 1 {
-        for (_, share) in &shares {
-            walk_share(share);
-        }
-    } else {
-        std::thread::scope(|scope| {
-            // Every thread starts before the first join, so the walks run side by side.
-            let handles: Vec<_> = shares.iter().map(|(_, share)| scope.spawn(|| walk_share(share))).collect();
-            for h in handles {
-                h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-            }
-        });
-    }
-    Ok(())
+    Languages::default().analyze_each(src, cases, catalog, stop, done)
 }
 
-/// The analysis, and the compiler it started when none was kept.
-#[expect(clippy::print_stderr, reason = "FLOWMAP_TIMING=1 asks for each stage's time on stderr; it is off by default")]
-fn stages(
-    src: &Path,
-    entry: &Entry,
-    opts: &Options,
-    kept: Option<&mut tsgo::Tsgo>,
-) -> (Result<flow::Model, AnalyzeError>, Option<tsgo::Tsgo>) {
-    // FLOWMAP_TIMING=1 prints how long each stage took, to stderr; the diagnostics keep it.
-    let timing = std::env::var_os("FLOWMAP_TIMING").is_some();
-    let mut t = std::time::Instant::now();
-    let laps: std::cell::RefCell<Vec<diagnostics::Stage>> = std::cell::RefCell::default();
-    let mut lap = |stage: &str| {
-        let ms = t.elapsed().as_millis();
-        if timing {
-            eprintln!("{stage:>10}: {ms:>5} ms");
-        }
-        laps.borrow_mut().push(diagnostics::Stage { name: stage.to_owned(), millis: u32::try_from(ms).unwrap_or(u32::MAX) });
-        t = std::time::Instant::now();
-    };
-    // A new compiler takes most of a cold run (about 1 s on excalidraw): it starts while
-    // the sources load and parse.
-    std::thread::scope(|scope| {
-        let opening = (opts.tier == Tier::Two && kept.is_none()).then(|| scope.spawn(|| open_tsgo(opts)));
-        let sources = match Sources::load(src) {
-            Ok(s) => s,
-            Err(e) => return (Err(e), opening.and_then(|h| h.join().ok()?.ok())),
-        };
-        lap("load");
-        let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
-        let mut broken = Vec::new();
-        let programs = workspace::parse(&sources, &allocs, &mut broken);
-        lap("parse");
-        let ws = workspace::Workspace::index(&sources, &programs, &opts.catalog);
-        lap("index");
-        // Stage 2: Tier 2 answers what the walk cannot resolve from the code alone.
-        let mut opened = match opening.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))) {
-            Some(Ok(t)) => Some(t),
-            Some(Err(e)) => return (Err(e), None),
-            None => None,
-        };
-        let tsgo = match (opts.tier, kept) {
-            (Tier::One, _) => None,
-            (Tier::Two, Some(t)) => Some(t),
-            (Tier::Two, None) => opened.as_mut(),
-        };
-        lap("tsc open");
-        let model =
-            std::fs::canonicalize(src).map_err(|e| AnalyzeError::Io(src.into(), e)).and_then(|root| flow::run(&ws, entry, &root, tsgo));
-        lap("walk");
-        if timing {
-            eprintln!("{:>10}: {} files", "sources", sources.texts.len());
-        }
-        let model = model.map(|mut m| {
-            m.rename(&opts.names);
-            m.diagnostics = diagnose(&ws, broken, laps.take());
-            m
-        });
-        (model, opened)
-    })
+/// Whether a change to the file at `path` can change a trace, in any language.
+#[must_use]
+pub fn watches(path: &Path) -> bool {
+    Languages::default().watches(path)
+}
+
+/// Whether the app's watcher skips folders called `name`: every language skips them.
+#[must_use]
+pub fn skipped_dir(name: &str) -> bool {
+    Languages::default().skipped_dir(name)
+}
+
+/// Use cases the code probably has, in every language (Rule 6.13).
+pub mod suggest {
+    pub use flowmap_lang_ts::suggest::*;
+
+    use crate::{AnalyzeError, Languages, catalog::Catalog};
+    use std::path::Path;
+
+    /// The use cases under `src`, with the built-in catalog.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
+        suggest_with(src, &Catalog::builtin())
+    }
+
+    /// The use cases under `src`, with `catalog`'s entry points too.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn suggest_with(src: &Path, catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
+        Languages::default().suggest(src, catalog)
+    }
+}
+
+/// Whether use cases still find their code, in every language (Rule 6.17).
+pub mod check {
+    pub use flowmap_lang_ts::check::*;
+
+    use crate::{AnalyzeError, Entry, Languages, catalog::Catalog};
+    use std::path::Path;
+
+    /// Each of `cases`' health, in their order.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn check(src: &Path, cases: &[(String, Entry)], catalog: &Catalog) -> Result<Vec<Health>, AnalyzeError> {
+        Languages::default().check(src, cases, catalog)
+    }
+}
+
+/// The code at earlier commits, read for every language (design: Comparing commits).
+#[cfg(feature = "git")]
+pub mod history {
+    pub use flowmap_model::history::{Commit, HistoryError, commits};
+
+    use crate::{Files, Languages};
+    use std::path::Path;
+
+    /// The files of `folder` at the commit `rev` that some language reads.
+    ///
+    /// # Errors
+    ///
+    /// As `flowmap_model::history::sources_at`.
+    pub fn sources_at(folder: &Path, rev: &str) -> Result<Files, HistoryError> {
+        let langs = Languages::default();
+        flowmap_model::history::sources_at(folder, rev, &|rel| langs.keeps(rel))
+    }
 }

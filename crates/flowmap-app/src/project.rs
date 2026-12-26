@@ -34,6 +34,7 @@ pub(crate) const FORMAT: i64 = 1;
 /// event = "Click"
 /// site = "components/ImageExportDialog.tsx:438"
 /// ```
+/// `language = "typescript"` names the code's language; left out, the language that reads the entry's file.
 /// Unknown keys are refused by the flattened entry.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct UseCase {
@@ -653,7 +654,7 @@ mod tests {
             title: None,
             source: source.into(),
             tsconfig: None,
-            entry: Entry { entry: entry.into(), actor: "Client".into(), event: None, site: site.map(Into::into) },
+            entry: Entry { entry: entry.into(), actor: "Client".into(), event: None, site: site.map(Into::into), language: None },
         };
         let a = case("apps/a", "routes.ts#handler", Some("routes.ts:12"));
         let b = case("apps/b", "routes.ts#handler", Some("routes.ts:12"));
@@ -686,6 +687,17 @@ mod tests {
 
         let (dir, p) = project("[x]\nsource = \"..\"\nentry = \"a.ts#f\"\nactor = \"Host\"\n");
         assert!(matches!(p, Err(ProjectError::Outside(_))));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_use_case_may_name_its_language() {
+        let (dir, p) = project("[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\nlanguage = \"typescript\"\n");
+        assert_eq!(p.unwrap().cases["save"].entry.language.as_deref(), Some("typescript"));
+        drop(std::fs::remove_dir_all(dir));
+        // Left out, the entry's file says.
+        let (dir, p) = project("[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n");
+        assert_eq!(p.unwrap().cases["save"].entry.language, None);
         drop(std::fs::remove_dir_all(dir));
     }
 

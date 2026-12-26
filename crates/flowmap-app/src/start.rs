@@ -146,8 +146,8 @@ mod tests {
     fn a_keyed_start_is_titled_by_its_whole_key() {
         let text = "import * as queue from \"bullish\";\nexport function main(): void {\n  \
                     queue.on(\"digest:completed\", async (a: string) => a);\n  queue.get(\"/users/:id\", async (b: string) => b);\n}\n";
-        let sources = flowmap_core::Sources::from_files(std::path::Path::new("/src"), vec![("worker.ts".to_owned(), text.to_owned())]);
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "Host".into(), event: None, site: None };
+        let sources = flowmap_core::Files::new(vec![("worker.ts".to_owned(), text.to_owned())]);
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
         let m = flowmap_core::analyze_sources(&sources, std::path::Path::new("/src"), &entry, &Options::new(Tier::One, Level::Function))
             .unwrap();
         let tree = Tree::from_trace(&m.trace_at(Level::Function), "src");
@@ -178,7 +178,13 @@ mod tests {
         assert_eq!((case.source.as_str(), case.tsconfig.as_deref()), ("app", Some("app/tsconfig.json")));
         assert_eq!(
             case.entry,
-            Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) }
+            Entry {
+                entry: "worker.ts#main".into(),
+                actor: "Queue".into(),
+                event: None,
+                site: Some("worker.ts:digest".into()),
+                language: None
+            }
         );
     }
 }

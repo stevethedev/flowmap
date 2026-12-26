@@ -116,7 +116,7 @@ mod tests {
             src,
             source: ".".into(),
             tsconfig: None,
-            entry: flowmap_core::Entry { entry: entry.into(), actor: actor.into(), event: None, site: None },
+            entry: flowmap_core::Entry { entry: entry.into(), actor: actor.into(), event: None, site: None, language: None },
             name: "src".into(),
             catalog: Catalog::builtin().with(Catalog::parse(queue).unwrap()),
             names: flowmap_core::flow::Names::default(),

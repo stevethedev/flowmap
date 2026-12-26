@@ -18,10 +18,10 @@ use crate::{
     Started, Step, SuggestedUseCase, editor, forget_derived, forget_named, fresh, job, lock, millis, open_watching, places, project,
     run_job, settled, step, store_compiler, tsc, watch, write_atomic,
 };
+use flowmap_core::FileChanges;
 use flowmap_core::catalog::Teach;
 use flowmap_core::check::Health;
 use flowmap_core::flow::Model;
-use flowmap_core::tsgo::FileChanges;
 use flowmap_core::unknown::{Key, UnknownCall};
 use flowmap_core::view::{self, Path as DatumPath, Tree};
 use flowmap_core::{Level, Options, Tier};
@@ -1719,7 +1719,7 @@ mod tests {
             src,
             source: ".".into(),
             tsconfig: None,
-            entry: flowmap_core::Entry { entry: entry.into(), actor: actor.into(), event: None, site: None },
+            entry: flowmap_core::Entry { entry: entry.into(), actor: actor.into(), event: None, site: None, language: None },
             name: "src".into(),
             catalog: flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(queue).unwrap()),
             names: flowmap_core::flow::Names::default(),
