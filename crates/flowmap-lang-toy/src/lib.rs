@@ -136,7 +136,7 @@ impl Walk<'_> {
     fn run(&mut self, id: &str, mut env: BTreeMap<String, D>, depth: usize) -> Result<BTreeSet<D>, AnalyzeError> {
         let f = self.fns.get(id).ok_or_else(|| AnalyzeError::EntryNotFound(id.to_owned()))?;
         if depth > MAX_DEPTH {
-            self.parts.gaps.insert((id.to_owned(), "calls too deep".to_owned()));
+            self.parts.gaps.insert((id.to_owned(), format!("depth-limit calls deeper than {MAX_DEPTH}")));
             return Ok(BTreeSet::new());
         }
         self.parts.code.insert(id.to_owned(), format!("{}:{}", f.file, f.line));

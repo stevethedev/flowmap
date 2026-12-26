@@ -166,3 +166,39 @@ fn files_are_read_for_every_language_once() {
     assert!(!langs.keeps("jobs/.cache/stage.toy"));
     drop(std::fs::remove_dir_all(src));
 }
+
+#[test]
+fn a_recursive_toy_function_stops_at_a_depth_limit_gap() {
+    let files = Files::new(vec![("a.toy".into(), "fn again x\n  call a.toy#again x\n  return x\n".into())]);
+    let opts = Options::new(Tier::One, Level::Function);
+    let m = both().analyze_files(Path::new("/src"), &files, &entry("a.toy#again", "Host"), &settings(&opts)).unwrap();
+    let t = trace(&m);
+    assert!(t.contains("gap a.toy#again : depth-limit "), "{t}");
+}
+
+#[test]
+fn the_typescript_call_with_a_kept_compiler_refuses_another_language() {
+    let src = mixed_folder("with");
+    let opts = Options::new(Tier::One, Level::Function);
+    let cobol = Entry { language: Some("cobol".into()), ..entry("decide.ts#onDecide", "Client") };
+    assert!(matches!(flowmap_core::analyze_with(&src, &cobol, &opts, None), Err(AnalyzeError::NoLanguage(l)) if l == "cobol"));
+    let toy = Entry { language: Some("toy".into()), ..entry("decide.ts#onDecide", "Client") };
+    assert!(matches!(flowmap_core::analyze_with(&src, &toy, &opts, None), Err(AnalyzeError::NoLanguage(l)) if l == "toy"));
+    assert!(flowmap_core::analyze_with(&src, &entry("decide.ts#onDecide", "Client"), &opts, None).is_ok_and(|m| !trace(&m).is_empty()));
+    drop(std::fs::remove_dir_all(src));
+}
+
+#[test]
+fn suggestion_ids_are_unique_across_languages() {
+    let src = mixed_folder("ids");
+    let langs = both();
+    let ts_id = langs.suggest(&src, &queue_catalog()).unwrap().into_iter().find(|s| s.entry.entry.starts_with("deliver.ts#")).unwrap().id;
+    // A toy stage whose suggestion takes the same id as a TypeScript one.
+    std::fs::write(src.join("stage.toy"), format!("fn handle job\n  runs-from {ts_id}\n  return job\n")).unwrap();
+    let found = langs.suggest(&src, &queue_catalog()).unwrap();
+    let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
+    let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    assert!(ids.contains(&ts_id.as_str()) && ids.contains(&format!("{ts_id}-2").as_str()), "{ids:?}");
+    drop(std::fs::remove_dir_all(src));
+}

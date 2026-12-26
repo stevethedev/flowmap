@@ -159,6 +159,15 @@ impl Languages {
         for lang in &self.0 {
             all.extend(lang.suggest(src, catalog)?);
         }
+        // Each language's ids are unique; across them, a repeated `delivery-stage` is `delivery-stage-2`.
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        for s in &mut all {
+            let n = seen.entry(s.id.clone()).or_default();
+            *n += 1;
+            if *n > 1 {
+                s.id = format!("{}-{n}", s.id);
+            }
+        }
         Ok(all)
     }
 
@@ -272,6 +281,20 @@ pub fn analyze_keeping(
 /// is not in the files.
 pub fn analyze_sources(files: &Files, root: &Path, entry: &Entry, opts: &Options) -> Result<model::Model, AnalyzeError> {
     Languages::for_options(opts).analyze_files(root, files, entry, &settings(opts))
+}
+
+/// One TypeScript use case with the compiler `kept` from an earlier analysis (the Tier 2 tests' way in).
+///
+/// # Errors
+///
+/// `AnalyzeError::NoLanguage` when the entry is not TypeScript's, and `flowmap_lang_ts::analyze_with`'s errors.
+pub fn analyze_with(src: &Path, entry: &Entry, opts: &Options, kept: Option<&mut tsgo::Tsgo>) -> Result<model::Model, AnalyzeError> {
+    let langs = Languages::for_options(opts);
+    let lang = langs.of(entry)?;
+    if lang.id() != TypeScript::default().id() {
+        return Err(AnalyzeError::NoLanguage(lang.id().to_owned()));
+    }
+    flowmap_lang_ts::analyze_with(src, entry, opts, kept)
 }
 
 /// Several use cases of one folder at Tier 1, for the system view (design: System view), in the cases' order.

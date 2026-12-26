@@ -1,6 +1,6 @@
 // Contrast of the colour pairs the UI draws, in both themes (design: Visual design).
 import { describe, expect, it } from "vitest";
-import exportRs from "../../../../flowmap-core/src/export.rs?raw";
+import exportRs from "../../../../flowmap-model/src/export.rs?raw";
 import tokens from "./tokens.css?raw";
 
 type Theme = "light" | "dark";
