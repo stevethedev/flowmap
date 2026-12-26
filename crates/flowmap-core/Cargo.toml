@@ -12,6 +12,8 @@ flowmap-lang-ts.workspace = true
 flowmap-model.workspace = true
 
 [dev-dependencies]
+# A second language, for the tests of the language interface (tests/languages.rs).
+flowmap-lang-toy.workspace = true
 serde_json.workspace = true
 
 [features]

@@ -1011,9 +1011,17 @@ dependencies = [
 name = "flowmap-core"
 version = "0.3.0"
 dependencies = [
+ "flowmap-lang-toy",
  "flowmap-lang-ts",
  "flowmap-model",
  "serde_json",
+]
+
+[[package]]
+name = "flowmap-lang-toy"
+version = "0.3.0"
+dependencies = [
+ "flowmap-model",
 ]
 
 [[package]]
