@@ -190,9 +190,9 @@ fn differ(then: &View, now: &View) -> (Vec<BoxChange>, Vec<ExchangeChange>, Vec<
 /// What differs between the use case then (`old`, `old_tree`) and now, for the boxes in
 /// `open`.
 pub fn compare(
-    old: &crate::flow::Model,
+    old: &crate::model::Model,
     old_tree: &Tree,
-    new: &crate::flow::Model,
+    new: &crate::model::Model,
     new_tree: &Tree,
     open: &BTreeSet<String>,
 ) -> Comparison {

@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flowmap-model.workspace = true
 oxc_allocator = "=0.158.0"
 oxc_ast = "=0.158.0"
 oxc_ast_visit = "=0.158.0"
@@ -22,7 +23,7 @@ gix = { version = "0.91", default-features = false, features = ["revision", "sha
 
 [features]
 # TypeScript declarations of the view types, for the app's webview (crates/flowmap-app/ui/src/bindings.ts).
-ts = ["dep:ts-rs"]
+ts = ["dep:ts-rs", "flowmap-model/ts"]
 # Earlier commits, for comparing a use case then and now (src/history.rs).
 git = ["dep:gix"]
 

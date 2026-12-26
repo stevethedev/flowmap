@@ -7,7 +7,7 @@
 //! A Prisma model is its own actor, `Database: enrichmentReview`, so the tables show which
 //! use cases they connect. Labels are each use case's own.
 
-use crate::flow::Touch;
+use crate::model::Touch;
 use crate::view::{BoxKind, Exchange, View, VisibleBox};
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1011,12 +1011,23 @@ dependencies = [
 name = "flowmap-core"
 version = "0.3.0"
 dependencies = [
+ "flowmap-model",
  "gix",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
  "oxc_parser",
  "oxc_span",
+ "serde",
+ "serde_json",
+ "toml",
+ "ts-rs",
+]
+
+[[package]]
+name = "flowmap-model"
+version = "0.3.0"
+dependencies = [
  "serde",
  "serde_json",
  "toml",

@@ -4,7 +4,7 @@
 //! says (the asker makes the result). They are listed so a person can teach Flowmap what
 //! the ones that matter do, with the keys a catalog entry could take, narrowest first.
 
-use crate::flow::Model;
+use crate::model::Model;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
