@@ -1021,7 +1021,6 @@ name = "flowmap-lang-ts"
 version = "0.3.0"
 dependencies = [
  "flowmap-model",
- "gix",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -1037,6 +1036,7 @@ dependencies = [
 name = "flowmap-model"
 version = "0.3.0"
 dependencies = [
+ "gix",
  "serde",
  "serde_json",
  "toml",

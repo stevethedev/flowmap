@@ -30,13 +30,7 @@ pub struct Tsgo {
     files: std::collections::HashMap<String, Vec<u8>>,
 }
 
-/// Files that changed on disk since the compiler's snapshot, as absolute paths.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FileChanges {
-    pub changed: Vec<PathBuf>,
-    pub created: Vec<PathBuf>,
-    pub deleted: Vec<PathBuf>,
-}
+pub use flowmap_model::lang::FileChanges;
 
 /// Files a change to which can change the trace, as the app's watcher passes them on.
 /// Build output and dependencies are skipped (design: Live updates, Filter).
@@ -54,19 +48,28 @@ pub fn skipped_dir(name: &str) -> bool {
     matches!(name, "node_modules" | "dist" | "build" | "target") || name.starts_with('.') && name != "." && name != ".."
 }
 
-impl FileChanges {
-    /// Whether a project or package configuration file is among the changes.
-    #[must_use]
-    pub fn touches_config(&self) -> bool {
-        self.changed.iter().chain(&self.created).chain(&self.deleted).filter_map(|p| p.file_name()?.to_str()).any(|n| {
-            n == "package.json"
-                || (n.starts_with("tsconfig") && Path::new(n).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
-        })
+/// Whether a project or package configuration file is among `changes`: it can change how every import
+/// resolves, so the compiler starts afresh (design: Live updates).
+#[must_use]
+pub fn touches_config(changes: &FileChanges) -> bool {
+    changes.changed.iter().chain(&changes.created).chain(&changes.deleted).filter_map(|p| p.file_name()?.to_str()).any(|n| {
+        n == "package.json" || (n.starts_with("tsconfig") && Path::new(n).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+    })
+}
+
+/// The compiler kept between analyses of one project: told which files changed, and started afresh when
+/// a configuration changes.
+impl flowmap_model::lang::Session for Tsgo {
+    fn apply(&mut self, changes: &FileChanges) -> Result<(), String> {
+        Self::update(self, changes).map_err(|e| e.to_string())
     }
 
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.created.is_empty() && self.deleted.is_empty()
+    fn needs_restart(&self, changes: &FileChanges) -> bool {
+        touches_config(changes)
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 }
 
@@ -441,10 +444,10 @@ mod tests {
         assert!(!is_source(Path::new("/p/dist/a.js")));
         assert!(!is_source(Path::new("/p/README.md")));
         let only = |p: &str| FileChanges { changed: vec![PathBuf::from(p)], ..FileChanges::default() };
-        assert!(only("/p/tsconfig.base.json").touches_config());
-        assert!(only("/p/packages/a/package.json").touches_config());
-        assert!(!only("/p/src/config.json").touches_config());
-        assert!(!only("/p/src/a.ts").touches_config());
+        assert!(touches_config(&only("/p/tsconfig.base.json")));
+        assert!(touches_config(&only("/p/packages/a/package.json")));
+        assert!(!touches_config(&only("/p/src/config.json")));
+        assert!(!touches_config(&only("/p/src/a.ts")));
     }
 
     #[test]

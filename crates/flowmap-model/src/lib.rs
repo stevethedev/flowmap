@@ -9,7 +9,12 @@ pub mod catalog;
 pub mod compare;
 pub mod diagnostics;
 pub mod export;
+pub mod health;
+#[cfg(feature = "git")]
+pub mod history;
+pub mod lang;
 pub mod model;
+pub mod suggestion;
 pub mod system;
 pub mod trace;
 pub mod unknown;
@@ -35,6 +40,10 @@ pub struct Entry {
     /// `file:line` of the handler, when the entry box holds several.
     #[serde(default)]
     pub site: Option<String>,
+    /// The language the code is in, by its id (`typescript`). Left out, the language that reads the entry's
+    /// file (design: Languages).
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl Entry {
@@ -90,6 +99,8 @@ pub enum AnalyzeError {
     NotImplemented(&'static str),
     /// A Tier 2 run could not start the TypeScript compiler.
     Tier2(String),
+    /// No language reads the entry's file, or the entry names a language Flowmap does not have.
+    NoLanguage(String),
 }
 
 impl fmt::Display for AnalyzeError {
@@ -103,6 +114,7 @@ impl fmt::Display for AnalyzeError {
             }
             Self::NotImplemented(stage) => write!(f, "not implemented yet: {stage}"),
             Self::Tier2(e) => write!(f, "Tier 2 unavailable: {e}"),
+            Self::NoLanguage(e) => write!(f, "no language reads `{e}`"),
         }
     }
 }

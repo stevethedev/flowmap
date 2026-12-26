@@ -3,9 +3,9 @@
 //! Only objects are read: no hook, filter, credential helper or other program the repository's
 //! configuration names ever runs, and configuration outside the repository is not read.
 
-use crate::workspace::{MAX_FILE_BYTES, Sources, is_kept};
+use crate::lang::{Files, MAX_FILE_BYTES};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -76,13 +76,13 @@ pub fn commits(folder: &Path, limit: usize) -> Result<Vec<Commit>, HistoryError>
     Ok(out)
 }
 
-/// The sources of `folder` as they were at commit `rev` (an id, or a name such as
-/// `HEAD~3`), with the same files the folder walk keeps; links are skipped.
+/// The files of `folder` as they were at commit `rev` (an id, or a name such as `HEAD~3`) that `keep` keeps,
+/// by path relative to `folder`, as a language's folder walk would read them; links are skipped.
 ///
 /// # Errors
 ///
 /// When `folder` is not in a git repository, `rev` names no commit, or a file cannot be read.
-pub fn sources_at(folder: &Path, rev: &str) -> Result<Sources, HistoryError> {
+pub fn sources_at(folder: &Path, rev: &str, keep: &dyn Fn(&str) -> bool) -> Result<Files, HistoryError> {
     let (repo, prefix) = open(folder)?;
     let commit = repo
         .rev_parse_single(rev)
@@ -106,7 +106,7 @@ pub fn sources_at(folder: &Path, rev: &str) -> Result<Sources, HistoryError> {
             continue;
         }
         let rel = e.filepath.to_string();
-        if !is_kept(&rel) {
+        if !keep(&rel) {
             continue;
         }
         let blob = repo.find_object(e.oid).map_err(err)?;
@@ -117,6 +117,5 @@ pub fn sources_at(folder: &Path, rev: &str) -> Result<Sources, HistoryError> {
             files.push((rel, text));
         }
     }
-    let root: PathBuf = std::fs::canonicalize(folder).map_err(err)?;
-    Ok(Sources::from_files(&root, files))
+    Ok(Files::new(files))
 }

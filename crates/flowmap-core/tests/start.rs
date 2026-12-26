@@ -65,7 +65,7 @@ fn a_function_handed_to_an_unknown_call_says_how_a_use_case_would_start_from_it(
     ];
     for u in model.unknown_calls() {
         for s in &u.starts {
-            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone(), language: None };
             let trace = analyze_model(&dir.join("src"), &started, &opts).unwrap().trace_at(Level::Function).to_string();
             let (want, not) = if erases.contains(&(u.site.as_str(), u.callee.as_str(), s.arg)) {
                 ("store.ts#erase", "store.ts#save")
@@ -95,7 +95,7 @@ fn a_start_is_offered_only_where_its_site_finds_it() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let schedule = model.unknown_calls().iter().find(|u| u.callee == "cron.schedule");
@@ -104,7 +104,7 @@ fn a_start_is_offered_only_where_its_site_finds_it() {
     assert_eq!(starts, [(0, "worker.ts#main", Some("worker.ts:4"))], "{:#?}", model.unknown_calls());
     for u in model.unknown_calls() {
         for s in &u.starts {
-            let started = Entry { entry: s.entry.clone(), actor: "Scheduler".into(), event: None, site: s.site.clone() };
+            let started = Entry { entry: s.entry.clone(), actor: "Scheduler".into(), event: None, site: s.site.clone(), language: None };
             let trace = analyze_model(&dir, &started, &opts).map(|m| m.trace_at(Level::Function).to_string());
             assert!(trace.as_ref().is_ok_and(|t| t.contains("store.ts#save")), "{s:?} is offered, but its site finds nothing: {trace:?}");
         }
@@ -129,14 +129,14 @@ fn a_function_made_in_a_dom_event_handler_offers_no_start() {
         "}\n",
     );
     std::fs::write(dir.join("app.tsx"), app).unwrap();
-    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process");
     assert!(process.is_some_and(|u| u.starts.is_empty()), "{:#?}", model.unknown_calls());
     for u in model.unknown_calls() {
         for s in &u.starts {
-            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone(), language: None };
             assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
         }
     }
@@ -159,13 +159,14 @@ fn a_function_in_an_object_argument_starts_by_the_call_key() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let route = model.unknown_calls().iter().find(|u| u.callee == "router.route").unwrap();
     let starts: Vec<_> = route.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
     assert_eq!(starts, [(0, "worker.ts#main", Some("worker.ts:/jobs"))], "{route:#?}");
-    let started = Entry { entry: "worker.ts#main".into(), actor: "Client".into(), event: None, site: Some("worker.ts:/jobs".into()) };
+    let started =
+        Entry { entry: "worker.ts#main".into(), actor: "Client".into(), event: None, site: Some("worker.ts:/jobs".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -189,12 +190,13 @@ fn a_function_in_a_spread_argument_runs_by_the_call_key() {
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
     let opts = Options::new(Tier::One, Level::Function);
     // Diagnostics offers it, at the spread's argument: the start that runs it.
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(1, "worker.ts#main".to_owned(), Some("worker.ts:digest".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) };
+    let started =
+        Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -220,7 +222,7 @@ fn an_object_argument_with_two_functions_offers_no_start() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let model = analyze_model(&dir, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let route = model.unknown_calls().iter().find(|u| u.callee == "router.route").unwrap();
     assert!(route.starts.is_empty(), "{route:#?}");
@@ -244,13 +246,13 @@ fn a_function_made_before_a_dom_event_handler_runs_offers_a_start() {
         "}\n",
     );
     std::fs::write(dir.join("app.tsx"), app).unwrap();
-    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
     let starts: Vec<_> = process.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
     assert_eq!(starts, [(1, "app.tsx#App", Some("app.tsx:4"))], "{process:#?}");
-    let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:4".into()) };
+    let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:4".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("actor:Queue") && trace.contains("store.ts#save"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -276,14 +278,15 @@ fn a_function_made_in_a_site_handler_offers_no_start() {
         "}\n",
     );
     std::fs::write(dir.join("routes.ts"), routes).unwrap();
-    let entry = Entry { entry: "routes.ts#routes".into(), actor: "Client".into(), event: None, site: Some("routes.ts:5".into()) };
+    let entry =
+        Entry { entry: "routes.ts#routes".into(), actor: "Client".into(), event: None, site: Some("routes.ts:5".into()), language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process");
     assert!(process.is_some_and(|u| u.starts.is_empty()), "{:#?}", model.unknown_calls());
     for u in model.unknown_calls() {
         for s in &u.starts {
-            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone(), language: None };
             assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
         }
     }
@@ -310,7 +313,13 @@ fn an_event_entry_runs_no_function_a_key_of_its_site_names() {
         "}\n",
     );
     std::fs::write(dir.join("app.tsx"), app).unwrap();
-    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("app.tsx:save".into()) };
+    let entry = Entry {
+        entry: "app.tsx#App".into(),
+        actor: "User".into(),
+        event: Some("Click".into()),
+        site: Some("app.tsx:save".into()),
+        language: None,
+    };
     let opts = Options::new(Tier::One, Level::Function);
     let trace = analyze_model(&dir, &entry, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#persist") && !trace.contains("store.ts#shutdown"), "{trace}");
@@ -338,13 +347,19 @@ fn a_factory_given_a_key_and_an_object_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
     let starts: Vec<_> = process.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
     assert_eq!(starts, [(1, "worker.ts#makeHandler", Some("worker.ts:8"))], "{process:#?}");
-    let started = Entry { entry: "worker.ts#makeHandler".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:8".into()) };
+    let started = Entry {
+        entry: "worker.ts#makeHandler".into(),
+        actor: "Queue".into(),
+        event: None,
+        site: Some("worker.ts:8".into()),
+        language: None,
+    };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -372,13 +387,14 @@ fn a_key_site_names_the_function_made_inside_its_call_not_a_factorys() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
     let starts: Vec<_> = process.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
     assert_eq!(starts, [(1, "worker.ts#main", Some("worker.ts:digest"))], "{process:#?}");
-    let started = Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) };
+    let started =
+        Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#erase"), "{trace}");
     assert!(!trace.contains("store.ts#save"), "{trace}");
@@ -405,13 +421,13 @@ fn a_call_reached_again_offers_the_function_a_later_visit_hands() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
     let starts: Vec<_> = process.starts.iter().map(|s| (s.arg, s.entry.as_str(), s.site.as_deref())).collect();
     assert_eq!(starts, [(1, "store.ts#save", None)], "{process:#?}");
-    let started = Entry { entry: "store.ts#save".into(), actor: "Queue".into(), event: None, site: None };
+    let started = Entry { entry: "store.ts#save".into(), actor: "Queue".into(), event: None, site: None, language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("actor:Queue"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -433,7 +449,7 @@ fn two_calls_to_one_callee_on_a_line_offer_only_the_shown_calls_functions() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let model = analyze_model(&dir, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process").unwrap();
     assert_eq!(process.args, ["\"a\"", "0"], "{process:#?}");
@@ -466,13 +482,14 @@ fn a_function_in_a_branch_a_caller_decided_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:10".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -506,13 +523,14 @@ fn a_function_in_a_switch_case_a_caller_decided_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:12".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:12".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:12".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -544,7 +562,7 @@ fn a_line_a_caller_decided_with_a_pruned_function_offers_no_start() {
         ]
         .concat();
         std::fs::write(dir.join("worker.ts"), worker).unwrap();
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let model = analyze_model(&dir, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
         let starts: Vec<_> = model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| s.site.clone())).collect();
         assert_eq!(starts, Vec::<Option<String>>::new(), "{name}: {:#?}", model.unknown_calls());
@@ -572,13 +590,14 @@ fn a_line_a_caller_decided_with_a_pruned_call_to_a_function_on_it_offers_no_star
         "export function register(flag: boolean): void { if (flag) before(); queue.later((b: string) => save(b)); }\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> = model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| s.site.clone())).collect();
     assert_eq!(starts, Vec::<Option<String>>::new(), "{:#?}", model.unknown_calls());
     // The line would have started the wrong function.
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:6".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:6".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -611,13 +630,19 @@ fn a_line_a_caller_decided_with_a_pruned_branch_making_no_function_starts_there(
         ]
         .concat();
         std::fs::write(dir.join("worker.ts"), worker).unwrap();
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let opts = Options::new(Tier::One, Level::Function);
         let model = analyze_model(&dir, &entry, &opts).unwrap();
         let starts: Vec<_> =
             model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
         assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:7".to_owned()))], "{name}: {:#?}", model.unknown_calls());
-        let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:7".into()) };
+        let started = Entry {
+            entry: "worker.ts#register".into(),
+            actor: "Queue".into(),
+            event: None,
+            site: Some("worker.ts:7".into()),
+            language: None,
+        };
         let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
         assert!(trace.contains("store.ts#save"), "{name}: {trace}");
         drop(std::fs::remove_dir_all(dir));
@@ -646,13 +671,14 @@ fn a_line_a_pruned_branch_only_ends_on_starts_there() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(0, "worker.ts#register".to_owned(), Some("worker.ts:9".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -684,13 +710,14 @@ fn a_key_a_callee_decided_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:8".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:8".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:8".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -750,7 +777,7 @@ fn a_function_made_in_a_returned_closure_offers_no_start() {
         std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
         let worker = ["import * as queue from \"bullish\";\n", "import { save } from \"./store\";\n", body].concat();
         std::fs::write(dir.join("worker.ts"), worker).unwrap();
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let opts = Options::new(Tier::One, Level::Function);
         let model = analyze_model(&dir, &entry, &opts).unwrap();
         let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process");
@@ -759,7 +786,7 @@ fn a_function_made_in_a_returned_closure_offers_no_start() {
         assert_eq!(starts, want, "{name}: {:#?}", model.unknown_calls());
         for u in model.unknown_calls() {
             for s in &u.starts {
-                let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+                let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone(), language: None };
                 let trace = analyze_model(&dir, &started, &opts).map(|m| m.trace_at(Level::Function).to_string());
                 assert!(
                     trace.as_ref().is_ok_and(|t| t.contains("store.ts#save")),
@@ -844,7 +871,7 @@ fn a_function_made_while_a_handed_closure_runs_offers_no_start() {
         std::fs::write(dir.join("store.ts"), "export function save(a: string): string {\n  return a;\n}\n").unwrap();
         let worker = ["import * as queue from \"bullish\";\n", "import { save } from \"./store\";\n", body].concat();
         std::fs::write(dir.join("worker.ts"), worker).unwrap();
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let opts = Options::new(Tier::One, Level::Function);
         let model = analyze_model(&dir, &entry, &opts).unwrap();
         let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process");
@@ -853,7 +880,7 @@ fn a_function_made_while_a_handed_closure_runs_offers_no_start() {
         assert_eq!(starts, want, "{name}: {:#?}", model.unknown_calls());
         for u in model.unknown_calls() {
             for s in &u.starts {
-                let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+                let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone(), language: None };
                 let trace = analyze_model(&dir, &started, &opts).map(|m| m.trace_at(Level::Function).to_string());
                 assert!(
                     trace.as_ref().is_ok_and(|t| t.contains("store.ts#save")),
@@ -900,7 +927,7 @@ fn a_function_a_reused_walk_makes_again_in_a_returned_closure_offers_no_start() 
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let process: Vec<_> = model.unknown_calls().iter().filter(|u| u.callee == "queue.process").collect();
@@ -908,7 +935,7 @@ fn a_function_a_reused_walk_makes_again_in_a_returned_closure_offers_no_start() 
     assert!(process.iter().all(|u| u.starts.is_empty()), "{process:#?}");
     for u in model.unknown_calls() {
         for s in &u.starts {
-            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone(), language: None };
             assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
         }
     }
@@ -946,13 +973,14 @@ fn a_caller_a_reused_walk_decided_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(1, "worker.ts#keep".to_owned(), Some("worker.ts:10".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#keep".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()) };
+    let started =
+        Entry { entry: "worker.ts#keep".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -983,7 +1011,7 @@ fn a_key_a_recursion_cut_decided_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> = model
@@ -993,7 +1021,8 @@ fn a_key_a_recursion_cut_decided_starts_at_its_line() {
         .filter(|(_, entry, _)| entry == "worker.ts#register")
         .collect();
     assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:9".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -1025,7 +1054,7 @@ fn a_key_above_a_depth_cut_starts_at_its_line() {
     worker.extend((1..63).map(|i| format!("function w{i}(): void {{ w{}(); }}\n", i + 1)));
     worker.push_str("function w63(): void { queue.process(\"digest\", (a: string) => erase(a)); }\n");
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> = model
@@ -1035,7 +1064,8 @@ fn a_key_above_a_depth_cut_starts_at_its_line() {
         .filter(|(_, entry, _)| entry == "worker.ts#register")
         .collect();
     assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:8".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:8".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:8".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     // The key would have started the wrong function.
@@ -1070,7 +1100,7 @@ fn a_key_above_an_inline_cut_starts_at_its_line() {
     worker.extend((1..32).rev().map(|i| format!(" const c{i} = (): void => c{}();", i + 1)));
     worker.push_str("\n  c1();\n  queue.process(\"digest\", (b: string) => save(b));\n}\n");
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> = model
@@ -1080,7 +1110,8 @@ fn a_key_above_an_inline_cut_starts_at_its_line() {
         .filter(|(_, entry, _)| entry == "worker.ts#register")
         .collect();
     assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:10".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     // The key would have started the wrong function.
@@ -1113,7 +1144,7 @@ fn a_function_inside_one_above_a_cut_does_not_take_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> = model
@@ -1123,7 +1154,8 @@ fn a_function_inside_one_above_a_cut_does_not_take_its_line() {
         .filter(|(_, entry, _)| entry == "worker.ts#register")
         .collect();
     assert_eq!(starts, [(0, "worker.ts#register".to_owned(), Some("worker.ts:9".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:9".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -1143,7 +1175,7 @@ fn a_line_a_recursion_cut_shares_offers_no_start() {
     let opts = Options::new(Tier::One, Level::Function);
     let register_starts = |worker: &str| {
         std::fs::write(dir.join("worker.ts"), worker).unwrap();
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let model = analyze_model(&dir, &entry, &opts).unwrap();
         model
             .unknown_calls()
@@ -1203,7 +1235,7 @@ fn a_key_above_a_reused_walks_recursion_cut_starts_at_its_line() {
         "function w4(): void { main(); }\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> = model
@@ -1213,7 +1245,8 @@ fn a_key_above_a_reused_walks_recursion_cut_starts_at_its_line() {
         .filter(|(_, entry, _)| entry == "worker.ts#keep")
         .collect();
     assert_eq!(starts, [(1, "worker.ts#keep".to_owned(), Some("worker.ts:10".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#keep".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()) };
+    let started =
+        Entry { entry: "worker.ts#keep".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:10".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -1241,14 +1274,14 @@ fn a_function_made_by_a_closure_a_handler_calls_offers_no_start() {
         "}\n",
     );
     std::fs::write(dir.join("app.tsx"), app).unwrap();
-    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let process = model.unknown_calls().iter().find(|u| u.callee == "queue.process");
     assert!(process.is_some_and(|u| u.starts.is_empty()), "{:#?}", model.unknown_calls());
     for u in model.unknown_calls() {
         for s in &u.starts {
-            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone() };
+            let started = Entry { entry: s.entry.clone(), actor: "Queue".into(), event: None, site: s.site.clone(), language: None };
             assert!(analyze_model(&dir, &started, &opts).is_ok(), "{s:?} is offered, but its site finds nothing");
         }
     }
@@ -1281,7 +1314,7 @@ fn a_function_in_a_stored_object_argument_starts_at_its_line() {
         ]
         .concat();
         std::fs::write(dir.join("worker.ts"), worker).unwrap();
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let opts = Options::new(Tier::One, Level::Function);
         let model = analyze_model(&dir, &entry, &opts).unwrap();
         let route = model.unknown_calls().iter().find(|u| u.callee == "router.route").unwrap();
@@ -1289,7 +1322,7 @@ fn a_function_in_a_stored_object_argument_starts_at_its_line() {
         let want: Vec<_> = want.into_iter().map(|(arg, entry, site)| (arg, entry, Some(site))).collect();
         assert_eq!(starts, want, "{name}: {route:#?}");
         for s in &route.starts {
-            let started = Entry { entry: s.entry.clone(), actor: "Client".into(), event: None, site: s.site.clone() };
+            let started = Entry { entry: s.entry.clone(), actor: "Client".into(), event: None, site: s.site.clone(), language: None };
             let trace = analyze_model(&dir, &started, &opts).map(|m| m.trace_at(Level::Function).to_string());
             assert!(trace.as_ref().is_ok_and(|t| t.contains("store.ts#save")), "{name}: {s:?} finds nothing: {trace:?}");
         }
@@ -1316,13 +1349,13 @@ fn a_key_a_named_jsx_handler_shares_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("app.tsx"), app).unwrap();
-    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(1, "app.tsx#App".to_owned(), Some("app.tsx:4".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:4".into()) };
+    let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:4".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#persist") && !trace.contains("store.ts#save") && !trace.contains("actor:User"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -1347,13 +1380,13 @@ fn a_key_a_module_level_jsx_handler_shares_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("app.tsx"), app).unwrap();
-    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(1, "app.tsx#App".to_owned(), Some("app.tsx:5".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:5".into()) };
+    let started = Entry { entry: "app.tsx#App".into(), actor: "Queue".into(), event: None, site: Some("app.tsx:5".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#persist") && !trace.contains("store.ts#save"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -1383,13 +1416,14 @@ fn a_true_test_without_an_else_a_caller_decided_starts_at_its_line() {
         "}\n",
     );
     std::fs::write(dir.join("worker.ts"), worker).unwrap();
-    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     let starts: Vec<_> =
         model.unknown_calls().iter().flat_map(|u| u.starts.iter().map(|s| (s.arg, s.entry.clone(), s.site.clone()))).collect();
     assert_eq!(starts, [(1, "worker.ts#register".to_owned(), Some("worker.ts:7".to_owned()))], "{:#?}", model.unknown_calls());
-    let started = Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:7".into()) };
+    let started =
+        Entry { entry: "worker.ts#register".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:7".into()), language: None };
     let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
     assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{trace}");
     drop(std::fs::remove_dir_all(dir));
@@ -1426,7 +1460,7 @@ fn a_line_an_entry_points_other_argument_shares_offers_no_start() {
         .unwrap();
         let mut opts = Options::new(Tier::One, Level::Function);
         opts.catalog = flowmap_core::catalog::Catalog::builtin().with(catalog);
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let model = analyze_model(&dir, &entry, &opts).unwrap();
         let starts: Vec<_> = model
             .unknown_calls()
@@ -1438,7 +1472,7 @@ fn a_line_an_entry_points_other_argument_shares_offers_no_start() {
         // Whatever is offered must run `save` when reopened, never `erase`.
         for (_, e, site) in &starts {
             let Some(site) = site else { continue };
-            let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()) };
+            let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()), language: None };
             let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
             assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{handler} {site}: {trace}");
         }
@@ -1480,7 +1514,7 @@ fn a_key_a_callers_object_decided_is_not_offered() {
         ]
         .concat();
         std::fs::write(dir.join("worker.ts"), worker).unwrap();
-        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None };
+        let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let opts = Options::new(Tier::One, Level::Function);
         let model = analyze_model(&dir, &entry, &opts).unwrap();
         let starts: Vec<_> = model
@@ -1492,7 +1526,7 @@ fn a_key_a_callers_object_decided_is_not_offered() {
         assert!(starts.iter().all(|(.., site)| site.as_deref() != Some("worker.ts:digest")), "{made}: {starts:?}");
         for (_, e, site) in &starts {
             let Some(site) = site else { continue };
-            let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()) };
+            let started = Entry { entry: e.clone(), actor: "Queue".into(), event: None, site: Some(site.clone()), language: None };
             let trace = analyze_model(&dir, &started, &opts).unwrap().trace_at(Level::Function).to_string();
             assert!(trace.contains("store.ts#save") && !trace.contains("store.ts#erase"), "{site}: {trace}");
         }
@@ -1518,7 +1552,7 @@ fn a_line_a_wrapped_jsx_handler_shares_offers_no_start() {
         "}\n",
     );
     std::fs::write(dir.join("app.tsx"), app).unwrap();
-    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let entry = Entry { entry: "app.tsx#App".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options::new(Tier::One, Level::Function);
     let model = analyze_model(&dir, &entry, &opts).unwrap();
     assert!(model.unknown_calls().iter().any(|u| u.site == "app.tsx:4"), "{:#?}", model.unknown_calls());

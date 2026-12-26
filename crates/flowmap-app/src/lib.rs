@@ -14,9 +14,9 @@ mod teach;
 mod updates;
 mod upkeep;
 
+use flowmap_core::FileChanges;
 use flowmap_core::diagnostics::Diagnostics;
 use flowmap_core::flow::Model;
-use flowmap_core::tsgo::FileChanges;
 use flowmap_core::view::{Tree, View};
 use flowmap_core::{Level, Options, Tier};
 use project::{Project, UseCaseSummary};
@@ -101,7 +101,7 @@ struct Earlier {
 struct Compiler {
     tsc: PathBuf,
     tsconfig: PathBuf,
-    tsgo: flowmap_core::tsgo::Tsgo,
+    session: Box<dyn flowmap_core::Session>,
 }
 
 impl App {
@@ -416,12 +416,12 @@ fn run_job(
         _ => None,
     };
     let mut slot = target.as_ref().and_then(|(tsc, tsconfig)| {
-        kept.filter(|c| &c.tsc == tsc && &c.tsconfig == tsconfig && !changes.touches_config())
-            .and_then(|mut c| (changes.is_empty() || c.tsgo.update(changes).is_ok()).then_some(c))
-            .map(|c| c.tsgo)
+        kept.filter(|c| &c.tsc == tsc && &c.tsconfig == tsconfig && !c.session.needs_restart(changes))
+            .and_then(|mut c| (changes.is_empty() || c.session.apply(changes).is_ok()).then_some(c))
+            .map(|c| c.session)
     });
     let model = flowmap_core::analyze_keeping(&job.src, &job.entry, &opts, &mut slot);
-    let compiler = target.zip(slot).map(|((tsc, tsconfig), tsgo)| Compiler { tsc, tsconfig, tsgo });
+    let compiler = target.zip(slot).map(|((tsc, tsconfig), session)| Compiler { tsc, tsconfig, session });
     let model = match model {
         Ok(m) => m,
         // A compiler that failed is dropped; after any other failure (code mid-edit, a
@@ -522,7 +522,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
 
 /// Whether a watcher event's path matters: a source file, or a folder that may hold some.
 fn watched(p: &std::path::Path) -> bool {
-    flowmap_core::tsgo::is_source(p) || p.extension().is_none()
+    flowmap_core::watches(p) || p.extension().is_none()
 }
 
 /// Whether the watcher of the project at `root` passes on an event at `p`: a watched path
@@ -557,7 +557,7 @@ fn folders(root: &std::path::Path) -> (Vec<PathBuf>, Vec<ignore::gitignore::Giti
             for e in entries.flatten() {
                 let name = e.file_name();
                 let keep = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
-                    && !name.to_str().is_none_or(flowmap_core::tsgo::skipped_dir)
+                    && !name.to_str().is_none_or(flowmap_core::skipped_dir)
                     && !ignored(&ignores, &e.path());
                 if keep {
                     out.push(e.path());
@@ -591,7 +591,7 @@ fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: 
     let mut paths = Vec::new();
     for p in ev.paths {
         let is_dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
-        let skipped = p.file_name().and_then(|n| n.to_str()).is_none_or(flowmap_core::tsgo::skipped_dir);
+        let skipped = p.file_name().and_then(|n| n.to_str()).is_none_or(flowmap_core::skipped_dir);
         // The watcher in the slot is another project's once that one is open.
         let ours = || same_root(lock(&app.state::<App>().root).as_deref(), root);
         // Made or renamed into place: either way it comes with no watch of its own yet.
@@ -624,7 +624,7 @@ fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: 
             paths.push((p, false));
         }
     }
-    for (p, inside_new) in paths.into_iter().filter(|(p, _)| flowmap_core::tsgo::is_source(p)) {
+    for (p, inside_new) in paths.into_iter().filter(|(p, _)| flowmap_core::watches(p)) {
         let real = std::fs::canonicalize(&p).unwrap_or_else(|_| {
             let dir = p.parent().and_then(|d| std::fs::canonicalize(d).ok());
             match (dir, p.file_name()) {

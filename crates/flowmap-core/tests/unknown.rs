@@ -236,8 +236,8 @@ fn a_seam_of_a_package_with_only_subpath_exports_is_listed() {
     let main = "import type { QueueProvider } from '@acme/q/types'\n\
                 export async function main(provider: QueueProvider) {\n  provider.createQueue('mail')\n}\n";
     let files = [("packages/q/package.json", package), ("packages/q/src/types.ts", types), ("main.ts", main)];
-    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let sources = flowmap_core::Files::new(files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
     let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
     let rows: Vec<String> = model
         .unknown_calls()
@@ -257,8 +257,8 @@ fn a_seam_typed_by_an_aliased_import_is_listed_by_its_exported_name() {
     let main = "import type { QueueProvider as Provider } from '@acme/q'\n\
                 export async function main(provider: Provider) {\n  provider.createQueue('mail')\n}\n";
     let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", types), ("main.ts", main)];
-    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let sources = flowmap_core::Files::new(files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
     let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
     let rows: Vec<String> = model
         .unknown_calls()
@@ -281,8 +281,8 @@ fn a_seam_method_an_interface_inherits_is_listed() {
     let main = "import type { QueueProvider, A } from '@acme/q'\n\
                 export async function main(provider: QueueProvider, a: A) {\n  provider.createQueue('mail')\n  a.missing()\n}\n";
     let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", types), ("main.ts", main)];
-    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let sources = flowmap_core::Files::new(files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
     let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
     let rows: Vec<String> = model
         .unknown_calls()
@@ -320,8 +320,8 @@ fn a_seam_exported_under_another_name_is_listed_by_its_public_name() {
         ],
     ];
     for files in layouts {
-        let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-        let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+        let sources = flowmap_core::Files::new(files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+        let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
         let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
         let rows: Vec<String> = model
             .unknown_calls()
@@ -343,8 +343,8 @@ fn a_seam_on_a_parameter_hiding_an_import_is_listed() {
     let main = "import type { QueueProvider } from '@acme/q'\nimport { provider } from './other'\n\
                 export async function main(provider: QueueProvider) {\n  provider.createQueue('mail')\n}\n";
     let files = [("packages/q/package.json", package), ("packages/q/src/index.ts", types), ("other.ts", other), ("main.ts", main)];
-    let sources = flowmap_core::Sources::from_files(&root, files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None };
+    let sources = flowmap_core::Files::new(files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
+    let e = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
     let model = flowmap_core::analyze_sources(&sources, &root, &e, &Options::new(Tier::One, Level::Function)).unwrap();
     let rows: Vec<String> = model
         .unknown_calls()

@@ -4,8 +4,6 @@
 
 pub mod check;
 pub mod flow;
-#[cfg(feature = "git")]
-pub mod history;
 pub mod suggest;
 pub mod tsgo;
 mod workspace;
@@ -15,6 +13,11 @@ pub use flowmap_model::{AnalyzeError, Entry, Level, Tier, Trace};
 use flowmap_model::{arena, catalog, diagnostics, model, unknown};
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use flowmap_model::health::Health;
+use flowmap_model::lang::{Done, Files, Kept, Language, Session, Settings};
+use flowmap_model::suggestion::Suggestion;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -35,6 +38,99 @@ impl Options {
     #[must_use]
     pub fn new(tier: Tier, level: Level) -> Self {
         Self { tier, level, tsconfig: None, tsc: None, catalog: catalog::Catalog::builtin(), names: flow::Names::default() }
+    }
+}
+
+/// The TypeScript and JavaScript frontend, with what Tier 2 needs: the pinned compiler and the project's
+/// tsconfig. Without them it analyzes at Tier 1 only.
+#[derive(Clone, Debug, Default)]
+pub struct TypeScript {
+    /// The pinned native TypeScript compiler (`tsgo::dev_binary`, or the app's bundled one).
+    pub tsc: Option<PathBuf>,
+    /// The project's tsconfig.
+    pub tsconfig: Option<PathBuf>,
+}
+
+impl TypeScript {
+    /// The analysis options for `settings`, with this frontend's compiler and tsconfig.
+    #[must_use]
+    pub fn options(&self, settings: &Settings) -> Options {
+        Options {
+            tier: settings.tier,
+            level: settings.level,
+            tsconfig: self.tsconfig.clone(),
+            tsc: self.tsc.clone(),
+            catalog: settings.catalog.clone(),
+            names: settings.names.clone(),
+        }
+    }
+}
+
+impl Language for TypeScript {
+    fn id(&self) -> &'static str {
+        "typescript"
+    }
+
+    fn keeps(&self, rel: &str) -> Kept {
+        if !workspace::is_kept(rel) {
+            Kept::No
+        } else if rel.rsplit('/').next() == Some("package.json") {
+            Kept::Optional
+        } else {
+            Kept::Source
+        }
+    }
+
+    fn enters(&self, name: &str) -> bool {
+        name != "node_modules" && !name.starts_with('.')
+    }
+
+    fn watches(&self, path: &Path) -> bool {
+        tsgo::is_source(path)
+    }
+
+    fn skipped_dir(&self, name: &str) -> bool {
+        tsgo::skipped_dir(name)
+    }
+
+    fn analyze(
+        &self,
+        src: &Path,
+        entry: &Entry,
+        settings: &Settings,
+        session: &mut Option<Box<dyn Session>>,
+    ) -> Result<model::Model, AnalyzeError> {
+        let opts = self.options(settings);
+        // A session of another language's is not this one's compiler: it is left alone.
+        let kept = session.as_mut().and_then(|s| s.as_any_mut().downcast_mut::<tsgo::Tsgo>());
+        let (model, opened) = stages(src, entry, &opts, kept);
+        if let Some(t) = opened {
+            *session = Some(Box::new(t));
+        }
+        model
+    }
+
+    fn analyze_files(&self, root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<model::Model, AnalyzeError> {
+        analyze_sources(&Sources::from_files(root, files.as_slice().to_vec()), root, entry, &self.options(settings))
+    }
+
+    fn analyze_each(
+        &self,
+        src: &Path,
+        cases: &[(Entry, model::Names)],
+        catalog: &catalog::Catalog,
+        stop: &AtomicBool,
+        done: &Done<'_>,
+    ) -> Result<(), AnalyzeError> {
+        analyze_each(src, cases, catalog, stop, done)
+    }
+
+    fn suggest(&self, src: &Path, catalog: &catalog::Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
+        suggest::suggest_with(src, catalog)
+    }
+
+    fn check(&self, src: &Path, cases: &[(String, Entry)], catalog: &catalog::Catalog) -> Result<Vec<Health>, AnalyzeError> {
+        check::check(src, cases, catalog)
     }
 }
 
@@ -172,7 +268,7 @@ pub fn analyze_many(
     catalog: &catalog::Catalog,
 ) -> Result<Vec<Result<flow::Model, AnalyzeError>>, AnalyzeError> {
     let walked: std::sync::Mutex<Vec<(usize, Result<flow::Model, AnalyzeError>)>> = std::sync::Mutex::new(Vec::new());
-    let go = std::sync::atomic::AtomicBool::new(false);
+    let go = AtomicBool::new(false);
     analyze_each(src, cases, catalog, &go, &|i, m| walked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, m)))?;
     let mut walked = walked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     walked.sort_by_key(|(i, _)| *i);
@@ -196,7 +292,7 @@ pub fn analyze_each(
     src: &Path,
     cases: &[(Entry, flow::Names)],
     catalog: &catalog::Catalog,
-    stop: &std::sync::atomic::AtomicBool,
+    stop: &AtomicBool,
     done: &(dyn Fn(usize, Result<flow::Model, AnalyzeError>) + Sync),
 ) -> Result<(), AnalyzeError> {
     type Job<'c> = Vec<(usize, &'c (Entry, flow::Names))>;

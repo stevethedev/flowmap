@@ -18,7 +18,7 @@ serde_json.workspace = true
 # TypeScript declarations of the view types, for the app's webview (crates/flowmap-app/ui/src/bindings.ts).
 ts = ["flowmap-lang-ts/ts", "flowmap-model/ts"]
 # Earlier commits, for comparing a use case then and now.
-git = ["flowmap-lang-ts/git"]
+git = ["flowmap-model/git"]
 
 [lints]
 workspace = true

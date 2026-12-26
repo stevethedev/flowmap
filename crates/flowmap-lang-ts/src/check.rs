@@ -17,35 +17,10 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
-use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// One use case's health.
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Health {
-    pub id: String,
-    /// What the use case says now.
-    pub entry: String,
-    pub site: Option<String>,
-    /// Why its entry or site finds nothing; none when it is fine.
-    pub problem: Option<String>,
-    /// Where a broken one may have gone, each from a name in the code.
-    pub candidates: Vec<Candidate>,
-    /// For a line site whose function a keyed call is handed: the key site, which survives
-    /// edits above it.
-    pub key_site: Option<String>,
-}
-
-/// An entry and site a broken use case may be pointed at, and why.
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct Candidate {
-    pub entry: String,
-    pub site: Option<String>,
-    pub why: String,
-}
+pub use flowmap_model::health::{Candidate, Health};
 
 /// Checks each of `cases`, all with their entries in `src`.
 ///
@@ -1221,7 +1196,8 @@ mod tests {
     fn health_with(files: &[(&str, &str)], catalog: &Catalog, entry: &str, site: &str, event: Option<&str>) -> Health {
         let sources =
             workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-        let e = Entry { entry: entry.into(), actor: "Queue".into(), event: event.map(str::to_owned), site: Some(site.into()) };
+        let e =
+            Entry { entry: entry.into(), actor: "Queue".into(), event: event.map(str::to_owned), site: Some(site.into()), language: None };
         check_sources(&sources, &[("case".to_owned(), e)], catalog).remove(0)
     }
 
@@ -1386,7 +1362,8 @@ mod tests {
         assert_eq!((h.problem.as_deref(), h.key_site.as_deref()), (None, None), "{h:?}");
         // The key runs the nested call's function, not the line's.
         let sources = workspace::Sources::from_files(Path::new("/src"), vec![("jobs.ts".to_owned(), text.to_owned())]);
-        let e = Entry { entry: "jobs.ts#main".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:digest".into()) };
+        let e =
+            Entry { entry: "jobs.ts#main".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:digest".into()), language: None };
         let trace = crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function))
             .map(|m| m.trace_at(crate::Level::Function).to_string());
         assert!(trace.as_ref().is_ok_and(|t| t.contains("/first") && !t.contains("/second")), "{trace:?}");
@@ -1467,7 +1444,13 @@ mod tests {
             assert_eq!(h.problem, None, "{arg}: {h:?}");
             let sources =
                 workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-            let e = Entry { entry: "worker.ts#main".into(), actor: "Queue".into(), event: None, site: Some("worker.ts:digest".into()) };
+            let e = Entry {
+                entry: "worker.ts#main".into(),
+                actor: "Queue".into(),
+                event: None,
+                site: Some("worker.ts:digest".into()),
+                language: None,
+            };
             let walked =
                 crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
             assert!(walked.is_ok(), "{arg}: the walk finds it");
@@ -1997,7 +1980,13 @@ mod tests {
         let sources =
             workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
         for (site, found) in [("views.tsx:save", true), ("views.tsx:6", false)] {
-            let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+            let e = Entry {
+                entry: "App.tsx#App".into(),
+                actor: "User".into(),
+                event: Some("Click".into()),
+                site: Some(site.into()),
+                language: None,
+            };
             let walked =
                 crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
             assert_eq!(walked.is_ok(), found, "{site}");
@@ -2046,6 +2035,7 @@ mod tests {
                 actor: "User".into(),
                 event: Some("Click".into()),
                 site: Some("App.tsx:save".into()),
+                language: None,
             };
             let walked =
                 crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
@@ -2066,7 +2056,13 @@ mod tests {
         for site in ["App.tsx:6", "App.tsx:7"] {
             let h = health_of(&files, "App.tsx#App", site, Some("Click"));
             assert_eq!(h.problem, None, "{site}: {h:?}");
-            let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+            let e = Entry {
+                entry: "App.tsx#App".into(),
+                actor: "User".into(),
+                event: Some("Click".into()),
+                site: Some(site.into()),
+                language: None,
+            };
             let walked =
                 crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
             assert!(walked.is_ok(), "{site}: the walk finds it");
@@ -2104,7 +2100,13 @@ mod tests {
         let sources =
             workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
         let walk = |site: &str| {
-            let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+            let e = Entry {
+                entry: "App.tsx#App".into(),
+                actor: "User".into(),
+                event: Some("Click".into()),
+                site: Some(site.into()),
+                language: None,
+            };
             crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function)).is_ok()
         };
         for site in ["App.tsx:5", "App.tsx:6"] {
@@ -2134,7 +2136,13 @@ mod tests {
         let h = health_of(&[("App.tsx", chained)], "App.tsx#App", "App.tsx:save", Some("Click"));
         assert_eq!(h.problem, None, "{h:?}");
         let chained_sources = workspace::Sources::from_files(Path::new("/src"), vec![("App.tsx".to_owned(), chained.to_owned())]);
-        let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("App.tsx:save".into()) };
+        let e = Entry {
+            entry: "App.tsx#App".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("App.tsx:save".into()),
+            language: None,
+        };
         let walked =
             crate::analyze_sources(&chained_sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
         assert!(walked.is_ok(), "the walk finds it through both");
@@ -2144,13 +2152,25 @@ mod tests {
         let h = health_of(&[("App.tsx", shadowed)], "App.tsx#App", "App.tsx:save", Some("Click"));
         assert!(h.problem.is_some(), "{h:?}");
         let sources = workspace::Sources::from_files(Path::new("/src"), vec![("App.tsx".to_owned(), shadowed.to_owned())]);
-        let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("App.tsx:save".into()) };
+        let e = Entry {
+            entry: "App.tsx#App".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("App.tsx:save".into()),
+            language: None,
+        };
         let walked =
             crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
         assert!(walked.is_err(), "nor does the walk find it");
         let sources =
             workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-        let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("App.tsx:save".into()) };
+        let e = Entry {
+            entry: "App.tsx#App".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("App.tsx:save".into()),
+            language: None,
+        };
         let walked =
             crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
         assert!(walked.is_ok(), "the walk finds it");
@@ -2182,7 +2202,13 @@ mod tests {
         let sources =
             workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
         for site in ["App.tsx:save", "rows.tsx:2"] {
-            let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some(site.into()) };
+            let e = Entry {
+                entry: "App.tsx#App".into(),
+                actor: "User".into(),
+                event: Some("Click".into()),
+                site: Some(site.into()),
+                language: None,
+            };
             crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function))
                 .unwrap_or_else(|e| panic!("{site}: {e}"));
         }
@@ -2199,7 +2225,13 @@ mod tests {
         assert_eq!(h.problem, None, "{h:?}");
         let sources =
             workspace::Sources::from_files(Path::new("/src"), files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-        let e = Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: Some("Click".into()), site: Some("rows.tsx:2".into()) };
+        let e = Entry {
+            entry: "App.tsx#App".into(),
+            actor: "User".into(),
+            event: Some("Click".into()),
+            site: Some("rows.tsx:2".into()),
+            language: None,
+        };
         let walked =
             crate::analyze_sources(&sources, Path::new("/src"), &e, &crate::Options::new(crate::Tier::One, crate::Level::Function));
         assert!(walked.is_ok(), "the walk finds it: {:?}", walked.err());

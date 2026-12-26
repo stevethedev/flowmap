@@ -18,8 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::AnalyzeError;
 use crate::arena::Arena;
 
-/// Files larger than this are skipped (design doc, Security).
-pub(crate) const MAX_FILE_BYTES: u64 = 1 << 20;
+use flowmap_model::lang::{Files, MAX_FILE_BYTES};
 
 /// Source text of every file, loaded before parsing so the ASTs can borrow it.
 #[derive(Debug)]
@@ -110,31 +109,7 @@ impl Sources {
     ///
     /// `AnalyzeError::Io` when `root` or a file under it cannot be read.
     pub fn load(root: &Path) -> Result<Self, AnalyzeError> {
-        let mut paths = Vec::new();
-        let mut manifests = Vec::new();
-        collect(root, &mut paths, &mut manifests)?;
-        let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
-        let mut files = Vec::new();
-        for m in manifests {
-            let Ok(meta) = std::fs::symlink_metadata(&m) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&m) {
-                files.push((rel(&m), text));
-            }
-        }
-        for p in paths {
-            let meta = std::fs::symlink_metadata(&p).map_err(|e| AnalyzeError::Io(p.clone(), e))?;
-            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let text = std::fs::read_to_string(&p).map_err(|e| AnalyzeError::Io(p.clone(), e))?;
-            files.push((rel(&p), text));
-        }
-        Ok(Self::from_files(root, files))
+        Ok(Self::from_files(root, Files::load(root, &crate::TypeScript::default())?.into_vec()))
     }
 
     /// Sources from files already read, by path relative to `root` with `/` between names:
@@ -192,29 +167,6 @@ fn is_source_name(name: &str) -> bool {
     [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].iter().any(|x| name.ends_with(x))
         && !name.ends_with(".d.ts")
         && !name.ends_with(".min.js")
-}
-
-fn collect(dir: &Path, out: &mut Vec<PathBuf>, manifests: &mut Vec<PathBuf>) -> Result<(), AnalyzeError> {
-    let entries = std::fs::read_dir(dir).map_err(|e| AnalyzeError::Io(dir.into(), e))?;
-    for e in entries.flatten() {
-        let p = e.path();
-        // Never follow symlinks out of the workspace.
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = e.file_name().to_string_lossy().into_owned();
-        if ft.is_dir() {
-            if name != "node_modules" && !name.starts_with('.') {
-                collect(&p, out, manifests)?;
-            }
-        } else if name == "package.json" {
-            manifests.push(p);
-        } else if is_source_name(&name) {
-            out.push(p);
-        }
-    }
-    Ok(())
 }
 
 /// A function the analyzer can enter.

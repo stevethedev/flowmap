@@ -1,6 +1,366 @@
 //! Flowmap core: reads a codebase without executing anything in it and produces the data flow trace
-//! defined in `docs/analyzer-spec.md`. The analysis is a language's (`flowmap-lang-ts`); what it found,
-//! and everything drawn from it, is `flowmap-model`'s.
+//! defined in `docs/analyzer-spec.md`.
+//!
+//! The analysis is a language's (`flowmap-lang-ts` for TypeScript and JavaScript); what it found, and everything
+//! drawn from it, is `flowmap-model`'s. This crate is the one place that names languages: [`Languages`] picks
+//! each use case's language and hands it the work (design: Languages).
 
 pub use flowmap_lang_ts::*;
+pub use flowmap_model::lang::{Done, FileChanges, Files, Kept, Language, Session, Settings};
 pub use flowmap_model::{arena, catalog, compare, diagnostics, export, model, system, trace, unknown, view};
+
+use flowmap_model::health::Health;
+use flowmap_model::lang::entry_file;
+use flowmap_model::suggestion::Suggestion;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+/// The languages Flowmap reads, in the order a file's language is looked for.
+pub struct Languages(Vec<Box<dyn Language>>);
+
+impl std::fmt::Debug for Languages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|l| l.id())).finish()
+    }
+}
+
+impl Default for Languages {
+    /// Every language Flowmap has, at Tier 1.
+    fn default() -> Self {
+        Self::new(vec![Box::new(TypeScript::default())])
+    }
+}
+
+impl Languages {
+    /// These languages, the first that reads a file being its language.
+    #[must_use]
+    pub fn new(langs: Vec<Box<dyn Language>>) -> Self {
+        Self(langs)
+    }
+
+    /// Every language Flowmap has, with the Tier 2 tools `opts` names.
+    #[must_use]
+    pub fn for_options(opts: &Options) -> Self {
+        Self::new(vec![Box::new(TypeScript { tsc: opts.tsc.clone(), tsconfig: opts.tsconfig.clone() })])
+    }
+
+    /// The language of `entry`'s code: the one it names, else the first that reads its file as source.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::NoLanguage` when it names a language Flowmap does not have, or none reads its file.
+    pub fn of(&self, entry: &Entry) -> Result<&dyn Language, AnalyzeError> {
+        let file = entry_file(entry);
+        let picks = |l: &dyn Language| entry.language.as_ref().map_or_else(|| l.keeps(file) == Kept::Source, |id| l.id() == id);
+        self.0
+            .iter()
+            .map(AsRef::as_ref)
+            .find(|l| picks(*l))
+            .ok_or_else(|| AnalyzeError::NoLanguage(entry.language.clone().unwrap_or_else(|| file.to_owned())))
+    }
+
+    /// Whether some language reads the file at `rel`.
+    #[must_use]
+    pub fn keeps(&self, rel: &str) -> bool {
+        self.0.iter().any(|l| l.keeps(rel) != Kept::No)
+    }
+
+    /// Whether a change to the file at `path` can change some language's trace.
+    #[must_use]
+    pub fn watches(&self, path: &Path) -> bool {
+        self.0.iter().any(|l| l.watches(path))
+    }
+
+    /// Whether some language never watches folders called `name` (dependencies, build output).
+    #[must_use]
+    pub fn skipped_dir(&self, name: &str) -> bool {
+        self.0.iter().any(|l| l.skipped_dir(name))
+    }
+
+    /// One use case, by its language; `session` as `Language::analyze` keeps it.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::NoLanguage` when no language reads it, and the language's own errors.
+    pub fn analyze(
+        &self,
+        src: &Path,
+        entry: &Entry,
+        settings: &Settings,
+        session: &mut Option<Box<dyn Session>>,
+    ) -> Result<model::Model, AnalyzeError> {
+        self.of(entry)?.analyze(src, entry, settings, session)
+    }
+
+    /// One use case of files already read, at Tier 1.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::NoLanguage` when no language reads it, and the language's own errors.
+    pub fn analyze_files(&self, root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<model::Model, AnalyzeError> {
+        self.of(entry)?.analyze_files(root, files, entry, settings)
+    }
+
+    /// Several use cases at Tier 1, each language walking its own; each result goes to `done` with its index in
+    /// `cases`. A case no language reads gets `AnalyzeError::NoLanguage`.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn analyze_each(
+        &self,
+        src: &Path,
+        cases: &[(Entry, model::Names)],
+        catalog: &catalog::Catalog,
+        stop: &AtomicBool,
+        done: &Done<'_>,
+    ) -> Result<(), AnalyzeError> {
+        for (lang, picked) in self.split(cases.iter().map(|(e, _)| e), done) {
+            let mine: Vec<(Entry, model::Names)> = picked.iter().filter_map(|&i| cases.get(i).cloned()).collect();
+            lang.analyze_each(src, &mine, catalog, stop, &|k, m| {
+                if let Some(&i) = picked.get(k) {
+                    done(i, m);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// As `analyze_each`, the results in the cases' order.
+    ///
+    /// # Errors
+    ///
+    /// As `analyze_each`.
+    pub fn analyze_many(
+        &self,
+        src: &Path,
+        cases: &[(Entry, model::Names)],
+        catalog: &catalog::Catalog,
+    ) -> Result<Vec<Result<model::Model, AnalyzeError>>, AnalyzeError> {
+        let walked = std::sync::Mutex::new(Vec::new());
+        self.analyze_each(src, cases, catalog, &AtomicBool::new(false), &|i, m| {
+            walked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, m));
+        })?;
+        let mut walked = walked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        walked.sort_by_key(|(i, _)| *i);
+        debug_assert!(walked.iter().map(|(i, _)| *i).eq(0..cases.len()), "each case has exactly one result");
+        Ok(walked.into_iter().map(|(_, m)| m).collect())
+    }
+
+    /// The use cases every language finds under `src` (Rule 6.13), language by language.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn suggest(&self, src: &Path, catalog: &catalog::Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
+        let mut all = Vec::new();
+        for lang in &self.0 {
+            all.extend(lang.suggest(src, catalog)?);
+        }
+        Ok(all)
+    }
+
+    /// Whether each of `cases` still finds its code (Rule 6.17), in the cases' order. A case no language reads
+    /// is not checked.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn check(&self, src: &Path, cases: &[(String, Entry)], catalog: &catalog::Catalog) -> Result<Vec<Health>, AnalyzeError> {
+        let mut all = Vec::new();
+        for lang in &self.0 {
+            let mine: Vec<(String, Entry)> = cases.iter().filter(|(_, e)| self.of(e).is_ok_and(|l| l.id() == lang.id())).cloned().collect();
+            if !mine.is_empty() {
+                all.extend(lang.check(src, &mine, catalog)?);
+            }
+        }
+        all.sort_by_key(|h| cases.iter().position(|(id, _)| *id == h.id));
+        Ok(all)
+    }
+
+    /// The files of `src` some language reads.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when a folder, or a source file, cannot be read.
+    pub fn load(&self, src: &Path) -> Result<Files, AnalyzeError> {
+        let mut all: Vec<(String, String)> = Vec::new();
+        for lang in &self.0 {
+            for (rel, text) in Files::load(src, lang.as_ref())?.into_vec() {
+                if !all.iter().any(|(r, _)| *r == rel) {
+                    all.push((rel, text));
+                }
+            }
+        }
+        Ok(Files::new(all))
+    }
+
+    /// Each language with the indices of the entries it reads; the rest get `AnalyzeError::NoLanguage` from `done`.
+    fn split<'e>(&self, entries: impl Iterator<Item = &'e Entry>, done: &Done<'_>) -> Vec<(&dyn Language, Vec<usize>)> {
+        let mut by: Vec<(&dyn Language, Vec<usize>)> = Vec::new();
+        for (i, entry) in entries.enumerate() {
+            match self.of(entry) {
+                Ok(lang) => match by.iter_mut().find(|(l, _)| l.id() == lang.id()) {
+                    Some((_, picked)) => picked.push(i),
+                    None => by.push((lang, vec![i])),
+                },
+                Err(e) => done(i, Err(e)),
+            }
+        }
+        by
+    }
+}
+
+/// The settings every language takes, from `opts`.
+#[must_use]
+pub fn settings(opts: &Options) -> Settings {
+    Settings { tier: opts.tier, level: opts.level, catalog: opts.catalog.clone(), names: opts.names.clone() }
+}
+
+/// Analyzes the folder `src` for one use case, in its language.
+///
+/// # Errors
+///
+/// As `analyze_model`.
+pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, AnalyzeError> {
+    Ok(analyze_model(src, entry, opts)?.trace_at(opts.level))
+}
+
+/// Runs the analysis once; the model writes the trace for any set of open boxes.
+///
+/// # Errors
+///
+/// `AnalyzeError::NoLanguage` when no language reads the entry, and its language's errors.
+pub fn analyze_model(src: &Path, entry: &Entry, opts: &Options) -> Result<model::Model, AnalyzeError> {
+    analyze_keeping(src, entry, opts, &mut None)
+}
+
+/// Like `analyze_model`, with the session (TypeScript's compiler) in `slot`: one kept there is used, and at
+/// Tier 2 with an empty slot the one this run starts is left in it for the next run.
+///
+/// # Errors
+///
+/// As `analyze_model`.
+pub fn analyze_keeping(
+    src: &Path,
+    entry: &Entry,
+    opts: &Options,
+    slot: &mut Option<Box<dyn Session>>,
+) -> Result<model::Model, AnalyzeError> {
+    Languages::for_options(opts).analyze(src, entry, &settings(opts), slot)
+}
+
+/// One use case of files already read, such as the code at an earlier commit (design: Comparing commits).
+///
+/// Always Tier 1, whatever `opts.tier` says. `root` names the folder they are read as being in.
+///
+/// # Errors
+///
+/// `AnalyzeError::NoLanguage` when no language reads the entry, `EntryNotFound` or `SiteNotFound` when it
+/// is not in the files.
+pub fn analyze_sources(files: &Files, root: &Path, entry: &Entry, opts: &Options) -> Result<model::Model, AnalyzeError> {
+    Languages::for_options(opts).analyze_files(root, files, entry, &settings(opts))
+}
+
+/// Several use cases of one folder at Tier 1, for the system view (design: System view), in the cases' order.
+///
+/// # Errors
+///
+/// `AnalyzeError::Io` when `src` cannot be read; each case's own result carries its errors.
+pub fn analyze_many(
+    src: &Path,
+    cases: &[(Entry, model::Names)],
+    catalog: &catalog::Catalog,
+) -> Result<Vec<Result<model::Model, AnalyzeError>>, AnalyzeError> {
+    Languages::default().analyze_many(src, cases, catalog)
+}
+
+/// As `analyze_many`, each result handed to `done` with its index in `cases` as soon as it is walked. Once
+/// `stop` is set, the walks not yet started are skipped.
+///
+/// # Errors
+///
+/// `AnalyzeError::Io` when `src` cannot be read.
+pub fn analyze_each(
+    src: &Path,
+    cases: &[(Entry, model::Names)],
+    catalog: &catalog::Catalog,
+    stop: &AtomicBool,
+    done: &Done<'_>,
+) -> Result<(), AnalyzeError> {
+    Languages::default().analyze_each(src, cases, catalog, stop, done)
+}
+
+/// Whether a change to the file at `path` can change a trace, in any language.
+#[must_use]
+pub fn watches(path: &Path) -> bool {
+    Languages::default().watches(path)
+}
+
+/// Whether the app's watcher skips folders called `name`, in any language.
+#[must_use]
+pub fn skipped_dir(name: &str) -> bool {
+    Languages::default().skipped_dir(name)
+}
+
+/// Use cases the code probably has, in every language (Rule 6.13).
+pub mod suggest {
+    pub use flowmap_lang_ts::suggest::*;
+
+    use crate::{AnalyzeError, Languages, catalog::Catalog};
+    use std::path::Path;
+
+    /// The use cases under `src`, with the built-in catalog.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
+        suggest_with(src, &Catalog::builtin())
+    }
+
+    /// The use cases under `src`, with `catalog`'s entry points too.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn suggest_with(src: &Path, catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
+        Languages::default().suggest(src, catalog)
+    }
+}
+
+/// Whether use cases still find their code, in every language (Rule 6.17).
+pub mod check {
+    pub use flowmap_lang_ts::check::*;
+
+    use crate::{AnalyzeError, Entry, Languages, catalog::Catalog};
+    use std::path::Path;
+
+    /// Each of `cases`' health, in their order.
+    ///
+    /// # Errors
+    ///
+    /// `AnalyzeError::Io` when `src` cannot be read.
+    pub fn check(src: &Path, cases: &[(String, Entry)], catalog: &Catalog) -> Result<Vec<Health>, AnalyzeError> {
+        Languages::default().check(src, cases, catalog)
+    }
+}
+
+/// The code at earlier commits, read for every language (design: Comparing commits).
+#[cfg(feature = "git")]
+pub mod history {
+    pub use flowmap_model::history::{Commit, HistoryError, commits};
+
+    use crate::{Files, Languages};
+    use std::path::Path;
+
+    /// The files of `folder` at the commit `rev` that some language reads.
+    ///
+    /// # Errors
+    ///
+    /// As `flowmap_model::history::sources_at`.
+    pub fn sources_at(folder: &Path, rev: &str) -> Result<Files, HistoryError> {
+        let langs = Languages::default();
+        flowmap_model::history::sources_at(folder, rev, &|rel| langs.keeps(rel))
+    }
+}

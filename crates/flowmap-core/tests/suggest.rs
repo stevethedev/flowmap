@@ -503,8 +503,14 @@ fn repeatable_jobs_are_suggested_as_scheduler_use_cases() {
 fn an_inline_dom_handler_a_site_names_without_an_event_is_one_handler() {
     let root = PathBuf::from("/project/src");
     let text = "export function App() {\n  return <button onClick={() => fetch(\"/api/save\")}>Save</button>;\n}\n";
-    let sources = flowmap_core::Sources::from_files(&root, vec![("App.tsx".into(), text.into())]);
-    let entry = flowmap_core::Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: None, site: Some("App.tsx:2".into()) };
+    let sources = flowmap_core::Files::new(vec![("App.tsx".into(), text.into())]);
+    let entry = flowmap_core::Entry {
+        entry: "App.tsx#App".into(),
+        actor: "User".into(),
+        event: None,
+        site: Some("App.tsx:2".into()),
+        language: None,
+    };
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     // Collected once as it is made (Rule 6.10), not again as the element's onClick.
@@ -522,7 +528,7 @@ fn an_entry_points_handler_is_found_on_a_typed_receiver() {
                 \n\
                 export class Worker {\n  private jobs: Jobs\n\
                 \x20 start(): void {\n    this.jobs.registerAfter('typed', before, digest)\n  }\n}\n";
-    let sources = flowmap_core::Sources::from_files(&root, vec![("worker.ts".into(), text.into())]);
+    let sources = flowmap_core::Files::new(vec![("worker.ts".into(), text.into())]);
     let catalog = Catalog::parse(
         "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n",
     )
@@ -532,6 +538,7 @@ fn an_entry_points_handler_is_found_on_a_typed_receiver() {
         actor: "Queue".into(),
         event: None,
         site: Some("worker.ts:typed".into()),
+        language: None,
     };
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
@@ -550,12 +557,18 @@ fn a_line_sites_handler_is_the_named_argument_even_through_a_nested_call() {
                 function digest(): Promise<Response> {\n  return fetch('/digest')\n}\n\
                 \n\
                 export function start(): void {\n  registerAfter('digest job', wrap(() => before()), () => digest())\n}\n";
-    let sources = flowmap_core::Sources::from_files(&root, vec![("jobs.ts".into(), text.into())]);
+    let sources = flowmap_core::Files::new(vec![("jobs.ts".into(), text.into())]);
     let catalog = Catalog::parse(
         "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n",
     )
     .unwrap();
-    let entry = flowmap_core::Entry { entry: "jobs.ts#start".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:12".into()) };
+    let entry = flowmap_core::Entry {
+        entry: "jobs.ts#start".into(),
+        actor: "Queue".into(),
+        event: None,
+        site: Some("jobs.ts:12".into()),
+        language: None,
+    };
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
@@ -570,8 +583,14 @@ fn a_line_site_on_a_call_whose_entry_point_argument_is_no_function_runs_the_func
     let root = PathBuf::from("/project/src");
     let text = "export function start(db: { query(sql: string, done: () => void): void }, sql: string): void {\n\
                 \x20 db.query(sql, () => {\n    void fetch('/done')\n  })\n}\n";
-    let sources = flowmap_core::Sources::from_files(&root, vec![("db.ts".into(), text.into())]);
-    let entry = flowmap_core::Entry { entry: "db.ts#start".into(), actor: "Client".into(), event: None, site: Some("db.ts:2".into()) };
+    let sources = flowmap_core::Files::new(vec![("db.ts".into(), text.into())]);
+    let entry = flowmap_core::Entry {
+        entry: "db.ts#start".into(),
+        actor: "Client".into(),
+        event: None,
+        site: Some("db.ts:2".into()),
+        language: None,
+    };
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(trace.contains("/done"), "{trace}");
@@ -590,9 +609,14 @@ fn a_keyed_sites_handler_is_never_a_function_inside_another_argument_of_the_regi
              function digest(): Promise<Response> {{\n  return fetch('/digest')\n}}\n\n\
              export function start(): void {{\n  registerAfter('digest', wrap('digest', {inner}), () => digest())\n}}\n"
         );
-        let sources = flowmap_core::Sources::from_files(&root, vec![("jobs.ts".into(), text)]);
-        let entry =
-            flowmap_core::Entry { entry: "jobs.ts#start".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:digest".into()) };
+        let sources = flowmap_core::Files::new(vec![("jobs.ts".into(), text)]);
+        let entry = flowmap_core::Entry {
+            entry: "jobs.ts#start".into(),
+            actor: "Queue".into(),
+            event: None,
+            site: Some("jobs.ts:digest".into()),
+            language: None,
+        };
         let opts = Options { catalog: Catalog::parse(catalog).unwrap(), ..Options::new(Tier::One, Level::Function) };
         let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
         let trace = m.trace_at(Level::Function).to_string();
@@ -609,14 +633,19 @@ fn a_typed_receivers_entry_point_listed_before_a_wildcard_one_names_the_handler(
                 function before(): Promise<Response> {\n  return fetch('/before')\n}\n\n\
                 function digest(): Promise<Response> {\n  return fetch('/digest')\n}\n\n\
                 export function start(jobs: Jobs): void {\n  jobs.registerAfter('typed', before, digest)\n}\n";
-    let sources = flowmap_core::Sources::from_files(&root, vec![("jobs.ts".into(), text.into())]);
+    let sources = flowmap_core::Files::new(vec![("jobs.ts".into(), text.into())]);
     let catalog = Catalog::parse(
         "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\ntitle = 0\nactor = \"Queue\"\n\n\
          [[entry_point]]\nform = \"call\"\nmodule = \"*\"\nfunction = \"registerAfter\"\nhandler = 1\ntitle = 0\nactor = \"Queue\"\n",
     )
     .unwrap();
-    let entry =
-        flowmap_core::Entry { entry: "jobs.ts#start".into(), actor: "Queue".into(), event: None, site: Some("jobs.ts:typed".into()) };
+    let entry = flowmap_core::Entry {
+        entry: "jobs.ts#start".into(),
+        actor: "Queue".into(),
+        event: None,
+        site: Some("jobs.ts:typed".into()),
+        language: None,
+    };
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
@@ -630,7 +659,13 @@ fn a_wildcard_entry_points_handler_on_an_untyped_receiver_does_not_run_in_the_re
     // Argument 1 (`before`) is no handler and still runs.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
     let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
-    let entry = flowmap_core::Entry { entry: "jobs/registry.ts#startRegistry".into(), actor: "Queue".into(), event: None, site: None };
+    let entry = flowmap_core::Entry {
+        entry: "jobs/registry.ts#startRegistry".into(),
+        actor: "Queue".into(),
+        event: None,
+        site: None,
+        language: None,
+    };
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
@@ -638,8 +673,9 @@ fn a_wildcard_entry_points_handler_on_an_untyped_receiver_does_not_run_in_the_re
     // A tRPC procedure on a parameter (`t: any`, built-in `*.query`) is not run by the router either.
     let root = PathBuf::from("/project/src");
     let text = "export function makeRouter(t: any) {\n  return t.router({ users: t.procedure.query(() => fetch('/users')) })\n}\n";
-    let sources = flowmap_core::Sources::from_files(&root, vec![("router.ts".into(), text.into())]);
-    let entry = flowmap_core::Entry { entry: "router.ts#makeRouter".into(), actor: "Client".into(), event: None, site: None };
+    let sources = flowmap_core::Files::new(vec![("router.ts".into(), text.into())]);
+    let entry =
+        flowmap_core::Entry { entry: "router.ts#makeRouter".into(), actor: "Client".into(), event: None, site: None, language: None };
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(!trace.contains("/users"), "{trace}");
@@ -651,7 +687,13 @@ fn an_entry_points_handler_handed_to_a_workspace_wrapper_does_not_run_in_the_reg
     // argument 2: the wrapper runs, but the job it forwards to an unseen scheduler runs later.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
     let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
-    let entry = flowmap_core::Entry { entry: "jobs/wrapped.ts#startWrapped".into(), actor: "Queue".into(), event: None, site: None };
+    let entry = flowmap_core::Entry {
+        entry: "jobs/wrapped.ts#startWrapped".into(),
+        actor: "Queue".into(),
+        event: None,
+        site: None,
+        language: None,
+    };
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
@@ -666,7 +708,13 @@ fn an_entry_points_handler_handed_to_a_workspace_method_or_held_function_does_no
     let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     for (start, path) in [("startClassWrapped", "/class-wrapped"), ("startHeldWrapped", "/held-wrapped")] {
-        let entry = flowmap_core::Entry { entry: format!("jobs/class-wrapper.ts#{start}"), actor: "Queue".into(), event: None, site: None };
+        let entry = flowmap_core::Entry {
+            entry: format!("jobs/class-wrapper.ts#{start}"),
+            actor: "Queue".into(),
+            event: None,
+            site: None,
+            language: None,
+        };
         let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
         let trace = m.trace_at(Level::Function).to_string();
         assert!(trace.contains(&format!("{path}-before")) && !trace.contains(&format!("{path}-job")), "{start}: {trace}");
@@ -679,7 +727,8 @@ fn a_dom_events_actor_without_a_site_is_its_entry_points() {
     // component's handler is still the Operator's, as the suggested site use case says.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
     let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
-    let entry = flowmap_core::Entry { entry: "components/Review.tsx#Review".into(), actor: "User".into(), event: None, site: None };
+    let entry =
+        flowmap_core::Entry { entry: "components/Review.tsx#Review".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
@@ -701,7 +750,13 @@ fn a_named_dom_handler_made_at_the_top_level_runs_without_a_site() {
     // elements still hand the User their events to it, as a site use case would (Rule 6.15).
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
     let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
-    let entry = flowmap_core::Entry { entry: "components/Toolbar.tsx#SaveButton".into(), actor: "User".into(), event: None, site: None };
+    let entry = flowmap_core::Entry {
+        entry: "components/Toolbar.tsx#SaveButton".into(),
+        actor: "User".into(),
+        event: None,
+        site: None,
+        language: None,
+    };
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     let m = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
@@ -715,8 +770,8 @@ fn two_inline_dom_handlers_on_one_line_are_each_given_their_own_event() {
     // One line, two props: each handler is given its own event, not the first's.
     let root = PathBuf::from("/project/src");
     let text = "export function App() {\n  return <input onClick={() => fetch('/a')} onBlur={() => fetch('/b')} />\n}\n";
-    let sources = flowmap_core::Sources::from_files(&root, vec![("App.tsx".into(), text.into())]);
-    let entry = flowmap_core::Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let sources = flowmap_core::Files::new(vec![("App.tsx".into(), text.into())]);
+    let entry = flowmap_core::Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: None, site: None, language: None };
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(trace.contains("actor:User -> App.tsx#App : {Click}") && trace.contains("actor:User -> App.tsx#App : {Blur}"), "{trace}");
@@ -728,8 +783,8 @@ fn two_named_dom_handlers_on_one_line_each_run_without_a_site() {
     let root = PathBuf::from("/project/src");
     let text = "function save() {\n  return fetch('/save')\n}\n\nfunction remove() {\n  return fetch('/remove')\n}\n\n\
                 export function App() {\n  return <div><button onClick={save} /><button onClick={remove} /></div>\n}\n";
-    let sources = flowmap_core::Sources::from_files(&root, vec![("App.tsx".into(), text.into())]);
-    let entry = flowmap_core::Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: None, site: None };
+    let sources = flowmap_core::Files::new(vec![("App.tsx".into(), text.into())]);
+    let entry = flowmap_core::Entry { entry: "App.tsx#App".into(), actor: "User".into(), event: None, site: None, language: None };
     let m = flowmap_core::analyze_sources(&sources, &root, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
     let trace = m.trace_at(Level::Function).to_string();
     assert!(trace.contains("actor:User -> App.tsx#save : {Click}") && trace.contains("actor:User -> App.tsx#remove : {Click}"), "{trace}");

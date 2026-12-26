@@ -653,7 +653,7 @@ mod tests {
             title: None,
             source: source.into(),
             tsconfig: None,
-            entry: Entry { entry: entry.into(), actor: "Client".into(), event: None, site: site.map(Into::into) },
+            entry: Entry { entry: entry.into(), actor: "Client".into(), event: None, site: site.map(Into::into), language: None },
         };
         let a = case("apps/a", "routes.ts#handler", Some("routes.ts:12"));
         let b = case("apps/b", "routes.ts#handler", Some("routes.ts:12"));
