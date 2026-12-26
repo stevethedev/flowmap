@@ -159,13 +159,15 @@ impl Languages {
         for lang in &self.0 {
             all.extend(lang.suggest(src, catalog)?);
         }
-        // Each language's ids are unique; across them, a repeated `delivery-stage` is `delivery-stage-2`.
-        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        // Across languages a repeated `delivery-stage` is `delivery-stage-2`, or the next number no id has.
+        // With `n` suggestions at most `n` ids are taken, so one of `-2` to `-(n + 1)` is free.
+        let free = 2..=all.len() + 1;
+        let mut taken = std::collections::BTreeSet::new();
         for s in &mut all {
-            let n = seen.entry(s.id.clone()).or_default();
-            *n += 1;
-            if *n > 1 {
-                s.id = format!("{}-{n}", s.id);
+            if !taken.insert(s.id.clone()) {
+                let id = free.clone().map(|n| format!("{}-{n}", s.id)).find(|id| !taken.contains(id)).unwrap_or_default();
+                taken.insert(id.clone());
+                s.id = id;
             }
         }
         Ok(all)
