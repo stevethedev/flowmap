@@ -25,8 +25,14 @@ zoomable **data flow diagram** (DFD). It is not a dependency graph and not a seq
 ## Layout
 
 ```
-crates/flowmap-core   analyzer library: trace model, workspace.rs (oxc facts), flow.rs (use-case walk), view.rs (views);
-                      catalog.rs, suggest.rs, unknown.rs, check.rs (teaching Flowmap: entries, use cases, upkeep)
+crates/flowmap-model  what an analysis found, in no language's terms: model.rs (Model, built from Parts), trace, view,
+                      export, compare, system, unknown, diagnostics, catalog types, history (feature git); lang.rs is the
+                      interface a language implements (Language, Session, Files, FileChanges, Settings). No oxc
+crates/flowmap-lang-ts the TypeScript/JavaScript frontend: workspace.rs (oxc facts), flow.rs (use-case walk), suggest.rs,
+                      check.rs, tsgo.rs (Tier 2); `TypeScript` implements Language, `Tsgo` is its Session
+crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
+crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
+                      dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
 crates/flowmap-cli    `flowmap` command: analyze (--open <box>, --format mermaid|markdown|json prints a view), suggest, unknown,
                       system, commits, compare, check-trace, fmt-trace
 crates/flowmap-app    Tauri shell; ui/ is the webview (React Flow, ELK in a worker). Not a default member:
@@ -70,8 +76,18 @@ npm run changeset                                # a changelog note for a change
 ## Decisions
 
 - Languages: TypeScript/JavaScript first. Rust core + CLI + thin Tauri shell.
+- Language interface (design: Languages): a frontend implements `flowmap_model::lang::Language` (`id`, `keeps`,
+  `enters`, `watches`, `skipped_dir`, `analyze`, `analyze_files`, `analyze_each`, `suggest`, `check`) and reports a
+  `Model` (`Model::new(Parts)`); a Tier 2 helper is a `Session` (`apply`, `needs_restart`). Each use case has one
+  language: its entry's `language` (use-cases.toml, entry.json), else the one that `keeps` its entry file as source;
+  none is `AnalyzeError::NoLanguage`. Views, exports, comparisons and the system view are the model's, so use cases in
+  different languages join by queue. `cargo deny` bans `oxc_parser`, `oxc_ast` and `oxc_ast_visit` outside
+  `flowmap-lang-ts`. Later: join HTTP routes across languages in the system view (a client's `fetch("/api/x")`
+  matched to the server use case whose route site is `/api/x`), as `system::join_queues` joins queues.
+  The built-in catalog's data is still in `flowmap-model` (`Catalog::builtin`); it is JavaScript's, and moves to its
+  frontend when a second real language needs its own.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
-- Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-core/src/tsgo.rs`). No Node at
+- Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
   `[type, method, payload]` over stdin/stdout (named pipe via `--pipe` on Windows, which Windows CI runs),
   JSON payloads. Unversioned, so the binary is pinned to `sidecar/package.json`'s exact TypeScript version.
@@ -382,7 +398,7 @@ npm run changeset                                # a changelog note for a change
    - An entry whose `site` names no handler is an error (`SiteNotFound`), not an empty diagram: line sites move
      when code above them changes, and the app then keeps the last diagram and shows why.
    - `FLOWMAP_TIMING=1` prints the time of each stage (load, parse, index, tsc open, walk, sources).
-   - Diagnostics (`flowmap-core/src/diagnostics.rs`, on every `Model`): files read, files that do not parse (first
+   - Diagnostics (`flowmap-model/src/diagnostics.rs`, on every `Model`): files read, files that do not parse (first
      error and line), workspace imports and how many resolve (assets such as `.json` and fonts are not counted),
      outside packages, and each stage's time. The app's Diagnostics button shows them with the view's gaps.
    - A file mid-edit: when a re-analysis finds a syntax error and a diagram is on screen, the app keeps that last
@@ -425,7 +441,7 @@ npm run changeset                                # a changelog note for a change
      colour (`lineState`; markers in Canvas's `ArrowMarkers`, since a marker takes its colour where it is defined).
      Opening or closing a box glides the boxes for 220 ms with the camera while the lines wait hidden
      (`shouldGlide`). Reduced motion snaps everything (`motionMs`) and a flowing line is a still blue one.
-   - Exports (`flowmap-core/src/export.rs`): the current view as Markdown with Mermaid, SVG or JSON. The app's Export
+   - Exports (`flowmap-model/src/export.rs`): the current view as Markdown with Mermaid, SVG or JSON. The app's Export
      menu asks where to save in Rust and writes through a temp file and rename; for SVG the webview sends only the
      box and label positions it drew. The CLI writes Mermaid, Markdown or JSON with `--format`. Names are untrusted:
      Mermaid ids are generated and labels entity-escaped, with no `click` or links; the SVG has no script,
