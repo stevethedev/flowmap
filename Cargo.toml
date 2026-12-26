@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/flowmap-model", "crates/flowmap-core", "crates/flowmap-cli", "crates/flowmap-app"]
+members = ["crates/flowmap-model", "crates/flowmap-lang-ts", "crates/flowmap-core", "crates/flowmap-cli", "crates/flowmap-app"]
 # The app embeds crates/flowmap-app/ui/dist, so it builds only after `npm run build` there.
-default-members = ["crates/flowmap-model", "crates/flowmap-core", "crates/flowmap-cli"]
+default-members = ["crates/flowmap-model", "crates/flowmap-lang-ts", "crates/flowmap-core", "crates/flowmap-cli"]
 
 [workspace.package]
 version = "0.3.0"
@@ -13,6 +13,7 @@ rust-version = "1.97"
 
 [workspace.dependencies]
 flowmap-core = { path = "crates/flowmap-core", version = "0.3.0" }
+flowmap-lang-ts = { path = "crates/flowmap-lang-ts", version = "0.3.0" }
 flowmap-model = { path = "crates/flowmap-model", version = "0.3.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -95,11 +96,17 @@ renamed_function_params = "warn"
 pathbuf_init_then_push = "warn"
 string_lit_chars_any = "warn"
 
-# The analyzer is slow unoptimized (about 5x on a 3,000-file repo), and `tauri dev`
+# The analyzer (its language frontends and the model) is slow unoptimized (about 5x on a 3,000-file repo), and `tauri dev`
 # builds debug: optimize it and its dependencies even there. The app shell stays quick to
 # rebuild.
 [profile.dev.package."*"]
 opt-level = 2
 
 [profile.dev.package.flowmap-core]
+opt-level = 2
+
+[profile.dev.package.flowmap-lang-ts]
+opt-level = 2
+
+[profile.dev.package.flowmap-model]
 opt-level = 2

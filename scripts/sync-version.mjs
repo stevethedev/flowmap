@@ -17,13 +17,13 @@ function replaceOne(text, pattern, version, file) {
 /** Cargo.toml with `[workspace.package]`'s version and the workspace's own path dependencies' versions set. */
 export function cargoToml(text, version) {
   const synced = replaceOne(text, /(\[workspace\.package\][^[]*?\nversion = ")[^"]*(")/, version, "Cargo.toml");
-  return synced.replace(/^(flowmap-[a-z]+ = \{ path = "[^"]*", version = ")[^"]*(")/gm, `$1${version}$2`);
+  return synced.replace(/^(flowmap-[a-z-]+ = \{ path = "[^"]*", version = ")[^"]*(")/gm, `$1${version}$2`);
 }
 
 /** Cargo.lock with the workspace's crates (`flowmap-*`, which come from no registry) at `version`. */
 export function cargoLock(text, version) {
   let count = 0;
-  const synced = text.replace(/(\[\[package\]\]\nname = "flowmap-[a-z]+"\nversion = ")[^"]*("\n(?!source = ))/g, (_, before, after) => {
+  const synced = text.replace(/(\[\[package\]\]\nname = "flowmap-[a-z-]+"\nversion = ")[^"]*("\n(?!source = ))/g, (_, before, after) => {
     count += 1;
     return `${before}${version}${after}`;
   });
