@@ -160,11 +160,13 @@ impl Languages {
             all.extend(lang.suggest(src, catalog)?);
         }
         // Across languages a repeated `delivery-stage` is `delivery-stage-2`, or the next number no id has.
-        // With `n` suggestions at most `n` ids are taken, so one of `-2` to `-(n + 1)` is free.
+        // Every id a language gave is taken first, so only repeats change. With `n` suggestions at most
+        // `n` ids are taken, so one of `-2` to `-(n + 1)` is free.
         let free = 2..=all.len() + 1;
-        let mut taken = std::collections::BTreeSet::new();
+        let mut taken: std::collections::BTreeSet<String> = all.iter().map(|s| s.id.clone()).collect();
+        let mut given = std::collections::BTreeSet::new();
         for s in &mut all {
-            if !taken.insert(s.id.clone()) {
+            if !given.insert(s.id.clone()) {
                 let id = free.clone().map(|n| format!("{}-{n}", s.id)).find(|id| !taken.contains(id)).unwrap_or_default();
                 taken.insert(id.clone());
                 s.id = id;

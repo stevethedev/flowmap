@@ -210,5 +210,15 @@ fn suggestion_ids_are_unique_across_languages() {
     let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
     let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
     assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    // An id a language gave once keeps it, even when a repeat before it could have taken it.
+    std::fs::write(
+        src.join("stage.toy"),
+        format!("fn a job\n  runs-from {ts_id}\n  return job\nfn b job\n  runs-from {ts_id}-2\n  return job\n"),
+    )
+    .unwrap();
+    let found = langs.suggest(&src, &queue_catalog()).unwrap();
+    let id_of = |f: &str| found.iter().find(|s| s.entry.entry.ends_with(f)).map(|s| s.id.clone()).unwrap();
+    assert_eq!(id_of("#b"), format!("{ts_id}-2"));
+    assert_eq!(id_of("#a"), format!("{ts_id}-3"));
     drop(std::fs::remove_dir_all(src));
 }
