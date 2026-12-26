@@ -10,6 +10,7 @@ pub mod export;
 pub mod flow;
 #[cfg(feature = "git")]
 pub mod history;
+pub mod model;
 pub mod suggest;
 pub mod system;
 pub mod trace;
