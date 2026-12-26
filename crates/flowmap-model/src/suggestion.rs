@@ -42,6 +42,9 @@ impl Suggestion {
         if let Some(site) = &self.entry.site {
             writeln!(out, "site = {}", q(site))?;
         }
+        if let Some(language) = &self.entry.language {
+            writeln!(out, "language = {}", q(language))?;
+        }
         Ok(out)
     }
 }
@@ -67,4 +70,26 @@ pub fn slug(s: &str) -> String {
     }
     let out = out.trim_matches('-').to_owned();
     if out.is_empty() { "use-case".into() } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn suggestion(language: Option<&str>) -> Suggestion {
+        let entry = Entry {
+            entry: "jobs.rb#Digest.perform".into(),
+            actor: "Queue".into(),
+            event: None,
+            site: None,
+            language: language.map(Into::into),
+        };
+        Suggestion { id: "digest".into(), title: "Digest".into(), entry, at: "jobs.rb:3".into(), package: None }
+    }
+
+    #[test]
+    fn a_suggestion_writes_the_language_it_names() {
+        assert!(suggestion(Some("ruby")).to_toml(".").unwrap().ends_with("\nlanguage = \"ruby\"\n"));
+        assert!(!suggestion(None).to_toml(".").unwrap().contains("language"));
+    }
 }
