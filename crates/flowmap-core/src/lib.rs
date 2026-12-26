@@ -59,10 +59,12 @@ impl Languages {
             .ok_or_else(|| AnalyzeError::NoLanguage(entry.language.clone().unwrap_or_else(|| file.to_owned())))
     }
 
-    /// Whether some language reads the file at `rel`.
+    /// Whether some language reads the file at `rel`, as loading the folder would: it keeps the file, and enters
+    /// every folder on the way to it.
     #[must_use]
     pub fn keeps(&self, rel: &str) -> bool {
-        self.0.iter().any(|l| l.keeps(rel) != Kept::No)
+        let folders = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+        self.0.iter().any(|l| l.keeps(rel) != Kept::No && folders.split('/').filter(|f| !f.is_empty()).all(|f| l.enters(f)))
     }
 
     /// Whether a change to the file at `path` can change some language's trace.
@@ -161,7 +163,7 @@ impl Languages {
     }
 
     /// Whether each of `cases` still finds its code (Rule 6.17), in the cases' order. A case no language reads
-    /// is not checked.
+    /// needs attention as one whose code is gone does.
     ///
     /// # Errors
     ///
@@ -174,6 +176,18 @@ impl Languages {
                 all.extend(lang.check(src, &mine, catalog)?);
             }
         }
+        for (id, e) in cases {
+            if let Err(err) = self.of(e) {
+                all.push(Health {
+                    id: id.clone(),
+                    entry: e.entry.clone(),
+                    site: e.site.clone(),
+                    problem: Some(err.to_string()),
+                    candidates: Vec::new(),
+                    key_site: None,
+                });
+            }
+        }
         all.sort_by_key(|h| cases.iter().position(|(id, _)| *id == h.id));
         Ok(all)
     }
@@ -184,15 +198,13 @@ impl Languages {
     ///
     /// `AnalyzeError::Io` when a folder, or a source file, cannot be read.
     pub fn load(&self, src: &Path) -> Result<Files, AnalyzeError> {
-        let mut all: Vec<(String, String)> = Vec::new();
+        let mut all = std::collections::BTreeMap::new();
         for lang in &self.0 {
             for (rel, text) in Files::load(src, lang.as_ref())?.into_vec() {
-                if !all.iter().any(|(r, _)| *r == rel) {
-                    all.push((rel, text));
-                }
+                all.entry(rel).or_insert(text);
             }
         }
-        Ok(Files::new(all))
+        Ok(Files::new(all.into_iter().collect()))
     }
 
     /// Each language with the indices of the entries it reads; the rest get `AnalyzeError::NoLanguage` from `done`.

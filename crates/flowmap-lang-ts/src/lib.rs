@@ -101,7 +101,7 @@ impl Language for TypeScript {
         session: &mut Option<Box<dyn Session>>,
     ) -> Result<model::Model, AnalyzeError> {
         let opts = self.options(settings);
-        // A session of another language's is not this one's compiler: it is left alone.
+        // A session of another language's is not this one's compiler: one this run opens replaces it.
         let kept = session.as_mut().and_then(|s| s.as_any_mut().downcast_mut::<tsgo::Tsgo>());
         let (model, opened) = stages(src, entry, &opts, kept);
         if let Some(t) = opened {
@@ -132,28 +132,6 @@ impl Language for TypeScript {
     fn check(&self, src: &Path, cases: &[(String, Entry)], catalog: &catalog::Catalog) -> Result<Vec<Health>, AnalyzeError> {
         check::check(src, cases, catalog)
     }
-}
-
-/// Analyzes the workspace rooted at `src` for one use case.
-///
-/// Pipeline (design doc, "Analysis pipeline"): per-file oxc facts, sidecar resolution
-/// (Tier 2 only), framework rules, function summaries, use-case slicing, then exchanges,
-/// identity, annotations and balance. Each stage lands with the fixtures that test it.
-///
-/// # Errors
-///
-/// As `analyze_model`.
-pub fn analyze(src: &Path, entry: &Entry, opts: &Options) -> Result<Trace, AnalyzeError> {
-    Ok(analyze_model(src, entry, opts)?.trace_at(opts.level))
-}
-
-/// Runs the analysis once; the model writes the trace for any set of open boxes.
-///
-/// # Errors
-///
-/// As `analyze_with`.
-pub fn analyze_model(src: &Path, entry: &Entry, opts: &Options) -> Result<flow::Model, AnalyzeError> {
-    analyze_with(src, entry, opts, None)
 }
 
 /// One use case of sources already read, such as the code at an earlier commit (design: Comparing commits).
@@ -223,7 +201,7 @@ fn diagnose(ws: &workspace::Workspace<'_>, broken: Vec<diagnostics::Broken>, sta
     d
 }
 
-/// Like `analyze_model`, with a compiler kept from an earlier analysis at Tier 2.
+/// One use case of the folder `src`, with a compiler kept from an earlier analysis at Tier 2.
 ///
 /// The app updates it with the files that changed instead of starting it again. Its result must equal a
 /// fresh analysis (design: Incremental).
@@ -236,47 +214,7 @@ pub fn analyze_with(src: &Path, entry: &Entry, opts: &Options, kept: Option<&mut
     stages(src, entry, opts, kept).0
 }
 
-/// Like `analyze_with`, with the compiler in `slot`; at Tier 2 with an empty slot, the
-/// compiler this run starts is left in it for the next run.
-///
-/// # Errors
-///
-/// As `analyze_with`.
-pub fn analyze_keeping(src: &Path, entry: &Entry, opts: &Options, slot: &mut Option<tsgo::Tsgo>) -> Result<flow::Model, AnalyzeError> {
-    let (model, opened) = stages(src, entry, opts, slot.as_mut());
-    if opened.is_some() {
-        *slot = opened;
-    }
-    model
-}
-
-/// Several use cases of one folder at Tier 1, for the system view (design: System view).
-///
-/// The folder is loaded, parsed and indexed once, and each entry walked on its own. Each result is what
-/// `analyze_model` gives for that entry with those names.
-///
-/// # Errors
-///
-/// `AnalyzeError::Io` when `src` cannot be read; each entry's own result carries its errors.
-///
-/// # Panics
-///
-/// If a walk thread panics.
-pub fn analyze_many(
-    src: &Path,
-    cases: &[(Entry, flow::Names)],
-    catalog: &catalog::Catalog,
-) -> Result<Vec<Result<flow::Model, AnalyzeError>>, AnalyzeError> {
-    let walked: std::sync::Mutex<Vec<(usize, Result<flow::Model, AnalyzeError>)>> = std::sync::Mutex::new(Vec::new());
-    let go = AtomicBool::new(false);
-    analyze_each(src, cases, catalog, &go, &|i, m| walked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, m)))?;
-    let mut walked = walked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    walked.sort_by_key(|(i, _)| *i);
-    debug_assert!(walked.iter().map(|(i, _)| *i).eq(0..cases.len()), "each case is in exactly one job");
-    Ok(walked.into_iter().map(|(_, m)| m).collect())
-}
-
-/// As `analyze_many`, each result handed to `done` as soon as it is walked.
+/// Several use cases of one folder at Tier 1, each result handed to `done` as soon as it is walked.
 ///
 /// `done` gets the result's index in `cases`, from whichever thread walked it (design: Teaching
 /// Flowmap, ranking use cases). Once `stop` is set, the walks not yet started are skipped.
@@ -293,7 +231,7 @@ pub fn analyze_each(
     cases: &[(Entry, flow::Names)],
     catalog: &catalog::Catalog,
     stop: &AtomicBool,
-    done: &(dyn Fn(usize, Result<flow::Model, AnalyzeError>) + Sync),
+    done: &Done<'_>,
 ) -> Result<(), AnalyzeError> {
     type Job<'c> = Vec<(usize, &'c (Entry, flow::Names))>;
     let sources = Sources::load(src)?;

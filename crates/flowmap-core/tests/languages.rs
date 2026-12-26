@@ -140,11 +140,14 @@ fn suggestions_and_checks_come_from_every_language() {
         ("gone".to_owned(), entry("stage.toy#missing", "Queue")),
         ("decide".to_owned(), entry("decide.ts#onDecide", "Client")),
         ("stage".to_owned(), entry("stage.toy#handle", "Queue")),
+        ("ruby".to_owned(), entry("jobs.rb#perform", "Queue")),
     ];
     let health = langs.check(&src, &cases, &queue_catalog()).unwrap();
     let ids: Vec<&str> = health.iter().map(|h| h.id.as_str()).collect();
-    assert_eq!(ids, ["gone", "decide", "stage"]);
+    assert_eq!(ids, ["gone", "decide", "stage", "ruby"]);
     assert!(health[0].problem.is_some());
+    // A use case no language reads is not skipped: it needs attention.
+    assert_eq!(health[3].problem.as_deref(), Some("no language reads `jobs.rb`"), "{health:#?}");
     assert!(health[1].problem.is_none() && health[2].problem.is_none(), "{health:#?}");
     drop(std::fs::remove_dir_all(src));
 }
@@ -156,5 +159,10 @@ fn files_are_read_for_every_language_once() {
     let rels: Vec<&str> = files.as_slice().iter().map(|(r, _)| r.as_str()).collect();
     assert_eq!(rels, ["decide.ts", "deliver.ts", "queues.ts", "stage.toy"]);
     assert!(Toy.watches(&src.join("stage.toy")) && !Toy.watches(&src.join("decide.ts")));
+    // A file in a folder its language does not enter is not read, from the folder or from a commit.
+    let langs = both();
+    assert!(langs.keeps("jobs/stage.toy"));
+    assert!(!langs.keeps(".cache/stage.toy"));
+    assert!(!langs.keeps("jobs/.cache/stage.toy"));
     drop(std::fs::remove_dir_all(src));
 }
