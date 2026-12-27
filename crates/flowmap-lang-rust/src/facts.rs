@@ -112,6 +112,11 @@ pub(crate) struct Unparsed {
     pub(crate) message: String,
 }
 
+/// An identifier as code means it: `r#type` is `type`.
+fn name_of(ident: &proc_macro2::Ident) -> String {
+    ident.unraw().to_string()
+}
+
 /// The line a span starts on.
 fn line_of(span: proc_macro2::Span) -> u32 {
     u32::try_from(span.start().line).unwrap_or(u32::MAX)
@@ -178,7 +183,7 @@ fn attr_paths(attrs: &[Attribute]) -> Vec<String> {
 }
 
 fn path_text(p: &syn::Path) -> String {
-    p.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::")
+    p.segments.iter().map(|s| name_of(&s.ident)).collect::<Vec<_>>().join("::")
 }
 
 /// `list`'s items, inside the inline modules `scope` whose folders are `dirs`.
@@ -196,11 +201,11 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
                     .fields
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| (f.ident.as_ref().map_or_else(|| i.to_string(), ToString::to_string), ty(&f.ty)))
+                    .map(|(i, f)| (f.ident.as_ref().map_or_else(|| i.to_string(), name_of), ty(&f.ty)))
                     .collect();
                 out.types.push(TypeFact {
                     scope: scope.to_vec(),
-                    name: s.ident.to_string(),
+                    name: name_of(&s.ident),
                     kind: TypeKind::Struct,
                     line: line_of(s.ident.span()),
                     fields,
@@ -209,7 +214,7 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
             Item::Enum(e) => {
                 out.types.push(TypeFact {
                     scope: scope.to_vec(),
-                    name: e.ident.to_string(),
+                    name: name_of(&e.ident),
                     kind: TypeKind::Enum,
                     line: line_of(e.ident.span()),
                     fields: Vec::new(),
@@ -217,7 +222,7 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
             }
             Item::Static(s) => out.statics.push(StaticFact {
                 scope: scope.to_vec(),
-                name: s.ident.to_string(),
+                name: name_of(&s.ident),
                 ty: ty(&s.ty),
                 mutable: matches!(s.mutability, syn::StaticMutability::Mut(_)),
                 thread_local: false,
@@ -227,7 +232,7 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
             Item::Mod(m) => {
                 let test = test || m.attrs.iter().any(is_cfg_test);
                 // `mod r#type;` is the module `type`, in `type.rs`.
-                let name = m.ident.unraw().to_string();
+                let name = name_of(&m.ident);
                 let path_attr = path_attr(&m.attrs);
                 let line = line_of(m.ident.span());
                 let fact = ModFact {
@@ -258,7 +263,7 @@ fn impl_fns(imp: &syn::ItemImpl, scope: &[String], test: bool, out: &mut Facts) 
     let test = test || imp.attrs.iter().any(is_cfg_test);
     // A type with no name of its own, such as `[u8]` or `(A, B)`, owns its methods as written.
     let owner = last_name(&imp.self_ty).or_else(|| Some(ty(&imp.self_ty)));
-    let trait_name = imp.trait_.as_ref().and_then(|(p, _)| p.segments.last()).map(|s| s.ident.to_string());
+    let trait_name = imp.trait_.as_ref().and_then(|(p, _)| p.segments.last()).map(|s| name_of(&s.ident));
     for member in &imp.items {
         if let ImplItem::Fn(m) = member {
             let test = test || m.attrs.iter().any(is_cfg_test);
@@ -270,7 +275,7 @@ fn impl_fns(imp: &syn::ItemImpl, scope: &[String], test: bool, out: &mut Facts) 
 /// A trait, and the methods it provides a body for.
 fn trait_fns(t: &syn::ItemTrait, scope: &[String], test: bool, out: &mut Facts) {
     let test = test || t.attrs.iter().any(is_cfg_test);
-    let name = t.ident.to_string();
+    let name = name_of(&t.ident);
     out.types.push(TypeFact {
         scope: scope.to_vec(),
         name: name.clone(),
@@ -295,7 +300,7 @@ fn thread_locals(mac: &syn::Macro, scope: &[String], out: &mut Facts) {
         if let Item::Static(s) = inner {
             out.statics.push(StaticFact {
                 scope: scope.to_vec(),
-                name: s.ident.to_string(),
+                name: name_of(&s.ident),
                 ty: ty(&s.ty),
                 mutable: false,
                 thread_local: true,
@@ -339,7 +344,7 @@ fn function(
         scope: scope.to_vec(),
         owner,
         trait_name,
-        name: sig.ident.to_string(),
+        name: name_of(&sig.ident),
         line: line_of(sig.ident.span()),
         params,
         ret: match &sig.output {
@@ -355,7 +360,7 @@ fn function(
 /// A parameter's name: its identifier (without `r#`), or `_` for a pattern that binds several.
 fn pat_name(pat: &Pat) -> String {
     match pat {
-        Pat::Ident(i) => i.ident.unraw().to_string(),
+        Pat::Ident(i) => name_of(&i.ident),
         Pat::Type(t) => pat_name(&t.pat),
         Pat::Reference(r) => pat_name(&r.pat),
         _ => "_".into(),
@@ -367,7 +372,7 @@ fn bindings(pat: &Pat, out: &mut Vec<String>) {
     let each = |pats: &mut dyn Iterator<Item = &Pat>, out: &mut Vec<String>| pats.for_each(|p| bindings(p, out));
     match pat {
         Pat::Ident(i) => {
-            out.push(i.ident.unraw().to_string());
+            out.push(name_of(&i.ident));
             if let Some((_, sub)) = &i.subpat {
                 bindings(sub, out);
             }
@@ -387,12 +392,12 @@ fn bindings(pat: &Pat, out: &mut Vec<String>) {
 fn uses(tree: &UseTree, prefix: &mut Vec<String>, scope: &[String], line: u32, out: &mut Facts) {
     match tree {
         UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
+            prefix.push(name_of(&p.ident));
             uses(&p.tree, prefix, scope, line, out);
             prefix.pop();
         }
         UseTree::Name(n) => {
-            let name = n.ident.to_string();
+            let name = name_of(&n.ident);
             let mut path = prefix.clone();
             // `use a::b::{self}` names `b`.
             let alias = if name == "self" {
@@ -405,11 +410,11 @@ fn uses(tree: &UseTree, prefix: &mut Vec<String>, scope: &[String], line: u32, o
         }
         UseTree::Rename(r) => {
             let mut path = prefix.clone();
-            let name = r.ident.to_string();
+            let name = name_of(&r.ident);
             if name != "self" {
                 path.push(name);
             }
-            out.uses.push(UseFact { scope: scope.to_vec(), alias: r.rename.to_string(), path, line });
+            out.uses.push(UseFact { scope: scope.to_vec(), alias: name_of(&r.rename), path, line });
         }
         UseTree::Glob(_) => {
             let mut path = prefix.clone();
@@ -427,7 +432,7 @@ fn uses(tree: &UseTree, prefix: &mut Vec<String>, scope: &[String], line: u32, o
 /// The last name of a type's path: `Store` of `crate::db::Store<T>`, the referenced type's for `&T`.
 pub(crate) fn last_name(t: &Type) -> Option<String> {
     match t {
-        Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        Type::Path(p) => p.path.segments.last().map(|s| name_of(&s.ident)),
         Type::Reference(r) => last_name(&r.elem),
         Type::Paren(p) => last_name(&p.elem),
         Type::Group(g) => last_name(&g.elem),
@@ -474,24 +479,24 @@ fn path_with_args(p: &syn::Path) -> String {
     p.segments
         .iter()
         .map(|s| match &s.arguments {
-            PathArguments::None => s.ident.to_string(),
+            PathArguments::None => name_of(&s.ident),
             PathArguments::AngleBracketed(a) => {
                 let args: Vec<String> = a
                     .args
                     .iter()
                     .filter_map(|g| match g {
                         GenericArgument::Type(t) => Some(ty(t)),
-                        GenericArgument::AssocType(at) => Some(format!("{} = {}", at.ident, ty(&at.ty))),
+                        GenericArgument::AssocType(at) => Some(format!("{} = {}", name_of(&at.ident), ty(&at.ty))),
                         _ => None,
                     })
                     .collect();
-                if args.is_empty() { s.ident.to_string() } else { format!("{}<{}>", s.ident, args.join(", ")) }
+                if args.is_empty() { name_of(&s.ident) } else { format!("{}<{}>", name_of(&s.ident), args.join(", ")) }
             }
             PathArguments::Parenthesized(a) => {
                 let inputs = a.inputs.iter().map(|arg| ty(&arg.ty)).collect::<Vec<_>>().join(", ");
                 match &a.output {
-                    ReturnType::Default => format!("{}({inputs})", s.ident),
-                    ReturnType::Type(_, t) => format!("{}({inputs}) -> {}", s.ident, ty(t)),
+                    ReturnType::Default => format!("{}({inputs})", name_of(&s.ident)),
+                    ReturnType::Type(_, t) => format!("{}({inputs}) -> {}", name_of(&s.ident), ty(t)),
                 }
             }
         })
@@ -658,5 +663,14 @@ mod tests { fn checks() {} }
         assert!(f.fns[0].test);
         let mods: Vec<(&str, String)> = f.mods.iter().map(|m| (m.name.as_str(), m.dirs.join("/"))).collect();
         assert_eq!(mods, [("type", String::new()), ("loop", String::new()), ("inner", "loop".to_owned())]);
+    }
+
+    #[test]
+    fn raw_identifiers_are_read_without_r_hash() {
+        let f =
+            read("use crate::r#type::{r#in as r#out};\nstruct r#S;\nstatic r#ST: u8 = 0;\nimpl r#S { fn r#match(&self) {} }\n").unwrap();
+        assert_eq!(f.fns[0].local_id(), "S.match");
+        assert_eq!((f.uses[0].alias.as_str(), f.uses[0].path.join("::")), ("out", "crate::type::in".to_owned()));
+        assert_eq!((f.types[0].name.as_str(), f.statics[0].name.as_str()), ("S", "ST"));
     }
 }
