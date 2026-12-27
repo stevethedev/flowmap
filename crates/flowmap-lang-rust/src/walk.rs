@@ -147,6 +147,8 @@ struct Frame {
     env: Env,
     /// For each block, closure or arm being walked, innermost last, what each name it binds held before it.
     scopes: Vec<BTreeMap<String, Option<Value>>>,
+    /// Every name declared so far, in order, rebinding included: what one expression declared is what it added.
+    declared: Vec<String>,
     /// Set when the path being walked has stopped at a `return`, `break` or `continue`, until a loop or block
     /// it jumps out of is left.
     ended: bool,
@@ -255,6 +257,7 @@ impl<'w> Walk<'w> {
             generics: own.chain(outer).map(|p| name_of(&p.ident)).collect(),
             env: BTreeMap::new(),
             scopes: Vec::new(),
+            declared: Vec::new(),
             ended: false,
             targets: Vec::new(),
             returned: Value::default(),
@@ -423,6 +426,7 @@ impl<'w> Walk<'w> {
         {
             scope.insert(name.to_owned(), frame.env.get(name).cloned());
         }
+        frame.declared.push(name.to_owned());
         self.bind(frame, name, value, true);
     }
 
@@ -854,15 +858,14 @@ impl<'w> Walk<'w> {
             // The right side of `&&` and `||` may not run. It runs in the scope around it, so what a let chain
             // binds holds in the branch it guards.
             let before = frame.env.clone();
-            let declared_before: BTreeSet<String> = frame.scopes.last().map(|s| s.keys().cloned().collect()).unwrap_or_default();
+            let mark = frame.declared.len();
             let value = self.expr(frame, &b.right);
-            // What it binds hides what the names held: only the way that ran has them.
+            // What it binds, even a name bound before, hides what the names held: only the way that ran has them.
             let bound: Env = frame
-                .scopes
-                .last()
-                .into_iter()
-                .flat_map(|s| s.keys())
-                .filter(|name| !declared_before.contains(*name))
+                .declared
+                .get(mark..)
+                .unwrap_or_default()
+                .iter()
                 .filter_map(|name| Some((name.clone(), frame.env.get(name)?.clone())))
                 .collect();
             let runs = Arm { env: std::mem::take(&mut frame.env), ended: std::mem::take(&mut frame.ended), value };
