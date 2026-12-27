@@ -46,12 +46,45 @@ fn read(files: &Files) -> Workspace {
     Workspace::read(files)
 }
 
+/// Why an entry names no single function.
+enum Lookup {
+    Missing,
+    /// Several functions share its id, such as one method from two trait impls: what each is.
+    Ambiguous(Vec<String>),
+}
+
+impl Lookup {
+    /// What upkeep says about the entry.
+    fn problem(&self, e: &Entry) -> String {
+        match self {
+            Self::Missing => format!("no function {} in {}", e.entry, entry_file(e)),
+            Self::Ambiguous(which) => format!("{} is ambiguous: {}", e.entry, which.join(", ")),
+        }
+    }
+
+    fn error(self, entry: &str) -> AnalyzeError {
+        match self {
+            Self::Missing => AnalyzeError::EntryNotFound(entry.to_owned()),
+            Self::Ambiguous(which) => AnalyzeError::EntryNotFound(format!("{entry} (ambiguous: {})", which.join(", "))),
+        }
+    }
+}
+
+/// Entries by site are not read yet: analysis refuses them, and upkeep says so.
+const NO_SITES: &str = "Rust entries by site are not read yet";
+
 impl Workspace {
-    /// The function an entry names: `file#name`, `file#Type.method`, `file#module::name`.
-    fn function(&self, entry: &str) -> Option<(&str, &FnFact)> {
-        let (file, local) = entry.split_once('#')?;
-        let (file, facts) = self.facts.get_key_value(file)?;
-        facts.fns.iter().find(|f| f.local_id() == local).map(|f| (file.as_str(), f))
+    /// The one function an entry names: `file#name`, `file#Type.method`, `file#module::name`.
+    fn function(&self, entry: &str) -> Result<(&str, &FnFact), Lookup> {
+        let (file, local) = entry.split_once('#').ok_or(Lookup::Missing)?;
+        let (file, facts) = self.facts.get_key_value(file).ok_or(Lookup::Missing)?;
+        match facts.fns.iter().filter(|f| f.local_id() == local).collect::<Vec<_>>().as_slice() {
+            [] => Err(Lookup::Missing),
+            [f] => Ok((file.as_str(), f)),
+            many => Err(Lookup::Ambiguous(
+                many.iter().map(|f| f.trait_name.as_ref().map_or_else(|| "inherent".to_owned(), |t| format!("impl {t}"))).collect(),
+            )),
+        }
     }
 
     fn diagnostics(&self) -> Diagnostics {
@@ -70,16 +103,23 @@ impl Workspace {
 /// something the actor gives) and gets back nothing yet; the walk through its body is still to come.
 fn model(ws: &Workspace, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
     if let Some(site) = &entry.site {
-        return Err(AnalyzeError::SiteNotFound(format!("{site}: Rust entries by site are not read yet")));
+        return Err(AnalyzeError::SiteNotFound(format!("{site}: {NO_SITES}")));
     }
-    let (file, f) = ws.function(&entry.entry).ok_or_else(|| AnalyzeError::EntryNotFound(entry.entry.clone()))?;
+    let (file, f) = ws.function(&entry.entry).map_err(|l| l.error(&entry.entry))?;
     let at = format!("{file}:{}", f.line);
     let mut parts = Parts::default();
     parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
     parts.code.insert(entry.entry.clone(), at.clone());
     let mut given = BTreeSet::new();
     for p in f.params.iter().filter(|p| p.name != "self" && p.name != "_") {
-        parts.data.push(Datum { name: Some(p.name.clone()), site: Some(at.clone()), at: Some(at.clone()), ..Datum::default() });
+        parts.data.push(Datum {
+            name: Some(p.name.clone()),
+            site: Some(at.clone()),
+            at: Some(at.clone()),
+            // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
+            locals: vec![(entry.entry.clone(), p.name.clone())],
+            ..Datum::default()
+        });
         given.insert(parts.data.len() - 1);
     }
     parts.exchanges.push(Exchange {
@@ -196,7 +236,10 @@ impl Language for Rust {
                 id: id.clone(),
                 entry: e.entry.clone(),
                 site: e.site.clone(),
-                problem: ws.function(&e.entry).is_none().then(|| format!("no function {} in {}", e.entry, entry_file(e))),
+                problem: match ws.function(&e.entry) {
+                    Err(l) => Some(l.problem(e)),
+                    Ok(_) => e.site.as_ref().map(|site| format!("{site}: {NO_SITES}")),
+                },
                 candidates: Vec::new(),
                 key_site: None,
             })
@@ -275,8 +318,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("target/debug")).unwrap();
         std::fs::write(dir.join("target/debug/build.rs"), "fn main() {}").unwrap();
         let s = Rust.suggest(&dir, &Catalog::default()).unwrap();
-        let health =
-            Rust.check(&dir, &[("todo".into(), entry("src/main.rs#main")), ("gone".into(), entry("src/main.rs#old"))], &Catalog::default());
+        let mut sited = entry("src/main.rs#main");
+        sited.site = Some("src/main.rs:3".into());
+        let health = Rust.check(
+            &dir,
+            &[("todo".into(), entry("src/main.rs#main")), ("gone".into(), entry("src/main.rs#old")), ("sited".into(), sited)],
+            &Catalog::default(),
+        );
         std::fs::remove_dir_all(&dir).unwrap();
         let [one] = s.as_slice() else { panic!("{s:?}") };
         assert_eq!((one.id.as_str(), one.entry.entry.as_str(), one.at.as_str()), ("todo-cli", "src/main.rs#main", "src/main.rs:3"));
@@ -284,6 +332,7 @@ mod tests {
         let health = health.unwrap();
         assert!(health[0].problem.is_none());
         assert!(health[1].problem.is_some());
+        assert!(health[2].problem.as_deref().is_some_and(|p| p.contains("site")), "{:?}", health[2]);
     }
 
     #[test]
@@ -295,5 +344,25 @@ mod tests {
         assert!(ws.crates.iter().any(|c| c.lib == "flowmap_lang_rust"));
         let s = Rust.suggest(&root, &Catalog::default()).unwrap();
         assert!(s.iter().any(|s| s.entry.entry == "crates/flowmap-cli/src/main.rs#main"), "{s:?}");
+    }
+
+    #[test]
+    fn an_entry_two_trait_impls_share_is_ambiguous() {
+        let src = "pub struct T;\ntrait A { fn run(&self); }\ntrait B { fn run(&self); }\n\
+                   impl A for T { fn run(&self) {} }\nimpl B for T { fn run(&self) {} }\n";
+        let fs = files(&[("Cargo.toml", "[package]\nname = \"k\"\n"), ("src/lib.rs", src)]);
+        let Err(AnalyzeError::EntryNotFound(why)) = Rust.analyze_files(Path::new("."), &fs, &entry("src/lib.rs#T.run"), &settings()) else {
+            panic!("an ambiguous entry must not pick one")
+        };
+        assert!(why.contains("ambiguous") && why.contains("impl A") && why.contains("impl B"), "{why}");
+    }
+
+    #[test]
+    fn a_name_given_in_the_app_renames_an_entry_parameter() {
+        let mut s = settings();
+        s.names.0.insert("src/store.rs#Store.add=title".into(), "headline".into());
+        let m = Rust.analyze_files(Path::new("."), &files(&APP), &entry("src/store.rs#Store.add"), &s).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange actor:User -> src/store.rs#Store.add : {headline} -> ∅"), "{trace}");
     }
 }

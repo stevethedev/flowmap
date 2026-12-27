@@ -99,7 +99,8 @@ impl Workspace {
         }
     }
 
-    /// From each crate root, every file its `mod` declarations reach, breadth first; a file is in the tree once.
+    /// From each crate root, every file its `mod` declarations reach, breadth first. A file is in each root's
+    /// tree once, so a module the library and a binary both declare is in both, and a cycle ends.
     fn walk_modules(&mut self, texts: &BTreeMap<&str, &str>) {
         let mut seen = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -109,7 +110,7 @@ impl Workspace {
             }
         }
         while let Some(m) = queue.pop_front() {
-            if !seen.insert(m.file.clone()) {
+            if !seen.insert((m.krate, m.root, m.file.clone())) {
                 continue;
             }
             let decls: Vec<ModFact> = self.facts.get(&m.file).map(|f| f.mods.clone()).unwrap_or_default();
@@ -161,13 +162,14 @@ fn normalize(path: &str) -> Option<String> {
 }
 
 /// Where `mod name;` declared in `file` may live. A crate root or a `mod.rs` holds its children beside it;
-/// `a.rs` holds them in `a/`. Inline modules around the declaration add folders, and `#[path]` is relative to
+/// `a.rs` holds them in `a/`. Inline modules around the declaration add their folders (their own `#[path]`,
+/// else their names), and `#[path]` is relative to
 /// that folder when inline modules surround it, else to the file's own folder.
 fn candidates(file: &str, is_root: bool, decl: &ModFact) -> Vec<String> {
     let here = dir_of(file);
     let owns_dir = is_root || file_name(file) == "mod.rs";
     let base = if owns_dir { here.to_owned() } else { join(here, file_name(file).trim_end_matches(".rs")) };
-    let inner = decl.scope.iter().fold(base, |dir, m| join(&dir, m));
+    let inner = decl.dirs.iter().fold(base, |dir, m| join(&dir, m));
     match &decl.path_attr {
         Some(p) => {
             let from = if decl.scope.is_empty() { here.to_owned() } else { inner };
@@ -191,20 +193,33 @@ fn manifest(rel: &str, text: &str, texts: &BTreeMap<&str, &str>) -> Result<Optio
     let lib_table = table.get("lib").and_then(Value::as_table);
     let lib = lib_table.and_then(|l| str_at(l, "name")).map_or_else(|| name.replace('-', "_"), str::to_owned);
     let mut roots = Vec::new();
-    if let Some(file) = at(lib_table.and_then(|l| str_at(l, "path")).unwrap_or("src/lib.rs")) {
+    let autolib = package.get("autolib").and_then(Value::as_bool) != Some(false);
+    if (autolib || lib_table.is_some())
+        && let Some(file) = at(lib_table.and_then(|l| str_at(l, "path")).unwrap_or("src/lib.rs"))
+    {
         roots.push(Root { file, kind: RootKind::Lib });
     }
-    let mut bins: Vec<(String, String)> = Vec::new();
+    // Targets the manifest names are kept as written, even when they share a file.
+    let mut explicit: Vec<(String, String)> = Vec::new();
     for bin in table.get("bin").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_table) {
         let Some(bin_name) = str_at(bin, "name") else { continue };
-        let path = str_at(bin, "path")
-            .map_or_else(|| if bin_name == name { "src/main.rs".to_owned() } else { format!("src/bin/{bin_name}.rs") }, str::to_owned);
-        if let Some(file) = at(&path).or_else(|| at(&format!("src/bin/{bin_name}/main.rs"))) {
-            bins.push((bin_name.to_owned(), file));
-        }
+        // A written path is the only place looked; without one, Cargo's default places.
+        let file = str_at(bin, "path").map_or_else(
+            || {
+                (bin_name == name)
+                    .then(|| at("src/main.rs"))
+                    .flatten()
+                    .or_else(|| at(&format!("src/bin/{bin_name}.rs")))
+                    .or_else(|| at(&format!("src/bin/{bin_name}/main.rs")))
+            },
+            at,
+        );
+        explicit.extend(file.map(|f| (bin_name.to_owned(), f)));
     }
+    // Inferred ones give way to a named target with their name or file.
+    let mut inferred: Vec<(String, String)> = Vec::new();
     if package.get("autobins").and_then(Value::as_bool) != Some(false) {
-        bins.extend(at("src/main.rs").map(|f| (name.clone(), f)));
+        inferred.extend(at("src/main.rs").map(|f| (name.clone(), f)));
         let bin_dir = join(&dir, "src/bin/");
         for (file, rest) in texts.keys().filter_map(|f| f.strip_prefix(bin_dir.as_str()).map(|rest| (*f, rest))) {
             let bin_name = match rest.split_once('/') {
@@ -215,15 +230,14 @@ fn manifest(rel: &str, text: &str, texts: &BTreeMap<&str, &str>) -> Result<Optio
                     None => continue,
                 },
             };
-            bins.push((bin_name.to_owned(), file.to_owned()));
+            inferred.push((bin_name.to_owned(), file.to_owned()));
         }
     }
-    let mut seen = BTreeSet::new();
-    for (bin_name, file) in bins {
-        if seen.insert(file.clone()) && !roots.iter().any(|r: &Root| r.file == file) {
-            roots.push(Root { file, kind: RootKind::Bin(bin_name) });
-        }
-    }
+    let mut taken: BTreeSet<String> = roots.iter().map(|r| r.file.clone()).chain(explicit.iter().map(|(_, f)| f.clone())).collect();
+    let named: BTreeSet<&str> = explicit.iter().map(|(n, _)| n.as_str()).collect();
+    let inferred: Vec<(String, String)> =
+        inferred.into_iter().filter(|(n, f)| !named.contains(n.as_str()) && taken.insert(f.clone())).collect();
+    roots.extend(explicit.into_iter().chain(inferred).map(|(bin_name, file)| Root { file, kind: RootKind::Bin(bin_name) }));
     let mut deps = BTreeMap::new();
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
         for (key, value) in table.get(section).and_then(Value::as_table).into_iter().flatten() {
@@ -323,5 +337,70 @@ mod tests {
         assert_eq!(w.broken[0].file, "src/lib.rs");
         assert!(w.unresolved[0].specifier.starts_with("Cargo.toml:"));
         assert!(w.crates.is_empty());
+    }
+
+    fn roots(w: &Workspace) -> Vec<(&str, &RootKind)> {
+        w.crates.iter().flat_map(|c| c.roots.iter().map(|r| (r.file.as_str(), &r.kind))).collect()
+    }
+
+    #[test]
+    fn each_root_keeps_its_own_instance_of_a_shared_module() {
+        let w = ws(&[
+            ("Cargo.toml", "[package]\nname = \"k\"\n"),
+            ("src/lib.rs", "mod shared;"),
+            ("src/main.rs", "mod shared;"),
+            ("src/shared.rs", ""),
+        ]);
+        let shared: Vec<usize> = w.modules.iter().filter(|m| m.file == "src/shared.rs").map(|m| m.root).collect();
+        assert_eq!(shared, [0, 1]);
+    }
+
+    #[test]
+    fn an_inline_modules_path_is_its_childrens_folder() {
+        let w = ws(&[
+            ("Cargo.toml", "[package]\nname = \"k\"\n"),
+            ("src/lib.rs", "#[path = \"alt\"]\nmod inline { mod child; }"),
+            ("src/alt/child.rs", ""),
+        ]);
+        assert!(w.unresolved.is_empty(), "{:?}", w.unresolved);
+        assert!(w.modules.iter().any(|m| m.file == "src/alt/child.rs" && m.path == ["inline", "child"]));
+    }
+
+    #[test]
+    fn autolib_false_infers_no_library() {
+        let w = ws(&[("Cargo.toml", "[package]\nname = \"k\"\nautolib = false\n"), ("src/lib.rs", ""), ("src/main.rs", "fn main() {}")]);
+        assert_eq!(roots(&w), [("src/main.rs", &RootKind::Bin("k".into()))]);
+    }
+
+    #[test]
+    fn an_explicit_bin_path_that_is_missing_gives_no_target() {
+        let w = ws(&[
+            ("Cargo.toml", "[package]\nname = \"k\"\nautobins = false\n[[bin]]\nname = \"tool\"\npath = \"missing.rs\"\n"),
+            ("src/bin/tool/main.rs", "fn main() {}"),
+        ]);
+        assert!(roots(&w).is_empty(), "{:?}", roots(&w));
+    }
+
+    #[test]
+    fn explicit_targets_win_over_inferred_ones_and_may_share_a_file() {
+        let w = ws(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"k\"\n[lib]\npath = \"src/both.rs\"\n[[bin]]\nname = \"tool\"\npath = \"src/driver.rs\"\n\
+                 [[bin]]\nname = \"both\"\npath = \"src/both.rs\"\n[[bin]]\nname = \"twin\"\npath = \"src/driver.rs\"\n",
+            ),
+            ("src/both.rs", ""),
+            ("src/driver.rs", "fn main() {}"),
+            ("src/bin/tool.rs", "fn main() {}"),
+        ]);
+        assert_eq!(
+            roots(&w),
+            [
+                ("src/both.rs", &RootKind::Lib),
+                ("src/driver.rs", &RootKind::Bin("tool".into())),
+                ("src/both.rs", &RootKind::Bin("both".into())),
+                ("src/driver.rs", &RootKind::Bin("twin".into())),
+            ]
+        );
     }
 }

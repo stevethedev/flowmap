@@ -2,7 +2,8 @@
 //! statics, `use` declarations and modules. Nothing is expanded or run: a macro's body is read only where its
 //! tokens are themselves items (`thread_local!`).
 
-use syn::{Attribute, Expr, FnArg, GenericArgument, ImplItem, Item, Lit, Meta, Pat, PathArguments, ReturnType, Type, UseTree};
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Expr, FnArg, GenericArgument, ImplItem, Item, Lit, Meta, Pat, PathArguments, ReturnType, Token, Type, UseTree};
 
 /// What a file declares, in the order written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +93,8 @@ pub(crate) struct UseFact {
 pub(crate) struct ModFact {
     /// The inline modules it is declared in.
     pub(crate) scope: Vec<String>,
+    /// Their folders: each one's `#[path]`, else its name.
+    pub(crate) dirs: Vec<String>,
     pub(crate) name: String,
     pub(crate) inline: bool,
     pub(crate) path_attr: Option<String>,
@@ -119,16 +122,33 @@ fn line_of(span: proc_macro2::Span) -> u32 {
 pub(crate) fn read(text: &str) -> Result<Facts, Unparsed> {
     let file = syn::parse_file(text).map_err(|e| Unparsed { line: line_of(e.span()), message: e.to_string() })?;
     let mut facts = Facts::default();
-    items(&file.items, &[], file.attrs.iter().any(is_cfg_test), &mut facts);
+    items(&file.items, &[], &[], file.attrs.iter().any(is_cfg_test), &mut facts);
     Ok(facts)
 }
 
-/// Whether an attribute is `#[cfg(test)]` or `#[test]`.
+/// Whether an attribute is `#[test]`, or a `#[cfg(…)]` whose predicate holds only in tests.
 fn is_cfg_test(attr: &Attribute) -> bool {
     match &attr.meta {
         Meta::Path(p) => p.is_ident("test"),
+        Meta::List(l) if l.path.is_ident("cfg") => l.parse_args::<Meta>().is_ok_and(|m| needs_test(&m)),
+        Meta::List(_) | Meta::NameValue(_) => false,
+    }
+}
+
+/// Whether a cfg predicate is false whenever `test` is: `test`, `all(…)` with such a part, `any(…)` of only
+/// such parts. A `not(…)` never is.
+fn needs_test(predicate: &Meta) -> bool {
+    match predicate {
+        Meta::Path(p) => p.is_ident("test"),
         Meta::List(l) => {
-            l.path.is_ident("cfg") && l.tokens.to_string().split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "test")
+            let Ok(parts) = l.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) else { return false };
+            if l.path.is_ident("all") {
+                parts.iter().any(needs_test)
+            } else if l.path.is_ident("any") {
+                !parts.is_empty() && parts.iter().all(needs_test)
+            } else {
+                false
+            }
         }
         Meta::NameValue(_) => false,
     }
@@ -156,7 +176,8 @@ fn path_text(p: &syn::Path) -> String {
     p.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::")
 }
 
-fn items(list: &[Item], scope: &[String], test: bool, out: &mut Facts) {
+/// `list`'s items, inside the inline modules `scope` whose folders are `dirs`.
+fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut Facts) {
     for item in list {
         match item {
             Item::Fn(f) => {
@@ -201,18 +222,23 @@ fn items(list: &[Item], scope: &[String], test: bool, out: &mut Facts) {
             Item::Mod(m) => {
                 let test = test || m.attrs.iter().any(is_cfg_test);
                 let name = m.ident.to_string();
-                out.mods.push(ModFact {
+                let path_attr = path_attr(&m.attrs);
+                let line = line_of(m.ident.span());
+                let fact = ModFact {
                     scope: scope.to_vec(),
+                    dirs: dirs.to_vec(),
                     name: name.clone(),
                     inline: m.content.is_some(),
-                    path_attr: path_attr(&m.attrs),
+                    path_attr,
                     test,
-                    line: line_of(m.ident.span()),
-                });
+                    line,
+                };
+                let folder = fact.path_attr.clone().unwrap_or_else(|| name.clone());
+                out.mods.push(fact);
                 if let Some((_, inner)) = &m.content {
-                    let mut deeper = scope.to_vec();
-                    deeper.push(name);
-                    items(inner, &deeper, test, out);
+                    let deeper: Vec<String> = scope.iter().cloned().chain([name]).collect();
+                    let folders: Vec<String> = dirs.iter().cloned().chain([folder]).collect();
+                    items(inner, &deeper, &folders, test, out);
                 }
             }
             Item::Macro(m) if m.mac.path.segments.last().is_some_and(|s| s.ident == "thread_local") => thread_locals(&m.mac, scope, out),
@@ -537,5 +563,26 @@ mod tests { fn checks() {} }
         let e = read("fn ok() {}\n\nfn broken( {\n").unwrap_err();
         assert_eq!(e.line, 3);
         assert!(!e.message.is_empty());
+    }
+
+    #[test]
+    fn only_cfg_predicates_that_need_test_are_test_only() {
+        let f = read(
+            "#[cfg(not(test))] fn a() {}\n#[cfg(all(test, unix))] fn b() {}\n#[cfg(any(test, unix))] fn c() {}\n\
+             #[cfg(any(test, all(test, unix)))] fn d() {}\n#[cfg(unix)] fn e() {}\n",
+        )
+        .unwrap();
+        let tests: Vec<(&str, bool)> = f.fns.iter().map(|f| (f.name.as_str(), f.test)).collect();
+        assert_eq!(tests, [("a", false), ("b", true), ("c", false), ("d", true), ("e", false)]);
+    }
+
+    #[test]
+    fn a_declaration_knows_the_folders_of_the_inline_modules_around_it() {
+        let f = read("#[path = \"alt\"] mod inline { mod child; mod plain { mod leaf; } }").unwrap();
+        let dirs: Vec<(&str, String)> = f.mods.iter().map(|m| (m.name.as_str(), m.dirs.join("/"))).collect();
+        assert_eq!(
+            dirs,
+            [("inline", String::new()), ("child", "alt".to_owned()), ("plain", "alt".to_owned()), ("leaf", "alt/plain".to_owned())]
+        );
     }
 }
