@@ -2,13 +2,16 @@
 //! TOML, and never runs anything in them: no `cargo`, no build script, no proc macro, no `rustc`; macros are
 //! never expanded. Tier 1 only.
 //!
-//! So far it reads the code ([`facts`], [`workspace`]) and reports a use case's entry: the actor's exchange with
-//! the entry function, its parameters as what the actor gives. The walk through the entry's body comes next.
+//! It reads the code ([`facts`], [`workspace`]), looks names up ([`resolve`]) and walks a use case from its entry
+//! ([`walk`]): calls into the workspace are exchanges, data keep one name, and projections are parts (Rules 1, 2
+//! and 4). Stores, mutation and actors come next.
 
 mod facts;
+mod resolve;
+mod walk;
 mod workspace;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,11 +19,13 @@ use flowmap_model::catalog::Catalog;
 use flowmap_model::diagnostics::Diagnostics;
 use flowmap_model::health::Health;
 use flowmap_model::lang::{Done, Files, Kept, Language, Session, Settings, entry_file};
-use flowmap_model::model::{Datum, Exchange, Model, Names, Parts};
+use flowmap_model::model::{Datum, Exchange, Model, Names};
 use flowmap_model::suggestion::{Suggestion, slug};
 use flowmap_model::{AnalyzeError, Entry};
 
 use crate::facts::FnFact;
+use crate::resolve::{Callee, Index, ModKey};
+use crate::walk::{Value, Walk};
 use crate::workspace::{RootKind, Workspace};
 
 /// The Rust language: `.rs` files, and `Cargo.toml` for crates.
@@ -107,34 +112,55 @@ impl Workspace {
 }
 
 /// The model of `entry`: the actor hands the entry function its parameters (a method's receiver is not
-/// something the actor gives) and gets back nothing yet; the walk through its body is still to come.
-fn model(ws: &Workspace, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
+/// something the actor gives), and the walk through its body finds the rest (Rules 1, 2 and 4).
+fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
     if let Some(site) = &entry.site {
         return Err(AnalyzeError::SiteNotFound(format!("{site}: {NO_SITES}")));
     }
     let (file, f) = ws.function(&entry.entry).map_err(|l| l.error(&entry.entry))?;
     let at = format!("{file}:{}", f.line);
-    let mut parts = Parts::default();
-    parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
-    parts.code.insert(entry.entry.clone(), at.clone());
+    // The walk parses each file it enters; their spans are freed when it is done.
+    let _spans = Spans;
+    let index = Index::new(ws);
+    // A file in no module tree still runs; only its paths from the crate's root do not resolve.
+    let module = index.module_of(file, &f.scope).unwrap_or(ModKey { krate: usize::MAX, root: 0, path: Vec::new() });
+    let callee = Callee { id: entry.entry.clone(), file, fact: f, module };
+    let texts = files.as_slice().iter().map(|(rel, text)| (rel.as_str(), text.as_str())).collect();
+    let mut walk = Walk::new(&index, texts);
+    walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
+    let mut types = walk.param_types(&callee);
+    let mut env = BTreeMap::new();
     let mut given = BTreeSet::new();
     // A pattern gives each name it binds; `_` gives nothing.
-    for name in f.params.iter().filter(|p| p.name != "self").flat_map(|p| &p.bindings) {
-        parts.data.push(Datum {
-            name: Some(name.clone()),
-            site: Some(at.clone()),
-            at: Some(at.clone()),
-            // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
-            locals: vec![(entry.entry.clone(), name.clone())],
-            ..Datum::default()
-        });
-        given.insert(parts.data.len() - 1);
+    for p in f.params.iter().filter(|p| p.name != "self") {
+        let one = p.bindings.len() == 1;
+        for name in &p.bindings {
+            let d = walk.given(Datum {
+                name: Some(name.clone()),
+                site: Some(at.clone()),
+                at: Some(at.clone()),
+                optional: one && walk::is_optional(&p.ty),
+                // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
+                locals: vec![(entry.entry.clone(), name.clone())],
+                ..Datum::default()
+            });
+            let mut value = types.remove(name).unwrap_or_default();
+            value.data.insert(d);
+            env.insert(name.clone(), value);
+            given.insert(d);
+        }
     }
+    // The receiver is no datum, but its type finds the methods called on it.
+    if f.params.iter().any(|p| p.name == "self") {
+        env.insert("self".to_owned(), Value::of_type(f.owner.clone(), &callee.module));
+    }
+    let got = walk.enter(&callee, env);
+    let mut parts = walk.parts;
     parts.exchanges.push(Exchange {
         asker: format!("actor:{}", entry.actor),
         answerer: entry.entry.clone(),
         given,
-        got: BTreeSet::new(),
+        got: got.data,
         case: 0,
         when: None,
         written: None,
@@ -235,7 +261,7 @@ impl Language for Rust {
     }
 
     fn analyze_files(&self, _root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<Model, AnalyzeError> {
-        model(&read(files), entry, &settings.names)
+        model(&read(files), files, entry, &settings.names)
     }
 
     fn analyze_each(
@@ -246,12 +272,13 @@ impl Language for Rust {
         stop: &AtomicBool,
         done: &Done<'_>,
     ) -> Result<(), AnalyzeError> {
-        let ws = read(&Files::load(src, self)?);
+        let files = Files::load(src, self)?;
+        let ws = read(&files);
         for (i, (entry, names)) in cases.iter().enumerate() {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            done(i, model(&ws, entry, names));
+            done(i, model(&ws, &files, entry, names));
         }
         Ok(())
     }
@@ -305,6 +332,809 @@ mod tests {
             "pub struct Store;\nimpl Store {\n    pub fn open() -> Self { Self }\n    pub fn add(&mut self, title: String) {}\n}\n",
         ),
     ];
+
+    /// The function-level trace of `entry` (actor Host) in a crate `k` of `files`.
+    fn trace_of(sources: &[(&str, &str)], at: &str) -> String {
+        let mut all = vec![("Cargo.toml", "[package]\nname = \"k\"\n")];
+        all.extend_from_slice(sources);
+        let mut e = entry(at);
+        e.actor = "Host".into();
+        let m = Rust.analyze_files(Path::new("."), &files(&all), &e, &settings()).unwrap();
+        m.trace_at(Level::Function).to_string()
+    }
+
+    // Rule 1, fixture exchanges/basic in Rust: a call into the workspace is an exchange; an unbound returned
+    // struct takes the caller's binding's name.
+    #[test]
+    fn a_call_is_an_exchange_and_a_returned_struct_takes_the_callers_name() {
+        let trace = trace_of(
+            &[
+                ("src/lib.rs", "mod app;\nmod cards;\n"),
+                (
+                    "src/app.rs",
+                    "use crate::cards::{make_card, BusinessCard};\n\n\
+                     pub fn on_submit(name: String, email: String, phone: Option<String>) -> BusinessCard {\n\
+                     \x20   let card = make_card(name, email, phone);\n\
+                     \x20   card\n}\n",
+                ),
+                (
+                    "src/cards.rs",
+                    "pub struct BusinessCard { pub name: String, pub email: String, pub phone: Option<String> }\n\n\
+                     pub fn make_card(name: String, email: String, phone: Option<String>) -> BusinessCard {\n\
+                     \x20   BusinessCard { name, email, phone }\n}\n",
+                ),
+            ],
+            "src/app.rs#on_submit",
+        );
+        assert_eq!(
+            trace,
+            "actor Host : entry src/app.rs#on_submit\n\
+             exchange actor:Host -> src/app.rs#on_submit : {email, name, phone?} -> {card}\n\
+             exchange src/app.rs#on_submit -> src/cards.rs#make_card : {email, name, phone?} -> {card}\n\
+             annotate src/cards.rs#make_card : creates {card} from {email, name, phone?}\n"
+        );
+    }
+
+    // Rule 2, fixture identity/rename in Rust: a datum keeps its name through every binding, and a struct
+    // literal handed to a call is what it holds, each named by its key.
+    #[test]
+    fn a_datum_keeps_one_name_through_every_binding() {
+        let trace = trace_of(
+            &[
+                ("src/lib.rs", "mod app;\nmod store;\n"),
+                (
+                    "src/app.rs",
+                    "use crate::store::{save, Opts, Receipt};\n\n\
+                     pub fn on_save(draft: String) -> Receipt {\n\
+                     \x20   let confirmation = save(draft, Opts { tag: \"note\" });\n\
+                     \x20   confirmation\n}\n",
+                ),
+                (
+                    "src/store.rs",
+                    "pub struct Opts { pub tag: &'static str }\n\
+                     pub struct Receipt { pub id: usize, pub tag: &'static str }\n\n\
+                     pub fn save(doc: String, opts: Opts) -> Receipt {\n\
+                     \x20   let receipt = persist(doc, opts.tag);\n\
+                     \x20   receipt\n}\n\n\
+                     fn persist(record: String, tag: &'static str) -> Receipt {\n\
+                     \x20   Receipt { id: record.len(), tag }\n}\n",
+                ),
+            ],
+            "src/app.rs#on_save",
+        );
+        assert_eq!(
+            trace,
+            "actor Host : entry src/app.rs#on_save\n\
+             exchange actor:Host -> src/app.rs#on_save : {draft} -> {receipt}\n\
+             exchange src/app.rs#on_save -> src/store.rs#save : {draft, tag} -> {receipt}\n\
+             exchange src/store.rs#save -> src/store.rs#persist : {draft, tag} -> {receipt}\n\
+             annotate src/app.rs#on_save : creates {tag}\n\
+             annotate src/store.rs#persist : creates {receipt} from {draft, tag}\n\
+             name draft : src/app.rs#on_save=draft src/store.rs#persist=record src/store.rs#save=doc\n\
+             name receipt : src/app.rs#on_save=confirmation src/store.rs#save=receipt\n\
+             name tag : src/app.rs#on_save=tag src/store.rs#persist=tag src/store.rs#save=opts.tag\n"
+        );
+    }
+
+    // Rule 4, fixture annotations/projections in Rust: destructuring makes parts, a loop element is traced to
+    // its collection, and an accumulator is one creation.
+    #[test]
+    fn projections_are_parts_and_an_accumulator_is_one_creation() {
+        let trace = trace_of(
+            &[
+                ("src/lib.rs", "mod order;\nmod sum;\n"),
+                (
+                    "src/order.rs",
+                    "use crate::sum::total;\n\n\
+                     pub struct Item { pub price: u32 }\n\
+                     pub struct Order { pub items: Vec<Item>, pub coupon: Option<String> }\n\
+                     pub struct Summary { pub total: u32, pub coupon: Option<String> }\n\n\
+                     pub fn summarize(order: Order) -> Summary {\n\
+                     \x20   let Order { items, coupon } = order;\n\
+                     \x20   let t = total(&items);\n\
+                     \x20   let summary = Summary { total: t, coupon };\n\
+                     \x20   summary\n}\n",
+                ),
+                (
+                    "src/sum.rs",
+                    "use crate::order::Item;\n\n\
+                     pub fn total(items: &[Item]) -> u32 {\n\
+                     \x20   let mut sum = 0;\n\
+                     \x20   for item in items {\n\
+                     \x20       sum += item.price;\n\
+                     \x20   }\n\
+                     \x20   sum\n}\n",
+                ),
+            ],
+            "src/order.rs#summarize",
+        );
+        assert_eq!(
+            trace,
+            "actor Host : entry src/order.rs#summarize\n\
+             exchange actor:Host -> src/order.rs#summarize : {order} -> {summary}\n\
+             exchange src/order.rs#summarize -> src/sum.rs#total : {items} -> {sum}\n\
+             annotate src/order.rs#summarize : creates {summary} from {coupon?, sum}\n\
+             annotate src/sum.rs#total : creates {sum} from {items}\n\
+             name sum : src/order.rs#summarize=t src/sum.rs#total=sum\n\
+             part coupon of order\n\
+             part items of order\n"
+        );
+    }
+
+    // Rule 1: a method is found by its receiver's written type, `Self::new` by the impl's own type, and what a
+    // constructor returns is typed by it.
+    #[test]
+    fn methods_are_found_by_the_receivers_type() {
+        let shop = "pub struct Cart { pub items: Vec<u32> }\n\
+                    impl Cart {\n\
+                    \x20   pub fn new(items: Vec<u32>) -> Self { Self { items } }\n\
+                    \x20   pub fn empty() -> Self { Self::new(Vec::new()) }\n\
+                    \x20   pub fn total(&self) -> u32 { self.items.iter().sum() }\n}\n\
+                    pub fn checkout() -> u32 {\n\
+                    \x20   let cart = Cart::empty();\n\
+                    \x20   let paid = cart.total();\n\
+                    \x20   paid\n}\n";
+        let trace = trace_of(&[("src/lib.rs", "mod shop;\n"), ("src/shop.rs", shop)], "src/shop.rs#checkout");
+        for line in [
+            "exchange src/shop.rs#checkout -> src/shop.rs#Cart.empty : ∅ -> {cart}",
+            "exchange src/shop.rs#Cart.empty -> src/shop.rs#Cart.new : {items} -> {cart}",
+            "annotate src/shop.rs#Cart.new : creates {cart} from {items}",
+            "exchange src/shop.rs#checkout -> src/shop.rs#Cart.total : {cart} -> {paid}",
+            "annotate src/shop.rs#Cart.total : creates {paid} from {cart}",
+        ] {
+            assert!(trace.contains(line), "{line}\n{trace}");
+        }
+    }
+
+    // A trait object, an `impl Trait` or a type parameter may be any type with the method: a gap, not a guess.
+    #[test]
+    fn a_call_through_a_trait_object_or_a_type_parameter_is_a_gap() {
+        let shapes = "pub trait Shape { fn area(&self) -> u32; }\n\
+                      pub struct Square(pub u32);\n\
+                      impl Shape for Square { fn area(&self) -> u32 { self.0 * self.0 } }\n\
+                      pub fn measure(s: &dyn Shape) -> u32 { s.area() }\n\
+                      pub fn measure_any<T: Shape>(t: &T) -> u32 { t.area() }\n\
+                      pub fn both(s: &dyn Shape, t: &Square) -> u32 { measure(s) + measure_any(t) }\n";
+        let trace = trace_of(&[("src/lib.rs", shapes)], "src/lib.rs#both");
+        assert!(trace.contains("gap src/lib.rs#measure : dynamic-dispatch s.area"), "{trace}");
+        assert!(trace.contains("gap src/lib.rs#measure_any : dynamic-dispatch t.area"), "{trace}");
+        assert!(!trace.contains("Square.area"), "{trace}");
+    }
+
+    // Rule 1.12: a function calling itself is an exchange with itself, and is not entered again; what that call
+    // gets back is nothing.
+    #[test]
+    fn a_recursive_call_is_not_entered_again() {
+        let src = "pub fn count(n: u32) -> u32 { let m = n + 1; let k = if n == 0 { m } else { count(m) }; k }\n";
+        let trace = trace_of(&[("src/lib.rs", src)], "src/lib.rs#count");
+        // The recursive branch gets nothing back, so `k` is `m` alone (Rule 2.14).
+        assert!(trace.contains("exchange actor:Host -> src/lib.rs#count : {n} -> {m}"), "{trace}");
+        assert!(trace.contains("annotate src/lib.rs#count : creates {m} from {n}"), "{trace}");
+    }
+
+    // A crate's dependencies on other workspace packages are followed: `shared::greet` is a call into it.
+    #[test]
+    fn a_call_into_another_workspace_crate_is_an_exchange() {
+        let fs = files(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"shared\"]\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\nshared = { path = \"../shared\" }\n"),
+            (
+                "app/src/main.rs",
+                "fn main() {}\nfn hello() -> String {\n    let line = shared::greet(String::from(\"world\"));\n    line\n}\n",
+            ),
+            ("shared/Cargo.toml", "[package]\nname = \"shared\"\n"),
+            ("shared/src/lib.rs", "pub fn greet(who: String) -> String { format!(\"hello {who}\") }\n"),
+        ]);
+        let m = Rust.analyze_files(Path::new("."), &fs, &entry("app/src/main.rs#hello"), &settings()).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange app/src/main.rs#hello -> shared/src/lib.rs#greet : {who} -> {line}"), "{trace}");
+    }
+
+    // Rule 1.17: a closure handed to a call outside the workspace runs where it is written, with an element of
+    // the receiver, so the calls it makes are exchanges of the box that holds it.
+    #[test]
+    fn a_closure_handed_to_an_iterator_runs_in_its_box() {
+        let src = "pub struct Item { pub price: u32 }\n\
+                   fn price(item: &Item) -> u32 { item.price }\n\
+                   pub fn total(items: Vec<Item>) -> u32 {\n\
+                   \x20   let sum = items.iter().map(|i| price(i)).sum();\n\
+                   \x20   sum\n}\n";
+        let trace = trace_of(&[("src/lib.rs", src)], "src/lib.rs#total");
+        assert!(trace.contains("exchange src/lib.rs#total -> src/lib.rs#price"), "{trace}");
+        // `i` crosses into `price`, so it is not traced through to `items` (Rule 4.4).
+        assert!(trace.contains("annotate src/lib.rs#total : creates {sum} from {i, items}"), "{trace}");
+    }
+
+    /// The trace of `entry` in a one-file crate.
+    fn trace_one(src: &str, at: &str) -> String {
+        trace_of(&[("src/lib.rs", src)], &format!("src/lib.rs#{at}"))
+    }
+
+    fn has(trace: &str, lines: &[&str]) {
+        for line in lines {
+            assert!(trace.contains(line), "missing {line}\n{trace}");
+        }
+    }
+
+    // An entry method's receiver is no datum the actor gives, but its type still finds the methods it calls.
+    #[test]
+    fn an_entry_methods_receiver_is_typed() {
+        let src = "pub struct Cart { pub items: Vec<u32> }\n\
+                   impl Cart {\n\
+                   \x20   fn total(&self) -> u32 { let t = 1; t }\n\
+                   \x20   pub fn checkout(&self) -> u32 { self.total() }\n}\n";
+        has(&trace_one(src, "Cart.checkout"), &["exchange src/lib.rs#Cart.checkout -> src/lib.rs#Cart.total : ∅ -> {t}"]);
+    }
+
+    #[test]
+    fn every_super_climbs_a_module() {
+        let src = "pub fn make(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub mod a { pub mod b { pub fn go(x: u32) -> u32 { super::super::make(x) } } }\n";
+        has(&trace_one(src, "a::b::go"), &["exchange src/lib.rs#a::b::go -> src/lib.rs#make : {x} -> {y}"]);
+    }
+
+    #[test]
+    fn a_glob_a_module_reexports_is_followed() {
+        let src = "pub mod inner { pub fn make(x: u32) -> u32 { let y = x + 1; y } }\n\
+                   pub mod api { pub use crate::inner::*; }\n\
+                   pub fn go(x: u32) -> u32 { api::make(x) }\n";
+        has(&trace_one(src, "go"), &["exchange src/lib.rs#go -> src/lib.rs#inner::make : {x} -> {y}"]);
+    }
+
+    // Two types of one name are told apart by where they are declared, and an imported alias is the type it names.
+    #[test]
+    fn a_method_is_its_own_types_whatever_shares_its_name() {
+        let src = "pub mod a { pub struct Item; impl Item { pub fn name(&self) -> u32 { let n = 1; n } } }\n\
+                   pub mod b { pub struct Item; impl Item { pub fn name(&self) -> u32 { let m = 2; m } } }\n\
+                   use b::Item as Thing;\n\
+                   pub fn by_alias(t: Thing) -> u32 { t.name() }\n\
+                   pub fn by_path(t: b::Item) -> u32 { t.name() }\n";
+        has(&trace_one(src, "by_alias"), &["exchange src/lib.rs#by_alias -> src/lib.rs#b::Item.name : {t} -> {m}"]);
+        has(&trace_one(src, "by_path"), &["exchange src/lib.rs#by_path -> src/lib.rs#b::Item.name : {t} -> {m}"]);
+    }
+
+    // A `let` in a block, or a closure's parameter, hides an outer name only inside it.
+    #[test]
+    fn an_inner_binding_ends_with_its_scope() {
+        let src = "pub fn f(x: u32, y: u32) -> u32 { { let x = y; } x }\n\
+                   pub fn g(y: u32, v: Vec<u32>) -> u32 { let _s: u32 = v.iter().map(|y| *y).sum(); y }\n";
+        has(&trace_one(src, "f"), &["exchange actor:Host -> src/lib.rs#f : {x, y} -> {x}"]);
+        has(&trace_one(src, "g"), &["exchange actor:Host -> src/lib.rs#g : {v, y} -> {y}"]);
+    }
+
+    #[test]
+    fn nothing_after_a_return_runs() {
+        let src = "pub fn helper(x: u32) -> u32 { x }\n\
+                   #[allow(unreachable_code)]\n\
+                   pub fn entry(a: u32, b: u32) -> u32 { return a; helper(b) }\n";
+        let trace = trace_one(src, "entry");
+        has(&trace, &["exchange actor:Host -> src/lib.rs#entry : {a, b} -> {a}"]);
+        assert!(!trace.contains("helper"), "{trace}");
+    }
+
+    // A bound choice is made from what chose it too (Rules 2.14 and 4.1).
+    #[test]
+    fn a_bound_choice_is_made_from_its_condition() {
+        let src = "pub fn decide(n: u32) -> bool { let flag = n > 3; flag }\n\
+                   pub fn entry(n: u32, a: u32, b: u32) -> u32 { let chosen = if decide(n) { a } else { b }; chosen }\n";
+        has(
+            &trace_one(src, "entry"),
+            &[
+                "exchange src/lib.rs#entry -> src/lib.rs#decide : {n} -> {flag}",
+                "annotate src/lib.rs#entry : creates {chosen} from {a, b, flag}",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_unit_struct_is_a_value() {
+        let src = "pub struct Marker;\npub fn entry() -> Marker { Marker }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : ∅ -> {Marker}"]);
+    }
+
+    #[test]
+    fn a_break_hands_its_value_to_its_loop() {
+        let src = "pub fn transform(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn entry(x: u32) -> u32 { 'outer: loop { loop { break 'outer transform(x); } } }\n";
+        has(
+            &trace_one(src, "entry"),
+            &["exchange actor:Host -> src/lib.rs#entry : {x} -> {y}", "exchange src/lib.rs#entry -> src/lib.rs#transform : {x} -> {y}"],
+        );
+    }
+
+    // Each arm starts from what the names held before it, and an `if` without `else` keeps the path that skips it.
+    #[test]
+    fn branches_start_alike_and_merge() {
+        let by_if = "pub fn entry(flag: bool, a: u32, b: u32) -> u32 { let mut x = a; if flag { x = b; } x }\n";
+        has(&trace_one(by_if, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, flag} -> {a, b}"]);
+        let by_match = "pub fn entry(flag: bool, a: u32, b: u32, c: u32) -> u32 {\n\
+                        \x20   let mut x = a;\n\
+                        \x20   match flag { true => { x = b; } false => { x = c; } }\n\
+                        \x20   x\n}\n";
+        has(&trace_one(by_match, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c, flag} -> {b, c}"]);
+    }
+
+    // A method no workspace type or trait has is the standard library's, whatever the receiver: no gap.
+    #[test]
+    fn a_method_nothing_in_the_workspace_has_is_no_gap() {
+        let src = "pub fn entry<T: Clone>(t: T) -> T { t.clone() }\n";
+        let trace = trace_one(src, "entry");
+        assert!(!trace.contains("gap "), "{trace}");
+    }
+
+    // What a name holds when a `break` leaves the loop is what it holds after the loop; a `while` may not run.
+    #[test]
+    fn what_a_break_leaves_reaches_the_loops_end() {
+        let by_loop = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; loop { if c { x = b; break; } } x }\n";
+        has(&trace_one(by_loop, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {b}"]);
+        let by_while = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; while c { x = b; break; } x }\n";
+        has(&trace_one(by_while, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {a, b}"]);
+    }
+
+    // A `break` leaves the loop's own bindings behind, and the code after a loop runs when a `break` reaches it,
+    // whatever the rest of the body does.
+    #[test]
+    fn a_break_leaves_its_scopes_and_reaches_past_a_return() {
+        let scoped = "pub fn entry(c: bool, a: u32, b: u32, xs: Vec<u32>) -> u32 {\n\
+                      \x20   let x = a;\n\
+                      \x20   for _i in xs.iter() { let x = b; if c { break; } }\n\
+                      \x20   x\n}\n";
+        has(&trace_one(scoped, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c, xs} -> {a}"]);
+        let returning = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; loop { if c { x = b; break; } return a; } x }\n";
+        has(&trace_one(returning, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {a, b}"]);
+    }
+
+    // A `continue` runs a `loop` again: it never reaches the code after the loop.
+    #[test]
+    fn a_continue_does_not_leave_a_loop() {
+        let src = "pub fn after(x: u32) -> u32 { x }\n\
+                   #[allow(unreachable_code)]\n\
+                   pub fn entry(c: bool, x: u32) -> u32 { loop { if c { continue; } return x; } after(x) }\n";
+        let trace = trace_one(src, "entry");
+        assert!(!trace.contains("#after"), "{trace}");
+        // Nor does a `loop` no `break` leaves.
+        let endless = "pub fn work(x: u32) -> u32 { x }\npub fn after(x: u32) -> u32 { x }\n\
+                       #[allow(unreachable_code)]\n\
+                       pub fn entry(x: u32) -> u32 { loop { work(x); } after(x) }\n";
+        let trace = trace_one(endless, "entry");
+        assert!(!trace.contains("#after"), "{trace}");
+    }
+
+    // A condition runs on every way through its `if`, the `else` included.
+    #[test]
+    fn a_condition_runs_before_either_branch() {
+        let src = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; if { x = b; c } { 1 } else { 2 }; x }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {b}"]);
+    }
+
+    // Rule 1.12: a closure called where it is written runs in the box that holds it.
+    #[test]
+    fn a_closure_called_where_it_is_written_runs() {
+        let src = "pub fn transform(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn entry(input: u32) -> u32 { let out = (|v: u32| transform(v))(input); out }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#transform : {input} -> {y}"]);
+    }
+
+    // A workspace function is entered even when a built-in shortcut has its name.
+    #[test]
+    fn a_workspace_box_new_is_entered() {
+        let src = "pub struct Box<T>(T);\n\
+                   impl<T> Box<T> { pub fn new(x: T) -> Self { let b = Box(x); b } }\n\
+                   pub fn entry(x: u32) -> Box<u32> { Box::new(x) }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Box.new : {x} -> {b}"]);
+    }
+
+    // A trait object's method may be any implementation's: a gap, never its default body, and a gap even when
+    // the trait only declares it.
+    #[test]
+    fn a_trait_object_is_never_its_default_method() {
+        let src = "pub trait Shape { fn area(&self) -> u32 { let a = 1; a } }\n\
+                   pub trait Named { fn name(&self) -> u32; }\n\
+                   pub fn measure(s: &dyn Shape) -> u32 { s.area() }\n\
+                   pub fn label(n: &dyn Named) -> u32 { n.name() }\n";
+        let trace = trace_one(src, "measure");
+        has(&trace, &["gap src/lib.rs#measure : dynamic-dispatch s.area"]);
+        assert!(!trace.contains("Shape.area"), "{trace}");
+        has(&trace_one(src, "label"), &["gap src/lib.rs#label : dynamic-dispatch n.name"]);
+    }
+
+    // An inherent method is called before a trait's of the same name, whichever is written first.
+    #[test]
+    fn an_inherent_method_comes_before_a_traits() {
+        let src = "pub trait Tr { fn value(&self) -> u32; }\npub struct S;\n\
+                   impl Tr for S { fn value(&self) -> u32 { let t = 1; t } }\n\
+                   impl S { pub fn value(&self) -> u32 { let i = 2; i } }\n\
+                   pub fn entry(s: S) -> u32 { s.value() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#S.value : {s} -> {i}"]);
+    }
+
+    // A value made by a path is of the type that path names, not of another type of its last name.
+    #[test]
+    fn a_value_made_by_a_path_is_of_that_paths_type() {
+        let src = "pub mod a { pub struct Item; impl Item { pub fn name(&self) -> u32 { let n = 1; n } } }\n\
+                   pub mod b { pub struct Item; impl Item { pub fn name(&self) -> u32 { let m = 2; m } } }\n\
+                   pub fn unit() -> u32 { let item = b::Item; item.name() }\n\
+                   pub fn literal() -> u32 { let item = b::Item {}; item.name() }\n";
+        has(&trace_one(src, "unit"), &["exchange src/lib.rs#unit -> src/lib.rs#b::Item.name : {item} -> {m}"]);
+        has(&trace_one(src, "literal"), &["exchange src/lib.rs#literal -> src/lib.rs#b::Item.name : {item} -> {m}"]);
+    }
+
+    // An entry's destructured binding is of its field's type, not of the whole parameter's.
+    #[test]
+    fn an_entry_binding_is_of_its_fields_type() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let w = 1; w } }\n\
+                   pub struct Container { pub worker: Worker }\n\
+                   impl Container { pub fn run(&self) -> u32 { let c = 2; c } }\n\
+                   pub fn entry(Container { worker }: Container) -> u32 { worker.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : {worker} -> {w}"]);
+    }
+
+    // An impl's type parameters are type parameters of its methods too.
+    #[test]
+    fn an_impls_type_parameter_may_be_any_type() {
+        let src = "pub trait Shape { fn area(&self) -> u32; }\npub struct Holder<T> { pub item: T }\n\
+                   impl<T: Shape> Holder<T> { pub fn total(&self) -> u32 { self.item.area() } }\n";
+        has(&trace_one(src, "Holder.total"), &["gap src/lib.rs#Holder.total : dynamic-dispatch self.item.area"]);
+    }
+
+    #[test]
+    fn a_function_returning_unit_hands_back_nothing() {
+        let src = "pub fn entry(s: String) { drop(s) }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {s} -> ∅"]);
+    }
+
+    #[test]
+    fn an_err_pattern_is_of_the_error_type() {
+        let src = "pub struct Good;\nimpl Good { pub fn name(&self) -> u32 { let g = 1; g } }\n\
+                   pub struct Bad;\nimpl Bad { pub fn name(&self) -> u32 { let e = 2; e } }\n\
+                   pub fn entry(r: Result<Good, Bad>) -> u32 { match r { Ok(v) => v.name(), Err(x) => x.name() } }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Bad.name : {r} -> {e}"]);
+    }
+
+    #[test]
+    fn a_cast_is_of_its_target_type() {
+        let src = "pub trait Shape { fn area(&self) -> u32; }\npub struct Square;\n\
+                   impl Shape for Square { fn area(&self) -> u32 { let a = 1; a } }\n\
+                   pub fn entry(square: Square) -> u32 { let s = &square as &dyn Shape; s.area() }\n";
+        let trace = trace_one(src, "entry");
+        has(&trace, &["gap src/lib.rs#entry : dynamic-dispatch s.area"]);
+        assert!(!trace.contains("Square.area"), "{trace}");
+    }
+
+    // An async block's `return` ends the block, not the function around it.
+    #[test]
+    fn an_async_blocks_return_is_its_own() {
+        let src = "#[allow(unreachable_code)]\npub fn entry(a: u32, b: u32) -> u32 { let _f = async { return a; }; b }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b} -> {b}"]);
+    }
+
+    #[test]
+    fn an_if_let_choice_is_made_from_what_it_matches() {
+        let src =
+            "pub fn entry(input: Option<u32>, a: u32, b: u32) -> u32 { let chosen = if let Some(_) = input { a } else { b }; chosen }\n";
+        has(&trace_one(src, "entry"), &["annotate src/lib.rs#entry : creates {chosen} from {a, b, input?}"]);
+    }
+
+    #[test]
+    fn a_binary_operation_reads_its_left_side_first() {
+        let src = "pub fn entry(a: u32, b: u32) -> u32 { let mut x = a; let result = { x = b; x } + x; result }\n";
+        has(&trace_one(src, "entry"), &["annotate src/lib.rs#entry : creates {result} from {b}"]);
+    }
+
+    // The right side of `&&` may not run: after it a name holds what either way left in it.
+    #[test]
+    fn the_right_side_of_and_may_not_run() {
+        let src = "pub fn entry(flag: bool, a: u32, b: u32) -> u32 { let mut x = a; let _ = flag && { x = b; true }; x }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, flag} -> {a, b}"]);
+    }
+
+    // What a let chain binds after `&&` holds in the `then` branch; a cast to `_` keeps the type it had.
+    #[test]
+    fn a_let_chain_binds_for_its_branch_and_a_cast_to_any_type_keeps_its_own() {
+        let chain = "pub struct Y;\nimpl Y { pub fn m(&self) -> u32 { let k = 1; k } }\n\
+                     pub fn entry(a: bool, b: Option<Y>) -> u32 { if a && let Some(y) = b { y.m() } else { 0 } }\n";
+        has(&trace_one(chain, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Y.m : {b?} -> {k}"]);
+        // A name a let chain binds hides the outer one in its branch.
+        let shadow = "pub fn entry(c: bool, a: u32, opt: Option<u32>) -> u32 { let x = a; if c && let Some(x) = opt { x } else { 0 } }\n";
+        has(&trace_one(shadow, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, c, opt?} -> {0, opt?}"]);
+        let twice = "pub fn entry(a: Option<u32>, b: Option<u32>) -> u32 { if let Some(x) = a && let Some(x) = b { x } else { 0 } }\n";
+        has(&trace_one(twice, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a?, b?} -> {0, b?}"]);
+        // A name the right side binds in a block of its own is not one it binds for the branch.
+        let inner = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; let _ = c && { x = b; let x = 1; x > 0 }; x }\n";
+        has(&trace_one(inner, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {a, b}"]);
+        let cast = "pub struct Square;\nimpl Square { pub fn area(&self) -> u32 { let a = 1; a } }\n\
+                    pub fn entry(sq: Square) -> u32 { let s = sq as _; s.area() }\n";
+        has(&trace_one(cast, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Square.area : {sq} -> {a}"]);
+    }
+
+    // A type written by a path the workspace does not declare is an outside type, whatever its last name.
+    #[test]
+    fn an_outside_type_is_not_a_workspace_type_of_its_name() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub struct Client { pub worker: Worker }\nimpl Client { pub fn send(&self) -> u32 { let s = 1; s } }\n\
+                   pub fn entry(c: sdk::Client) -> u32 { c.send() + c.worker.run() }\n";
+        let trace = trace_one(src, "entry");
+        assert!(!trace.contains("src/lib.rs#Client.send"), "{trace}");
+        assert!(!trace.contains("src/lib.rs#Worker.run"), "{trace}");
+    }
+
+    #[test]
+    fn an_entry_tuple_struct_pattern_types_its_bindings() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub struct Container(pub u8, pub Worker);\n\
+                   pub fn entry(Container(_, worker): Container) -> u32 { worker.run() }\n\
+                   pub fn rest(Container(.., worker): Container) -> u32 { worker.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : {worker} -> {r}"]);
+        has(&trace_one(src, "rest"), &["exchange src/lib.rs#rest -> src/lib.rs#Worker.run : {worker} -> {r}"]);
+    }
+
+    // A `let` with no value still declares its name, of its written type.
+    #[test]
+    fn a_let_without_a_value_declares_its_name() {
+        let typed = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                     pub fn entry(x: u32) -> u32 { let worker: Worker; worker = make(x); worker.run() }\n";
+        has(&trace_one(typed, "entry"), &["-> src/lib.rs#Worker.run : "]);
+        let shadow = "pub fn entry(a: u32, b: u32) -> u32 { let y = a; { let y; y = b; let _ = y; } y }\n";
+        has(&trace_one(shadow, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b} -> {a}"]);
+    }
+
+    // Once a part of an expression ends the path, nothing after it runs.
+    #[test]
+    fn nothing_after_an_ending_operand_runs() {
+        let src = "pub fn combine(a: u32, b: u32) -> u32 { let c = a + b; c }\n\
+                   pub fn call(a: u32, b: u32) -> u32 { combine({ return a; }, { return b; }) }\n\
+                   pub fn cond(a: u32, b: u32) -> u32 { if (return a) { b } else { b } }\n\
+                   pub fn scrutinee(a: u32, b: u32) -> u32 { match (return a) { _ => b } }\n\
+                   pub fn diverge(a: u32, b: u32) -> u32 { let Some(x) = (return a) else { return b }; combine(x, b) }\n";
+        for at in ["call", "cond", "scrutinee", "diverge"] {
+            let trace = trace_one(src, at);
+            has(&trace, &[&format!("exchange actor:Host -> src/lib.rs#{at} : {{a, b}} -> {{a}}")]);
+            assert!(!trace.contains("#combine"), "{trace}");
+        }
+    }
+
+    // An empty collection is still a value.
+    #[test]
+    fn an_empty_collection_is_a_value() {
+        for body in ["let items = []; items", "let r = ..; r", "let xs = vec![]; xs"] {
+            let trace = trace_one(&format!("pub fn entry() -> Vec<u32> {{ {body} }}\n"), "entry");
+            assert!(!trace.contains("-> ∅"), "{body}\n{trace}");
+        }
+        let unit = trace_one("pub fn entry() { let u = (); u }\n", "entry");
+        has(&unit, &["-> ∅"]);
+    }
+
+    // A break in an `if let` leaves the names it bound behind.
+    #[test]
+    fn a_break_in_an_if_let_leaves_its_bindings() {
+        let src = "pub fn entry(a: u32, opt: Option<u32>) -> u32 { let x = a; loop { if let Some(x) = opt { let _ = x; break; } } x }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, opt?} -> {a}"]);
+    }
+
+    // A workspace type comes before a standard holder of the same name.
+    #[test]
+    fn a_workspace_type_named_like_a_holder_is_the_workspaces() {
+        let src = "pub struct Box<T>(T);\nimpl<T> Box<T> { pub fn value(&self) -> u32 { let v = 1; v } }\n\
+                   pub fn entry(b: Box<u32>) -> u32 { b.value() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Box.value : {b} -> {v}"]);
+    }
+
+    #[test]
+    fn a_qualified_option_parameter_is_optional() {
+        has(
+            &trace_one("pub fn entry(x: std::option::Option<String>) {}\n", "entry"),
+            &["exchange actor:Host -> src/lib.rs#entry : {x?} -> ∅"],
+        );
+    }
+
+    // A type that implements a trait without overriding a method runs the trait's own body.
+    #[test]
+    fn a_concrete_receiver_runs_a_traits_default_body() {
+        let src = "pub trait T { fn run(&self) -> u32 { let k = 1; k } }\npub struct S;\nimpl T for S {}\n\
+                   pub fn entry(s: S) -> u32 { s.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#T.run : {s} -> {k}"]);
+    }
+
+    #[test]
+    fn a_tuple_is_typed_by_its_elements() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub fn entry((worker, _): (Worker, u32)) -> u32 { worker.run() }\n\
+                   pub fn field(p: (u32, Worker)) -> u32 { p.1.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : {worker} -> {r}"]);
+        has(&trace_one(src, "field"), &["exchange src/lib.rs#field -> src/lib.rs#Worker.run : "]);
+    }
+
+    #[test]
+    fn a_call_that_never_returns_ends_the_path() {
+        let src = "pub fn die() -> ! { loop {} }\npub fn after(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn entry(x: u32) -> u32 { die(); after(x) }\n";
+        let trace = trace_one(src, "entry");
+        assert!(!trace.contains("#after"), "{trace}");
+    }
+
+    #[test]
+    fn a_choice_in_parentheses_is_still_bound() {
+        let src = "pub fn entry(flag: bool, a: u32, b: u32) -> u32 { let chosen = (if flag { a } else { b }); chosen }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, flag} -> {chosen}"]);
+    }
+
+    // `?` hands on what succeeded, of the type inside.
+    #[test]
+    fn a_try_hands_on_the_inner_type() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub fn entry(worker: Option<Worker>) -> Option<u32> { let w = worker?; Some(w.run()) }\n";
+        has(&trace_one(src, "entry"), &["-> src/lib.rs#Worker.run : "]);
+    }
+
+    // A `while` leaves after its condition has run, and not at all when the condition ends the path.
+    #[test]
+    fn a_while_leaves_after_its_condition() {
+        let src = "pub fn after(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn entry(a: u32, b: u32, c: bool) -> u32 { let mut x = a; while { x = b; c } {} x }\n\
+                   pub fn ret(a: u32, b: u32) -> u32 { while (return a) {} after(b) }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {b}"]);
+        let ret = trace_one(src, "ret");
+        assert!(!ret.contains("#after"), "{ret}");
+    }
+
+    #[test]
+    fn a_compound_assignment_keeps_what_its_target_held() {
+        let trace = trace_one("pub fn entry(a: u32, b: u32) -> u32 { let mut x = a; x += b; x }\n", "entry");
+        has(&trace, &["exchange actor:Host -> src/lib.rs#entry : {a, b} -> {x}"]);
+    }
+
+    // What picks a place an assignment writes to runs, after the value.
+    #[test]
+    fn an_assignments_index_runs() {
+        let src = "pub fn index(n: usize) -> usize { let i = n + 1; i }\n\
+                   pub fn entry(n: usize, v: u32) -> [u32; 2] { let mut xs = [0, 0]; xs[index(n)] = v; xs }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#index : {n} -> {i}"]);
+    }
+
+    // Two impls on one line each walk their own method.
+    #[test]
+    fn a_method_on_a_shared_line_is_its_own_impls() {
+        let src = "pub struct A;\npub struct B;\n\
+                   impl A { pub fn run(&self) -> u32 { let a = 1; a } } impl B { pub fn run(&self) -> u32 { let b = 2; b } }\n\
+                   pub fn entry(x: B) -> u32 { x.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#B.run : {x} -> {b}"]);
+    }
+
+    #[test]
+    fn an_entry_at_binding_and_array_pattern_type_what_they_bind() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub struct Container { pub worker: Worker }\n\
+                   pub fn entry(whole @ Container { worker }: Container) -> u32 { worker.run() }\n\
+                   pub fn array([worker]: [Worker; 1]) -> u32 { worker.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : "]);
+        has(&trace_one(src, "array"), &["exchange src/lib.rs#array -> src/lib.rs#Worker.run : "]);
+    }
+
+    // A trait's provided body run for a concrete type has that type for `Self`.
+    #[test]
+    fn a_provided_methods_self_is_its_receivers_type() {
+        let src = "pub trait T { fn same(self) -> Self { self } }\npub struct S;\n\
+                   impl S { pub fn value(&self) -> u32 { let v = 1; v } }\nimpl T for S {}\n\
+                   pub fn entry(s: S) -> u32 { s.same().value() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#S.value : "]);
+    }
+
+    #[test]
+    fn a_let_annotated_any_type_keeps_its_own() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub fn entry() -> u32 { let w: _ = Worker; w.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : "]);
+    }
+
+    // Each alternative of an or-pattern may bind a name from a different part.
+    #[test]
+    fn an_or_pattern_binds_from_every_alternative() {
+        let trace = trace_one("pub fn entry(p: (u32, u32)) -> u32 { match p { (x, 0) | (0, x) => x, _ => 0 } }\n", "entry");
+        assert_eq!(trace.matches("\npart ").count(), 2, "{trace}");
+    }
+
+    // Once the path ends in a loop's iterable, a return's or a break's operand, nothing after runs.
+    #[test]
+    fn nothing_after_an_ending_jump_operand_runs() {
+        let src = "pub fn die() -> ! { loop {} }\npub fn after(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn iter(a: u32, b: u32) -> u32 { for _ in (return a) {} after(b) }\n\
+                   pub fn brk(x: u32) -> u32 { loop { break die(); }; after(x) }\n";
+        for at in ["iter", "brk"] {
+            let trace = trace_one(src, at);
+            assert!(!trace.contains("#after"), "{trace}");
+        }
+        let ret = "pub struct S { pub field: u32 }\npub fn entry(a: u32) -> S { return S { field: return a }; }\n";
+        has(&trace_one(ret, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a} -> {a}"]);
+    }
+
+    #[test]
+    fn an_enum_variant_is_a_value_of_its_enum() {
+        let src = "pub enum Kind { A, B(u32) }\nimpl Kind { pub fn code(&self) -> u32 { let c = 1; c } }\n\
+                   pub fn entry() -> Kind { Kind::A }\npub fn wrap(x: u32) -> u32 { Kind::B(x).code() }\n";
+        let unit = trace_one(src, "entry");
+        assert!(!unit.contains("-> ∅"), "{unit}");
+        has(&trace_one(src, "wrap"), &["exchange src/lib.rs#wrap -> src/lib.rs#Kind.code : "]);
+    }
+
+    // A callee that is not a path runs before the arguments.
+    #[test]
+    fn a_callee_runs_before_its_arguments() {
+        let src = "pub fn helper(x: u32) -> u32 { x }\n\
+                   pub fn entry(a: u32, b: u32) -> u32 { let mut x = a; let out = ({ x = b; helper })(x); out }\n";
+        has(&trace_one(src, "entry"), &["creates {out} from {b}"]);
+    }
+
+    // A call through a local of a callable type is dynamic: what it hands back is made by no box.
+    #[test]
+    fn a_call_through_a_callable_parameter_is_dynamic() {
+        let src = "pub fn generic<F: Fn(u32) -> u32>(f: F, x: u32) -> u32 { let out = f(x); out }\n\
+                   pub fn object(f: &dyn Fn(u32) -> u32, x: u32) -> u32 { let out = f(x); out }\n";
+        for at in ["generic", "object"] {
+            let trace = trace_one(src, at);
+            has(&trace, &["dynamic-dispatch", "unbalanced {out}"]);
+        }
+    }
+
+    #[test]
+    fn a_struct_named_like_a_trait_elsewhere_is_not_dynamic() {
+        let src = "pub mod a { pub trait Item { fn run(&self) -> u32; } }\n\
+                   pub mod b { pub struct Item; impl Item { pub fn run(&self) -> u32 { let r = 1; r } } }\n\
+                   pub fn entry(x: b::Item) -> u32 { x.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#b::Item.run : "]);
+    }
+
+    // Names are captured only from a formatting macro's format string.
+    #[test]
+    fn only_a_format_string_captures_names() {
+        for body in ["let v = vec![\"{input}\"]; v", "let v = format!(\"{}\", \"{input}\"); v"] {
+            let trace = trace_one(&format!("pub fn entry(input: u32) -> String {{ {body} }}\n"), "entry");
+            assert!(!trace.contains("from {input}"), "{body}\n{trace}");
+        }
+        let fmt = trace_one("pub fn entry(input: u32) -> String { let v = format!(\"{input}\"); v }\n", "entry");
+        has(&fmt, &["from {input}"]);
+    }
+
+    // Only `Self` in a provided method's return type is the receiver's; the rest is read where the trait is.
+    #[test]
+    fn a_provided_methods_other_types_are_the_traits() {
+        let src = "pub mod t { pub struct Item; impl Item { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub trait T { fn item(&self) -> Item { Item } } }\n\
+                   pub mod s { pub struct S; impl crate::t::T for S {} }\npub struct Item;\n\
+                   pub fn entry(x: s::S) -> u32 { x.item().run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#t::Item.run : "]);
+    }
+
+    // A macro not known to take no format string still captures from its literals.
+    #[test]
+    fn an_unknown_macro_still_captures_names() {
+        for mac in ["anyhow", "my_macro"] {
+            let trace = trace_one(&format!("pub fn entry(input: u32) -> u32 {{ let e = {mac}!(\"{{input}}\"); e }}\n"), "entry");
+            has(&trace, &["creates {e} from {input}"]);
+        }
+    }
+
+    // A path on an enum that is not one of its variants (an associated constant) is not a value of the enum.
+    #[test]
+    fn an_enums_associated_item_is_not_a_variant() {
+        let src = "pub enum Kind { A }\nimpl Kind { pub const MAX: u32 = 1; }\npub fn entry() -> u32 { let m = Kind::MAX; m }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : ∅ -> ∅"]);
+    }
+
+    #[test]
+    fn a_closure_in_parentheses_runs() {
+        let src = "pub fn price(i: u32) -> u32 { let p = i + 1; p }\n\
+                   pub fn entry(items: Vec<u32>) -> Vec<u32> { items.into_iter().map((|i| price(i))).collect() }\n";
+        has(&trace_one(src, "entry"), &["-> src/lib.rs#price : "]);
+    }
+
+    // Rule 9.3: what a dynamic call hands back is made by no box, so a box passing it on is unbalanced.
+    #[test]
+    fn a_dynamic_calls_result_is_made_by_nothing() {
+        let src = "pub trait Shape { fn area(&self) -> u32; }\npub fn measure(s: &dyn Shape) -> u32 { let a = s.area(); a }\n";
+        let trace = trace_one(src, "measure");
+        has(&trace, &["unbalanced {a}"]);
+        assert!(!trace.contains("creates {a}"), "{trace}");
+    }
 
     #[test]
     fn keeps_rust_sources_and_manifests_and_skips_build_output() {
@@ -376,6 +1206,10 @@ mod tests {
         assert!(ws.crates.iter().any(|c| c.lib == "flowmap_lang_rust"));
         let s = Rust.suggest(&root, &Catalog::default()).unwrap();
         assert!(s.iter().any(|s| s.entry.entry == "crates/flowmap-cli/src/main.rs#main"), "{s:?}");
+        let files = Files::load(&root, &Rust).unwrap();
+        let m = Rust.analyze_files(&root, &files, &entry("crates/flowmap-cli/src/main.rs#main"), &settings()).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange crates/flowmap-cli/src/main.rs#main -> crates/flowmap-cli/src/main.rs#run : {args}"), "{trace}");
     }
 
     #[test]

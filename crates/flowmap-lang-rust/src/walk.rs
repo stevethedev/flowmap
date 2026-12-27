@@ -1,0 +1,1671 @@
+//! The walk through a use case (Rules 1, 2 and 4). From the entry function, each call to a workspace function
+//! is an exchange and is entered with its parameters bound to what the caller gave. Each value keeps the datum
+//! it came from, named by its first binding, and a box's own names for it are recorded. Destructuring makes
+//! parts, a loop's element is a part of its collection, and a call that leaves the workspace makes its result
+//! from what it is given (Rule 1.6). Nothing runs: the syntax tree is read, and macros are never expanded.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use flowmap_model::model::{D, Datum, Exchange, Parts};
+use proc_macro2::Span;
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::{BinOp, Block, Expr, FnArg, ImplItem, Item, Member, Pat, Signature, Stmt, Token, TraitItem, UnOp};
+
+use crate::facts::{self, FnFact, TypeKind, line_of, name_of};
+use crate::resolve::{Callee, Decl, Index, ModKey};
+
+/// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
+const MAX_DEPTH: usize = 24;
+
+/// At most this many function bodies are walked for one use case: without summaries a function is walked once
+/// for each call path that reaches it.
+const MAX_WALKS: usize = 20_000;
+
+/// Methods that hand back the value they are called on, the same datum (Rule 2.1).
+const SAME: [&str; 19] = [
+    "as_deref",
+    "as_mut",
+    "as_ref",
+    "as_slice",
+    "as_str",
+    "borrow",
+    "borrow_mut",
+    "clone",
+    "cloned",
+    "copied",
+    "deref",
+    "expect",
+    "into",
+    "into_iter",
+    "iter",
+    "iter_mut",
+    "to_owned",
+    "unwrap",
+    "unwrap_or_default",
+];
+
+/// Calls that wrap their argument and hand it back: the same datum (Rule 2.1).
+const WRAPPERS: [&str; 3] = ["Some", "Ok", "Err"];
+
+/// Types whose methods and constructors hold one value: `Box::new(x)` is `x`, a `Box<Order>` is an `Order`.
+const HOLDERS: [&str; 9] = ["Arc", "Box", "Cell", "Cow", "Mutex", "Pin", "Rc", "RefCell", "RwLock"];
+
+/// What an expression evaluates to: its data, the type it was written or found with and the module that type
+/// is read in, and, for a struct, what each field holds.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Value {
+    pub(crate) data: BTreeSet<D>,
+    pub(crate) ty: Option<String>,
+    at: Option<ModKey>,
+    fields: BTreeMap<String, Self>,
+}
+
+impl Value {
+    fn of(d: D) -> Self {
+        Self { data: BTreeSet::from([d]), ..Self::default() }
+    }
+
+    /// The datum `d`, of the type `ty` written in module `at`.
+    pub(crate) fn typed(d: D, ty: Option<String>, at: &ModKey) -> Self {
+        Self::of(d).with_type(ty, at)
+    }
+
+    /// No datum, but a type: an entry method's receiver, which the actor does not give.
+    pub(crate) fn of_type(ty: Option<String>, at: &ModKey) -> Self {
+        Self::default().with_type(ty, at)
+    }
+
+    /// This value, of the type `ty` written in module `at`.
+    fn with_type(self, ty: Option<String>, at: &ModKey) -> Self {
+        let at = ty.is_some().then(|| at.clone());
+        Self { ty, at, ..self }
+    }
+
+    /// Either this or `other`: the data of both, the type both agree on.
+    fn or(mut self, other: Self) -> Self {
+        self.data.extend(other.data);
+        if self.ty.is_none() {
+            self.ty = other.ty;
+            self.at = other.at;
+        }
+        for (k, v) in other.fields {
+            let merged = match self.fields.remove(&k) {
+                Some(mine) => mine.or(v),
+                None => v,
+            };
+            self.fields.insert(k, merged);
+        }
+        self
+    }
+}
+
+type Env = BTreeMap<String, Value>;
+
+/// What a `break` may leave: a labelled block, a `loop`, a `for`, which may also not run at all, or a `while`,
+/// which leaves wherever its condition has run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Block,
+    Loop,
+    Repeat,
+    While,
+}
+
+/// Where a macro's format string is, whose `{name}`s capture locals: at an argument, none, or not known (any
+/// literal may be one).
+#[derive(Clone, Copy)]
+enum Format {
+    At(usize),
+    None,
+    Any,
+}
+
+/// How a jump leaves the body it is in: a `break`, with its value if it has one, or a `continue`.
+enum Leave {
+    Break(Option<Value>),
+    Continue,
+}
+
+/// A loop or labelled block that `break` may hand a value to, and what the names held at each `break` or
+/// `continue` that leaves or restarts it.
+struct Target {
+    label: Option<String>,
+    kind: Kind,
+    value: Value,
+    envs: Vec<Env>,
+    /// How many scopes were open around it: those opened inside it end at a jump out of it.
+    depth: usize,
+}
+
+/// One way through a branch: what the names held at its end, whether it ended, and its value.
+struct Arm {
+    env: Env,
+    ended: bool,
+    value: Value,
+}
+
+/// One function running: its box, where its names are read from, and what its locals hold.
+struct Frame {
+    id: String,
+    file: String,
+    module: ModKey,
+    owner: Option<String>,
+    /// The function's type parameters: a value of one of these types may be any type.
+    generics: BTreeSet<String>,
+    env: Env,
+    /// For each block, closure or arm being walked, innermost last, what each name it binds held before it.
+    scopes: Vec<BTreeMap<String, Option<Value>>>,
+    /// The names declared in the scopes still open, in order, rebinding included: what one expression declared
+    /// in the scope around it is what it added.
+    declared: Vec<String>,
+    /// Set when the path being walked has stopped at a `return`, `break` or `continue`, until a loop or block
+    /// it jumps out of is left.
+    ended: bool,
+    targets: Vec<Target>,
+    /// What its `return`s hand back.
+    returned: Value,
+}
+
+/// One use case's walk: what it found so far.
+pub(crate) struct Walk<'w> {
+    index: &'w Index<'w>,
+    texts: BTreeMap<&'w str, &'w str>,
+    parsed: BTreeMap<String, Option<Rc<syn::File>>>,
+    /// A number for each file, for telling calls apart (Rule 1.19).
+    file_ids: BTreeMap<String, usize>,
+    /// Each part made, by its parent and key: one datum however often it is taken apart.
+    made_parts: BTreeMap<(D, String), D>,
+    /// The boxes running, outermost first.
+    stack: Vec<String>,
+    walks: usize,
+    pub(crate) parts: Parts,
+}
+
+impl<'w> Walk<'w> {
+    pub(crate) fn new(index: &'w Index<'w>, texts: BTreeMap<&'w str, &'w str>) -> Self {
+        Self {
+            index,
+            texts,
+            parsed: BTreeMap::new(),
+            file_ids: BTreeMap::new(),
+            made_parts: BTreeMap::new(),
+            stack: Vec::new(),
+            walks: 0,
+            parts: Parts::default(),
+        }
+    }
+
+    /// Runs the entry `callee` with `env` its parameters; what it hands back.
+    pub(crate) fn enter(&mut self, callee: &Callee<'w>, env: BTreeMap<String, Value>) -> Value {
+        let Some(file) = self.parse(callee.file) else { return Value::default() };
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return Value::default() };
+        let mut frame = Self::frame(callee, &found);
+        frame.env = env;
+        let got = self.body(frame, found.block);
+        if returns_unit(callee.fact) { Value::default() } else { got }
+    }
+
+    /// What the entry's parameters are typed as, by the names their patterns bind: a destructured binding is of
+    /// its field's type when the field's struct is known, and untyped otherwise.
+    pub(crate) fn param_types(&mut self, callee: &Callee<'w>) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        let Some(file) = self.parse(callee.file) else { return out };
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return out };
+        let owner = callee.fact.owner.as_deref();
+        for input in &found.sig.inputs {
+            if let FnArg::Typed(p) = input {
+                let ty = Some(written(&facts::ty(&p.ty), owner));
+                self.pattern_types(&p.pat, Value::default().with_type(ty, &callee.module), owner, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The type each name `pattern` binds has, when `value` is what it takes apart.
+    fn pattern_types(&self, pattern: &Pat, value: Value, owner: Option<&str>, out: &mut BTreeMap<String, Value>) {
+        match pattern {
+            Pat::Ident(p) => {
+                if let Some((_, sub)) = &p.subpat {
+                    self.pattern_types(sub, value.clone(), owner, out);
+                }
+                out.insert(name_of(&p.ident), value);
+            }
+            Pat::Slice(s) => {
+                let each = Value { ty: value.ty.as_deref().and_then(element_type), at: value.at, ..Value::default() };
+                for elem in s.elems.iter().filter(|p| !matches!(p, Pat::Rest(_))) {
+                    self.pattern_types(elem, each.clone(), owner, out);
+                }
+            }
+            Pat::Type(t) if matches!(*t.ty, syn::Type::Infer(_)) => self.pattern_types(&t.pat, value, owner, out),
+            Pat::Type(t) => {
+                let at = value.at.clone();
+                let ty = Some(written(&facts::ty(&t.ty), owner));
+                let value = match &at {
+                    Some(at) => value.with_type(ty, at),
+                    None => value,
+                };
+                self.pattern_types(&t.pat, value, owner, out);
+            }
+            Pat::Reference(r) => self.pattern_types(&r.pat, value, owner, out),
+            Pat::Paren(p) => self.pattern_types(&p.pat, value, owner, out),
+            Pat::Struct(s) => {
+                for field in &s.fields {
+                    let near = value.at.as_ref().map_or(usize::MAX, |m| m.krate);
+                    let (ty, at) = self.field_type(near, &value, &member(&field.member));
+                    self.pattern_types(&field.pat, Value { ty, at, ..Value::default() }, owner, out);
+                }
+            }
+            Pat::Tuple(t) => {
+                let near = value.at.as_ref().map_or(usize::MAX, |m| m.krate);
+                for (i, elem) in positions(&t.elems, self.arity(near, &value)) {
+                    let (ty, at) = self.field_type(near, &value, &i.to_string());
+                    self.pattern_types(elem, Value { ty, at, ..Value::default() }, owner, out);
+                }
+            }
+            Pat::TupleStruct(t) => {
+                let near = value.at.as_ref().map_or(usize::MAX, |m| m.krate);
+                for (i, elem) in positions(&t.elems, self.arity(near, &value)) {
+                    let part = if let Some(held) = held_of(&t.path) {
+                        Value { ty: value.ty.as_deref().and_then(held), ..value.clone() }
+                    } else {
+                        let (ty, at) = self.field_type(near, &value, &i.to_string());
+                        Value { ty, at, ..Value::default() }
+                    };
+                    self.pattern_types(elem, part, owner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A new datum: an entry's parameter, which the actor gives.
+    pub(crate) fn given(&mut self, datum: Datum) -> D {
+        self.parts.data.push(datum);
+        self.parts.data.len() - 1
+    }
+
+    fn frame(callee: &Callee<'w>, found: &Found<'_>) -> Frame {
+        let own = found.sig.generics.type_params();
+        let outer = found.outer.into_iter().flat_map(syn::Generics::type_params);
+        Frame {
+            id: callee.id.clone(),
+            file: callee.file.to_owned(),
+            module: callee.module.clone(),
+            owner: callee.fact.owner.clone(),
+            generics: own.chain(outer).map(|p| name_of(&p.ident)).collect(),
+            env: BTreeMap::new(),
+            scopes: Vec::new(),
+            declared: Vec::new(),
+            ended: false,
+            targets: Vec::new(),
+            returned: Value::default(),
+        }
+    }
+
+    fn body(&mut self, mut frame: Frame, block: &Block) -> Value {
+        self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(block.span())));
+        self.stack.push(frame.id.clone());
+        self.walks += 1;
+        let tail = self.block(&mut frame, block);
+        self.stack.pop();
+        frame.returned.or(tail)
+    }
+
+    fn parse(&mut self, file: &str) -> Option<Rc<syn::File>> {
+        if let Some(parsed) = self.parsed.get(file) {
+            return parsed.clone();
+        }
+        let parsed = self.texts.get(file).and_then(|text| syn::parse_file(text).ok()).map(Rc::new);
+        self.parsed.insert(file.to_owned(), parsed.clone());
+        parsed
+    }
+
+    /// The call `callee`, made in `frame` with `args` (a method's receiver first): an exchange (Rule 1.1), and
+    /// the callee walked unless it is already running (Rule 1.12) or the walk is too deep.
+    fn call(&mut self, frame: &mut Frame, callee: &Callee<'w>, args: Vec<Value>, span: Span) -> Value {
+        let given: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+        // A trait's provided body run for a receiver of a known type has that type for `Self`.
+        let provided = callee.fact.owner.is_some() && callee.fact.owner == callee.fact.trait_name;
+        let receiver = args
+            .first()
+            .filter(|_| provided && callee.fact.params.first().is_some_and(|p| p.name == "self"))
+            .and_then(|r| Some((type_name(r.ty.as_deref()?)?, r.at.clone()?)));
+        let got = if self.stack.contains(&callee.id) {
+            Value::default()
+        } else if self.stack.len() >= MAX_DEPTH || self.walks >= MAX_WALKS {
+            self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {} not entered", callee.id)));
+            Value::default()
+        } else {
+            self.run(callee, args)
+        };
+        self.exchange(frame, &callee.id, given, got.data.clone(), span);
+        // A function that never returns ends the path of the call to it.
+        if callee.fact.ret.as_deref().is_some_and(|t| t.trim() == "!") {
+            frame.ended = true;
+            return Value::default();
+        }
+        let Some(ret) = callee.fact.ret.as_deref() else { return got };
+        // Only a return type naming `Self` is read as the receiver's; the rest is read where the function is.
+        let (owner, module) = match &receiver {
+            Some((name, at)) if ret.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "Self") => (Some(name.as_str()), at),
+            _ => (callee.fact.owner.as_deref(), &callee.module),
+        };
+        got.with_type(Some(written(ret, owner)), module)
+    }
+
+    fn run(&mut self, callee: &Callee<'w>, args: Vec<Value>) -> Value {
+        let Some(file) = self.parse(callee.file) else { return Value::default() };
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return Value::default() };
+        let mut frame = Self::frame(callee, &found);
+        for (input, arg) in found.sig.inputs.iter().zip(args) {
+            match input {
+                FnArg::Receiver(_) => {
+                    let arg = if arg.ty.is_some() { arg } else { arg.with_type(frame.owner.clone(), &frame.module) };
+                    self.bind(&mut frame, "self", arg, false);
+                }
+                FnArg::Typed(p) => {
+                    let ty = Some(written(&facts::ty(&p.ty), frame.owner.as_deref()));
+                    let arg = arg.with_type(ty, &frame.module);
+                    self.pattern(&mut frame, &p.pat, arg);
+                }
+            }
+        }
+        let got = self.body(frame, found.block);
+        if returns_unit(callee.fact) { Value::default() } else { got }
+    }
+
+    fn exchange(&mut self, frame: &Frame, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>, span: Span) {
+        let site = (self.file_id(&frame.file), offset(span));
+        self.parts.exchanges.push(Exchange {
+            asker: frame.id.clone(),
+            answerer: answerer.to_owned(),
+            given,
+            got,
+            case: 0,
+            when: None,
+            written: None,
+            site: Some(site),
+            function: None,
+            target: None,
+            at: Some(site),
+            line: Some(format!("{}:{}", frame.file, line_of(span))),
+        });
+    }
+
+    fn file_id(&mut self, file: &str) -> usize {
+        let next = self.file_ids.len();
+        *self.file_ids.entry(file.to_owned()).or_insert(next)
+    }
+
+    /// A datum the frame's box makes at `span` from `deps`.
+    fn made(&mut self, frame: &Frame, deps: BTreeSet<D>, span: Span, hint: Option<String>) -> D {
+        self.parts.data.push(Datum {
+            created_in: Some(frame.id.clone()),
+            deps,
+            at: Some(format!("{}:{}", frame.file, line_of(span))),
+            site: Some(format!("{}:{}", frame.file, offset(span))),
+            hint,
+            ..Datum::default()
+        });
+        self.parts.data.len() - 1
+    }
+
+    /// A datum that no box makes: what a call chosen at run time hands back (Rule 9.3).
+    fn opaque(&mut self, frame: &Frame, span: Span, hint: Option<String>) -> D {
+        self.parts.data.push(Datum {
+            at: Some(format!("{}:{}", frame.file, line_of(span))),
+            site: Some(format!("{}:{}", frame.file, offset(span))),
+            hint,
+            ..Datum::default()
+        });
+        self.parts.data.len() - 1
+    }
+
+    /// A datum made from `data`, or nothing when there are none.
+    fn made_from(&mut self, frame: &Frame, data: BTreeSet<D>, span: Span) -> Value {
+        if data.is_empty() { Value::default() } else { Value::of(self.made(frame, data, span, None)) }
+    }
+
+    /// A literal, named by its source text until something binds it (Rule 2.4).
+    fn literal(&mut self, frame: &Frame, span: Span) -> D {
+        let text = self.texts.get(frame.file.as_str()).and_then(|t| t.get(span.byte_range())).map(str::to_owned);
+        let d = self.made(frame, BTreeSet::new(), span, None);
+        if let Some(datum) = self.parts.data.get_mut(d) {
+            datum.literal.clone_from(&text);
+            datum.constant = text;
+        }
+        d
+    }
+
+    /// The part `key` of `parent` (Rule 4.4): an element when `element`, else a field.
+    fn part(&mut self, parent: D, key: &str, element: bool, optional: bool) -> D {
+        if let Some(&d) = self.made_parts.get(&(parent, key.to_owned())) {
+            return d;
+        }
+        let (at, site) = self.parts.data.get(parent).map(|p| (p.at.clone(), p.site.clone())).unwrap_or_default();
+        self.parts.data.push(Datum {
+            part_of: Some((parent, element)),
+            part_key: Some(key.to_owned()),
+            optional,
+            at,
+            site: site.map(|s| format!("{s}.{key}")),
+            ..Datum::default()
+        });
+        let d = self.parts.data.len() - 1;
+        self.made_parts.insert((parent, key.to_owned()), d);
+        d
+    }
+
+    /// `name` holds `value` in the frame's box: each datum's first name there (Rule 2.8), and its name when it has
+    /// none (Rule 2.2) unless `names` is false. A struct's fields are called `name.field` there.
+    fn bind(&mut self, frame: &mut Frame, name: &str, value: Value, names: bool) {
+        for (key, v) in &value.fields {
+            for &d in &v.data {
+                self.local(frame, d, &format!("{name}.{key}"), false);
+            }
+        }
+        for &d in &value.data {
+            self.local(frame, d, name, names);
+        }
+        frame.env.insert(name.to_owned(), value);
+    }
+
+    /// A `let`, a pattern or a parameter binds `name` to `value` until the scope it is in ends.
+    fn declare(&mut self, frame: &mut Frame, name: &str, value: Value) {
+        if let Some(scope) = frame.scopes.last_mut()
+            && !scope.contains_key(name)
+        {
+            scope.insert(name.to_owned(), frame.env.get(name).cloned());
+        }
+        frame.declared.push(name.to_owned());
+        self.bind(frame, name, value, true);
+    }
+
+    /// Runs `walk` in a new scope: what it declares is gone after it, and what it hid is back.
+    fn scoped<T>(&mut self, frame: &mut Frame, walk: impl FnOnce(&mut Self, &mut Frame) -> T) -> T {
+        frame.scopes.push(BTreeMap::new());
+        let mark = frame.declared.len();
+        let out = walk(self, frame);
+        unshadow(&mut frame.env, frame.scopes.pop().unwrap_or_default());
+        frame.declared.truncate(mark);
+        out
+    }
+
+    /// One way through a branch, starting from `before`.
+    fn arm(&mut self, frame: &mut Frame, before: &Env, walk: impl FnOnce(&mut Self, &mut Frame) -> Value) -> Arm {
+        frame.env = before.clone();
+        let value = self.scoped(frame, walk);
+        Arm { env: std::mem::take(&mut frame.env), ended: std::mem::take(&mut frame.ended), value }
+    }
+
+    /// After a branch, each name holds what it held at the end of any way through that did not end, and the
+    /// branch's value is theirs. When every way ended, so does the path.
+    fn join(frame: &mut Frame, before: Env, arms: Vec<Arm>) -> Value {
+        let open: Vec<Arm> = arms.into_iter().filter(|a| !a.ended).collect();
+        if open.is_empty() {
+            frame.env = before;
+            frame.ended = true;
+            return Value::default();
+        }
+        let (envs, values): (Vec<Env>, Vec<Value>) = open.into_iter().map(|a| (a.env, a.value)).unzip();
+        frame.env = merge(envs);
+        values.into_iter().fold(Value::default(), Value::or)
+    }
+
+    /// Runs `walk` as the body of a loop or labelled block, which a `break` hands its value to. After it, each
+    /// name holds what it held wherever the walk may leave it: a `break`, a `continue` or the body's end
+    /// (except a `loop`'s, which runs again), and before it when a `while` or `for` may not run. The path goes
+    /// on after it when any of these reach it, however the body's last way through ended.
+    fn target(&mut self, frame: &mut Frame, label: Option<String>, kind: Kind, walk: impl FnOnce(&mut Self, &mut Frame) -> Value) -> Value {
+        let before = (kind == Kind::Repeat).then(|| frame.env.clone());
+        frame.targets.push(Target { label, kind, value: Value::default(), envs: Vec::new(), depth: frame.scopes.len() });
+        let tail = walk(self, frame);
+        let Some(target) = frame.targets.pop() else { return tail };
+        let mut envs = target.envs;
+        if !frame.ended && kind != Kind::Loop {
+            envs.push(frame.env.clone());
+        }
+        envs.extend(before);
+        if !envs.is_empty() {
+            frame.ended = false;
+            frame.env = merge(envs);
+        } else if kind == Kind::Loop {
+            // A `loop` no `break` leaves runs for ever: nothing after it runs.
+            frame.ended = true;
+        }
+        tail.or(target.value)
+    }
+
+    /// A `break` or `continue` to the loop or block `to` names (the innermost loop when none): what the names
+    /// hold now is what they may hold after it, and a `break`'s value is its value. A `continue` runs a `loop`
+    /// again, so it does not reach what follows one; a `while` or `for` may end at its condition after it.
+    fn jump(frame: &mut Frame, to: Option<&str>, leave: Leave) {
+        let target = frame.targets.iter_mut().rev().find(|t| if to.is_some() { t.label.as_deref() == to } else { t.kind != Kind::Block });
+        if let Some(t) = target {
+            // The scopes opened inside the target end here: what they bound is gone after it.
+            let mut env = frame.env.clone();
+            for scope in frame.scopes.get(t.depth..).unwrap_or_default().iter().rev() {
+                unshadow(&mut env, scope.clone());
+            }
+            match leave {
+                Leave::Break(value) => {
+                    t.envs.push(env);
+                    if let Some(v) = value {
+                        t.value = std::mem::take(&mut t.value).or(v);
+                    }
+                }
+                Leave::Continue if matches!(t.kind, Kind::Repeat | Kind::While) => t.envs.push(env),
+                Leave::Continue => {}
+            }
+        }
+        frame.ended = true;
+    }
+
+    /// The innermost loop may be left here, with what the names hold now, and the path goes on in it.
+    fn exit(frame: &mut Frame) {
+        let Some(t) = frame.targets.last_mut() else { return };
+        let mut env = frame.env.clone();
+        for scope in frame.scopes.get(t.depth..).unwrap_or_default().iter().rev() {
+            unshadow(&mut env, scope.clone());
+        }
+        t.envs.push(env);
+    }
+
+    fn local(&mut self, frame: &Frame, d: D, local: &str, names: bool) {
+        let Some(datum) = self.parts.data.get_mut(d) else { return };
+        if names && datum.name.is_none() {
+            datum.name = Some(local.to_owned());
+        }
+        if !datum.locals.iter().any(|(b, _)| *b == frame.id) {
+            datum.locals.push((frame.id.clone(), local.to_owned()));
+        }
+    }
+
+    /// Binds what a pattern takes apart: a struct's fields and a tuple's elements are parts, a slice's are
+    /// elements, and `Some(x)`, `Ok(x)` and `Err(x)` are the value itself.
+    fn pattern(&mut self, frame: &mut Frame, pattern: &Pat, value: Value) {
+        match pattern {
+            Pat::Ident(p) => {
+                if let Some((_, sub)) = &p.subpat {
+                    self.pattern(frame, sub, value.clone());
+                }
+                self.declare(frame, &name_of(&p.ident), value);
+            }
+            Pat::Type(t) if matches!(*t.ty, syn::Type::Infer(_)) => self.pattern(frame, &t.pat, value),
+            Pat::Type(t) => {
+                let ty = Some(written(&facts::ty(&t.ty), frame.owner.as_deref()));
+                let value = value.with_type(ty, &frame.module);
+                self.pattern(frame, &t.pat, value);
+            }
+            Pat::Reference(r) => self.pattern(frame, &r.pat, value),
+            Pat::Guard(g) => {
+                self.pattern(frame, &g.pat, value);
+                self.expr(frame, &g.guard);
+            }
+            Pat::Paren(p) => self.pattern(frame, &p.pat, value),
+            // Each alternative binds from the same names; a name holds what any of them bound.
+            Pat::Or(o) => {
+                let before = frame.env.clone();
+                let mut envs = Vec::new();
+                for case in &o.cases {
+                    frame.env = before.clone();
+                    self.pattern(frame, case, value.clone());
+                    envs.push(std::mem::take(&mut frame.env));
+                }
+                frame.env = merge(envs);
+            }
+            Pat::Struct(s) => {
+                for field in &s.fields {
+                    let part = self.field(frame, &value, &member(&field.member));
+                    self.pattern(frame, &field.pat, part);
+                }
+            }
+            Pat::TupleStruct(t) => {
+                for (i, elem) in positions(&t.elems, self.arity(frame.module.krate, &value)) {
+                    let part = match held_of(&t.path) {
+                        Some(held) => Value { ty: value.ty.as_deref().and_then(held), ..value.clone() },
+                        None => self.field(frame, &value, &i.to_string()),
+                    };
+                    self.pattern(frame, elem, part);
+                }
+            }
+            Pat::Tuple(t) => {
+                for (i, elem) in positions(&t.elems, self.arity(frame.module.krate, &value)) {
+                    let part = self.field(frame, &value, &i.to_string());
+                    self.pattern(frame, elem, part);
+                }
+            }
+            Pat::Slice(s) => {
+                let each = self.element(&value);
+                for elem in s.elems.iter().filter(|p| !matches!(p, Pat::Rest(_))) {
+                    self.pattern(frame, elem, each.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The field `key` of `value`: what a struct literal put there, else a part of each of its data.
+    fn field(&mut self, frame: &Frame, value: &Value, key: &str) -> Value {
+        if let Some(v) = value.fields.get(key) {
+            return v.clone();
+        }
+        let (ty, at) = self.field_type(frame.module.krate, value, key);
+        let optional = ty.as_deref().is_some_and(is_optional);
+        let data = value.data.iter().map(|&d| self.part(d, key, false, optional)).collect();
+        Value { data, ty, at, fields: BTreeMap::new() }
+    }
+
+    /// What iterating `value` gives: an element of each of its data.
+    fn element(&mut self, value: &Value) -> Value {
+        let data = value.data.iter().map(|&d| self.part(d, "[]", true, false)).collect();
+        Value { data, ty: value.ty.as_deref().and_then(element_type), at: value.at.clone(), fields: BTreeMap::new() }
+    }
+
+    /// Where the type of `value` is declared, when it is one of the workspace's.
+    /// A holder's name (`Box`) is the workspace's own type when it declares one, and a standard holder otherwise.
+    fn decl_of(&self, value: &Value) -> Option<Decl> {
+        let (at, ty) = (value.at.as_ref()?, value.ty.as_deref()?);
+        own_path(ty).and_then(|p| self.index.declared(at, None, &p)).or_else(|| self.index.declared(at, None, &type_path(ty)?))
+    }
+
+    /// The name of `value`'s type to look its methods and fields up by: where it is declared, else its name when
+    /// it is written bare. A path the workspace does not declare (`sdk::Client`) is an outside type.
+    fn type_key(&self, value: &Value) -> (Option<String>, Option<Decl>) {
+        let decl = self.decl_of(value);
+        let bare = || value.ty.as_deref().filter(|t| type_path(t).is_none_or(|p| p.len() == 1)).and_then(type_name);
+        let name = decl.as_ref().map_or_else(bare, |d| Some(d.name.clone()));
+        (name, decl)
+    }
+
+    /// How many fields `value`'s type has, when it is a tuple or a workspace struct (an enum's variants have their own).
+    fn arity(&self, near: usize, value: &Value) -> Option<usize> {
+        if let Some(elems) = value.ty.as_deref().and_then(tuple_types) {
+            return Some(elems.len());
+        }
+        let (name, decl) = self.type_key(value);
+        let (t, _) = self.index.type_fact(decl.as_ref(), &name?, near)?;
+        (t.kind == TypeKind::Struct).then_some(t.fields.len())
+    }
+
+    /// The written type of the field `key` of `base`'s type, and the module it is written in.
+    fn field_type(&self, near: usize, base: &Value, key: &str) -> (Option<String>, Option<ModKey>) {
+        if let Some(elems) = base.ty.as_deref().and_then(tuple_types) {
+            let ty = key.parse::<usize>().ok().and_then(|i| elems.get(i)).map(|t| (*t).to_owned());
+            let at = ty.as_ref().and_then(|_| base.at.clone());
+            return (ty, at);
+        }
+        let (Some(name), decl) = self.type_key(base) else { return (None, None) };
+        let Some((t, at)) = self.index.type_fact(decl.as_ref(), &name, near) else { return (None, None) };
+        let ty = t.fields.iter().find(|(k, _)| *k == key).map(|(_, ty)| ty.clone());
+        let at = ty.as_ref().and(at);
+        (ty, at)
+    }
+
+    /// A block's statements in its own scope, up to one that ends the path; its tail is its value unless it ended.
+    fn block(&mut self, frame: &mut Frame, block: &Block) -> Value {
+        self.scoped(frame, |walk, frame| {
+            let mut tail = Value::default();
+            let last = block.stmts.len().saturating_sub(1);
+            for (i, stmt) in block.stmts.iter().enumerate() {
+                let value = match stmt {
+                    Stmt::Local(l) => {
+                        walk.let_stmt(frame, l);
+                        Value::default()
+                    }
+                    Stmt::Expr(e, semi) => {
+                        let v = walk.expr(frame, e);
+                        if semi.is_none() { v } else { Value::default() }
+                    }
+                    Stmt::Macro(m) => {
+                        let v = walk.macro_call(frame, &m.mac);
+                        if m.semi_token.is_none() { v } else { Value::default() }
+                    }
+                    Stmt::Item(_) => Value::default(),
+                };
+                if frame.ended {
+                    return Value::default();
+                }
+                if i == last {
+                    tail = value;
+                }
+            }
+            tail
+        })
+    }
+
+    /// `let pat = init;`: a choice bound to a name is one datum made from all of it and from what chose it
+    /// (Rules 2.14 and 4.1). A `let … else` block ends its own path.
+    fn let_stmt(&mut self, frame: &mut Frame, l: &syn::Local) {
+        let Some(init) = &l.init else {
+            self.pattern(frame, &l.pat, Value::default());
+            return;
+        };
+        let expr = unparen(&init.expr);
+        let (mut value, chose) = match expr {
+            Expr::If(i) => self.if_expr(frame, i),
+            Expr::Match(m) => self.match_expr(frame, m),
+            e => (self.expr(frame, e), BTreeSet::new()),
+        };
+        if frame.ended {
+            return;
+        }
+        if let Some((_, otherwise)) = &init.diverge {
+            let before = frame.env.clone();
+            self.arm(frame, &before, |walk, frame| walk.expr(frame, otherwise));
+            frame.env = before;
+        }
+        if matches!(expr, Expr::If(_) | Expr::Match(_)) && value.data.len() > 1 {
+            let d = self.made(frame, value.data.iter().copied().chain(chose).collect(), init.expr.span(), None);
+            value = Value { data: BTreeSet::from([d]), fields: BTreeMap::new(), ..value };
+        }
+        self.pattern(frame, &l.pat, value);
+    }
+
+    /// What `e` hands on; nothing, and nothing runs, once the path has ended (in an operand before it).
+    fn expr(&mut self, frame: &mut Frame, e: &Expr) -> Value {
+        if frame.ended {
+            return Value::default();
+        }
+        match e {
+            Expr::Lit(l) => Value::of(self.literal(frame, l.lit.span())),
+            Expr::Path(p) => self.path_expr(frame, p),
+            Expr::Call(c) => self.call_expr(frame, c),
+            Expr::MethodCall(m) => self.method_call(frame, m),
+            Expr::Field(f) => {
+                let base = self.expr(frame, &f.base);
+                self.access(frame, &base, &member(&f.member))
+            }
+            // A struct the box makes is one datum, made from its fields; reading a field of it is the struct
+            // (Rule 4.4). Only a struct handed straight to a call is what it holds (Rule 2.5).
+            Expr::Struct(s) => {
+                let v = self.struct_lit(frame, s, false);
+                let hint = s.path.segments.last().map(|seg| written(&name_of(&seg.ident), frame.owner.as_deref()));
+                let d = self.made(frame, v.data, s.span(), hint);
+                Value::typed(d, v.ty, &frame.module)
+            }
+            Expr::Reference(r) => self.expr(frame, &r.expr),
+            Expr::Paren(p) => self.expr(frame, &p.expr),
+            Expr::Group(g) => self.expr(frame, &g.expr),
+            Expr::RawAddr(r) => self.expr(frame, &r.expr),
+            // A cast is the same datum, of the type it is cast to; `as _` keeps its own.
+            Expr::Cast(c) => {
+                let v = self.expr(frame, &c.expr);
+                if matches!(*c.ty, syn::Type::Infer(_)) {
+                    return v;
+                }
+                let ty = Some(written(&facts::ty(&c.ty), frame.owner.as_deref()));
+                v.with_type(ty, &frame.module)
+            }
+            // `?` hands on the success; the error path is Rule 2.9's, still to come.
+            Expr::Try(t) => {
+                let v = self.expr(frame, &t.expr);
+                Value { ty: v.ty.as_deref().and_then(inner), ..v }
+            }
+            Expr::Await(a) => self.expr(frame, &a.base),
+            Expr::Unary(u) => {
+                let v = self.expr(frame, &u.expr);
+                if matches!(u.op, UnOp::Deref(_)) { v } else { self.made_from(frame, v.data, u.span()) }
+            }
+            Expr::Binary(b) => self.binary(frame, b),
+            Expr::Assign(a) => {
+                let v = self.expr(frame, &a.right);
+                self.assign(frame, &a.left, v, false);
+                Value::default()
+            }
+            Expr::Block(b) => match &b.label {
+                Some(l) => self.target(frame, Some(name_of(&l.name.ident)), Kind::Block, |walk, frame| walk.block(frame, &b.block)),
+                None => self.block(frame, &b.block),
+            },
+            Expr::Unsafe(u) => self.block(frame, &u.block),
+            Expr::Const(c) => self.block(frame, &c.block),
+            // An async block returns from itself, not from the function around it.
+            Expr::Async(a) => self.isolated(frame, |walk, frame| walk.block(frame, &a.block)),
+            Expr::TryBlock(t) => self.block(frame, &t.block),
+            Expr::If(i) => self.if_expr(frame, i).0,
+            Expr::Match(m) => self.match_expr(frame, m).0,
+            // A `let` condition's value is what it matches, which chooses the branch.
+            Expr::Let(l) => {
+                let v = self.expr(frame, &l.expr);
+                self.pattern(frame, &l.pat, v.clone());
+                Value { data: v.data, ..Value::default() }
+            }
+            _ => self.other_expr(frame, e),
+        }
+    }
+
+    /// Loops, jumps, collections and macros.
+    fn other_expr(&mut self, frame: &mut Frame, e: &Expr) -> Value {
+        let label = |l: &Option<syn::Label>| l.as_ref().map(|l| name_of(&l.name.ident));
+        match e {
+            Expr::ForLoop(f) => {
+                let collection = self.expr(frame, &f.expr);
+                if frame.ended {
+                    return Value::default();
+                }
+                let each = self.element(&collection);
+                return self.target(frame, label(&f.label), Kind::Repeat, |walk, frame| {
+                    walk.scoped(frame, |walk, frame| {
+                        walk.pattern(frame, &f.pat, each);
+                        walk.block(frame, &f.body);
+                    });
+                    Value::default()
+                });
+            }
+            Expr::While(w) => {
+                return self.target(frame, label(&w.label), Kind::While, |walk, frame| {
+                    walk.scoped(frame, |walk, frame| {
+                        walk.expr(frame, &w.cond);
+                        if !frame.ended {
+                            Self::exit(frame);
+                        }
+                        walk.block(frame, &w.body);
+                    });
+                    Value::default()
+                });
+            }
+            Expr::Loop(l) => {
+                return self.target(frame, label(&l.label), Kind::Loop, |walk, frame| {
+                    walk.block(frame, &l.body);
+                    Value::default()
+                });
+            }
+            Expr::Return(r) => {
+                if let Some(x) = &r.expr {
+                    let v = self.expr(frame, x);
+                    // An operand that ended the path returned, or never returns, on its own.
+                    if !frame.ended {
+                        frame.returned = std::mem::take(&mut frame.returned).or(v);
+                    }
+                }
+                frame.ended = true;
+            }
+            Expr::Break(b) => {
+                let v = b.expr.as_ref().map(|x| self.expr(frame, x));
+                if !frame.ended {
+                    Self::jump(frame, b.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), Leave::Break(v));
+                }
+            }
+            Expr::Continue(c) => Self::jump(frame, c.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), Leave::Continue),
+            Expr::Tuple(t) => return self.made_from_all(frame, t.elems.iter(), t.span()),
+            Expr::Array(a) => return self.collection(frame, a.elems.iter(), a.span()),
+            Expr::Repeat(r) => return self.collection(frame, std::iter::once(&*r.expr), r.span()),
+            // An inline access is its parent (Rule 4.4).
+            Expr::Index(i) => {
+                let v = self.expr(frame, &i.expr);
+                self.expr(frame, &i.index);
+                return Value { ty: v.ty.as_deref().and_then(element_type), ..v };
+            }
+            Expr::Range(r) => {
+                return self.collection(frame, r.start.iter().chain(&r.end).map(|e| &**e), r.span());
+            }
+            Expr::Macro(m) => return self.macro_call(frame, &m.mac),
+            _ => {}
+        }
+        Value::default()
+    }
+
+    fn made_from_all<'e>(&mut self, frame: &mut Frame, parts: impl Iterator<Item = &'e Expr>, span: Span) -> Value {
+        let data = parts.flat_map(|e| self.expr(frame, e).data).collect();
+        if frame.ended { Value::default() } else { self.made_from(frame, data, span) }
+    }
+
+    /// An array or a range: a value the box makes from its parts, even when it has none.
+    fn collection<'e>(&mut self, frame: &mut Frame, parts: impl Iterator<Item = &'e Expr>, span: Span) -> Value {
+        let data = parts.flat_map(|e| self.expr(frame, e).data).collect();
+        if frame.ended { Value::default() } else { Value::of(self.made(frame, data, span, None)) }
+    }
+
+    /// An `if`: each way through starts from what the names held before it, and without an `else` the way that
+    /// skips it is one of them. Its value, and the data its condition is made from.
+    fn if_expr(&mut self, frame: &mut Frame, i: &syn::ExprIf) -> (Value, BTreeSet<D>) {
+        // The condition runs on every way through; what an `if let` binds holds only in the `then` branch.
+        frame.scopes.push(BTreeMap::new());
+        let mark = frame.declared.len();
+        let cond = self.expr(frame, &i.cond).data;
+        if frame.ended {
+            unshadow(&mut frame.env, frame.scopes.pop().unwrap_or_default());
+            frame.declared.truncate(mark);
+            return (Value::default(), cond);
+        }
+        // The `then` branch runs in the condition's scope, so a jump out of it leaves what the condition bound.
+        let with_bound = frame.env.clone();
+        let mut before = frame.env.clone();
+        unshadow(&mut before, frame.scopes.last().cloned().unwrap_or_default());
+        let mut then = self.arm(frame, &with_bound, |walk, frame| walk.block(frame, &i.then_branch));
+        unshadow(&mut then.env, frame.scopes.pop().unwrap_or_default());
+        frame.declared.truncate(mark);
+        let otherwise = match &i.else_branch {
+            Some((_, otherwise)) => self.arm(frame, &before, |walk, frame| walk.expr(frame, otherwise)),
+            None => Arm { env: before.clone(), ended: false, value: Value::default() },
+        };
+        (Self::join(frame, before, vec![then, otherwise]), cond)
+    }
+
+    /// A `match`: each arm starts from what the names held before it (Rule 2.14). Its value, and its scrutinee's data.
+    fn match_expr(&mut self, frame: &mut Frame, m: &syn::ExprMatch) -> (Value, BTreeSet<D>) {
+        let scrutinee = self.expr(frame, &m.expr);
+        if frame.ended {
+            return (Value::default(), scrutinee.data);
+        }
+        let before = frame.env.clone();
+        let arms = m
+            .arms
+            .iter()
+            .map(|arm| {
+                self.arm(frame, &before, |walk, frame| {
+                    walk.pattern(frame, &arm.pat, scrutinee.clone());
+                    walk.expr(frame, &arm.body)
+                })
+            })
+            .collect();
+        (Self::join(frame, before, arms), scrutinee.data)
+    }
+
+    fn binary(&mut self, frame: &mut Frame, b: &syn::ExprBinary) -> Value {
+        let compound = matches!(
+            b.op,
+            BinOp::AddAssign(_)
+                | BinOp::SubAssign(_)
+                | BinOp::MulAssign(_)
+                | BinOp::DivAssign(_)
+                | BinOp::RemAssign(_)
+                | BinOp::BitXorAssign(_)
+                | BinOp::BitAndAssign(_)
+                | BinOp::BitOrAssign(_)
+                | BinOp::ShlAssign(_)
+                | BinOp::ShrAssign(_)
+        );
+        if compound {
+            let right = self.expr(frame, &b.right);
+            self.assign(frame, &b.left, right, true);
+            return Value::default();
+        }
+        let left = self.expr(frame, &b.left);
+        if frame.ended {
+            return Value::default();
+        }
+        let right = if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) {
+            // The right side of `&&` and `||` may not run. It runs in the scope around it, so what a let chain
+            // binds holds in the branch it guards.
+            let before = frame.env.clone();
+            let mark = frame.declared.len();
+            let value = self.expr(frame, &b.right);
+            // What it binds, even a name bound before, hides what the names held: only the way that ran has them.
+            let bound: Env = frame
+                .declared
+                .get(mark..)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|name| Some((name.clone(), frame.env.get(name)?.clone())))
+                .collect();
+            let runs = Arm { env: std::mem::take(&mut frame.env), ended: std::mem::take(&mut frame.ended), value };
+            let skips = Arm { env: before.clone(), ended: false, value: Value::default() };
+            let value = Self::join(frame, before, vec![runs, skips]);
+            frame.env.extend(bound);
+            value
+        } else {
+            self.expr(frame, &b.right)
+        };
+        if frame.ended {
+            return Value::default();
+        }
+        self.made_from(frame, left.data.into_iter().chain(right.data).collect(), b.span())
+    }
+
+    /// `target = value` or, `compound`, `target += value`. What picks the place (an index) runs after the value.
+    /// A local the box made is one creation however often it is reassigned (Rule 4.3): it is made from `value`
+    /// and the place's picks too. Another local now holds `value`, or after `+=` a value made from what it held
+    /// and `value`. Writing to what the box did not make is Rule 5's, still to come.
+    fn assign(&mut self, frame: &mut Frame, target: &Expr, mut value: Value, compound: bool) {
+        let picks = self.picks(frame, target);
+        let base = match target {
+            Expr::Path(p) => p.path.get_ident().map(name_of),
+            Expr::Field(f) => root_name(&f.base),
+            Expr::Unary(u) => root_name(&u.expr),
+            Expr::Index(i) => root_name(&i.expr),
+            _ => None,
+        };
+        let Some(name) = base else { return };
+        if frame.ended {
+            return;
+        }
+        let held = frame.env.get(&name).map(|v| v.data.clone()).unwrap_or_default();
+        let own = !held.is_empty()
+            && held
+                .iter()
+                .all(|&d| self.parts.data.get(d).is_some_and(|x| x.part_of.is_none() && x.created_in.as_deref() == Some(&frame.id)));
+        if own {
+            for d in held {
+                if let Some(datum) = self.parts.data.get_mut(d) {
+                    datum.deps.extend(value.data.iter().chain(&picks).copied().filter(|x| *x != d));
+                }
+            }
+        } else if matches!(target, Expr::Path(_)) {
+            if compound {
+                let data = held.into_iter().chain(value.data).collect();
+                value = Value { data: self.made_from(frame, data, target.span()).data, ..value };
+            }
+            // A local keeps the type it was declared with.
+            let value = match frame.env.get(&name) {
+                Some(old) if value.ty.is_none() => Value { ty: old.ty.clone(), at: old.at.clone(), ..value },
+                _ => value,
+            };
+            self.bind(frame, &name, value, true);
+        }
+    }
+
+    /// What picks the place `target` names, walked: the indexes in it.
+    fn picks(&mut self, frame: &mut Frame, target: &Expr) -> BTreeSet<D> {
+        match target {
+            Expr::Index(i) => {
+                let mut picks = self.picks(frame, &i.expr);
+                picks.extend(self.expr(frame, &i.index).data);
+                picks
+            }
+            Expr::Field(f) => self.picks(frame, &f.base),
+            Expr::Unary(u) => self.picks(frame, &u.expr),
+            Expr::Paren(p) => self.picks(frame, &p.expr),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// `base.key`: what a struct literal put in the field, else the value itself, typed by the field.
+    fn access(&self, frame: &Frame, base: &Value, key: &str) -> Value {
+        if let Some(v) = base.fields.get(key) {
+            return v.clone();
+        }
+        let (ty, at) = self.field_type(frame.module.krate, base, key);
+        Value { data: base.data.clone(), ty, at, fields: BTreeMap::new() }
+    }
+
+    /// A path: a local, else a unit struct the box makes (Rule 1.7).
+    fn path_expr(&mut self, frame: &Frame, p: &syn::ExprPath) -> Value {
+        if let Some(ident) = p.path.get_ident()
+            && let Some(v) = frame.env.get(&name_of(ident))
+        {
+            return v.clone();
+        }
+        let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
+        if p.qself.is_none() && self.index.is_type(&frame.module, frame.owner.as_deref(), &segments) {
+            return self.construct(frame, BTreeSet::new(), &segments, p.span());
+        }
+        if p.qself.is_none()
+            && let Some(e) = self.variant_of(frame, &segments)
+        {
+            return self.construct(frame, BTreeSet::new(), e, p.span());
+        }
+        Value::default()
+    }
+
+    /// The enum a path names a variant of (`Kind::A`, `Self::A`): the path without its last segment.
+    fn variant_of<'s>(&self, frame: &Frame, segments: &'s [String]) -> Option<&'s [String]> {
+        let (variant, prefix) = segments.split_last()?;
+        if prefix.is_empty() {
+            return None;
+        }
+        let decl = self.index.declared(&frame.module, frame.owner.as_deref(), prefix)?;
+        let (t, _) = self.index.type_fact(Some(&decl), &decl.name, frame.module.krate)?;
+        (t.kind == TypeKind::Enum && t.variants.contains(variant)).then_some(prefix)
+    }
+
+    /// Whether a value of type `ty` may be of any type: a trait object, an `impl Trait`, a type parameter, or a
+    /// trait. `decl` is where the type is declared, when it resolves; else a trait is found by its name.
+    fn any_type(&self, frame: &Frame, ty: &str, decl: Option<&Decl>) -> bool {
+        let t = strip(ty);
+        if t.starts_with("dyn ") || t.starts_with("impl ") {
+            return true;
+        }
+        let Some(name) = type_name(t) else { return false };
+        if frame.generics.contains(&name) {
+            return true;
+        }
+        // A path the workspace does not declare is an outside type, not a workspace trait of its last name.
+        decl.map_or_else(
+            || type_path(t).is_none_or(|p| p.len() == 1) && self.index.is_trait(&name, frame.module.krate),
+            |d| self.index.type_fact(Some(d), &d.name, frame.module.krate).is_some_and(|(f, _)| f.kind == TypeKind::Trait),
+        )
+    }
+
+    /// A value of the workspace type `segments` names, made by the box from `data`.
+    /// Its type is the path as written, which finds the right declaration; its label hint is the type's name.
+    fn construct(&mut self, frame: &Frame, data: BTreeSet<D>, segments: &[String], span: Span) -> Value {
+        let owner = frame.owner.as_deref();
+        let hint = segments.last().map(|last| written(last, owner));
+        let d = self.made(frame, data, span, hint);
+        Value::typed(d, Some(written(&segments.join("::"), owner)), &frame.module)
+    }
+
+    /// A struct literal's fields; `by_key` names each new value by its field (Rule 2.5).
+    fn struct_lit(&mut self, frame: &mut Frame, s: &syn::ExprStruct, by_key: bool) -> Value {
+        let path: Vec<String> = s.path.segments.iter().map(|seg| name_of(&seg.ident)).collect();
+        let ty = Some(written(&path.join("::"), frame.owner.as_deref()));
+        let mut out = Value::default().with_type(ty, &frame.module);
+        for fv in &s.fields {
+            let key = member(&fv.member);
+            let v = self.expr(frame, &fv.expr);
+            if by_key {
+                for &d in &v.data {
+                    self.local(frame, d, &key, true);
+                }
+            }
+            out.data.extend(v.data.iter().copied());
+            out.fields.insert(key, v);
+        }
+        if let Some(rest) = &s.rest {
+            let r = self.expr(frame, rest);
+            out.data.extend(r.data);
+        }
+        out
+    }
+
+    /// An argument: a struct literal handed to a call is what it holds (Rule 2.5).
+    fn arg(&mut self, frame: &mut Frame, e: &Expr) -> Value {
+        if frame.ended {
+            return Value::default();
+        }
+        match e {
+            Expr::Struct(s) => self.struct_lit(frame, s, true),
+            _ if closure_of(e).is_some() => Value::default(),
+            _ => self.expr(frame, e),
+        }
+    }
+
+    fn call_expr(&mut self, frame: &mut Frame, c: &syn::ExprCall) -> Value {
+        // A callee that is not a path or a closure runs first.
+        let callee = (!matches!(&*c.func, Expr::Path(_)) && closure_of(&c.func).is_none()).then(|| self.expr(frame, &c.func));
+        if frame.ended {
+            return Value::default();
+        }
+        let args: Vec<Value> = c.args.iter().map(|a| self.arg(frame, a)).collect();
+        if frame.ended {
+            return Value::default();
+        }
+        // A closure called where it is written runs there, its parameters bound to the arguments (Rule 1.12).
+        if let Some(f) = closure_of(&c.func) {
+            return self.closure(frame, f, &args, &Value::default());
+        }
+        let closures: Vec<&syn::ExprClosure> = closures(c.args.iter());
+        let Expr::Path(p) = &*c.func else {
+            return self.outside(frame, callee.as_ref(), args, &closures, "call", c.span());
+        };
+        let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
+        let last = segments.last().cloned().unwrap_or_default();
+        let local = p.path.get_ident().and_then(|i| frame.env.get(&name_of(i))).cloned();
+        // A local of a callable type (a type parameter, `dyn Fn`, `impl Fn`) may be any function: which one runs is
+        // not known, and what it hands back is made by no box (Rule 9.3).
+        if let Some(f) = &local
+            && f.ty.as_deref().is_some_and(|t| self.any_type(frame, t, None))
+        {
+            let what = self.text(frame, c.func.span()).unwrap_or_default();
+            self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}()")));
+            for closure in &closures {
+                self.closure(frame, closure, &[], &Value::default());
+            }
+            return Value::of(self.opaque(frame, c.span(), Some(format!("{last}()"))));
+        }
+        let local = local.is_some();
+        if !local && p.qself.is_none() {
+            if let Some(callee) = self.index.function(&frame.module, frame.owner.as_deref(), &segments) {
+                return self.call(frame, &callee, args, c.span());
+            }
+            // A tuple struct's constructor: the box makes the value (Rule 1.7).
+            if self.index.is_type(&frame.module, frame.owner.as_deref(), &segments) {
+                let data = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+                return self.construct(frame, data, &segments, c.span());
+            }
+            if let Some(e) = self.variant_of(frame, &segments) {
+                let data = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+                return self.construct(frame, data, e, c.span());
+            }
+            let holder = matches!(segments.as_slice(), [ty, new] if HOLDERS.contains(&ty.as_str()) && new == "new");
+            if WRAPPERS.contains(&last.as_str()) || holder {
+                return args.into_iter().fold(Value::default(), Value::or);
+            }
+        }
+        self.outside(frame, None, args, &closures, &last, c.span())
+    }
+
+    fn method_call(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall) -> Value {
+        let receiver = self.expr(frame, &m.receiver);
+        let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
+        if frame.ended {
+            return Value::default();
+        }
+        let closures: Vec<&syn::ExprClosure> = closures(m.args.iter());
+        let name = name_of(&m.method);
+        let near = frame.module.krate;
+        // An alias is the type it names (`use b::Item as Thing`).
+        let (ty, decl) = self.type_key(&receiver);
+        // A trait object, an `impl Trait` or a type parameter may be any type with the method: which one runs is
+        // not known, a default body included. Such a call is never entered.
+        let any_type = receiver.ty.as_deref().is_some_and(|t| self.any_type(frame, t, decl.as_ref()));
+        if any_type {
+            if self.index.has_method(&name) {
+                let what = self.text(frame, m.receiver.span()).unwrap_or_default();
+                self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
+                // What it hands back is made by no box (Rule 9.3); the closures it is given still run.
+                for c in &closures {
+                    let each = self.element(&receiver);
+                    self.closure(frame, c, &[], &each);
+                }
+                return Value::of(self.opaque(frame, m.span(), Some(format!("{name}()"))));
+            }
+        } else if let Some(t) = &ty
+            && let Some(callee) = self.index.method(t, decl.as_ref(), near, &name)
+        {
+            return self.call(frame, &callee, std::iter::once(receiver).chain(args).collect(), m.span());
+        }
+        if SAME.contains(&name.as_str()) && closures.is_empty() {
+            let unwraps = matches!(name.as_str(), "unwrap" | "expect" | "unwrap_or_default");
+            let ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
+            return Value { ty, ..receiver };
+        }
+        self.outside(frame, Some(&receiver), args, &closures, &name, m.span())
+    }
+
+    /// A call that leaves the workspace: the box makes its result from what it hands the call (Rule 1.6). Each
+    /// closure it is given runs, with an element of the receiver as its argument (Rule 1.17).
+    fn outside(
+        &mut self,
+        frame: &mut Frame,
+        receiver: Option<&Value>,
+        args: Vec<Value>,
+        closures: &[&syn::ExprClosure],
+        name: &str,
+        span: Span,
+    ) -> Value {
+        let mut deps: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
+        deps.extend(args.into_iter().flat_map(|a| a.data));
+        for c in closures {
+            let each = receiver.map(|r| self.element(r)).unwrap_or_default();
+            deps.extend(self.closure(frame, c, &[], &each).data);
+        }
+        Value::of(self.made(frame, deps, span, Some(format!("{name}()"))))
+    }
+
+    /// Runs a closure where it is written, in the box that encloses it and in a scope of its own: its parameters
+    /// are bound to `args`, and past them to `rest`. A `return` in it ends only the closure.
+    fn closure(&mut self, frame: &mut Frame, c: &syn::ExprClosure, args: &[Value], rest: &Value) -> Value {
+        self.isolated(frame, |walk, frame| {
+            walk.scoped(frame, |walk, frame| {
+                for (i, p) in c.inputs.iter().enumerate() {
+                    walk.pattern(frame, p, args.get(i).unwrap_or(rest).clone());
+                }
+                walk.expr(frame, &c.body)
+            })
+        })
+    }
+
+    /// Runs `walk` as a body of its own inside the frame (a closure, an async block): its `return`s, jumps and
+    /// ending stay inside it, and its value is its tail or what it returns.
+    fn isolated(&mut self, frame: &mut Frame, walk: impl FnOnce(&mut Self, &mut Frame) -> Value) -> Value {
+        let outer = std::mem::take(&mut frame.returned);
+        let ended = std::mem::take(&mut frame.ended);
+        let targets = std::mem::take(&mut frame.targets);
+        let v = walk(self, frame);
+        let inner = std::mem::replace(&mut frame.returned, outer);
+        frame.ended = ended;
+        frame.targets = targets;
+        v.or(inner)
+    }
+
+    /// A macro, never expanded: when its body reads as expressions (`format!("{}", a)`, `vec![a, b]`), the box
+    /// makes its result from them and from the names a format string captures (`{name}`).
+    fn macro_call(&mut self, frame: &mut Frame, mac: &syn::Macro) -> Value {
+        let name = mac.path.segments.last().map(|s| name_of(&s.ident)).unwrap_or_default();
+        let exprs =
+            mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated).map(|p| p.into_iter().collect::<Vec<_>>()).or_else(|_| {
+                mac.parse_body_with(|input: syn::parse::ParseStream<'_>| {
+                    let item: Expr = input.parse()?;
+                    input.parse::<Token![;]>()?;
+                    let count: Expr = input.parse()?;
+                    Ok(vec![item, count])
+                })
+            });
+        let Ok(exprs) = exprs else { return Value::default() };
+        let mut data = BTreeSet::new();
+        // Only a formatting macro's format string captures names: the first argument, `write!`'s and `assert!`'s
+        // second, `assert_eq!`'s third. A macro known to take none captures nothing; any other may be one, so each
+        // of its literals may capture.
+        let format = match name.as_str() {
+            "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Format::At(1),
+            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Format::At(2),
+            "vec" | "matches" | "concat" | "stringify" | "include_str" | "include_bytes" | "env" | "option_env" | "cfg" => Format::None,
+            "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic" | "unreachable" | "todo" | "unimplemented"
+            | "trace" | "debug" | "info" | "warn" | "error" | "anyhow" | "bail" | "format_err" => Format::At(0),
+            _ => Format::Any,
+        };
+        for (i, e) in exprs.iter().enumerate() {
+            if (matches!(format, Format::Any) || matches!(format, Format::At(at) if at == i))
+                && let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = e
+            {
+                for captured in captures(&s.value()) {
+                    data.extend(frame.env.get(&captured).map(|v| v.data.clone()).unwrap_or_default());
+                }
+            }
+            data.extend(self.expr(frame, e).data);
+        }
+        if frame.ended || (exprs.is_empty() && name != "vec") {
+            return Value::default();
+        }
+        Value::of(self.made(frame, data, mac.span(), Some(format!("{name}!()"))))
+    }
+
+    fn text(&self, frame: &Frame, span: Span) -> Option<String> {
+        let text = self.texts.get(frame.file.as_str())?.get(span.byte_range())?;
+        Some(text.chars().filter(|c| !c.is_whitespace()).take(60).collect())
+    }
+}
+
+/// A function found again in the syntax tree: its signature, its body, and the generics of the impl or trait it
+/// is written in.
+struct Found<'f> {
+    sig: &'f Signature,
+    block: &'f Block,
+    outer: Option<&'f syn::Generics>,
+}
+
+/// The function `fact` describes, in `items` at the inline modules `scope`.
+fn find<'f>(items: &'f [Item], scope: &[String], fact: &FnFact) -> Option<Found<'f>> {
+    let here = |sig: &Signature| name_of(&sig.ident) == fact.name && line_of(sig.ident.span()) == fact.line;
+    items.iter().find_map(|item| match (item, scope.split_first()) {
+        (Item::Fn(f), None) if here(&f.sig) => Some(Found { sig: &f.sig, block: &f.block, outer: None }),
+        (Item::Impl(imp), None) if facts::impl_names(imp) == (fact.owner.clone().unwrap_or_default(), fact.trait_name.clone()) => {
+            imp.items.iter().find_map(|m| match m {
+                ImplItem::Fn(m) if here(&m.sig) => Some(Found { sig: &m.sig, block: &m.block, outer: Some(&imp.generics) }),
+                _ => None,
+            })
+        }
+        (Item::Trait(t), None) if fact.owner.as_deref() == Some(name_of(&t.ident).as_str()) => t.items.iter().find_map(|m| match m {
+            TraitItem::Fn(m) if here(&m.sig) => m.default.as_ref().map(|block| Found { sig: &m.sig, block, outer: Some(&t.generics) }),
+            _ => None,
+        }),
+        (Item::Mod(m), Some((first, rest))) if name_of(&m.ident) == *first => {
+            m.content.as_ref().and_then(|(_, inner)| find(inner, rest, fact))
+        }
+        _ => None,
+    })
+}
+
+/// Whether a function hands back nothing: no return type, or `()`.
+fn returns_unit(fact: &FnFact) -> bool {
+    fact.ret.as_deref().is_none_or(|t| t.trim() == "()")
+}
+
+/// Puts back what each name held before a scope that `shadowed` records.
+fn unshadow(env: &mut Env, shadowed: BTreeMap<String, Option<Value>>) {
+    for (name, before) in shadowed {
+        match before {
+            Some(v) => env.insert(name, v),
+            None => env.remove(&name),
+        };
+    }
+}
+
+/// Each name holds what it holds in any of `envs`.
+fn merge(envs: impl IntoIterator<Item = Env>) -> Env {
+    let mut out = Env::new();
+    for env in envs {
+        for (name, v) in env {
+            let merged = match out.remove(&name) {
+                Some(mine) => mine.or(v),
+                None => v,
+            };
+            out.insert(name, merged);
+        }
+    }
+    out
+}
+
+/// `e` without the parentheses around it.
+fn unparen(e: &Expr) -> &Expr {
+    match e {
+        Expr::Paren(p) => unparen(&p.expr),
+        Expr::Group(g) => unparen(&g.expr),
+        _ => e,
+    }
+}
+
+/// The closure `e` is, through parentheses.
+fn closure_of(e: &Expr) -> Option<&syn::ExprClosure> {
+    if let Expr::Closure(c) = unparen(e) { Some(c) } else { None }
+}
+
+fn closures<'e>(args: impl Iterator<Item = &'e Expr>) -> Vec<&'e syn::ExprClosure> {
+    args.filter_map(closure_of).collect()
+}
+
+/// The local a place expression starts from: `a` of `a.b[0]`.
+fn root_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Path(p) => p.path.get_ident().map(name_of),
+        Expr::Field(f) => root_name(&f.base),
+        Expr::Index(i) => root_name(&i.expr),
+        Expr::Unary(u) => root_name(&u.expr),
+        Expr::Paren(p) => root_name(&p.expr),
+        _ => None,
+    }
+}
+
+fn member(m: &Member) -> String {
+    match m {
+        Member::Named(i) => name_of(i),
+        Member::Unnamed(i) => i.index.to_string(),
+    }
+}
+
+/// Where a span starts, as a byte offset.
+fn offset(span: Span) -> u32 {
+    u32::try_from(span.byte_range().start).unwrap_or(u32::MAX)
+}
+
+/// The names a format string captures: `{name}` and `{name:?}`, not `{}`, `{0}` or `{{`.
+fn captures(format: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = format;
+    while let Some(open) = rest.find('{') {
+        let after = rest.get(open + 1..).unwrap_or_default();
+        if let Some(escaped) = after.strip_prefix('{') {
+            rest = escaped;
+            continue;
+        }
+        let name: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+            out.push(name);
+        }
+        rest = after;
+    }
+    out
+}
+
+/// `ty` with `Self` read as `owner`.
+fn written(ty: &str, owner: Option<&str>) -> String {
+    let Some(owner) = owner else { return ty.to_owned() };
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in ty.chars().map(Some).chain([None]) {
+        match c {
+            Some(c) if c.is_alphanumeric() || c == '_' => word.push(c),
+            _ => {
+                out.push_str(if word == "Self" { owner } else { &word });
+                word.clear();
+                out.extend(c);
+            }
+        }
+    }
+    out
+}
+
+/// A type without the references and pointers around it.
+fn strip(ty: &str) -> &str {
+    let mut t = ty.trim();
+    loop {
+        let next = t
+            .strip_prefix('&')
+            .or_else(|| t.strip_prefix("mut "))
+            .or_else(|| t.strip_prefix("*const "))
+            .or_else(|| t.strip_prefix("*mut "));
+        match next {
+            Some(n) => t = n.trim_start(),
+            None => return t,
+        }
+    }
+}
+
+/// The path a type is written with, holders included: `&Box<a::Order>` is `Box`.
+fn own_path(ty: &str) -> Option<Vec<String>> {
+    let t = strip(ty);
+    if t.starts_with("dyn ") || t.starts_with("impl ") {
+        return None;
+    }
+    let segments: Vec<String> = split_args(t).0.split("::").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    (!segments.is_empty()).then_some(segments)
+}
+
+/// What a wrapper pattern (`Some(x)`, `Ok(x)`, `Err(e)`) holds of its value's type; `None` for a tuple struct.
+/// `Err(e)` holds a `Result`'s error, its second type argument.
+fn held_of(path: &syn::Path) -> Option<fn(&str) -> Option<String>> {
+    let wrapper = path.segments.last().map(|s| name_of(&s.ident))?;
+    if !WRAPPERS.contains(&wrapper.as_str()) {
+        return None;
+    }
+    Some(if wrapper == "Err" { error_type } else { inner })
+}
+
+/// The position each element of a tuple pattern takes apart: those after a `..` count from the end when the
+/// number of fields is known. When it is not, they are keyed by where they are written, so the name still holds
+/// a part of the value, though not one a field of known type.
+fn positions(elems: &Punctuated<Pat, Token![,]>, count: Option<usize>) -> Vec<(usize, &Pat)> {
+    let rest = elems.iter().position(|p| matches!(p, Pat::Rest(_)));
+    let after = rest.map_or(0, |r| elems.len() - r - 1);
+    let start = count.and_then(|c| c.checked_sub(after));
+    elems
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| match rest {
+            Some(r) if i == r => None,
+            Some(r) if i > r => Some((start.map_or(i, |s| s + (i - r - 1)), p)),
+            _ => Some((i, p)),
+        })
+        .collect()
+}
+
+/// A path type's head and its type arguments, split at the top level: `HashMap<K, Vec<V>>` is `HashMap`, `[K, Vec<V>]`.
+fn split_args(ty: &str) -> (&str, Vec<&str>) {
+    let Some((head, rest)) = ty.split_once('<') else { return (ty, Vec::new()) };
+    let Some(inner) = rest.strip_suffix('>') else { return (head, Vec::new()) };
+    (head, split_top(inner))
+}
+
+/// The element types of a tuple type: `(A, B<C, D>)` is `A`, `B<C, D>`.
+fn tuple_types(ty: &str) -> Option<Vec<&str>> {
+    let inside = strip(ty).strip_prefix('(')?.strip_suffix(')')?;
+    Some(split_top(inside).into_iter().filter(|s| !s.is_empty()).collect())
+}
+
+/// A list of types split at its top-level commas.
+fn split_top(inner: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let (mut depth, mut start) = (0_i32, 0);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.extend(inner.get(start..i).map(str::trim));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.extend(inner.get(start..).map(str::trim));
+    args
+}
+
+/// The path of a type's own name, without references, holders or arguments: `&Box<crate::a::Order>` is
+/// `crate`, `a`, `Order`. A trait object or `impl Trait` has none.
+fn type_path(ty: &str) -> Option<Vec<String>> {
+    let t = strip(ty);
+    if t.starts_with("dyn ") || t.starts_with("impl ") {
+        return None;
+    }
+    let (head, args) = split_args(t);
+    let segments: Vec<String> = head.split("::").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    if segments.last().is_some_and(|last| HOLDERS.contains(&last.as_str())) {
+        return type_path(args.first()?);
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+/// A type's own name, without references, holders, paths or arguments: `&mut Box<crate::a::Order>` is `Order`.
+fn type_name(ty: &str) -> Option<String> {
+    let t = strip(ty);
+    if let Some(bound) = t.strip_prefix("dyn ").or_else(|| t.strip_prefix("impl ")) {
+        return type_name(bound.split(" + ").next()?);
+    }
+    let (head, args) = split_args(t);
+    let last = head.rsplit("::").next()?;
+    if HOLDERS.contains(&last) {
+        return type_name(args.first()?);
+    }
+    last.chars().next().filter(|c| c.is_alphabetic()).map(|_| last.to_owned())
+}
+
+/// What iterating a value of `ty` gives: `Vec<T>`, `[T]`, `&[T; _]` and `Option<T>` give `T`.
+fn element_type(ty: &str) -> Option<String> {
+    let t = strip(ty);
+    if let Some(inside) = t.strip_prefix('[') {
+        let inside = inside.strip_suffix(']')?;
+        return Some(inside.split_once(';').map_or(inside, |(e, _)| e).trim().to_owned());
+    }
+    let (head, args) = split_args(t);
+    let last = head.rsplit("::").next()?;
+    let first = args.first()?;
+    if HOLDERS.contains(&last) { element_type(first) } else { Some((*first).to_owned()) }
+}
+
+/// What `Err(e)` holds of a value of `ty`: a `Result<T, E>`'s `E`.
+fn error_type(ty: &str) -> Option<String> {
+    let (head, args) = split_args(strip(ty));
+    match head.rsplit("::").next()? {
+        "Result" => args.get(1).map(|a| (*a).to_owned()),
+        _ => Some(ty.to_owned()),
+    }
+}
+
+/// What `unwrap` gives of a value of `ty`: an `Option<T>` or `Result<T, E>` gives `T`.
+fn inner(ty: &str) -> Option<String> {
+    let (head, args) = split_args(strip(ty));
+    match head.rsplit("::").next()? {
+        "Option" | "Result" => args.first().map(|a| (*a).to_owned()),
+        _ => Some(ty.to_owned()),
+    }
+}
+
+pub(crate) fn is_optional(ty: &str) -> bool {
+    split_args(strip(ty)).0.rsplit("::").next() == Some("Option")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_are_read_by_their_own_names() {
+        assert_eq!(type_name("&mut Box<crate::a::Order>").as_deref(), Some("Order"));
+        assert_eq!(type_name("dyn Shape + Send").as_deref(), Some("Shape"));
+        assert_eq!(type_name("(u8, u8)"), None);
+        assert_eq!(type_path("&Box<crate::a::Order>"), Some(vec!["crate".to_owned(), "a".to_owned(), "Order".to_owned()]));
+        assert_eq!(type_path("&dyn Shape"), None);
+        assert_eq!(element_type("&[Item]").as_deref(), Some("Item"));
+        assert_eq!(element_type("Vec<Item>").as_deref(), Some("Item"));
+        assert_eq!(element_type("[u8; _]").as_deref(), Some("u8"));
+        assert_eq!(inner("Option<String>").as_deref(), Some("String"));
+        assert!(is_optional("&Option<HashMap<K, V>>"));
+        assert_eq!(written("Option<Self>", Some("Order")), "Option<Order>");
+        assert_eq!(captures(concat!("{a} {{b}} {} {0} {", "c:?}")), ["a", "c"]);
+    }
+}

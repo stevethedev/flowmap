@@ -14,6 +14,16 @@ pub(crate) struct Facts {
     pub(crate) statics: Vec<StaticFact>,
     pub(crate) uses: Vec<UseFact>,
     pub(crate) mods: Vec<ModFact>,
+    pub(crate) impls: Vec<ImplFact>,
+}
+
+/// `impl Trait for Type`: the type has the trait's provided methods it does not override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImplFact {
+    pub(crate) scope: Vec<String>,
+    pub(crate) owner: String,
+    pub(crate) trait_name: String,
+    pub(crate) test: bool,
 }
 
 /// A function: free, a method of an `impl`, or a trait's provided method.
@@ -61,7 +71,8 @@ pub(crate) enum TypeKind {
     Trait,
 }
 
-/// A struct, enum or trait, with a struct's fields (`0`, `1` … for a tuple struct).
+/// A struct, enum or trait, with a struct's fields (`0`, `1` … for a tuple struct) and a trait's methods, those
+/// it only declares included.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TypeFact {
     pub(crate) scope: Vec<String>,
@@ -69,6 +80,9 @@ pub(crate) struct TypeFact {
     pub(crate) kind: TypeKind,
     pub(crate) line: u32,
     pub(crate) fields: Vec<(String, String)>,
+    pub(crate) methods: Vec<String>,
+    /// An enum's variants.
+    pub(crate) variants: Vec<String>,
 }
 
 /// A `static`, including one `thread_local!` declares: a store (Rule 3).
@@ -113,12 +127,12 @@ pub(crate) struct Unparsed {
 }
 
 /// An identifier as code means it: `r#type` is `type`.
-fn name_of(ident: &proc_macro2::Ident) -> String {
+pub(crate) fn name_of(ident: &proc_macro2::Ident) -> String {
     ident.unraw().to_string()
 }
 
 /// The line a span starts on.
-fn line_of(span: proc_macro2::Span) -> u32 {
+pub(crate) fn line_of(span: proc_macro2::Span) -> u32 {
     u32::try_from(span.start().line).unwrap_or(u32::MAX)
 }
 
@@ -209,6 +223,8 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
                     kind: TypeKind::Struct,
                     line: line_of(s.ident.span()),
                     fields,
+                    methods: Vec::new(),
+                    variants: Vec::new(),
                 });
             }
             Item::Enum(e) => {
@@ -218,6 +234,8 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
                     kind: TypeKind::Enum,
                     line: line_of(e.ident.span()),
                     fields: Vec::new(),
+                    methods: Vec::new(),
+                    variants: e.variants.iter().map(|v| name_of(&v.ident)).collect(),
                 });
             }
             Item::Static(s) => out.statics.push(StaticFact {
@@ -261,15 +279,25 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
 /// An `impl`'s methods, owned by the type it is for.
 fn impl_fns(imp: &syn::ItemImpl, scope: &[String], test: bool, out: &mut Facts) {
     let test = test || imp.attrs.iter().any(is_cfg_test);
-    // A type with no name of its own, such as `[u8]` or `(A, B)`, owns its methods as written.
-    let owner = last_name(&imp.self_ty).or_else(|| Some(ty(&imp.self_ty)));
-    let trait_name = imp.trait_.as_ref().and_then(|(p, _)| p.segments.last()).map(|s| name_of(&s.ident));
+    let (owner, trait_name) = impl_names(imp);
+    if let Some(t) = &trait_name {
+        out.impls.push(ImplFact { scope: scope.to_vec(), owner: owner.clone(), trait_name: t.clone(), test });
+    }
+    let owner = Some(owner);
     for member in &imp.items {
         if let ImplItem::Fn(m) = member {
             let test = test || m.attrs.iter().any(is_cfg_test);
             out.fns.push(function(&m.sig, &m.attrs, scope, owner.clone(), trait_name.clone(), test));
         }
     }
+}
+
+/// The type an `impl` is for and the trait it implements, by their last names. A type with no name of its own,
+/// such as `[u8]` or `(A, B)`, owns its methods as written.
+pub(crate) fn impl_names(imp: &syn::ItemImpl) -> (String, Option<String>) {
+    let owner = last_name(&imp.self_ty).unwrap_or_else(|| ty(&imp.self_ty));
+    let trait_name = imp.trait_.as_ref().and_then(|(p, _)| p.segments.last()).map(|s| name_of(&s.ident));
+    (owner, trait_name)
 }
 
 /// A trait, and the methods it provides a body for.
@@ -282,6 +310,8 @@ fn trait_fns(t: &syn::ItemTrait, scope: &[String], test: bool, out: &mut Facts) 
         kind: TypeKind::Trait,
         line: line_of(t.ident.span()),
         fields: Vec::new(),
+        methods: t.items.iter().filter_map(|m| if let syn::TraitItem::Fn(m) = m { Some(name_of(&m.sig.ident)) } else { None }).collect(),
+        variants: Vec::new(),
     });
     for member in &t.items {
         if let syn::TraitItem::Fn(m) = member
