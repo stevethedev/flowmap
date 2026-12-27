@@ -62,8 +62,8 @@ pub(super) enum Shape {
 }
 
 /// How many calls on the way to a call a reuse needs to share with it. More keeps apart
-/// data the walk cannot tell apart by value (`record["decisionMaker"]` and
-/// `record["mediaOutlet"]` both read `record`); each one more multiplies the walks.
+/// data the walk cannot tell apart by value (`record["buyer"]` and
+/// `record["seller"]` both read `record`); each one more multiplies the walks.
 pub(super) const CONTEXT: usize = 3;
 
 /// Closures nested this deep in an argument are not looked into: such a call is walked.

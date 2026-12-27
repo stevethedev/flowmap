@@ -1,4 +1,4 @@
-actor Queue : handler main.ts:social-ingestion-score:completed
+actor Queue : handler main.ts:import-score:completed
 actor Queue : receives dispatch
 exchange actor:Queue -> handlers.ts#createHandlers : {_, context} -> ∅
 exchange handlers.ts#createHandlers -> actor:Queue : {data, prefix} -> ∅

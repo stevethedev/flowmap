@@ -1,1 +1,1 @@
-{ "entry": "app/stage.ts#EnrichmentStage.handle", "actor": "Queue" }
+{ "entry": "app/stage.ts#SummaryStage.handle", "actor": "Queue" }

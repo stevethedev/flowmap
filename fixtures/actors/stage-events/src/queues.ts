@@ -1,5 +1,5 @@
 export enum QueueName {
-  SocialIngestionScore = 'social-ingestion-score',
-  SocialIngestionFilter = 'social-ingestion-filter',
-  SocialIngestionDeduplicate = 'social-ingestion-deduplicate',
+  ImportScore = 'import-score',
+  ImportFilter = 'import-filter',
+  ImportDeduplicate = 'import-deduplicate',
 }

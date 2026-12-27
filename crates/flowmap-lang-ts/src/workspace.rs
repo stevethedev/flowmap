@@ -402,7 +402,7 @@ impl<'a> Workspace<'a> {
 
     /// The module a type name in `file` comes from, for the catalog: a workspace file's
     /// package by its `package.json` name, so `../providers.js` in packages/crm is
-    /// `@outreach/crm`; else the specifier as written; a global or local type is `""`.
+    /// `@acme/crm`; else the specifier as written; a global or local type is `""`.
     pub(crate) fn type_module(&self, file: &File<'_>, name: &str) -> String {
         file.imports.get(name).map_or_else(String::new, |i| i.file.and_then(|t| self.package_of(t)).unwrap_or_else(|| i.module.clone()))
     }
@@ -532,7 +532,7 @@ impl<'a> Workspace<'a> {
         Some((file, name.to_owned()))
     }
 
-    /// Whether `function`, a call named by a workspace type (`Providers.hubspot.createDeal`), is
+    /// Whether `function`, a call named by a workspace type (`Providers.crm.createDeal`), is
     /// a method a workspace interface declares: the first name a class or interface of
     /// package `module`, each middle name a field followed by its written type, the last a
     /// method signature of the interface reached (design: Teaching Flowmap). Methods of values
@@ -749,7 +749,7 @@ impl<'a> Workspace<'a> {
 
     /// The interfaces a class or its superclasses implement, each by the package of the file
     /// that declares it and the name the package exports it under (`public_type_name`):
-    /// `BullMQProvider implements QueueProvider` is `("@outreach/queue", "QueueProvider")`.
+    /// `BullMQProvider implements QueueProvider` is `("@acme/queue", "QueueProvider")`.
     /// Then what those extend (`ExtendedClient extends QueueClient`), nearest first, at most 16.
     pub(crate) fn implemented(&self, file: usize, class: &str) -> Vec<(String, String)> {
         let mut found: Vec<(usize, String)> = Vec::new();
@@ -1430,7 +1430,7 @@ fn resolve_specifier(from: &str, spec: &str, by_rel: &Lookup) -> Option<usize> {
         let bases: Vec<String> = if rest.is_empty() {
             by_rel.entries.get(name.as_str()).map_or_else(|| vec![join("index")], |es| es.iter().map(|e| join(e)).collect())
         } else {
-            // A subpath the manifest exports (`@outreach/queue/bullmq`) first.
+            // A subpath the manifest exports (`@acme/queue/bullmq`) first.
             let mut v: Vec<String> = by_rel.entries.get(spec).into_iter().flatten().map(|e| join(e)).collect();
             v.push(join(rest));
             for build in ["dist/", "build/", "lib/", "out/"] {

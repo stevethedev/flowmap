@@ -17,7 +17,7 @@ export class Repository {
 }
 
 // A tagged template on a PrismaClient is a query the database answers (Rule 6.7).
-export class SaveEnrichmentCommand extends RepositoryCommand<number> {
+export class SaveSummaryCommand extends RepositoryCommand<number> {
   readonly #id: string;
   readonly #patch: string;
 
@@ -28,6 +28,6 @@ export class SaveEnrichmentCommand extends RepositoryCommand<number> {
   }
 
   async invoke(client: PrismaClient): Promise<number> {
-    return await client.$executeRaw`UPDATE signals SET enrichment = ${this.#patch} WHERE id = ${this.#id}`;
+    return await client.$executeRaw`UPDATE articles SET summary = ${this.#patch} WHERE id = ${this.#id}`;
   }
 }

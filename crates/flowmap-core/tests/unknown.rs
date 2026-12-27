@@ -215,8 +215,8 @@ fn calls_through_a_workspace_interface_with_no_implementation_are_listed() {
         .collect();
     assert_eq!(
         rows,
-        ["packages/crm/src/index.ts:16 | packages/crm/src/index.ts#CreateDealCommand.invoke | providers.hubspot.createDeal | \
-             @acme/crm Providers.hubspot.createDeal, @acme/crm Providers.hubspot.*, @acme/crm Providers.*.*"],
+        ["packages/crm/src/index.ts:16 | packages/crm/src/index.ts#CreateDealCommand.invoke | providers.crm.createDeal | \
+             @acme/crm Providers.crm.createDeal, @acme/crm Providers.crm.*, @acme/crm Providers.*.*"],
         "{rows:#?}"
     );
     // The project's entry covers it, so it is no longer unknown.
