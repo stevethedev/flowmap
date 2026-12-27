@@ -103,14 +103,6 @@ impl Value {
 
 type Env = BTreeMap<String, Value>;
 
-/// Why the path being walked stopped: a `return`, or a `break` or `continue` to the loop or block labelled so
-/// (the innermost loop when unlabelled).
-#[derive(Clone, Debug)]
-enum Jump {
-    Return,
-    Loop(Option<String>),
-}
-
 /// What a `break` may leave: a labelled block, a `loop`, or a loop that may end at its condition
 /// (`while`, `for`), which may also not run at all.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,12 +119,14 @@ struct Target {
     kind: Kind,
     value: Value,
     envs: Vec<Env>,
+    /// How many scopes were open around it: those opened inside it end at a jump out of it.
+    depth: usize,
 }
 
 /// One way through a branch: what the names held at its end, whether it ended, and its value.
 struct Arm {
     env: Env,
-    ended: Option<Jump>,
+    ended: bool,
     value: Value,
 }
 
@@ -147,8 +141,9 @@ struct Frame {
     env: Env,
     /// For each block, closure or arm being walked, innermost last, what each name it binds held before it.
     scopes: Vec<BTreeMap<String, Option<Value>>>,
-    /// Set when the path being walked has stopped, until the place it jumps to.
-    ended: Option<Jump>,
+    /// Set when the path being walked has stopped at a `return`, `break` or `continue`, until a loop or block
+    /// it jumps out of is left.
+    ended: bool,
     targets: Vec<Target>,
     /// What its `return`s hand back.
     returned: Value,
@@ -207,7 +202,7 @@ impl<'w> Walk<'w> {
             generics: sig.generics.type_params().map(|p| name_of(&p.ident)).collect(),
             env: BTreeMap::new(),
             scopes: Vec::new(),
-            ended: None,
+            ended: false,
             targets: Vec::new(),
             returned: Value::default(),
         }
@@ -378,18 +373,16 @@ impl<'w> Walk<'w> {
     fn arm(&mut self, frame: &mut Frame, before: &Env, walk: impl FnOnce(&mut Self, &mut Frame) -> Value) -> Arm {
         frame.env = before.clone();
         let value = self.scoped(frame, walk);
-        Arm { env: std::mem::take(&mut frame.env), ended: frame.ended.take(), value }
+        Arm { env: std::mem::take(&mut frame.env), ended: std::mem::take(&mut frame.ended), value }
     }
 
     /// After a branch, each name holds what it held at the end of any way through that did not end, and the
     /// branch's value is theirs. When every way ended, so does the path.
     fn join(frame: &mut Frame, before: Env, arms: Vec<Arm>) -> Value {
-        let (open, ended): (Vec<Arm>, Vec<Arm>) = arms.into_iter().partition(|a| a.ended.is_none());
+        let open: Vec<Arm> = arms.into_iter().filter(|a| !a.ended).collect();
         if open.is_empty() {
             frame.env = before;
-            // A `break` still lands at its loop: the path goes on after it.
-            let jumps = ended.into_iter().filter_map(|a| a.ended);
-            frame.ended = jumps.reduce(|kept, j| if matches!(kept, Jump::Loop(_)) { kept } else { j });
+            frame.ended = true;
             return Value::default();
         }
         let (envs, values): (Vec<Env>, Vec<Value>) = open.into_iter().map(|a| (a.env, a.value)).unzip();
@@ -399,42 +392,41 @@ impl<'w> Walk<'w> {
 
     /// Runs `walk` as the body of a loop or labelled block, which a `break` hands its value to. After it, each
     /// name holds what it held wherever the walk may leave it: a `break`, a `continue` or the body's end
-    /// (except a `loop`'s, which runs again), and before it when a `while` or `for` may not run.
+    /// (except a `loop`'s, which runs again), and before it when a `while` or `for` may not run. The path goes
+    /// on after it when any of these reach it, however the body's last way through ended.
     fn target(&mut self, frame: &mut Frame, label: Option<String>, kind: Kind, walk: impl FnOnce(&mut Self, &mut Frame) -> Value) -> Value {
         let before = (kind == Kind::Repeat).then(|| frame.env.clone());
-        frame.targets.push(Target { label, kind, value: Value::default(), envs: Vec::new() });
+        frame.targets.push(Target { label, kind, value: Value::default(), envs: Vec::new(), depth: frame.scopes.len() });
         let tail = walk(self, frame);
         let Some(target) = frame.targets.pop() else { return tail };
-        let open = frame.ended.is_none();
-        if let Some(Jump::Loop(to)) = &frame.ended
-            && (if to.is_some() { *to == target.label } else { kind != Kind::Block })
-        {
-            frame.ended = None;
+        let mut envs = target.envs;
+        if !frame.ended && kind != Kind::Loop {
+            envs.push(frame.env.clone());
         }
-        if frame.ended.is_none() {
-            let mut envs = target.envs;
-            if open && kind != Kind::Loop {
-                envs.push(frame.env.clone());
-            }
-            envs.extend(before);
-            if !envs.is_empty() {
-                frame.env = merge(envs);
-            }
+        envs.extend(before);
+        if !envs.is_empty() {
+            frame.ended = false;
+            frame.env = merge(envs);
         }
         tail.or(target.value)
     }
 
     /// A `break` or `continue` to the loop or block `to` names (the innermost loop when none): what the names
     /// hold now is what they may hold after it, and a `break`'s value is its value.
-    fn jump(frame: &mut Frame, to: Option<String>, value: Option<Value>) {
-        let target = frame.targets.iter_mut().rev().find(|t| if to.is_some() { t.label == to } else { t.kind != Kind::Block });
+    fn jump(frame: &mut Frame, to: Option<&str>, value: Option<Value>) {
+        let target = frame.targets.iter_mut().rev().find(|t| if to.is_some() { t.label.as_deref() == to } else { t.kind != Kind::Block });
         if let Some(t) = target {
-            t.envs.push(frame.env.clone());
+            // The scopes opened inside the target end here: what they bound is gone after it.
+            let mut env = frame.env.clone();
+            for scope in frame.scopes.get(t.depth..).unwrap_or_default().iter().rev() {
+                unshadow(&mut env, scope.clone());
+            }
+            t.envs.push(env);
             if let Some(v) = value {
                 t.value = std::mem::take(&mut t.value).or(v);
             }
         }
-        frame.ended = Some(Jump::Loop(to));
+        frame.ended = true;
     }
 
     fn local(&mut self, frame: &Frame, d: D, local: &str, names: bool) {
@@ -559,7 +551,7 @@ impl<'w> Walk<'w> {
                     }
                     Stmt::Item(_) => Value::default(),
                 };
-                if frame.ended.is_some() {
+                if frame.ended {
                     return Value::default();
                 }
                 if i == last {
@@ -680,13 +672,13 @@ impl<'w> Walk<'w> {
                     let v = self.expr(frame, x);
                     frame.returned = std::mem::take(&mut frame.returned).or(v);
                 }
-                frame.ended = Some(Jump::Return);
+                frame.ended = true;
             }
             Expr::Break(b) => {
                 let v = b.expr.as_ref().map(|x| self.expr(frame, x));
-                Self::jump(frame, b.label.as_ref().map(|l| name_of(&l.ident)), v);
+                Self::jump(frame, b.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), v);
             }
-            Expr::Continue(c) => Self::jump(frame, c.label.as_ref().map(|l| name_of(&l.ident)), None),
+            Expr::Continue(c) => Self::jump(frame, c.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), None),
             Expr::Tuple(t) => return self.made_from_all(frame, t.elems.iter(), t.span()),
             Expr::Array(a) => return self.made_from_all(frame, a.elems.iter(), a.span()),
             Expr::Repeat(r) => {
@@ -727,7 +719,7 @@ impl<'w> Walk<'w> {
         unshadow(&mut then.env, bound);
         let otherwise = match &i.else_branch {
             Some((_, otherwise)) => self.arm(frame, &before, |walk, frame| walk.expr(frame, otherwise)),
-            None => Arm { env: before.clone(), ended: None, value: Value::default() },
+            None => Arm { env: before.clone(), ended: false, value: Value::default() },
         };
         (Self::join(frame, before, vec![then, otherwise]), cond)
     }
@@ -951,7 +943,7 @@ impl<'w> Walk<'w> {
     /// are bound to `args`, and past them to `rest`. A `return` in it ends only the closure.
     fn closure(&mut self, frame: &mut Frame, c: &syn::ExprClosure, args: &[Value], rest: &Value) -> Value {
         let outer = std::mem::take(&mut frame.returned);
-        let ended = frame.ended.take();
+        let ended = std::mem::take(&mut frame.ended);
         let targets = std::mem::take(&mut frame.targets);
         let v = self.scoped(frame, |walk, frame| {
             for (i, p) in c.inputs.iter().enumerate() {

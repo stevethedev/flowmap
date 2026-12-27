@@ -668,6 +668,19 @@ mod tests {
         has(&trace_one(by_while, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {a, b}"]);
     }
 
+    // A `break` leaves the loop's own bindings behind, and the code after a loop runs when a `break` reaches it,
+    // whatever the rest of the body does.
+    #[test]
+    fn a_break_leaves_its_scopes_and_reaches_past_a_return() {
+        let scoped = "pub fn entry(c: bool, a: u32, b: u32, xs: Vec<u32>) -> u32 {\n\
+                      \x20   let x = a;\n\
+                      \x20   for _i in xs.iter() { let x = b; if c { break; } }\n\
+                      \x20   x\n}\n";
+        has(&trace_one(scoped, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c, xs} -> {a}"]);
+        let returning = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; loop { if c { x = b; break; } return a; } x }\n";
+        has(&trace_one(returning, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {a, b}"]);
+    }
+
     // A condition runs on every way through its `if`, the `else` included.
     #[test]
     fn a_condition_runs_before_either_branch() {
