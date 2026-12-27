@@ -1001,6 +1001,100 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_at_binding_and_array_pattern_type_what_they_bind() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub struct Container { pub worker: Worker }\n\
+                   pub fn entry(whole @ Container { worker }: Container) -> u32 { worker.run() }\n\
+                   pub fn array([worker]: [Worker; 1]) -> u32 { worker.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : "]);
+        has(&trace_one(src, "array"), &["exchange src/lib.rs#array -> src/lib.rs#Worker.run : "]);
+    }
+
+    // A trait's provided body run for a concrete type has that type for `Self`.
+    #[test]
+    fn a_provided_methods_self_is_its_receivers_type() {
+        let src = "pub trait T { fn same(self) -> Self { self } }\npub struct S;\n\
+                   impl S { pub fn value(&self) -> u32 { let v = 1; v } }\nimpl T for S {}\n\
+                   pub fn entry(s: S) -> u32 { s.same().value() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#S.value : "]);
+    }
+
+    #[test]
+    fn a_let_annotated_any_type_keeps_its_own() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub fn entry() -> u32 { let w: _ = Worker; w.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : "]);
+    }
+
+    // Each alternative of an or-pattern may bind a name from a different part.
+    #[test]
+    fn an_or_pattern_binds_from_every_alternative() {
+        let trace = trace_one("pub fn entry(p: (u32, u32)) -> u32 { match p { (x, 0) | (0, x) => x, _ => 0 } }\n", "entry");
+        assert_eq!(trace.matches("\npart ").count(), 2, "{trace}");
+    }
+
+    // Once the path ends in a loop's iterable, a return's or a break's operand, nothing after runs.
+    #[test]
+    fn nothing_after_an_ending_jump_operand_runs() {
+        let src = "pub fn die() -> ! { loop {} }\npub fn after(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn iter(a: u32, b: u32) -> u32 { for _ in (return a) {} after(b) }\n\
+                   pub fn brk(x: u32) -> u32 { loop { break die(); }; after(x) }\n";
+        for at in ["iter", "brk"] {
+            let trace = trace_one(src, at);
+            assert!(!trace.contains("#after"), "{trace}");
+        }
+        let ret = "pub struct S { pub field: u32 }\npub fn entry(a: u32) -> S { return S { field: return a }; }\n";
+        has(&trace_one(ret, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a} -> {a}"]);
+    }
+
+    #[test]
+    fn an_enum_variant_is_a_value_of_its_enum() {
+        let src = "pub enum Kind { A, B(u32) }\nimpl Kind { pub fn code(&self) -> u32 { let c = 1; c } }\n\
+                   pub fn entry() -> Kind { Kind::A }\npub fn wrap(x: u32) -> u32 { Kind::B(x).code() }\n";
+        let unit = trace_one(src, "entry");
+        assert!(!unit.contains("-> ∅"), "{unit}");
+        has(&trace_one(src, "wrap"), &["exchange src/lib.rs#wrap -> src/lib.rs#Kind.code : "]);
+    }
+
+    // A callee that is not a path runs before the arguments.
+    #[test]
+    fn a_callee_runs_before_its_arguments() {
+        let src = "pub fn helper(x: u32) -> u32 { x }\n\
+                   pub fn entry(a: u32, b: u32) -> u32 { let mut x = a; let out = ({ x = b; helper })(x); out }\n";
+        has(&trace_one(src, "entry"), &["creates {out} from {b}"]);
+    }
+
+    // A call through a local of a callable type is dynamic: what it hands back is made by no box.
+    #[test]
+    fn a_call_through_a_callable_parameter_is_dynamic() {
+        let src = "pub fn generic<F: Fn(u32) -> u32>(f: F, x: u32) -> u32 { let out = f(x); out }\n\
+                   pub fn object(f: &dyn Fn(u32) -> u32, x: u32) -> u32 { let out = f(x); out }\n";
+        for at in ["generic", "object"] {
+            let trace = trace_one(src, at);
+            has(&trace, &["dynamic-dispatch", "unbalanced {out}"]);
+        }
+    }
+
+    #[test]
+    fn a_struct_named_like_a_trait_elsewhere_is_not_dynamic() {
+        let src = "pub mod a { pub trait Item { fn run(&self) -> u32; } }\n\
+                   pub mod b { pub struct Item; impl Item { pub fn run(&self) -> u32 { let r = 1; r } } }\n\
+                   pub fn entry(x: b::Item) -> u32 { x.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#b::Item.run : "]);
+    }
+
+    // Names are captured only from a formatting macro's format string.
+    #[test]
+    fn only_a_format_string_captures_names() {
+        for body in ["let v = vec![\"{input}\"]; v", "let v = format!(\"{}\", \"{input}\"); v"] {
+            let trace = trace_one(&format!("pub fn entry(input: u32) -> String {{ {body} }}\n"), "entry");
+            assert!(!trace.contains("from {input}"), "{body}\n{trace}");
+        }
+        let fmt = trace_one("pub fn entry(input: u32) -> String { let v = format!(\"{input}\"); v }\n", "entry");
+        has(&fmt, &["from {input}"]);
+    }
+
+    #[test]
     fn a_closure_in_parentheses_runs() {
         let src = "pub fn price(i: u32) -> u32 { let p = i + 1; p }\n\
                    pub fn entry(items: Vec<u32>) -> Vec<u32> { items.into_iter().map((|i| price(i))).collect() }\n";

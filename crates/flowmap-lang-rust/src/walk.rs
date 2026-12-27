@@ -218,8 +218,18 @@ impl<'w> Walk<'w> {
     fn pattern_types(&self, pattern: &Pat, value: Value, owner: Option<&str>, out: &mut BTreeMap<String, Value>) {
         match pattern {
             Pat::Ident(p) => {
+                if let Some((_, sub)) = &p.subpat {
+                    self.pattern_types(sub, value.clone(), owner, out);
+                }
                 out.insert(name_of(&p.ident), value);
             }
+            Pat::Slice(s) => {
+                let each = Value { ty: value.ty.as_deref().and_then(element_type), at: value.at, ..Value::default() };
+                for elem in s.elems.iter().filter(|p| !matches!(p, Pat::Rest(_))) {
+                    self.pattern_types(elem, each.clone(), owner, out);
+                }
+            }
+            Pat::Type(t) if matches!(*t.ty, syn::Type::Infer(_)) => self.pattern_types(&t.pat, value, owner, out),
             Pat::Type(t) => {
                 let at = value.at.clone();
                 let ty = Some(written(&facts::ty(&t.ty), owner));
@@ -307,6 +317,12 @@ impl<'w> Walk<'w> {
     /// the callee walked unless it is already running (Rule 1.12) or the walk is too deep.
     fn call(&mut self, frame: &mut Frame, callee: &Callee<'w>, args: Vec<Value>, span: Span) -> Value {
         let given: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+        // A trait's provided body run for a receiver of a known type has that type for `Self`.
+        let provided = callee.fact.owner.is_some() && callee.fact.owner == callee.fact.trait_name;
+        let receiver = args
+            .first()
+            .filter(|_| provided && callee.fact.params.first().is_some_and(|p| p.name == "self"))
+            .and_then(|r| Some((type_name(r.ty.as_deref()?)?, r.at.clone()?)));
         let got = if self.stack.contains(&callee.id) {
             Value::default()
         } else if self.stack.len() >= MAX_DEPTH || self.walks >= MAX_WALKS {
@@ -321,9 +337,12 @@ impl<'w> Walk<'w> {
             frame.ended = true;
             return Value::default();
         }
-        let owner = callee.fact.owner.as_deref();
+        let (owner, module) = match &receiver {
+            Some((name, at)) => (Some(name.as_str()), at),
+            None => (callee.fact.owner.as_deref(), &callee.module),
+        };
         match callee.fact.ret.as_deref() {
-            Some(t) => got.with_type(Some(written(t, owner)), &callee.module),
+            Some(t) => got.with_type(Some(written(t, owner)), module),
             None => got,
         }
     }
@@ -566,6 +585,7 @@ impl<'w> Walk<'w> {
                 }
                 self.declare(frame, &name_of(&p.ident), value);
             }
+            Pat::Type(t) if matches!(*t.ty, syn::Type::Infer(_)) => self.pattern(frame, &t.pat, value),
             Pat::Type(t) => {
                 let ty = Some(written(&facts::ty(&t.ty), frame.owner.as_deref()));
                 let value = value.with_type(ty, &frame.module);
@@ -577,10 +597,16 @@ impl<'w> Walk<'w> {
                 self.expr(frame, &g.guard);
             }
             Pat::Paren(p) => self.pattern(frame, &p.pat, value),
+            // Each alternative binds from the same names; a name holds what any of them bound.
             Pat::Or(o) => {
-                if let Some(first) = o.cases.first() {
-                    self.pattern(frame, first, value);
+                let before = frame.env.clone();
+                let mut envs = Vec::new();
+                for case in &o.cases {
+                    frame.env = before.clone();
+                    self.pattern(frame, case, value.clone());
+                    envs.push(std::mem::take(&mut frame.env));
                 }
+                frame.env = merge(envs);
             }
             Pat::Struct(s) => {
                 for field in &s.fields {
@@ -808,6 +834,9 @@ impl<'w> Walk<'w> {
         match e {
             Expr::ForLoop(f) => {
                 let collection = self.expr(frame, &f.expr);
+                if frame.ended {
+                    return Value::default();
+                }
                 let each = self.element(&collection);
                 return self.target(frame, label(&f.label), Kind::Repeat, |walk, frame| {
                     walk.scoped(frame, |walk, frame| {
@@ -838,13 +867,18 @@ impl<'w> Walk<'w> {
             Expr::Return(r) => {
                 if let Some(x) = &r.expr {
                     let v = self.expr(frame, x);
-                    frame.returned = std::mem::take(&mut frame.returned).or(v);
+                    // An operand that ended the path returned, or never returns, on its own.
+                    if !frame.ended {
+                        frame.returned = std::mem::take(&mut frame.returned).or(v);
+                    }
                 }
                 frame.ended = true;
             }
             Expr::Break(b) => {
                 let v = b.expr.as_ref().map(|x| self.expr(frame, x));
-                Self::jump(frame, b.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), Leave::Break(v));
+                if !frame.ended {
+                    Self::jump(frame, b.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), Leave::Break(v));
+                }
             }
             Expr::Continue(c) => Self::jump(frame, c.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), Leave::Continue),
             Expr::Tuple(t) => return self.made_from_all(frame, t.elems.iter(), t.span()),
@@ -1050,7 +1084,41 @@ impl<'w> Walk<'w> {
         if p.qself.is_none() && self.index.is_type(&frame.module, frame.owner.as_deref(), &segments) {
             return self.construct(frame, BTreeSet::new(), &segments, p.span());
         }
+        if p.qself.is_none()
+            && let Some(e) = self.variant_of(frame, &segments)
+        {
+            return self.construct(frame, BTreeSet::new(), e, p.span());
+        }
         Value::default()
+    }
+
+    /// The enum a path names a variant of (`Kind::A`, `Self::A`): the path without its last segment.
+    fn variant_of<'s>(&self, frame: &Frame, segments: &'s [String]) -> Option<&'s [String]> {
+        let (_, prefix) = segments.split_last()?;
+        if prefix.is_empty() {
+            return None;
+        }
+        let decl = self.index.declared(&frame.module, frame.owner.as_deref(), prefix)?;
+        let (t, _) = self.index.type_fact(Some(&decl), &decl.name, frame.module.krate)?;
+        (t.kind == TypeKind::Enum).then_some(prefix)
+    }
+
+    /// Whether a value of type `ty` may be of any type: a trait object, an `impl Trait`, a type parameter, or a
+    /// trait. `decl` is where the type is declared, when it resolves; else a trait is found by its name.
+    fn any_type(&self, frame: &Frame, ty: &str, decl: Option<&Decl>) -> bool {
+        let t = strip(ty);
+        if t.starts_with("dyn ") || t.starts_with("impl ") {
+            return true;
+        }
+        let Some(name) = type_name(t) else { return false };
+        if frame.generics.contains(&name) {
+            return true;
+        }
+        // A path the workspace does not declare is an outside type, not a workspace trait of its last name.
+        decl.map_or_else(
+            || type_path(t).is_none_or(|p| p.len() == 1) && self.index.is_trait(&name, frame.module.krate),
+            |d| self.index.type_fact(Some(d), &d.name, frame.module.krate).is_some_and(|(f, _)| f.kind == TypeKind::Trait),
+        )
     }
 
     /// A value of the workspace type `segments` names, made by the box from `data`.
@@ -1098,6 +1166,11 @@ impl<'w> Walk<'w> {
     }
 
     fn call_expr(&mut self, frame: &mut Frame, c: &syn::ExprCall) -> Value {
+        // A callee that is not a path or a closure runs first.
+        let callee = (!matches!(&*c.func, Expr::Path(_)) && closure_of(&c.func).is_none()).then(|| self.expr(frame, &c.func));
+        if frame.ended {
+            return Value::default();
+        }
         let args: Vec<Value> = c.args.iter().map(|a| self.arg(frame, a)).collect();
         if frame.ended {
             return Value::default();
@@ -1108,12 +1181,24 @@ impl<'w> Walk<'w> {
         }
         let closures: Vec<&syn::ExprClosure> = closures(c.args.iter());
         let Expr::Path(p) = &*c.func else {
-            let f = self.expr(frame, &c.func);
-            return self.outside(frame, Some(&f), args, &closures, "call", c.span());
+            return self.outside(frame, callee.as_ref(), args, &closures, "call", c.span());
         };
         let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
         let last = segments.last().cloned().unwrap_or_default();
-        let local = p.path.get_ident().is_some_and(|i| frame.env.contains_key(&name_of(i)));
+        let local = p.path.get_ident().and_then(|i| frame.env.get(&name_of(i))).cloned();
+        // A local of a callable type (a type parameter, `dyn Fn`, `impl Fn`) may be any function: which one runs is
+        // not known, and what it hands back is made by no box (Rule 9.3).
+        if let Some(f) = &local
+            && f.ty.as_deref().is_some_and(|t| self.any_type(frame, t, None))
+        {
+            let what = self.text(frame, c.func.span()).unwrap_or_default();
+            self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}()")));
+            for closure in &closures {
+                self.closure(frame, closure, &[], &Value::default());
+            }
+            return Value::of(self.opaque(frame, c.span(), Some(format!("{last}()"))));
+        }
+        let local = local.is_some();
         if !local && p.qself.is_none() {
             if let Some(callee) = self.index.function(&frame.module, frame.owner.as_deref(), &segments) {
                 return self.call(frame, &callee, args, c.span());
@@ -1122,6 +1207,10 @@ impl<'w> Walk<'w> {
             if self.index.is_type(&frame.module, frame.owner.as_deref(), &segments) {
                 let data = args.iter().flat_map(|a| a.data.iter().copied()).collect();
                 return self.construct(frame, data, &segments, c.span());
+            }
+            if let Some(e) = self.variant_of(frame, &segments) {
+                let data = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+                return self.construct(frame, data, e, c.span());
             }
             let holder = matches!(segments.as_slice(), [ty, new] if HOLDERS.contains(&ty.as_str()) && new == "new");
             if WRAPPERS.contains(&last.as_str()) || holder {
@@ -1144,12 +1233,7 @@ impl<'w> Walk<'w> {
         let (ty, decl) = self.type_key(&receiver);
         // A trait object, an `impl Trait` or a type parameter may be any type with the method: which one runs is
         // not known, a default body included. Such a call is never entered.
-        let any_type = receiver.ty.as_deref().is_some_and(|t| {
-            let t = strip(t);
-            t.starts_with("dyn ")
-                || t.starts_with("impl ")
-                || ty.as_ref().is_some_and(|n| frame.generics.contains(n) || self.index.is_trait(n, near))
-        });
+        let any_type = receiver.ty.as_deref().is_some_and(|t| self.any_type(frame, t, decl.as_ref()));
         if any_type {
             if self.index.has_method(&name) {
                 let what = self.text(frame, m.receiver.span()).unwrap_or_default();
@@ -1235,8 +1319,17 @@ impl<'w> Walk<'w> {
             });
         let Ok(exprs) = exprs else { return Value::default() };
         let mut data = BTreeSet::new();
-        for e in &exprs {
-            if let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = e {
+        // Only a formatting macro's format string captures names: `write!`'s second argument, else the first.
+        let format_at = match name.as_str() {
+            "write" | "writeln" => Some(1),
+            "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic" | "unreachable" | "todo" | "unimplemented"
+            | "trace" | "debug" | "info" | "warn" | "error" => Some(0),
+            _ => None,
+        };
+        for (i, e) in exprs.iter().enumerate() {
+            if Some(i) == format_at
+                && let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = e
+            {
                 for captured in captures(&s.value()) {
                     data.extend(frame.env.get(&captured).map(|v| v.data.clone()).unwrap_or_default());
                 }
