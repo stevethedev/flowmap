@@ -68,6 +68,10 @@ pub(crate) struct Workspace {
 /// The diagnostics list at most this many unresolved modules.
 const MAX_UNRESOLVED: usize = 50;
 
+/// A crate root's module tree holds one file at most this many times (two `#[path]` modules may share a file);
+/// past it the tree is cut, so a chain of such files cannot grow it exponentially.
+const MAX_INSTANCES: usize = 4;
+
 impl Workspace {
     /// Reads `files`: every `.rs` file's facts, every manifest's crate, and each crate's module tree.
     pub(crate) fn read(files: &Files) -> Self {
@@ -105,14 +109,18 @@ impl Workspace {
 
     /// From each crate root, every module its `mod` declarations reach, breadth first: each module path once,
     /// so two modules in one file (by `#[path]`) are both kept. A module whose file is already among its
-    /// ancestors' is a cycle and ends there. Each file's declarations count once in the diagnostics, however
+    /// ancestors' is a cycle and ends there, and a file a root's tree already holds `MAX_INSTANCES` times is cut
+    /// there (said in the diagnostics). Each file's declarations count once in the diagnostics, however
     /// many modules it is.
     fn walk_modules(&mut self, texts: &BTreeMap<&str, &str>) {
         let mut counted = BTreeSet::new();
+        // How many times each crate root's tree holds each file.
+        let mut held: BTreeMap<(usize, usize, String), usize> = BTreeMap::new();
         // Each module with the files of the modules above it.
         let mut queue: VecDeque<(Module, Vec<String>)> = VecDeque::new();
         for (k, c) in self.crates.iter().enumerate() {
             for (r, root) in c.roots.iter().enumerate() {
+                held.insert((k, r, root.file.clone()), 1);
                 queue.push_back((Module { krate: k, root: r, path: Vec::new(), file: root.file.clone(), test: false }, Vec::new()));
             }
         }
@@ -135,6 +143,12 @@ impl Workspace {
                 if file == m.file || above.contains(&file) {
                     continue;
                 }
+                let times = held.entry((m.krate, m.root, file.clone())).or_default();
+                if *times >= MAX_INSTANCES {
+                    self.unresolve(&m.file, &format!("mod {}: module tree cut, {file} reached more than {MAX_INSTANCES} times", d.name));
+                    continue;
+                }
+                *times += 1;
                 let mut path = m.path.clone();
                 path.extend(d.scope.iter().cloned());
                 path.push(d.name.clone());
@@ -492,6 +506,16 @@ mod tests {
         let paths: Vec<String> = w.modules.iter().map(|m| m.path.join("::")).collect();
         assert_eq!(paths, ["", "a", "b", "type", "a::child", "b::child"]);
         assert_eq!((w.mod_decls, w.mod_resolved), (4, 4));
+    }
+
+    #[test]
+    fn a_file_reached_many_ways_is_cut_and_said_so() {
+        let next = |n: usize| format!("#[path = \"f{n}.rs\"]\nmod a;\n#[path = \"f{n}.rs\"]\nmod b;\n");
+        let mut files = vec![("Cargo.toml".to_owned(), "[package]\nname = \"k\"\n".to_owned()), ("src/lib.rs".to_owned(), next(1))];
+        files.extend((1..=17).map(|n| (format!("src/f{n}.rs"), next(n + 1))));
+        let w = Workspace::read(&Files::new(files));
+        assert!(w.modules.len() <= MAX_INSTANCES * 18, "{} modules", w.modules.len());
+        assert!(w.unresolved.iter().any(|u| u.specifier.contains("module tree cut")), "{:?}", w.unresolved);
     }
 
     #[test]

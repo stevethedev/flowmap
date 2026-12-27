@@ -78,7 +78,9 @@ impl Workspace {
     fn function(&self, entry: &str) -> Result<(&str, &FnFact), Lookup> {
         let (file, local) = entry.split_once('#').ok_or(Lookup::Missing)?;
         let (file, facts) = self.facts.get_key_value(file).ok_or(Lookup::Missing)?;
-        match facts.fns.iter().filter(|f| f.local_id() == local).collect::<Vec<_>>().as_slice() {
+        let (built, tests): (Vec<&FnFact>, Vec<&FnFact>) = facts.fns.iter().filter(|f| f.local_id() == local).partition(|f| !f.test);
+        // A build holds only the definitions outside tests; test-only ones answer when there are none.
+        match if built.is_empty() { tests } else { built }.as_slice() {
             [] => Err(Lookup::Missing),
             [f] => Ok((file.as_str(), f)),
             many => Err(Lookup::Ambiguous(
@@ -385,6 +387,16 @@ mod tests {
             panic!("an ambiguous entry must not pick one")
         };
         assert!(why.contains("ambiguous") && why.contains("impl A at src/lib.rs:4") && why.contains("impl B at src/lib.rs:5"), "{why}");
+    }
+
+    #[test]
+    fn a_test_only_twin_leaves_the_real_main_the_entry() {
+        let src = "#[cfg(not(test))]\nfn main() {}\n#[cfg(test)]\nfn main() {}\n";
+        let fs = files(&[("Cargo.toml", "[package]\nname = \"k\"\n"), ("src/main.rs", src)]);
+        let m = Rust.analyze_files(Path::new("."), &fs, &entry("src/main.rs#main"), &settings()).unwrap();
+        assert_eq!(m.code_of("src/main.rs#main").as_deref(), Some("src/main.rs:2"));
+        let s = suggestions(&read(&fs));
+        assert_eq!(s.iter().map(|s| s.entry.entry.as_str()).collect::<Vec<_>>(), ["src/main.rs#main"]);
     }
 
     #[test]
