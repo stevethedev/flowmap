@@ -61,7 +61,8 @@ pub(crate) enum TypeKind {
     Trait,
 }
 
-/// A struct, enum or trait, with a struct's fields (`0`, `1` … for a tuple struct).
+/// A struct, enum or trait, with a struct's fields (`0`, `1` … for a tuple struct) and a trait's methods, those
+/// it only declares included.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TypeFact {
     pub(crate) scope: Vec<String>,
@@ -69,6 +70,7 @@ pub(crate) struct TypeFact {
     pub(crate) kind: TypeKind,
     pub(crate) line: u32,
     pub(crate) fields: Vec<(String, String)>,
+    pub(crate) methods: Vec<String>,
 }
 
 /// A `static`, including one `thread_local!` declares: a store (Rule 3).
@@ -209,6 +211,7 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
                     kind: TypeKind::Struct,
                     line: line_of(s.ident.span()),
                     fields,
+                    methods: Vec::new(),
                 });
             }
             Item::Enum(e) => {
@@ -218,6 +221,7 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
                     kind: TypeKind::Enum,
                     line: line_of(e.ident.span()),
                     fields: Vec::new(),
+                    methods: Vec::new(),
                 });
             }
             Item::Static(s) => out.statics.push(StaticFact {
@@ -282,6 +286,7 @@ fn trait_fns(t: &syn::ItemTrait, scope: &[String], test: bool, out: &mut Facts) 
         kind: TypeKind::Trait,
         line: line_of(t.ident.span()),
         fields: Vec::new(),
+        methods: t.items.iter().filter_map(|m| if let syn::TraitItem::Fn(m) = m { Some(name_of(&m.sig.ident)) } else { None }).collect(),
     });
     for member in &t.items {
         if let syn::TraitItem::Fn(m) = member

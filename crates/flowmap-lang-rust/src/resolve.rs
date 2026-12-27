@@ -283,6 +283,14 @@ impl<'w> Index<'w> {
         nearest(found, near)
     }
 
+    /// Whether some type or trait of the workspace has a method `name`: a call by that name on a value of
+    /// unknown type may be one of them. A name none has is the standard library's or a dependency's.
+    pub(crate) fn has_method(&self, name: &str) -> bool {
+        self.ws.facts.values().any(|f| {
+            f.fns.iter().any(|m| m.owner.is_some() && m.name == name) || f.types.iter().any(|t| t.methods.iter().any(|m| m == name))
+        })
+    }
+
     /// Whether `name` is a trait of the workspace.
     pub(crate) fn is_trait(&self, name: &str, near: usize) -> bool {
         self.type_fact(None, name, near).is_some_and(|(t, _)| t.kind == TypeKind::Trait)

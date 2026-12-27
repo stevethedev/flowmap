@@ -111,11 +111,22 @@ enum Jump {
     Loop(Option<String>),
 }
 
-/// A loop or labelled block that `break` may hand a value to.
+/// What a `break` may leave: a labelled block, a `loop`, or a loop that may end at its condition
+/// (`while`, `for`), which may also not run at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Block,
+    Loop,
+    Repeat,
+}
+
+/// A loop or labelled block that `break` may hand a value to, and what the names held at each `break` or
+/// `continue` that leaves or restarts it.
 struct Target {
     label: Option<String>,
-    is_loop: bool,
+    kind: Kind,
     value: Value,
+    envs: Vec<Env>,
 }
 
 /// One way through a branch: what the names held at its end, whether it ended, and its value.
@@ -359,12 +370,7 @@ impl<'w> Walk<'w> {
     fn scoped<T>(&mut self, frame: &mut Frame, walk: impl FnOnce(&mut Self, &mut Frame) -> T) -> T {
         frame.scopes.push(BTreeMap::new());
         let out = walk(self, frame);
-        for (name, before) in frame.scopes.pop().unwrap_or_default() {
-            match before {
-                Some(v) => frame.env.insert(name, v),
-                None => frame.env.remove(&name),
-            };
-        }
+        unshadow(&mut frame.env, frame.scopes.pop().unwrap_or_default());
         out
     }
 
@@ -386,39 +392,49 @@ impl<'w> Walk<'w> {
             frame.ended = jumps.reduce(|kept, j| if matches!(kept, Jump::Loop(_)) { kept } else { j });
             return Value::default();
         }
-        let mut env = Env::new();
-        let mut value = Value::default();
-        for arm in open {
-            for (name, v) in arm.env {
-                let merged = match env.remove(&name) {
-                    Some(mine) => mine.or(v),
-                    None => v,
-                };
-                env.insert(name, merged);
-            }
-            value = value.or(arm.value);
-        }
-        frame.env = env;
-        value
+        let (envs, values): (Vec<Env>, Vec<Value>) = open.into_iter().map(|a| (a.env, a.value)).unzip();
+        frame.env = merge(envs);
+        values.into_iter().fold(Value::default(), Value::or)
     }
 
-    /// Runs `walk` as the body of a loop or labelled block, which a `break` hands its value to.
-    fn target(
-        &mut self,
-        frame: &mut Frame,
-        label: Option<String>,
-        is_loop: bool,
-        walk: impl FnOnce(&mut Self, &mut Frame) -> Value,
-    ) -> Value {
-        frame.targets.push(Target { label, is_loop, value: Value::default() });
+    /// Runs `walk` as the body of a loop or labelled block, which a `break` hands its value to. After it, each
+    /// name holds what it held wherever the walk may leave it: a `break`, a `continue` or the body's end
+    /// (except a `loop`'s, which runs again), and before it when a `while` or `for` may not run.
+    fn target(&mut self, frame: &mut Frame, label: Option<String>, kind: Kind, walk: impl FnOnce(&mut Self, &mut Frame) -> Value) -> Value {
+        let before = (kind == Kind::Repeat).then(|| frame.env.clone());
+        frame.targets.push(Target { label, kind, value: Value::default(), envs: Vec::new() });
         let tail = walk(self, frame);
         let Some(target) = frame.targets.pop() else { return tail };
+        let open = frame.ended.is_none();
         if let Some(Jump::Loop(to)) = &frame.ended
-            && (if to.is_some() { *to == target.label } else { is_loop })
+            && (if to.is_some() { *to == target.label } else { kind != Kind::Block })
         {
             frame.ended = None;
         }
+        if frame.ended.is_none() {
+            let mut envs = target.envs;
+            if open && kind != Kind::Loop {
+                envs.push(frame.env.clone());
+            }
+            envs.extend(before);
+            if !envs.is_empty() {
+                frame.env = merge(envs);
+            }
+        }
         tail.or(target.value)
+    }
+
+    /// A `break` or `continue` to the loop or block `to` names (the innermost loop when none): what the names
+    /// hold now is what they may hold after it, and a `break`'s value is its value.
+    fn jump(frame: &mut Frame, to: Option<String>, value: Option<Value>) {
+        let target = frame.targets.iter_mut().rev().find(|t| if to.is_some() { t.label == to } else { t.kind != Kind::Block });
+        if let Some(t) = target {
+            t.envs.push(frame.env.clone());
+            if let Some(v) = value {
+                t.value = std::mem::take(&mut t.value).or(v);
+            }
+        }
+        frame.ended = Some(Jump::Loop(to));
     }
 
     fn local(&mut self, frame: &Frame, d: D, local: &str, names: bool) {
@@ -611,7 +627,7 @@ impl<'w> Walk<'w> {
                 Value::default()
             }
             Expr::Block(b) => match &b.label {
-                Some(l) => self.target(frame, Some(name_of(&l.name.ident)), false, |walk, frame| walk.block(frame, &b.block)),
+                Some(l) => self.target(frame, Some(name_of(&l.name.ident)), Kind::Block, |walk, frame| walk.block(frame, &b.block)),
                 None => self.block(frame, &b.block),
             },
             Expr::Unsafe(u) => self.block(frame, &u.block),
@@ -636,7 +652,7 @@ impl<'w> Walk<'w> {
             Expr::ForLoop(f) => {
                 let collection = self.expr(frame, &f.expr);
                 let each = self.element(&collection);
-                return self.target(frame, label(&f.label), true, |walk, frame| {
+                return self.target(frame, label(&f.label), Kind::Repeat, |walk, frame| {
                     walk.scoped(frame, |walk, frame| {
                         walk.pattern(frame, &f.pat, each);
                         walk.block(frame, &f.body);
@@ -645,7 +661,7 @@ impl<'w> Walk<'w> {
                 });
             }
             Expr::While(w) => {
-                return self.target(frame, label(&w.label), true, |walk, frame| {
+                return self.target(frame, label(&w.label), Kind::Repeat, |walk, frame| {
                     walk.scoped(frame, |walk, frame| {
                         walk.expr(frame, &w.cond);
                         walk.block(frame, &w.body);
@@ -654,7 +670,7 @@ impl<'w> Walk<'w> {
                 });
             }
             Expr::Loop(l) => {
-                return self.target(frame, label(&l.label), true, |walk, frame| {
+                return self.target(frame, label(&l.label), Kind::Loop, |walk, frame| {
                     walk.block(frame, &l.body);
                     Value::default()
                 });
@@ -666,17 +682,11 @@ impl<'w> Walk<'w> {
                 }
                 frame.ended = Some(Jump::Return);
             }
-            // A `break` hands its value to its loop or labelled block.
             Expr::Break(b) => {
-                let v = b.expr.as_ref().map(|x| self.expr(frame, x)).unwrap_or_default();
-                let to = b.label.as_ref().map(|l| name_of(&l.ident));
-                let target = frame.targets.iter_mut().rev().find(|t| if to.is_some() { t.label == to } else { t.is_loop });
-                if let Some(t) = target {
-                    t.value = std::mem::take(&mut t.value).or(v);
-                }
-                frame.ended = Some(Jump::Loop(to));
+                let v = b.expr.as_ref().map(|x| self.expr(frame, x));
+                Self::jump(frame, b.label.as_ref().map(|l| name_of(&l.ident)), v);
             }
-            Expr::Continue(c) => frame.ended = Some(Jump::Loop(c.label.as_ref().map(|l| name_of(&l.ident)))),
+            Expr::Continue(c) => Self::jump(frame, c.label.as_ref().map(|l| name_of(&l.ident)), None),
             Expr::Tuple(t) => return self.made_from_all(frame, t.elems.iter(), t.span()),
             Expr::Array(a) => return self.made_from_all(frame, a.elems.iter(), a.span()),
             Expr::Repeat(r) => {
@@ -706,12 +716,15 @@ impl<'w> Walk<'w> {
     /// An `if`: each way through starts from what the names held before it, and without an `else` the way that
     /// skips it is one of them. Its value, and the data its condition is made from.
     fn if_expr(&mut self, frame: &mut Frame, i: &syn::ExprIf) -> (Value, BTreeSet<D>) {
+        // The condition runs on every way through; what an `if let` binds holds only in the `then` branch.
+        frame.scopes.push(BTreeMap::new());
+        let cond = self.expr(frame, &i.cond).data;
+        let bound = frame.scopes.pop().unwrap_or_default();
+        let with_bound = frame.env.clone();
+        unshadow(&mut frame.env, bound.clone());
         let before = frame.env.clone();
-        let mut cond = BTreeSet::new();
-        let then = self.arm(frame, &before, |walk, frame| {
-            cond = walk.expr(frame, &i.cond).data;
-            walk.block(frame, &i.then_branch)
-        });
+        let mut then = self.arm(frame, &with_bound, |walk, frame| walk.block(frame, &i.then_branch));
+        unshadow(&mut then.env, bound);
         let otherwise = match &i.else_branch {
             Some((_, otherwise)) => self.arm(frame, &before, |walk, frame| walk.expr(frame, otherwise)),
             None => Arm { env: before.clone(), ended: None, value: Value::default() },
@@ -889,7 +902,7 @@ impl<'w> Walk<'w> {
         let decl = self.decl_of(&receiver);
         let ty = decl.as_ref().map(|d| d.name.clone()).or_else(|| receiver.ty.as_deref().and_then(type_name));
         // A trait object, an `impl Trait` or a type parameter may be any type with the method: which one runs is
-        // not known, a default body included.
+        // not known, a default body included. Such a call is never entered.
         let any_type = receiver.ty.as_deref().is_some_and(|t| {
             let t = strip(t);
             t.starts_with("dyn ")
@@ -897,8 +910,10 @@ impl<'w> Walk<'w> {
                 || ty.as_ref().is_some_and(|n| frame.generics.contains(n) || self.index.is_trait(n, near))
         });
         if any_type {
-            let what = self.text(frame, m.receiver.span()).unwrap_or_default();
-            self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
+            if self.index.has_method(&name) {
+                let what = self.text(frame, m.receiver.span()).unwrap_or_default();
+                self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
+            }
         } else if let Some(t) = &ty
             && let Some(callee) = self.index.method(t, decl.as_ref(), near, &name)
         {
@@ -1003,6 +1018,31 @@ fn find<'f>(items: &'f [Item], scope: &[String], fact: &FnFact) -> Option<(&'f S
         }
         _ => None,
     })
+}
+
+/// Puts back what each name held before a scope that `shadowed` records.
+fn unshadow(env: &mut Env, shadowed: BTreeMap<String, Option<Value>>) {
+    for (name, before) in shadowed {
+        match before {
+            Some(v) => env.insert(name, v),
+            None => env.remove(&name),
+        };
+    }
+}
+
+/// Each name holds what it holds in any of `envs`.
+fn merge(envs: impl IntoIterator<Item = Env>) -> Env {
+    let mut out = Env::new();
+    for env in envs {
+        for (name, v) in env {
+            let merged = match out.remove(&name) {
+                Some(mine) => mine.or(v),
+                None => v,
+            };
+            out.insert(name, merged);
+        }
+    }
+    out
 }
 
 /// The closure `e` is, through parentheses.

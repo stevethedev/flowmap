@@ -651,6 +651,30 @@ mod tests {
         has(&trace_one(by_match, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c, flag} -> {b, c}"]);
     }
 
+    // A method no workspace type or trait has is the standard library's, whatever the receiver: no gap.
+    #[test]
+    fn a_method_nothing_in_the_workspace_has_is_no_gap() {
+        let src = "pub fn entry<T: Clone>(t: T) -> T { t.clone() }\n";
+        let trace = trace_one(src, "entry");
+        assert!(!trace.contains("gap "), "{trace}");
+    }
+
+    // What a name holds when a `break` leaves the loop is what it holds after the loop; a `while` may not run.
+    #[test]
+    fn what_a_break_leaves_reaches_the_loops_end() {
+        let by_loop = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; loop { if c { x = b; break; } } x }\n";
+        has(&trace_one(by_loop, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {b}"]);
+        let by_while = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; while c { x = b; break; } x }\n";
+        has(&trace_one(by_while, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {a, b}"]);
+    }
+
+    // A condition runs on every way through its `if`, the `else` included.
+    #[test]
+    fn a_condition_runs_before_either_branch() {
+        let src = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; if { x = b; c } { 1 } else { 2 }; x }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {b}"]);
+    }
+
     // Rule 1.12: a closure called where it is written runs in the box that holds it.
     #[test]
     fn a_closure_called_where_it_is_written_runs() {
