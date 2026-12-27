@@ -681,6 +681,16 @@ mod tests {
         has(&trace_one(returning, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {a, b}"]);
     }
 
+    // A `continue` runs a `loop` again: it never reaches the code after the loop.
+    #[test]
+    fn a_continue_does_not_leave_a_loop() {
+        let src = "pub fn after(x: u32) -> u32 { x }\n\
+                   #[allow(unreachable_code)]\n\
+                   pub fn entry(c: bool, x: u32) -> u32 { loop { if c { continue; } return x; } after(x) }\n";
+        let trace = trace_one(src, "entry");
+        assert!(!trace.contains("#after"), "{trace}");
+    }
+
     // A condition runs on every way through its `if`, the `else` included.
     #[test]
     fn a_condition_runs_before_either_branch() {

@@ -112,6 +112,12 @@ enum Kind {
     Repeat,
 }
 
+/// How a jump leaves the body it is in: a `break`, with its value if it has one, or a `continue`.
+enum Leave {
+    Break(Option<Value>),
+    Continue,
+}
+
 /// A loop or labelled block that `break` may hand a value to, and what the names held at each `break` or
 /// `continue` that leaves or restarts it.
 struct Target {
@@ -412,8 +418,9 @@ impl<'w> Walk<'w> {
     }
 
     /// A `break` or `continue` to the loop or block `to` names (the innermost loop when none): what the names
-    /// hold now is what they may hold after it, and a `break`'s value is its value.
-    fn jump(frame: &mut Frame, to: Option<&str>, value: Option<Value>) {
+    /// hold now is what they may hold after it, and a `break`'s value is its value. A `continue` runs a `loop`
+    /// again, so it does not reach what follows one; a `while` or `for` may end at its condition after it.
+    fn jump(frame: &mut Frame, to: Option<&str>, leave: Leave) {
         let target = frame.targets.iter_mut().rev().find(|t| if to.is_some() { t.label.as_deref() == to } else { t.kind != Kind::Block });
         if let Some(t) = target {
             // The scopes opened inside the target end here: what they bound is gone after it.
@@ -421,9 +428,15 @@ impl<'w> Walk<'w> {
             for scope in frame.scopes.get(t.depth..).unwrap_or_default().iter().rev() {
                 unshadow(&mut env, scope.clone());
             }
-            t.envs.push(env);
-            if let Some(v) = value {
-                t.value = std::mem::take(&mut t.value).or(v);
+            match leave {
+                Leave::Break(value) => {
+                    t.envs.push(env);
+                    if let Some(v) = value {
+                        t.value = std::mem::take(&mut t.value).or(v);
+                    }
+                }
+                Leave::Continue if t.kind == Kind::Repeat => t.envs.push(env),
+                Leave::Continue => {}
             }
         }
         frame.ended = true;
@@ -676,9 +689,9 @@ impl<'w> Walk<'w> {
             }
             Expr::Break(b) => {
                 let v = b.expr.as_ref().map(|x| self.expr(frame, x));
-                Self::jump(frame, b.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), v);
+                Self::jump(frame, b.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), Leave::Break(v));
             }
-            Expr::Continue(c) => Self::jump(frame, c.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), None),
+            Expr::Continue(c) => Self::jump(frame, c.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), Leave::Continue),
             Expr::Tuple(t) => return self.made_from_all(frame, t.elems.iter(), t.span()),
             Expr::Array(a) => return self.made_from_all(frame, a.elems.iter(), a.span()),
             Expr::Repeat(r) => {
