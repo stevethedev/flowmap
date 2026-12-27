@@ -116,6 +116,8 @@ impl Workspace {
         let mut counted = BTreeSet::new();
         // How many times each crate root's tree holds each file.
         let mut held: BTreeMap<(usize, usize, String), usize> = BTreeMap::new();
+        // The declarations whose module was cut, each said once.
+        let mut cut: BTreeSet<(String, String)> = BTreeSet::new();
         // Each module with the files of the modules above it.
         let mut queue: VecDeque<(Module, Vec<String>)> = VecDeque::new();
         for (k, c) in self.crates.iter().enumerate() {
@@ -145,7 +147,12 @@ impl Workspace {
                 }
                 let times = held.entry((m.krate, m.root, file.clone())).or_default();
                 if *times >= MAX_INSTANCES {
-                    self.unresolve(&m.file, &format!("mod {}: module tree cut, {file} reached more than {MAX_INSTANCES} times", d.name));
+                    if cut.insert((m.file.clone(), d.name.clone())) {
+                        self.unresolve(
+                            &m.file,
+                            &format!("mod {}: module tree cut, {file} reached more than {MAX_INSTANCES} times", d.name),
+                        );
+                    }
                     continue;
                 }
                 *times += 1;
@@ -515,7 +522,10 @@ mod tests {
         files.extend((1..=17).map(|n| (format!("src/f{n}.rs"), next(n + 1))));
         let w = Workspace::read(&Files::new(files));
         assert!(w.modules.len() <= MAX_INSTANCES * 18, "{} modules", w.modules.len());
-        assert!(w.unresolved.iter().any(|u| u.specifier.contains("module tree cut")), "{:?}", w.unresolved);
+        let cuts: Vec<&str> =
+            w.unresolved.iter().filter(|u| u.specifier.contains("module tree cut")).map(|u| u.specifier.as_str()).collect();
+        let once: BTreeSet<&str> = cuts.iter().copied().collect();
+        assert!(!cuts.is_empty() && once.len() == cuts.len(), "each cut file is said once: {cuts:?}");
     }
 
     #[test]
