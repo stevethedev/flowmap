@@ -884,8 +884,9 @@ mod tests {
         let src = "pub fn combine(a: u32, b: u32) -> u32 { let c = a + b; c }\n\
                    pub fn call(a: u32, b: u32) -> u32 { combine({ return a; }, { return b; }) }\n\
                    pub fn cond(a: u32, b: u32) -> u32 { if (return a) { b } else { b } }\n\
-                   pub fn scrutinee(a: u32, b: u32) -> u32 { match (return a) { _ => b } }\n";
-        for at in ["call", "cond", "scrutinee"] {
+                   pub fn scrutinee(a: u32, b: u32) -> u32 { match (return a) { _ => b } }\n\
+                   pub fn diverge(a: u32, b: u32) -> u32 { let Some(x) = (return a) else { return b }; combine(x, b) }\n";
+        for at in ["call", "cond", "scrutinee", "diverge"] {
             let trace = trace_one(src, at);
             has(&trace, &[&format!("exchange actor:Host -> src/lib.rs#{at} : {{a, b}} -> {{a}}")]);
             assert!(!trace.contains("#combine"), "{trace}");

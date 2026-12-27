@@ -13,7 +13,7 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{BinOp, Block, Expr, FnArg, ImplItem, Item, Member, Pat, Signature, Stmt, Token, TraitItem, UnOp};
 
-use crate::facts::{self, FnFact, line_of, name_of};
+use crate::facts::{self, FnFact, TypeKind, line_of, name_of};
 use crate::resolve::{Callee, Decl, Index, ModKey};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
@@ -623,10 +623,11 @@ impl<'w> Walk<'w> {
         (name, decl)
     }
 
-    /// How many fields `value`'s type has, when it is a workspace struct.
+    /// How many fields `value`'s type has, when it is a workspace struct (an enum's variants have their own).
     fn arity(&self, near: usize, value: &Value) -> Option<usize> {
         let (name, decl) = self.type_key(value);
-        Some(self.index.type_fact(decl.as_ref(), &name?, near)?.0.fields.len())
+        let (t, _) = self.index.type_fact(decl.as_ref(), &name?, near)?;
+        (t.kind == TypeKind::Struct).then_some(t.fields.len())
     }
 
     /// The written type of the field `key` of `base`'s type, and the module it is written in.
@@ -682,6 +683,9 @@ impl<'w> Walk<'w> {
             Expr::Match(m) => self.match_expr(frame, m),
             e => (self.expr(frame, e), BTreeSet::new()),
         };
+        if frame.ended {
+            return;
+        }
         if let Some((_, otherwise)) = &init.diverge {
             let before = frame.env.clone();
             self.arm(frame, &before, |walk, frame| walk.expr(frame, otherwise));
@@ -925,6 +929,9 @@ impl<'w> Walk<'w> {
         } else {
             self.expr(frame, &b.right)
         };
+        if frame.ended {
+            return Value::default();
+        }
         self.made_from(frame, left.data.into_iter().chain(right.data).collect(), b.span())
     }
 
@@ -940,6 +947,9 @@ impl<'w> Walk<'w> {
             _ => None,
         };
         let Some(name) = base else { return };
+        if frame.ended {
+            return;
+        }
         let held = frame.env.get(&name).map(|v| v.data.clone()).unwrap_or_default();
         let own = !held.is_empty()
             && held
@@ -1018,6 +1028,9 @@ impl<'w> Walk<'w> {
 
     /// An argument: a struct literal handed to a call is what it holds (Rule 2.5).
     fn arg(&mut self, frame: &mut Frame, e: &Expr) -> Value {
+        if frame.ended {
+            return Value::default();
+        }
         match e {
             Expr::Struct(s) => self.struct_lit(frame, s, true),
             _ if closure_of(e).is_some() => Value::default(),
@@ -1353,7 +1366,8 @@ fn held_of(path: &syn::Path) -> Option<fn(&str) -> Option<String>> {
 }
 
 /// The position each element of a tuple pattern takes apart: those after a `..` count from the end when the
-/// number of fields is known, and still bind a part of the value when it is not.
+/// number of fields is known. When it is not, they are keyed by where they are written, so the name still holds
+/// a part of the value, though not one a field of known type.
 fn positions(elems: &Punctuated<Pat, Token![,]>, count: Option<usize>) -> Vec<(usize, &Pat)> {
     let rest = elems.iter().position(|p| matches!(p, Pat::Rest(_)));
     let after = rest.map_or(0, |r| elems.len() - r - 1);
