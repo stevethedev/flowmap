@@ -413,6 +413,9 @@ impl<'w> Walk<'w> {
         if !envs.is_empty() {
             frame.ended = false;
             frame.env = merge(envs);
+        } else if kind == Kind::Loop {
+            // A `loop` no `break` leaves runs for ever: nothing after it runs.
+            frame.ended = true;
         }
         tail.or(target.value)
     }

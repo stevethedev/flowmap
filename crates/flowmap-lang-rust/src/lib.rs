@@ -689,6 +689,12 @@ mod tests {
                    pub fn entry(c: bool, x: u32) -> u32 { loop { if c { continue; } return x; } after(x) }\n";
         let trace = trace_one(src, "entry");
         assert!(!trace.contains("#after"), "{trace}");
+        // Nor does a `loop` no `break` leaves.
+        let endless = "pub fn work(x: u32) -> u32 { x }\npub fn after(x: u32) -> u32 { x }\n\
+                       #[allow(unreachable_code)]\n\
+                       pub fn entry(x: u32) -> u32 { loop { work(x); } after(x) }\n";
+        let trace = trace_one(endless, "entry");
+        assert!(!trace.contains("#after"), "{trace}");
     }
 
     // A condition runs on every way through its `if`, the `else` included.
