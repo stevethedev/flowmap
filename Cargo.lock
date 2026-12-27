@@ -1018,6 +1018,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "flowmap-lang-rust"
+version = "0.3.0"
+dependencies = [
+ "flowmap-model",
+ "proc-macro2",
+ "syn 3.0.10",
+ "toml",
+]
+
+[[package]]
 name = "flowmap-lang-toy"
 version = "0.3.0"
 dependencies = [
