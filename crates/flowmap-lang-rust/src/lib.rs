@@ -159,6 +159,7 @@ struct Main<'w> {
 /// Every binary's `fn main`, run by the User: one per entry, even when two targets share a file. A binary's
 /// name is its id, with its package's in front when another package has a binary of that name.
 fn suggestions(ws: &Workspace) -> Vec<Suggestion> {
+    let mut entries = BTreeSet::new();
     let mains: Vec<Main<'_>> = ws
         .crates
         .iter()
@@ -168,12 +169,11 @@ fn suggestions(ws: &Workspace) -> Vec<Suggestion> {
             let main = ws.facts.get(&root.file)?.fns.iter().find(|f| f.local_id() == "main" && !f.test)?;
             Some(Main { package: &c.name, bin, file: &root.file, line: main.line })
         })
+        .filter(|m| entries.insert(m.file))
         .collect();
     let packages_with = |bin: &str| mains.iter().filter(|m| m.bin == bin).map(|m| m.package).collect::<BTreeSet<_>>().len();
-    let mut entries = BTreeSet::new();
     mains
         .iter()
-        .filter(|m| entries.insert(m.file))
         .map(|m| {
             let id = if packages_with(m.bin) > 1 { slug(&format!("{}-{}", m.package, m.bin)) } else { slug(m.bin) };
             let entry = Entry { entry: format!("{}#main", m.file), actor: "User".into(), event: None, site: None, language: None };
@@ -410,5 +410,20 @@ mod tests {
         let s = suggestions(&read(&fs));
         let got: Vec<(&str, &str)> = s.iter().map(|s| (s.id.as_str(), s.entry.entry.as_str())).collect();
         assert_eq!(got, [("a-tool", "a/src/t.rs#main"), ("b-tool", "b/src/bin/tool.rs#main")]);
+    }
+
+    #[test]
+    fn a_binary_dropped_for_sharing_a_file_does_not_make_ids_carry_packages() {
+        let fs = files(&[
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\n[[bin]]\nname = \"tool\"\npath = \"src/t.rs\"\n[[bin]]\nname = \"twin\"\npath = \"src/t.rs\"\n",
+            ),
+            ("a/src/t.rs", "fn main() {}"),
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("b/src/bin/twin.rs", "fn main() {}"),
+        ]);
+        let ids: Vec<String> = suggestions(&read(&fs)).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["tool", "twin"]);
     }
 }
