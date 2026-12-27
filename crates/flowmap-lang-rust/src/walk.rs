@@ -683,9 +683,12 @@ impl<'w> Walk<'w> {
             Expr::Paren(p) => self.expr(frame, &p.expr),
             Expr::Group(g) => self.expr(frame, &g.expr),
             Expr::RawAddr(r) => self.expr(frame, &r.expr),
-            // A cast is the same datum, of the type it is cast to.
+            // A cast is the same datum, of the type it is cast to; `as _` keeps its own.
             Expr::Cast(c) => {
                 let v = self.expr(frame, &c.expr);
+                if matches!(*c.ty, syn::Type::Infer(_)) {
+                    return v;
+                }
                 let ty = Some(written(&facts::ty(&c.ty), frame.owner.as_deref()));
                 v.with_type(ty, &frame.module)
             }
@@ -848,9 +851,11 @@ impl<'w> Walk<'w> {
         }
         let left = self.expr(frame, &b.left);
         let right = if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) {
-            // The right side of `&&` and `||` may not run.
+            // The right side of `&&` and `||` may not run. It runs in the scope around it, so what a let chain
+            // binds holds in the branch it guards.
             let before = frame.env.clone();
-            let runs = self.arm(frame, &before, |walk, frame| walk.expr(frame, &b.right));
+            let value = self.expr(frame, &b.right);
+            let runs = Arm { env: std::mem::take(&mut frame.env), ended: std::mem::take(&mut frame.ended), value };
             let skips = Arm { env: before.clone(), ended: false, value: Value::default() };
             Self::join(frame, before, vec![runs, skips])
         } else {

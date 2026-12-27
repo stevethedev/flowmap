@@ -828,6 +828,17 @@ mod tests {
         has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, flag} -> {a, b}"]);
     }
 
+    // What a let chain binds after `&&` holds in the `then` branch; a cast to `_` keeps the type it had.
+    #[test]
+    fn a_let_chain_binds_for_its_branch_and_a_cast_to_any_type_keeps_its_own() {
+        let chain = "pub struct Y;\nimpl Y { pub fn m(&self) -> u32 { let k = 1; k } }\n\
+                     pub fn entry(a: bool, b: Option<Y>) -> u32 { if a && let Some(y) = b { y.m() } else { 0 } }\n";
+        has(&trace_one(chain, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Y.m : {b?} -> {k}"]);
+        let cast = "pub struct Square;\nimpl Square { pub fn area(&self) -> u32 { let a = 1; a } }\n\
+                    pub fn entry(sq: Square) -> u32 { let s = sq as _; s.area() }\n";
+        has(&trace_one(cast, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Square.area : {sq} -> {a}"]);
+    }
+
     // Rule 9.3: what a dynamic call hands back is made by no box, so a box passing it on is unbalanced.
     #[test]
     fn a_dynamic_calls_result_is_made_by_nothing() {
