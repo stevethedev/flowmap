@@ -117,7 +117,7 @@ impl Workspace {
         // How many times each crate root's tree holds each file.
         let mut held: BTreeMap<(usize, usize, String), usize> = BTreeMap::new();
         // The declarations whose module was cut, each said once.
-        let mut cut: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut cut: BTreeSet<(String, String, String)> = BTreeSet::new();
         // Each module with the files of the modules above it.
         let mut queue: VecDeque<(Module, Vec<String>)> = VecDeque::new();
         for (k, c) in self.crates.iter().enumerate() {
@@ -147,7 +147,7 @@ impl Workspace {
                 }
                 let times = held.entry((m.krate, m.root, file.clone())).or_default();
                 if *times >= MAX_INSTANCES {
-                    if cut.insert((m.file.clone(), d.name.clone())) {
+                    if cut.insert((m.file.clone(), d.name.clone(), file.clone())) {
                         self.unresolve(
                             &m.file,
                             &format!("mod {}: module tree cut, {file} reached more than {MAX_INSTANCES} times", d.name),
