@@ -128,6 +128,7 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<
     let texts = files.as_slice().iter().map(|(rel, text)| (rel.as_str(), text.as_str())).collect();
     let mut walk = Walk::new(&index, texts);
     walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
+    let mut types = walk.param_types(&callee);
     let mut env = BTreeMap::new();
     let mut given = BTreeSet::new();
     // A pattern gives each name it binds; `_` gives nothing.
@@ -143,7 +144,9 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<
                 locals: vec![(entry.entry.clone(), name.clone())],
                 ..Datum::default()
             });
-            env.insert(name.clone(), Value::typed(d, one.then(|| p.ty.clone()), &callee.module));
+            let mut value = types.remove(name).unwrap_or_default();
+            value.data.insert(d);
+            env.insert(name.clone(), value);
             given.insert(d);
         }
     }
@@ -733,6 +736,105 @@ mod tests {
         has(&trace, &["gap src/lib.rs#measure : dynamic-dispatch s.area"]);
         assert!(!trace.contains("Shape.area"), "{trace}");
         has(&trace_one(src, "label"), &["gap src/lib.rs#label : dynamic-dispatch n.name"]);
+    }
+
+    // An inherent method is called before a trait's of the same name, whichever is written first.
+    #[test]
+    fn an_inherent_method_comes_before_a_traits() {
+        let src = "pub trait Tr { fn value(&self) -> u32; }\npub struct S;\n\
+                   impl Tr for S { fn value(&self) -> u32 { let t = 1; t } }\n\
+                   impl S { pub fn value(&self) -> u32 { let i = 2; i } }\n\
+                   pub fn entry(s: S) -> u32 { s.value() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#S.value : {s} -> {i}"]);
+    }
+
+    // A value made by a path is of the type that path names, not of another type of its last name.
+    #[test]
+    fn a_value_made_by_a_path_is_of_that_paths_type() {
+        let src = "pub mod a { pub struct Item; impl Item { pub fn name(&self) -> u32 { let n = 1; n } } }\n\
+                   pub mod b { pub struct Item; impl Item { pub fn name(&self) -> u32 { let m = 2; m } } }\n\
+                   pub fn unit() -> u32 { let item = b::Item; item.name() }\n\
+                   pub fn literal() -> u32 { let item = b::Item {}; item.name() }\n";
+        has(&trace_one(src, "unit"), &["exchange src/lib.rs#unit -> src/lib.rs#b::Item.name : {item} -> {m}"]);
+        has(&trace_one(src, "literal"), &["exchange src/lib.rs#literal -> src/lib.rs#b::Item.name : {item} -> {m}"]);
+    }
+
+    // An entry's destructured binding is of its field's type, not of the whole parameter's.
+    #[test]
+    fn an_entry_binding_is_of_its_fields_type() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let w = 1; w } }\n\
+                   pub struct Container { pub worker: Worker }\n\
+                   impl Container { pub fn run(&self) -> u32 { let c = 2; c } }\n\
+                   pub fn entry(Container { worker }: Container) -> u32 { worker.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : {worker} -> {w}"]);
+    }
+
+    // An impl's type parameters are type parameters of its methods too.
+    #[test]
+    fn an_impls_type_parameter_may_be_any_type() {
+        let src = "pub trait Shape { fn area(&self) -> u32; }\npub struct Holder<T> { pub item: T }\n\
+                   impl<T: Shape> Holder<T> { pub fn total(&self) -> u32 { self.item.area() } }\n";
+        has(&trace_one(src, "Holder.total"), &["gap src/lib.rs#Holder.total : dynamic-dispatch self.item.area"]);
+    }
+
+    #[test]
+    fn a_function_returning_unit_hands_back_nothing() {
+        let src = "pub fn entry(s: String) { drop(s) }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {s} -> ∅"]);
+    }
+
+    #[test]
+    fn an_err_pattern_is_of_the_error_type() {
+        let src = "pub struct Good;\nimpl Good { pub fn name(&self) -> u32 { let g = 1; g } }\n\
+                   pub struct Bad;\nimpl Bad { pub fn name(&self) -> u32 { let e = 2; e } }\n\
+                   pub fn entry(r: Result<Good, Bad>) -> u32 { match r { Ok(v) => v.name(), Err(x) => x.name() } }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Bad.name : {r} -> {e}"]);
+    }
+
+    #[test]
+    fn a_cast_is_of_its_target_type() {
+        let src = "pub trait Shape { fn area(&self) -> u32; }\npub struct Square;\n\
+                   impl Shape for Square { fn area(&self) -> u32 { let a = 1; a } }\n\
+                   pub fn entry(square: Square) -> u32 { let s = &square as &dyn Shape; s.area() }\n";
+        let trace = trace_one(src, "entry");
+        has(&trace, &["gap src/lib.rs#entry : dynamic-dispatch s.area"]);
+        assert!(!trace.contains("Square.area"), "{trace}");
+    }
+
+    // An async block's `return` ends the block, not the function around it.
+    #[test]
+    fn an_async_blocks_return_is_its_own() {
+        let src = "#[allow(unreachable_code)]\npub fn entry(a: u32, b: u32) -> u32 { let _f = async { return a; }; b }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b} -> {b}"]);
+    }
+
+    #[test]
+    fn an_if_let_choice_is_made_from_what_it_matches() {
+        let src =
+            "pub fn entry(input: Option<u32>, a: u32, b: u32) -> u32 { let chosen = if let Some(_) = input { a } else { b }; chosen }\n";
+        has(&trace_one(src, "entry"), &["annotate src/lib.rs#entry : creates {chosen} from {a, b, input?}"]);
+    }
+
+    #[test]
+    fn a_binary_operation_reads_its_left_side_first() {
+        let src = "pub fn entry(a: u32, b: u32) -> u32 { let mut x = a; let result = { x = b; x } + x; result }\n";
+        has(&trace_one(src, "entry"), &["annotate src/lib.rs#entry : creates {result} from {b}"]);
+    }
+
+    // The right side of `&&` may not run: after it a name holds what either way left in it.
+    #[test]
+    fn the_right_side_of_and_may_not_run() {
+        let src = "pub fn entry(flag: bool, a: u32, b: u32) -> u32 { let mut x = a; let _ = flag && { x = b; true }; x }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, flag} -> {a, b}"]);
+    }
+
+    // Rule 9.3: what a dynamic call hands back is made by no box, so a box passing it on is unbalanced.
+    #[test]
+    fn a_dynamic_calls_result_is_made_by_nothing() {
+        let src = "pub trait Shape { fn area(&self) -> u32; }\npub fn measure(s: &dyn Shape) -> u32 { let a = s.area(); a }\n";
+        let trace = trace_one(src, "measure");
+        has(&trace, &["unbalanced {a}"]);
+        assert!(!trace.contains("creates {a}"), "{trace}");
     }
 
     #[test]

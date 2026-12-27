@@ -263,6 +263,9 @@ impl<'w> Index<'w> {
                 if mine.is_empty() { unknown } else { mine }
             }
         };
+        // An inherent method is called before a trait's of the same name.
+        let (inherent, traits): (Vec<Callee<'w>>, Vec<Callee<'w>>) = found.into_iter().partition(|c| c.fact.trait_name.is_none());
+        let found = if inherent.is_empty() { traits } else { inherent };
         nearest(found.into_iter().map(|c| (Some(c.module.krate), c)), near)
     }
 

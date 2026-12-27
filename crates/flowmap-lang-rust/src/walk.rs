@@ -187,10 +187,55 @@ impl<'w> Walk<'w> {
     /// Runs the entry `callee` with `env` its parameters; what it hands back.
     pub(crate) fn enter(&mut self, callee: &Callee<'w>, env: BTreeMap<String, Value>) -> Value {
         let Some(file) = self.parse(callee.file) else { return Value::default() };
-        let Some((sig, block)) = find(&file.items, &callee.fact.scope, callee.fact) else { return Value::default() };
-        let mut frame = Self::frame(callee, sig);
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return Value::default() };
+        let mut frame = Self::frame(callee, &found);
         frame.env = env;
-        self.body(frame, block)
+        let got = self.body(frame, found.block);
+        if returns_unit(callee.fact) { Value::default() } else { got }
+    }
+
+    /// What the entry's parameters are typed as, by the names their patterns bind: a destructured binding is of
+    /// its field's type when the field's struct is known, and untyped otherwise.
+    pub(crate) fn param_types(&mut self, callee: &Callee<'w>) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        let Some(file) = self.parse(callee.file) else { return out };
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return out };
+        let owner = callee.fact.owner.as_deref();
+        for input in &found.sig.inputs {
+            if let FnArg::Typed(p) = input {
+                let ty = Some(written(&facts::ty(&p.ty), owner));
+                self.pattern_types(&p.pat, Value::default().with_type(ty, &callee.module), owner, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The type each name `pattern` binds has, when `value` is what it takes apart.
+    fn pattern_types(&self, pattern: &Pat, value: Value, owner: Option<&str>, out: &mut BTreeMap<String, Value>) {
+        match pattern {
+            Pat::Ident(p) => {
+                out.insert(name_of(&p.ident), value);
+            }
+            Pat::Type(t) => {
+                let at = value.at.clone();
+                let ty = Some(written(&facts::ty(&t.ty), owner));
+                let value = match &at {
+                    Some(at) => value.with_type(ty, at),
+                    None => value,
+                };
+                self.pattern_types(&t.pat, value, owner, out);
+            }
+            Pat::Reference(r) => self.pattern_types(&r.pat, value, owner, out),
+            Pat::Paren(p) => self.pattern_types(&p.pat, value, owner, out),
+            Pat::Struct(s) => {
+                for field in &s.fields {
+                    let near = value.at.as_ref().map_or(usize::MAX, |m| m.krate);
+                    let (ty, at) = self.field_type(near, &value, &member(&field.member));
+                    self.pattern_types(&field.pat, Value { ty, at, ..Value::default() }, owner, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// A new datum: an entry's parameter, which the actor gives.
@@ -199,13 +244,15 @@ impl<'w> Walk<'w> {
         self.parts.data.len() - 1
     }
 
-    fn frame(callee: &Callee<'w>, sig: &Signature) -> Frame {
+    fn frame(callee: &Callee<'w>, found: &Found<'_>) -> Frame {
+        let own = found.sig.generics.type_params();
+        let outer = found.outer.into_iter().flat_map(syn::Generics::type_params);
         Frame {
             id: callee.id.clone(),
             file: callee.file.to_owned(),
             module: callee.module.clone(),
             owner: callee.fact.owner.clone(),
-            generics: sig.generics.type_params().map(|p| name_of(&p.ident)).collect(),
+            generics: own.chain(outer).map(|p| name_of(&p.ident)).collect(),
             env: BTreeMap::new(),
             scopes: Vec::new(),
             ended: false,
@@ -254,9 +301,9 @@ impl<'w> Walk<'w> {
 
     fn run(&mut self, callee: &Callee<'w>, args: Vec<Value>) -> Value {
         let Some(file) = self.parse(callee.file) else { return Value::default() };
-        let Some((sig, block)) = find(&file.items, &callee.fact.scope, callee.fact) else { return Value::default() };
-        let mut frame = Self::frame(callee, sig);
-        for (input, arg) in sig.inputs.iter().zip(args) {
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return Value::default() };
+        let mut frame = Self::frame(callee, &found);
+        for (input, arg) in found.sig.inputs.iter().zip(args) {
             match input {
                 FnArg::Receiver(_) => {
                     let arg = if arg.ty.is_some() { arg } else { arg.with_type(frame.owner.clone(), &frame.module) };
@@ -269,7 +316,8 @@ impl<'w> Walk<'w> {
                 }
             }
         }
-        self.body(frame, block)
+        let got = self.body(frame, found.block);
+        if returns_unit(callee.fact) { Value::default() } else { got }
     }
 
     fn exchange(&mut self, frame: &Frame, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>, span: Span) {
@@ -300,6 +348,17 @@ impl<'w> Walk<'w> {
         self.parts.data.push(Datum {
             created_in: Some(frame.id.clone()),
             deps,
+            at: Some(format!("{}:{}", frame.file, line_of(span))),
+            site: Some(format!("{}:{}", frame.file, offset(span))),
+            hint,
+            ..Datum::default()
+        });
+        self.parts.data.len() - 1
+    }
+
+    /// A datum that no box makes: what a call chosen at run time hands back (Rule 9.3).
+    fn opaque(&mut self, frame: &Frame, span: Span, hint: Option<String>) -> D {
+        self.parts.data.push(Datum {
             at: Some(format!("{}:{}", frame.file, line_of(span))),
             site: Some(format!("{}:{}", frame.file, offset(span))),
             hint,
@@ -488,10 +547,13 @@ impl<'w> Walk<'w> {
                 }
             }
             Pat::TupleStruct(t) => {
-                let wraps = t.path.segments.last().is_some_and(|s| WRAPPERS.contains(&name_of(&s.ident).as_str()));
+                let wrapper = t.path.segments.last().map(|s| name_of(&s.ident));
+                let wraps = wrapper.as_deref().is_some_and(|w| WRAPPERS.contains(&w));
+                // `Err(e)` holds a `Result`'s error, its second type argument.
+                let held = if wrapper.as_deref() == Some("Err") { error_type } else { inner };
                 for (i, elem) in t.elems.iter().enumerate() {
                     let part = if wraps {
-                        Value { ty: value.ty.as_deref().and_then(inner), ..value.clone() }
+                        Value { ty: value.ty.as_deref().and_then(held), ..value.clone() }
                     } else {
                         self.field(frame, &value, &i.to_string())
                     };
@@ -519,7 +581,7 @@ impl<'w> Walk<'w> {
         if let Some(v) = value.fields.get(key) {
             return v.clone();
         }
-        let (ty, at) = self.field_type(frame, value, key);
+        let (ty, at) = self.field_type(frame.module.krate, value, key);
         let optional = ty.as_deref().is_some_and(is_optional);
         let data = value.data.iter().map(|&d| self.part(d, key, false, optional)).collect();
         Value { data, ty, at, fields: BTreeMap::new() }
@@ -537,10 +599,10 @@ impl<'w> Walk<'w> {
     }
 
     /// The written type of the field `key` of `base`'s type, and the module it is written in.
-    fn field_type(&self, frame: &Frame, base: &Value, key: &str) -> (Option<String>, Option<ModKey>) {
+    fn field_type(&self, near: usize, base: &Value, key: &str) -> (Option<String>, Option<ModKey>) {
         let Some(name) = base.ty.as_deref().and_then(type_name) else { return (None, None) };
         let decl = self.decl_of(base);
-        let Some((t, at)) = self.index.type_fact(decl.as_ref(), &name, frame.module.krate) else { return (None, None) };
+        let Some((t, at)) = self.index.type_fact(decl.as_ref(), &name, near) else { return (None, None) };
         let ty = t.fields.iter().find(|(k, _)| *k == key).map(|(_, ty)| ty.clone());
         let at = ty.as_ref().and(at);
         (ty, at)
@@ -613,14 +675,20 @@ impl<'w> Walk<'w> {
             // (Rule 4.4). Only a struct handed straight to a call is what it holds (Rule 2.5).
             Expr::Struct(s) => {
                 let v = self.struct_lit(frame, s, false);
-                let d = self.made(frame, v.data, s.span(), v.ty.clone());
+                let hint = s.path.segments.last().map(|seg| written(&name_of(&seg.ident), frame.owner.as_deref()));
+                let d = self.made(frame, v.data, s.span(), hint);
                 Value::typed(d, v.ty, &frame.module)
             }
             Expr::Reference(r) => self.expr(frame, &r.expr),
             Expr::Paren(p) => self.expr(frame, &p.expr),
             Expr::Group(g) => self.expr(frame, &g.expr),
             Expr::RawAddr(r) => self.expr(frame, &r.expr),
-            Expr::Cast(c) => self.expr(frame, &c.expr),
+            // A cast is the same datum, of the type it is cast to.
+            Expr::Cast(c) => {
+                let v = self.expr(frame, &c.expr);
+                let ty = Some(written(&facts::ty(&c.ty), frame.owner.as_deref()));
+                v.with_type(ty, &frame.module)
+            }
             // `?` hands on the success; the error path is Rule 2.9's, still to come.
             Expr::Try(t) => self.expr(frame, &t.expr),
             Expr::Await(a) => self.expr(frame, &a.base),
@@ -640,14 +708,16 @@ impl<'w> Walk<'w> {
             },
             Expr::Unsafe(u) => self.block(frame, &u.block),
             Expr::Const(c) => self.block(frame, &c.block),
-            Expr::Async(a) => self.block(frame, &a.block),
+            // An async block returns from itself, not from the function around it.
+            Expr::Async(a) => self.isolated(frame, |walk, frame| walk.block(frame, &a.block)),
             Expr::TryBlock(t) => self.block(frame, &t.block),
             Expr::If(i) => self.if_expr(frame, i).0,
             Expr::Match(m) => self.match_expr(frame, m).0,
+            // A `let` condition's value is what it matches, which chooses the branch.
             Expr::Let(l) => {
                 let v = self.expr(frame, &l.expr);
-                self.pattern(frame, &l.pat, v);
-                Value::default()
+                self.pattern(frame, &l.pat, v.clone());
+                Value { data: v.data, ..Value::default() }
             }
             _ => self.other_expr(frame, e),
         }
@@ -771,12 +841,21 @@ impl<'w> Walk<'w> {
                 | BinOp::ShlAssign(_)
                 | BinOp::ShrAssign(_)
         );
-        let right = self.expr(frame, &b.right);
         if compound {
+            let right = self.expr(frame, &b.right);
             self.assign(frame, &b.left, right);
             return Value::default();
         }
         let left = self.expr(frame, &b.left);
+        let right = if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) {
+            // The right side of `&&` and `||` may not run.
+            let before = frame.env.clone();
+            let runs = self.arm(frame, &before, |walk, frame| walk.expr(frame, &b.right));
+            let skips = Arm { env: before.clone(), ended: false, value: Value::default() };
+            Self::join(frame, before, vec![runs, skips])
+        } else {
+            self.expr(frame, &b.right)
+        };
         self.made_from(frame, left.data.into_iter().chain(right.data).collect(), b.span())
     }
 
@@ -813,7 +892,7 @@ impl<'w> Walk<'w> {
         if let Some(v) = base.fields.get(key) {
             return v.clone();
         }
-        let (ty, at) = self.field_type(frame, base, key);
+        let (ty, at) = self.field_type(frame.module.krate, base, key);
         Value { data: base.data.clone(), ty, at, fields: BTreeMap::new() }
     }
 
@@ -832,15 +911,18 @@ impl<'w> Walk<'w> {
     }
 
     /// A value of the workspace type `segments` names, made by the box from `data`.
+    /// Its type is the path as written, which finds the right declaration; its label hint is the type's name.
     fn construct(&mut self, frame: &Frame, data: BTreeSet<D>, segments: &[String], span: Span) -> Value {
-        let ty = segments.last().map(|last| written(last, frame.owner.as_deref()));
-        let d = self.made(frame, data, span, ty.clone());
-        Value::typed(d, ty, &frame.module)
+        let owner = frame.owner.as_deref();
+        let hint = segments.last().map(|last| written(last, owner));
+        let d = self.made(frame, data, span, hint);
+        Value::typed(d, Some(written(&segments.join("::"), owner)), &frame.module)
     }
 
     /// A struct literal's fields; `by_key` names each new value by its field (Rule 2.5).
     fn struct_lit(&mut self, frame: &mut Frame, s: &syn::ExprStruct, by_key: bool) -> Value {
-        let ty = s.path.segments.last().map(|seg| written(&name_of(&seg.ident), frame.owner.as_deref()));
+        let path: Vec<String> = s.path.segments.iter().map(|seg| name_of(&seg.ident)).collect();
+        let ty = Some(written(&path.join("::"), frame.owner.as_deref()));
         let mut out = Value::default().with_type(ty, &frame.module);
         for fv in &s.fields {
             let key = member(&fv.member);
@@ -921,6 +1003,12 @@ impl<'w> Walk<'w> {
             if self.index.has_method(&name) {
                 let what = self.text(frame, m.receiver.span()).unwrap_or_default();
                 self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
+                // What it hands back is made by no box (Rule 9.3); the closures it is given still run.
+                for c in &closures {
+                    let each = self.element(&receiver);
+                    self.closure(frame, c, &[], &each);
+                }
+                return Value::of(self.opaque(frame, m.span(), Some(format!("{name}()"))));
             }
         } else if let Some(t) = &ty
             && let Some(callee) = self.index.method(t, decl.as_ref(), near, &name)
@@ -958,15 +1046,23 @@ impl<'w> Walk<'w> {
     /// Runs a closure where it is written, in the box that encloses it and in a scope of its own: its parameters
     /// are bound to `args`, and past them to `rest`. A `return` in it ends only the closure.
     fn closure(&mut self, frame: &mut Frame, c: &syn::ExprClosure, args: &[Value], rest: &Value) -> Value {
+        self.isolated(frame, |walk, frame| {
+            walk.scoped(frame, |walk, frame| {
+                for (i, p) in c.inputs.iter().enumerate() {
+                    walk.pattern(frame, p, args.get(i).unwrap_or(rest).clone());
+                }
+                walk.expr(frame, &c.body)
+            })
+        })
+    }
+
+    /// Runs `walk` as a body of its own inside the frame (a closure, an async block): its `return`s, jumps and
+    /// ending stay inside it, and its value is its tail or what it returns.
+    fn isolated(&mut self, frame: &mut Frame, walk: impl FnOnce(&mut Self, &mut Frame) -> Value) -> Value {
         let outer = std::mem::take(&mut frame.returned);
         let ended = std::mem::take(&mut frame.ended);
         let targets = std::mem::take(&mut frame.targets);
-        let v = self.scoped(frame, |walk, frame| {
-            for (i, p) in c.inputs.iter().enumerate() {
-                walk.pattern(frame, p, args.get(i).unwrap_or(rest).clone());
-            }
-            walk.expr(frame, &c.body)
-        });
+        let v = walk(self, frame);
         let inner = std::mem::replace(&mut frame.returned, outer);
         frame.ended = ended;
         frame.targets = targets;
@@ -1008,17 +1104,25 @@ impl<'w> Walk<'w> {
     }
 }
 
-/// The function `fact` describes, found again in the syntax tree: its signature and body.
-fn find<'f>(items: &'f [Item], scope: &[String], fact: &FnFact) -> Option<(&'f Signature, &'f Block)> {
+/// A function found again in the syntax tree: its signature, its body, and the generics of the impl or trait it
+/// is written in.
+struct Found<'f> {
+    sig: &'f Signature,
+    block: &'f Block,
+    outer: Option<&'f syn::Generics>,
+}
+
+/// The function `fact` describes, in `items` at the inline modules `scope`.
+fn find<'f>(items: &'f [Item], scope: &[String], fact: &FnFact) -> Option<Found<'f>> {
     let here = |sig: &Signature| name_of(&sig.ident) == fact.name && line_of(sig.ident.span()) == fact.line;
     items.iter().find_map(|item| match (item, scope.split_first()) {
-        (Item::Fn(f), None) if here(&f.sig) => Some((&f.sig, &*f.block)),
+        (Item::Fn(f), None) if here(&f.sig) => Some(Found { sig: &f.sig, block: &f.block, outer: None }),
         (Item::Impl(imp), None) => imp.items.iter().find_map(|m| match m {
-            ImplItem::Fn(m) if here(&m.sig) => Some((&m.sig, &m.block)),
+            ImplItem::Fn(m) if here(&m.sig) => Some(Found { sig: &m.sig, block: &m.block, outer: Some(&imp.generics) }),
             _ => None,
         }),
         (Item::Trait(t), None) => t.items.iter().find_map(|m| match m {
-            TraitItem::Fn(m) if here(&m.sig) => m.default.as_ref().map(|b| (&m.sig, b)),
+            TraitItem::Fn(m) if here(&m.sig) => m.default.as_ref().map(|block| Found { sig: &m.sig, block, outer: Some(&t.generics) }),
             _ => None,
         }),
         (Item::Mod(m), Some((first, rest))) if name_of(&m.ident) == *first => {
@@ -1026,6 +1130,11 @@ fn find<'f>(items: &'f [Item], scope: &[String], fact: &FnFact) -> Option<(&'f S
         }
         _ => None,
     })
+}
+
+/// Whether a function hands back nothing: no return type, or `()`.
+fn returns_unit(fact: &FnFact) -> bool {
+    fact.ret.as_deref().is_none_or(|t| t.trim() == "()")
 }
 
 /// Puts back what each name held before a scope that `shadowed` records.
@@ -1205,6 +1314,15 @@ fn element_type(ty: &str) -> Option<String> {
     let last = head.rsplit("::").next()?;
     let first = args.first()?;
     if HOLDERS.contains(&last) { element_type(first) } else { Some((*first).to_owned()) }
+}
+
+/// What `Err(e)` holds of a value of `ty`: a `Result<T, E>`'s `E`.
+fn error_type(ty: &str) -> Option<String> {
+    let (head, args) = split_args(strip(ty));
+    match head.rsplit("::").next()? {
+        "Result" => args.get(1).map(|a| (*a).to_owned()),
+        _ => Some(ty.to_owned()),
+    }
 }
 
 /// What `unwrap` gives of a value of `ty`: an `Option<T>` or `Result<T, E>` gives `T`.
