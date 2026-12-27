@@ -1190,7 +1190,7 @@ mod tests {
     }
 
     fn health_of(files: &[(&str, &str)], entry: &str, site: &str, event: Option<&str>) -> Health {
-        health_with(files, &Catalog::builtin(), entry, site, event)
+        health_with(files, &crate::builtin_catalog(), entry, site, event)
     }
 
     fn health_with(files: &[(&str, &str)], catalog: &Catalog, entry: &str, site: &str, event: Option<&str>) -> Health {
@@ -1404,11 +1404,11 @@ mod tests {
         let named = "export function App() {\n  const save = () => fetch(\"/save\");\n  return <form action={save} />;\n}\n";
         let inline = "export function App() {\n  return <form action={() => fetch(\"/save\")} />;\n}\n";
         let entry = "[[entry_point]]\nform = \"jsx\"\nprops = \"action\"\nactor = \"User\"\n";
-        let taught = Catalog::builtin().with(Catalog::parse(entry).unwrap());
+        let taught = crate::builtin_catalog().with(Catalog::parse(entry).unwrap());
         for (text, site) in [(named, "App.tsx:save"), (inline, "App.tsx:2")] {
             let h = health_with(&[("App.tsx", text)], &taught, "App.tsx#App", site, Some("action"));
             assert_eq!(h.problem, None, "{site}: {h:?}");
-            let h = health_with(&[("App.tsx", text)], &Catalog::builtin(), "App.tsx#App", site, Some("action"));
+            let h = health_with(&[("App.tsx", text)], &crate::builtin_catalog(), "App.tsx#App", site, Some("action"));
             assert!(h.problem.is_some(), "{site}: {h:?}");
         }
     }
@@ -1593,7 +1593,7 @@ mod tests {
     /// argument, however deep, is no site, and the key is the handler's.
     #[test]
     fn an_entry_points_other_arguments_hand_no_site() {
-        let catalog = Catalog::builtin().with(
+        let catalog = crate::builtin_catalog().with(
             Catalog::parse(
                 "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"registerAfter\"\nhandler = 2\nactor = \"Queue\"\n",
             )
@@ -1622,7 +1622,7 @@ mod tests {
     /// the walk name it: only its handler is a site.
     #[test]
     fn an_entry_point_on_a_typed_parameter_runs_only_its_handler() {
-        let catalog = Catalog::builtin().with(
+        let catalog = crate::builtin_catalog().with(
             Catalog::parse(
                 "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.registerAfter\"\nhandler = 2\nactor = \"Queue\"\n",
             )
@@ -1796,7 +1796,7 @@ mod tests {
     /// block, is named by its type, as discovery names it: only its handler is a site.
     #[test]
     fn an_entry_point_on_a_typed_local_runs_only_its_handler() {
-        let catalog = Catalog::builtin().with(
+        let catalog = crate::builtin_catalog().with(
             Catalog::parse(
                 "[[entry_point]]\nform = \"call\"\nmodule = \"@acme/jobs\"\nfunction = \"Jobs.registerAfter\"\nhandler = 2\nactor = \"Queue\"\n",
             )

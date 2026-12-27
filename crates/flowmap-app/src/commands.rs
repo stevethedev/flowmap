@@ -1589,7 +1589,7 @@ mod tests {
             tsconfig: None,
             entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
             name: "src".into(),
-            catalog: flowmap_core::catalog::Catalog::builtin(),
+            catalog: flowmap_core::builtin_catalog(),
             names: flowmap_core::flow::Names::default(),
             like: None,
         };
@@ -1616,7 +1616,7 @@ mod tests {
             tsconfig: None,
             entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
             name: "src".into(),
-            catalog: flowmap_core::catalog::Catalog::builtin(),
+            catalog: flowmap_core::builtin_catalog(),
             names: flowmap_core::flow::Names::default(),
             like: None,
         };
@@ -1655,7 +1655,7 @@ mod tests {
             tsconfig: None,
             entry: serde_json::from_str(r#"{ "entry": "app.ts#onSubmit", "actor": "Host" }"#).unwrap(),
             name: "src".into(),
-            catalog: flowmap_core::catalog::Catalog::builtin(),
+            catalog: flowmap_core::builtin_catalog(),
             names: flowmap_core::flow::Names::default(),
             like: None,
         };
@@ -1721,7 +1721,7 @@ mod tests {
             tsconfig: None,
             entry: flowmap_core::Entry { entry: entry.into(), actor: actor.into(), event: None, site: None, language: None },
             name: "src".into(),
-            catalog: flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(queue).unwrap()),
+            catalog: flowmap_core::builtin_catalog().with(flowmap_core::catalog::Catalog::parse(queue).unwrap()),
             names: flowmap_core::flow::Names::default(),
             like: None,
         };

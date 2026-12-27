@@ -56,7 +56,7 @@ fn a_datum_one_site_makes_for_several_callers_is_renamed_as_one() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/exchanges/injected-clients");
     let entry = Entry::load(&dir.join("entry.json")).unwrap();
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = flowmap_core::catalog::Catalog::builtin()
+    opts.catalog = flowmap_core::builtin_catalog()
         .with(flowmap_core::catalog::Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let mut model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let trace = model.trace_at(Level::Function).to_string();

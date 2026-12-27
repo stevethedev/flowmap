@@ -29,7 +29,7 @@ fn broken_use_cases_are_found_and_offered_repairs_from_names_in_the_code() {
         ("opener".to_owned(), entry("components/Pair.tsx#Opener", Some("components/Pair.tsx:open"))),
         ("closer".to_owned(), entry("components/Pair.tsx#Closer", Some("components/Pair.tsx:open"))),
     ];
-    let health = check(&src, &cases, &Catalog::builtin()).unwrap();
+    let health = check(&src, &cases, &flowmap_core::builtin_catalog()).unwrap();
     let rows: Vec<String> = health.iter().map(brief).collect();
     assert_eq!(
         rows,
@@ -71,7 +71,7 @@ fn a_key_shared_by_several_functions_is_not_offered() {
         ("lost".to_owned(), entry("worker.ts#main", Some("worker.ts:99"))),
         ("second".to_owned(), entry("worker.ts#main", Some("worker.ts:23"))),
     ];
-    let health = check(&src, &cases, &Catalog::builtin()).unwrap();
+    let health = check(&src, &cases, &flowmap_core::builtin_catalog()).unwrap();
     assert_eq!(health[0].key_site.as_deref(), Some("worker.ts:digest"), "{:?}", health[0]);
     assert_eq!(health[1].key_site, None, "{:?}", health[1]);
     let sites: Vec<&str> = health[2].candidates.iter().filter_map(|c| c.site.as_deref()).collect();
@@ -96,7 +96,7 @@ fn a_dom_event_named_by_a_prop_is_broken() {
     };
     let cases =
         vec![("prop".to_owned(), click("onActivate")), ("prop-member".to_owned(), click("open")), ("made".to_owned(), click("remove"))];
-    let rows: Vec<String> = check(&src, &cases, &Catalog::builtin()).unwrap().iter().map(brief).collect();
+    let rows: Vec<String> = check(&src, &cases, &flowmap_core::builtin_catalog()).unwrap().iter().map(brief).collect();
     assert_eq!(
         rows,
         [
@@ -130,7 +130,7 @@ fn every_fixture_entry_is_healthy() {
             let e = Entry::load(&file).unwrap();
             let src: &Path = &dir.join("src");
             let catalog = std::fs::read_to_string(dir.join("catalog.toml"))
-                .map_or_else(|_| Catalog::builtin(), |t| Catalog::builtin().with(Catalog::parse(&t).unwrap()));
+                .map_or_else(|_| flowmap_core::builtin_catalog(), |t| flowmap_core::builtin_catalog().with(Catalog::parse(&t).unwrap()));
             let h = check(src, &[("case".to_owned(), e.clone())], &catalog).unwrap();
             assert_eq!(h[0].problem, None, "{} {e:?}", dir.display());
             seen += 1;
@@ -145,7 +145,7 @@ fn every_suggestion_is_healthy() {
     for name in ["project", "entry-points"] {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest").join(name);
         let catalog = std::fs::read_to_string(dir.join("catalog.toml"))
-            .map_or_else(|_| Catalog::builtin(), |t| Catalog::builtin().with(Catalog::parse(&t).unwrap()));
+            .map_or_else(|_| flowmap_core::builtin_catalog(), |t| flowmap_core::builtin_catalog().with(Catalog::parse(&t).unwrap()));
         let found = flowmap_core::suggest::suggest_with(&dir.join("src"), &catalog).unwrap();
         let cases: Vec<(String, Entry)> = found.iter().map(|s| (s.id.clone(), s.entry.clone())).collect();
         assert!(!cases.is_empty(), "{name}");

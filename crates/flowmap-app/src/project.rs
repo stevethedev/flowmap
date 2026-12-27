@@ -409,7 +409,11 @@ pub(crate) fn catalog_rows(root: &Path) -> Result<Vec<CatalogRow>, ProjectError>
 
 /// Flowmap's built-in entries, as rows.
 pub(crate) fn builtin_rows() -> Vec<CatalogRow> {
-    rows_of(Catalog::builtin_text(), true).unwrap_or_default()
+    flowmap_core::Languages::default()
+        .builtin_catalog_texts()
+        .into_iter()
+        .flat_map(|text| rows_of(text, true).unwrap_or_default())
+        .collect()
 }
 
 /// Removes one entry from `catalog.toml`, with the comment written above it; the rest
@@ -526,8 +530,8 @@ pub(crate) fn is_config(root: &Path, path: &Path) -> bool {
 /// A folder with a catalog and no use cases yet has no `Project`, and still reads its catalog.
 pub(crate) fn catalog_of(root: &Path) -> Result<Catalog, ProjectError> {
     Ok(match read_config(&root.join(CATALOG))? {
-        Some(t) => Catalog::builtin().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
-        None => Catalog::builtin(),
+        Some(t) => flowmap_core::builtin_catalog().with(Catalog::parse(&t).map_err(|e| ProjectError::Config(format!("{CATALOG}: {e}")))?),
+        None => flowmap_core::builtin_catalog(),
     })
 }
 
@@ -977,7 +981,7 @@ mod tests {
         std::fs::write(dir.join(".flowmap"), "").unwrap();
         assert!(matches!(catalog_of(&dir), Err(ProjectError::Config(_))), "a file named .flowmap is refused");
         std::fs::remove_file(dir.join(".flowmap")).unwrap();
-        assert_eq!(catalog_of(&dir).unwrap(), Catalog::builtin(), "no .flowmap reads the built-ins");
+        assert_eq!(catalog_of(&dir).unwrap(), flowmap_core::builtin_catalog(), "no .flowmap reads the built-ins");
         drop(std::fs::remove_dir_all(dir));
         drop(std::fs::remove_dir_all(outside));
     }
@@ -1103,7 +1107,7 @@ mod tests {
         let Err(ProjectError::Config(why)) = catalog_of(&dir) else { panic!("a catalog that does not parse is an error") };
         assert!(why.starts_with(".flowmap/catalog.toml: "), "{why}");
         std::fs::remove_file(dir.join(CATALOG)).unwrap();
-        assert_eq!(catalog_of(&dir).unwrap(), Catalog::builtin());
+        assert_eq!(catalog_of(&dir).unwrap(), flowmap_core::builtin_catalog());
         drop(std::fs::remove_dir_all(dir));
     }
 

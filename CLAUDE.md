@@ -84,8 +84,9 @@ npm run changeset                                # a changelog note for a change
   different languages join by queue. `cargo deny` bans `oxc_parser`, `oxc_ast` and `oxc_ast_visit` outside
   `flowmap-lang-ts`. Later: join HTTP routes across languages in the system view (a client's `fetch("/api/x")`
   matched to the server use case whose route site is `/api/x`), as `system::join_queues` joins queues.
-  The built-in catalog's data is still in `flowmap-model` (`Catalog::builtin`); it is JavaScript's, and moves to its
-  frontend when a second real language needs its own.
+  Each language ships its built-in catalog (`Language::builtin_catalog`, TOML text; JavaScript's is
+  `flowmap-lang-ts/src/catalog.toml`); `flowmap_core::builtin_catalog()` joins every language's in the languages'
+  order, and a project's `.flowmap/catalog.toml` is added to it. The model keeps only the catalog's types.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

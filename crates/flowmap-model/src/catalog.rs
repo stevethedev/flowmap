@@ -1,11 +1,9 @@
 //! The boundary and built-in catalogs (spec: Rule 5, Rule 6): what calls that leave the workspace mean.
 //!
-//! The built-in table ships in `catalog.toml`; a project adds its own in `.flowmap/catalog.toml`. Both are
-//! data: nothing in them is run.
+//! Each language ships its built-in table (`Language::builtin_catalog`); a project adds its own in
+//! `.flowmap/catalog.toml`. Both are data: nothing in them is run.
 
 use serde::Deserialize;
-
-const BUILTIN: &str = include_str!("catalog.toml");
 
 /// The highest argument index an entry may name: no call has more, and an index read from
 /// the project's file must not size anything it likes.
@@ -137,23 +135,6 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The built-in catalog as written, for the app to list.
-    #[must_use]
-    pub const fn builtin_text() -> &'static str {
-        BUILTIN
-    }
-
-    /// The catalog that ships with the analyzer.
-    ///
-    /// # Panics
-    ///
-    /// If the catalog built into the analyzer does not parse, which its tests rule out.
-    #[expect(clippy::expect_used, reason = "the built-in catalog is a constant, and its tests parse it")]
-    #[must_use]
-    pub fn builtin() -> Self {
-        Self::parse(BUILTIN).expect("the built-in catalog parses")
-    }
-
     /// # Errors
     ///
     /// When `text` is not catalog TOML, or its `version` is not 1; the message says which.
@@ -847,26 +828,5 @@ mod tests {
         assert!(wide.covers("openai/resources", "OpenAI.chat.create"));
         assert!(!wide.covers("openai", "OpenAI.files"));
         assert!(!wide.covers("openai-edge", "OpenAI.responses.create"));
-    }
-
-    #[test]
-    fn builtin_and_project_entries() {
-        let c = Catalog::builtin();
-        assert_eq!(c.sink("browser-fs-access", "fileSave").map(|s| s.payload), Some(0));
-        assert!(c.mutates("push") && !c.mutates("map"));
-        assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
-        Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n").unwrap_err();
-        Catalog::parse("[[sink]]\nmodule=\"m\"\nfunction=\"f\"\npayload=0\nactor=\"two words\"\n").unwrap_err();
-        let more =
-            Catalog::parse("[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n")
-                .unwrap();
-        let c = c.with(more);
-        assert_eq!(c.sink("./save", "download").map(|s| s.payload), Some(1));
-        assert!(c.mutates("draw"));
-        Catalog::parse("[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n").unwrap_err();
-        // A project's jsx entry point beats the built-in `on*` for its prop.
-        assert_eq!(c.jsx_actor("onDoubleClick"), Some("User"));
-        let c = c.with(Catalog::parse("[[entry_point]]\nform = \"jsx\"\nprops = \"onDoubleClick\"\nactor = \"Operator\"\n").unwrap());
-        assert_eq!((c.jsx_actor("onDoubleClick"), c.jsx_actor("onClick"), c.jsx_actor("value")), (Some("Operator"), Some("User"), None));
     }
 }

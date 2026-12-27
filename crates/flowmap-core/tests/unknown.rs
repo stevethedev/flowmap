@@ -17,7 +17,7 @@ fn outside_calls_no_entry_covers_are_listed_with_their_keys() {
     let entry = Entry::load(&dir.join("use-case.json")).unwrap();
     let mut opts = Options::new(Tier::One, Level::Function);
     let project = Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap();
-    opts.catalog = Catalog::builtin().with(project);
+    opts.catalog = flowmap_core::builtin_catalog().with(project);
     let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let rows: Vec<String> = model
         .unknown_calls()
@@ -82,7 +82,7 @@ fn the_catalog_entries_a_run_applies_are_listed_with_their_sites() {
          [[sink]]\nmodule = \"sql-tag\"\nfunction = \"sql\"\npayload = 0\nactor = \"Database\"\n",
     )
     .unwrap();
-    opts.catalog = Catalog::builtin().with(taught);
+    opts.catalog = flowmap_core::builtin_catalog().with(taught);
     let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let rows: Vec<String> =
         model.catalog_hits().iter().map(|h| format!("{} {} {} | {} | {}", h.kind, h.module, h.function, h.site, h.box_id)).collect();
@@ -104,7 +104,7 @@ fn a_call_an_entry_point_names_handed_no_function_is_still_listed() {
     let entry = Entry::load(&dir.join("use-case.json")).unwrap();
     let mut opts = Options::new(Tier::One, Level::Function);
     let point = "[[entry_point]]\nform = \"call\"\nmodule = \"lodash-es\"\nfunction = \"kebabCase\"\nhandler = 0\nactor = \"Queue\"\n";
-    opts.catalog = Catalog::builtin().with(Catalog::parse(point).unwrap());
+    opts.catalog = flowmap_core::builtin_catalog().with(Catalog::parse(point).unwrap());
     let model = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     let sites: Vec<&str> = model.unknown_calls().iter().map(|u| u.site.as_str()).collect();
     // `kebabCase(job.title)` is handed no function, so it registers nothing and stays listed.
@@ -165,7 +165,10 @@ fn model_with(name: &str, files: &[(&str, &str)], catalog: &str) -> flowmap_core
     let entry_file = root.join("use-case.json");
     std::fs::write(&entry_file, r#"{ "entry": "main.ts#run", "actor": "Queue" }"#).unwrap();
     let entry = Entry::load(&entry_file).unwrap();
-    let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
+    let opts = Options {
+        catalog: flowmap_core::builtin_catalog().with(Catalog::parse(catalog).unwrap()),
+        ..Options::new(Tier::One, Level::Function)
+    };
     let model = analyze_model(&root.join("src"), &entry, &opts).unwrap();
     drop(std::fs::remove_dir_all(&root));
     model
@@ -221,7 +224,8 @@ fn calls_through_a_workspace_interface_with_no_implementation_are_listed() {
     );
     // The project's entry covers it, so it is no longer unknown.
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    opts.catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let taught = analyze_model(&dir.join("src"), &entry, &opts).unwrap();
     assert!(taught.unknown_calls().is_empty(), "{:?}", taught.unknown_calls());
 }

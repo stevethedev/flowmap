@@ -133,8 +133,8 @@ fn random_edit_sequences_match_a_fresh_analysis() {
         let src = dir.join("src");
         let entry = Entry::load(&dir.join("entry.json")).unwrap();
         let catalog = fs::read_to_string(dir.join("catalog.toml")).map_or_else(
-            |_| flowmap_core::catalog::Catalog::builtin(),
-            |text| flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(&text).unwrap()),
+            |_| flowmap_core::builtin_catalog(),
+            |text| flowmap_core::builtin_catalog().with(flowmap_core::catalog::Catalog::parse(&text).unwrap()),
         );
         let opts = Options {
             tsconfig: Some(dir.join("tsconfig.json")),

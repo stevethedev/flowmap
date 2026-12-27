@@ -75,7 +75,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut src = None;
             let mut entry = None;
             let mut rev = None;
-            let mut catalog = Catalog::builtin();
+            let mut catalog = flowmap_core::builtin_catalog();
             let mut open = std::collections::BTreeSet::new();
             let mut reveal = Vec::new();
             let mut json = false;
@@ -154,7 +154,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut level = Level::Function;
             let mut tsconfig = None;
             let mut tsc = None;
-            let mut catalog = Catalog::builtin();
+            let mut catalog = flowmap_core::builtin_catalog();
             let mut names = flowmap_core::flow::Names::default();
             let mut open: Option<std::collections::BTreeSet<String>> = None;
             let mut format: Option<String> = None;
@@ -272,7 +272,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
 fn use_cases(rest: &[String]) -> Result<Vec<(PathBuf, flowmap_core::flow::Model)>, String> {
     let mut src = None;
     let mut entries = Vec::new();
-    let mut catalog = Catalog::builtin();
+    let mut catalog = flowmap_core::builtin_catalog();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {

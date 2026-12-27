@@ -238,6 +238,10 @@ impl Language for Toy {
         !self.enters(name)
     }
 
+    fn builtin_catalog(&self) -> &'static str {
+        ""
+    }
+
     fn analyze(
         &self,
         src: &Path,

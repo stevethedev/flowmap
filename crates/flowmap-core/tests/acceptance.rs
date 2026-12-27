@@ -210,7 +210,7 @@ fn calcom_reserve_slot() {
     let entry = Entry::load(&dir.join("entry.json")).unwrap();
     let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
     let own = fs::read_to_string(dir.join("catalog.toml")).unwrap();
-    let catalog = flowmap_core::catalog::Catalog::builtin().with(flowmap_core::catalog::Catalog::parse(&own).unwrap());
+    let catalog = flowmap_core::builtin_catalog().with(flowmap_core::catalog::Catalog::parse(&own).unwrap());
     let mut fails = Vec::new();
     for (tier, checks) in sections(&text) {
         let opts = Options { catalog: catalog.clone(), ..Options::new(tier, Level::Function) };
