@@ -1094,6 +1094,32 @@ mod tests {
         has(&fmt, &["from {input}"]);
     }
 
+    // Only `Self` in a provided method's return type is the receiver's; the rest is read where the trait is.
+    #[test]
+    fn a_provided_methods_other_types_are_the_traits() {
+        let src = "pub mod t { pub struct Item; impl Item { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub trait T { fn item(&self) -> Item { Item } } }\n\
+                   pub mod s { pub struct S; impl crate::t::T for S {} }\npub struct Item;\n\
+                   pub fn entry(x: s::S) -> u32 { x.item().run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#t::Item.run : "]);
+    }
+
+    // A macro not known to take no format string still captures from its literals.
+    #[test]
+    fn an_unknown_macro_still_captures_names() {
+        for mac in ["anyhow", "my_macro"] {
+            let trace = trace_one(&format!("pub fn entry(input: u32) -> u32 {{ let e = {mac}!(\"{{input}}\"); e }}\n"), "entry");
+            has(&trace, &["creates {e} from {input}"]);
+        }
+    }
+
+    // A path on an enum that is not one of its variants (an associated constant) is not a value of the enum.
+    #[test]
+    fn an_enums_associated_item_is_not_a_variant() {
+        let src = "pub enum Kind { A }\nimpl Kind { pub const MAX: u32 = 1; }\npub fn entry() -> u32 { let m = Kind::MAX; m }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : ∅ -> ∅"]);
+    }
+
     #[test]
     fn a_closure_in_parentheses_runs() {
         let src = "pub fn price(i: u32) -> u32 { let p = i + 1; p }\n\

@@ -113,6 +113,15 @@ enum Kind {
     While,
 }
 
+/// Where a macro's format string is, whose `{name}`s capture locals: at an argument, none, or not known (any
+/// literal may be one).
+#[derive(Clone, Copy)]
+enum Format {
+    At(usize),
+    None,
+    Any,
+}
+
 /// How a jump leaves the body it is in: a `break`, with its value if it has one, or a `continue`.
 enum Leave {
     Break(Option<Value>),
@@ -337,14 +346,13 @@ impl<'w> Walk<'w> {
             frame.ended = true;
             return Value::default();
         }
+        let Some(ret) = callee.fact.ret.as_deref() else { return got };
+        // Only a return type naming `Self` is read as the receiver's; the rest is read where the function is.
         let (owner, module) = match &receiver {
-            Some((name, at)) => (Some(name.as_str()), at),
-            None => (callee.fact.owner.as_deref(), &callee.module),
+            Some((name, at)) if ret.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "Self") => (Some(name.as_str()), at),
+            _ => (callee.fact.owner.as_deref(), &callee.module),
         };
-        match callee.fact.ret.as_deref() {
-            Some(t) => got.with_type(Some(written(t, owner)), module),
-            None => got,
-        }
+        got.with_type(Some(written(ret, owner)), module)
     }
 
     fn run(&mut self, callee: &Callee<'w>, args: Vec<Value>) -> Value {
@@ -1094,13 +1102,13 @@ impl<'w> Walk<'w> {
 
     /// The enum a path names a variant of (`Kind::A`, `Self::A`): the path without its last segment.
     fn variant_of<'s>(&self, frame: &Frame, segments: &'s [String]) -> Option<&'s [String]> {
-        let (_, prefix) = segments.split_last()?;
+        let (variant, prefix) = segments.split_last()?;
         if prefix.is_empty() {
             return None;
         }
         let decl = self.index.declared(&frame.module, frame.owner.as_deref(), prefix)?;
         let (t, _) = self.index.type_fact(Some(&decl), &decl.name, frame.module.krate)?;
-        (t.kind == TypeKind::Enum).then_some(prefix)
+        (t.kind == TypeKind::Enum && t.variants.contains(variant)).then_some(prefix)
     }
 
     /// Whether a value of type `ty` may be of any type: a trait object, an `impl Trait`, a type parameter, or a
@@ -1319,15 +1327,19 @@ impl<'w> Walk<'w> {
             });
         let Ok(exprs) = exprs else { return Value::default() };
         let mut data = BTreeSet::new();
-        // Only a formatting macro's format string captures names: `write!`'s second argument, else the first.
-        let format_at = match name.as_str() {
-            "write" | "writeln" => Some(1),
+        // Only a formatting macro's format string captures names: the first argument, `write!`'s and `assert!`'s
+        // second, `assert_eq!`'s third. A macro known to take none captures nothing; any other may be one, so each
+        // of its literals may capture.
+        let format = match name.as_str() {
+            "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Format::At(1),
+            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Format::At(2),
+            "vec" | "matches" | "concat" | "stringify" | "include_str" | "include_bytes" | "env" | "option_env" | "cfg" => Format::None,
             "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic" | "unreachable" | "todo" | "unimplemented"
-            | "trace" | "debug" | "info" | "warn" | "error" => Some(0),
-            _ => None,
+            | "trace" | "debug" | "info" | "warn" | "error" | "anyhow" | "bail" | "format_err" => Format::At(0),
+            _ => Format::Any,
         };
         for (i, e) in exprs.iter().enumerate() {
-            if Some(i) == format_at
+            if (matches!(format, Format::Any) || matches!(format, Format::At(at) if at == i))
                 && let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = e
             {
                 for captured in captures(&s.value()) {
