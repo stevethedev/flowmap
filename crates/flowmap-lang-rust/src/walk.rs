@@ -237,6 +237,18 @@ impl<'w> Walk<'w> {
                     self.pattern_types(&field.pat, Value { ty, at, ..Value::default() }, owner, out);
                 }
             }
+            Pat::TupleStruct(t) => {
+                let near = value.at.as_ref().map_or(usize::MAX, |m| m.krate);
+                for (i, elem) in positions(&t.elems, self.arity(near, &value)) {
+                    let part = if let Some(held) = held_of(&t.path) {
+                        Value { ty: value.ty.as_deref().and_then(held), ..value.clone() }
+                    } else {
+                        let (ty, at) = self.field_type(near, &value, &i.to_string());
+                        Value { ty, at, ..Value::default() }
+                    };
+                    self.pattern_types(elem, part, owner, out);
+                }
+            }
             _ => {}
         }
     }
@@ -554,15 +566,10 @@ impl<'w> Walk<'w> {
                 }
             }
             Pat::TupleStruct(t) => {
-                let wrapper = t.path.segments.last().map(|s| name_of(&s.ident));
-                let wraps = wrapper.as_deref().is_some_and(|w| WRAPPERS.contains(&w));
-                // `Err(e)` holds a `Result`'s error, its second type argument.
-                let held = if wrapper.as_deref() == Some("Err") { error_type } else { inner };
-                for (i, elem) in t.elems.iter().enumerate() {
-                    let part = if wraps {
-                        Value { ty: value.ty.as_deref().and_then(held), ..value.clone() }
-                    } else {
-                        self.field(frame, &value, &i.to_string())
+                for (i, elem) in positions(&t.elems, self.arity(frame.module.krate, &value)) {
+                    let part = match held_of(&t.path) {
+                        Some(held) => Value { ty: value.ty.as_deref().and_then(held), ..value.clone() },
+                        None => self.field(frame, &value, &i.to_string()),
                     };
                     self.pattern(frame, elem, part);
                 }
@@ -601,14 +608,30 @@ impl<'w> Walk<'w> {
     }
 
     /// Where the type of `value` is declared, when it is one of the workspace's.
+    /// A holder's name (`Box`) is the workspace's own type when it declares one, and a standard holder otherwise.
     fn decl_of(&self, value: &Value) -> Option<Decl> {
-        self.index.declared(value.at.as_ref()?, None, &type_path(value.ty.as_deref()?)?)
+        let (at, ty) = (value.at.as_ref()?, value.ty.as_deref()?);
+        own_path(ty).and_then(|p| self.index.declared(at, None, &p)).or_else(|| self.index.declared(at, None, &type_path(ty)?))
+    }
+
+    /// The name of `value`'s type to look its methods and fields up by: where it is declared, else its name when
+    /// it is written bare. A path the workspace does not declare (`sdk::Client`) is an outside type.
+    fn type_key(&self, value: &Value) -> (Option<String>, Option<Decl>) {
+        let decl = self.decl_of(value);
+        let bare = || value.ty.as_deref().filter(|t| type_path(t).is_none_or(|p| p.len() == 1)).and_then(type_name);
+        let name = decl.as_ref().map_or_else(bare, |d| Some(d.name.clone()));
+        (name, decl)
+    }
+
+    /// How many fields `value`'s type has, when it is a workspace struct.
+    fn arity(&self, near: usize, value: &Value) -> Option<usize> {
+        let (name, decl) = self.type_key(value);
+        Some(self.index.type_fact(decl.as_ref(), &name?, near)?.0.fields.len())
     }
 
     /// The written type of the field `key` of `base`'s type, and the module it is written in.
     fn field_type(&self, near: usize, base: &Value, key: &str) -> (Option<String>, Option<ModKey>) {
-        let Some(name) = base.ty.as_deref().and_then(type_name) else { return (None, None) };
-        let decl = self.decl_of(base);
+        let (Some(name), decl) = self.type_key(base) else { return (None, None) };
         let Some((t, at)) = self.index.type_fact(decl.as_ref(), &name, near) else { return (None, None) };
         let ty = t.fields.iter().find(|(k, _)| *k == key).map(|(_, ty)| ty.clone());
         let at = ty.as_ref().and(at);
@@ -650,7 +673,10 @@ impl<'w> Walk<'w> {
     /// `let pat = init;`: a choice bound to a name is one datum made from all of it and from what chose it
     /// (Rules 2.14 and 4.1). A `let … else` block ends its own path.
     fn let_stmt(&mut self, frame: &mut Frame, l: &syn::Local) {
-        let Some(init) = &l.init else { return };
+        let Some(init) = &l.init else {
+            self.pattern(frame, &l.pat, Value::default());
+            return;
+        };
         let (mut value, chose) = match &*init.expr {
             Expr::If(i) => self.if_expr(frame, i),
             Expr::Match(m) => self.match_expr(frame, m),
@@ -668,7 +694,11 @@ impl<'w> Walk<'w> {
         self.pattern(frame, &l.pat, value);
     }
 
+    /// What `e` hands on; nothing, and nothing runs, once the path has ended (in an operand before it).
     fn expr(&mut self, frame: &mut Frame, e: &Expr) -> Value {
+        if frame.ended {
+            return Value::default();
+        }
         match e {
             Expr::Lit(l) => Value::of(self.literal(frame, l.lit.span())),
             Expr::Path(p) => self.path_expr(frame, p),
@@ -776,11 +806,8 @@ impl<'w> Walk<'w> {
             }
             Expr::Continue(c) => Self::jump(frame, c.label.as_ref().map(|l| name_of(&l.ident)).as_deref(), Leave::Continue),
             Expr::Tuple(t) => return self.made_from_all(frame, t.elems.iter(), t.span()),
-            Expr::Array(a) => return self.made_from_all(frame, a.elems.iter(), a.span()),
-            Expr::Repeat(r) => {
-                let v = self.expr(frame, &r.expr);
-                return self.made_from(frame, v.data, r.span());
-            }
+            Expr::Array(a) => return self.collection(frame, a.elems.iter(), a.span()),
+            Expr::Repeat(r) => return self.collection(frame, std::iter::once(&*r.expr), r.span()),
             // An inline access is its parent (Rule 4.4).
             Expr::Index(i) => {
                 let v = self.expr(frame, &i.expr);
@@ -788,7 +815,7 @@ impl<'w> Walk<'w> {
                 return Value { ty: v.ty.as_deref().and_then(element_type), ..v };
             }
             Expr::Range(r) => {
-                return self.made_from_all(frame, r.start.iter().chain(&r.end).map(|e| &**e), r.span());
+                return self.collection(frame, r.start.iter().chain(&r.end).map(|e| &**e), r.span());
             }
             Expr::Macro(m) => return self.macro_call(frame, &m.mac),
             _ => {}
@@ -798,7 +825,13 @@ impl<'w> Walk<'w> {
 
     fn made_from_all<'e>(&mut self, frame: &mut Frame, parts: impl Iterator<Item = &'e Expr>, span: Span) -> Value {
         let data = parts.flat_map(|e| self.expr(frame, e).data).collect();
-        self.made_from(frame, data, span)
+        if frame.ended { Value::default() } else { self.made_from(frame, data, span) }
+    }
+
+    /// An array or a range: a value the box makes from its parts, even when it has none.
+    fn collection<'e>(&mut self, frame: &mut Frame, parts: impl Iterator<Item = &'e Expr>, span: Span) -> Value {
+        let data = parts.flat_map(|e| self.expr(frame, e).data).collect();
+        if frame.ended { Value::default() } else { Value::of(self.made(frame, data, span, None)) }
     }
 
     /// An `if`: each way through starts from what the names held before it, and without an `else` the way that
@@ -808,13 +841,18 @@ impl<'w> Walk<'w> {
         frame.scopes.push(BTreeMap::new());
         let mark = frame.declared.len();
         let cond = self.expr(frame, &i.cond).data;
-        let bound = frame.scopes.pop().unwrap_or_default();
-        frame.declared.truncate(mark);
+        if frame.ended {
+            unshadow(&mut frame.env, frame.scopes.pop().unwrap_or_default());
+            frame.declared.truncate(mark);
+            return (Value::default(), cond);
+        }
+        // The `then` branch runs in the condition's scope, so a jump out of it leaves what the condition bound.
         let with_bound = frame.env.clone();
-        unshadow(&mut frame.env, bound.clone());
-        let before = frame.env.clone();
+        let mut before = frame.env.clone();
+        unshadow(&mut before, frame.scopes.last().cloned().unwrap_or_default());
         let mut then = self.arm(frame, &with_bound, |walk, frame| walk.block(frame, &i.then_branch));
-        unshadow(&mut then.env, bound);
+        unshadow(&mut then.env, frame.scopes.pop().unwrap_or_default());
+        frame.declared.truncate(mark);
         let otherwise = match &i.else_branch {
             Some((_, otherwise)) => self.arm(frame, &before, |walk, frame| walk.expr(frame, otherwise)),
             None => Arm { env: before.clone(), ended: false, value: Value::default() },
@@ -825,6 +863,9 @@ impl<'w> Walk<'w> {
     /// A `match`: each arm starts from what the names held before it (Rule 2.14). Its value, and its scrutinee's data.
     fn match_expr(&mut self, frame: &mut Frame, m: &syn::ExprMatch) -> (Value, BTreeSet<D>) {
         let scrutinee = self.expr(frame, &m.expr);
+        if frame.ended {
+            return (Value::default(), scrutinee.data);
+        }
         let before = frame.env.clone();
         let arms = m
             .arms
@@ -859,6 +900,9 @@ impl<'w> Walk<'w> {
             return Value::default();
         }
         let left = self.expr(frame, &b.left);
+        if frame.ended {
+            return Value::default();
+        }
         let right = if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) {
             // The right side of `&&` and `||` may not run. It runs in the scope around it, so what a let chain
             // binds holds in the branch it guards.
@@ -908,6 +952,11 @@ impl<'w> Walk<'w> {
                 }
             }
         } else if matches!(target, Expr::Path(_)) {
+            // A local keeps the type it was declared with.
+            let value = match frame.env.get(&name) {
+                Some(old) if value.ty.is_none() => Value { ty: old.ty.clone(), at: old.at.clone(), ..value },
+                _ => value,
+            };
             self.bind(frame, &name, value, true);
         }
     }
@@ -971,13 +1020,16 @@ impl<'w> Walk<'w> {
     fn arg(&mut self, frame: &mut Frame, e: &Expr) -> Value {
         match e {
             Expr::Struct(s) => self.struct_lit(frame, s, true),
-            Expr::Closure(_) => Value::default(),
+            _ if closure_of(e).is_some() => Value::default(),
             _ => self.expr(frame, e),
         }
     }
 
     fn call_expr(&mut self, frame: &mut Frame, c: &syn::ExprCall) -> Value {
         let args: Vec<Value> = c.args.iter().map(|a| self.arg(frame, a)).collect();
+        if frame.ended {
+            return Value::default();
+        }
         // A closure called where it is written runs there, its parameters bound to the arguments (Rule 1.12).
         if let Some(f) = closure_of(&c.func) {
             return self.closure(frame, f, &args, &Value::default());
@@ -1010,12 +1062,14 @@ impl<'w> Walk<'w> {
     fn method_call(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall) -> Value {
         let receiver = self.expr(frame, &m.receiver);
         let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
+        if frame.ended {
+            return Value::default();
+        }
         let closures: Vec<&syn::ExprClosure> = closures(m.args.iter());
         let name = name_of(&m.method);
         let near = frame.module.krate;
         // An alias is the type it names (`use b::Item as Thing`).
-        let decl = self.decl_of(&receiver);
-        let ty = decl.as_ref().map(|d| d.name.clone()).or_else(|| receiver.ty.as_deref().and_then(type_name));
+        let (ty, decl) = self.type_key(&receiver);
         // A trait object, an `impl Trait` or a type parameter may be any type with the method: which one runs is
         // not known, a default body included. Such a call is never entered.
         let any_type = receiver.ty.as_deref().is_some_and(|t| {
@@ -1117,7 +1171,7 @@ impl<'w> Walk<'w> {
             }
             data.extend(self.expr(frame, e).data);
         }
-        if exprs.is_empty() {
+        if frame.ended || (exprs.is_empty() && name != "vec") {
             return Value::default();
         }
         Value::of(self.made(frame, data, mac.span(), Some(format!("{name}!()"))))
@@ -1198,7 +1252,7 @@ fn closure_of(e: &Expr) -> Option<&syn::ExprClosure> {
 }
 
 fn closures<'e>(args: impl Iterator<Item = &'e Expr>) -> Vec<&'e syn::ExprClosure> {
-    args.filter_map(|a| if let Expr::Closure(c) = a { Some(c) } else { None }).collect()
+    args.filter_map(closure_of).collect()
 }
 
 /// The local a place expression starts from: `a` of `a.b[0]`.
@@ -1276,6 +1330,43 @@ fn strip(ty: &str) -> &str {
             None => return t,
         }
     }
+}
+
+/// The path a type is written with, holders included: `&Box<a::Order>` is `Box`.
+fn own_path(ty: &str) -> Option<Vec<String>> {
+    let t = strip(ty);
+    if t.starts_with("dyn ") || t.starts_with("impl ") {
+        return None;
+    }
+    let segments: Vec<String> = split_args(t).0.split("::").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    (!segments.is_empty()).then_some(segments)
+}
+
+/// What a wrapper pattern (`Some(x)`, `Ok(x)`, `Err(e)`) holds of its value's type; `None` for a tuple struct.
+/// `Err(e)` holds a `Result`'s error, its second type argument.
+fn held_of(path: &syn::Path) -> Option<fn(&str) -> Option<String>> {
+    let wrapper = path.segments.last().map(|s| name_of(&s.ident))?;
+    if !WRAPPERS.contains(&wrapper.as_str()) {
+        return None;
+    }
+    Some(if wrapper == "Err" { error_type } else { inner })
+}
+
+/// The position each element of a tuple pattern takes apart: those after a `..` count from the end when the
+/// number of fields is known, and still bind a part of the value when it is not.
+fn positions(elems: &Punctuated<Pat, Token![,]>, count: Option<usize>) -> Vec<(usize, &Pat)> {
+    let rest = elems.iter().position(|p| matches!(p, Pat::Rest(_)));
+    let after = rest.map_or(0, |r| elems.len() - r - 1);
+    let start = count.and_then(|c| c.checked_sub(after));
+    elems
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| match rest {
+            Some(r) if i == r => None,
+            Some(r) if i > r => Some((start.map_or(i, |s| s + (i - r - 1)), p)),
+            _ => Some((i, p)),
+        })
+        .collect()
 }
 
 /// A path type's head and its type arguments, split at the top level: `HashMap<K, Vec<V>>` is `HashMap`, `[K, Vec<V>]`.

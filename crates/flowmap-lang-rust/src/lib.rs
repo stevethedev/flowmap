@@ -847,6 +847,84 @@ mod tests {
         has(&trace_one(cast, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Square.area : {sq} -> {a}"]);
     }
 
+    // A type written by a path the workspace does not declare is an outside type, whatever its last name.
+    #[test]
+    fn an_outside_type_is_not_a_workspace_type_of_its_name() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub struct Client { pub worker: Worker }\nimpl Client { pub fn send(&self) -> u32 { let s = 1; s } }\n\
+                   pub fn entry(c: sdk::Client) -> u32 { c.send() + c.worker.run() }\n";
+        let trace = trace_one(src, "entry");
+        assert!(!trace.contains("src/lib.rs#Client.send"), "{trace}");
+        assert!(!trace.contains("src/lib.rs#Worker.run"), "{trace}");
+    }
+
+    #[test]
+    fn an_entry_tuple_struct_pattern_types_its_bindings() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub struct Container(pub u8, pub Worker);\n\
+                   pub fn entry(Container(_, worker): Container) -> u32 { worker.run() }\n\
+                   pub fn rest(Container(.., worker): Container) -> u32 { worker.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : {worker} -> {r}"]);
+        has(&trace_one(src, "rest"), &["exchange src/lib.rs#rest -> src/lib.rs#Worker.run : {worker} -> {r}"]);
+    }
+
+    // A `let` with no value still declares its name, of its written type.
+    #[test]
+    fn a_let_without_a_value_declares_its_name() {
+        let typed = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                     pub fn entry(x: u32) -> u32 { let worker: Worker; worker = make(x); worker.run() }\n";
+        has(&trace_one(typed, "entry"), &["-> src/lib.rs#Worker.run : "]);
+        let shadow = "pub fn entry(a: u32, b: u32) -> u32 { let y = a; { let y; y = b; let _ = y; } y }\n";
+        has(&trace_one(shadow, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b} -> {a}"]);
+    }
+
+    // Once a part of an expression ends the path, nothing after it runs.
+    #[test]
+    fn nothing_after_an_ending_operand_runs() {
+        let src = "pub fn combine(a: u32, b: u32) -> u32 { let c = a + b; c }\n\
+                   pub fn call(a: u32, b: u32) -> u32 { combine({ return a; }, { return b; }) }\n\
+                   pub fn cond(a: u32, b: u32) -> u32 { if (return a) { b } else { b } }\n\
+                   pub fn scrutinee(a: u32, b: u32) -> u32 { match (return a) { _ => b } }\n";
+        for at in ["call", "cond", "scrutinee"] {
+            let trace = trace_one(src, at);
+            has(&trace, &[&format!("exchange actor:Host -> src/lib.rs#{at} : {{a, b}} -> {{a}}")]);
+            assert!(!trace.contains("#combine"), "{trace}");
+        }
+    }
+
+    // An empty collection is still a value.
+    #[test]
+    fn an_empty_collection_is_a_value() {
+        for body in ["let items = []; items", "let r = ..; r", "let xs = vec![]; xs"] {
+            let trace = trace_one(&format!("pub fn entry() -> Vec<u32> {{ {body} }}\n"), "entry");
+            assert!(!trace.contains("-> ∅"), "{body}\n{trace}");
+        }
+        let unit = trace_one("pub fn entry() { let u = (); u }\n", "entry");
+        has(&unit, &["-> ∅"]);
+    }
+
+    // A break in an `if let` leaves the names it bound behind.
+    #[test]
+    fn a_break_in_an_if_let_leaves_its_bindings() {
+        let src = "pub fn entry(a: u32, opt: Option<u32>) -> u32 { let x = a; loop { if let Some(x) = opt { let _ = x; break; } } x }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, opt?} -> {a}"]);
+    }
+
+    // A workspace type comes before a standard holder of the same name.
+    #[test]
+    fn a_workspace_type_named_like_a_holder_is_the_workspaces() {
+        let src = "pub struct Box<T>(T);\nimpl<T> Box<T> { pub fn value(&self) -> u32 { let v = 1; v } }\n\
+                   pub fn entry(b: Box<u32>) -> u32 { b.value() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Box.value : {b} -> {v}"]);
+    }
+
+    #[test]
+    fn a_closure_in_parentheses_runs() {
+        let src = "pub fn price(i: u32) -> u32 { let p = i + 1; p }\n\
+                   pub fn entry(items: Vec<u32>) -> Vec<u32> { items.into_iter().map((|i| price(i))).collect() }\n";
+        has(&trace_one(src, "entry"), &["-> src/lib.rs#price : "]);
+    }
+
     // Rule 9.3: what a dynamic call hands back is made by no box, so a box passing it on is unbalanced.
     #[test]
     fn a_dynamic_calls_result_is_made_by_nothing() {
