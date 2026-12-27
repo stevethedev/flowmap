@@ -81,8 +81,12 @@ impl Workspace {
                     }
                     Err(e) => ws.broken.push(Broken { file: (*rel).to_owned(), line: e.line, message: e.message }),
                 }
-            } else if file_name(rel) == "Cargo.toml" {
-                match manifest(rel, text, &texts) {
+            }
+        }
+        let workspaces = workspace_deps(&texts);
+        for (rel, text) in &texts {
+            if file_name(rel) == "Cargo.toml" {
+                match manifest(rel, text, &texts, &workspaces) {
                     Ok(Some(c)) => ws.crates.push(c),
                     Ok(None) => {}
                     Err(why) => ws.unresolve(rel, &why),
@@ -99,22 +103,20 @@ impl Workspace {
         }
     }
 
-    /// From each crate root, every file its `mod` declarations reach, breadth first. A file is in each root's
-    /// tree once, so a module the library and a binary both declare is in both, and a cycle ends. Each file's
-    /// declarations count once in the diagnostics, however many trees hold it.
+    /// From each crate root, every module its `mod` declarations reach, breadth first: each module path once,
+    /// so two modules in one file (by `#[path]`) are both kept. A module whose file is already among its
+    /// ancestors' is a cycle and ends there. Each file's declarations count once in the diagnostics, however
+    /// many modules it is.
     fn walk_modules(&mut self, texts: &BTreeMap<&str, &str>) {
-        let mut seen = BTreeSet::new();
         let mut counted = BTreeSet::new();
-        let mut queue = VecDeque::new();
+        // Each module with the files of the modules above it.
+        let mut queue: VecDeque<(Module, Vec<String>)> = VecDeque::new();
         for (k, c) in self.crates.iter().enumerate() {
             for (r, root) in c.roots.iter().enumerate() {
-                queue.push_back(Module { krate: k, root: r, path: Vec::new(), file: root.file.clone(), test: false });
+                queue.push_back((Module { krate: k, root: r, path: Vec::new(), file: root.file.clone(), test: false }, Vec::new()));
             }
         }
-        while let Some(m) = queue.pop_front() {
-            if !seen.insert((m.krate, m.root, m.file.clone())) {
-                continue;
-            }
+        while let Some((m, above)) = queue.pop_front() {
             let decls: Vec<ModFact> = self.facts.get(&m.file).map(|f| f.mods.clone()).unwrap_or_default();
             let is_root = m.path.is_empty();
             let first = counted.insert(m.file.clone());
@@ -130,10 +132,14 @@ impl Workspace {
                     }
                     continue;
                 };
+                if file == m.file || above.contains(&file) {
+                    continue;
+                }
                 let mut path = m.path.clone();
                 path.extend(d.scope.iter().cloned());
                 path.push(d.name.clone());
-                queue.push_back(Module { krate: m.krate, root: m.root, path, file, test: m.test || d.test });
+                let below: Vec<String> = above.iter().cloned().chain([m.file.clone()]).collect();
+                queue.push_back((Module { krate: m.krate, root: m.root, path, file, test: m.test || d.test }, below));
             }
             self.modules.push(m);
         }
@@ -190,8 +196,48 @@ fn str_at<'t>(table: &'t Table, key: &str) -> Option<&'t str> {
     table.get(key).and_then(Value::as_str)
 }
 
-/// The crate a manifest describes, or `None` for a workspace-only manifest.
-fn manifest(rel: &str, text: &str, texts: &BTreeMap<&str, &str>) -> Result<Option<Crate>, String> {
+/// One entry of a dependency table.
+struct Dep {
+    /// The name code uses for it: its key, `-` read as `_`.
+    name: String,
+    package: String,
+    /// `workspace = true`: its package is the workspace's entry's.
+    inherited: bool,
+}
+
+fn deps_of(section: &Table) -> impl Iterator<Item = Dep> + '_ {
+    section.iter().map(|(key, value)| {
+        let table = value.as_table();
+        Dep {
+            name: key.replace('-', "_"),
+            package: table.and_then(|t| str_at(t, "package")).unwrap_or(key).to_owned(),
+            inherited: table.and_then(|t| t.get("workspace")).and_then(Value::as_bool) == Some(true),
+        }
+    })
+}
+
+/// Each workspace manifest's `[workspace.dependencies]`, by the workspace's folder. A manifest that does not
+/// read is reported when it is read as a crate.
+fn workspace_deps(texts: &BTreeMap<&str, &str>) -> BTreeMap<String, BTreeMap<String, String>> {
+    texts
+        .iter()
+        .filter(|(rel, _)| file_name(rel) == "Cargo.toml")
+        .filter_map(|(rel, text)| {
+            let table: Table = text.parse().ok()?;
+            let deps = table.get("workspace")?.as_table()?.get("dependencies").and_then(Value::as_table);
+            Some((dir_of(rel).to_owned(), deps.map(|d| deps_of(d).map(|d| (d.name, d.package)).collect()).unwrap_or_default()))
+        })
+        .collect()
+}
+
+/// The crate a manifest describes, or `None` for a workspace-only manifest. A dependency with
+/// `workspace = true` takes its package from the nearest workspace around the crate.
+fn manifest(
+    rel: &str,
+    text: &str,
+    texts: &BTreeMap<&str, &str>,
+    workspaces: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<Option<Crate>, String> {
     let table: Table = text.parse().map_err(|e: toml::de::Error| format!("Cargo.toml: {}", e.message()))?;
     let Some(package) = table.get("package").and_then(Value::as_table) else { return Ok(None) };
     let name = str_at(package, "name").ok_or("Cargo.toml: [package] has no name")?.to_owned();
@@ -206,10 +252,13 @@ fn manifest(rel: &str, text: &str, texts: &BTreeMap<&str, &str>) -> Result<Optio
     {
         roots.push(Root { file, kind: RootKind::Lib });
     }
-    // Targets the manifest names are kept as written, even when they share a file.
+    // Targets the manifest names are kept as written, even when they share a file; every name it declares is
+    // taken, found or not.
     let mut explicit: Vec<(String, String)> = Vec::new();
+    let mut named: BTreeSet<String> = BTreeSet::new();
     for bin in table.get("bin").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_table) {
         let Some(bin_name) = str_at(bin, "name") else { continue };
+        named.insert(bin_name.to_owned());
         // A written path is the only place looked; without one, Cargo's default places.
         let file = str_at(bin, "path").map_or_else(
             || {
@@ -223,7 +272,7 @@ fn manifest(rel: &str, text: &str, texts: &BTreeMap<&str, &str>) -> Result<Optio
         );
         explicit.extend(file.map(|f| (bin_name.to_owned(), f)));
     }
-    // Inferred ones give way to a named target with their name or file.
+    // Inferred ones give way to a named binary with their name or file; one may share the library's file.
     let mut inferred: Vec<(String, String)> = Vec::new();
     if package.get("autobins").and_then(Value::as_bool) != Some(false) {
         inferred.extend(at("src/main.rs").map(|f| (name.clone(), f)));
@@ -240,10 +289,8 @@ fn manifest(rel: &str, text: &str, texts: &BTreeMap<&str, &str>) -> Result<Optio
             inferred.push((bin_name.to_owned(), file.to_owned()));
         }
     }
-    let mut taken: BTreeSet<String> = roots.iter().map(|r| r.file.clone()).chain(explicit.iter().map(|(_, f)| f.clone())).collect();
-    let named: BTreeSet<&str> = explicit.iter().map(|(n, _)| n.as_str()).collect();
-    let inferred: Vec<(String, String)> =
-        inferred.into_iter().filter(|(n, f)| !named.contains(n.as_str()) && taken.insert(f.clone())).collect();
+    let mut taken: BTreeSet<String> = explicit.iter().map(|(_, f)| f.clone()).collect();
+    let inferred: Vec<(String, String)> = inferred.into_iter().filter(|(n, f)| !named.contains(n) && taken.insert(f.clone())).collect();
     roots.extend(explicit.into_iter().chain(inferred).map(|(bin_name, file)| Root { file, kind: RootKind::Bin(bin_name) }));
     let mut deps = BTreeMap::new();
     // Dependencies for every platform, then each `[target.'cfg(…)'.dependencies]`.
@@ -251,10 +298,15 @@ fn manifest(rel: &str, text: &str, texts: &BTreeMap<&str, &str>) -> Result<Optio
     let sections = std::iter::once(&table).chain(targets).flat_map(|t| {
         ["dependencies", "dev-dependencies", "build-dependencies"].into_iter().filter_map(|s| t.get(s).and_then(Value::as_table))
     });
+    let workspace = workspaces
+        .iter()
+        .filter(|(w, _)| w.is_empty() || *w == &dir || dir.starts_with(&format!("{w}/")))
+        .max_by_key(|(w, _)| w.len())
+        .map(|(_, d)| d);
     for section in sections {
-        for (key, value) in section {
-            let package = value.as_table().and_then(|t| str_at(t, "package")).unwrap_or(key);
-            deps.insert(key.replace('-', "_"), package.to_owned());
+        for d in deps_of(section) {
+            let package = if d.inherited { workspace.and_then(|w| w.get(&d.name)).cloned().unwrap_or(d.package) } else { d.package };
+            deps.insert(d.name, package);
         }
     }
     Ok(Some(Crate { name, lib, dir, roots, deps }))
@@ -426,5 +478,47 @@ mod tests {
         ]);
         assert_eq!((w.mod_decls, w.mod_resolved, w.unresolved.len()), (3, 2, 1), "{:?}", w.unresolved);
         assert_eq!(w.crates[0].deps.get("nix").map(String::as_str), Some("nix"));
+    }
+
+    #[test]
+    fn two_modules_one_file_are_both_kept_and_a_raw_name_resolves() {
+        let w = ws(&[
+            ("Cargo.toml", "[package]\nname = \"k\"\n"),
+            ("src/lib.rs", "#[path = \"shared.rs\"]\nmod a;\n#[path = \"shared.rs\"]\nmod b;\nmod r#type;\n"),
+            ("src/shared.rs", "mod child;"),
+            ("src/shared/child.rs", ""),
+            ("src/type.rs", ""),
+        ]);
+        let paths: Vec<String> = w.modules.iter().map(|m| m.path.join("::")).collect();
+        assert_eq!(paths, ["", "a", "b", "type", "a::child", "b::child"]);
+        assert_eq!((w.mod_decls, w.mod_resolved), (4, 4));
+    }
+
+    #[test]
+    fn an_inferred_binary_may_share_the_librarys_file() {
+        let w = ws(&[("Cargo.toml", "[package]\nname = \"k\"\n[lib]\npath = \"src/main.rs\"\n"), ("src/main.rs", "fn main() {}")]);
+        assert_eq!(roots(&w), [("src/main.rs", &RootKind::Lib), ("src/main.rs", &RootKind::Bin("k".into()))]);
+    }
+
+    #[test]
+    fn a_declared_binary_keeps_its_name_when_its_file_is_missing() {
+        let w = ws(&[
+            ("Cargo.toml", "[package]\nname = \"k\"\n[[bin]]\nname = \"tool\"\npath = \"missing.rs\"\n"),
+            ("src/bin/tool.rs", "fn main() {}"),
+        ]);
+        assert!(roots(&w).is_empty(), "{:?}", roots(&w));
+    }
+
+    #[test]
+    fn an_inherited_dependency_takes_the_workspaces_package() {
+        let w = ws(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\nstore = { package = \"my-store\", path = \"store\" }\n",
+            ),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\nstore = { workspace = true }\nserde = { workspace = true }\n"),
+        ]);
+        assert_eq!(w.crates[0].deps.get("store").map(String::as_str), Some("my-store"));
+        assert_eq!(w.crates[0].deps.get("serde").map(String::as_str), Some("serde"));
     }
 }

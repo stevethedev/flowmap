@@ -156,8 +156,10 @@ struct Main<'w> {
     line: u32,
 }
 
-/// Every binary's `fn main`, run by the User: one per entry, even when two targets share a file. A binary's
-/// name is its id, with its package's in front when another package has a binary of that name.
+/// Every binary's `fn main`, run by the User: one per entry, even when two targets share a file, and only
+/// entries analysis accepts (a `main` per platform is ambiguous until cfg alternatives are told apart). A
+/// binary's name is its id, with its package's in front when another package has a binary of that name, and
+/// `-2`, `-3` … after an id already given.
 fn suggestions(ws: &Workspace) -> Vec<Suggestion> {
     let mut entries = BTreeSet::new();
     let mains: Vec<Main<'_>> = ws
@@ -166,16 +168,22 @@ fn suggestions(ws: &Workspace) -> Vec<Suggestion> {
         .flat_map(|c| c.roots.iter().map(move |r| (c, r)))
         .filter_map(|(c, root)| {
             let RootKind::Bin(bin) = &root.kind else { return None };
-            let main = ws.facts.get(&root.file)?.fns.iter().find(|f| f.local_id() == "main" && !f.test)?;
+            let (_, main) = ws.function(&format!("{}#main", root.file)).ok().filter(|(_, f)| !f.test)?;
             Some(Main { package: &c.name, bin, file: &root.file, line: main.line })
         })
         .filter(|m| entries.insert(m.file))
         .collect();
     let packages_with = |bin: &str| mains.iter().filter(|m| m.bin == bin).map(|m| m.package).collect::<BTreeSet<_>>().len();
+    let mut ids = BTreeSet::new();
     mains
         .iter()
         .map(|m| {
-            let id = if packages_with(m.bin) > 1 { slug(&format!("{}-{}", m.package, m.bin)) } else { slug(m.bin) };
+            let base = if packages_with(m.bin) > 1 { slug(&format!("{}-{}", m.package, m.bin)) } else { slug(m.bin) };
+            // Fewer ids are taken than there are binaries, so one of these is free.
+            let id = (1..=mains.len() + 1)
+                .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+                .find(|id| ids.insert(id.clone()))
+                .unwrap_or(base);
             let entry = Entry { entry: format!("{}#main", m.file), actor: "User".into(), event: None, site: None, language: None };
             Suggestion { id, title: m.bin.to_owned(), entry, at: format!("{}:{}", m.file, m.line), package: Some(m.package.to_owned()) }
         })
@@ -425,5 +433,18 @@ mod tests {
         ]);
         let ids: Vec<String> = suggestions(&read(&fs)).into_iter().map(|s| s.id).collect();
         assert_eq!(ids, ["tool", "twin"]);
+    }
+
+    #[test]
+    fn a_main_per_platform_is_not_suggested_and_ids_stay_unique() {
+        let fs = files(&[
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("a/src/main.rs", "#[cfg(unix)]\nfn main() {}\n#[cfg(windows)]\nfn main() {}\n"),
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("b/src/bin/foo-bar.rs", "fn main() {}"),
+            ("b/src/bin/foo_bar.rs", "fn main() {}"),
+        ]);
+        let ids: Vec<String> = suggestions(&read(&fs)).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["foo-bar", "foo-bar-2"]);
     }
 }

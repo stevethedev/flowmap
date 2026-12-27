@@ -133,9 +133,10 @@ pub(crate) fn read(text: &str) -> Result<Facts, Unparsed> {
 /// in tests.
 fn is_cfg_test(attr: &Attribute) -> bool {
     match &attr.meta {
-        Meta::Path(p) => p.segments.last().is_some_and(|s| s.ident == "test"),
         Meta::List(l) if l.path.is_ident("cfg") => l.parse_args::<Meta>().is_ok_and(|m| needs_test(&m)),
-        Meta::List(_) | Meta::NameValue(_) => false,
+        // `#[test]`, `#[tokio::test]`, `#[tokio::test(flavor = "multi_thread")]`.
+        Meta::Path(p) | Meta::List(syn::MetaList { path: p, .. }) => p.segments.last().is_some_and(|s| s.ident == "test"),
+        Meta::NameValue(_) => false,
     }
 }
 
@@ -225,7 +226,8 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
             Item::Use(u) => uses(&u.tree, &mut Vec::new(), scope, line_of(u.use_token.span), out),
             Item::Mod(m) => {
                 let test = test || m.attrs.iter().any(is_cfg_test);
-                let name = m.ident.to_string();
+                // `mod r#type;` is the module `type`, in `type.rs`.
+                let name = m.ident.unraw().to_string();
                 let path_attr = path_attr(&m.attrs);
                 let line = line_of(m.ident.span());
                 let fact = ModFact {
@@ -648,5 +650,13 @@ mod tests { fn checks() {} }
         .unwrap();
         let ids: Vec<String> = f.fns.iter().map(FnFact::local_id).collect();
         assert_eq!(ids, ["[u8].name", "(u8, u8).name", "name"]);
+    }
+
+    #[test]
+    fn a_test_attribute_with_arguments_is_a_test_and_a_raw_module_name_loses_r_hash() {
+        let f = read("#[tokio::test(flavor = \"multi_thread\")] async fn a() {}\nmod r#type;\nmod r#loop { mod inner; }\n").unwrap();
+        assert!(f.fns[0].test);
+        let mods: Vec<(&str, String)> = f.mods.iter().map(|m| (m.name.as_str(), m.dirs.join("/"))).collect();
+        assert_eq!(mods, [("type", String::new()), ("loop", String::new()), ("inner", "loop".to_owned())]);
     }
 }
