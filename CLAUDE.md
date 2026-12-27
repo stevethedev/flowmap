@@ -31,7 +31,8 @@ crates/flowmap-model  what an analysis found, in no language's terms: model.rs (
 crates/flowmap-lang-ts the TypeScript/JavaScript frontend: workspace.rs (oxc facts), flow.rs (use-case walk), suggest.rs,
                       check.rs, tsgo.rs (Tier 2); `TypeScript` implements Language, `Tsgo` is its Session
 crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macros are never expanded): facts.rs (one file's
-                      items), workspace.rs (crates from Cargo.toml, module trees); not yet in `Languages::default`
+                      items), workspace.rs (crates from Cargo.toml, module trees), resolve.rs (paths to functions, methods
+                      by written type), walk.rs (Rules 1, 2, 4); not yet in `Languages::default`
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates

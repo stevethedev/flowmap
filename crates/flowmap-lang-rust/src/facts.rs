@@ -113,12 +113,12 @@ pub(crate) struct Unparsed {
 }
 
 /// An identifier as code means it: `r#type` is `type`.
-fn name_of(ident: &proc_macro2::Ident) -> String {
+pub(crate) fn name_of(ident: &proc_macro2::Ident) -> String {
     ident.unraw().to_string()
 }
 
 /// The line a span starts on.
-fn line_of(span: proc_macro2::Span) -> u32 {
+pub(crate) fn line_of(span: proc_macro2::Span) -> u32 {
     u32::try_from(span.start().line).unwrap_or(u32::MAX)
 }
 

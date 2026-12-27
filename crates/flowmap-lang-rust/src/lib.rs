@@ -2,13 +2,16 @@
 //! TOML, and never runs anything in them: no `cargo`, no build script, no proc macro, no `rustc`; macros are
 //! never expanded. Tier 1 only.
 //!
-//! So far it reads the code ([`facts`], [`workspace`]) and reports a use case's entry: the actor's exchange with
-//! the entry function, its parameters as what the actor gives. The walk through the entry's body comes next.
+//! It reads the code ([`facts`], [`workspace`]), looks names up ([`resolve`]) and walks a use case from its entry
+//! ([`walk`]): calls into the workspace are exchanges, data keep one name, and projections are parts (Rules 1, 2
+//! and 4). Stores, mutation and actors come next.
 
 mod facts;
+mod resolve;
+mod walk;
 mod workspace;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,11 +19,13 @@ use flowmap_model::catalog::Catalog;
 use flowmap_model::diagnostics::Diagnostics;
 use flowmap_model::health::Health;
 use flowmap_model::lang::{Done, Files, Kept, Language, Session, Settings, entry_file};
-use flowmap_model::model::{Datum, Exchange, Model, Names, Parts};
+use flowmap_model::model::{Datum, Exchange, Model, Names};
 use flowmap_model::suggestion::{Suggestion, slug};
 use flowmap_model::{AnalyzeError, Entry};
 
 use crate::facts::FnFact;
+use crate::resolve::{Callee, Index, ModKey};
+use crate::walk::{Value, Walk};
 use crate::workspace::{RootKind, Workspace};
 
 /// The Rust language: `.rs` files, and `Cargo.toml` for crates.
@@ -107,34 +112,48 @@ impl Workspace {
 }
 
 /// The model of `entry`: the actor hands the entry function its parameters (a method's receiver is not
-/// something the actor gives) and gets back nothing yet; the walk through its body is still to come.
-fn model(ws: &Workspace, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
+/// something the actor gives), and the walk through its body finds the rest (Rules 1, 2 and 4).
+fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
     if let Some(site) = &entry.site {
         return Err(AnalyzeError::SiteNotFound(format!("{site}: {NO_SITES}")));
     }
     let (file, f) = ws.function(&entry.entry).map_err(|l| l.error(&entry.entry))?;
     let at = format!("{file}:{}", f.line);
-    let mut parts = Parts::default();
-    parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
-    parts.code.insert(entry.entry.clone(), at.clone());
+    // The walk parses each file it enters; their spans are freed when it is done.
+    let _spans = Spans;
+    let index = Index::new(ws);
+    // A file in no module tree still runs; only its paths from the crate's root do not resolve.
+    let module = index.module_of(file, &f.scope).unwrap_or(ModKey { krate: usize::MAX, root: 0, path: Vec::new() });
+    let callee = Callee { id: entry.entry.clone(), file, fact: f, module };
+    let texts = files.as_slice().iter().map(|(rel, text)| (rel.as_str(), text.as_str())).collect();
+    let mut walk = Walk::new(&index, texts);
+    walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
+    let mut env = BTreeMap::new();
     let mut given = BTreeSet::new();
     // A pattern gives each name it binds; `_` gives nothing.
-    for name in f.params.iter().filter(|p| p.name != "self").flat_map(|p| &p.bindings) {
-        parts.data.push(Datum {
-            name: Some(name.clone()),
-            site: Some(at.clone()),
-            at: Some(at.clone()),
-            // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
-            locals: vec![(entry.entry.clone(), name.clone())],
-            ..Datum::default()
-        });
-        given.insert(parts.data.len() - 1);
+    for p in f.params.iter().filter(|p| p.name != "self") {
+        let one = p.bindings.len() == 1;
+        for name in &p.bindings {
+            let d = walk.given(Datum {
+                name: Some(name.clone()),
+                site: Some(at.clone()),
+                at: Some(at.clone()),
+                optional: one && p.ty.starts_with("Option<"),
+                // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
+                locals: vec![(entry.entry.clone(), name.clone())],
+                ..Datum::default()
+            });
+            env.insert(name.clone(), Value::typed(d, one.then(|| p.ty.clone())));
+            given.insert(d);
+        }
     }
+    let got = walk.enter(&callee, env);
+    let mut parts = walk.parts;
     parts.exchanges.push(Exchange {
         asker: format!("actor:{}", entry.actor),
         answerer: entry.entry.clone(),
         given,
-        got: BTreeSet::new(),
+        got: got.data,
         case: 0,
         when: None,
         written: None,
@@ -235,7 +254,7 @@ impl Language for Rust {
     }
 
     fn analyze_files(&self, _root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<Model, AnalyzeError> {
-        model(&read(files), entry, &settings.names)
+        model(&read(files), files, entry, &settings.names)
     }
 
     fn analyze_each(
@@ -246,12 +265,13 @@ impl Language for Rust {
         stop: &AtomicBool,
         done: &Done<'_>,
     ) -> Result<(), AnalyzeError> {
-        let ws = read(&Files::load(src, self)?);
+        let files = Files::load(src, self)?;
+        let ws = read(&files);
         for (i, (entry, names)) in cases.iter().enumerate() {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            done(i, model(&ws, entry, names));
+            done(i, model(&ws, &files, entry, names));
         }
         Ok(())
     }
@@ -305,6 +325,218 @@ mod tests {
             "pub struct Store;\nimpl Store {\n    pub fn open() -> Self { Self }\n    pub fn add(&mut self, title: String) {}\n}\n",
         ),
     ];
+
+    /// The function-level trace of `entry` (actor Host) in a crate `k` of `files`.
+    fn trace_of(sources: &[(&str, &str)], at: &str) -> String {
+        let mut all = vec![("Cargo.toml", "[package]\nname = \"k\"\n")];
+        all.extend_from_slice(sources);
+        let mut e = entry(at);
+        e.actor = "Host".into();
+        let m = Rust.analyze_files(Path::new("."), &files(&all), &e, &settings()).unwrap();
+        m.trace_at(Level::Function).to_string()
+    }
+
+    // Rule 1, fixture exchanges/basic in Rust: a call into the workspace is an exchange; an unbound returned
+    // struct takes the caller's binding's name.
+    #[test]
+    fn a_call_is_an_exchange_and_a_returned_struct_takes_the_callers_name() {
+        let trace = trace_of(
+            &[
+                ("src/lib.rs", "mod app;\nmod cards;\n"),
+                (
+                    "src/app.rs",
+                    "use crate::cards::{make_card, BusinessCard};\n\n\
+                     pub fn on_submit(name: String, email: String, phone: Option<String>) -> BusinessCard {\n\
+                     \x20   let card = make_card(name, email, phone);\n\
+                     \x20   card\n}\n",
+                ),
+                (
+                    "src/cards.rs",
+                    "pub struct BusinessCard { pub name: String, pub email: String, pub phone: Option<String> }\n\n\
+                     pub fn make_card(name: String, email: String, phone: Option<String>) -> BusinessCard {\n\
+                     \x20   BusinessCard { name, email, phone }\n}\n",
+                ),
+            ],
+            "src/app.rs#on_submit",
+        );
+        assert_eq!(
+            trace,
+            "actor Host : entry src/app.rs#on_submit\n\
+             exchange actor:Host -> src/app.rs#on_submit : {email, name, phone?} -> {card}\n\
+             exchange src/app.rs#on_submit -> src/cards.rs#make_card : {email, name, phone?} -> {card}\n\
+             annotate src/cards.rs#make_card : creates {card} from {email, name, phone?}\n"
+        );
+    }
+
+    // Rule 2, fixture identity/rename in Rust: a datum keeps its name through every binding, and a struct
+    // literal handed to a call is what it holds, each named by its key.
+    #[test]
+    fn a_datum_keeps_one_name_through_every_binding() {
+        let trace = trace_of(
+            &[
+                ("src/lib.rs", "mod app;\nmod store;\n"),
+                (
+                    "src/app.rs",
+                    "use crate::store::{save, Opts, Receipt};\n\n\
+                     pub fn on_save(draft: String) -> Receipt {\n\
+                     \x20   let confirmation = save(draft, Opts { tag: \"note\" });\n\
+                     \x20   confirmation\n}\n",
+                ),
+                (
+                    "src/store.rs",
+                    "pub struct Opts { pub tag: &'static str }\n\
+                     pub struct Receipt { pub id: usize, pub tag: &'static str }\n\n\
+                     pub fn save(doc: String, opts: Opts) -> Receipt {\n\
+                     \x20   let receipt = persist(doc, opts.tag);\n\
+                     \x20   receipt\n}\n\n\
+                     fn persist(record: String, tag: &'static str) -> Receipt {\n\
+                     \x20   Receipt { id: record.len(), tag }\n}\n",
+                ),
+            ],
+            "src/app.rs#on_save",
+        );
+        assert_eq!(
+            trace,
+            "actor Host : entry src/app.rs#on_save\n\
+             exchange actor:Host -> src/app.rs#on_save : {draft} -> {receipt}\n\
+             exchange src/app.rs#on_save -> src/store.rs#save : {draft, tag} -> {receipt}\n\
+             exchange src/store.rs#save -> src/store.rs#persist : {draft, tag} -> {receipt}\n\
+             annotate src/app.rs#on_save : creates {tag}\n\
+             annotate src/store.rs#persist : creates {receipt} from {draft, tag}\n\
+             name draft : src/app.rs#on_save=draft src/store.rs#persist=record src/store.rs#save=doc\n\
+             name receipt : src/app.rs#on_save=confirmation src/store.rs#save=receipt\n\
+             name tag : src/app.rs#on_save=tag src/store.rs#persist=tag src/store.rs#save=opts.tag\n"
+        );
+    }
+
+    // Rule 4, fixture annotations/projections in Rust: destructuring makes parts, a loop element is traced to
+    // its collection, and an accumulator is one creation.
+    #[test]
+    fn projections_are_parts_and_an_accumulator_is_one_creation() {
+        let trace = trace_of(
+            &[
+                ("src/lib.rs", "mod order;\nmod sum;\n"),
+                (
+                    "src/order.rs",
+                    "use crate::sum::total;\n\n\
+                     pub struct Item { pub price: u32 }\n\
+                     pub struct Order { pub items: Vec<Item>, pub coupon: Option<String> }\n\
+                     pub struct Summary { pub total: u32, pub coupon: Option<String> }\n\n\
+                     pub fn summarize(order: Order) -> Summary {\n\
+                     \x20   let Order { items, coupon } = order;\n\
+                     \x20   let t = total(&items);\n\
+                     \x20   let summary = Summary { total: t, coupon };\n\
+                     \x20   summary\n}\n",
+                ),
+                (
+                    "src/sum.rs",
+                    "use crate::order::Item;\n\n\
+                     pub fn total(items: &[Item]) -> u32 {\n\
+                     \x20   let mut sum = 0;\n\
+                     \x20   for item in items {\n\
+                     \x20       sum += item.price;\n\
+                     \x20   }\n\
+                     \x20   sum\n}\n",
+                ),
+            ],
+            "src/order.rs#summarize",
+        );
+        assert_eq!(
+            trace,
+            "actor Host : entry src/order.rs#summarize\n\
+             exchange actor:Host -> src/order.rs#summarize : {order} -> {summary}\n\
+             exchange src/order.rs#summarize -> src/sum.rs#total : {items} -> {sum}\n\
+             annotate src/order.rs#summarize : creates {summary} from {coupon?, sum}\n\
+             annotate src/sum.rs#total : creates {sum} from {items}\n\
+             name sum : src/order.rs#summarize=t src/sum.rs#total=sum\n\
+             part coupon of order\n\
+             part items of order\n"
+        );
+    }
+
+    // Rule 1: a method is found by its receiver's written type, `Self::new` by the impl's own type, and what a
+    // constructor returns is typed by it.
+    #[test]
+    fn methods_are_found_by_the_receivers_type() {
+        let shop = "pub struct Cart { pub items: Vec<u32> }\n\
+                    impl Cart {\n\
+                    \x20   pub fn new(items: Vec<u32>) -> Self { Self { items } }\n\
+                    \x20   pub fn empty() -> Self { Self::new(Vec::new()) }\n\
+                    \x20   pub fn total(&self) -> u32 { self.items.iter().sum() }\n}\n\
+                    pub fn checkout() -> u32 {\n\
+                    \x20   let cart = Cart::empty();\n\
+                    \x20   let paid = cart.total();\n\
+                    \x20   paid\n}\n";
+        let trace = trace_of(&[("src/lib.rs", "mod shop;\n"), ("src/shop.rs", shop)], "src/shop.rs#checkout");
+        for line in [
+            "exchange src/shop.rs#checkout -> src/shop.rs#Cart.empty : ∅ -> {cart}",
+            "exchange src/shop.rs#Cart.empty -> src/shop.rs#Cart.new : {items} -> {cart}",
+            "annotate src/shop.rs#Cart.new : creates {cart} from {items}",
+            "exchange src/shop.rs#checkout -> src/shop.rs#Cart.total : {cart} -> {paid}",
+            "annotate src/shop.rs#Cart.total : creates {paid} from {cart}",
+        ] {
+            assert!(trace.contains(line), "{line}\n{trace}");
+        }
+    }
+
+    // A trait object, an `impl Trait` or a type parameter may be any type with the method: a gap, not a guess.
+    #[test]
+    fn a_call_through_a_trait_object_or_a_type_parameter_is_a_gap() {
+        let shapes = "pub trait Shape { fn area(&self) -> u32; }\n\
+                      pub struct Square(pub u32);\n\
+                      impl Shape for Square { fn area(&self) -> u32 { self.0 * self.0 } }\n\
+                      pub fn measure(s: &dyn Shape) -> u32 { s.area() }\n\
+                      pub fn measure_any<T: Shape>(t: &T) -> u32 { t.area() }\n\
+                      pub fn both(s: &dyn Shape, t: &Square) -> u32 { measure(s) + measure_any(t) }\n";
+        let trace = trace_of(&[("src/lib.rs", shapes)], "src/lib.rs#both");
+        assert!(trace.contains("gap src/lib.rs#measure : dynamic-dispatch s.area"), "{trace}");
+        assert!(trace.contains("gap src/lib.rs#measure_any : dynamic-dispatch t.area"), "{trace}");
+        assert!(!trace.contains("Square.area"), "{trace}");
+    }
+
+    // Rule 1.12: a function calling itself is an exchange with itself, and is not entered again; what that call
+    // gets back is nothing.
+    #[test]
+    fn a_recursive_call_is_not_entered_again() {
+        let src = "pub fn count(n: u32) -> u32 { let m = n + 1; let k = if n == 0 { m } else { count(m) }; k }\n";
+        let trace = trace_of(&[("src/lib.rs", src)], "src/lib.rs#count");
+        // The recursive branch gets nothing back, so `k` is `m` alone (Rule 2.14).
+        assert!(trace.contains("exchange actor:Host -> src/lib.rs#count : {n} -> {m}"), "{trace}");
+        assert!(trace.contains("annotate src/lib.rs#count : creates {m} from {n}"), "{trace}");
+    }
+
+    // A crate's dependencies on other workspace packages are followed: `shared::greet` is a call into it.
+    #[test]
+    fn a_call_into_another_workspace_crate_is_an_exchange() {
+        let fs = files(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"shared\"]\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\nshared = { path = \"../shared\" }\n"),
+            (
+                "app/src/main.rs",
+                "fn main() {}\nfn hello() -> String {\n    let line = shared::greet(String::from(\"world\"));\n    line\n}\n",
+            ),
+            ("shared/Cargo.toml", "[package]\nname = \"shared\"\n"),
+            ("shared/src/lib.rs", "pub fn greet(who: String) -> String { format!(\"hello {who}\") }\n"),
+        ]);
+        let m = Rust.analyze_files(Path::new("."), &fs, &entry("app/src/main.rs#hello"), &settings()).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange app/src/main.rs#hello -> shared/src/lib.rs#greet : {who} -> {line}"), "{trace}");
+    }
+
+    // Rule 1.17: a closure handed to a call outside the workspace runs where it is written, with an element of
+    // the receiver, so the calls it makes are exchanges of the box that holds it.
+    #[test]
+    fn a_closure_handed_to_an_iterator_runs_in_its_box() {
+        let src = "pub struct Item { pub price: u32 }\n\
+                   fn price(item: &Item) -> u32 { item.price }\n\
+                   pub fn total(items: Vec<Item>) -> u32 {\n\
+                   \x20   let sum = items.iter().map(|i| price(i)).sum();\n\
+                   \x20   sum\n}\n";
+        let trace = trace_of(&[("src/lib.rs", src)], "src/lib.rs#total");
+        assert!(trace.contains("exchange src/lib.rs#total -> src/lib.rs#price"), "{trace}");
+        // `i` crosses into `price`, so it is not traced through to `items` (Rule 4.4).
+        assert!(trace.contains("annotate src/lib.rs#total : creates {sum} from {i, items}"), "{trace}");
+    }
 
     #[test]
     fn keeps_rust_sources_and_manifests_and_skips_build_output() {
@@ -376,6 +608,10 @@ mod tests {
         assert!(ws.crates.iter().any(|c| c.lib == "flowmap_lang_rust"));
         let s = Rust.suggest(&root, &Catalog::default()).unwrap();
         assert!(s.iter().any(|s| s.entry.entry == "crates/flowmap-cli/src/main.rs#main"), "{s:?}");
+        let files = Files::load(&root, &Rust).unwrap();
+        let m = Rust.analyze_files(&root, &files, &entry("crates/flowmap-cli/src/main.rs#main"), &settings()).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange crates/flowmap-cli/src/main.rs#main -> crates/flowmap-cli/src/main.rs#run : {args}"), "{trace}");
     }
 
     #[test]
