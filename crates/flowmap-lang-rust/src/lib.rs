@@ -839,6 +839,9 @@ mod tests {
         has(&trace_one(shadow, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, c, opt?} -> {0, opt?}"]);
         let twice = "pub fn entry(a: Option<u32>, b: Option<u32>) -> u32 { if let Some(x) = a && let Some(x) = b { x } else { 0 } }\n";
         has(&trace_one(twice, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a?, b?} -> {0, b?}"]);
+        // A name the right side binds in a block of its own is not one it binds for the branch.
+        let inner = "pub fn entry(c: bool, a: u32, b: u32) -> u32 { let mut x = a; let _ = c && { x = b; let x = 1; x > 0 }; x }\n";
+        has(&trace_one(inner, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {a, b}"]);
         let cast = "pub struct Square;\nimpl Square { pub fn area(&self) -> u32 { let a = 1; a } }\n\
                     pub fn entry(sq: Square) -> u32 { let s = sq as _; s.area() }\n";
         has(&trace_one(cast, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Square.area : {sq} -> {a}"]);

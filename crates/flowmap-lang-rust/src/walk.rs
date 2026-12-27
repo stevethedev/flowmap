@@ -147,7 +147,8 @@ struct Frame {
     env: Env,
     /// For each block, closure or arm being walked, innermost last, what each name it binds held before it.
     scopes: Vec<BTreeMap<String, Option<Value>>>,
-    /// Every name declared so far, in order, rebinding included: what one expression declared is what it added.
+    /// The names declared in the scopes still open, in order, rebinding included: what one expression declared
+    /// in the scope around it is what it added.
     declared: Vec<String>,
     /// Set when the path being walked has stopped at a `return`, `break` or `continue`, until a loop or block
     /// it jumps out of is left.
@@ -433,8 +434,10 @@ impl<'w> Walk<'w> {
     /// Runs `walk` in a new scope: what it declares is gone after it, and what it hid is back.
     fn scoped<T>(&mut self, frame: &mut Frame, walk: impl FnOnce(&mut Self, &mut Frame) -> T) -> T {
         frame.scopes.push(BTreeMap::new());
+        let mark = frame.declared.len();
         let out = walk(self, frame);
         unshadow(&mut frame.env, frame.scopes.pop().unwrap_or_default());
+        frame.declared.truncate(mark);
         out
     }
 
@@ -803,8 +806,10 @@ impl<'w> Walk<'w> {
     fn if_expr(&mut self, frame: &mut Frame, i: &syn::ExprIf) -> (Value, BTreeSet<D>) {
         // The condition runs on every way through; what an `if let` binds holds only in the `then` branch.
         frame.scopes.push(BTreeMap::new());
+        let mark = frame.declared.len();
         let cond = self.expr(frame, &i.cond).data;
         let bound = frame.scopes.pop().unwrap_or_default();
+        frame.declared.truncate(mark);
         let with_bound = frame.env.clone();
         unshadow(&mut frame.env, bound.clone());
         let before = frame.env.clone();
