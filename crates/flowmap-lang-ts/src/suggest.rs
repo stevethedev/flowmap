@@ -40,7 +40,7 @@ const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head"
 ///
 /// `AnalyzeError::Io` when `src` cannot be read.
 pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
-    suggest_with(src, &Catalog::builtin())
+    suggest_with(src, &crate::builtin_catalog())
 }
 
 /// As `suggest`, with `catalog`'s entry points (Rule 6.15): the built-in ones and a
@@ -4282,7 +4282,7 @@ mod tests {
             Path::new("/src"),
             files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
         );
-        let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
+        let catalog = crate::builtin_catalog().with(Catalog::parse(catalog).unwrap());
         let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
         let mut broken = Vec::new();
         let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
@@ -4411,7 +4411,7 @@ mod tests {
         let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
         let mut broken = Vec::new();
         let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
-        let catalog = Catalog::builtin();
+        let catalog = crate::builtin_catalog();
         let ws = crate::workspace::Workspace::index(&sources, &programs, &catalog);
         let imports = &ws.files.at(0).imports;
         let read: Vec<(Option<&str>, bool, bool)> = programs[0]
@@ -4455,7 +4455,7 @@ mod tests {
         let main = "export const makeHandlers = () => ({ open: () => \"opened\" });\n\
                     export function Other() {\n  return <button onClick={open}>x</button>;\n}\n";
         let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.tsx".to_owned(), main.to_owned())]);
-        let catalog = Catalog::builtin();
+        let catalog = crate::builtin_catalog();
         let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
         let mut broken = Vec::new();
         let programs = crate::workspace::parse(&sources, &allocs, &mut broken);
@@ -4478,7 +4478,7 @@ mod tests {
         let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
         let e =
             crate::Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()), language: None };
-        crate::check::check_sources(&sources, &[("s".to_owned(), e)], &Catalog::builtin()).remove(0).problem
+        crate::check::check_sources(&sources, &[("s".to_owned(), e)], &crate::builtin_catalog()).remove(0).problem
     }
 
     /// A block's own `const` hides the options and the client of its name only until it ends: the
@@ -4536,7 +4536,7 @@ mod tests {
                     export function main() {\n  const j = new Jobs(\"all\");\n  j.add(\"digest\", {}, { repeat: 1 });\n}\n";
         assert_eq!(schedules(&[("main.ts", main)], catalog), ["digest schedule | main.ts:digest:schedule"]);
         let sources = crate::workspace::Sources::from_files(Path::new("/src"), vec![("main.ts".to_owned(), main.to_owned())]);
-        let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
+        let catalog = crate::builtin_catalog().with(Catalog::parse(catalog).unwrap());
         let e = crate::Entry {
             entry: "main.ts#main".into(),
             actor: "Scheduler".into(),
@@ -4559,7 +4559,7 @@ mod tests {
             Path::new("/src"),
             files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
         );
-        let catalog = Catalog::builtin().with(Catalog::parse(catalog).unwrap());
+        let catalog = crate::builtin_catalog().with(Catalog::parse(catalog).unwrap());
         let e = crate::Entry { entry: entry.into(), actor: "Scheduler".into(), event: None, site: Some(site.into()), language: None };
         let h = crate::check::check_sources(&sources, &[("case".to_owned(), e.clone())], &catalog);
         let opts = crate::Options { catalog, ..crate::Options::new(crate::Tier::One, crate::Level::Function) };
@@ -5649,7 +5649,7 @@ mod tests {
             Path::new("/src"),
             files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect(),
         );
-        let catalog = Catalog::builtin();
+        let catalog = crate::builtin_catalog();
         let allocs: Vec<oxc_allocator::Allocator> = sources.texts.iter().map(|_| oxc_allocator::Allocator::default()).collect();
         let mut broken = Vec::new();
         let programs = crate::workspace::parse(&sources, &allocs, &mut broken);

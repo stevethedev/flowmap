@@ -31,7 +31,7 @@ fn mixed_folder(name: &str) -> PathBuf {
 }
 
 fn queue_catalog() -> Catalog {
-    Catalog::builtin()
+    flowmap_core::builtin_catalog()
         .with(Catalog::parse("[[sink]]\nmodule = \"./queues\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\n").unwrap())
 }
 

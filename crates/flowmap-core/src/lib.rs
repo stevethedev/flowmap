@@ -15,6 +15,12 @@ use flowmap_model::suggestion::Suggestion;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+/// The catalog that ships with Flowmap: every language's built-in entries.
+#[must_use]
+pub fn builtin_catalog() -> catalog::Catalog {
+    Languages::default().builtin_catalog()
+}
+
 /// The languages Flowmap reads, in the order a file's language is looked for.
 pub struct Languages(Vec<Box<dyn Language>>);
 
@@ -57,6 +63,26 @@ impl Languages {
             .map(AsRef::as_ref)
             .find(|l| picks(*l))
             .ok_or_else(|| AnalyzeError::NoLanguage(entry.language.clone().unwrap_or_else(|| file.to_owned())))
+    }
+
+    /// Each language's built-in catalog as written, in the languages' order, for the app to list.
+    #[must_use]
+    pub fn builtin_catalog_texts(&self) -> Vec<&'static str> {
+        self.0.iter().map(|l| l.builtin_catalog()).collect()
+    }
+
+    /// Every language's built-in catalog, one after another in the languages' order: a module names one
+    /// language's library, so each language's walk meets only its own entries.
+    ///
+    /// # Panics
+    ///
+    /// If a catalog built into a language does not parse, which `every_builtin_catalog_parses` rules out.
+    #[expect(clippy::expect_used, reason = "the built-in catalogs are constants, and a test parses each")]
+    #[must_use]
+    pub fn builtin_catalog(&self) -> catalog::Catalog {
+        self.0.iter().fold(catalog::Catalog::default(), |all, l| {
+            all.with(catalog::Catalog::parse(l.builtin_catalog()).expect("a built-in catalog parses"))
+        })
     }
 
     /// Whether some language reads the file at `rel`, as loading the folder would: it keeps the file, and enters
@@ -356,7 +382,7 @@ pub mod suggest {
     ///
     /// `AnalyzeError::Io` when `src` cannot be read.
     pub fn suggest(src: &Path) -> Result<Vec<Suggestion>, AnalyzeError> {
-        suggest_with(src, &Catalog::builtin())
+        suggest_with(src, &crate::builtin_catalog())
     }
 
     /// The use cases under `src`, with `catalog`'s entry points too.
@@ -402,5 +428,24 @@ pub mod history {
     pub fn sources_at(folder: &Path, rev: &str) -> Result<Files, HistoryError> {
         let langs = Languages::default();
         flowmap_model::history::sources_at(folder, rev, &|rel| langs.keeps(rel))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Languages;
+    use flowmap_model::catalog::Catalog;
+
+    #[test]
+    fn every_builtin_catalog_parses() {
+        for text in Languages::default().builtin_catalog_texts() {
+            Catalog::parse(text).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_builtin_catalog_is_every_languages_in_order() {
+        let ts = Catalog::parse(flowmap_lang_ts::BUILTIN_CATALOG).unwrap();
+        assert_eq!(super::builtin_catalog(), ts, "TypeScript is the only language with entries, so its catalog is the whole");
     }
 }

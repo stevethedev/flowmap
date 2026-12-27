@@ -264,7 +264,7 @@ mod tests {
             tsconfig: None,
             entry: flowmap_core::Entry::load(&dir.join("use-case.json")).unwrap(),
             name: "src".into(),
-            catalog: Catalog::builtin(),
+            catalog: flowmap_core::builtin_catalog(),
             names: flowmap_core::flow::Names::default(),
             like: None,
         }
@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn provenance_names_the_entries_behind_a_line_an_actor_and_a_box() {
         let mut j = job();
-        j.catalog = Catalog::builtin()
+        j.catalog = flowmap_core::builtin_catalog()
             .with(Catalog::parse("[[exchange]]\nmodule = \"openai\"\nfunction = \"OpenAI.*.*\"\nactor = \"OpenAI\"\n").unwrap());
         let opts = Options { catalog: j.catalog.clone(), ..Options::new(Tier::One, Level::Function) };
         let model = flowmap_core::analyze_model(&j.src, &j.entry, &opts).unwrap();
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn the_use_cases_actor_is_behind_its_actor_less_sinks() {
-        let catalog = Catalog::builtin();
+        let catalog = flowmap_core::builtin_catalog();
         let (model, tree, entry) = fastify(&catalog);
         let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
         let send = "sink fastify FastifyReply.send".to_owned();
@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn a_sink_shadowed_by_one_with_an_actor_is_not_behind_the_use_cases_actor() {
         let project = "[[sink]]\nmodule = \"fastify\"\nfunction = \"FastifyReply.send\"\npayload = 0\nactor = \"Mail\"\n";
-        let catalog = Catalog::parse(project).unwrap().with(Catalog::builtin());
+        let catalog = Catalog::parse(project).unwrap().with(flowmap_core::builtin_catalog());
         let (model, tree, entry) = fastify(&catalog);
         let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
         assert!(model.catalog_hits().iter().any(|h| h.function == "FastifyReply.send"), "{:?}", model.catalog_hits());
@@ -391,7 +391,7 @@ mod tests {
         std::fs::write(dir.join("routes.ts"), routes).unwrap();
         let entry = format!(r#"{{"entry": "routes.ts#decisionRoutes", "actor": "Client", "site": "routes.ts:{line}"}}"#);
         let entry: flowmap_core::Entry = serde_json::from_str(&entry).unwrap();
-        let opts = Options { catalog: Catalog::builtin(), ..Options::new(Tier::One, Level::Function) };
+        let opts = Options { catalog: flowmap_core::builtin_catalog(), ..Options::new(Tier::One, Level::Function) };
         let model = flowmap_core::analyze_model(&dir, &entry, &opts).unwrap();
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         drop(std::fs::remove_dir_all(dir));
@@ -412,7 +412,7 @@ mod tests {
                       \x20 return reply.send(body)\n\
                       }\n";
         let (model, tree, entry) = fastify_routes("helper", routes, 4);
-        let catalog = Catalog::builtin();
+        let catalog = flowmap_core::builtin_catalog();
         let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
         let sender = model.catalog_hits().iter().find(|h| h.function == "FastifyReply.send").unwrap().box_id.clone();
         let open: BTreeSet<String> = tree.nodes.keys().cloned().collect();
@@ -434,7 +434,7 @@ mod tests {
                       \x20 } })\n\
                       }\n";
         let (model, tree, entry) = fastify_routes("setup", routes, 5);
-        let catalog = Catalog::builtin();
+        let catalog = flowmap_core::builtin_catalog();
         let names = |t: Target<'_>| hit_names(&model, &tree, &Own { actor: &entry.actor, catalog: &catalog }, &t);
         assert!(model.catalog_hits().iter().any(|h| h.function == "FastifyReply.send"), "{:?}", model.catalog_hits());
         let send = "sink fastify FastifyReply.send".to_owned();

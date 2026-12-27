@@ -11,7 +11,7 @@ use std::path::PathBuf;
 fn a_job_one_use_case_adds_reaches_the_stage_that_runs_it() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin()
+    opts.catalog = flowmap_core::builtin_catalog()
         .with(Catalog::parse("[[sink]]\nmodule = \"./queues\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\n").unwrap());
     let case = |id: &str, entry: &str, actor: &str| {
         let e = Entry { entry: entry.into(), actor: actor.into(), event: None, site: None, language: None };
@@ -49,7 +49,7 @@ fn each_use_case_is_handed_on_as_it_is_walked_and_a_stop_ends_the_rest() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");
     let e = Entry { entry: "decide.ts#onDecide".into(), actor: "Client".into(), event: None, site: None, language: None };
     let cases: Vec<_> = (0..20).map(|_| (e.clone(), flowmap_core::flow::Names::default())).collect();
-    let catalog = Catalog::builtin();
+    let catalog = flowmap_core::builtin_catalog();
     let seen = Mutex::new(Vec::new());
     let go = AtomicBool::new(false);
     flowmap_core::analyze_each(&src, &cases, &catalog, &go, &|i, m| {
@@ -76,7 +76,8 @@ fn each_use_case_is_handed_on_as_it_is_walked_and_a_stop_ends_the_rest() {
 fn a_stage_event_hands_its_job_to_the_queue_it_names() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/stage-events");
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    opts.catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let src = dir.join("src");
     let case = |event: &str| {
         let e = Entry {
@@ -104,7 +105,8 @@ fn a_stage_event_hands_its_job_to_the_queue_it_names() {
 #[test]
 fn stage_events_with_one_setup_read_as_each_alone() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/stage-events");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let mut opts = Options::new(Tier::One, Level::Function);
     opts.catalog = catalog.clone();
     let src = dir.join("src");
@@ -140,7 +142,8 @@ fn stage_events_with_one_setup_read_as_each_alone() {
 fn a_schedule_gives_its_job_to_the_queue_its_stage_runs_from() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/schedules");
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    opts.catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let src = dir.join("src");
     let case = |id: &str, entry: &str, actor: &str, site: Option<&str>| {
         let e = Entry { entry: entry.into(), actor: actor.into(), event: None, site: site.map(str::to_owned), language: None };
@@ -195,7 +198,8 @@ fn each_site_of_a_shared_setup_is_handed_on_as_it_finishes() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/stage-events");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let src = dir.join("src");
     let cases: Vec<_> = ["import-score:completed", "import-filter:completed", "import-deduplicate:failed"]
         .into_iter()
@@ -242,7 +246,10 @@ fn each_site_of_a_shared_setup_is_handed_on_as_it_finishes() {
 fn scheduled_targets(files: &[(&str, &str)], catalog: &str, site: &str) -> Vec<Option<String>> {
     let root = PathBuf::from("/project/src");
     let sources = flowmap_core::Files::new(files.iter().map(|(r, t)| ((*r).to_owned(), (*t).to_owned())).collect());
-    let opts = Options { catalog: Catalog::builtin().with(Catalog::parse(catalog).unwrap()), ..Options::new(Tier::One, Level::Function) };
+    let opts = Options {
+        catalog: flowmap_core::builtin_catalog().with(Catalog::parse(catalog).unwrap()),
+        ..Options::new(Tier::One, Level::Function)
+    };
     let e = Entry { entry: "main.ts#main".into(), actor: "Scheduler".into(), event: None, site: Some(site.into()), language: None };
     let m = flowmap_core::analyze_sources(&sources, &root, &e, &opts).unwrap_or_else(|e| panic!("{site}: {e}"));
     m.touches().into_iter().filter(|t| !t.from_actor && t.actor == "Queue").map(|t| t.target).collect()
@@ -420,7 +427,7 @@ fn a_tagged_template_sink_goes_to_the_queue_its_value_names_from_its_own_line() 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let sources = flowmap_core::Files::new(vec![("main.ts".into(), src)]);
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin().with(
+    opts.catalog = flowmap_core::builtin_catalog().with(
         Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\ntarget_arg = 0\nactor = \"Queue\"\n").unwrap(),
     );
     let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };
@@ -452,7 +459,7 @@ fn a_tag_tries_the_catalog_in_a_calls_order_sink_then_callback_then_actor() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let sources = flowmap_core::Files::new(vec![("main.ts".into(), src)]);
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin().with(
+    opts.catalog = flowmap_core::builtin_catalog().with(
         Catalog::parse(concat!(
             "[[sink]]\nmodule = \"db-sdk\"\nfunction = \"client.write\"\npayload = 0\nactor = \"Queue\"\n",
             "[[exchange]]\nmodule = \"db-sdk\"\nfunction = \"client.write\"\nactor = \"Store\"\n",
@@ -472,7 +479,7 @@ fn a_tag_tries_the_catalog_in_a_calls_order_sink_then_callback_then_actor() {
 fn queue_clients_made_alike_keep_their_own_queues_when_a_walk_is_reused() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/queue-names/src");
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin()
+    opts.catalog = flowmap_core::builtin_catalog()
         .with(Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"enqueue\"\npayload = 1\nactor = \"Queue\"\n").unwrap());
     let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let targets: std::collections::BTreeSet<Option<String>> =
@@ -484,7 +491,7 @@ fn queue_clients_made_alike_keep_their_own_queues_when_a_walk_is_reused() {
 fn clients_naming_one_queue_keep_their_own_lines_when_a_walk_is_reused() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/queue-receivers/src");
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin()
+    opts.catalog = flowmap_core::builtin_catalog()
         .with(Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"enqueue\"\npayload = 1\nactor = \"Queue\"\n").unwrap());
     let e = Entry { entry: "main.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
     let targets: std::collections::BTreeSet<Option<String>> =
@@ -497,7 +504,7 @@ fn clients_naming_one_queue_keep_their_own_lines_when_a_walk_is_reused() {
 fn queue_targets(dir: &str) -> Vec<Option<String>> {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system").join(dir).join("src");
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin().with(
+    opts.catalog = flowmap_core::builtin_catalog().with(
         Catalog::parse("[[sink]]\nmodule = \"./queues\"\nfunction = \"QueueClient.add\"\npayload = 1\nactor = \"Queue\"\n")
             .unwrap_or_default(),
     );
@@ -579,7 +586,7 @@ fn a_dotted_sink_target_is_named_whole() {
     let root = PathBuf::from("/project/src");
     let sources = flowmap_core::Files::new(vec![("main.ts".into(), main.into())]);
     let mut opts = Options::new(Tier::One, Level::Function);
-    opts.catalog = Catalog::builtin().with(
+    opts.catalog = flowmap_core::builtin_catalog().with(
         Catalog::parse("[[sink]]\nmodule = \"*\"\nfunction = \"dispatch\"\npayload = 1\ntarget_arg = 0\nactor = \"Queue\"\n").unwrap(),
     );
     let entry = Entry { entry: "main.ts#main".into(), actor: "Host".into(), event: None, site: None, language: None };

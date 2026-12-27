@@ -93,8 +93,8 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
     let src = dir.join("src");
     // A fixture may extend the built-in catalog, as a project does in .flowmap/catalog.toml.
     let catalog = match fs::read_to_string(dir.join("catalog.toml")) {
-        Ok(text) => Catalog::builtin().with(Catalog::parse(&text)?),
-        Err(_) => Catalog::builtin(),
+        Ok(text) => flowmap_core::builtin_catalog().with(Catalog::parse(&text)?),
+        Err(_) => flowmap_core::builtin_catalog(),
     };
     // And name data, as the app's .flowmap/names.toml does for one use case (Rule 2.11).
     let names = match fs::read_to_string(dir.join("names.toml")) {

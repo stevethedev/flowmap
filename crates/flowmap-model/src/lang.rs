@@ -179,6 +179,10 @@ pub trait Language: Send + Sync {
     /// Folders the app's watcher never watches: dependencies and build output.
     fn skipped_dir(&self, name: &str) -> bool;
 
+    /// The catalog that ships with this language, as TOML (spec: Rule 6): what calls into its standard library
+    /// and common packages mean. A project's `.flowmap/catalog.toml` is added to every language's.
+    fn builtin_catalog(&self) -> &'static str;
+
     /// One use case of the folder `src`. A `session` it was given is updated already; with `settings` at
     /// Tier 2 and none given, the one this analysis starts is left in it for the next.
     ///

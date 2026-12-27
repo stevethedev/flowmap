@@ -38,7 +38,8 @@ fn routes_stages_and_stage_events_are_found_and_tests_are_not() {
 fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
     let src = dir.join("src");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let found = suggest_with(&src, &catalog).unwrap();
     let rows: Vec<String> = found
         .iter()
@@ -321,7 +322,7 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
     // A handler the registering function was handed is data, not a function it makes.
     assert!(found.iter().all(|s| s.id != "register-job-given-run"), "{rows:#?}");
     // Without the team's entry, its wrapper is not a registration.
-    let plain = suggest_with(&src, &Catalog::builtin()).unwrap();
+    let plain = suggest_with(&src, &flowmap_core::builtin_catalog()).unwrap();
     assert!(plain.iter().all(|s| !s.title.starts_with("registerJob")));
     // Every suggestion runs: its entry and site name a function the walk finds.
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
@@ -468,7 +469,8 @@ fn entry_point_detectors_in_the_catalog_find_registrations_files_and_dom_events(
 fn repeatable_jobs_are_suggested_as_scheduler_use_cases() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/actors/schedules");
     let src = dir.join("src");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let found = suggest_with(&src, &catalog).unwrap();
     let rows: Vec<String> = found
         .iter()
@@ -658,7 +660,8 @@ fn a_wildcard_entry_points_handler_on_an_untyped_receiver_does_not_run_in_the_re
     // later, as its own use case, so a run of `startRegistry` without the site does not walk it.
     // Argument 1 (`before`) is no handler and still runs.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let entry = flowmap_core::Entry {
         entry: "jobs/registry.ts#startRegistry".into(),
         actor: "Queue".into(),
@@ -686,7 +689,8 @@ fn an_entry_points_handler_handed_to_a_workspace_wrapper_does_not_run_in_the_reg
     // `enqueueAfter` is the workspace's own (jobs/local-wrapper.ts) and `*.enqueueAfter` names
     // argument 2: the wrapper runs, but the job it forwards to an unseen scheduler runs later.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let entry = flowmap_core::Entry {
         entry: "jobs/wrapped.ts#startWrapped".into(),
         actor: "Queue".into(),
@@ -705,7 +709,8 @@ fn an_entry_points_handler_handed_to_a_workspace_method_or_held_function_does_no
     // `scheduler.enqueueAfter` is a workspace class's method and `jobs.enqueueAfter` a function an
     // object `makeJobs` returns holds (jobs/class-wrapper.ts): each runs, but not the job it forwards.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
     for (start, path) in [("startClassWrapped", "/class-wrapped"), ("startHeldWrapped", "/held-wrapped")] {
         let entry = flowmap_core::Entry {
@@ -726,7 +731,8 @@ fn a_dom_events_actor_without_a_site_is_its_entry_points() {
     // The fixture's catalog names `onDoubleClick`'s actor Operator: run without a site, the
     // component's handler is still the Operator's, as the suggested site use case says.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let entry =
         flowmap_core::Entry { entry: "components/Review.tsx#Review".into(), actor: "User".into(), event: None, site: None, language: None };
     let opts = Options { catalog, ..Options::new(Tier::One, Level::Function) };
@@ -749,7 +755,8 @@ fn a_named_dom_handler_made_at_the_top_level_runs_without_a_site() {
     // `onClick={save}` names a module-level function: run without a site, the component's
     // elements still hand the User their events to it, as a site use case would (Rule 6.15).
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/entry-points");
-    let catalog = Catalog::builtin().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
+    let catalog =
+        flowmap_core::builtin_catalog().with(Catalog::parse(&std::fs::read_to_string(dir.join("catalog.toml")).unwrap()).unwrap());
     let entry = flowmap_core::Entry {
         entry: "components/Toolbar.tsx#SaveButton".into(),
         actor: "User".into(),

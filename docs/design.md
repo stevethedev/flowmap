@@ -230,9 +230,10 @@ Analysis sits behind a language interface, so a second language plugs in without
 - **What a language does:** `id`, which files it reads (`keeps`), which folders it enters and watches, `analyze`, `analyze_each` for many use cases at once, `suggest` and `check`. A Tier 2 helper kept between analyses is a `Session` (`apply` the changed files, `needs_restart` when a config changes); TypeScript’s is the native tsc.
 - **One language per use case:** the entry’s `language` (in `use-cases.toml` or `entry.json`) when set, else the language that reads the entry file as source. Neither finds one → the use case reports `NoLanguage`, and Upkeep lists it as needing attention.
 - **Joining:** use cases in different languages join in the system view by queue, as they do today. Suggestion ids are unique across languages: a repeat takes the next free number.
+- **Catalogs:** each language ships its built-in catalog (`Language::builtin_catalog`); the facade joins them in the languages’ order, and a project’s `.flowmap/catalog.toml` is added to all of them. A module names one language’s library, so each walk meets only its own entries.
 - **Boundary:** `cargo deny` bans the oxc parser and AST crates outside `flowmap-lang-ts`, so a parser cannot leak into the model or the app.
 - **Proof:** `flowmap-lang-toy`, a test-only language for `.toy` files, analyzes beside TypeScript in `crates/flowmap-core/tests/languages.rs`, including a TypeScript producer and a toy consumer joined on one queue.
-- **Later:** join HTTP routes across languages in the system view (a client’s `fetch("/api/x")` matched to the server use case whose route site is `/api/x`), as queues are joined. The built-in catalog is JavaScript’s and moves into its frontend when a second real language needs its own.
+- **Later:** join HTTP routes across languages in the system view (a client’s `fetch("/api/x")` matched to the server use case whose route site is `/api/x`), as queues are joined.
 
 The watcher skips a folder only when every language skips it, since one language’s dependency folder may hold another’s sources, and watches a file that any language reads.
 

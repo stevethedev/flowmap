@@ -1459,7 +1459,7 @@ fn a_line_an_entry_points_other_argument_shares_offers_no_start() {
         )
         .unwrap();
         let mut opts = Options::new(Tier::One, Level::Function);
-        opts.catalog = flowmap_core::catalog::Catalog::builtin().with(catalog);
+        opts.catalog = flowmap_core::builtin_catalog().with(catalog);
         let entry = Entry { entry: "worker.ts#main".into(), actor: "User".into(), event: None, site: None, language: None };
         let model = analyze_model(&dir, &entry, &opts).unwrap();
         let starts: Vec<_> = model

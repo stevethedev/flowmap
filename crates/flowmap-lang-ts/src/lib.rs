@@ -34,10 +34,24 @@ pub struct Options {
     pub names: flow::Names,
 }
 
+/// JavaScript's built-in catalog as written: Node, the browser, React and the packages it names.
+pub const BUILTIN_CATALOG: &str = include_str!("catalog.toml");
+
+/// JavaScript's built-in catalog.
+///
+/// # Panics
+///
+/// If the catalog built into the analyzer does not parse, which its tests rule out.
+#[expect(clippy::expect_used, reason = "the built-in catalog is a constant, and its tests parse it")]
+#[must_use]
+pub fn builtin_catalog() -> catalog::Catalog {
+    catalog::Catalog::parse(BUILTIN_CATALOG).expect("the built-in catalog parses")
+}
+
 impl Options {
     #[must_use]
     pub fn new(tier: Tier, level: Level) -> Self {
-        Self { tier, level, tsconfig: None, tsc: None, catalog: catalog::Catalog::builtin(), names: flow::Names::default() }
+        Self { tier, level, tsconfig: None, tsc: None, catalog: builtin_catalog(), names: flow::Names::default() }
     }
 }
 
@@ -91,6 +105,10 @@ impl Language for TypeScript {
 
     fn skipped_dir(&self, name: &str) -> bool {
         tsgo::skipped_dir(name)
+    }
+
+    fn builtin_catalog(&self) -> &'static str {
+        BUILTIN_CATALOG
     }
 
     fn analyze(
@@ -386,4 +404,31 @@ fn stages(
         });
         (model, opened)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::builtin_catalog;
+    use flowmap_model::catalog::Catalog;
+
+    #[test]
+    fn builtin_and_project_entries() {
+        let c = builtin_catalog();
+        assert_eq!(c.sink("browser-fs-access", "fileSave").map(|s| s.payload), Some(0));
+        assert!(c.mutates("push") && !c.mutates("map"));
+        assert_eq!(c.actor("globalThis", "fetch"), Some("Server"));
+        Catalog::parse("[[exchange]]\nmodule = \"x\"\nfunction = \"y\"\nactor = \"a b\"\n").unwrap_err();
+        Catalog::parse("[[sink]]\nmodule=\"m\"\nfunction=\"f\"\npayload=0\nactor=\"two words\"\n").unwrap_err();
+        let more =
+            Catalog::parse("[[sink]]\nmodule = \"./save\"\nfunction = \"download\"\npayload = 1\n\n[[mutator]]\nmethods = [\"draw\"]\n")
+                .unwrap();
+        let c = c.with(more);
+        assert_eq!(c.sink("./save", "download").map(|s| s.payload), Some(1));
+        assert!(c.mutates("draw"));
+        Catalog::parse("[[sink]]\nmodule = \"x\"\nfunction = \"y\"\npayload = 0\nrun = \"rm -rf\"\n").unwrap_err();
+        // A project's jsx entry point beats the built-in `on*` for its prop.
+        assert_eq!(c.jsx_actor("onDoubleClick"), Some("User"));
+        let c = c.with(Catalog::parse("[[entry_point]]\nform = \"jsx\"\nprops = \"onDoubleClick\"\nactor = \"Operator\"\n").unwrap());
+        assert_eq!((c.jsx_actor("onDoubleClick"), c.jsx_actor("onClick"), c.jsx_actor("value")), (Some("Operator"), Some("User"), None));
+    }
 }
