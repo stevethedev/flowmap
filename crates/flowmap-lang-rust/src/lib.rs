@@ -143,9 +143,13 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<
                 locals: vec![(entry.entry.clone(), name.clone())],
                 ..Datum::default()
             });
-            env.insert(name.clone(), Value::typed(d, one.then(|| p.ty.clone())));
+            env.insert(name.clone(), Value::typed(d, one.then(|| p.ty.clone()), &callee.module));
             given.insert(d);
         }
+    }
+    // The receiver is no datum, but its type finds the methods called on it.
+    if f.params.iter().any(|p| p.name == "self") {
+        env.insert("self".to_owned(), Value::of_type(f.owner.clone(), &callee.module));
     }
     let got = walk.enter(&callee, env);
     let mut parts = walk.parts;
@@ -536,6 +540,146 @@ mod tests {
         assert!(trace.contains("exchange src/lib.rs#total -> src/lib.rs#price"), "{trace}");
         // `i` crosses into `price`, so it is not traced through to `items` (Rule 4.4).
         assert!(trace.contains("annotate src/lib.rs#total : creates {sum} from {i, items}"), "{trace}");
+    }
+
+    /// The trace of `entry` in a one-file crate.
+    fn trace_one(src: &str, at: &str) -> String {
+        trace_of(&[("src/lib.rs", src)], &format!("src/lib.rs#{at}"))
+    }
+
+    fn has(trace: &str, lines: &[&str]) {
+        for line in lines {
+            assert!(trace.contains(line), "missing {line}\n{trace}");
+        }
+    }
+
+    // An entry method's receiver is no datum the actor gives, but its type still finds the methods it calls.
+    #[test]
+    fn an_entry_methods_receiver_is_typed() {
+        let src = "pub struct Cart { pub items: Vec<u32> }\n\
+                   impl Cart {\n\
+                   \x20   fn total(&self) -> u32 { let t = 1; t }\n\
+                   \x20   pub fn checkout(&self) -> u32 { self.total() }\n}\n";
+        has(&trace_one(src, "Cart.checkout"), &["exchange src/lib.rs#Cart.checkout -> src/lib.rs#Cart.total : ∅ -> {t}"]);
+    }
+
+    #[test]
+    fn every_super_climbs_a_module() {
+        let src = "pub fn make(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub mod a { pub mod b { pub fn go(x: u32) -> u32 { super::super::make(x) } } }\n";
+        has(&trace_one(src, "a::b::go"), &["exchange src/lib.rs#a::b::go -> src/lib.rs#make : {x} -> {y}"]);
+    }
+
+    #[test]
+    fn a_glob_a_module_reexports_is_followed() {
+        let src = "pub mod inner { pub fn make(x: u32) -> u32 { let y = x + 1; y } }\n\
+                   pub mod api { pub use crate::inner::*; }\n\
+                   pub fn go(x: u32) -> u32 { api::make(x) }\n";
+        has(&trace_one(src, "go"), &["exchange src/lib.rs#go -> src/lib.rs#inner::make : {x} -> {y}"]);
+    }
+
+    // Two types of one name are told apart by where they are declared, and an imported alias is the type it names.
+    #[test]
+    fn a_method_is_its_own_types_whatever_shares_its_name() {
+        let src = "pub mod a { pub struct Item; impl Item { pub fn name(&self) -> u32 { let n = 1; n } } }\n\
+                   pub mod b { pub struct Item; impl Item { pub fn name(&self) -> u32 { let m = 2; m } } }\n\
+                   use b::Item as Thing;\n\
+                   pub fn by_alias(t: Thing) -> u32 { t.name() }\n\
+                   pub fn by_path(t: b::Item) -> u32 { t.name() }\n";
+        has(&trace_one(src, "by_alias"), &["exchange src/lib.rs#by_alias -> src/lib.rs#b::Item.name : {t} -> {m}"]);
+        has(&trace_one(src, "by_path"), &["exchange src/lib.rs#by_path -> src/lib.rs#b::Item.name : {t} -> {m}"]);
+    }
+
+    // A `let` in a block, or a closure's parameter, hides an outer name only inside it.
+    #[test]
+    fn an_inner_binding_ends_with_its_scope() {
+        let src = "pub fn f(x: u32, y: u32) -> u32 { { let x = y; } x }\n\
+                   pub fn g(y: u32, v: Vec<u32>) -> u32 { let _s: u32 = v.iter().map(|y| *y).sum(); y }\n";
+        has(&trace_one(src, "f"), &["exchange actor:Host -> src/lib.rs#f : {x, y} -> {x}"]);
+        has(&trace_one(src, "g"), &["exchange actor:Host -> src/lib.rs#g : {v, y} -> {y}"]);
+    }
+
+    #[test]
+    fn nothing_after_a_return_runs() {
+        let src = "pub fn helper(x: u32) -> u32 { x }\n\
+                   #[allow(unreachable_code)]\n\
+                   pub fn entry(a: u32, b: u32) -> u32 { return a; helper(b) }\n";
+        let trace = trace_one(src, "entry");
+        has(&trace, &["exchange actor:Host -> src/lib.rs#entry : {a, b} -> {a}"]);
+        assert!(!trace.contains("helper"), "{trace}");
+    }
+
+    // A bound choice is made from what chose it too (Rules 2.14 and 4.1).
+    #[test]
+    fn a_bound_choice_is_made_from_its_condition() {
+        let src = "pub fn decide(n: u32) -> bool { let flag = n > 3; flag }\n\
+                   pub fn entry(n: u32, a: u32, b: u32) -> u32 { let chosen = if decide(n) { a } else { b }; chosen }\n";
+        has(
+            &trace_one(src, "entry"),
+            &[
+                "exchange src/lib.rs#entry -> src/lib.rs#decide : {n} -> {flag}",
+                "annotate src/lib.rs#entry : creates {chosen} from {a, b, flag}",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_unit_struct_is_a_value() {
+        let src = "pub struct Marker;\npub fn entry() -> Marker { Marker }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : ∅ -> {Marker}"]);
+    }
+
+    #[test]
+    fn a_break_hands_its_value_to_its_loop() {
+        let src = "pub fn transform(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn entry(x: u32) -> u32 { 'outer: loop { loop { break 'outer transform(x); } } }\n";
+        has(
+            &trace_one(src, "entry"),
+            &["exchange actor:Host -> src/lib.rs#entry : {x} -> {y}", "exchange src/lib.rs#entry -> src/lib.rs#transform : {x} -> {y}"],
+        );
+    }
+
+    // Each arm starts from what the names held before it, and an `if` without `else` keeps the path that skips it.
+    #[test]
+    fn branches_start_alike_and_merge() {
+        let by_if = "pub fn entry(flag: bool, a: u32, b: u32) -> u32 { let mut x = a; if flag { x = b; } x }\n";
+        has(&trace_one(by_if, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, flag} -> {a, b}"]);
+        let by_match = "pub fn entry(flag: bool, a: u32, b: u32, c: u32) -> u32 {\n\
+                        \x20   let mut x = a;\n\
+                        \x20   match flag { true => { x = b; } false => { x = c; } }\n\
+                        \x20   x\n}\n";
+        has(&trace_one(by_match, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c, flag} -> {b, c}"]);
+    }
+
+    // Rule 1.12: a closure called where it is written runs in the box that holds it.
+    #[test]
+    fn a_closure_called_where_it_is_written_runs() {
+        let src = "pub fn transform(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn entry(input: u32) -> u32 { let out = (|v: u32| transform(v))(input); out }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#transform : {input} -> {y}"]);
+    }
+
+    // A workspace function is entered even when a built-in shortcut has its name.
+    #[test]
+    fn a_workspace_box_new_is_entered() {
+        let src = "pub struct Box<T>(T);\n\
+                   impl<T> Box<T> { pub fn new(x: T) -> Self { let b = Box(x); b } }\n\
+                   pub fn entry(x: u32) -> Box<u32> { Box::new(x) }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Box.new : {x} -> {b}"]);
+    }
+
+    // A trait object's method may be any implementation's: a gap, never its default body, and a gap even when
+    // the trait only declares it.
+    #[test]
+    fn a_trait_object_is_never_its_default_method() {
+        let src = "pub trait Shape { fn area(&self) -> u32 { let a = 1; a } }\n\
+                   pub trait Named { fn name(&self) -> u32; }\n\
+                   pub fn measure(s: &dyn Shape) -> u32 { s.area() }\n\
+                   pub fn label(n: &dyn Named) -> u32 { n.name() }\n";
+        let trace = trace_one(src, "measure");
+        has(&trace, &["gap src/lib.rs#measure : dynamic-dispatch s.area"]);
+        assert!(!trace.contains("Shape.area"), "{trace}");
+        has(&trace_one(src, "label"), &["gap src/lib.rs#label : dynamic-dispatch n.name"]);
     }
 
     #[test]

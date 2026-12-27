@@ -3,9 +3,10 @@
 //! declarations, module trees and the crates a package depends on. Nothing is expanded: a name a macro
 //! makes is not found.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::facts::{FnFact, TypeFact, TypeKind};
+use crate::facts::{FnFact, TypeFact, TypeKind, UseFact};
 use crate::workspace::{RootKind, Workspace};
 
 /// A module: its crate and root (indexes into the workspace's), and its path from the root.
@@ -49,6 +50,23 @@ pub(crate) struct Callee<'w> {
     pub(crate) module: ModKey,
 }
 
+/// Where a struct, enum or trait is declared: two types of one name in different modules are told apart.
+#[derive(Clone, Debug)]
+pub(crate) struct Decl {
+    /// The module it is declared in, which the names in its fields are read from.
+    pub(crate) module: ModKey,
+    file: String,
+    scope: Vec<String>,
+    pub(crate) name: String,
+}
+
+impl Decl {
+    /// The same declaration, whichever module tree its file was reached through.
+    fn same(&self, other: &Self) -> bool {
+        self.file == other.file && self.scope == other.scope && self.name == other.name
+    }
+}
+
 /// What a path names.
 enum Named<'w> {
     Fn(Callee<'w>),
@@ -64,6 +82,8 @@ const MAX_STEPS: usize = 16;
 pub(crate) struct Index<'w> {
     ws: &'w Workspace,
     places: BTreeMap<ModKey, Place>,
+    /// The modules whose globs are being searched for a name, so that globs importing each other end.
+    globbing: RefCell<BTreeSet<(ModKey, String)>>,
 }
 
 impl<'w> Index<'w> {
@@ -78,7 +98,7 @@ impl<'w> Index<'w> {
                 places.entry(ModKey { path, ..key.clone() }).or_insert_with(|| Place { file: m.file.clone(), scope });
             }
         }
-        Self { ws, places }
+        Self { ws, places, globbing: RefCell::new(BTreeSet::new()) }
     }
 
     /// The module that `scope` (inline modules) of `file` is, in the first tree that holds the file.
@@ -100,6 +120,19 @@ impl<'w> Index<'w> {
         matches!(self.path(at, owner, segments, 0), Some(Named::Type(..)))
     }
 
+    /// Where the type `segments` names (its own name, without arguments) is declared, read in module `at`.
+    pub(crate) fn declared(&self, at: &ModKey, owner: Option<&str>, segments: &[String]) -> Option<Decl> {
+        match self.path(at, owner, segments, 0)? {
+            Named::Type(name, m) => self.decl(name, m),
+            Named::Fn(_) | Named::Module(_) => None,
+        }
+    }
+
+    fn decl(&self, name: String, module: ModKey) -> Option<Decl> {
+        let place = self.places.get(&module)?;
+        Some(Decl { file: place.file.clone(), scope: place.scope.clone(), name, module })
+    }
+
     fn path(&self, at: &ModKey, owner: Option<&str>, segments: &[String], steps: usize) -> Option<Named<'w>> {
         if steps > MAX_STEPS {
             return None;
@@ -109,23 +142,34 @@ impl<'w> Index<'w> {
             "crate" => Named::Module(at.top()),
             "self" => Named::Module(at.clone()),
             "super" => Named::Module(at.parent()?),
-            "Self" => Named::Type(owner?.to_owned(), at.clone()),
+            // `Self` is the type the impl names, found from the impl's module.
+            "Self" => {
+                let owner = owner?;
+                match self.path(at, None, &[owner.to_owned()], steps + 1) {
+                    Some(found @ Named::Type(..)) => found,
+                    _ => Named::Type(owner.to_owned(), at.clone()),
+                }
+            }
             _ => {
                 return self
                     .descend(Named::Module(at.clone()), segments, owner, steps)
-                    .or_else(|| self.descend(Named::Module(self.extern_root(at.krate, first)?), rest, owner, steps))
-                    .or_else(|| self.through_globs(at, owner, segments, steps));
+                    .or_else(|| self.descend(Named::Module(self.extern_root(at.krate, first)?), rest, owner, steps));
             }
         };
         self.descend(start, rest, owner, steps)
     }
 
-    /// `segments` read from `from` on: a child module, a function or type the module declares, or a name
-    /// it brings in with `use`.
+    /// `segments` read from `from` on: `super` or `self`, a child module, a function or type the module
+    /// declares, or a name it brings in with `use`, by name or through a glob.
     fn descend(&self, from: Named<'w>, segments: &[String], owner: Option<&str>, steps: usize) -> Option<Named<'w>> {
         let Some((next, rest)) = segments.split_first() else { return Some(from) };
         match from {
             Named::Module(m) => {
+                match next.as_str() {
+                    "super" => return self.descend(Named::Module(m.parent()?), rest, owner, steps),
+                    "self" => return self.descend(Named::Module(m), rest, owner, steps),
+                    _ => {}
+                }
                 let child = m.child(next);
                 if self.places.contains_key(&child) {
                     return self.descend(Named::Module(child), rest, owner, steps);
@@ -140,27 +184,45 @@ impl<'w> Index<'w> {
                 if facts.types.iter().any(|t| t.scope == place.scope && t.name == *next) {
                     return self.descend(Named::Type(next.clone(), m), rest, owner, steps);
                 }
-                let used = facts.uses.iter().find(|u| u.scope == place.scope && u.alias == *next)?;
-                let path: Vec<String> = used.path.iter().chain(rest).cloned().collect();
-                self.path(&m, owner, &path, steps + 1)
+                let used = facts.uses.iter().find(|u| u.scope == place.scope && u.alias == *next).and_then(|used| {
+                    let path: Vec<String> = used.path.iter().chain(rest).cloned().collect();
+                    self.path(&m, owner, &path, steps + 1)
+                });
+                used.or_else(|| self.through_globs(&m, &place.scope, &facts.uses, segments, owner, steps))
             }
             Named::Type(name, m) => match rest {
-                [] => self.method(&name, m.krate, next).map(Named::Fn),
+                [] => {
+                    let near = m.krate;
+                    let decl = self.decl(name.clone(), m);
+                    self.method(&name, decl.as_ref(), near, next).map(Named::Fn)
+                }
                 _ => None,
             },
             Named::Fn(_) => None,
         }
     }
 
-    /// `segments` through each `use … ::*` of module `at`.
-    fn through_globs(&self, at: &ModKey, owner: Option<&str>, segments: &[String], steps: usize) -> Option<Named<'w>> {
-        let place = self.places.get(at)?;
-        let facts = self.ws.facts.get(&place.file)?;
-        facts.uses.iter().filter(|u| u.scope == place.scope && u.alias == "*").find_map(|u| {
+    /// `segments` through each `use … ::*` of module `m`, unless that search is already under way.
+    fn through_globs(
+        &self,
+        m: &ModKey,
+        scope: &[String],
+        uses: &'w [UseFact],
+        segments: &[String],
+        owner: Option<&str>,
+        steps: usize,
+    ) -> Option<Named<'w>> {
+        let key = (m.clone(), segments.first()?.clone());
+        if !self.globbing.borrow_mut().insert(key.clone()) {
+            return None;
+        }
+        let found = uses.iter().filter(|u| u.scope == scope && u.alias == "*").find_map(|u| {
             let (_, base) = u.path.split_last()?;
             let path: Vec<String> = base.iter().chain(segments).cloned().collect();
-            self.path(at, owner, &path, steps + 1)
-        })
+            self.path(m, owner, &path, steps + 1)
+        });
+        self.globbing.borrow_mut().remove(&key);
+        found
     }
 
     /// The library root of the crate `name` stands for in crate `krate`: a dependency, or its own package's
@@ -177,48 +239,63 @@ impl<'w> Index<'w> {
         Some(ModKey { krate: target, root, path: Vec::new() })
     }
 
-    /// The method `name` of the type `ty`: defined in crate `near` first, then anywhere in the workspace.
-    pub(crate) fn method(&self, ty: &str, near: usize, name: &str) -> Option<Callee<'w>> {
-        let mut found = self
+    /// The method `name` of the type `ty`, defined in crate `near` first. When `decl` says where the type is
+    /// declared, an impl of another type of that name is not it; an impl whose type does not resolve may be.
+    pub(crate) fn method(&self, ty: &str, decl: Option<&Decl>, near: usize, name: &str) -> Option<Callee<'w>> {
+        let found = self
             .ws
             .facts
             .iter()
             .flat_map(|(file, facts)| facts.fns.iter().map(move |f| (file, f)))
             .filter(|(_, f)| f.owner.as_deref() == Some(ty) && f.name == name && !f.test)
             .filter_map(|(file, f)| Some(callee(file, f, self.module_of(file, &f.scope)?)));
-        let first = found.next()?;
-        if first.module.krate == near {
-            return Some(first);
-        }
-        Some(found.find(|c| c.module.krate == near).unwrap_or(first))
+        let found: Vec<Callee<'w>> = match decl {
+            None => found.collect(),
+            Some(decl) => {
+                let (mut mine, mut unknown) = (Vec::new(), Vec::new());
+                for c in found {
+                    match self.declared(&c.module, None, &[ty.to_owned()]) {
+                        Some(d) if d.same(decl) => mine.push(c),
+                        Some(_) => {}
+                        None => unknown.push(c),
+                    }
+                }
+                if mine.is_empty() { unknown } else { mine }
+            }
+        };
+        nearest(found.into_iter().map(|c| (Some(c.module.krate), c)), near)
     }
 
-    /// Whether some type of the workspace has a method `name`: a call by that name on a value of unknown type
-    /// may be one of them.
-    pub(crate) fn has_method(&self, name: &str) -> bool {
-        self.ws.facts.values().flat_map(|f| &f.fns).any(|f| f.owner.is_some() && f.name == name)
-    }
-
-    /// The struct, enum or trait `name`: declared in crate `near` first, then anywhere in the workspace.
-    pub(crate) fn type_named(&self, name: &str, near: usize) -> Option<&'w TypeFact> {
-        let mut found = self
-            .ws
-            .facts
-            .iter()
-            .flat_map(|(file, facts)| facts.types.iter().map(move |t| (file, t)))
-            .filter(|(_, t)| t.name == name)
-            .map(|(file, t)| (self.module_of(file, &t.scope).map(|m| m.krate), t));
-        let (krate, first) = found.next()?;
-        if krate == Some(near) {
-            return Some(first);
+    /// The struct, enum or trait `decl` names, else the one called `name`, declared in crate `near` first; and
+    /// the module it is declared in.
+    pub(crate) fn type_fact(&self, decl: Option<&Decl>, name: &str, near: usize) -> Option<(&'w TypeFact, Option<ModKey>)> {
+        if let Some(d) = decl {
+            let t = self.ws.facts.get(&d.file)?.types.iter().find(|t| t.scope == d.scope && t.name == d.name)?;
+            return Some((t, Some(d.module.clone())));
         }
-        Some(found.find(|(k, _)| *k == Some(near)).map_or(first, |(_, t)| t))
+        let found =
+            self.ws.facts.iter().flat_map(|(file, facts)| facts.types.iter().map(move |t| (file, t))).filter(|(_, t)| t.name == name).map(
+                |(file, t)| {
+                    let module = self.module_of(file, &t.scope);
+                    (module.as_ref().map(|m| m.krate), (t, module))
+                },
+            );
+        nearest(found, near)
     }
 
     /// Whether `name` is a trait of the workspace.
     pub(crate) fn is_trait(&self, name: &str, near: usize) -> bool {
-        self.type_named(name, near).is_some_and(|t| t.kind == TypeKind::Trait)
+        self.type_fact(None, name, near).is_some_and(|(t, _)| t.kind == TypeKind::Trait)
     }
+}
+
+/// The first of `found` in crate `near`, else the first.
+fn nearest<T>(mut found: impl Iterator<Item = (Option<usize>, T)>, near: usize) -> Option<T> {
+    let (krate, first) = found.next()?;
+    if krate == Some(near) {
+        return Some(first);
+    }
+    Some(found.find(|(k, _)| *k == Some(near)).map_or(first, |(_, t)| t))
 }
 
 fn callee<'w>(file: &'w str, fact: &'w FnFact, module: ModKey) -> Callee<'w> {
