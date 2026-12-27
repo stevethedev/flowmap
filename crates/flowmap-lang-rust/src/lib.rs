@@ -49,7 +49,7 @@ fn read(files: &Files) -> Workspace {
 /// Why an entry names no single function.
 enum Lookup {
     Missing,
-    /// Several functions share its id, such as one method from two trait impls: what each is.
+    /// Several functions share its id, such as one method from two trait impls: what each is, and where.
     Ambiguous(Vec<String>),
 }
 
@@ -82,7 +82,12 @@ impl Workspace {
             [] => Err(Lookup::Missing),
             [f] => Ok((file.as_str(), f)),
             many => Err(Lookup::Ambiguous(
-                many.iter().map(|f| f.trait_name.as_ref().map_or_else(|| "inherent".to_owned(), |t| format!("impl {t}"))).collect(),
+                many.iter()
+                    .map(|f| {
+                        let what = f.trait_name.as_ref().map_or_else(|| "fn".to_owned(), |t| format!("impl {t}"));
+                        format!("{what} at {file}:{}", f.line)
+                    })
+                    .collect(),
             )),
         }
     }
@@ -111,13 +116,14 @@ fn model(ws: &Workspace, entry: &Entry, names: &Names) -> Result<Model, AnalyzeE
     parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
     parts.code.insert(entry.entry.clone(), at.clone());
     let mut given = BTreeSet::new();
-    for p in f.params.iter().filter(|p| p.name != "self" && p.name != "_") {
+    // A pattern gives each name it binds; `_` gives nothing.
+    for name in f.params.iter().filter(|p| p.name != "self").flat_map(|p| &p.bindings) {
         parts.data.push(Datum {
-            name: Some(p.name.clone()),
+            name: Some(name.clone()),
             site: Some(at.clone()),
             at: Some(at.clone()),
             // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
-            locals: vec![(entry.entry.clone(), p.name.clone())],
+            locals: vec![(entry.entry.clone(), name.clone())],
             ..Datum::default()
         });
         given.insert(parts.data.len() - 1);
@@ -140,6 +146,40 @@ fn model(ws: &Workspace, entry: &Entry, names: &Names) -> Result<Model, AnalyzeE
     m.rename(names);
     m.diagnostics = ws.diagnostics();
     Ok(m)
+}
+
+/// A binary's `fn main`: its package, the binary's name, its root file and the line `main` is on.
+struct Main<'w> {
+    package: &'w str,
+    bin: &'w str,
+    file: &'w str,
+    line: u32,
+}
+
+/// Every binary's `fn main`, run by the User: one per entry, even when two targets share a file. A binary's
+/// name is its id, with its package's in front when another package has a binary of that name.
+fn suggestions(ws: &Workspace) -> Vec<Suggestion> {
+    let mains: Vec<Main<'_>> = ws
+        .crates
+        .iter()
+        .flat_map(|c| c.roots.iter().map(move |r| (c, r)))
+        .filter_map(|(c, root)| {
+            let RootKind::Bin(bin) = &root.kind else { return None };
+            let main = ws.facts.get(&root.file)?.fns.iter().find(|f| f.local_id() == "main" && !f.test)?;
+            Some(Main { package: &c.name, bin, file: &root.file, line: main.line })
+        })
+        .collect();
+    let packages_with = |bin: &str| mains.iter().filter(|m| m.bin == bin).map(|m| m.package).collect::<BTreeSet<_>>().len();
+    let mut entries = BTreeSet::new();
+    mains
+        .iter()
+        .filter(|m| entries.insert(m.file))
+        .map(|m| {
+            let id = if packages_with(m.bin) > 1 { slug(&format!("{}-{}", m.package, m.bin)) } else { slug(m.bin) };
+            let entry = Entry { entry: format!("{}#main", m.file), actor: "User".into(), event: None, site: None, language: None };
+            Suggestion { id, title: m.bin.to_owned(), entry, at: format!("{}:{}", m.file, m.line), package: Some(m.package.to_owned()) }
+        })
+        .collect()
 }
 
 impl Language for Rust {
@@ -206,26 +246,8 @@ impl Language for Rust {
         Ok(())
     }
 
-    /// Every binary's `fn main`, run by the User.
     fn suggest(&self, src: &Path, _catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
-        let ws = read(&Files::load(src, self)?);
-        let mut out = Vec::new();
-        for c in &ws.crates {
-            for root in &c.roots {
-                let RootKind::Bin(bin) = &root.kind else { continue };
-                let main = ws.facts.get(&root.file).and_then(|f| f.fns.iter().find(|f| f.local_id() == "main" && !f.test));
-                let Some(main) = main else { continue };
-                let entry = Entry { entry: format!("{}#main", root.file), actor: "User".into(), event: None, site: None, language: None };
-                out.push(Suggestion {
-                    id: slug(bin),
-                    title: bin.clone(),
-                    entry,
-                    at: format!("{}:{}", root.file, main.line),
-                    package: Some(c.name.clone()),
-                });
-            }
-        }
-        Ok(out)
+        Ok(suggestions(&read(&Files::load(src, self)?)))
     }
 
     fn check(&self, src: &Path, cases: &[(String, Entry)], _catalog: &Catalog) -> Result<Vec<Health>, AnalyzeError> {
@@ -354,7 +376,7 @@ mod tests {
         let Err(AnalyzeError::EntryNotFound(why)) = Rust.analyze_files(Path::new("."), &fs, &entry("src/lib.rs#T.run"), &settings()) else {
             panic!("an ambiguous entry must not pick one")
         };
-        assert!(why.contains("ambiguous") && why.contains("impl A") && why.contains("impl B"), "{why}");
+        assert!(why.contains("ambiguous") && why.contains("impl A at src/lib.rs:4") && why.contains("impl B at src/lib.rs:5"), "{why}");
     }
 
     #[test]
@@ -364,5 +386,29 @@ mod tests {
         let m = Rust.analyze_files(Path::new("."), &files(&APP), &entry("src/store.rs#Store.add"), &s).unwrap();
         let trace = m.trace_at(Level::Function).to_string();
         assert!(trace.contains("exchange actor:User -> src/store.rs#Store.add : {headline} -> ∅"), "{trace}");
+    }
+
+    #[test]
+    fn a_destructured_parameter_gives_what_it_binds() {
+        let fs = files(&[("Cargo.toml", "[package]\nname = \"k\"\n"), ("src/lib.rs", "pub fn f((a, b): (u8, u8)) {}")]);
+        let m = Rust.analyze_files(Path::new("."), &fs, &entry("src/lib.rs#f"), &settings()).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange actor:User -> src/lib.rs#f : {a, b} -> ∅"), "{trace}");
+    }
+
+    #[test]
+    fn suggestions_have_one_per_entry_and_ids_apart_across_crates() {
+        let fs = files(&[
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\n[[bin]]\nname = \"tool\"\npath = \"src/t.rs\"\n[[bin]]\nname = \"twin\"\npath = \"src/t.rs\"\n",
+            ),
+            ("a/src/t.rs", "fn main() {}"),
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("b/src/bin/tool.rs", "fn main() {}"),
+        ]);
+        let s = suggestions(&read(&fs));
+        let got: Vec<(&str, &str)> = s.iter().map(|s| (s.id.as_str(), s.entry.entry.as_str())).collect();
+        assert_eq!(got, [("a-tool", "a/src/t.rs#main"), ("b-tool", "b/src/bin/tool.rs#main")]);
     }
 }

@@ -2,6 +2,7 @@
 //! statics, `use` declarations and modules. Nothing is expanded or run: a macro's body is read only where its
 //! tokens are themselves items (`thread_local!`).
 
+use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Expr, FnArg, GenericArgument, ImplItem, Item, Lit, Meta, Pat, PathArguments, ReturnType, Token, Type, UseTree};
 
@@ -49,6 +50,8 @@ impl FnFact {
 pub(crate) struct Param {
     pub(crate) name: String,
     pub(crate) ty: String,
+    /// The names it binds: its own, those a pattern such as `(a, b)` takes apart, none for `_`.
+    pub(crate) bindings: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,10 +129,11 @@ pub(crate) fn read(text: &str) -> Result<Facts, Unparsed> {
     Ok(facts)
 }
 
-/// Whether an attribute is `#[test]`, or a `#[cfg(…)]` whose predicate holds only in tests.
+/// Whether an attribute is a test (`#[test]`, `#[tokio::test]`), or a `#[cfg(…)]` whose predicate holds only
+/// in tests.
 fn is_cfg_test(attr: &Attribute) -> bool {
     match &attr.meta {
-        Meta::Path(p) => p.is_ident("test"),
+        Meta::Path(p) => p.segments.last().is_some_and(|s| s.ident == "test"),
         Meta::List(l) if l.path.is_ident("cfg") => l.parse_args::<Meta>().is_ok_and(|m| needs_test(&m)),
         Meta::List(_) | Meta::NameValue(_) => false,
     }
@@ -250,7 +254,8 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
 /// An `impl`'s methods, owned by the type it is for.
 fn impl_fns(imp: &syn::ItemImpl, scope: &[String], test: bool, out: &mut Facts) {
     let test = test || imp.attrs.iter().any(is_cfg_test);
-    let owner = last_name(&imp.self_ty);
+    // A type with no name of its own, such as `[u8]` or `(A, B)`, owns its methods as written.
+    let owner = last_name(&imp.self_ty).or_else(|| Some(ty(&imp.self_ty)));
     let trait_name = imp.trait_.as_ref().and_then(|(p, _)| p.segments.last()).map(|s| s.ident.to_string());
     for member in &imp.items {
         if let ImplItem::Fn(m) = member {
@@ -262,6 +267,7 @@ fn impl_fns(imp: &syn::ItemImpl, scope: &[String], test: bool, out: &mut Facts) 
 
 /// A trait, and the methods it provides a body for.
 fn trait_fns(t: &syn::ItemTrait, scope: &[String], test: bool, out: &mut Facts) {
+    let test = test || t.attrs.iter().any(is_cfg_test);
     let name = t.ident.to_string();
     out.types.push(TypeFact {
         scope: scope.to_vec(),
@@ -274,6 +280,7 @@ fn trait_fns(t: &syn::ItemTrait, scope: &[String], test: bool, out: &mut Facts) 
         if let syn::TraitItem::Fn(m) = member
             && m.default.is_some()
         {
+            let test = test || m.attrs.iter().any(is_cfg_test);
             out.fns.push(function(&m.sig, &m.attrs, scope, Some(name.clone()), Some(name.clone()), test));
         }
     }
@@ -310,6 +317,7 @@ fn function(
         .map(|arg| match arg {
             FnArg::Receiver(r) => Param {
                 name: "self".into(),
+                bindings: vec!["self".into()],
                 ty: match &r.kind {
                     syn::ReceiverKind::Value => "Self".into(),
                     syn::ReceiverKind::Reference(_, _, None) => "&Self".into(),
@@ -318,7 +326,11 @@ fn function(
                     _ => "_".into(),
                 },
             },
-            FnArg::Typed(p) => Param { name: pat_name(&p.pat), ty: ty(&p.ty) },
+            FnArg::Typed(p) => {
+                let mut bound = Vec::new();
+                bindings(&p.pat, &mut bound);
+                Param { name: pat_name(&p.pat), ty: ty(&p.ty), bindings: bound }
+            }
         })
         .collect();
     FnFact {
@@ -338,13 +350,35 @@ fn function(
     }
 }
 
-/// A parameter's name: its identifier, or `_` for a pattern that binds several.
+/// A parameter's name: its identifier (without `r#`), or `_` for a pattern that binds several.
 fn pat_name(pat: &Pat) -> String {
     match pat {
-        Pat::Ident(i) => i.ident.to_string(),
+        Pat::Ident(i) => i.ident.unraw().to_string(),
         Pat::Type(t) => pat_name(&t.pat),
         Pat::Reference(r) => pat_name(&r.pat),
         _ => "_".into(),
+    }
+}
+
+/// The names a pattern binds, in order; an `|` pattern binds the same names in each case, so the first is read.
+fn bindings(pat: &Pat, out: &mut Vec<String>) {
+    let each = |pats: &mut dyn Iterator<Item = &Pat>, out: &mut Vec<String>| pats.for_each(|p| bindings(p, out));
+    match pat {
+        Pat::Ident(i) => {
+            out.push(i.ident.unraw().to_string());
+            if let Some((_, sub)) = &i.subpat {
+                bindings(sub, out);
+            }
+        }
+        Pat::Type(t) => bindings(&t.pat, out),
+        Pat::Reference(r) => bindings(&r.pat, out),
+        Pat::Paren(p) => bindings(&p.pat, out),
+        Pat::Tuple(t) => each(&mut t.elems.iter(), out),
+        Pat::TupleStruct(t) => each(&mut t.elems.iter(), out),
+        Pat::Slice(s) => each(&mut s.elems.iter(), out),
+        Pat::Struct(s) => each(&mut s.fields.iter().map(|f| &*f.pat), out),
+        Pat::Or(o) => each(&mut o.cases.iter().take(1), out),
+        _ => {}
     }
 }
 
@@ -510,9 +544,9 @@ mod tests { fn checks() {} }
         assert_eq!(
             save.params,
             [
-                Param { name: "self".into(), ty: "&mut Self".into() },
-                Param { name: "row".into(), ty: "String".into() },
-                Param { name: "id".into(), ty: "u32".into() },
+                Param { name: "self".into(), ty: "&mut Self".into(), bindings: vec!["self".into()] },
+                Param { name: "row".into(), ty: "String".into(), bindings: vec!["row".into()] },
+                Param { name: "id".into(), ty: "u32".into(), bindings: vec!["id".into()] },
             ]
         );
         assert_eq!(save.ret.as_deref(), Some("Result<(), Error>"));
@@ -584,5 +618,35 @@ mod tests { fn checks() {} }
             dirs,
             [("inline", String::new()), ("child", "alt".to_owned()), ("plain", "alt".to_owned()), ("leaf", "alt/plain".to_owned())]
         );
+    }
+
+    #[test]
+    fn test_attributes_from_other_crates_and_test_only_traits_are_tests() {
+        let f = read(
+            "#[tokio::test] async fn a() {}\n#[cfg(test)] trait T { fn b(&self) {} }\ntrait U { #[cfg(test)] fn c(&self) {} fn d(&self) {} }\n",
+        )
+        .unwrap();
+        let tests: Vec<(&str, bool)> = f.fns.iter().map(|f| (f.name.as_str(), f.test)).collect();
+        assert_eq!(tests, [("a", true), ("b", true), ("c", true), ("d", false)]);
+    }
+
+    #[test]
+    fn a_pattern_parameter_gives_the_names_it_binds() {
+        let f = read("fn f((a, b): (u8, u8), P { x, y: r#type }: P, _: u8, r#ref: u8, [first, ..]: [u8; 2]) {}").unwrap();
+        let bound: Vec<Vec<String>> = f.fns[0].params.iter().map(|p| p.bindings.clone()).collect();
+        assert_eq!(
+            bound,
+            [vec!["a".to_owned(), "b".to_owned()], vec!["x".into(), "type".into()], vec![], vec!["ref".into()], vec!["first".into()]]
+        );
+    }
+
+    #[test]
+    fn an_impl_for_a_type_without_a_name_is_owned_by_the_type_as_written() {
+        let f = read(
+            "trait T { fn name(&self); }\nimpl T for [u8] { fn name(&self) {} }\nimpl T for (u8, u8) { fn name(&self) {} }\nfn name() {}",
+        )
+        .unwrap();
+        let ids: Vec<String> = f.fns.iter().map(FnFact::local_id).collect();
+        assert_eq!(ids, ["[u8].name", "(u8, u8).name", "name"]);
     }
 }

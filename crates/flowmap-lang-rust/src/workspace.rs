@@ -100,9 +100,11 @@ impl Workspace {
     }
 
     /// From each crate root, every file its `mod` declarations reach, breadth first. A file is in each root's
-    /// tree once, so a module the library and a binary both declare is in both, and a cycle ends.
+    /// tree once, so a module the library and a binary both declare is in both, and a cycle ends. Each file's
+    /// declarations count once in the diagnostics, however many trees hold it.
     fn walk_modules(&mut self, texts: &BTreeMap<&str, &str>) {
         let mut seen = BTreeSet::new();
+        let mut counted = BTreeSet::new();
         let mut queue = VecDeque::new();
         for (k, c) in self.crates.iter().enumerate() {
             for (r, root) in c.roots.iter().enumerate() {
@@ -115,14 +117,19 @@ impl Workspace {
             }
             let decls: Vec<ModFact> = self.facts.get(&m.file).map(|f| f.mods.clone()).unwrap_or_default();
             let is_root = m.path.is_empty();
+            let first = counted.insert(m.file.clone());
             for d in decls.iter().filter(|d| !d.inline) {
-                self.mod_decls += 1;
                 let found = candidates(&m.file, is_root, d).into_iter().find(|c| texts.contains_key(c.as_str()));
+                if first {
+                    self.mod_decls += 1;
+                    self.mod_resolved += u32::from(found.is_some());
+                }
                 let Some(file) = found else {
-                    self.unresolve(&m.file, &format!("mod {}", d.name));
+                    if first {
+                        self.unresolve(&m.file, &format!("mod {}", d.name));
+                    }
                     continue;
                 };
-                self.mod_resolved += 1;
                 let mut path = m.path.clone();
                 path.extend(d.scope.iter().cloned());
                 path.push(d.name.clone());
@@ -239,8 +246,13 @@ fn manifest(rel: &str, text: &str, texts: &BTreeMap<&str, &str>) -> Result<Optio
         inferred.into_iter().filter(|(n, f)| !named.contains(n.as_str()) && taken.insert(f.clone())).collect();
     roots.extend(explicit.into_iter().chain(inferred).map(|(bin_name, file)| Root { file, kind: RootKind::Bin(bin_name) }));
     let mut deps = BTreeMap::new();
-    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        for (key, value) in table.get(section).and_then(Value::as_table).into_iter().flatten() {
+    // Dependencies for every platform, then each `[target.'cfg(…)'.dependencies]`.
+    let targets = table.get("target").and_then(Value::as_table).into_iter().flat_map(|t| t.values().filter_map(Value::as_table));
+    let sections = std::iter::once(&table).chain(targets).flat_map(|t| {
+        ["dependencies", "dev-dependencies", "build-dependencies"].into_iter().filter_map(|s| t.get(s).and_then(Value::as_table))
+    });
+    for section in sections {
+        for (key, value) in section {
             let package = value.as_table().and_then(|t| str_at(t, "package")).unwrap_or(key);
             deps.insert(key.replace('-', "_"), package.to_owned());
         }
@@ -402,5 +414,17 @@ mod tests {
                 ("src/driver.rs", &RootKind::Bin("twin".into())),
             ]
         );
+    }
+
+    #[test]
+    fn a_module_two_roots_share_is_counted_once_in_the_diagnostics() {
+        let w = ws(&[
+            ("Cargo.toml", "[package]\nname = \"k\"\n[target.'cfg(unix)'.dependencies]\nnix = \"1\"\n"),
+            ("src/lib.rs", "mod shared;"),
+            ("src/main.rs", "mod shared;"),
+            ("src/shared.rs", "mod gone;"),
+        ]);
+        assert_eq!((w.mod_decls, w.mod_resolved, w.unresolved.len()), (3, 2, 1), "{:?}", w.unresolved);
+        assert_eq!(w.crates[0].deps.get("nix").map(String::as_str), Some("nix"));
     }
 }
