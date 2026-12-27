@@ -834,6 +834,9 @@ mod tests {
         let chain = "pub struct Y;\nimpl Y { pub fn m(&self) -> u32 { let k = 1; k } }\n\
                      pub fn entry(a: bool, b: Option<Y>) -> u32 { if a && let Some(y) = b { y.m() } else { 0 } }\n";
         has(&trace_one(chain, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Y.m : {b?} -> {k}"]);
+        // A name a let chain binds hides the outer one in its branch.
+        let shadow = "pub fn entry(c: bool, a: u32, opt: Option<u32>) -> u32 { let x = a; if c && let Some(x) = opt { x } else { 0 } }\n";
+        has(&trace_one(shadow, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, c, opt?} -> {0, opt?}"]);
         let cast = "pub struct Square;\nimpl Square { pub fn area(&self) -> u32 { let a = 1; a } }\n\
                     pub fn entry(sq: Square) -> u32 { let s = sq as _; s.area() }\n";
         has(&trace_one(cast, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Square.area : {sq} -> {a}"]);

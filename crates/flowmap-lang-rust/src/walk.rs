@@ -854,10 +854,22 @@ impl<'w> Walk<'w> {
             // The right side of `&&` and `||` may not run. It runs in the scope around it, so what a let chain
             // binds holds in the branch it guards.
             let before = frame.env.clone();
+            let declared_before: BTreeSet<String> = frame.scopes.last().map(|s| s.keys().cloned().collect()).unwrap_or_default();
             let value = self.expr(frame, &b.right);
+            // What it binds hides what the names held: only the way that ran has them.
+            let bound: Env = frame
+                .scopes
+                .last()
+                .into_iter()
+                .flat_map(|s| s.keys())
+                .filter(|name| !declared_before.contains(*name))
+                .filter_map(|name| Some((name.clone(), frame.env.get(name)?.clone())))
+                .collect();
             let runs = Arm { env: std::mem::take(&mut frame.env), ended: std::mem::take(&mut frame.ended), value };
             let skips = Arm { env: before.clone(), ended: false, value: Value::default() };
-            Self::join(frame, before, vec![runs, skips])
+            let value = Self::join(frame, before, vec![runs, skips]);
+            frame.env.extend(bound);
+            value
         } else {
             self.expr(frame, &b.right)
         };
