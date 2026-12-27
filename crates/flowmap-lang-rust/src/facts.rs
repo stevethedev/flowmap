@@ -14,6 +14,16 @@ pub(crate) struct Facts {
     pub(crate) statics: Vec<StaticFact>,
     pub(crate) uses: Vec<UseFact>,
     pub(crate) mods: Vec<ModFact>,
+    pub(crate) impls: Vec<ImplFact>,
+}
+
+/// `impl Trait for Type`: the type has the trait's provided methods it does not override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImplFact {
+    pub(crate) scope: Vec<String>,
+    pub(crate) owner: String,
+    pub(crate) trait_name: String,
+    pub(crate) test: bool,
 }
 
 /// A function: free, a method of an `impl`, or a trait's provided method.
@@ -265,15 +275,25 @@ fn items(list: &[Item], scope: &[String], dirs: &[String], test: bool, out: &mut
 /// An `impl`'s methods, owned by the type it is for.
 fn impl_fns(imp: &syn::ItemImpl, scope: &[String], test: bool, out: &mut Facts) {
     let test = test || imp.attrs.iter().any(is_cfg_test);
-    // A type with no name of its own, such as `[u8]` or `(A, B)`, owns its methods as written.
-    let owner = last_name(&imp.self_ty).or_else(|| Some(ty(&imp.self_ty)));
-    let trait_name = imp.trait_.as_ref().and_then(|(p, _)| p.segments.last()).map(|s| name_of(&s.ident));
+    let (owner, trait_name) = impl_names(imp);
+    if let Some(t) = &trait_name {
+        out.impls.push(ImplFact { scope: scope.to_vec(), owner: owner.clone(), trait_name: t.clone(), test });
+    }
+    let owner = Some(owner);
     for member in &imp.items {
         if let ImplItem::Fn(m) = member {
             let test = test || m.attrs.iter().any(is_cfg_test);
             out.fns.push(function(&m.sig, &m.attrs, scope, owner.clone(), trait_name.clone(), test));
         }
     }
+}
+
+/// The type an `impl` is for and the trait it implements, by their last names. A type with no name of its own,
+/// such as `[u8]` or `(A, B)`, owns its methods as written.
+pub(crate) fn impl_names(imp: &syn::ItemImpl) -> (String, Option<String>) {
+    let owner = last_name(&imp.self_ty).unwrap_or_else(|| ty(&imp.self_ty));
+    let trait_name = imp.trait_.as_ref().and_then(|(p, _)| p.segments.last()).map(|s| name_of(&s.ident));
+    (owner, trait_name)
 }
 
 /// A trait, and the methods it provides a body for.

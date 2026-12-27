@@ -266,7 +266,21 @@ impl<'w> Index<'w> {
         // An inherent method is called before a trait's of the same name.
         let (inherent, traits): (Vec<Callee<'w>>, Vec<Callee<'w>>) = found.into_iter().partition(|c| c.fact.trait_name.is_none());
         let found = if inherent.is_empty() { traits } else { inherent };
-        nearest(found.into_iter().map(|c| (Some(c.module.krate), c)), near)
+        nearest(found.into_iter().map(|c| (Some(c.module.krate), c)), near).or_else(|| self.provided(ty, near, name))
+    }
+
+    /// The body a trait `ty` implements provides for the method `name`, when `ty` does not override it.
+    fn provided(&self, ty: &str, near: usize, name: &str) -> Option<Callee<'w>> {
+        let traits: BTreeSet<&str> =
+            self.ws.facts.values().flat_map(|f| &f.impls).filter(|i| i.owner == ty && !i.test).map(|i| i.trait_name.as_str()).collect();
+        let found = self
+            .ws
+            .facts
+            .iter()
+            .flat_map(|(file, facts)| facts.fns.iter().map(move |f| (file, f)))
+            .filter(|(_, f)| f.owner == f.trait_name && f.owner.as_deref().is_some_and(|t| traits.contains(t)) && f.name == name && !f.test)
+            .filter_map(|(file, f)| Some(callee(file, f, self.module_of(file, &f.scope)?)));
+        nearest(found.map(|c| (Some(c.module.krate), c)), near)
     }
 
     /// The struct, enum or trait `decl` names, else the one called `name`, declared in crate `near` first; and

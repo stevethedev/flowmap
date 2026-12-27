@@ -103,13 +103,14 @@ impl Value {
 
 type Env = BTreeMap<String, Value>;
 
-/// What a `break` may leave: a labelled block, a `loop`, or a loop that may end at its condition
-/// (`while`, `for`), which may also not run at all.
+/// What a `break` may leave: a labelled block, a `loop`, a `for`, which may also not run at all, or a `while`,
+/// which leaves wherever its condition has run.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Block,
     Loop,
     Repeat,
+    While,
 }
 
 /// How a jump leaves the body it is in: a `break`, with its value if it has one, or a `continue`.
@@ -237,6 +238,13 @@ impl<'w> Walk<'w> {
                     self.pattern_types(&field.pat, Value { ty, at, ..Value::default() }, owner, out);
                 }
             }
+            Pat::Tuple(t) => {
+                let near = value.at.as_ref().map_or(usize::MAX, |m| m.krate);
+                for (i, elem) in positions(&t.elems, self.arity(near, &value)) {
+                    let (ty, at) = self.field_type(near, &value, &i.to_string());
+                    self.pattern_types(elem, Value { ty, at, ..Value::default() }, owner, out);
+                }
+            }
             Pat::TupleStruct(t) => {
                 let near = value.at.as_ref().map_or(usize::MAX, |m| m.krate);
                 for (i, elem) in positions(&t.elems, self.arity(near, &value)) {
@@ -297,7 +305,7 @@ impl<'w> Walk<'w> {
 
     /// The call `callee`, made in `frame` with `args` (a method's receiver first): an exchange (Rule 1.1), and
     /// the callee walked unless it is already running (Rule 1.12) or the walk is too deep.
-    fn call(&mut self, frame: &Frame, callee: &Callee<'w>, args: Vec<Value>, span: Span) -> Value {
+    fn call(&mut self, frame: &mut Frame, callee: &Callee<'w>, args: Vec<Value>, span: Span) -> Value {
         let given: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).collect();
         let got = if self.stack.contains(&callee.id) {
             Value::default()
@@ -308,6 +316,11 @@ impl<'w> Walk<'w> {
             self.run(callee, args)
         };
         self.exchange(frame, &callee.id, given, got.data.clone(), span);
+        // A function that never returns ends the path of the call to it.
+        if callee.fact.ret.as_deref().is_some_and(|t| t.trim() == "!") {
+            frame.ended = true;
+            return Value::default();
+        }
         let owner = callee.fact.owner.as_deref();
         match callee.fact.ret.as_deref() {
             Some(t) => got.with_type(Some(written(t, owner)), &callee.module),
@@ -516,11 +529,21 @@ impl<'w> Walk<'w> {
                         t.value = std::mem::take(&mut t.value).or(v);
                     }
                 }
-                Leave::Continue if t.kind == Kind::Repeat => t.envs.push(env),
+                Leave::Continue if matches!(t.kind, Kind::Repeat | Kind::While) => t.envs.push(env),
                 Leave::Continue => {}
             }
         }
         frame.ended = true;
+    }
+
+    /// The innermost loop may be left here, with what the names hold now, and the path goes on in it.
+    fn exit(frame: &mut Frame) {
+        let Some(t) = frame.targets.last_mut() else { return };
+        let mut env = frame.env.clone();
+        for scope in frame.scopes.get(t.depth..).unwrap_or_default().iter().rev() {
+            unshadow(&mut env, scope.clone());
+        }
+        t.envs.push(env);
     }
 
     fn local(&mut self, frame: &Frame, d: D, local: &str, names: bool) {
@@ -575,7 +598,7 @@ impl<'w> Walk<'w> {
                 }
             }
             Pat::Tuple(t) => {
-                for (i, elem) in t.elems.iter().enumerate() {
+                for (i, elem) in positions(&t.elems, self.arity(frame.module.krate, &value)) {
                     let part = self.field(frame, &value, &i.to_string());
                     self.pattern(frame, elem, part);
                 }
@@ -623,8 +646,11 @@ impl<'w> Walk<'w> {
         (name, decl)
     }
 
-    /// How many fields `value`'s type has, when it is a workspace struct (an enum's variants have their own).
+    /// How many fields `value`'s type has, when it is a tuple or a workspace struct (an enum's variants have their own).
     fn arity(&self, near: usize, value: &Value) -> Option<usize> {
+        if let Some(elems) = value.ty.as_deref().and_then(tuple_types) {
+            return Some(elems.len());
+        }
         let (name, decl) = self.type_key(value);
         let (t, _) = self.index.type_fact(decl.as_ref(), &name?, near)?;
         (t.kind == TypeKind::Struct).then_some(t.fields.len())
@@ -632,6 +658,11 @@ impl<'w> Walk<'w> {
 
     /// The written type of the field `key` of `base`'s type, and the module it is written in.
     fn field_type(&self, near: usize, base: &Value, key: &str) -> (Option<String>, Option<ModKey>) {
+        if let Some(elems) = base.ty.as_deref().and_then(tuple_types) {
+            let ty = key.parse::<usize>().ok().and_then(|i| elems.get(i)).map(|t| (*t).to_owned());
+            let at = ty.as_ref().and_then(|_| base.at.clone());
+            return (ty, at);
+        }
         let (Some(name), decl) = self.type_key(base) else { return (None, None) };
         let Some((t, at)) = self.index.type_fact(decl.as_ref(), &name, near) else { return (None, None) };
         let ty = t.fields.iter().find(|(k, _)| *k == key).map(|(_, ty)| ty.clone());
@@ -678,7 +709,8 @@ impl<'w> Walk<'w> {
             self.pattern(frame, &l.pat, Value::default());
             return;
         };
-        let (mut value, chose) = match &*init.expr {
+        let expr = unparen(&init.expr);
+        let (mut value, chose) = match expr {
             Expr::If(i) => self.if_expr(frame, i),
             Expr::Match(m) => self.match_expr(frame, m),
             e => (self.expr(frame, e), BTreeSet::new()),
@@ -691,7 +723,7 @@ impl<'w> Walk<'w> {
             self.arm(frame, &before, |walk, frame| walk.expr(frame, otherwise));
             frame.env = before;
         }
-        if matches!(*init.expr, Expr::If(_) | Expr::Match(_)) && value.data.len() > 1 {
+        if matches!(expr, Expr::If(_) | Expr::Match(_)) && value.data.len() > 1 {
             let d = self.made(frame, value.data.iter().copied().chain(chose).collect(), init.expr.span(), None);
             value = Value { data: BTreeSet::from([d]), fields: BTreeMap::new(), ..value };
         }
@@ -734,7 +766,10 @@ impl<'w> Walk<'w> {
                 v.with_type(ty, &frame.module)
             }
             // `?` hands on the success; the error path is Rule 2.9's, still to come.
-            Expr::Try(t) => self.expr(frame, &t.expr),
+            Expr::Try(t) => {
+                let v = self.expr(frame, &t.expr);
+                Value { ty: v.ty.as_deref().and_then(inner), ..v }
+            }
             Expr::Await(a) => self.expr(frame, &a.base),
             Expr::Unary(u) => {
                 let v = self.expr(frame, &u.expr);
@@ -743,7 +778,7 @@ impl<'w> Walk<'w> {
             Expr::Binary(b) => self.binary(frame, b),
             Expr::Assign(a) => {
                 let v = self.expr(frame, &a.right);
-                self.assign(frame, &a.left, v);
+                self.assign(frame, &a.left, v, false);
                 Value::default()
             }
             Expr::Block(b) => match &b.label {
@@ -783,9 +818,12 @@ impl<'w> Walk<'w> {
                 });
             }
             Expr::While(w) => {
-                return self.target(frame, label(&w.label), Kind::Repeat, |walk, frame| {
+                return self.target(frame, label(&w.label), Kind::While, |walk, frame| {
                     walk.scoped(frame, |walk, frame| {
                         walk.expr(frame, &w.cond);
+                        if !frame.ended {
+                            Self::exit(frame);
+                        }
                         walk.block(frame, &w.body);
                     });
                     Value::default()
@@ -900,7 +938,7 @@ impl<'w> Walk<'w> {
         );
         if compound {
             let right = self.expr(frame, &b.right);
-            self.assign(frame, &b.left, right);
+            self.assign(frame, &b.left, right, true);
             return Value::default();
         }
         let left = self.expr(frame, &b.left);
@@ -935,10 +973,12 @@ impl<'w> Walk<'w> {
         self.made_from(frame, left.data.into_iter().chain(right.data).collect(), b.span())
     }
 
-    /// `target = value` or `target += value`. A local the box made is one creation however often it is
-    /// reassigned (Rule 4.3): it is made from `value` too. Another local now holds `value`. Writing to what the
-    /// box did not make is Rule 5's, still to come.
-    fn assign(&mut self, frame: &mut Frame, target: &Expr, value: Value) {
+    /// `target = value` or, `compound`, `target += value`. What picks the place (an index) runs after the value.
+    /// A local the box made is one creation however often it is reassigned (Rule 4.3): it is made from `value`
+    /// and the place's picks too. Another local now holds `value`, or after `+=` a value made from what it held
+    /// and `value`. Writing to what the box did not make is Rule 5's, still to come.
+    fn assign(&mut self, frame: &mut Frame, target: &Expr, mut value: Value, compound: bool) {
+        let picks = self.picks(frame, target);
         let base = match target {
             Expr::Path(p) => p.path.get_ident().map(name_of),
             Expr::Field(f) => root_name(&f.base),
@@ -958,16 +998,35 @@ impl<'w> Walk<'w> {
         if own {
             for d in held {
                 if let Some(datum) = self.parts.data.get_mut(d) {
-                    datum.deps.extend(value.data.iter().copied().filter(|x| *x != d));
+                    datum.deps.extend(value.data.iter().chain(&picks).copied().filter(|x| *x != d));
                 }
             }
         } else if matches!(target, Expr::Path(_)) {
+            if compound {
+                let data = held.into_iter().chain(value.data).collect();
+                value = Value { data: self.made_from(frame, data, target.span()).data, ..value };
+            }
             // A local keeps the type it was declared with.
             let value = match frame.env.get(&name) {
                 Some(old) if value.ty.is_none() => Value { ty: old.ty.clone(), at: old.at.clone(), ..value },
                 _ => value,
             };
             self.bind(frame, &name, value, true);
+        }
+    }
+
+    /// What picks the place `target` names, walked: the indexes in it.
+    fn picks(&mut self, frame: &mut Frame, target: &Expr) -> BTreeSet<D> {
+        match target {
+            Expr::Index(i) => {
+                let mut picks = self.picks(frame, &i.expr);
+                picks.extend(self.expr(frame, &i.index).data);
+                picks
+            }
+            Expr::Field(f) => self.picks(frame, &f.base),
+            Expr::Unary(u) => self.picks(frame, &u.expr),
+            Expr::Paren(p) => self.picks(frame, &p.expr),
+            _ => BTreeSet::new(),
         }
     }
 
@@ -1209,11 +1268,13 @@ fn find<'f>(items: &'f [Item], scope: &[String], fact: &FnFact) -> Option<Found<
     let here = |sig: &Signature| name_of(&sig.ident) == fact.name && line_of(sig.ident.span()) == fact.line;
     items.iter().find_map(|item| match (item, scope.split_first()) {
         (Item::Fn(f), None) if here(&f.sig) => Some(Found { sig: &f.sig, block: &f.block, outer: None }),
-        (Item::Impl(imp), None) => imp.items.iter().find_map(|m| match m {
-            ImplItem::Fn(m) if here(&m.sig) => Some(Found { sig: &m.sig, block: &m.block, outer: Some(&imp.generics) }),
-            _ => None,
-        }),
-        (Item::Trait(t), None) => t.items.iter().find_map(|m| match m {
+        (Item::Impl(imp), None) if facts::impl_names(imp) == (fact.owner.clone().unwrap_or_default(), fact.trait_name.clone()) => {
+            imp.items.iter().find_map(|m| match m {
+                ImplItem::Fn(m) if here(&m.sig) => Some(Found { sig: &m.sig, block: &m.block, outer: Some(&imp.generics) }),
+                _ => None,
+            })
+        }
+        (Item::Trait(t), None) if fact.owner.as_deref() == Some(name_of(&t.ident).as_str()) => t.items.iter().find_map(|m| match m {
             TraitItem::Fn(m) if here(&m.sig) => m.default.as_ref().map(|block| Found { sig: &m.sig, block, outer: Some(&t.generics) }),
             _ => None,
         }),
@@ -1254,14 +1315,18 @@ fn merge(envs: impl IntoIterator<Item = Env>) -> Env {
     out
 }
 
+/// `e` without the parentheses around it.
+fn unparen(e: &Expr) -> &Expr {
+    match e {
+        Expr::Paren(p) => unparen(&p.expr),
+        Expr::Group(g) => unparen(&g.expr),
+        _ => e,
+    }
+}
+
 /// The closure `e` is, through parentheses.
 fn closure_of(e: &Expr) -> Option<&syn::ExprClosure> {
-    match e {
-        Expr::Closure(c) => Some(c),
-        Expr::Paren(p) => closure_of(&p.expr),
-        Expr::Group(g) => closure_of(&g.expr),
-        _ => None,
-    }
+    if let Expr::Closure(c) = unparen(e) { Some(c) } else { None }
 }
 
 fn closures<'e>(args: impl Iterator<Item = &'e Expr>) -> Vec<&'e syn::ExprClosure> {
@@ -1387,6 +1452,17 @@ fn positions(elems: &Punctuated<Pat, Token![,]>, count: Option<usize>) -> Vec<(u
 fn split_args(ty: &str) -> (&str, Vec<&str>) {
     let Some((head, rest)) = ty.split_once('<') else { return (ty, Vec::new()) };
     let Some(inner) = rest.strip_suffix('>') else { return (head, Vec::new()) };
+    (head, split_top(inner))
+}
+
+/// The element types of a tuple type: `(A, B<C, D>)` is `A`, `B<C, D>`.
+fn tuple_types(ty: &str) -> Option<Vec<&str>> {
+    let inside = strip(ty).strip_prefix('(')?.strip_suffix(')')?;
+    Some(split_top(inside).into_iter().filter(|s| !s.is_empty()).collect())
+}
+
+/// A list of types split at its top-level commas.
+fn split_top(inner: &str) -> Vec<&str> {
     let mut args = Vec::new();
     let (mut depth, mut start) = (0_i32, 0);
     for (i, c) in inner.char_indices() {
@@ -1401,7 +1477,7 @@ fn split_args(ty: &str) -> (&str, Vec<&str>) {
         }
     }
     args.extend(inner.get(start..).map(str::trim));
-    (head, args)
+    args
 }
 
 /// The path of a type's own name, without references, holders or arguments: `&Box<crate::a::Order>` is
@@ -1464,7 +1540,7 @@ fn inner(ty: &str) -> Option<String> {
     }
 }
 
-fn is_optional(ty: &str) -> bool {
+pub(crate) fn is_optional(ty: &str) -> bool {
     split_args(strip(ty)).0.rsplit("::").next() == Some("Option")
 }
 

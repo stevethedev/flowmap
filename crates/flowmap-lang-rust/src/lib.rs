@@ -139,7 +139,7 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<
                 name: Some(name.clone()),
                 site: Some(at.clone()),
                 at: Some(at.clone()),
-                optional: one && p.ty.starts_with("Option<"),
+                optional: one && walk::is_optional(&p.ty),
                 // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
                 locals: vec![(entry.entry.clone(), name.clone())],
                 ..Datum::default()
@@ -917,6 +917,87 @@ mod tests {
         let src = "pub struct Box<T>(T);\nimpl<T> Box<T> { pub fn value(&self) -> u32 { let v = 1; v } }\n\
                    pub fn entry(b: Box<u32>) -> u32 { b.value() }\n";
         has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Box.value : {b} -> {v}"]);
+    }
+
+    #[test]
+    fn a_qualified_option_parameter_is_optional() {
+        has(
+            &trace_one("pub fn entry(x: std::option::Option<String>) {}\n", "entry"),
+            &["exchange actor:Host -> src/lib.rs#entry : {x?} -> ∅"],
+        );
+    }
+
+    // A type that implements a trait without overriding a method runs the trait's own body.
+    #[test]
+    fn a_concrete_receiver_runs_a_traits_default_body() {
+        let src = "pub trait T { fn run(&self) -> u32 { let k = 1; k } }\npub struct S;\nimpl T for S {}\n\
+                   pub fn entry(s: S) -> u32 { s.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#T.run : {s} -> {k}"]);
+    }
+
+    #[test]
+    fn a_tuple_is_typed_by_its_elements() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub fn entry((worker, _): (Worker, u32)) -> u32 { worker.run() }\n\
+                   pub fn field(p: (u32, Worker)) -> u32 { p.1.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#Worker.run : {worker} -> {r}"]);
+        has(&trace_one(src, "field"), &["exchange src/lib.rs#field -> src/lib.rs#Worker.run : "]);
+    }
+
+    #[test]
+    fn a_call_that_never_returns_ends_the_path() {
+        let src = "pub fn die() -> ! { loop {} }\npub fn after(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn entry(x: u32) -> u32 { die(); after(x) }\n";
+        let trace = trace_one(src, "entry");
+        assert!(!trace.contains("#after"), "{trace}");
+    }
+
+    #[test]
+    fn a_choice_in_parentheses_is_still_bound() {
+        let src = "pub fn entry(flag: bool, a: u32, b: u32) -> u32 { let chosen = (if flag { a } else { b }); chosen }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, flag} -> {chosen}"]);
+    }
+
+    // `?` hands on what succeeded, of the type inside.
+    #[test]
+    fn a_try_hands_on_the_inner_type() {
+        let src = "pub struct Worker;\nimpl Worker { pub fn run(&self) -> u32 { let r = 1; r } }\n\
+                   pub fn entry(worker: Option<Worker>) -> Option<u32> { let w = worker?; Some(w.run()) }\n";
+        has(&trace_one(src, "entry"), &["-> src/lib.rs#Worker.run : "]);
+    }
+
+    // A `while` leaves after its condition has run, and not at all when the condition ends the path.
+    #[test]
+    fn a_while_leaves_after_its_condition() {
+        let src = "pub fn after(x: u32) -> u32 { let y = x + 1; y }\n\
+                   pub fn entry(a: u32, b: u32, c: bool) -> u32 { let mut x = a; while { x = b; c } {} x }\n\
+                   pub fn ret(a: u32, b: u32) -> u32 { while (return a) {} after(b) }\n";
+        has(&trace_one(src, "entry"), &["exchange actor:Host -> src/lib.rs#entry : {a, b, c} -> {b}"]);
+        let ret = trace_one(src, "ret");
+        assert!(!ret.contains("#after"), "{ret}");
+    }
+
+    #[test]
+    fn a_compound_assignment_keeps_what_its_target_held() {
+        let trace = trace_one("pub fn entry(a: u32, b: u32) -> u32 { let mut x = a; x += b; x }\n", "entry");
+        has(&trace, &["exchange actor:Host -> src/lib.rs#entry : {a, b} -> {x}"]);
+    }
+
+    // What picks a place an assignment writes to runs, after the value.
+    #[test]
+    fn an_assignments_index_runs() {
+        let src = "pub fn index(n: usize) -> usize { let i = n + 1; i }\n\
+                   pub fn entry(n: usize, v: u32) -> [u32; 2] { let mut xs = [0, 0]; xs[index(n)] = v; xs }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#index : {n} -> {i}"]);
+    }
+
+    // Two impls on one line each walk their own method.
+    #[test]
+    fn a_method_on_a_shared_line_is_its_own_impls() {
+        let src = "pub struct A;\npub struct B;\n\
+                   impl A { pub fn run(&self) -> u32 { let a = 1; a } } impl B { pub fn run(&self) -> u32 { let b = 2; b } }\n\
+                   pub fn entry(x: B) -> u32 { x.run() }\n";
+        has(&trace_one(src, "entry"), &["exchange src/lib.rs#entry -> src/lib.rs#B.run : {x} -> {b}"]);
     }
 
     #[test]
