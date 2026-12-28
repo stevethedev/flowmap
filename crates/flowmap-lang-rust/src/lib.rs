@@ -1694,6 +1694,18 @@ mod tests {
         has(&trace_one(src, "reset"), &["annotate src/lib.rs#reset : updates {n} from {to}"]);
     }
 
+    // A copy or a shared borrow of a `&mut` is no mutable borrow: handing it outside changes nothing.
+    #[test]
+    fn a_copy_of_a_mut_borrow_changes_nothing() {
+        let src = "pub fn snap(mut n: Vec<u32>) -> Vec<u32> { let r = &mut n; let c = r.clone(); drop(c); let s = r.as_ref(); drop(s); n }\n\
+                   pub fn copy(r: &mut Vec<u32>) { let c = r.clone(); drop(c); }\n\
+                   pub fn temp(n: Vec<u32>) -> Vec<u32> { std::mem::take(&mut n.clone()); n }\n";
+        for (at, datum) in [("snap", "n"), ("copy", "r"), ("temp", "n")] {
+            let trace = trace_one(src, at);
+            assert!(!trace.contains(&format!("updates {{{datum}}}")), "{trace}");
+        }
+    }
+
     // A parameter written `&mut` handed to a call that leaves the workspace is changed by it.
     #[test]
     fn a_mut_reference_parameter_handed_outside_is_updated() {

@@ -51,6 +51,10 @@ const SAME: [&str; 22] = [
     "unwrap_or_default",
 ];
 
+/// Of those, the ones that hand back a copy or a shared borrow: what they hand back is no mutable borrow.
+const SHARES: [&str; 12] =
+    ["as_deref", "as_ref", "as_slice", "as_str", "borrow", "clone", "cloned", "copied", "deref", "into", "iter", "to_owned"];
+
 /// The standard library's methods that reach the value a holder holds, with no arguments but `expect`'s message:
 /// changing what they hand back changes the holder (`STATE.lock().unwrap().push(x)` writes `STATE`).
 const ACCESSORS: [&str; 11] =
@@ -1086,9 +1090,10 @@ impl<'w> Walk<'w> {
                 let d = self.made(frame, v.data, s.span(), hint);
                 Value::typed(d, v.ty, &frame.module)
             }
+            // `&mut` of a place borrows it; of a temporary (`&mut x.clone()`), it borrows nothing the box has.
             Expr::Reference(r) => {
                 let v = self.expr(frame, &r.expr);
-                Value { mut_borrow: r.mutability.is_some(), ..v }
+                Value { mut_borrow: r.mutability.is_some() && is_place(&r.expr), ..v }
             }
             Expr::Paren(p) => self.expr(frame, &p.expr),
             Expr::Group(g) => self.expr(frame, &g.expr),
@@ -1637,6 +1642,11 @@ impl<'w> Walk<'w> {
         if same && closures.is_empty() {
             let unwraps = matches!(name.as_str(), "unwrap" | "expect" | "unwrap_or_default");
             let ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
+            // A copy or a shared borrow of a `&mut T` is a `T`, and borrows nothing mutably.
+            if SHARES.contains(&name.as_str()) {
+                let ty = ty.map(|t| mut_target(&t).map(str::to_owned).unwrap_or(t));
+                return Value { ty, mut_borrow: false, ..receiver };
+            }
             return Value { ty, ..receiver };
         }
         let mut from: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).collect();
@@ -1889,7 +1899,22 @@ fn root_name(e: &Expr) -> Option<String> {
 
 /// Whether `ty` is written as a mutable reference, `&mut T`.
 fn is_mut_ref(ty: &str) -> bool {
-    ty.trim_start().strip_prefix('&').is_some_and(|t| t.trim_start().starts_with("mut "))
+    mut_target(ty).is_some()
+}
+
+/// The `T` of a type written `&mut T`.
+fn mut_target(ty: &str) -> Option<&str> {
+    Some(ty.trim_start().strip_prefix('&')?.trim_start().strip_prefix("mut ")?.trim_start())
+}
+
+/// Whether `e` names a place: a name, or a field, element or deref of one.
+fn is_place(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Path(_) | Expr::Unary(syn::ExprUnary { op: UnOp::Deref(_), .. }) => true,
+        Expr::Field(f) => is_place(&f.base),
+        Expr::Index(i) => is_place(&i.expr),
+        _ => false,
+    }
 }
 
 /// The expression a place is in, under its fields, indexes and derefs: `v.get_mut(0).unwrap()` in
