@@ -103,6 +103,16 @@ const MUTATORS: [&str; 43] = [
     "truncate",
 ];
 
+/// Whether the method `name`, given `args` arguments, is a standard mutator. `take` with an argument is the
+/// iterator's, and `replace` with two is the string's: both make a new value.
+fn mutates(name: &str, args: usize) -> bool {
+    match name {
+        "take" => args == 0,
+        "replace" => args == 1,
+        _ => MUTATORS.contains(&name),
+    }
+}
+
 /// Mutators that hand back what the value held: called on a store, they read it too.
 const TAKERS: [&str; 9] = ["drain", "pop", "pop_back", "pop_front", "remove", "replace", "split_off", "swap_remove", "take"];
 
@@ -1555,7 +1565,7 @@ impl<'w> Walk<'w> {
         let name = name_of(&m.method);
         // A store reached through accessors, handed to `with`'s closure or changed by a standard method, is not
         // read for it. A method of the workspace by that name may be what runs, so the store is read as any value.
-        let unread = (WITH.contains(&name.as_str()) || MUTATORS.contains(&name.as_str())) && !self.index.has_method(&name);
+        let unread = (WITH.contains(&name.as_str()) || mutates(&name, m.args.len())) && !self.index.has_method(&name);
         if unread
             && !frame.ended
             && let Some((store, d, value)) = self.store_root(frame, &m.receiver)
@@ -1597,7 +1607,7 @@ impl<'w> Walk<'w> {
             let ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
             return Value { ty, ..receiver };
         }
-        if MUTATORS.contains(&name.as_str()) {
+        if mutates(&name, m.args.len()) {
             let from = args.iter().flat_map(|a| a.data.iter().copied()).collect();
             self.mutate(frame, &receiver.data, &from, m.span());
         }

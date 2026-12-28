@@ -1666,4 +1666,23 @@ mod tests {
             &["exchange src/lib.rs#grab -> store:src/lib.rs#SLOT : ∅ -> {SLOT}", "annotate store:src/lib.rs#SLOT : updates {SLOT} from ∅"],
         );
     }
+
+    // Methods named like mutators that make a new value change nothing: the iterator's `take(n)` and the string's
+    // `replace(a, b)`.
+    #[test]
+    fn take_n_and_a_strings_replace_change_nothing() {
+        let src = "pub fn head(s: Vec<u8>) -> Vec<u8> { let t: Vec<u8> = s.iter().take(2).copied().collect(); t }\n\
+                   pub fn clean(s: String) -> String { let t = s.replace(\"a\", \"b\"); t }\n";
+        for at in ["head", "clean"] {
+            let trace = trace_one(src, at);
+            assert!(!trace.contains("updates"), "{trace}");
+        }
+    }
+
+    // `Option::replace(v)` changes the option, from `v`.
+    #[test]
+    fn an_options_replace_changes_it() {
+        let src = "pub fn swap_in(slot: &mut Option<u32>, v: u32) { slot.replace(v); }\n";
+        has(&trace_one(src, "swap_in"), &["annotate src/lib.rs#swap_in : updates {slot?} from {v}"]);
+    }
 }
