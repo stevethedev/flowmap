@@ -57,7 +57,7 @@ const ACCESSORS: [&str; 11] =
     ["as_mut", "borrow", "borrow_mut", "deref", "deref_mut", "expect", "get_mut", "lock", "read", "unwrap", "write"];
 
 /// The standard library's methods that change the value they are called on, from their arguments (Rule 5.2).
-const MUTATORS: [&str; 41] = [
+const MUTATORS: [&str; 43] = [
     "append",
     "clear",
     "compare_exchange",
@@ -98,6 +98,8 @@ const MUTATORS: [&str; 41] = [
     "split_off",
     "store",
     "swap",
+    "swap_remove",
+    "take",
     "truncate",
 ];
 
@@ -669,11 +671,7 @@ impl<'w> Walk<'w> {
                     let store = v.store.clone()?;
                     return Some((store, *v.data.first()?, Value { store: None, ..v.clone() }));
                 }
-                let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
-                let store = self.index.store(&frame.module, &segments)?;
-                let d = self.store_datum(&store);
-                let value = Value::typed(d, Some(written(&store.fact.ty, None)), &store.module);
-                Some((store.id, d, value))
+                self.static_at(frame, p)
             }
             Expr::MethodCall(m) if self.is_accessor(m) => self.store_root(frame, &m.receiver),
             Expr::Field(f) => self.store_root(frame, &f.base),
@@ -682,6 +680,18 @@ impl<'w> Walk<'w> {
             Expr::Reference(r) => self.store_root(frame, &r.expr),
             _ => None,
         }
+    }
+
+    /// The `static` path `p` names, unread: its store, its datum, and that datum of the static's type.
+    fn static_at(&mut self, frame: &Frame, p: &syn::ExprPath) -> Option<(String, D, Value)> {
+        if p.qself.is_some() {
+            return None;
+        }
+        let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
+        let store = self.index.store(&frame.module, &segments)?;
+        let d = self.store_datum(&store);
+        let value = Value::typed(d, Some(written(&store.fact.ty, None)), &store.module);
+        Some((store.id, d, value))
     }
 
     /// Whether `m` reaches what its receiver holds: a standard accessor, unless a workspace method has its name.
@@ -711,13 +721,7 @@ impl<'w> Walk<'w> {
         let key = member(&f.member);
         let (store, parent, base) = match unparen(&f.base) {
             Expr::Field(inner) => self.store_field(frame, inner)?,
-            Expr::Path(p) if p.path.get_ident().is_none_or(|i| !frame.env.contains_key(&name_of(i))) => {
-                let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
-                let store = self.index.store(&frame.module, &segments)?;
-                let d = self.store_datum(&store);
-                let ty = Some(written(&store.fact.ty, None));
-                (store.id, d, Value::typed(d, ty, &store.module))
-            }
+            Expr::Path(p) if p.path.get_ident().is_none_or(|i| !frame.env.contains_key(&name_of(i))) => self.static_at(frame, p)?,
             _ => return None,
         };
         let (ty, at) = self.field_type(frame.module.krate, &base, &key);
@@ -1335,13 +1339,6 @@ impl<'w> Walk<'w> {
         if !matches!(unparen(target), Expr::Path(_)) {
             let held = Self::place_value(frame, target).map_or(held, |v| v.data);
             let from: BTreeSet<D> = value.data.iter().chain(&picks).copied().collect();
-            // A thread-local's value in `with`'s closure is the store.
-            if let Some(store) = frame.env.get(&name).and_then(|v| v.store.clone()) {
-                for &d in &held {
-                    self.store_write(frame, &store, d, from.clone(), target.span());
-                }
-                return;
-            }
             self.mutate(frame, &held, &from, target.span());
             return;
         }
@@ -1408,14 +1405,11 @@ impl<'w> Walk<'w> {
             }
             return Value { store: None, ..v };
         }
-        let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
-        if p.qself.is_none()
-            && let Some(store) = self.index.store(&frame.module, &segments)
-        {
-            let d = self.store_datum(&store);
-            self.store_read(frame, &store.id, d, p.span());
-            return Value::typed(d, Some(written(&store.fact.ty, None)), &store.module);
+        if let Some((store, d, value)) = self.static_at(frame, p) {
+            self.store_read(frame, &store, d, p.span());
+            return value;
         }
+        let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
         if p.qself.is_none() && self.index.is_type(&frame.module, frame.owner.as_deref(), &segments) {
             return self.construct(frame, BTreeSet::new(), &segments, p.span());
         }
@@ -1656,9 +1650,7 @@ impl<'w> Walk<'w> {
         span: Span,
     ) {
         for (i, (e, arg)) in exprs.iter().zip(args).enumerate() {
-            let written_mut =
-                arg.ty.as_deref().is_some_and(|t| t.trim_start().strip_prefix('&').is_some_and(|t| t.trim_start().starts_with("mut ")));
-            if written_mut || matches!(unparen(e), Expr::Reference(r) if r.mutability.is_some()) {
+            if arg.ty.as_deref().is_some_and(is_mut_ref) || matches!(unparen(e), Expr::Reference(r) if r.mutability.is_some()) {
                 let others = args.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, v)| v);
                 let from = receiver.into_iter().chain(others).flat_map(|v| v.data.iter().copied()).collect();
                 self.mutate(frame, &arg.data, &from, span);
@@ -1848,6 +1840,11 @@ fn root_name(e: &Expr) -> Option<String> {
         Expr::Paren(p) => root_name(&p.expr),
         _ => None,
     }
+}
+
+/// Whether `ty` is written as a mutable reference, `&mut T`.
+fn is_mut_ref(ty: &str) -> bool {
+    ty.trim_start().strip_prefix('&').is_some_and(|t| t.trim_start().starts_with("mut "))
 }
 
 /// The expression a place is in, under its fields, indexes and derefs: `v.get_mut(0).unwrap()` in

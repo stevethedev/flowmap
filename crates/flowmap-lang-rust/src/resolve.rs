@@ -95,6 +95,8 @@ pub(crate) struct Index<'w> {
     places: BTreeMap<ModKey, Place>,
     /// The modules whose globs are being searched for a name, so that globs importing each other end.
     globbing: RefCell<BTreeSet<(ModKey, String)>>,
+    /// The names of every method a type or trait of the workspace has.
+    methods: BTreeSet<&'w str>,
 }
 
 impl<'w> Index<'w> {
@@ -109,7 +111,9 @@ impl<'w> Index<'w> {
                 places.entry(ModKey { path, ..key.clone() }).or_insert_with(|| Place { file: m.file.clone(), scope });
             }
         }
-        Self { ws, places, globbing: RefCell::new(BTreeSet::new()) }
+        let own = ws.facts.values().flat_map(|f| f.fns.iter().filter(|m| m.owner.is_some()).map(|m| m.name.as_str()));
+        let declared = ws.facts.values().flat_map(|f| f.types.iter().flat_map(|t| t.methods.iter().map(String::as_str)));
+        Self { ws, places, globbing: RefCell::new(BTreeSet::new()), methods: own.chain(declared).collect() }
     }
 
     /// The module that `scope` (inline modules) of `file` is, in the first tree that holds the file.
@@ -328,9 +332,7 @@ impl<'w> Index<'w> {
     /// Whether some type or trait of the workspace has a method `name`: a call by that name on a value of
     /// unknown type may be one of them. A name none has is the standard library's or a dependency's.
     pub(crate) fn has_method(&self, name: &str) -> bool {
-        self.ws.facts.values().any(|f| {
-            f.fns.iter().any(|m| m.owner.is_some() && m.name == name) || f.types.iter().any(|t| t.methods.iter().any(|m| m == name))
-        })
+        self.methods.contains(name)
     }
 
     /// Whether `name` is a trait of the workspace.

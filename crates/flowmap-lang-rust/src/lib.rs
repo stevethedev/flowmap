@@ -1654,4 +1654,16 @@ mod tests {
             &["annotate src/lib.rs#trade : updates {a} from {b}", "annotate src/lib.rs#trade : updates {b} from {a}"],
         );
     }
+
+    // `take` and `swap_remove` change what they are called on: on a store, they write it as they read it.
+    #[test]
+    fn taking_from_a_store_writes_it() {
+        let src = "use std::sync::Mutex;\n\
+                   static SLOT: Mutex<Option<u32>> = Mutex::new(None);\n\
+                   pub fn grab() -> Option<u32> { let got = SLOT.lock().unwrap().take(); got }\n";
+        has(
+            &trace_one(src, "grab"),
+            &["exchange src/lib.rs#grab -> store:src/lib.rs#SLOT : ∅ -> {SLOT}", "annotate store:src/lib.rs#SLOT : updates {SLOT} from ∅"],
+        );
+    }
 }
