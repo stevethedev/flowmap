@@ -1694,6 +1694,13 @@ mod tests {
         has(&trace_one(src, "reset"), &["annotate src/lib.rs#reset : updates {n} from {to}"]);
     }
 
+    // A `&mut` with a lifetime is still a mutable borrow.
+    #[test]
+    fn a_mut_reference_with_a_lifetime_handed_outside_is_updated() {
+        let src = "pub fn trade<'a>(a: &'a mut Vec<u8>, b: Vec<u8>) { std::mem::replace(a, b); }\n";
+        has(&trace_one(src, "trade"), &["annotate src/lib.rs#trade : updates {a} from {b}"]);
+    }
+
     // A copy or a shared borrow of a `&mut` is no mutable borrow: handing it outside changes nothing.
     #[test]
     fn a_copy_of_a_mut_borrow_changes_nothing() {
