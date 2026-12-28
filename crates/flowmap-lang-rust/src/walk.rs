@@ -51,8 +51,8 @@ const SAME: [&str; 22] = [
     "unwrap_or_default",
 ];
 
-/// Methods with no arguments that reach the value a holder holds: changing what they hand back changes the
-/// holder (`STATE.lock().unwrap().push(x)` writes `STATE`).
+/// The standard library's methods that reach the value a holder holds, with no arguments but `expect`'s message:
+/// changing what they hand back changes the holder (`STATE.lock().unwrap().push(x)` writes `STATE`).
 const ACCESSORS: [&str; 11] =
     ["as_mut", "borrow", "borrow_mut", "deref", "deref_mut", "expect", "get_mut", "lock", "read", "unwrap", "write"];
 
@@ -100,6 +100,9 @@ const MUTATORS: [&str; 41] = [
     "swap",
     "truncate",
 ];
+
+/// Mutators that hand back what the value held: called on a store, they read it too.
+const TAKERS: [&str; 9] = ["drain", "pop", "pop_back", "pop_front", "remove", "replace", "split_off", "swap_remove", "take"];
 
 /// A thread-local's methods that hand its value to a closure: the closure's parameter is the store.
 const WITH: [&str; 3] = ["with", "with_borrow", "with_borrow_mut"];
@@ -656,28 +659,49 @@ impl<'w> Walk<'w> {
 
     /// The store an expression reaches without reading it, with the store's datum: a `static`, or a
     /// thread-local's value in `with`'s closure, through fields, derefs and the accessors that reach what a
-    /// holder holds (`STATE.lock().unwrap()`).
-    fn store_root(&mut self, frame: &Frame, e: &Expr) -> Option<(String, D)> {
+    /// holder holds (`STATE.lock().unwrap()`). The value is the store's datum, of the static's type.
+    fn store_root(&mut self, frame: &Frame, e: &Expr) -> Option<(String, D, Value)> {
         match unparen(e) {
             Expr::Path(p) => {
                 if let Some(ident) = p.path.get_ident()
                     && let Some(v) = frame.env.get(&name_of(ident))
                 {
                     let store = v.store.clone()?;
-                    return Some((store, *v.data.first()?));
+                    return Some((store, *v.data.first()?, Value { store: None, ..v.clone() }));
                 }
                 let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
                 let store = self.index.store(&frame.module, &segments)?;
                 let d = self.store_datum(&store);
-                Some((store.id, d))
+                let value = Value::typed(d, Some(written(&store.fact.ty, None)), &store.module);
+                Some((store.id, d, value))
             }
-            Expr::MethodCall(m) if m.args.is_empty() && ACCESSORS.contains(&name_of(&m.method).as_str()) => {
-                self.store_root(frame, &m.receiver)
-            }
+            Expr::MethodCall(m) if self.is_accessor(m) => self.store_root(frame, &m.receiver),
             Expr::Field(f) => self.store_root(frame, &f.base),
             Expr::Index(i) => self.store_root(frame, &i.expr),
             Expr::Unary(syn::ExprUnary { op: UnOp::Deref(_), expr, .. }) => self.store_root(frame, expr),
             Expr::Reference(r) => self.store_root(frame, &r.expr),
+            _ => None,
+        }
+    }
+
+    /// Whether `m` reaches what its receiver holds: a standard accessor, unless a workspace method has its name.
+    fn is_accessor(&self, m: &syn::ExprMethodCall) -> bool {
+        let name = name_of(&m.method);
+        let args = usize::from(name == "expect");
+        m.args.len() == args && ACCESSORS.contains(&name.as_str()) && !self.index.has_method(&name)
+    }
+
+    /// The value the place `target` names, as far as the names say: a local, the field a struct literal handed
+    /// to the call put there, else the value the field is in.
+    fn place_value(frame: &Frame, target: &Expr) -> Option<Value> {
+        match unparen(target) {
+            Expr::Path(p) => frame.env.get(&name_of(p.path.get_ident()?)).cloned(),
+            Expr::Field(f) => {
+                let whole = Self::place_value(frame, &f.base)?;
+                Some(whole.fields.get(&member(&f.member)).cloned().unwrap_or(whole))
+            }
+            Expr::Index(i) => Self::place_value(frame, &i.expr),
+            Expr::Unary(u) => Self::place_value(frame, &u.expr),
             _ => None,
         }
     }
@@ -1274,15 +1298,13 @@ impl<'w> Walk<'w> {
     /// first (Rule 3.4).
     fn assign(&mut self, frame: &mut Frame, target: &Expr, mut value: Value, compound: bool) {
         if !frame.ended
-            && let Some((store, d)) = self.store_root(frame, target)
+            && let Some((store, d, _)) = self.store_root(frame, target)
         {
-            // `+=` reads the place first, its indexes with it; `=` only runs what picks the place.
-            let picks = if compound {
-                self.expr(frame, target);
-                BTreeSet::new()
-            } else {
-                self.picks(frame, target)
-            };
+            // What picks the place runs once; `+=` reads the store first.
+            let picks = self.picks(frame, target);
+            if compound && !frame.ended {
+                self.store_read(frame, &store, d, target.span());
+            }
             if !frame.ended {
                 self.store_write(frame, &store, d, value.data.into_iter().chain(picks).collect(), target.span());
             }
@@ -1299,16 +1321,19 @@ impl<'w> Walk<'w> {
         if frame.ended {
             return;
         }
-        // A place reached through a store's accessors (`*STATE.lock().unwrap() += 1`): it is read, then written.
+        // A place reached through a call (`*v.get_mut(0).unwrap() = x`, `f().count = x`): the call runs, and what
+        // it reaches into changes. Its indexes ran as picks.
         let Some(name) = base else {
-            if let Some(Expr::Unary(syn::ExprUnary { expr, .. })) = Some(unparen(target)) {
-                let place = self.expr(frame, expr);
+            let call = place_base(target);
+            if !std::ptr::eq(call, unparen(target)) {
+                let place = self.expr(frame, call);
                 self.mutate(frame, &place.data, &value.data.iter().chain(&picks).copied().collect(), target.span());
             }
             return;
         };
         let held = frame.env.get(&name).map(|v| v.data.clone()).unwrap_or_default();
         if !matches!(unparen(target), Expr::Path(_)) {
+            let held = Self::place_value(frame, target).map_or(held, |v| v.data);
             let from: BTreeSet<D> = value.data.iter().chain(&picks).copied().collect();
             // A thread-local's value in `with`'s closure is the store.
             if let Some(store) = frame.env.get(&name).and_then(|v| v.store.clone()) {
@@ -1355,7 +1380,7 @@ impl<'w> Walk<'w> {
             Expr::Field(f) => self.picks(frame, &f.base),
             Expr::Unary(u) => self.picks(frame, &u.expr),
             Expr::Paren(p) => self.picks(frame, &p.expr),
-            Expr::MethodCall(m) if m.args.is_empty() && ACCESSORS.contains(&name_of(&m.method).as_str()) => self.picks(frame, &m.receiver),
+            Expr::MethodCall(m) if self.is_accessor(m) => self.picks(frame, &m.receiver),
             _ => BTreeSet::new(),
         }
     }
@@ -1539,9 +1564,9 @@ impl<'w> Walk<'w> {
         let unread = (WITH.contains(&name.as_str()) || MUTATORS.contains(&name.as_str())) && !self.index.has_method(&name);
         if unread
             && !frame.ended
-            && let Some((store, d)) = self.store_root(frame, &m.receiver)
+            && let Some((store, d, value)) = self.store_root(frame, &m.receiver)
         {
-            return self.store_method(frame, m, &name, &store, d);
+            return self.store_method(frame, m, &name, &store, d, &value);
         }
         let receiver = self.expr(frame, &m.receiver);
         let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
@@ -1571,7 +1596,9 @@ impl<'w> Walk<'w> {
         {
             return self.call(frame, &callee, std::iter::once(receiver).chain(args).collect(), m.span());
         }
-        if SAME.contains(&name.as_str()) && closures.is_empty() {
+        // A lock's `read()` and `write()` reach what it holds; with arguments they are io's.
+        let same = SAME.contains(&name.as_str()) || (matches!(name.as_str(), "read" | "write") && m.args.is_empty());
+        if same && closures.is_empty() {
             let unwraps = matches!(name.as_str(), "unwrap" | "expect" | "unwrap_or_default");
             let ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
             return Value { ty, ..receiver };
@@ -1584,29 +1611,42 @@ impl<'w> Walk<'w> {
         self.outside(frame, Some(&receiver), args, &closures, &name, m.span())
     }
 
-    /// A standard method on a store reached without reading it: `with`'s closures run with the store as their
-    /// parameter, and a mutator writes the store from its arguments (Rule 3.4).
-    fn store_method(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall, name: &str, store: &str, d: D) -> Value {
+    /// A standard method on a store `value` reached without reading it: `with`'s closures run with the store as
+    /// their parameter, and a mutator writes the store from its arguments and what picks the element it changes
+    /// (Rule 3.4). One that hands back what the store held, or hands its elements to a closure, reads it too.
+    fn store_method(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall, name: &str, store: &str, d: D, value: &Value) -> Value {
+        let picks = self.picks(frame, &m.receiver);
         let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
         if frame.ended {
             return Value::default();
         }
         let closures: Vec<&syn::ExprClosure> = closures(m.args.iter());
         if WITH.contains(&name) {
-            let value = Value { data: BTreeSet::from([d]), store: Some(store.to_owned()), ..Value::default() };
+            let value = Value { store: Some(store.to_owned()), ..value.clone() };
             return closures.iter().fold(Value::default(), |out, c| {
                 let v = self.closure(frame, c, std::slice::from_ref(&value), &Value::default());
                 out.or(v)
             });
         }
-        let from = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+        let mut from: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).chain(picks).collect();
+        let reads = TAKERS.contains(&name) || !closures.is_empty();
+        if reads {
+            self.store_read(frame, store, d, m.span());
+        }
+        let receiver = reads.then_some(value);
+        self.borrowed_mut(frame, &m.args, &args, receiver, m.span());
+        let result = self.outside(frame, receiver, args, &closures, name, m.span());
+        // What a closure decides with (`retain`'s predicate) is written in too.
+        if !closures.is_empty() {
+            let decided = result.data.iter().flat_map(|&r| self.parts.data.get(r).map(|x| x.deps.clone()).unwrap_or_default()).collect();
+            from.extend(self.resolve_in(frame, &decided).into_iter().filter(|x| *x != d));
+        }
         self.store_write(frame, store, d, from, m.span());
-        self.borrowed_mut(frame, &m.args, &args, None, m.span());
-        self.outside(frame, None, args, &closures, name, m.span())
+        result
     }
 
-    /// Each `&mut x` handed to a call that leaves the workspace may be changed by it, from what else the call is
-    /// handed (Rule 5.2).
+    /// Each `&mut x`, or value whose type is written `&mut …`, handed to a call that leaves the workspace may be
+    /// changed by it, from what else the call is handed (Rule 5.2).
     fn borrowed_mut(
         &mut self,
         frame: &mut Frame,
@@ -1616,7 +1656,9 @@ impl<'w> Walk<'w> {
         span: Span,
     ) {
         for (i, (e, arg)) in exprs.iter().zip(args).enumerate() {
-            if matches!(unparen(e), Expr::Reference(r) if r.mutability.is_some()) {
+            let written_mut =
+                arg.ty.as_deref().is_some_and(|t| t.trim_start().strip_prefix('&').is_some_and(|t| t.trim_start().starts_with("mut ")));
+            if written_mut || matches!(unparen(e), Expr::Reference(r) if r.mutability.is_some()) {
                 let others = args.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, v)| v);
                 let from = receiver.into_iter().chain(others).flat_map(|v| v.data.iter().copied()).collect();
                 self.mutate(frame, &arg.data, &from, span);
@@ -1805,6 +1847,17 @@ fn root_name(e: &Expr) -> Option<String> {
         Expr::Unary(u) => root_name(&u.expr),
         Expr::Paren(p) => root_name(&p.expr),
         _ => None,
+    }
+}
+
+/// The expression a place is in, under its fields, indexes and derefs: `v.get_mut(0).unwrap()` in
+/// `v.get_mut(0).unwrap().count`. A place that is only a name is itself.
+fn place_base(e: &Expr) -> &Expr {
+    match unparen(e) {
+        Expr::Field(f) => place_base(&f.base),
+        Expr::Index(i) => place_base(&i.expr),
+        Expr::Unary(syn::ExprUnary { op: UnOp::Deref(_), expr, .. }) => place_base(expr),
+        other => other,
     }
 }
 
