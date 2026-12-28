@@ -1,8 +1,10 @@
-//! The walk through a use case (Rules 1, 2 and 4). From the entry function, each call to a workspace function
+//! The walk through a use case (Rules 1 to 5). From the entry function, each call to a workspace function
 //! is an exchange and is entered with its parameters bound to what the caller gave. Each value keeps the datum
 //! it came from, named by its first binding, and a box's own names for it are recorded. Destructuring makes
 //! parts, a loop's element is a part of its collection, and a call that leaves the workspace makes its result
-//! from what it is given (Rule 1.6). Nothing runs: the syntax tree is read, and macros are never expanded.
+//! from what it is given (Rule 1.6). A `static` is a store, read and written (Rule 3); a value a box did not
+//! make, changed in place, is updated, and the update is got back by each caller that passed it in (Rule 5).
+//! Nothing runs: the syntax tree is read, and macros are never expanded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -14,7 +16,7 @@ use syn::spanned::Spanned;
 use syn::{BinOp, Block, Expr, FnArg, ImplItem, Item, Member, Pat, Signature, Stmt, Token, TraitItem, UnOp};
 
 use crate::facts::{self, FnFact, TypeKind, line_of, name_of};
-use crate::resolve::{Callee, Decl, Index, ModKey};
+use crate::resolve::{Callee, Decl, Index, ModKey, Store};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
 const MAX_DEPTH: usize = 24;
@@ -24,7 +26,7 @@ const MAX_DEPTH: usize = 24;
 const MAX_WALKS: usize = 20_000;
 
 /// Methods that hand back the value they are called on, the same datum (Rule 2.1).
-const SAME: [&str; 19] = [
+const SAME: [&str; 22] = [
     "as_deref",
     "as_mut",
     "as_ref",
@@ -36,15 +38,71 @@ const SAME: [&str; 19] = [
     "cloned",
     "copied",
     "deref",
+    "deref_mut",
     "expect",
+    "get_mut",
     "into",
     "into_iter",
     "iter",
     "iter_mut",
+    "lock",
     "to_owned",
     "unwrap",
     "unwrap_or_default",
 ];
+
+/// Methods with no arguments that reach the value a holder holds: changing what they hand back changes the
+/// holder (`STATE.lock().unwrap().push(x)` writes `STATE`).
+const ACCESSORS: [&str; 11] =
+    ["as_mut", "borrow", "borrow_mut", "deref", "deref_mut", "expect", "get_mut", "lock", "read", "unwrap", "write"];
+
+/// The standard library's methods that change the value they are called on, from their arguments (Rule 5.2).
+const MUTATORS: [&str; 41] = [
+    "append",
+    "clear",
+    "compare_exchange",
+    "dedup",
+    "dedup_by_key",
+    "drain",
+    "extend",
+    "extend_from_slice",
+    "fetch_add",
+    "fetch_and",
+    "fetch_max",
+    "fetch_min",
+    "fetch_or",
+    "fetch_sub",
+    "fetch_update",
+    "fetch_xor",
+    "fill",
+    "insert",
+    "pop",
+    "pop_back",
+    "pop_front",
+    "push",
+    "push_back",
+    "push_front",
+    "push_str",
+    "remove",
+    "replace",
+    "resize",
+    "retain",
+    "reverse",
+    "set",
+    "sort",
+    "sort_by",
+    "sort_by_key",
+    "sort_unstable",
+    "sort_unstable_by",
+    "sort_unstable_by_key",
+    "split_off",
+    "store",
+    "swap",
+    "truncate",
+];
+
+/// A thread-local's methods that hand its value to a closure: the closure's parameter is the store.
+const WITH: [&str; 3] = ["with", "with_borrow", "with_borrow_mut"];
 
 /// Calls that wrap their argument and hand it back: the same datum (Rule 2.1).
 const WRAPPERS: [&str; 3] = ["Some", "Ok", "Err"];
@@ -60,6 +118,9 @@ pub(crate) struct Value {
     pub(crate) ty: Option<String>,
     at: Option<ModKey>,
     fields: BTreeMap<String, Self>,
+    /// The store this value is, unread: a thread-local's value handed to `with`'s closure. Using it reads the
+    /// store; changing it writes the store.
+    store: Option<String>,
 }
 
 impl Value {
@@ -166,7 +227,14 @@ struct Frame {
     targets: Vec<Target>,
     /// What its `return`s hand back.
     returned: Value,
+    /// The data the box has as itself (Rule 4.1): given, got back from its calls, read from stores.
+    inset: BTreeSet<D>,
+    /// What the box, or a call it passed them to, changed in place, with what was written in (Rule 5.4).
+    updated: Updated,
 }
+
+/// Data changed in place, each with what was written in.
+pub(crate) type Updated = BTreeMap<D, BTreeSet<D>>;
 
 /// One use case's walk: what it found so far.
 pub(crate) struct Walk<'w> {
@@ -177,6 +245,8 @@ pub(crate) struct Walk<'w> {
     file_ids: BTreeMap<String, usize>,
     /// Each part made, by its parent and key: one datum however often it is taken apart.
     made_parts: BTreeMap<(D, String), D>,
+    /// The datum each store holds: one per store in a use case (Rule 3.2).
+    stores: BTreeMap<String, D>,
     /// The boxes running, outermost first.
     stack: Vec<String>,
     walks: usize,
@@ -191,20 +261,22 @@ impl<'w> Walk<'w> {
             parsed: BTreeMap::new(),
             file_ids: BTreeMap::new(),
             made_parts: BTreeMap::new(),
+            stores: BTreeMap::new(),
             stack: Vec::new(),
             walks: 0,
             parts: Parts::default(),
         }
     }
 
-    /// Runs the entry `callee` with `env` its parameters; what it hands back.
-    pub(crate) fn enter(&mut self, callee: &Callee<'w>, env: BTreeMap<String, Value>) -> Value {
-        let Some(file) = self.parse(callee.file) else { return Value::default() };
-        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return Value::default() };
+    /// Runs the entry `callee` with `env` its parameters; what it hands back, and what it changed in place.
+    pub(crate) fn enter(&mut self, callee: &Callee<'w>, env: BTreeMap<String, Value>) -> (Value, Updated) {
+        let Some(file) = self.parse(callee.file) else { return (Value::default(), Updated::new()) };
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return (Value::default(), Updated::new()) };
         let mut frame = Self::frame(callee, &found);
+        frame.inset = env.values().flat_map(|v| v.data.iter().copied()).collect();
         frame.env = env;
-        let got = self.body(frame, found.block);
-        if returns_unit(callee.fact) { Value::default() } else { got }
+        let (got, updated) = self.body(frame, found.block);
+        (if returns_unit(callee.fact) { Value::default() } else { got }, updated)
     }
 
     /// What the entry's parameters are typed as, by the names their patterns bind: a destructured binding is of
@@ -301,16 +373,18 @@ impl<'w> Walk<'w> {
             ended: false,
             targets: Vec::new(),
             returned: Value::default(),
+            inset: BTreeSet::new(),
+            updated: Updated::new(),
         }
     }
 
-    fn body(&mut self, mut frame: Frame, block: &Block) -> Value {
+    fn body(&mut self, mut frame: Frame, block: &Block) -> (Value, Updated) {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(block.span())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
         let tail = self.block(&mut frame, block);
         self.stack.pop();
-        frame.returned.or(tail)
+        (frame.returned.or(tail), frame.updated)
     }
 
     fn parse(&mut self, file: &str) -> Option<Rc<syn::File>> {
@@ -332,15 +406,31 @@ impl<'w> Walk<'w> {
             .first()
             .filter(|_| provided && callee.fact.params.first().is_some_and(|p| p.name == "self"))
             .and_then(|r| Some((type_name(r.ty.as_deref()?)?, r.at.clone()?)));
-        let got = if self.stack.contains(&callee.id) {
-            Value::default()
+        let born = self.parts.data.len();
+        let (got, updated) = if self.stack.contains(&callee.id) {
+            (Value::default(), Updated::new())
         } else if self.stack.len() >= MAX_DEPTH || self.walks >= MAX_WALKS {
             self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {} not entered", callee.id)));
-            Value::default()
+            (Value::default(), Updated::new())
         } else {
             self.run(callee, args)
         };
-        self.exchange(frame, &callee.id, given, got.data.clone(), span);
+        let mut back = got.data.clone();
+        // An update is got back by every caller that passed the datum in (Rule 5.4). The caller updates only what
+        // it had before the call: a datum made and changed below it is part of what the call made (Rule 5.6).
+        for (d, from) in updated {
+            self.parts.updates.entry((callee.id.clone(), d)).or_default().extend(&from);
+            if given.contains(&d) {
+                back.insert(d);
+            }
+            let made_here = self.parts.data.get(d).is_some_and(|x| x.created_in.as_deref() == Some(frame.id.as_str()));
+            if d < born && !made_here {
+                let r = self.resolve_in(frame, &from);
+                frame.updated.entry(d).or_default().extend(r);
+            }
+        }
+        frame.inset.extend(&back);
+        self.exchange(frame, &callee.id, given, back, span);
         // A function that never returns ends the path of the call to it.
         if callee.fact.ret.as_deref().is_some_and(|t| t.trim() == "!") {
             frame.ended = true;
@@ -355,10 +445,11 @@ impl<'w> Walk<'w> {
         got.with_type(Some(written(ret, owner)), module)
     }
 
-    fn run(&mut self, callee: &Callee<'w>, args: Vec<Value>) -> Value {
-        let Some(file) = self.parse(callee.file) else { return Value::default() };
-        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return Value::default() };
+    fn run(&mut self, callee: &Callee<'w>, args: Vec<Value>) -> (Value, Updated) {
+        let Some(file) = self.parse(callee.file) else { return (Value::default(), Updated::new()) };
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return (Value::default(), Updated::new()) };
         let mut frame = Self::frame(callee, &found);
+        frame.inset = args.iter().flat_map(|a| a.data.iter().copied()).collect();
         for (input, arg) in found.sig.inputs.iter().zip(args) {
             match input {
                 FnArg::Receiver(_) => {
@@ -372,8 +463,8 @@ impl<'w> Walk<'w> {
                 }
             }
         }
-        let got = self.body(frame, found.block);
-        if returns_unit(callee.fact) { Value::default() } else { got }
+        let (got, updated) = self.body(frame, found.block);
+        (if returns_unit(callee.fact) { Value::default() } else { got }, updated)
     }
 
     fn exchange(&mut self, frame: &Frame, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>, span: Span) {
@@ -444,11 +535,12 @@ impl<'w> Walk<'w> {
         if let Some(&d) = self.made_parts.get(&(parent, key.to_owned())) {
             return d;
         }
-        let (at, site) = self.parts.data.get(parent).map(|p| (p.at.clone(), p.site.clone())).unwrap_or_default();
+        let (at, site, store) = self.parts.data.get(parent).map(|p| (p.at.clone(), p.site.clone(), p.store.clone())).unwrap_or_default();
         self.parts.data.push(Datum {
             part_of: Some((parent, element)),
             part_key: Some(key.to_owned()),
             optional,
+            store,
             at,
             site: site.map(|s| format!("{s}.{key}")),
             ..Datum::default()
@@ -456,6 +548,161 @@ impl<'w> Walk<'w> {
         let d = self.parts.data.len() - 1;
         self.made_parts.insert((parent, key.to_owned()), d);
         d
+    }
+
+    /// The datum `store` holds: one for the use case, named by the static (Rule 3.2).
+    fn store_datum(&mut self, store: &Store<'_>) -> D {
+        if let Some(&d) = self.stores.get(&store.id) {
+            return d;
+        }
+        let at = store.id.strip_prefix("store:").and_then(|s| s.split_once('#')).map(|(file, _)| format!("{file}:{}", store.fact.line));
+        self.parts.data.push(Datum {
+            name: Some(store.fact.name.clone()),
+            store: Some(store.id.clone()),
+            site: at.clone(),
+            at,
+            ..Datum::default()
+        });
+        let d = self.parts.data.len() - 1;
+        self.stores.insert(store.id.clone(), d);
+        d
+    }
+
+    /// The box reads `d` from `store`: an exchange that gets it back, and `reads {d}` (Rule 3.3).
+    fn store_read(&mut self, frame: &mut Frame, store: &str, d: D, span: Span) {
+        self.store_exchange(frame, store, BTreeSet::new(), BTreeSet::from([d]), span);
+        self.parts.reads.entry(frame.id.clone()).or_default().insert(d);
+        frame.inset.insert(d);
+    }
+
+    /// An exchange with a store. Only a call to a box is one line however many callers reach it (Rule 1.19):
+    /// a read and a write of one place stay two.
+    fn store_exchange(&mut self, frame: &Frame, store: &str, given: BTreeSet<D>, got: BTreeSet<D>, span: Span) {
+        self.exchange(frame, store, given, got, span);
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.site = None;
+        }
+    }
+
+    /// The box writes `written` into the store's datum `d`: an exchange that gives them, and the store
+    /// `updates {d} from {written}` (Rule 3.4). A value with no name takes the store's (Rule 2.3).
+    fn store_write(&mut self, frame: &Frame, store: &str, d: D, written: BTreeSet<D>, span: Span) {
+        let name = self.parts.data.get(d).and_then(|x| x.name.clone());
+        for &w in &written {
+            if let Some(datum) = self.parts.data.get_mut(w)
+                && datum.name.is_none()
+                && datum.literal.is_none()
+                && datum.hint.is_none()
+            {
+                datum.name.clone_from(&name);
+            }
+        }
+        self.store_exchange(frame, store, written.clone(), BTreeSet::new(), span);
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.written = Some(d);
+        }
+        self.parts.store_updates.entry((store.to_owned(), d)).or_default().extend(written);
+    }
+
+    /// `ds` are changed in place with `from` written in (Rule 5.2). Changing a part changes its whole, and a
+    /// store's datum is written. Changing what the box made is part of making it (Rule 4.3); anything else the
+    /// box updates, from what it has of `from` (Rule 5.4).
+    fn mutate(&mut self, frame: &mut Frame, ds: &BTreeSet<D>, from: &BTreeSet<D>, span: Span) {
+        for &start in ds {
+            let mut d = start;
+            while let Some(x) = self.parts.data.get(d)
+                && x.store.is_none()
+                && let Some((parent, _)) = x.part_of
+            {
+                d = parent;
+            }
+            let Some(datum) = self.parts.data.get(d) else { continue };
+            if let Some(store) = datum.store.clone() {
+                self.store_write(frame, &store, d, from.clone(), span);
+            } else if datum.created_in.as_deref() == Some(frame.id.as_str()) {
+                if let Some(datum) = self.parts.data.get_mut(d) {
+                    datum.deps.extend(from.iter().copied().filter(|x| *x != d));
+                }
+            } else {
+                let r = self.resolve_in(frame, from);
+                frame.updated.entry(d).or_default().extend(r);
+            }
+        }
+    }
+
+    /// `ys` traced back to what the frame's box has as itself: what it was given, got back or read (Rule 4.1).
+    /// A part is its whole, what the box made is what it made it from, and a literal nothing names is nothing.
+    fn resolve_in(&self, frame: &Frame, ys: &BTreeSet<D>) -> BTreeSet<D> {
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<D> = ys.iter().copied().collect();
+        while let Some(y) = todo.pop() {
+            if !seen.insert(y) {
+                continue;
+            }
+            let Some(datum) = self.parts.data.get(y) else { continue };
+            if frame.inset.contains(&y) {
+                out.insert(y);
+            } else if let Some((parent, _)) = datum.part_of {
+                todo.push(parent);
+            } else if datum.created_in.as_deref() == Some(frame.id.as_str()) {
+                todo.extend(datum.deps.iter().copied());
+            } else if datum.literal.is_none() || datum.name.is_some() {
+                out.insert(y);
+            }
+        }
+        out
+    }
+
+    /// The store an expression reaches without reading it, with the store's datum: a `static`, or a
+    /// thread-local's value in `with`'s closure, through fields, derefs and the accessors that reach what a
+    /// holder holds (`STATE.lock().unwrap()`).
+    fn store_root(&mut self, frame: &Frame, e: &Expr) -> Option<(String, D)> {
+        match unparen(e) {
+            Expr::Path(p) => {
+                if let Some(ident) = p.path.get_ident()
+                    && let Some(v) = frame.env.get(&name_of(ident))
+                {
+                    let store = v.store.clone()?;
+                    return Some((store, *v.data.first()?));
+                }
+                let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
+                let store = self.index.store(&frame.module, &segments)?;
+                let d = self.store_datum(&store);
+                Some((store.id, d))
+            }
+            Expr::MethodCall(m) if m.args.is_empty() && ACCESSORS.contains(&name_of(&m.method).as_str()) => {
+                self.store_root(frame, &m.receiver)
+            }
+            Expr::Field(f) => self.store_root(frame, &f.base),
+            Expr::Index(i) => self.store_root(frame, &i.expr),
+            Expr::Unary(syn::ExprUnary { op: UnOp::Deref(_), expr, .. }) => self.store_root(frame, expr),
+            Expr::Reference(r) => self.store_root(frame, &r.expr),
+            _ => None,
+        }
+    }
+
+    /// `base.key` read straight from a `static` (`CONFIG.name`, `CONFIG.a.b`): the store and the part read.
+    fn store_field(&mut self, frame: &Frame, f: &syn::ExprField) -> Option<(String, D, Value)> {
+        let key = member(&f.member);
+        let (store, parent, base) = match unparen(&f.base) {
+            Expr::Field(inner) => self.store_field(frame, inner)?,
+            Expr::Path(p) if p.path.get_ident().is_none_or(|i| !frame.env.contains_key(&name_of(i))) => {
+                let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
+                let store = self.index.store(&frame.module, &segments)?;
+                let d = self.store_datum(&store);
+                let ty = Some(written(&store.fact.ty, None));
+                (store.id, d, Value::typed(d, ty, &store.module))
+            }
+            _ => return None,
+        };
+        let (ty, at) = self.field_type(frame.module.krate, &base, &key);
+        let d = self.part(parent, &key, false, ty.as_deref().is_some_and(is_optional));
+        // A store's datum read by a path is named by its last field (Rule 3.3).
+        if let Some(datum) = self.parts.data.get_mut(d) {
+            datum.name.get_or_insert(key);
+        }
+        Some((store, d, Value { data: BTreeSet::from([d]), ty, at, ..Value::default() }))
     }
 
     /// `name` holds `value` in the frame's box: each datum's first name there (Rule 2.8), and its name when it has
@@ -655,13 +902,13 @@ impl<'w> Walk<'w> {
         let (ty, at) = self.field_type(frame.module.krate, value, key);
         let optional = ty.as_deref().is_some_and(is_optional);
         let data = value.data.iter().map(|&d| self.part(d, key, false, optional)).collect();
-        Value { data, ty, at, fields: BTreeMap::new() }
+        Value { data, ty, at, ..Value::default() }
     }
 
     /// What iterating `value` gives: an element of each of its data.
     fn element(&mut self, value: &Value) -> Value {
         let data = value.data.iter().map(|&d| self.part(d, "[]", true, false)).collect();
-        Value { data, ty: value.ty.as_deref().and_then(element_type), at: value.at.clone(), fields: BTreeMap::new() }
+        Value { data, ty: value.ty.as_deref().and_then(element_type), at: value.at.clone(), ..Value::default() }
     }
 
     /// Where the type of `value` is declared, when it is one of the workspace's.
@@ -775,6 +1022,10 @@ impl<'w> Walk<'w> {
             Expr::Call(c) => self.call_expr(frame, c),
             Expr::MethodCall(m) => self.method_call(frame, m),
             Expr::Field(f) => {
+                if let Some((store, d, v)) = self.store_field(frame, f) {
+                    self.store_read(frame, &store, d, f.span());
+                    return v;
+                }
                 let base = self.expr(frame, &f.base);
                 self.access(frame, &base, &member(&f.member))
             }
@@ -1018,8 +1269,25 @@ impl<'w> Walk<'w> {
     /// `target = value` or, `compound`, `target += value`. What picks the place (an index) runs after the value.
     /// A local the box made is one creation however often it is reassigned (Rule 4.3): it is made from `value`
     /// and the place's picks too. Another local now holds `value`, or after `+=` a value made from what it held
-    /// and `value`. Writing to what the box did not make is Rule 5's, still to come.
+    /// and `value`. A place in a value the box did not make (a field, an element, `*x`) changes that value
+    /// (Rule 5.2), and a place in a store writes it, from `value` and the picks, unread unless `+=` reads it
+    /// first (Rule 3.4).
     fn assign(&mut self, frame: &mut Frame, target: &Expr, mut value: Value, compound: bool) {
+        if !frame.ended
+            && let Some((store, d)) = self.store_root(frame, target)
+        {
+            // `+=` reads the place first, its indexes with it; `=` only runs what picks the place.
+            let picks = if compound {
+                self.expr(frame, target);
+                BTreeSet::new()
+            } else {
+                self.picks(frame, target)
+            };
+            if !frame.ended {
+                self.store_write(frame, &store, d, value.data.into_iter().chain(picks).collect(), target.span());
+            }
+            return;
+        }
         let picks = self.picks(frame, target);
         let base = match target {
             Expr::Path(p) => p.path.get_ident().map(name_of),
@@ -1028,11 +1296,30 @@ impl<'w> Walk<'w> {
             Expr::Index(i) => root_name(&i.expr),
             _ => None,
         };
-        let Some(name) = base else { return };
         if frame.ended {
             return;
         }
+        // A place reached through a store's accessors (`*STATE.lock().unwrap() += 1`): it is read, then written.
+        let Some(name) = base else {
+            if let Some(Expr::Unary(syn::ExprUnary { expr, .. })) = Some(unparen(target)) {
+                let place = self.expr(frame, expr);
+                self.mutate(frame, &place.data, &value.data.iter().chain(&picks).copied().collect(), target.span());
+            }
+            return;
+        };
         let held = frame.env.get(&name).map(|v| v.data.clone()).unwrap_or_default();
+        if !matches!(unparen(target), Expr::Path(_)) {
+            let from: BTreeSet<D> = value.data.iter().chain(&picks).copied().collect();
+            // A thread-local's value in `with`'s closure is the store.
+            if let Some(store) = frame.env.get(&name).and_then(|v| v.store.clone()) {
+                for &d in &held {
+                    self.store_write(frame, &store, d, from.clone(), target.span());
+                }
+                return;
+            }
+            self.mutate(frame, &held, &from, target.span());
+            return;
+        }
         let own = !held.is_empty()
             && held
                 .iter()
@@ -1068,6 +1355,7 @@ impl<'w> Walk<'w> {
             Expr::Field(f) => self.picks(frame, &f.base),
             Expr::Unary(u) => self.picks(frame, &u.expr),
             Expr::Paren(p) => self.picks(frame, &p.expr),
+            Expr::MethodCall(m) if m.args.is_empty() && ACCESSORS.contains(&name_of(&m.method).as_str()) => self.picks(frame, &m.receiver),
             _ => BTreeSet::new(),
         }
     }
@@ -1078,17 +1366,31 @@ impl<'w> Walk<'w> {
             return v.clone();
         }
         let (ty, at) = self.field_type(frame.module.krate, base, key);
-        Value { data: base.data.clone(), ty, at, fields: BTreeMap::new() }
+        Value { data: base.data.clone(), ty, at, ..Value::default() }
     }
 
-    /// A path: a local, else a unit struct the box makes (Rule 1.7).
-    fn path_expr(&mut self, frame: &Frame, p: &syn::ExprPath) -> Value {
+    /// A path: a local, a `static` read (Rule 3.3), else a unit struct the box makes (Rule 1.7).
+    fn path_expr(&mut self, frame: &mut Frame, p: &syn::ExprPath) -> Value {
         if let Some(ident) = p.path.get_ident()
             && let Some(v) = frame.env.get(&name_of(ident))
         {
-            return v.clone();
+            let v = v.clone();
+            // A thread-local's value in `with`'s closure is read where it is used.
+            if let Some(store) = &v.store {
+                for &d in &v.data {
+                    self.store_read(frame, store, d, p.span());
+                }
+            }
+            return Value { store: None, ..v };
         }
         let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
+        if p.qself.is_none()
+            && let Some(store) = self.index.store(&frame.module, &segments)
+        {
+            let d = self.store_datum(&store);
+            self.store_read(frame, &store.id, d, p.span());
+            return Value::typed(d, Some(written(&store.fact.ty, None)), &store.module);
+        }
         if p.qself.is_none() && self.index.is_type(&frame.module, frame.owner.as_deref(), &segments) {
             return self.construct(frame, BTreeSet::new(), &segments, p.span());
         }
@@ -1189,6 +1491,7 @@ impl<'w> Walk<'w> {
         }
         let closures: Vec<&syn::ExprClosure> = closures(c.args.iter());
         let Expr::Path(p) = &*c.func else {
+            self.borrowed_mut(frame, &c.args, &args, callee.as_ref(), c.span());
             return self.outside(frame, callee.as_ref(), args, &closures, "call", c.span());
         };
         let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
@@ -1225,17 +1528,27 @@ impl<'w> Walk<'w> {
                 return args.into_iter().fold(Value::default(), Value::or);
             }
         }
+        self.borrowed_mut(frame, &c.args, &args, None, c.span());
         self.outside(frame, None, args, &closures, &last, c.span())
     }
 
     fn method_call(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall) -> Value {
+        let name = name_of(&m.method);
+        // A store reached through accessors, handed to `with`'s closure or changed by a standard method, is not
+        // read for it. A method of the workspace by that name may be what runs, so the store is read as any value.
+        let unread = (WITH.contains(&name.as_str()) || MUTATORS.contains(&name.as_str())) && !self.index.has_method(&name);
+        if unread
+            && !frame.ended
+            && let Some((store, d)) = self.store_root(frame, &m.receiver)
+        {
+            return self.store_method(frame, m, &name, &store, d);
+        }
         let receiver = self.expr(frame, &m.receiver);
         let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
         if frame.ended {
             return Value::default();
         }
         let closures: Vec<&syn::ExprClosure> = closures(m.args.iter());
-        let name = name_of(&m.method);
         let near = frame.module.krate;
         // An alias is the type it names (`use b::Item as Thing`).
         let (ty, decl) = self.type_key(&receiver);
@@ -1263,7 +1576,52 @@ impl<'w> Walk<'w> {
             let ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
             return Value { ty, ..receiver };
         }
+        if MUTATORS.contains(&name.as_str()) {
+            let from = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+            self.mutate(frame, &receiver.data, &from, m.span());
+        }
+        self.borrowed_mut(frame, &m.args, &args, Some(&receiver), m.span());
         self.outside(frame, Some(&receiver), args, &closures, &name, m.span())
+    }
+
+    /// A standard method on a store reached without reading it: `with`'s closures run with the store as their
+    /// parameter, and a mutator writes the store from its arguments (Rule 3.4).
+    fn store_method(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall, name: &str, store: &str, d: D) -> Value {
+        let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
+        if frame.ended {
+            return Value::default();
+        }
+        let closures: Vec<&syn::ExprClosure> = closures(m.args.iter());
+        if WITH.contains(&name) {
+            let value = Value { data: BTreeSet::from([d]), store: Some(store.to_owned()), ..Value::default() };
+            return closures.iter().fold(Value::default(), |out, c| {
+                let v = self.closure(frame, c, std::slice::from_ref(&value), &Value::default());
+                out.or(v)
+            });
+        }
+        let from = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+        self.store_write(frame, store, d, from, m.span());
+        self.borrowed_mut(frame, &m.args, &args, None, m.span());
+        self.outside(frame, None, args, &closures, name, m.span())
+    }
+
+    /// Each `&mut x` handed to a call that leaves the workspace may be changed by it, from what else the call is
+    /// handed (Rule 5.2).
+    fn borrowed_mut(
+        &mut self,
+        frame: &mut Frame,
+        exprs: &Punctuated<Expr, Token![,]>,
+        args: &[Value],
+        receiver: Option<&Value>,
+        span: Span,
+    ) {
+        for (i, (e, arg)) in exprs.iter().zip(args).enumerate() {
+            if matches!(unparen(e), Expr::Reference(r) if r.mutability.is_some()) {
+                let others = args.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, v)| v);
+                let from = receiver.into_iter().chain(others).flat_map(|v| v.data.iter().copied()).collect();
+                self.mutate(frame, &arg.data, &from, span);
+            }
+        }
     }
 
     /// A call that leaves the workspace: the box makes its result from what it hands the call (Rule 1.6). Each
