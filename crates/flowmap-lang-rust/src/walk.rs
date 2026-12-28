@@ -57,10 +57,11 @@ const ACCESSORS: [&str; 11] =
     ["as_mut", "borrow", "borrow_mut", "deref", "deref_mut", "expect", "get_mut", "lock", "read", "unwrap", "write"];
 
 /// The standard library's methods that change the value they are called on, from their arguments (Rule 5.2).
-const MUTATORS: [&str; 43] = [
+const MUTATORS: [&str; 44] = [
     "append",
     "clear",
     "compare_exchange",
+    "compare_exchange_weak",
     "dedup",
     "dedup_by_key",
     "drain",
@@ -116,6 +117,13 @@ fn mutates(name: &str, args: usize) -> bool {
 /// Mutators that hand back what the value held: called on a store, they read it too.
 const TAKERS: [&str; 9] = ["drain", "pop", "pop_back", "pop_front", "remove", "replace", "split_off", "swap_remove", "take"];
 
+/// Whether the mutator `name`, called on a value of type `ty`, hands back what the value held: a taker, or an
+/// atomic's read-modify-write (`fetch_add`, `compare_exchange`, and `swap` on an atomic, not a slice's).
+fn hands_back(name: &str, ty: Option<&str>) -> bool {
+    let atomic = || ty.and_then(type_name).is_some_and(|t| t.starts_with("Atomic"));
+    TAKERS.contains(&name) || name.starts_with("fetch_") || name.starts_with("compare_exchange") || (name == "swap" && atomic())
+}
+
 /// A thread-local's methods that hand its value to a closure: the closure's parameter is the store.
 const WITH: [&str; 3] = ["with", "with_borrow", "with_borrow_mut"];
 
@@ -136,6 +144,8 @@ pub(crate) struct Value {
     /// The store this value is, unread: a thread-local's value handed to `with`'s closure. Using it reads the
     /// store; changing it writes the store.
     store: Option<String>,
+    /// A mutable borrow of the data (`&mut x`), wherever it is bound: a call it is handed to may change them.
+    mut_borrow: bool,
 }
 
 impl Value {
@@ -162,6 +172,7 @@ impl Value {
     /// Either this or `other`: the data of both, the type both agree on.
     fn or(mut self, other: Self) -> Self {
         self.data.extend(other.data);
+        self.mut_borrow |= other.mut_borrow;
         if self.ty.is_none() {
             self.ty = other.ty;
             self.at = other.at;
@@ -1075,7 +1086,10 @@ impl<'w> Walk<'w> {
                 let d = self.made(frame, v.data, s.span(), hint);
                 Value::typed(d, v.ty, &frame.module)
             }
-            Expr::Reference(r) => self.expr(frame, &r.expr),
+            Expr::Reference(r) => {
+                let v = self.expr(frame, &r.expr);
+                Value { mut_borrow: r.mutability.is_some(), ..v }
+            }
             Expr::Paren(p) => self.expr(frame, &p.expr),
             Expr::Group(g) => self.expr(frame, &g.expr),
             Expr::RawAddr(r) => self.expr(frame, &r.expr),
@@ -1096,7 +1110,7 @@ impl<'w> Walk<'w> {
             Expr::Await(a) => self.expr(frame, &a.base),
             Expr::Unary(u) => {
                 let v = self.expr(frame, &u.expr);
-                if matches!(u.op, UnOp::Deref(_)) { v } else { self.made_from(frame, v.data, u.span()) }
+                if matches!(u.op, UnOp::Deref(_)) { Value { mut_borrow: false, ..v } } else { self.made_from(frame, v.data, u.span()) }
             }
             Expr::Binary(b) => self.binary(frame, b),
             Expr::Assign(a) => {
@@ -1314,7 +1328,8 @@ impl<'w> Walk<'w> {
         if !frame.ended
             && let Some((store, d, _)) = self.store_root(frame, target)
         {
-            // What picks the place runs once; `+=` reads the store first.
+            // What an accessor is handed and what picks the place run once; `+=` reads the store first.
+            self.accessor_args(frame, target);
             let picks = self.picks(frame, target);
             if compound && !frame.ended {
                 self.store_read(frame, &store, d, target.span());
@@ -1389,6 +1404,23 @@ impl<'w> Walk<'w> {
             Expr::Paren(p) => self.picks(frame, &p.expr),
             Expr::MethodCall(m) if self.is_accessor(m) => self.picks(frame, &m.receiver),
             _ => BTreeSet::new(),
+        }
+    }
+
+    /// The arguments of the accessors a store is reached through, walked for what they do: `expect`'s message.
+    fn accessor_args(&mut self, frame: &mut Frame, e: &Expr) {
+        match unparen(e) {
+            Expr::MethodCall(m) if self.is_accessor(m) => {
+                self.accessor_args(frame, &m.receiver);
+                for a in &m.args {
+                    self.expr(frame, a);
+                }
+            }
+            Expr::Field(syn::ExprField { base: inner, .. })
+            | Expr::Index(syn::ExprIndex { expr: inner, .. })
+            | Expr::Unary(syn::ExprUnary { expr: inner, .. })
+            | Expr::Reference(syn::ExprReference { expr: inner, .. }) => self.accessor_args(frame, inner),
+            _ => {}
         }
     }
 
@@ -1520,7 +1552,7 @@ impl<'w> Walk<'w> {
         }
         let closures: Vec<&syn::ExprClosure> = closures(c.args.iter());
         let Expr::Path(p) = &*c.func else {
-            self.borrowed_mut(frame, &c.args, &args, callee.as_ref(), c.span());
+            self.borrowed_mut(frame, &args, callee.as_ref(), c.span());
             return self.outside(frame, callee.as_ref(), args, &closures, "call", c.span());
         };
         let segments: Vec<String> = p.path.segments.iter().map(|s| name_of(&s.ident)).collect();
@@ -1557,7 +1589,7 @@ impl<'w> Walk<'w> {
                 return args.into_iter().fold(Value::default(), Value::or);
             }
         }
-        self.borrowed_mut(frame, &c.args, &args, None, c.span());
+        self.borrowed_mut(frame, &args, None, c.span());
         self.outside(frame, None, args, &closures, &last, c.span())
     }
 
@@ -1607,18 +1639,23 @@ impl<'w> Walk<'w> {
             let ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
             return Value { ty, ..receiver };
         }
+        let mut from: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+        self.borrowed_mut(frame, &args, Some(&receiver), m.span());
+        let result = self.outside(frame, Some(&receiver), args, &closures, &name, m.span());
         if mutates(&name, m.args.len()) {
-            let from = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+            if !closures.is_empty() {
+                from.extend(self.decided(frame, &result, &receiver.data));
+            }
             self.mutate(frame, &receiver.data, &from, m.span());
         }
-        self.borrowed_mut(frame, &m.args, &args, Some(&receiver), m.span());
-        self.outside(frame, Some(&receiver), args, &closures, &name, m.span())
+        result
     }
 
     /// A standard method on a store `value` reached without reading it: `with`'s closures run with the store as
     /// their parameter, and a mutator writes the store from its arguments and what picks the element it changes
     /// (Rule 3.4). One that hands back what the store held, or hands its elements to a closure, reads it too.
     fn store_method(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall, name: &str, store: &str, d: D, value: &Value) -> Value {
+        self.accessor_args(frame, &m.receiver);
         let picks = self.picks(frame, &m.receiver);
         let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
         if frame.ended {
@@ -1633,34 +1670,32 @@ impl<'w> Walk<'w> {
             });
         }
         let mut from: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).chain(picks).collect();
-        let reads = TAKERS.contains(&name) || !closures.is_empty();
+        let reads = hands_back(name, value.ty.as_deref()) || !closures.is_empty();
         if reads {
             self.store_read(frame, store, d, m.span());
         }
         let receiver = reads.then_some(value);
-        self.borrowed_mut(frame, &m.args, &args, receiver, m.span());
+        self.borrowed_mut(frame, &args, receiver, m.span());
         let result = self.outside(frame, receiver, args, &closures, name, m.span());
-        // What a closure decides with (`retain`'s predicate) is written in too.
         if !closures.is_empty() {
-            let decided = result.data.iter().flat_map(|&r| self.parts.data.get(r).map(|x| x.deps.clone()).unwrap_or_default()).collect();
-            from.extend(self.resolve_in(frame, &decided).into_iter().filter(|x| *x != d));
+            from.extend(self.decided(frame, &result, &BTreeSet::from([d])));
         }
         self.store_write(frame, store, d, from, m.span());
         result
     }
 
+    /// What the closures of a call that made `result` decided with (`retain`'s predicate), as the frame's box
+    /// has it, but for `changed`, the value the call changes.
+    fn decided(&self, frame: &Frame, result: &Value, changed: &BTreeSet<D>) -> BTreeSet<D> {
+        let deps = result.data.iter().filter_map(|&r| self.parts.data.get(r)).flat_map(|x| x.deps.iter().copied()).collect();
+        self.resolve_in(frame, &deps).into_iter().filter(|x| !changed.contains(x)).collect()
+    }
+
     /// Each `&mut x`, or value whose type is written `&mut …`, handed to a call that leaves the workspace may be
     /// changed by it, from what else the call is handed (Rule 5.2).
-    fn borrowed_mut(
-        &mut self,
-        frame: &mut Frame,
-        exprs: &Punctuated<Expr, Token![,]>,
-        args: &[Value],
-        receiver: Option<&Value>,
-        span: Span,
-    ) {
-        for (i, (e, arg)) in exprs.iter().zip(args).enumerate() {
-            if arg.ty.as_deref().is_some_and(is_mut_ref) || matches!(unparen(e), Expr::Reference(r) if r.mutability.is_some()) {
+    fn borrowed_mut(&mut self, frame: &mut Frame, args: &[Value], receiver: Option<&Value>, span: Span) {
+        for (i, arg) in args.iter().enumerate() {
+            if arg.mut_borrow || arg.ty.as_deref().is_some_and(is_mut_ref) {
                 let others = args.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, v)| v);
                 let from = receiver.into_iter().chain(others).flat_map(|v| v.data.iter().copied()).collect();
                 self.mutate(frame, &arg.data, &from, span);

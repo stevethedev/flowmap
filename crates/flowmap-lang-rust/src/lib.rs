@@ -1645,6 +1645,55 @@ mod tests {
         );
     }
 
+    // An atomic's read-modify-write hands back what it held: it reads the store as it writes it. A slice's
+    // `swap(i, j)` on a store hands back nothing.
+    #[test]
+    fn an_atomics_fetch_and_swap_read_it() {
+        let src = "use std::sync::Mutex;\n\
+                   use std::sync::atomic::{AtomicU32, Ordering};\n\
+                   static HITS: AtomicU32 = AtomicU32::new(0);\n\
+                   static ITEMS: Mutex<Vec<u32>> = Mutex::new(Vec::new());\n\
+                   pub fn hit(n: u32) -> u32 { let old = HITS.fetch_add(n, Ordering::Relaxed); old }\n\
+                   pub fn trade(n: u32) -> u32 { let old = HITS.swap(n, Ordering::Relaxed); old }\n\
+                   pub fn flip() { ITEMS.lock().unwrap().swap(0, 1); }\n";
+        let read = |at: &str| format!("exchange src/lib.rs#{at} -> store:src/lib.rs#HITS : ∅ -> {{HITS}}");
+        has(&trace_one(src, "hit"), &[&read("hit"), "annotate src/lib.rs#hit : creates {old} from {HITS, n}"]);
+        has(&trace_one(src, "trade"), &[&read("trade")]);
+        let flip = trace_one(src, "flip");
+        assert!(!flip.contains("store:src/lib.rs#ITEMS : ∅ -> {ITEMS}"), "{flip}");
+    }
+
+    // An accessor's own arguments run when a store is written through it.
+    #[test]
+    fn an_accessors_argument_runs_when_a_store_is_written_through_it() {
+        let src = "use std::sync::Mutex;\n\
+                   static STATE: Mutex<u32> = Mutex::new(0);\n\
+                   static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());\n\
+                   pub fn set(code: u32, next: u32) { *STATE.lock().expect(&message(code)) = next; }\n\
+                   fn message(code: u32) -> String { SEEN.lock().unwrap().push(code); format!(\"{code}\") }\n";
+        has(
+            &trace_one(src, "set"),
+            &[
+                "annotate store:src/lib.rs#SEEN : updates {SEEN} from {code}",
+                "annotate store:src/lib.rs#STATE : updates {STATE} from {next}",
+            ],
+        );
+    }
+
+    // A mutator's closure decides how its receiver changes: what it decides with is written in.
+    #[test]
+    fn a_mutators_closure_decides_the_update() {
+        let src = "pub fn keep(mut items: Vec<u32>, min: u32) -> Vec<u32> { items.retain(|x| *x > min); items }\n";
+        has(&trace_one(src, "keep"), &["annotate src/lib.rs#keep : updates {items} from {min}"]);
+    }
+
+    // A `&mut` held in a local is still a mutable borrow when handed outside.
+    #[test]
+    fn a_mut_borrow_bound_to_a_local_is_updated_outside() {
+        let src = "pub fn reset(mut n: u32, to: u32) -> u32 { let r = &mut n; std::mem::replace(r, to); n }\n";
+        has(&trace_one(src, "reset"), &["annotate src/lib.rs#reset : updates {n} from {to}"]);
+    }
+
     // A parameter written `&mut` handed to a call that leaves the workspace is changed by it.
     #[test]
     fn a_mut_reference_parameter_handed_outside_is_updated() {
