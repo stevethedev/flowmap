@@ -354,8 +354,7 @@ mod tests {
     /// The model of `entry` (actor Host) in a crate `k` of `files`, with a project catalog `catalog`. The crate
     /// depends on the outside crates the tests call.
     fn model_of(sources: &[(&str, &str)], at: &str, catalog: &str) -> Model {
-        let manifest =
-            "[package]\nname = \"k\"\n[dependencies]\nhooks = \"1\"\nitertools = \"1\"\nreqwest = \"1\"\ntokio = \"1\"\nureq = \"1\"\n";
+        let manifest = "[package]\nname = \"k\"\n[dependencies]\nhooks = \"1\"\nitertools = \"1\"\nreqwest = \"1\"\nrusqlite = \"1\"\ntokio = \"1\"\nureq = \"1\"\n";
         let mut all = vec![("Cargo.toml", manifest)];
         all.extend_from_slice(sources);
         let mut e = entry(at);
@@ -1864,6 +1863,84 @@ mod tests {
         let src = "use std::fmt::Write;\n\
                    pub fn label(n: u32, mut out: String) -> String { write!(out, \"{n}\").unwrap(); out }\n";
         has(&trace_one(src, "label"), &["annotate src/lib.rs#label : updates {out} from {n}"]);
+    }
+
+    // `use reqwest;` and `use reqwest::{self, …}` name the crate itself: its paths still reach the catalog.
+    #[test]
+    fn a_use_of_a_crates_root_names_the_crate() {
+        for import in ["use reqwest;", "use reqwest::{self, Client};"] {
+            let src =
+                format!("{import}\npub async fn fetch(url: String) -> String {{ let res = reqwest::get(url).await.unwrap(); res }}\n");
+            has(&trace_one(&src, "fetch"), &["actor Server : answers get"]);
+        }
+    }
+
+    // A name one outside glob brings in is that glob's: two globs leave it unknown, and the prelude's names are
+    // never a glob's.
+    #[test]
+    fn a_call_through_one_glob_import_is_named_by_it() {
+        let one = "use std::fs::*;\npub fn load(path: String) -> String { let text = read_to_string(path).unwrap(); text }\n";
+        has(&trace_one(one, "load"), &["actor FileSystem : answers fs.read_to_string"]);
+        let two =
+            "use std::fs::*;\nuse std::io::*;\npub fn load(path: String) -> String { let text = read_to_string(path).unwrap(); text }\n";
+        let trace = trace_one(two, "load");
+        assert!(!trace.contains("FileSystem"), "{trace}");
+        let dep = "use hooks::*;\npub fn run(x: u32) -> Vec<u32> { send(x); let v = Vec::new(); drop(x); v }\n";
+        let m = model_of(&[("src/lib.rs", dep)], "src/lib.rs#run", "");
+        let keys: Vec<(&str, &str)> =
+            m.unknown_calls().iter().flat_map(|u| &u.keys).map(|k| (k.module.as_str(), k.function.as_str())).collect();
+        assert_eq!(keys, [("hooks", "send")], "{:?}", m.unknown_calls());
+    }
+
+    // An unknown method call's callee is what is called, without its arguments.
+    #[test]
+    fn an_unknown_methods_callee_is_written_without_its_arguments() {
+        let src = "pub fn fetch(agent: ureq::Agent, url: String) -> String { let r = agent.get::<u8>(&url); r }\n";
+        let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#fetch", "");
+        let call = m.unknown_calls().first().cloned().unwrap();
+        assert_eq!((call.callee.as_str(), call.args), ("agent.get::<u8>", vec!["&url".to_owned()]));
+    }
+
+    // `map_err` and `context` keep the success's type: a file made through them still writes to the file system.
+    #[test]
+    fn an_adapter_keeps_the_success_type() {
+        let src = "use std::fs::File;\n\
+                   use std::io::Write;\n\
+                   pub fn save(path: String, body: Vec<u8>) -> Result<(), String> {\n\
+                   \x20   let mut f = File::create(path).map_err(|e| e.to_string())?;\n\
+                   \x20   f.write_all(&body).map_err(|e| e.to_string())?;\n\
+                   \x20   Ok(())\n\
+                   }\n";
+        has(&trace_one(src, "save"), &["actor FileSystem : receives fs.File.write_all"]);
+    }
+
+    // A closure handed to a call an actor answers runs with the answer: `query_row`'s row mapper calls into the
+    // workspace, and the call hands back what it makes.
+    #[test]
+    fn a_closure_handed_to_an_actors_call_runs_with_its_answer() {
+        let src = "fn first(r: u32) -> u32 { r }\n\
+                   pub fn count(conn: rusqlite::Connection) -> u32 { let n = conn.query_row(\"q\", [], |row| first(row)).unwrap(); n }\n";
+        has(
+            &trace_one(src, "count"),
+            &["actor Database : answers Connection.query_row", "exchange src/lib.rs#count -> src/lib.rs#first : {row} -> {row}"],
+        );
+    }
+
+    // `println!()` prints a newline: the terminal still receives it.
+    #[test]
+    fn an_empty_println_is_the_terminals() {
+        let src = "pub fn blank() { println!(); eprintln!(); }\n";
+        has(&trace_one(src, "blank"), &["actor Terminal : receives println!", "actor Terminal : receives eprintln!"]);
+    }
+
+    // A macro that formats nothing hands each of its arguments to the catalog: a sink takes its payload argument.
+    #[test]
+    fn an_outside_macro_hands_on_each_argument() {
+        let src = "pub fn run(channel: u32, job: u32) { hooks::emit!(channel, job); }\n";
+        let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#run", "[[sink]]\nmodule = \"hooks\"\nfunction = \"emit!\"\npayload = 1\n");
+        let trace = m.trace_at(Level::Function).to_string();
+        has(&trace, &["annotate src/lib.rs#run : delivers {job}"]);
+        assert!(!trace.contains("delivers {channel"), "{trace}");
     }
 
     // A sink with no actor of its own delivers to the use case's actor, through every caller (Rule 6.3).
