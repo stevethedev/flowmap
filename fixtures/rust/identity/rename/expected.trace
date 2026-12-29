@@ -1,0 +1,9 @@
+actor Host : entry src/lib.rs#on_save
+exchange actor:Host -> src/lib.rs#on_save : {draft} -> {receipt}
+exchange src/lib.rs#on_save -> src/store.rs#save : {draft, tag} -> {receipt}
+exchange src/store.rs#save -> src/store.rs#persist : {draft, tag} -> {receipt}
+annotate src/lib.rs#on_save : creates {tag}
+annotate src/store.rs#persist : creates {receipt} from {draft, tag}
+name draft : src/lib.rs#on_save=draft src/store.rs#persist=record src/store.rs#save=doc
+name receipt : src/lib.rs#on_save=confirmation src/store.rs#save=receipt
+name tag : src/lib.rs#on_save=tag src/store.rs#persist=tag src/store.rs#save=opts.tag

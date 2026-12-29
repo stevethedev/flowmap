@@ -1,0 +1,3 @@
+[package]
+name = "basic"
+edition = "2024"

@@ -1,0 +1,5 @@
+actor Host : entry src/lib.rs#add_to_cart
+exchange actor:Host -> src/lib.rs#add_to_cart : {cart, item} -> {cart}
+exchange src/lib.rs#add_to_cart -> src/lib.rs#push_item : {cart, item} -> {cart}
+annotate src/lib.rs#add_to_cart : updates {cart} from {item}
+annotate src/lib.rs#push_item : updates {cart} from {item}
