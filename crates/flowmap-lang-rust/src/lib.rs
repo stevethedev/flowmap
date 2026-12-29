@@ -227,7 +227,7 @@ fn handled(
     ws: &Workspace,
     entry: &Entry,
     site: &str,
-    mut setup_given: BTreeSet<D>,
+    setup_given: BTreeSet<D>,
     names: &Names,
 ) -> Result<Model, AnalyzeError> {
     let handler = walk
@@ -239,13 +239,15 @@ fn handled(
     let parts = &mut walk.parts;
     // The setup's own effects are not the use case: its requests to actors, store writes, deliveries and gaps.
     // What it changed in place stays: slicing keeps of it what the handler uses.
-    // What the handler's box read from stores or got back from actors the handler has as the setup saw it.
+    // What the handler's box read from stores, and what any box of the setup got back from actors, each box has
+    // as the setup saw it.
     parts.actors.clear();
+    let mut given_to: BTreeMap<String, BTreeSet<D>> = BTreeMap::new();
     parts.exchanges.retain(|x| {
         let read = x.answerer.starts_with("store:") && x.given.is_empty();
         let asked = x.answerer.starts_with("actor:");
-        if x.asker == box_id && (read || asked) {
-            setup_given.extend(&x.got);
+        if asked || (read && x.asker == box_id) {
+            given_to.entry(x.asker.clone()).or_default().extend(&x.got);
         }
         let written = x.answerer.starts_with("store:") && !x.given.is_empty();
         !((read && x.asker == box_id) || asked || written)
@@ -256,7 +258,8 @@ fn handled(
     parts.sink_inputs.clear();
     parts.called.clear();
     parts.gaps.clear();
-    parts.setup_given = Some((box_id.clone(), setup_given));
+    given_to.entry(entry.entry.clone()).or_default().extend(setup_given);
+    parts.setup_given = Some(given_to);
     parts.actors.push(format!("actor {} : handler {site}", entry.actor));
     let Handled { given, got, changes } = walk.handle(handler, site);
     let mut back = got.data;
@@ -2230,6 +2233,19 @@ pub(crate) mod tests {
             sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:5", "Client").unwrap().trace_at(Level::Function).to_string();
         has(&trace, &["exchange actor:Client -> src/lib.rs#routes : ∅ -> {text}"]);
         assert!(!trace.contains("unbalanced") && !trace.contains("FileSystem"), "{trace}");
+    }
+
+    // What a setup helper got back from an actor and the handler uses is that helper's input: no false gap.
+    #[test]
+    fn a_setup_helpers_reply_the_handler_uses_is_balanced() {
+        let src = "use axum::{routing::get, Router};\n\
+                   fn load() -> String { std::fs::read_to_string(\"x\").unwrap() }\n\
+                   pub fn app() -> Router { let t = load();\n\
+                   \x20   Router::new().route(\"/n\", get(move || async move { t }))\n}\n";
+        let trace =
+            sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:4", "Client").unwrap().trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange src/lib.rs#app -> src/lib.rs#load : ∅ -> {t}"), "{trace}");
+        assert!(!trace.contains("gap") && !trace.contains("FileSystem"), "{trace}");
     }
 
     // A store another box of the setup read stays when the handler uses it, as lineage, as in TypeScript.

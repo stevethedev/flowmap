@@ -675,8 +675,9 @@ struct Run<'w, 'a> {
     resolved: Arena<BTreeSet<D>>,
     /// Sink arguments other than the payload: they shape a delivery (Rule 8.4).
     sink_inputs: BTreeSet<D>,
-    /// For an entry with a site: the props its render was given.
-    setup_given: Option<(String, BTreeSet<D>)>,
+    /// For an entry with a site: what each box of the setup had from outside it, the props its render was given
+    /// and what the setup's dropped requests got back.
+    setup_given: Option<BTreeMap<String, BTreeSet<D>>>,
     /// What the actor gave the setup's entry (its parameters), apart from the store reads
     /// `setup_given` also holds: a schedule's Scheduler gives only these (Rule 6.18).
     setup_params: BTreeSet<D>,
@@ -1163,7 +1164,12 @@ fn setup<'w, 'a>(
         });
         r.setup_store_reads = store_reads;
         r.setup_reads = r.reads.remove(&entry_box);
-        r.setup_given = Some((entry.entry.clone(), given));
+        // What a request the setup made got back is its asker's input, as the entry's are (Rule 6.10).
+        let mut setup_given = BTreeMap::from([(entry.entry.clone(), given)]);
+        for x in &r.setup_asked.0 {
+            setup_given.entry(x.asker.clone()).or_default().extend(&x.got);
+        }
+        r.setup_given = Some(setup_given);
         // The setup's walks are not the handlers' (each runs as its own use case, Rule 6.2),
         // and what they recorded was just dropped: no call reuses them.
         r.summaries.clear();
