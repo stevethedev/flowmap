@@ -7,16 +7,19 @@
 //! Nothing runs: the syntax tree is read, and macros are never expanded.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::rc::Rc;
 
+use flowmap_model::catalog::{Catalog, Hit, Sink};
 use flowmap_model::model::{D, Datum, Exchange, Parts};
+use flowmap_model::unknown::{UnknownCall, one_line, widen};
 use proc_macro2::Span;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{BinOp, Block, Expr, FnArg, ImplItem, Item, Member, Pat, Signature, Stmt, Token, TraitItem, UnOp};
 
 use crate::facts::{self, FnFact, TypeKind, line_of, name_of};
-use crate::resolve::{Callee, Decl, Index, ModKey, Store};
+use crate::resolve::{Callee, Decl, Index, ModKey, STANDARD, Store};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
 const MAX_DEPTH: usize = 24;
@@ -131,6 +134,35 @@ fn hands_back(name: &str, ty: Option<&str>) -> bool {
 /// A thread-local's methods that hand its value to a closure: the closure's parameter is the store.
 const WITH: [&str; 3] = ["with", "with_borrow", "with_borrow_mut"];
 
+/// Outside functions whose result type their path does not say: what each hands back.
+const RETURNS: [(&str, &str); 3] =
+    [("std::io::stdout", "std::io::Stdout"), ("std::io::stderr", "std::io::Stderr"), ("std::io::stdin", "std::io::Stdin")];
+
+/// `Option`'s and `Result`'s methods: called on what `Type::f` hands back, which may be either, they are no
+/// method of `Type` the catalog could name.
+const COMBINATORS: [&str; 16] = [
+    "and_then",
+    "context",
+    "err",
+    "is_err",
+    "is_none",
+    "is_ok",
+    "is_some",
+    "map",
+    "map_err",
+    "ok",
+    "ok_or",
+    "ok_or_else",
+    "or_else",
+    "unwrap_or",
+    "unwrap_or_else",
+    "with_context",
+];
+
+/// The combinators whose result holds what their receiver's success holds: a `File` through `map_err` is still a
+/// `File`. `unwrap_or` and `unwrap_or_else` hand the success itself back.
+const ADAPTERS: [&str; 7] = ["context", "map_err", "ok", "ok_or", "ok_or_else", "or_else", "with_context"];
+
 /// Calls that wrap their argument and hand it back: the same datum (Rule 2.1).
 const WRAPPERS: [&str; 3] = ["Some", "Ok", "Err"];
 
@@ -150,6 +182,12 @@ pub(crate) struct Value {
     store: Option<String>,
     /// A mutable borrow of the data (`&mut x`), wherever it is bound: a call it is handed to may change them.
     mut_borrow: bool,
+    /// Its type is guessed from the path that made it (`Type::f` hands back a `Type`), and may be an `Option` or a
+    /// `Result` of it.
+    guessed: bool,
+    /// Its type is already an outside type's whole path (what a call into a crate hands back, `reqwest::Client`),
+    /// not a name to read in a module: a renamed dependency's package is no name there.
+    resolved: bool,
 }
 
 impl Value {
@@ -170,7 +208,7 @@ impl Value {
     /// This value, of the type `ty` written in module `at`.
     fn with_type(self, ty: Option<String>, at: &ModKey) -> Self {
         let at = ty.is_some().then(|| at.clone());
-        Self { ty, at, ..self }
+        Self { ty, at, guessed: false, resolved: false, ..self }
     }
 
     /// Either this or `other`: the data of both, the type both agree on.
@@ -180,6 +218,8 @@ impl Value {
         if self.ty.is_none() {
             self.ty = other.ty;
             self.at = other.at;
+            self.guessed = other.guessed;
+            self.resolved = other.resolved;
         }
         for (k, v) in other.fields {
             let merged = match self.fields.remove(&k) {
@@ -245,6 +285,8 @@ struct Frame {
     owner: Option<String>,
     /// The function's type parameters: a value of one of these types may be any type.
     generics: BTreeSet<String>,
+    /// The items its body declares (`fn helper`), which no `use` names.
+    items: BTreeSet<String>,
     env: Env,
     /// For each block, closure or arm being walked, innermost last, what each name it binds held before it.
     scopes: Vec<BTreeMap<String, Option<Value>>>,
@@ -261,14 +303,45 @@ struct Frame {
     inset: BTreeSet<D>,
     /// What the box, or a call it passed them to, changed in place, with what was written in (Rule 5.4).
     updated: Updated,
+    /// What the box, or a call below it, delivered to the use case's actor (Rule 6.3).
+    delivered: BTreeSet<D>,
+}
+
+/// Where a call's callee and arguments are written, for listing it as written (design: Teaching Flowmap).
+struct Written {
+    /// The bytes of what is called: a path, or a method's receiver and name (with its turbofish).
+    callee: Range<usize>,
+    args: Vec<Range<usize>>,
+}
+
+impl Written {
+    fn new(callee: Range<usize>, args: impl IntoIterator<Item = Span>) -> Self {
+        Self { callee, args: args.into_iter().map(|a| a.byte_range()).collect() }
+    }
+
+    /// A method call: its receiver and name (with its turbofish), and its arguments.
+    fn method(m: &syn::ExprMethodCall) -> Self {
+        let end = m.turbofish.as_ref().map_or_else(|| m.method.span(), Spanned::span).byte_range().end;
+        Self::new(m.receiver.span().byte_range().start..end, m.args.iter().map(Spanned::span))
+    }
 }
 
 /// Data changed in place, each with what was written in.
 pub(crate) type Updated = BTreeMap<D, BTreeSet<D>>;
 
+/// What a walked body did besides what it handed back: the data it changed in place, and what it delivered to
+/// the use case's actor.
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub(crate) updated: Updated,
+    pub(crate) delivered: BTreeSet<D>,
+}
+
 /// One use case's walk: what it found so far.
 pub(crate) struct Walk<'w> {
     index: &'w Index<'w>,
+    /// What calls that leave the workspace mean (Rules 6.3, 6.7, 6.8).
+    catalog: &'w Catalog,
     texts: BTreeMap<&'w str, &'w str>,
     parsed: BTreeMap<String, Option<Rc<syn::File>>>,
     /// A number for each file, for telling calls apart (Rule 1.19).
@@ -284,9 +357,10 @@ pub(crate) struct Walk<'w> {
 }
 
 impl<'w> Walk<'w> {
-    pub(crate) fn new(index: &'w Index<'w>, texts: BTreeMap<&'w str, &'w str>) -> Self {
+    pub(crate) fn new(index: &'w Index<'w>, texts: BTreeMap<&'w str, &'w str>, catalog: &'w Catalog) -> Self {
         Self {
             index,
+            catalog,
             texts,
             parsed: BTreeMap::new(),
             file_ids: BTreeMap::new(),
@@ -299,14 +373,14 @@ impl<'w> Walk<'w> {
     }
 
     /// Runs the entry `callee` with `env` its parameters; what it hands back, and what it changed in place.
-    pub(crate) fn enter(&mut self, callee: &Callee<'w>, env: BTreeMap<String, Value>) -> (Value, Updated) {
-        let Some(file) = self.parse(callee.file) else { return (Value::default(), Updated::new()) };
-        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return (Value::default(), Updated::new()) };
+    pub(crate) fn enter(&mut self, callee: &Callee<'w>, env: BTreeMap<String, Value>) -> (Value, Changes) {
+        let Some(file) = self.parse(callee.file) else { return (Value::default(), Changes::default()) };
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return (Value::default(), Changes::default()) };
         let mut frame = Self::frame(callee, &found);
         frame.inset = env.values().flat_map(|v| v.data.iter().copied()).collect();
         frame.env = env;
-        let (got, updated) = self.body(frame, found.block);
-        (if returns_unit(callee.fact) { Value::default() } else { got }, updated)
+        let (got, changes) = self.body(frame, found.block);
+        (if returns_unit(callee.fact) { Value::default() } else { got }, changes)
     }
 
     /// What the entry's parameters are typed as, by the names their patterns bind: a destructured binding is of
@@ -397,6 +471,7 @@ impl<'w> Walk<'w> {
             module: callee.module.clone(),
             owner: callee.fact.owner.clone(),
             generics: own.chain(outer).map(|p| name_of(&p.ident)).collect(),
+            items: BTreeSet::new(),
             env: BTreeMap::new(),
             scopes: Vec::new(),
             declared: Vec::new(),
@@ -405,16 +480,17 @@ impl<'w> Walk<'w> {
             returned: Value::default(),
             inset: BTreeSet::new(),
             updated: Updated::new(),
+            delivered: BTreeSet::new(),
         }
     }
 
-    fn body(&mut self, mut frame: Frame, block: &Block) -> (Value, Updated) {
+    fn body(&mut self, mut frame: Frame, block: &Block) -> (Value, Changes) {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(block.span())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
         let tail = self.block(&mut frame, block);
         self.stack.pop();
-        (frame.returned.or(tail), frame.updated)
+        (frame.returned.or(tail), Changes { updated: frame.updated, delivered: frame.delivered })
     }
 
     fn parse(&mut self, file: &str) -> Option<Rc<syn::File>> {
@@ -437,15 +513,17 @@ impl<'w> Walk<'w> {
             .filter(|_| provided && callee.fact.params.first().is_some_and(|p| p.name == "self"))
             .and_then(|r| Some((type_name(r.ty.as_deref()?)?, r.at.clone()?)));
         let born = self.parts.data.len();
-        let (got, updated) = if self.stack.contains(&callee.id) {
-            (Value::default(), Updated::new())
+        let (got, Changes { updated, delivered }) = if self.stack.contains(&callee.id) {
+            (Value::default(), Changes::default())
         } else if self.stack.len() >= MAX_DEPTH || self.walks >= MAX_WALKS {
             self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {} not entered", callee.id)));
-            (Value::default(), Updated::new())
+            (Value::default(), Changes::default())
         } else {
             self.run(callee, args)
         };
-        let mut back = got.data.clone();
+        // What the callee delivered to the use case's actor goes back through each caller (Rule 6.3).
+        let mut back: BTreeSet<D> = got.data.iter().chain(&delivered).copied().collect();
+        frame.delivered.extend(delivered);
         // An update is got back by every caller that passed the datum in (Rule 5.4). The caller updates only what
         // it had before the call: a datum made and changed below it is part of what the call made (Rule 5.6).
         for (d, from) in updated {
@@ -475,9 +553,9 @@ impl<'w> Walk<'w> {
         got.with_type(Some(written(ret, owner)), module)
     }
 
-    fn run(&mut self, callee: &Callee<'w>, args: Vec<Value>) -> (Value, Updated) {
-        let Some(file) = self.parse(callee.file) else { return (Value::default(), Updated::new()) };
-        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return (Value::default(), Updated::new()) };
+    fn run(&mut self, callee: &Callee<'w>, args: Vec<Value>) -> (Value, Changes) {
+        let Some(file) = self.parse(callee.file) else { return (Value::default(), Changes::default()) };
+        let Some(found) = find(&file.items, &callee.fact.scope, callee.fact) else { return (Value::default(), Changes::default()) };
         let mut frame = Self::frame(callee, &found);
         frame.inset = args.iter().flat_map(|a| a.data.iter().copied()).collect();
         for (input, arg) in found.sig.inputs.iter().zip(args) {
@@ -493,8 +571,8 @@ impl<'w> Walk<'w> {
                 }
             }
         }
-        let (got, updated) = self.body(frame, found.block);
-        (if returns_unit(callee.fact) { Value::default() } else { got }, updated)
+        let (got, changes) = self.body(frame, found.block);
+        (if returns_unit(callee.fact) { Value::default() } else { got }, changes)
     }
 
     fn exchange(&mut self, frame: &Frame, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>, span: Span) {
@@ -1006,7 +1084,10 @@ impl<'w> Walk<'w> {
 
     /// A block's statements in its own scope, up to one that ends the path; its tail is its value unless it ended.
     fn block(&mut self, frame: &mut Frame, block: &Block) -> Value {
-        self.scoped(frame, |walk, frame| {
+        // An item a block declares can be called before it is written, and only inside the block.
+        let outer = frame.items.clone();
+        frame.items.extend(block.stmts.iter().flat_map(|s| if let Stmt::Item(item) = s { item_names(item) } else { Vec::new() }));
+        let value = self.scoped(frame, |walk, frame| {
             let mut tail = Value::default();
             let last = block.stmts.len().saturating_sub(1);
             for (i, stmt) in block.stmts.iter().enumerate() {
@@ -1023,7 +1104,14 @@ impl<'w> Walk<'w> {
                         let v = walk.macro_call(frame, &m.mac);
                         if m.semi_token.is_none() { v } else { Value::default() }
                     }
-                    Stmt::Item(_) => Value::default(),
+                    Stmt::Item(item) => {
+                        if let Item::Macro(m) = item
+                            && let Some(ident) = &m.ident
+                        {
+                            frame.items.insert(name_of(ident));
+                        }
+                        Value::default()
+                    }
                 };
                 if frame.ended {
                     return Value::default();
@@ -1033,7 +1121,9 @@ impl<'w> Walk<'w> {
                 }
             }
             tail
-        })
+        });
+        frame.items = outer;
+        value
     }
 
     /// `let pat = init;`: a choice bound to a name is one datum made from all of it and from what chose it
@@ -1389,7 +1479,7 @@ impl<'w> Walk<'w> {
             }
             // A local keeps the type it was declared with.
             let value = match frame.env.get(&name) {
-                Some(old) if value.ty.is_none() => Value { ty: old.ty.clone(), at: old.at.clone(), ..value },
+                Some(old) if value.ty.is_none() => Value { ty: old.ty.clone(), at: old.at.clone(), resolved: old.resolved, ..value },
                 _ => value,
             };
             self.bind(frame, &name, value, true);
@@ -1594,8 +1684,25 @@ impl<'w> Walk<'w> {
                 return args.into_iter().fold(Value::default(), Value::or);
             }
         }
+        // A path into an outside crate means what the catalog says of its whole path (Rules 6.3, 6.7, 6.8).
+        let path = (!local && p.qself.is_none()).then(|| self.outside_path(frame, &frame.module, &segments)).flatten();
+        let (ty, guessed) = path.as_deref().and_then(returned_type).map_or((None, false), |(ty, guessed)| (Some(ty), guessed));
+        let resolved = ty.is_some();
+        if let Some(path) = &path {
+            let written = Written::new(c.func.span().byte_range(), c.args.iter().map(Spanned::span));
+            // `Type::method(&mut x, …)` is `x.method(…)`: its receiver is no argument the catalog counts.
+            let owner = path.split_last().map(|(_, owner)| owner);
+            let by_path = args.first().is_some_and(|a| owner.is_some_and(|o| self.outside_type(frame, a).as_deref() == Some(o)));
+            let (receiver, given) = match args.split_first() {
+                Some((receiver, rest)) if by_path => (Some(receiver), rest),
+                _ => (None, args.as_slice()),
+            };
+            if let Some(v) = self.catalog_call(frame, path, receiver, given, &closures, c.span(), &written) {
+                return Value { guessed, resolved, ..v.with_type(ty, &frame.module) };
+            }
+        }
         self.borrowed_mut(frame, &args, None, c.span());
-        self.outside(frame, None, args, &closures, &last, c.span())
+        Value { guessed, resolved, ..self.outside(frame, None, args, &closures, &last, c.span()).with_type(ty, &frame.module) }
     }
 
     fn method_call(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall) -> Value {
@@ -1606,6 +1713,7 @@ impl<'w> Walk<'w> {
         if unread
             && !frame.ended
             && let Some((store, d, value)) = self.store_root(frame, &m.receiver)
+            && !self.method_path(frame, &value, &name).is_some_and(|p| self.covers(&p))
         {
             return self.store_method(frame, m, &name, &store, d, &value);
         }
@@ -1637,6 +1745,17 @@ impl<'w> Walk<'w> {
         {
             return self.call(frame, &callee, std::iter::once(receiver).chain(args).collect(), m.span());
         }
+        // A method of an outside crate's type means what the catalog says of it (Rules 6.3, 6.7, 6.8), before what
+        // its name alone would.
+        let written = Written::method(m);
+        let path = self.method_path(frame, &receiver, &name);
+        let covered = path.as_deref().is_some_and(|p| self.covers(p));
+        if covered
+            && let Some(path) = &path
+            && let Some(v) = self.catalog_call(frame, path, Some(&receiver), &args, &closures, m.span(), &written)
+        {
+            return v;
+        }
         // A lock's `read()` and `write()` reach what it holds; with arguments they are io's.
         let same = SAME.contains(&name.as_str()) || (matches!(name.as_str(), "read" | "write") && m.args.is_empty());
         if same && closures.is_empty() {
@@ -1649,9 +1768,23 @@ impl<'w> Walk<'w> {
             }
             return Value { ty, ..receiver };
         }
+        // One no entry covers is listed (Rule 1.6).
+        if !covered
+            && let Some(path) = &path
+            && let Some(v) = self.catalog_call(frame, path, Some(&receiver), &args, &closures, m.span(), &written)
+        {
+            return v;
+        }
         let mut from: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).collect();
         self.borrowed_mut(frame, &args, Some(&receiver), m.span());
-        let result = self.outside(frame, Some(&receiver), args, &closures, &name, m.span());
+        let mut result = self.outside(frame, Some(&receiver), args, &closures, &name, m.span());
+        let unwraps = matches!(name.as_str(), "unwrap_or" | "unwrap_or_else");
+        if unwraps || ADAPTERS.contains(&name.as_str()) {
+            result.ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
+            result.at.clone_from(&receiver.at);
+            result.guessed = receiver.guessed;
+            result.resolved = receiver.resolved;
+        }
         if mutates(&name, m.args.len()) {
             if !closures.is_empty() {
                 from.extend(self.decided(frame, &result, &receiver.data));
@@ -1670,6 +1803,11 @@ impl<'w> Walk<'w> {
         let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
         if frame.ended {
             return Value::default();
+        }
+        // A method of an outside crate's type: no entry covers it (one that does is no store method), so it is
+        // listed, or dismissed (Rule 1.6).
+        if let Some(path) = self.method_path(frame, value, name) {
+            self.catalog_call(frame, &path, Some(value), &args, &[], m.span(), &Written::method(m));
         }
         let closures: Vec<&syn::ExprClosure> = closures(m.args.iter());
         if WITH.contains(&name) {
@@ -1701,6 +1839,190 @@ impl<'w> Walk<'w> {
         self.resolve_in(frame, &deps).into_iter().filter(|x| !changed.contains(x)).collect()
     }
 
+    /// The whole path of the method `name` on `receiver`, when its type is an outside crate's: `f.write_all` on a
+    /// `File` read after `use std::fs::File` is `std::fs::File::write_all`.
+    fn method_path(&self, frame: &Frame, receiver: &Value, name: &str) -> Option<Vec<String>> {
+        // `Option`'s and `Result`'s own methods, on a value that is one or may be.
+        let wrapped = receiver.guessed || receiver.ty.as_deref().is_some_and(is_wrapper);
+        if wrapped && COMBINATORS.contains(&name) {
+            return None;
+        }
+        let mut path = self.outside_type(frame, receiver)?;
+        path.push(name.to_owned());
+        Some(path)
+    }
+
+    /// The whole path of `value`'s type, when it is an outside crate's.
+    fn outside_type(&self, frame: &Frame, value: &Value) -> Option<Vec<String>> {
+        let ty = type_path(value.ty.as_deref()?)?;
+        if value.resolved {
+            return Some(ty);
+        }
+        self.outside_path(frame, value.at.as_ref().unwrap_or(&frame.module), &ty)
+    }
+
+    /// The whole path of the outside item `segments` names in module `at`, unless its first name is the frame's
+    /// own: a type parameter (`T::default`) or an item its body declares.
+    fn outside_path(&self, frame: &Frame, at: &ModKey, segments: &[String]) -> Option<Vec<String>> {
+        let first = segments.first()?;
+        if frame.generics.contains(first) || frame.items.contains(first) {
+            return None;
+        }
+        self.index.outside(at, segments)
+    }
+
+    /// Whether a catalog entry covers the outside call `path`: the entry then says what the call means, whatever
+    /// the method's name alone would.
+    fn covers(&self, path: &[String]) -> bool {
+        let Some((module, rest)) = path.split_first() else { return false };
+        let function = rest.join(".");
+        let c = self.catalog;
+        c.exchange_entry(module, &function).is_some()
+            || c.sink(module, &function).is_some()
+            || c.fluent_entry(module, &function).is_some()
+            || c.ignore_entry(module, &function).is_some()
+    }
+
+    /// A call into an outside crate, by its whole `path`, as the catalog has it: an actor answers it (Rule 6.7),
+    /// a sink takes its payload (Rules 6.3 and 6.8), or a fluent method hands back its receiver with what it was
+    /// given (Rule 6.12). None when the catalog says nothing, or dismisses it: the call is then the box's own
+    /// (Rule 1.6), and one into a crate other than the standard library's is listed for a person to teach. The
+    /// closures it is given run (Rule 1.17): an actor's answer is their argument, and what they make of it is
+    /// what the call hands back.
+    #[expect(clippy::too_many_arguments, reason = "a call's parts as written and as walked; a struct would only rename them")]
+    fn catalog_call(
+        &mut self,
+        frame: &mut Frame,
+        path: &[String],
+        receiver: Option<&Value>,
+        args: &[Value],
+        closures: &[&syn::ExprClosure],
+        span: Span,
+        written: &Written,
+    ) -> Option<Value> {
+        let (module, rest) = path.split_first()?;
+        if rest.is_empty() {
+            return None;
+        }
+        let function = rest.join(".");
+        if let Some(x) = self.catalog.exchange_entry(module, &function) {
+            let (actor, key) = (x.actor.clone(), x.function.clone());
+            self.hit(frame, "exchange", module, &key, span);
+            let answer = self.ask_actor(frame, &actor, &function, receiver, args, span);
+            let made = closures.iter().fold(Value::default(), |out, c| {
+                let v = self.closure(frame, c, std::slice::from_ref(&answer), &answer);
+                out.or(v)
+            });
+            return Some(if closures.is_empty() { answer } else { made });
+        }
+        if let Some(sink) = self.catalog.sink(module, &function).cloned() {
+            self.hit(frame, "sink", module, &sink.function, span);
+            self.sink_call(frame, &sink, &function, args, span);
+            self.run_closures(frame, receiver, closures);
+            return Some(Value::default());
+        }
+        if let Some(f) = self.catalog.fluent_entry(module, &function) {
+            let key = f.function.clone();
+            self.hit(frame, "fluent", module, &key, span);
+            self.run_closures(frame, receiver, closures);
+            let receiver = receiver.cloned().unwrap_or_default();
+            let data = args.iter().flat_map(|a| a.data.iter().copied()).chain(receiver.data.iter().copied()).collect();
+            return Some(Value { data, ..receiver });
+        }
+        if let Some(i) = self.catalog.ignore_entry(module, &function) {
+            let key = i.function.clone();
+            self.hit(frame, "ignore", module, &key, span);
+        } else if !STANDARD.contains(&module.as_str()) {
+            self.unknown(frame, module, &function, span, written);
+        }
+        None
+    }
+
+    /// The catalog entry `module`'s `function` (its own key, `*` and all) applied at `span`.
+    fn hit(&mut self, frame: &Frame, kind: &str, module: &str, function: &str, span: Span) {
+        let hit = Hit {
+            site: format!("{}:{}", frame.file, line_of(span)),
+            kind: kind.to_owned(),
+            module: module.to_owned(),
+            function: function.to_owned(),
+            box_id: frame.id.clone(),
+        };
+        if !self.parts.hits.contains(&hit) {
+            self.parts.hits.push(hit);
+        }
+    }
+
+    /// A call no entry covers, listed once per line and key, with its keys narrowest first and its callee and
+    /// arguments as written.
+    fn unknown(&mut self, frame: &Frame, module: &str, function: &str, span: Span, written: &Written) {
+        let keys = widen(module, function);
+        let site = format!("{}:{}", frame.file, line_of(span));
+        if self.parts.unknown.iter().any(|u| u.site == site && u.keys.first() == keys.first()) {
+            return;
+        }
+        let text = |at: &Range<usize>| self.source(frame, at.clone()).map(one_line).unwrap_or_default();
+        let call = UnknownCall {
+            site,
+            box_id: frame.id.clone(),
+            keys,
+            callee: text(&written.callee),
+            args: written.args.iter().map(text).collect(),
+            starts: Vec::new(),
+        };
+        self.parts.unknown.push(call);
+    }
+
+    /// An exchange with the actor that answers a call (Rule 6.7), given the call's receiver (a request being
+    /// built) and arguments. The actor makes its answer from them, and the box has it as got back; a `&mut` it
+    /// was handed is written from the answer.
+    fn ask_actor(&mut self, frame: &mut Frame, actor: &str, function: &str, receiver: Option<&Value>, args: &[Value], span: Span) -> Value {
+        let given: BTreeSet<D> = receiver.into_iter().chain(args).flat_map(|a| a.data.iter().copied()).collect();
+        let last = function.rsplit('.').next().unwrap_or(function);
+        let d = self.opaque(frame, span, Some(format!("{last}()")));
+        if let Some(datum) = self.parts.data.get_mut(d) {
+            datum.deps.clone_from(&given);
+        }
+        self.actor_line(format!("actor {actor} : answers {function}"));
+        self.exchange(frame, &format!("actor:{actor}"), given, BTreeSet::from([d]), span);
+        self.with_function(function);
+        frame.inset.insert(d);
+        self.borrowed_mut(frame, args, Some(&Value::of(d)), span);
+        Value::of(d)
+    }
+
+    /// A call the catalog names a sink: it delivers its payload argument (Rule 6.3), to its own actor in an
+    /// exchange that gives what the call was handed when it names one (Rule 6.8), else to the use case's actor
+    /// through each caller.
+    fn sink_call(&mut self, frame: &mut Frame, sink: &Sink, function: &str, args: &[Value], span: Span) {
+        let delivered = args.get(sink.payload).map(|a| a.data.clone()).unwrap_or_default();
+        if let Some(actor) = &sink.actor {
+            let given = args.iter().flat_map(|a| a.data.iter().copied()).collect();
+            self.actor_line(format!("actor {actor} : receives {function}"));
+            self.exchange(frame, &format!("actor:{actor}"), given, BTreeSet::new(), span);
+            self.with_function(function);
+        } else {
+            let inputs = args.iter().enumerate().filter(|(i, _)| *i != sink.payload).flat_map(|(_, a)| a.data.iter().copied());
+            self.parts.sink_inputs.extend(inputs);
+            frame.delivered.extend(&delivered);
+        }
+        if !delivered.is_empty() {
+            self.parts.delivers.entry(frame.id.clone()).or_default().extend(delivered);
+        }
+    }
+
+    fn actor_line(&mut self, line: String) {
+        if !self.parts.actors.contains(&line) {
+            self.parts.actors.push(line);
+        }
+    }
+
+    /// The last exchange is a call of the catalog's `function`.
+    fn with_function(&mut self, function: &str) {
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.function = Some(function.to_owned());
+        }
+    }
+
     /// Each `&mut x`, or value whose type is written `&mut …`, handed to a call that leaves the workspace may be
     /// changed by it, from what else the call is handed (Rule 5.2).
     fn borrowed_mut(&mut self, frame: &mut Frame, args: &[Value], receiver: Option<&Value>, span: Span) {
@@ -1726,11 +2048,15 @@ impl<'w> Walk<'w> {
     ) -> Value {
         let mut deps: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
         deps.extend(args.into_iter().flat_map(|a| a.data));
-        for c in closures {
-            let each = receiver.map(|r| self.element(r)).unwrap_or_default();
-            deps.extend(self.closure(frame, c, &[], &each).data);
-        }
+        deps.extend(self.run_closures(frame, receiver, closures));
         Value::of(self.made(frame, deps, span, Some(format!("{name}()"))))
+    }
+
+    /// Runs each closure a call that leaves the workspace is given, with an element of its receiver as the
+    /// argument (Rule 1.17); the data they hand back.
+    fn run_closures(&mut self, frame: &mut Frame, receiver: Option<&Value>, closures: &[&syn::ExprClosure]) -> BTreeSet<D> {
+        let each = receiver.map(|r| self.element(r)).unwrap_or_default();
+        closures.iter().flat_map(|c| self.closure(frame, c, &[], &each).data).collect()
     }
 
     /// Runs a closure where it is written, in the box that encloses it and in a scope of its own: its parameters
@@ -1772,12 +2098,34 @@ impl<'w> Walk<'w> {
                     Ok(vec![item, count])
                 })
             });
-        let Ok(exprs) = exprs else { return Value::default() };
+        // The macro its path names, a bare one the standard library's by name unless the body declares it.
+        let segments: Vec<String> = mac.path.segments.iter().map(|s| name_of(&s.ident)).collect();
+        let path = match (self.index.outside_named(&frame.module, &segments), segments.as_slice()) {
+            (Some(path), _) => Some(path),
+            (None, [bare]) if !frame.items.contains(bare) => Some(vec!["std".to_owned(), bare.clone()]),
+            _ => None,
+        };
+        // A body that reads as no expressions is still the macro's: the catalog has it, given nothing it can name.
+        let Ok(exprs) = exprs else {
+            let written = Written::new(mac.path.span().byte_range(), []);
+            return self.catalog_macro(frame, path, &[], mac.span(), &written).unwrap_or_default();
+        };
+        // What the standard library's macros do goes only for them, by the name they resolve to.
+        let standard = match path.as_deref() {
+            Some([krate, name]) if STANDARD.contains(&krate.as_str()) => name.as_str(),
+            _ => "",
+        };
+        // `write!(dst, …)` is `dst.write_fmt(…)`: its destination is no part of what it formats.
+        let writes = matches!(standard, "write" | "writeln");
+        let dest = match exprs.first() {
+            Some(e) if writes => Some(self.expr(frame, e)),
+            _ => None,
+        };
         let mut data = BTreeSet::new();
         // Only a formatting macro's format string captures names: the first argument, `write!`'s and `assert!`'s
         // second, `assert_eq!`'s third. A macro known to take none captures nothing; any other may be one, so each
         // of its literals may capture.
-        let format = match name.as_str() {
+        let format = match standard {
             "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Format::At(1),
             "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Format::At(2),
             "vec" | "matches" | "concat" | "stringify" | "include_str" | "include_bytes" | "env" | "option_env" | "cfg" => Format::None,
@@ -1785,25 +2133,97 @@ impl<'w> Walk<'w> {
             | "trace" | "debug" | "info" | "warn" | "error" | "anyhow" | "bail" | "format_err" => Format::At(0),
             _ => Format::Any,
         };
-        for (i, e) in exprs.iter().enumerate() {
+        // Each argument's own value, for a macro not known to format: a catalog entry may name one of them.
+        let mut each = Vec::new();
+        for (i, e) in exprs.iter().enumerate().skip(usize::from(writes)) {
+            let mut v = self.expr(frame, e);
             if (matches!(format, Format::Any) || matches!(format, Format::At(at) if at == i))
                 && let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = e
             {
                 for captured in captures(&s.value()) {
-                    data.extend(frame.env.get(&captured).map(|v| v.data.clone()).unwrap_or_default());
+                    v.data.extend(frame.env.get(&captured).map(|v| v.data.clone()).unwrap_or_default());
                 }
             }
-            data.extend(self.expr(frame, e).data);
+            data.extend(v.data.iter().copied());
+            each.push(v);
         }
-        if frame.ended || (exprs.is_empty() && name != "vec") {
+        if frame.ended {
             return Value::default();
         }
-        Value::of(self.made(frame, data, mac.span(), Some(format!("{name}!()"))))
+        // A macro given nothing makes nothing, but `vec![]` and `println!()` (a line all the same); it still
+        // reaches the catalog.
+        let makes = !exprs.is_empty() || matches!(standard, "vec" | "println" | "eprintln");
+        let d = self.made(frame, data, mac.span(), Some(format!("{name}!()")));
+        let written = Written::new(mac.path.span().byte_range(), exprs.iter().map(Spanned::span));
+        if let Some(dest) = dest {
+            // To a destination the catalog knows (stdout), a sink; else what it formats is written into it (Rule 5.2).
+            let path = self.method_path(frame, &dest, "write_fmt");
+            let known = path.and_then(|path| self.catalog_call(frame, &path, Some(&dest), &[Value::of(d)], &[], mac.span(), &written));
+            if known.is_none() {
+                self.mutate(frame, &dest.data, &BTreeSet::from([d]), mac.span());
+            }
+            return Value::default();
+        }
+        let args = if matches!(format, Format::Any) { each } else { vec![Value::of(d)] };
+        if let Some(v) = self.catalog_macro(frame, path, &args, mac.span(), &written) {
+            return v;
+        }
+        if makes { Value::of(d) } else { Value::default() }
+    }
+
+    /// A macro call by the whole `path` of the macro, as the catalog has it: by its last name with `!`.
+    fn catalog_macro(
+        &mut self,
+        frame: &mut Frame,
+        path: Option<Vec<String>>,
+        args: &[Value],
+        span: Span,
+        written: &Written,
+    ) -> Option<Value> {
+        let mut path = path?;
+        path.last_mut()?.push('!');
+        self.catalog_call(frame, &path, None, args, &[], span, written)
+    }
+
+    /// The source text at the bytes `at` of the frame's file.
+    fn source(&self, frame: &Frame, at: Range<usize>) -> Option<&'w str> {
+        self.texts.get(frame.file.as_str())?.get(at)
     }
 
     fn text(&self, frame: &Frame, span: Span) -> Option<String> {
         let text = self.texts.get(frame.file.as_str())?.get(span.byte_range())?;
         Some(text.chars().filter(|c| !c.is_whitespace()).take(60).collect())
+    }
+}
+
+/// The names an item binds that a path can start with, all through its block: what it declares and what a `use`
+/// brings in. A `macro_rules!`'s macro is seen only after it.
+fn item_names(item: &Item) -> Vec<String> {
+    let ident = match item {
+        Item::Fn(f) => &f.sig.ident,
+        Item::Struct(s) => &s.ident,
+        Item::Enum(e) => &e.ident,
+        Item::Union(u) => &u.ident,
+        Item::Trait(t) => &t.ident,
+        Item::Type(t) => &t.ident,
+        Item::Const(c) => &c.ident,
+        Item::Static(s) => &s.ident,
+        Item::Mod(m) => &m.ident,
+        Item::Use(u) => return use_names(&u.tree, None),
+        _ => return Vec::new(),
+    };
+    vec![name_of(ident)]
+}
+
+/// The names a `use` tree binds, `last` being the segment before it (what `self` names).
+fn use_names(tree: &syn::UseTree, last: Option<&syn::Ident>) -> Vec<String> {
+    match tree {
+        syn::UseTree::Path(p) => use_names(&p.tree, Some(&p.ident)),
+        syn::UseTree::Name(n) if n.ident == "self" => last.map(name_of).into_iter().collect(),
+        syn::UseTree::Name(n) => vec![name_of(&n.ident)],
+        syn::UseTree::Rename(r) => vec![name_of(&r.rename)],
+        syn::UseTree::Glob(_) => Vec::new(),
+        syn::UseTree::Group(g) => g.items.iter().flat_map(|t| use_names(t, last)).collect(),
     }
 }
 
@@ -2121,6 +2541,23 @@ fn inner(ty: &str) -> Option<String> {
         "Option" | "Result" => args.first().map(|a| (*a).to_owned()),
         _ => Some(ty.to_owned()),
     }
+}
+
+/// The type a call into an outside crate hands back, as far as its `path` says: `File::create` makes a
+/// `std::fs::File`, and `io::stdout()` the `Stdout`. A function of a module says nothing. Whether the type is
+/// guessed: a `Type::f` may hand back an `Option` or a `Result` of it.
+fn returned_type(path: &[String]) -> Option<(String, bool)> {
+    let joined = path.join("::");
+    if let Some((_, ty)) = RETURNS.iter().find(|(f, _)| *f == joined) {
+        return Some(((*ty).to_owned(), false));
+    }
+    let (_, owner) = path.split_last()?;
+    owner.last()?.starts_with(char::is_uppercase).then(|| (owner.join("::"), true))
+}
+
+/// Whether `ty` is an `Option` or a `Result`.
+fn is_wrapper(ty: &str) -> bool {
+    matches!(split_args(strip(ty)).0.rsplit("::").next(), Some("Option" | "Result"))
 }
 
 pub(crate) fn is_optional(ty: &str) -> bool {
