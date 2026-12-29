@@ -3,8 +3,8 @@
 //! never expanded. Tier 1 only.
 //!
 //! It reads the code ([`facts`], [`workspace`]), looks names up ([`resolve`]) and walks a use case from its entry
-//! ([`walk`]): calls into the workspace are exchanges, data keep one name, and projections are parts (Rules 1, 2
-//! and 4). Stores, mutation and actors come next.
+//! ([`walk`]): calls into the workspace are exchanges, data keep one name, projections are parts, statics are
+//! stores, and what a box changes in place is got back by its callers (Rules 1 to 5). Actors come next.
 
 mod facts;
 mod resolve;
@@ -112,7 +112,7 @@ impl Workspace {
 }
 
 /// The model of `entry`: the actor hands the entry function its parameters (a method's receiver is not
-/// something the actor gives), and the walk through its body finds the rest (Rules 1, 2 and 4).
+/// something the actor gives), and the walk through its body finds the rest (Rules 1 to 5).
 fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
     if let Some(site) = &entry.site {
         return Err(AnalyzeError::SiteNotFound(format!("{site}: {NO_SITES}")));
@@ -154,13 +154,21 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<
     if f.params.iter().any(|p| p.name == "self") {
         env.insert("self".to_owned(), Value::of_type(f.owner.clone(), &callee.module));
     }
-    let got = walk.enter(&callee, env);
+    let (got, updated) = walk.enter(&callee, env);
     let mut parts = walk.parts;
+    // What the entry changed of what it was given is got back by the actor (Rule 5.4).
+    let mut back = got.data;
+    for (d, from) in updated {
+        if given.contains(&d) {
+            back.insert(d);
+        }
+        parts.updates.entry((entry.entry.clone(), d)).or_default().extend(from);
+    }
     parts.exchanges.push(Exchange {
         asker: format!("actor:{}", entry.actor),
         answerer: entry.entry.clone(),
         given,
-        got: got.data,
+        got: back,
         case: 0,
         when: None,
         written: None,
@@ -1292,5 +1300,457 @@ mod tests {
         ]);
         let ids: Vec<String> = suggestions(&read(&fs)).into_iter().map(|s| s.id).collect();
         assert_eq!(ids, ["foo-bar", "foo-bar-2"]);
+    }
+
+    // Rule 5, fixture mutation/through-callees in Rust: a field changed two calls down is what each call gets back,
+    // and each box updates it from what it handed down.
+    #[test]
+    fn a_mutation_through_callees_is_got_back_by_every_caller_that_passed_it() {
+        let src = "pub struct Canvas { pub lines: Vec<String> }\n\
+                   pub fn on_render(items: Vec<String>) -> Canvas {\n\
+                   \x20   let mut canvas = Canvas { lines: Vec::new() };\n\
+                   \x20   paint(&mut canvas, &items);\n\
+                   \x20   canvas\n}\n\
+                   fn paint(canvas: &mut Canvas, items: &[String]) {\n\
+                   \x20   for item in items { add_line(canvas, item); }\n}\n\
+                   fn add_line(canvas: &mut Canvas, item: &String) {\n\
+                   \x20   canvas.lines.push(item.clone());\n}\n";
+        let trace = trace_one(src, "on_render");
+        has(
+            &trace,
+            &[
+                "exchange actor:Host -> src/lib.rs#on_render : {items} -> {canvas}",
+                "exchange src/lib.rs#on_render -> src/lib.rs#paint : {canvas, items} -> {canvas}",
+                "exchange src/lib.rs#paint -> src/lib.rs#add_line : {canvas, item} -> {canvas}",
+                "annotate src/lib.rs#add_line : updates {canvas} from {item}",
+                "annotate src/lib.rs#paint : updates {canvas} from {items}",
+            ],
+        );
+        assert!(!trace.contains("annotate src/lib.rs#on_render : updates"), "{trace}");
+    }
+
+    // Rule 5.4: an entry's parameter it changes is what the actor gets back.
+    #[test]
+    fn an_entry_that_changes_its_parameter_hands_it_back() {
+        let src = "pub fn top_up(buf: &mut Vec<u8>, extra: Vec<u8>) { buf.extend(extra); }\n";
+        has(
+            &trace_one(src, "top_up"),
+            &[
+                "exchange actor:Host -> src/lib.rs#top_up : {buf, extra} -> {buf}",
+                "annotate src/lib.rs#top_up : updates {buf} from {extra}",
+            ],
+        );
+    }
+
+    // Rule 5.2: a value handed by `&mut` to a call that leaves the workspace is changed from the call's other inputs.
+    #[test]
+    fn a_mut_borrow_handed_outside_is_updated() {
+        let src = "pub struct Hand { pub cards: Vec<u8> }\n\
+                   pub fn trade(mut a: Hand, mut b: Hand) -> u8 { std::mem::swap(&mut a, &mut b); 1 }\n";
+        has(
+            &trace_one(src, "trade"),
+            &["annotate src/lib.rs#trade : updates {a} from {b}", "annotate src/lib.rs#trade : updates {b} from {a}"],
+        );
+    }
+
+    // Rule 5.2: methods that only read change nothing.
+    #[test]
+    fn reading_methods_change_nothing() {
+        let src = "pub fn count(items: Vec<u8>) -> usize { let n = items.len(); n }\n";
+        let trace = trace_one(src, "count");
+        assert!(!trace.contains("updates"), "{trace}");
+    }
+
+    // Rule 5.6, fixture mutation/made-below in Rust: a datum made and changed below a call is part of what the call
+    // made, so no box above the one changing it shows the update.
+    #[test]
+    fn a_datum_made_below_a_call_is_updated_only_where_it_is_changed() {
+        let src = "pub struct Config { pub clip: bool, pub scale: u32 }\n\
+                   pub struct Job { pub config: Config, pub scale: u32 }\n\
+                   pub fn on_export(scale: u32) -> bool { render(scale) }\n\
+                   fn defaults() -> Config { let config = Config { clip: true, scale: 1 }; config }\n\
+                   fn configure(scale: u32) -> Job {\n\
+                   \x20   let mut config = defaults();\n\
+                   \x20   config.clip = false;\n\
+                   \x20   Job { config, scale }\n}\n\
+                   fn render(scale: u32) -> bool { let job = configure(scale); job.config.clip }\n";
+        let trace = trace_one(src, "on_export");
+        has(&trace, &["annotate src/lib.rs#configure : updates {config} from ∅"]);
+        for b in ["render", "on_export"] {
+            assert!(!trace.contains(&format!("annotate src/lib.rs#{b} : updates")), "{trace}");
+        }
+    }
+
+    // Rule 3, fixture stores/module-write in Rust: a static behind a `Mutex` is a store, read and written.
+    #[test]
+    fn a_static_behind_a_mutex_is_a_store_read_and_written() {
+        let src = "use std::sync::Mutex;\n\
+                   static THEME: Mutex<String> = Mutex::new(String::new());\n\
+                   pub fn on_toggle() {\n\
+                   \x20   let current = THEME.lock().unwrap().clone();\n\
+                   \x20   let next = flip(&current);\n\
+                   \x20   *THEME.lock().unwrap() = next;\n}\n\
+                   fn flip(current: &str) -> String { let next = if current == \"light\" { \"dark\" } else { \"light\" }; next.to_owned() }\n";
+        let trace = trace_one(src, "on_toggle");
+        has(
+            &trace,
+            &[
+                "exchange actor:Host -> src/lib.rs#on_toggle : ∅ -> ∅",
+                "exchange src/lib.rs#on_toggle -> src/lib.rs#flip : {THEME} -> {next}",
+                "exchange src/lib.rs#on_toggle -> store:src/lib.rs#THEME : ∅ -> {THEME}",
+                "exchange src/lib.rs#on_toggle -> store:src/lib.rs#THEME : {next} -> ∅",
+                "annotate src/lib.rs#on_toggle : reads {THEME}",
+                "annotate store:src/lib.rs#THEME : updates {THEME} from {next}",
+            ],
+        );
+        // Writing through the lock is no read of it.
+        assert_eq!(trace.matches("-> store:src/lib.rs#THEME : ∅").count(), 1, "{trace}");
+    }
+
+    // Rule 3.3: a field read from a static is a part of the store's datum, named by the field.
+    #[test]
+    fn a_field_of_a_static_is_read_as_its_part() {
+        let src = "pub struct Config { pub name: String, pub zoom: u32 }\n\
+                   static CONFIG: Config = Config { name: String::new(), zoom: 1 };\n\
+                   pub fn label() -> String { let label = format!(\"{}!\", CONFIG.name); label }\n";
+        has(
+            &trace_one(src, "label"),
+            &[
+                "exchange src/lib.rs#label -> store:src/lib.rs#CONFIG : ∅ -> {name}",
+                "annotate src/lib.rs#label : reads {name}",
+                "part name of CONFIG",
+            ],
+        );
+    }
+
+    // Rule 3: a static in an inline module is its own store, and a path to it finds it.
+    #[test]
+    fn a_static_is_found_by_its_path() {
+        let src = "pub mod cfg { pub static LIMIT: u32 = 3; }\n\
+                   pub fn cap(n: u32) -> u32 { let c = n.min(crate::cfg::LIMIT); c }\n";
+        has(&trace_one(src, "cap"), &["exchange src/lib.rs#cap -> store:src/lib.rs#cfg::LIMIT : ∅ -> {LIMIT}"]);
+    }
+
+    // Rule 3.4: a `thread_local!` written through `with` is written, not read.
+    #[test]
+    fn a_thread_local_written_through_with_is_a_store_write() {
+        let src = "use std::cell::RefCell;\n\
+                   thread_local! { static SEEN: RefCell<Vec<String>> = RefCell::new(Vec::new()); }\n\
+                   pub fn remember(id: String) { SEEN.with(|s| s.borrow_mut().push(id)); }\n";
+        let trace = trace_one(src, "remember");
+        has(
+            &trace,
+            &[
+                "exchange src/lib.rs#remember -> store:src/lib.rs#SEEN : {id} -> ∅",
+                "annotate store:src/lib.rs#SEEN : updates {SEEN} from {id}",
+            ],
+        );
+        assert!(!trace.contains("-> store:src/lib.rs#SEEN : ∅"), "{trace}");
+    }
+
+    // Rule 3.4: a guard taken from a static's lock is the store: changing through it writes the store.
+    #[test]
+    fn a_guard_from_a_static_writes_the_store() {
+        let src = "use std::sync::Mutex;\n\
+                   pub struct Tally { pub count: u32 }\n\
+                   static TALLY: Mutex<Tally> = Mutex::new(Tally { count: 0 });\n\
+                   pub fn bump(by: u32) { let mut tally = TALLY.lock().unwrap(); tally.count = by; }\n";
+        has(
+            &trace_one(src, "bump"),
+            &[
+                "exchange src/lib.rs#bump -> store:src/lib.rs#TALLY : {by} -> ∅",
+                "annotate store:src/lib.rs#TALLY : updates {TALLY} from {by}",
+            ],
+        );
+    }
+
+    // Rule 3.4: an atomic's `store` and `fetch_add` write it.
+    #[test]
+    fn an_atomic_is_written_by_its_mutating_methods() {
+        let src = "use std::sync::atomic::{AtomicU32, Ordering};\n\
+                   static HITS: AtomicU32 = AtomicU32::new(0);\n\
+                   pub fn hit(n: u32) { HITS.fetch_add(n, Ordering::Relaxed); }\n";
+        has(&trace_one(src, "hit"), &["annotate store:src/lib.rs#HITS : updates {HITS} from {n}"]);
+    }
+
+    // Rule 5.2: `*x = v` through a `&mut` parameter changes the caller's datum.
+    #[test]
+    fn a_write_through_a_mut_reference_updates_the_callers_datum() {
+        let src = "pub fn reset(count: &mut u32, to: u32) { set(count, to); }\n\
+                   fn set(count: &mut u32, to: u32) { *count = to; }\n";
+        has(
+            &trace_one(src, "reset"),
+            &[
+                "exchange actor:Host -> src/lib.rs#reset : {count, to} -> {count}",
+                "exchange src/lib.rs#reset -> src/lib.rs#set : {count, to} -> {count}",
+                "annotate src/lib.rs#reset : updates {count} from {to}",
+                "annotate src/lib.rs#set : updates {count} from {to}",
+            ],
+        );
+    }
+
+    // Rule 3.4: `+=` on a `static mut` reads the store, then writes it.
+    #[test]
+    fn a_compound_write_to_a_static_reads_and_writes_it() {
+        let src = "static mut HITS: u32 = 0;\n\
+                   pub fn hit(n: u32) { unsafe { HITS += n; } }\n";
+        has(
+            &trace_one(src, "hit"),
+            &[
+                "exchange src/lib.rs#hit -> store:src/lib.rs#HITS : ∅ -> {HITS}",
+                "exchange src/lib.rs#hit -> store:src/lib.rs#HITS : {n} -> ∅",
+                "annotate store:src/lib.rs#HITS : updates {HITS} from {n}",
+            ],
+        );
+    }
+
+    // Rule 3.4: an element of a store, picked by an index, is written into the store from the value and the pick.
+    #[test]
+    fn an_indexed_place_in_a_store_writes_it() {
+        let src = "use std::sync::Mutex;\n\
+                   static SLOTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());\n\
+                   pub fn put(at: usize, v: u32) { SLOTS.lock().unwrap()[at] = v; }\n";
+        let trace = trace_one(src, "put");
+        has(&trace, &["exchange src/lib.rs#put -> store:src/lib.rs#SLOTS : {at, v} -> ∅"]);
+        assert!(!trace.contains("-> store:src/lib.rs#SLOTS : ∅"), "{trace}");
+    }
+
+    // Rule 5.2: a place reached through a call (`*v.get_mut(0).unwrap() = x`) changes what the call reaches into.
+    #[test]
+    fn a_place_reached_through_a_call_changes_its_value() {
+        let src = "pub fn first(v: &mut Vec<u32>, x: u32) { *v.get_mut(0).unwrap() = x; }\n";
+        has(&trace_one(src, "first"), &["annotate src/lib.rs#first : updates {v} from {x}"]);
+    }
+
+    // A workspace method named like an accessor is entered, not peeled as the standard library's.
+    #[test]
+    fn a_workspace_accessor_on_a_store_is_entered() {
+        let src = "pub struct Holder { pub items: Vec<u32> }\n\
+                   impl Holder { pub fn lock(&self) -> &Holder { audit(); self } }\n\
+                   fn audit() {}\n\
+                   static STATE: Holder = Holder { items: Vec::new() };\n\
+                   pub fn add(v: u32) { STATE.lock().items.push(v); }\n";
+        has(&trace_one(src, "add"), &["exchange src/lib.rs#add -> src/lib.rs#Holder.lock"]);
+    }
+
+    // `expect` reaches what a lock holds as `unwrap` does: writing through it is no read.
+    #[test]
+    fn writing_through_expect_is_no_read() {
+        let src = "use std::sync::Mutex;\n\
+                   static THEME: Mutex<String> = Mutex::new(String::new());\n\
+                   pub fn set(next: String) { *THEME.lock().expect(\"poisoned\") = next; }\n";
+        let trace = trace_one(src, "set");
+        has(&trace, &["exchange src/lib.rs#set -> store:src/lib.rs#THEME : {next} -> ∅"]);
+        assert!(!trace.contains("-> store:src/lib.rs#THEME : ∅"), "{trace}");
+    }
+
+    // `+=` on an element of a store reads it once and writes it from the value and the index.
+    #[test]
+    fn a_compound_indexed_store_write_keeps_its_index() {
+        let src = "use std::sync::Mutex;\n\
+                   static SLOTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());\n\
+                   pub fn add(at: usize, v: u32) { SLOTS.lock().unwrap()[at] += v; }\n";
+        let trace = trace_one(src, "add");
+        has(
+            &trace,
+            &[
+                "exchange src/lib.rs#add -> store:src/lib.rs#SLOTS : {at, v} -> ∅",
+                "exchange src/lib.rs#add -> store:src/lib.rs#SLOTS : ∅ -> {SLOTS}",
+            ],
+        );
+        assert_eq!(trace.matches("-> store:src/lib.rs#SLOTS : ∅").count(), 1, "{trace}");
+    }
+
+    // A field reached through a call (`v.get_mut(0).unwrap().count = x`) changes what the call reaches into.
+    #[test]
+    fn a_field_reached_through_a_call_changes_its_value() {
+        let src = "pub struct Item { pub count: u32 }\n\
+                   pub fn first(v: &mut Vec<Item>, x: u32) { v.get_mut(0).unwrap().count = x; }\n";
+        has(&trace_one(src, "first"), &["annotate src/lib.rs#first : updates {v} from {x}"]);
+    }
+
+    // Writing one field of a struct literal handed to a call changes only what that field holds.
+    #[test]
+    fn writing_one_field_of_a_handed_literal_changes_only_it() {
+        let src = "pub struct Pair { pub first: u32, pub second: u32 }\n\
+                   pub fn go(a: u32, b: u32, x: u32) -> u32 { set(Pair { first: a, second: b }, x); 1 }\n\
+                   fn set(mut pair: Pair, x: u32) { pair.first = x; }\n";
+        let trace = trace_one(src, "go");
+        has(&trace, &["exchange src/lib.rs#go -> src/lib.rs#set : {a, b, x} -> {a}", "annotate src/lib.rs#set : updates {a} from {x}"]);
+        assert!(!trace.contains("updates {b}"), "{trace}");
+    }
+
+    // An `RwLock`'s `write()` guard is the store, as a `Mutex`'s `lock()` guard is.
+    #[test]
+    fn an_rwlock_guard_writes_the_store() {
+        let src = "use std::sync::RwLock;\n\
+                   static STATE: RwLock<Vec<u32>> = RwLock::new(Vec::new());\n\
+                   pub fn add(x: u32) { let mut guard = STATE.write().unwrap(); guard.push(x); }\n";
+        has(&trace_one(src, "add"), &["annotate store:src/lib.rs#STATE : updates {STATE} from {x}"]);
+    }
+
+    // A thread-local's value in `with`'s closure has the static's type: its workspace methods are entered.
+    #[test]
+    fn a_thread_locals_value_in_with_keeps_its_type() {
+        let src = "use std::cell::RefCell;\n\
+                   pub struct Counter { pub n: u32 }\n\
+                   impl Counter { pub fn bump(&mut self, by: u32) { self.n += by; } }\n\
+                   thread_local! { static STATE: RefCell<Counter> = RefCell::new(Counter { n: 0 }); }\n\
+                   pub fn hit(by: u32) { STATE.with(|s| s.borrow_mut().bump(by)); }\n";
+        has(
+            &trace_one(src, "hit"),
+            &["exchange src/lib.rs#hit -> src/lib.rs#Counter.bump", "annotate store:src/lib.rs#STATE : updates {STATE} from {by}"],
+        );
+    }
+
+    // What picks the element a mutator changes in a store runs, and the store is written from it.
+    #[test]
+    fn a_stores_picked_element_runs_its_pick() {
+        let src = "use std::sync::Mutex;\n\
+                   static STATE: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());\n\
+                   fn pick() -> usize { let i = 0; i }\n\
+                   pub fn add(x: u32) { STATE.lock().unwrap()[pick()].push(x); }\n";
+        has(
+            &trace_one(src, "add"),
+            &["exchange src/lib.rs#add -> src/lib.rs#pick : ∅ -> {i}", "exchange src/lib.rs#add -> store:src/lib.rs#STATE : {i, x} -> ∅"],
+        );
+    }
+
+    // A mutator that hands back what the store held (`pop`) reads it, and its result is made from it.
+    #[test]
+    fn popping_a_store_reads_it() {
+        let src = "use std::sync::Mutex;\n\
+                   static STACK: Mutex<Vec<u32>> = Mutex::new(Vec::new());\n\
+                   pub fn take() -> Option<u32> { let top = STACK.lock().unwrap().pop(); top }\n";
+        has(
+            &trace_one(src, "take"),
+            &["exchange src/lib.rs#take -> store:src/lib.rs#STACK : ∅ -> {STACK}", "annotate src/lib.rs#take : creates {top} from {STACK}"],
+        );
+    }
+
+    // A mutator given a closure (`retain`) hands it the store's elements, and what it decides with writes the store.
+    #[test]
+    fn a_store_mutators_closure_gets_its_elements() {
+        let src = "use std::sync::Mutex;\n\
+                   static STACK: Mutex<Vec<u32>> = Mutex::new(Vec::new());\n\
+                   fn above(x: u32, min: u32) -> bool { let up = x > min; up }\n\
+                   pub fn keep(min: u32) { STACK.lock().unwrap().retain(|x| above(*x, min)); }\n";
+        has(
+            &trace_one(src, "keep"),
+            &[
+                "exchange src/lib.rs#keep -> src/lib.rs#above : {min, x} -> {up}",
+                "part x of STACK",
+                "annotate store:src/lib.rs#STACK : updates {STACK} from {up}",
+            ],
+        );
+    }
+
+    // An atomic's read-modify-write hands back what it held: it reads the store as it writes it. A slice's
+    // `swap(i, j)` on a store hands back nothing.
+    #[test]
+    fn an_atomics_fetch_and_swap_read_it() {
+        let src = "use std::sync::Mutex;\n\
+                   use std::sync::atomic::{AtomicU32, Ordering};\n\
+                   static HITS: AtomicU32 = AtomicU32::new(0);\n\
+                   static ITEMS: Mutex<Vec<u32>> = Mutex::new(Vec::new());\n\
+                   pub fn hit(n: u32) -> u32 { let old = HITS.fetch_add(n, Ordering::Relaxed); old }\n\
+                   pub fn trade(n: u32) -> u32 { let old = HITS.swap(n, Ordering::Relaxed); old }\n\
+                   pub fn flip() { ITEMS.lock().unwrap().swap(0, 1); }\n";
+        let read = |at: &str| format!("exchange src/lib.rs#{at} -> store:src/lib.rs#HITS : ∅ -> {{HITS}}");
+        has(&trace_one(src, "hit"), &[&read("hit"), "annotate src/lib.rs#hit : creates {old} from {HITS, n}"]);
+        has(&trace_one(src, "trade"), &[&read("trade")]);
+        let flip = trace_one(src, "flip");
+        assert!(!flip.contains("store:src/lib.rs#ITEMS : ∅ -> {ITEMS}"), "{flip}");
+    }
+
+    // An accessor's own arguments run when a store is written through it.
+    #[test]
+    fn an_accessors_argument_runs_when_a_store_is_written_through_it() {
+        let src = "use std::sync::Mutex;\n\
+                   static STATE: Mutex<u32> = Mutex::new(0);\n\
+                   static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());\n\
+                   pub fn set(code: u32, next: u32) { *STATE.lock().expect(&message(code)) = next; }\n\
+                   fn message(code: u32) -> String { SEEN.lock().unwrap().push(code); format!(\"{code}\") }\n";
+        has(
+            &trace_one(src, "set"),
+            &[
+                "annotate store:src/lib.rs#SEEN : updates {SEEN} from {code}",
+                "annotate store:src/lib.rs#STATE : updates {STATE} from {next}",
+            ],
+        );
+    }
+
+    // A mutator's closure decides how its receiver changes: what it decides with is written in.
+    #[test]
+    fn a_mutators_closure_decides_the_update() {
+        let src = "pub fn keep(mut items: Vec<u32>, min: u32) -> Vec<u32> { items.retain(|x| *x > min); items }\n";
+        has(&trace_one(src, "keep"), &["annotate src/lib.rs#keep : updates {items} from {min}"]);
+    }
+
+    // A `&mut` held in a local is still a mutable borrow when handed outside.
+    #[test]
+    fn a_mut_borrow_bound_to_a_local_is_updated_outside() {
+        let src = "pub fn reset(mut n: u32, to: u32) -> u32 { let r = &mut n; std::mem::replace(r, to); n }\n";
+        has(&trace_one(src, "reset"), &["annotate src/lib.rs#reset : updates {n} from {to}"]);
+    }
+
+    // A `&mut` with a lifetime is still a mutable borrow.
+    #[test]
+    fn a_mut_reference_with_a_lifetime_handed_outside_is_updated() {
+        let src = "pub fn trade<'a>(a: &'a mut Vec<u8>, b: Vec<u8>) { std::mem::replace(a, b); }\n";
+        has(&trace_one(src, "trade"), &["annotate src/lib.rs#trade : updates {a} from {b}"]);
+    }
+
+    // A copy or a shared borrow of a `&mut` is no mutable borrow: handing it outside changes nothing.
+    #[test]
+    fn a_copy_of_a_mut_borrow_changes_nothing() {
+        let src = "pub fn snap(mut n: Vec<u32>) -> Vec<u32> { let r = &mut n; let c = r.clone(); drop(c); let s = r.as_ref(); drop(s); n }\n\
+                   pub fn copy(r: &mut Vec<u32>) { let c = r.clone(); drop(c); }\n\
+                   pub fn temp(n: Vec<u32>) -> Vec<u32> { std::mem::take(&mut n.clone()); n }\n";
+        for (at, datum) in [("snap", "n"), ("copy", "r"), ("temp", "n")] {
+            let trace = trace_one(src, at);
+            assert!(!trace.contains(&format!("updates {{{datum}}}")), "{trace}");
+        }
+    }
+
+    // A parameter written `&mut` handed to a call that leaves the workspace is changed by it.
+    #[test]
+    fn a_mut_reference_parameter_handed_outside_is_updated() {
+        let src = "pub fn trade(a: &mut Vec<u8>, b: &mut Vec<u8>) { std::mem::swap(a, b); }\n";
+        has(
+            &trace_one(src, "trade"),
+            &["annotate src/lib.rs#trade : updates {a} from {b}", "annotate src/lib.rs#trade : updates {b} from {a}"],
+        );
+    }
+
+    // `take` and `swap_remove` change what they are called on: on a store, they write it as they read it.
+    #[test]
+    fn taking_from_a_store_writes_it() {
+        let src = "use std::sync::Mutex;\n\
+                   static SLOT: Mutex<Option<u32>> = Mutex::new(None);\n\
+                   pub fn grab() -> Option<u32> { let got = SLOT.lock().unwrap().take(); got }\n";
+        has(
+            &trace_one(src, "grab"),
+            &["exchange src/lib.rs#grab -> store:src/lib.rs#SLOT : ∅ -> {SLOT}", "annotate store:src/lib.rs#SLOT : updates {SLOT} from ∅"],
+        );
+    }
+
+    // Methods named like mutators that make a new value change nothing: the iterator's `take(n)` and the string's
+    // `replace(a, b)`.
+    #[test]
+    fn take_n_and_a_strings_replace_change_nothing() {
+        let src = "pub fn head(s: Vec<u8>) -> Vec<u8> { let t: Vec<u8> = s.iter().take(2).copied().collect(); t }\n\
+                   pub fn clean(s: String) -> String { let t = s.replace(\"a\", \"b\"); t }\n";
+        for at in ["head", "clean"] {
+            let trace = trace_one(src, at);
+            assert!(!trace.contains("updates"), "{trace}");
+        }
+    }
+
+    // `Option::replace(v)` changes the option, from `v`.
+    #[test]
+    fn an_options_replace_changes_it() {
+        let src = "pub fn swap_in(slot: &mut Option<u32>, v: u32) { slot.replace(v); }\n";
+        has(&trace_one(src, "swap_in"), &["annotate src/lib.rs#swap_in : updates {slot?} from {v}"]);
     }
 }

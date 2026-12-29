@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::facts::{FnFact, TypeFact, TypeKind, UseFact};
+use crate::facts::{FnFact, StaticFact, TypeFact, TypeKind, UseFact};
 use crate::workspace::{RootKind, Workspace};
 
 /// A module: its crate and root (indexes into the workspace's), and its path from the root.
@@ -50,6 +50,16 @@ pub(crate) struct Callee<'w> {
     pub(crate) module: ModKey,
 }
 
+/// A `static` of the workspace a name stands for: a store (Rule 3).
+#[derive(Clone, Debug)]
+pub(crate) struct Store<'w> {
+    /// Its box: `store:file#local id`.
+    pub(crate) id: String,
+    pub(crate) fact: &'w StaticFact,
+    /// The module it is declared in, which the names in its type are read from.
+    pub(crate) module: ModKey,
+}
+
 /// Where a struct, enum or trait is declared: two types of one name in different modules are told apart.
 #[derive(Clone, Debug)]
 pub(crate) struct Decl {
@@ -70,6 +80,7 @@ impl Decl {
 /// What a path names.
 enum Named<'w> {
     Fn(Callee<'w>),
+    Static(Store<'w>),
     /// A struct, enum or trait, by name, and the module it was found in.
     Type(String, ModKey),
     Module(ModKey),
@@ -84,6 +95,8 @@ pub(crate) struct Index<'w> {
     places: BTreeMap<ModKey, Place>,
     /// The modules whose globs are being searched for a name, so that globs importing each other end.
     globbing: RefCell<BTreeSet<(ModKey, String)>>,
+    /// The names of every method a type or trait of the workspace has.
+    methods: BTreeSet<&'w str>,
 }
 
 impl<'w> Index<'w> {
@@ -98,7 +111,9 @@ impl<'w> Index<'w> {
                 places.entry(ModKey { path, ..key.clone() }).or_insert_with(|| Place { file: m.file.clone(), scope });
             }
         }
-        Self { ws, places, globbing: RefCell::new(BTreeSet::new()) }
+        let own = ws.facts.values().flat_map(|f| f.fns.iter().filter(|m| m.owner.is_some()).map(|m| m.name.as_str()));
+        let declared = ws.facts.values().flat_map(|f| f.types.iter().flat_map(|t| t.methods.iter().map(String::as_str)));
+        Self { ws, places, globbing: RefCell::new(BTreeSet::new()), methods: own.chain(declared).collect() }
     }
 
     /// The module that `scope` (inline modules) of `file` is, in the first tree that holds the file.
@@ -111,7 +126,15 @@ impl<'w> Index<'w> {
     pub(crate) fn function(&self, at: &ModKey, owner: Option<&str>, segments: &[String]) -> Option<Callee<'w>> {
         match self.path(at, owner, segments, 0)? {
             Named::Fn(f) => Some(f),
-            Named::Type(..) | Named::Module(_) => None,
+            Named::Static(_) | Named::Type(..) | Named::Module(_) => None,
+        }
+    }
+
+    /// The `static` `segments` names in module `at`.
+    pub(crate) fn store(&self, at: &ModKey, segments: &[String]) -> Option<Store<'w>> {
+        match self.path(at, None, segments, 0)? {
+            Named::Static(s) => Some(s),
+            Named::Fn(_) | Named::Type(..) | Named::Module(_) => None,
         }
     }
 
@@ -124,7 +147,7 @@ impl<'w> Index<'w> {
     pub(crate) fn declared(&self, at: &ModKey, owner: Option<&str>, segments: &[String]) -> Option<Decl> {
         match self.path(at, owner, segments, 0)? {
             Named::Type(name, m) => self.decl(name, m),
-            Named::Fn(_) | Named::Module(_) => None,
+            Named::Fn(_) | Named::Static(_) | Named::Module(_) => None,
         }
     }
 
@@ -181,6 +204,12 @@ impl<'w> Index<'w> {
                 {
                     return Some(Named::Fn(callee(file, f, m.clone())));
                 }
+                if rest.is_empty()
+                    && let Some(fact) = facts.statics.iter().find(|st| st.scope == place.scope && st.name == *next)
+                {
+                    let local = if fact.scope.is_empty() { fact.name.clone() } else { format!("{}::{}", fact.scope.join("::"), fact.name) };
+                    return Some(Named::Static(Store { id: format!("store:{file}#{local}"), fact, module: m.clone() }));
+                }
                 if facts.types.iter().any(|t| t.scope == place.scope && t.name == *next) {
                     return self.descend(Named::Type(next.clone(), m), rest, owner, steps);
                 }
@@ -198,7 +227,7 @@ impl<'w> Index<'w> {
                 }
                 _ => None,
             },
-            Named::Fn(_) => None,
+            Named::Fn(_) | Named::Static(_) => None,
         }
     }
 
@@ -303,9 +332,7 @@ impl<'w> Index<'w> {
     /// Whether some type or trait of the workspace has a method `name`: a call by that name on a value of
     /// unknown type may be one of them. A name none has is the standard library's or a dependency's.
     pub(crate) fn has_method(&self, name: &str) -> bool {
-        self.ws.facts.values().any(|f| {
-            f.fns.iter().any(|m| m.owner.is_some() && m.name == name) || f.types.iter().any(|t| t.methods.iter().any(|m| m == name))
-        })
+        self.methods.contains(name)
     }
 
     /// Whether `name` is a trait of the workspace.
