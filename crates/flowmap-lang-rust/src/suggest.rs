@@ -34,7 +34,7 @@ pub(crate) struct Offer {
 }
 
 /// The routes and spawned tasks of every file in a module tree outside tests, in file order and in the order
-/// each function writes them. A handler offered twice (two routes to one function) is offered once.
+/// each function writes them. A handler offered twice to one actor (two routes to one function) is offered once.
 pub(crate) fn offers(ws: &Workspace, files: &Files) -> Vec<Offer> {
     let _spans = Spans;
     let index = Index::new(ws);
@@ -58,7 +58,7 @@ pub(crate) fn offers(ws: &Workspace, files: &Files) -> Vec<Offer> {
         }
     }
     let mut seen = BTreeSet::new();
-    out.retain(|o| seen.insert((o.entry.entry.clone(), o.entry.site.clone())));
+    out.retain(|o| seen.insert((o.entry.entry.clone(), o.entry.site.clone(), o.entry.actor.clone())));
     out
 }
 
@@ -277,6 +277,23 @@ mod tests {
             ]
         );
         all_analyze(&fs, &s);
+    }
+
+    // One function both routed and spawned is two use cases: the Client's and the host application's.
+    #[test]
+    fn a_function_routed_and_spawned_is_offered_for_each_actor() {
+        let lib = "use axum::{routing::get, Router};\n\
+                   pub async fn work() {}\n\
+                   pub fn app() -> Router { tokio::spawn(work()); Router::new().route(\"/w\", get(work)) }\n";
+        let fs = files(&[("Cargo.toml", MANIFEST), ("src/lib.rs", lib)]);
+        let s = suggestions(&read(&fs), &fs);
+        assert_eq!(
+            rows(&s),
+            [
+                row("spawn-work", "spawn work", "src/lib.rs#work", "Host", None, "src/lib.rs:2"),
+                row("get-w", "GET /w", "src/lib.rs#work", "Client", None, "src/lib.rs:2"),
+            ]
+        );
     }
 
     // An actix route attribute makes its function the Client's use case; an attribute of that name from

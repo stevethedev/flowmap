@@ -350,6 +350,8 @@ pub(crate) struct Handler {
 
 /// What a handler's use case did: what the actor gave it, what it handed back, and what it changed in place.
 pub(crate) struct Handled {
+    /// The box it ran in: where it was made, the entry's or a function the setup called.
+    pub(crate) box_id: String,
     pub(crate) given: BTreeSet<D>,
     pub(crate) got: Value,
     pub(crate) changes: Changes,
@@ -538,8 +540,11 @@ impl<'w> Walk<'w> {
     }
 
     /// Whether what the frame makes at `span` is the site's handler: the first closure or async block made on
-    /// its line. It is kept with the frame, to run once the setup is done.
+    /// its line. It is kept with the frame, to run once the setup is done, and never runs during the setup.
     fn claims(&mut self, frame: &Frame, span: Span) -> bool {
+        if self.handler.as_ref().is_some_and(|h| h.frame.file == frame.file && h.start == span.byte_range().start) {
+            return true;
+        }
         if !self.site.as_ref().is_some_and(|(file, line)| *file == frame.file && *line == line_of(span)) {
             return false;
         }
@@ -594,7 +599,7 @@ impl<'w> Walk<'w> {
             Made::Async(a) => self.isolated(&mut frame, |walk, frame| walk.block(frame, &a.block)),
         };
         self.stack.clear();
-        Some(Handled { given, got, changes: Changes { updated: frame.updated, delivered: frame.delivered } })
+        Some(Handled { box_id: frame.id.clone(), given, got, changes: Changes { updated: frame.updated, delivered: frame.delivered } })
     }
 
     fn frame(callee: &Callee<'w>, found: &Found<'_>) -> Frame {
@@ -1355,6 +1360,11 @@ impl<'w> Walk<'w> {
                 Some(l) => self.target(frame, Some(name_of(&l.name.ident)), Kind::Block, |walk, frame| walk.block(frame, &b.block)),
                 None => self.block(frame, &b.block),
             },
+            // A closure runs where it is called or handed to the outside (Rule 1.17); made here, it may be the site's.
+            Expr::Closure(c) => {
+                self.claims(frame, c.span());
+                Value::default()
+            }
             Expr::Unsafe(u) => self.block(frame, &u.block),
             Expr::Const(c) => self.block(frame, &c.block),
             // An async block returns from itself, not from the function around it.
@@ -1765,7 +1775,10 @@ impl<'w> Walk<'w> {
         }
         match e {
             Expr::Struct(s) => self.struct_lit(frame, s, true),
-            _ if closure_of(e).is_some() => Value::default(),
+            _ if let Some(c) = closure_of(e) => {
+                self.claims(frame, c.span());
+                Value::default()
+            }
             _ => self.expr(frame, e),
         }
     }

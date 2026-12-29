@@ -233,16 +233,16 @@ fn handled(
     let box_id = entry.entry.clone();
     let parts = &mut walk.parts;
     // The setup's own effects are not the use case: its requests to actors, store writes, deliveries and gaps.
-    // What its box read from stores the handler has as the setup saw it.
+    // What its box read from stores or got back from actors the handler has as the setup saw it.
     parts.actors.clear();
     parts.exchanges.retain(|x| {
-        let read = x.asker == box_id && x.answerer.starts_with("store:") && x.given.is_empty();
-        if read {
+        let read = x.answerer.starts_with("store:") && x.given.is_empty();
+        let asked = x.answerer.starts_with("actor:");
+        if x.asker == box_id && (read || asked) {
             setup_given.extend(&x.got);
         }
-        let asked = x.answerer.starts_with("actor:");
         let written = x.answerer.starts_with("store:") && !x.given.is_empty();
-        !(read || asked || written)
+        !((read && x.asker == box_id) || asked || written)
     });
     parts.reads.remove(&box_id);
     parts.updates.clear();
@@ -253,7 +253,7 @@ fn handled(
     parts.gaps.clear();
     parts.setup_given = Some((box_id.clone(), setup_given));
     parts.actors.push(format!("actor {} : handler {site}", entry.actor));
-    let Handled { given, got, changes } =
+    let Handled { box_id, given, got, changes } =
         walk.handle(handler, site).ok_or_else(|| AnalyzeError::SiteNotFound(format!("{site}: the handler is no longer found")))?;
     let mut back = got.data;
     back.extend(changes.delivered);
@@ -2185,6 +2185,56 @@ pub(crate) mod tests {
                 "actor Terminal : receives println!",
             ],
         );
+    }
+
+    // A handler made in a helper the setup calls runs in the helper's box: the actor's line reaches that box.
+    #[test]
+    fn a_handler_made_in_a_helper_is_that_helpers() {
+        let src = "use axum::{routing::get, Router};\n\
+                   pub fn app() -> Router { routes() }\n\
+                   fn routes() -> Router {\n\
+                   \x20   Router::new().route(\"/n\", get(|id: u32| async move { id }))\n}\n";
+        let m = sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:4", "Client").unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        has(&trace, &["exchange actor:Client -> src/lib.rs#routes : {id} -> {id}"]);
+        assert!(!trace.contains("unbalanced"), "{trace}");
+    }
+
+    // What the setup got from an actor and the handler uses is the setup's input, as a store read is: the
+    // request is the setup's, and the handler's use of the reply is balanced.
+    #[test]
+    fn a_setups_reply_the_handler_uses_is_balanced() {
+        let src = "use axum::{routing::get, Router};\n\
+                   pub fn app() -> Router {\n\
+                   \x20   let text = std::fs::read_to_string(\"notes.txt\").unwrap();\n\
+                   \x20   Router::new().route(\"/n\", get(move || async move { text }))\n}\n";
+        let trace =
+            sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:4", "Client").unwrap().trace_at(Level::Function).to_string();
+        has(&trace, &["exchange actor:Client -> src/lib.rs#app : ∅ -> {text}"]);
+        assert!(!trace.contains("unbalanced") && !trace.contains("FileSystem"), "{trace}");
+    }
+
+    // A closure bound to a local, or handed to a workspace function, is claimed where it is made; one claimed
+    // and then handed to an outside call is not run during the setup.
+    #[test]
+    fn a_closure_made_anywhere_on_the_line_is_the_handler() {
+        let bound = "use axum::{routing::get, Router};\n\
+                     pub fn app() -> Router {\n\
+                     \x20   let handler = |n: u32| async move { n };\n\
+                     \x20   Router::new().route(\"/n\", get(handler))\n}\n";
+        let handed = "pub fn app() {\n\
+                      \x20   register(|n: u32| { println!(\"{n}\"); n });\n}\n\
+                      fn register(f: fn(u32) -> u32) {}\n";
+        let around = "pub fn app(v: Vec<u32>) {\n\
+                      \x20   v.iter().map(|n| { println!(\"{n}\"); *n });\n}\n";
+        for (src, line) in [(bound, 3), (handed, 2), (around, 2)] {
+            let trace = sited(&[("src/lib.rs", src)], "src/lib.rs#app", &format!("src/lib.rs:{line}"), "Client")
+                .unwrap()
+                .trace_at(Level::Function)
+                .to_string();
+            has(&trace, &["exchange actor:Client -> src/lib.rs#app : {n}"]);
+            assert_eq!(trace.matches("Terminal : receives").count(), usize::from(src != bound), "{trace}");
+        }
     }
 
     // A site that names no closure or async block, or is no line, is an error, not an empty diagram.
