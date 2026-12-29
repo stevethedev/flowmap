@@ -1,0 +1,26 @@
+# Acceptance checks for Flowmap's own `flowmap` command, read by the Rust frontend (spec: Acceptance: flowmap).
+# Corpus: Flowmap at commit d3ab621, from the repository root. Tier 1 (Rust has no Tier 2); nothing to build.
+# Check kinds as in ../excalidraw-export-png/checks.txt. The test also fails when the analysis takes longer
+# than FLOWMAP_SELF_SECONDS (default 2).
+
+[tier1]
+line actor User : entry crates/flowmap-cli/src/main.rs#main
+line actor User : answers env.args
+line actor FileSystem : answers fs.read_to_string
+line actor Terminal : receives println!
+line actor Terminal : receives print!
+line actor Terminal : receives eprintln!
+# 1. The user gives the arguments; `main` hands them to `run` and gets back an exit code.
+line exchange crates/flowmap-cli/src/main.rs#main -> actor:User : ∅ -> {args()}
+line exchange crates/flowmap-cli/src/main.rs#main -> crates/flowmap-cli/src/main.rs#run : {args} -> {code, code#2, code#3, code#4, code#5, code#6}
+# 2. `run` reads the files the arguments name, analyzes, and prints what it found.
+starts exchange crates/flowmap-cli/src/main.rs#run -> actor:FileSystem : {path
+edge crates/flowmap-cli/src/main.rs#run -> crates/flowmap-core/src/lib.rs#analyze
+edge crates/flowmap-cli/src/main.rs#run -> crates/flowmap-model/src/model.rs#Model.trace_at
+edge crates/flowmap-cli/src/main.rs#run -> crates/flowmap-model/src/export.rs#mermaid
+line exchange crates/flowmap-cli/src/main.rs#run -> actor:Terminal : {println!()} -> ∅
+# 3. Errors go to the terminal from `main`.
+line exchange crates/flowmap-cli/src/main.rs#main -> actor:Terminal : {eprintln!()} -> ∅
+# Each language is a `Box<dyn Language>` and the history's filter a `&dyn Fn`: Tier 1 does not know which
+# runs, and what such a call hands back is made by no box (Rule 9.3).
+gaps-only dynamic-dispatch crates/flowmap-core/src/lib.rs#Languages.analyze, unbalanced crates/flowmap-core/src/lib.rs#Languages.analyze, dynamic-dispatch crates/flowmap-core/src/lib.rs#Languages.analyze_each, dynamic-dispatch crates/flowmap-core/src/lib.rs#Languages.analyze_files, unbalanced crates/flowmap-core/src/lib.rs#Languages.analyze_files, dynamic-dispatch crates/flowmap-core/src/lib.rs#Languages.builtin_catalog, dynamic-dispatch crates/flowmap-core/src/lib.rs#Languages.split, dynamic-dispatch crates/flowmap-core/src/lib.rs#Languages.suggest, dynamic-dispatch crates/flowmap-model/src/history.rs#sources_at
