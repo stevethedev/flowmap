@@ -1479,7 +1479,7 @@ impl<'w> Walk<'w> {
             }
             // A local keeps the type it was declared with.
             let value = match frame.env.get(&name) {
-                Some(old) if value.ty.is_none() => Value { ty: old.ty.clone(), at: old.at.clone(), ..value },
+                Some(old) if value.ty.is_none() => Value { ty: old.ty.clone(), at: old.at.clone(), resolved: old.resolved, ..value },
                 _ => value,
             };
             self.bind(frame, &name, value, true);
