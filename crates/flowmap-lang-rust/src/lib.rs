@@ -1905,6 +1905,18 @@ mod tests {
         assert_eq!(keys, [("hooks", "send")], "{:?}", m.unknown_calls());
     }
 
+    // An item a block declares is that block's own: past it, the name is the one a `use` brings in.
+    #[test]
+    fn an_item_a_block_declares_hides_a_use_only_inside_it() {
+        let src = "use std::fs::read_to_string;\n\
+                   pub fn load(path: String) -> String {\n\
+                   \x20   { fn read_to_string(p: String) -> String { p } drop(read_to_string(String::new())); }\n\
+                   \x20   let text = read_to_string(path).unwrap();\n\
+                   \x20   text\n\
+                   }\n";
+        has(&trace_one(src, "load"), &["actor FileSystem : answers fs.read_to_string"]);
+    }
+
     // An unknown method call's callee is what is called, without its arguments.
     #[test]
     fn an_unknown_methods_callee_is_written_without_its_arguments() {

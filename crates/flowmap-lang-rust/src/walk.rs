@@ -1070,9 +1070,10 @@ impl<'w> Walk<'w> {
 
     /// A block's statements in its own scope, up to one that ends the path; its tail is its value unless it ended.
     fn block(&mut self, frame: &mut Frame, block: &Block) -> Value {
-        // An item a block declares can be called before it is written.
+        // An item a block declares can be called before it is written, and only inside the block.
+        let outer = frame.items.clone();
         frame.items.extend(block.stmts.iter().filter_map(|s| if let Stmt::Item(item) = s { item_name(item) } else { None }));
-        self.scoped(frame, |walk, frame| {
+        let value = self.scoped(frame, |walk, frame| {
             let mut tail = Value::default();
             let last = block.stmts.len().saturating_sub(1);
             for (i, stmt) in block.stmts.iter().enumerate() {
@@ -1099,7 +1100,9 @@ impl<'w> Walk<'w> {
                 }
             }
             tail
-        })
+        });
+        frame.items = outer;
+        value
     }
 
     /// `let pat = init;`: a choice bound to a name is one datum made from all of it and from what chose it
