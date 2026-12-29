@@ -348,10 +348,15 @@ pub(crate) struct Handler {
     frame: Frame,
 }
 
+impl Handler {
+    /// The box it was made in, which it runs in: the entry's, or a function the setup called.
+    pub(crate) fn box_id(&self) -> &str {
+        &self.frame.id
+    }
+}
+
 /// What a handler's use case did: what the actor gave it, what it handed back, and what it changed in place.
 pub(crate) struct Handled {
-    /// The box it ran in: where it was made, the entry's or a function the setup called.
-    pub(crate) box_id: String,
     pub(crate) given: BTreeSet<D>,
     pub(crate) got: Value,
     pub(crate) changes: Changes,
@@ -599,7 +604,7 @@ impl<'w> Walk<'w> {
             Made::Async(a) => self.isolated(&mut frame, |walk, frame| walk.block(frame, &a.block)),
         };
         self.stack.clear();
-        Some(Handled { box_id: frame.id.clone(), given, got, changes: Changes { updated: frame.updated, delivered: frame.delivered } })
+        Some(Handled { given, got, changes: Changes { updated: frame.updated, delivered: frame.delivered } })
     }
 
     fn frame(callee: &Callee<'w>, found: &Found<'_>) -> Frame {

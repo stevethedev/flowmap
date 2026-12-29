@@ -230,10 +230,11 @@ fn handled(
         .handler
         .take()
         .ok_or_else(|| AnalyzeError::SiteNotFound(format!("{site}: the setup makes no closure or async block there")))?;
-    let box_id = entry.entry.clone();
+    // The handler runs in the box it was made in; what that box had from the setup is its input.
+    let box_id = handler.box_id().to_owned();
     let parts = &mut walk.parts;
     // The setup's own effects are not the use case: its requests to actors, store writes, deliveries and gaps.
-    // What its box read from stores or got back from actors the handler has as the setup saw it.
+    // What the handler's box read from stores or got back from actors the handler has as the setup saw it.
     parts.actors.clear();
     parts.exchanges.retain(|x| {
         let read = x.answerer.starts_with("store:") && x.given.is_empty();
@@ -253,7 +254,7 @@ fn handled(
     parts.gaps.clear();
     parts.setup_given = Some((box_id.clone(), setup_given));
     parts.actors.push(format!("actor {} : handler {site}", entry.actor));
-    let Handled { box_id, given, got, changes } =
+    let Handled { given, got, changes } =
         walk.handle(handler, site).ok_or_else(|| AnalyzeError::SiteNotFound(format!("{site}: the handler is no longer found")))?;
     let mut back = got.data;
     back.extend(changes.delivered);
@@ -2211,6 +2212,20 @@ pub(crate) mod tests {
         let trace =
             sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:4", "Client").unwrap().trace_at(Level::Function).to_string();
         has(&trace, &["exchange actor:Client -> src/lib.rs#app : ∅ -> {text}"]);
+        assert!(!trace.contains("unbalanced") && !trace.contains("FileSystem"), "{trace}");
+    }
+
+    // A helper that reads what its handler uses has it as the setup's input: the handler runs in its box.
+    #[test]
+    fn a_helpers_reply_its_handler_uses_is_balanced() {
+        let src = "use axum::{routing::get, Router};\n\
+                   pub fn app() -> Router { routes() }\n\
+                   fn routes() -> Router {\n\
+                   \x20   let text = std::fs::read_to_string(\"notes.txt\").unwrap();\n\
+                   \x20   Router::new().route(\"/n\", get(move || async move { text }))\n}\n";
+        let trace =
+            sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:5", "Client").unwrap().trace_at(Level::Function).to_string();
+        has(&trace, &["exchange actor:Client -> src/lib.rs#routes : ∅ -> {text}"]);
         assert!(!trace.contains("unbalanced") && !trace.contains("FileSystem"), "{trace}");
     }
 
