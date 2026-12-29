@@ -397,6 +397,13 @@ fn pat_name(pat: &Pat) -> String {
     }
 }
 
+/// The names `pat` binds, in order.
+pub(crate) fn pattern_bindings(pat: &Pat) -> Vec<String> {
+    let mut out = Vec::new();
+    bindings(pat, &mut out);
+    out
+}
+
 /// The names a pattern binds, in order; an `|` pattern binds the same names in each case, so the first is read.
 fn bindings(pat: &Pat, out: &mut Vec<String>) {
     let each = |pats: &mut dyn Iterator<Item = &Pat>, out: &mut Vec<String>| pats.for_each(|p| bindings(p, out));
