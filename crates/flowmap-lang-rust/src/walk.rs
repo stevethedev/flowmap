@@ -1695,7 +1695,7 @@ impl<'w> Walk<'w> {
         if unread
             && !frame.ended
             && let Some((store, d, value)) = self.store_root(frame, &m.receiver)
-            && self.covered(frame, &value, &name).is_none()
+            && !self.method_path(frame, &value, &name).is_some_and(|p| self.covers(&p))
         {
             return self.store_method(frame, m, &name, &store, d, &value);
         }
@@ -1731,8 +1731,10 @@ impl<'w> Walk<'w> {
         // its name alone would.
         let end = m.turbofish.as_ref().map_or_else(|| m.method.span(), Spanned::span).byte_range().end;
         let written = Written::new(m.receiver.span().byte_range().start..end, m.args.iter().map(Spanned::span));
-        let covered = self.covered(frame, &receiver, &name);
-        if let Some(path) = &covered
+        let path = self.method_path(frame, &receiver, &name);
+        let covered = path.as_deref().is_some_and(|p| self.covers(p));
+        if covered
+            && let Some(path) = &path
             && let Some(v) = self.catalog_call(frame, path, Some(&receiver), &args, &closures, m.span(), &written)
         {
             return v;
@@ -1750,9 +1752,9 @@ impl<'w> Walk<'w> {
             return Value { ty, ..receiver };
         }
         // One no entry covers is listed (Rule 1.6).
-        if covered.is_none()
-            && let Some(path) = self.method_path(frame, &receiver, &name)
-            && let Some(v) = self.catalog_call(frame, &path, Some(&receiver), &args, &closures, m.span(), &written)
+        if !covered
+            && let Some(path) = &path
+            && let Some(v) = self.catalog_call(frame, path, Some(&receiver), &args, &closures, m.span(), &written)
         {
             return v;
         }
@@ -1817,7 +1819,9 @@ impl<'w> Walk<'w> {
     /// The whole path of the method `name` on `receiver`, when its type is an outside crate's: `f.write_all` on a
     /// `File` read after `use std::fs::File` is `std::fs::File::write_all`.
     fn method_path(&self, frame: &Frame, receiver: &Value, name: &str) -> Option<Vec<String>> {
-        if receiver.guessed && COMBINATORS.contains(&name) {
+        // `Option`'s and `Result`'s own methods, on a value that is one or may be.
+        let wrapped = receiver.guessed || receiver.ty.as_deref().is_some_and(is_wrapper);
+        if wrapped && COMBINATORS.contains(&name) {
             return None;
         }
         let mut path = self.outside_type(frame, receiver)?;
@@ -1841,18 +1845,16 @@ impl<'w> Walk<'w> {
         self.index.outside(at, segments)
     }
 
-    /// The whole path of the method `name` on `receiver` when a catalog entry covers it: the entry then says what
-    /// the call means, whatever the method's name alone would.
-    fn covered(&self, frame: &Frame, receiver: &Value, name: &str) -> Option<Vec<String>> {
-        let path = self.method_path(frame, receiver, name)?;
-        let (module, rest) = path.split_first()?;
+    /// Whether a catalog entry covers the outside call `path`: the entry then says what the call means, whatever
+    /// the method's name alone would.
+    fn covers(&self, path: &[String]) -> bool {
+        let Some((module, rest)) = path.split_first() else { return false };
         let function = rest.join(".");
         let c = self.catalog;
-        let covers = c.exchange_entry(module, &function).is_some()
+        c.exchange_entry(module, &function).is_some()
             || c.sink(module, &function).is_some()
             || c.fluent_entry(module, &function).is_some()
-            || c.ignore_entry(module, &function).is_some();
-        covers.then_some(path)
+            || c.ignore_entry(module, &function).is_some()
     }
 
     /// A call into an outside crate, by its whole `path`, as the catalog has it: an actor answers it (Rule 6.7),
@@ -2517,6 +2519,11 @@ fn returned_type(path: &[String]) -> Option<(String, bool)> {
     }
     let (_, owner) = path.split_last()?;
     owner.last()?.starts_with(char::is_uppercase).then(|| (owner.join("::"), true))
+}
+
+/// Whether `ty` is an `Option` or a `Result`.
+fn is_wrapper(ty: &str) -> bool {
+    matches!(split_args(strip(ty)).0.rsplit("::").next(), Some("Option" | "Result"))
 }
 
 pub(crate) fn is_optional(ty: &str) -> bool {

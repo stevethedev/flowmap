@@ -354,7 +354,7 @@ mod tests {
     /// The model of `entry` (actor Host) in a crate `k` of `files`, with a project catalog `catalog`. The crate
     /// depends on the outside crates the tests call.
     fn model_of(sources: &[(&str, &str)], at: &str, catalog: &str) -> Model {
-        let manifest = "[package]\nname = \"k\"\n[dependencies]\nhooks = \"1\"\nitertools = \"1\"\nreqwest = \"1\"\nrusqlite = \"1\"\ntokio = \"1\"\nureq = \"1\"\n";
+        let manifest = "[package]\nname = \"k\"\n[dependencies]\nanyhow = \"1\"\nhooks = \"1\"\nitertools = \"1\"\nreqwest = \"1\"\nrusqlite = \"1\"\ntokio = \"1\"\nureq = \"1\"\n";
         let mut all = vec![("Cargo.toml", manifest)];
         all.extend_from_slice(sources);
         let mut e = entry(at);
@@ -1957,6 +1957,10 @@ mod tests {
         let src = "pub fn finish(reply: hooks::Reply) -> u32 { let r = reply.ok(); r }\n";
         let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#finish", "");
         assert!(m.unknown_calls().iter().any(|u| u.keys.iter().any(|k| k.function == "Reply.ok")), "{:?}", m.unknown_calls());
+        // On a written `Result`, they are still `Result`'s.
+        let wrapped = "pub fn wrap(r: anyhow::Result<u32>) -> anyhow::Result<u32> { let x = r.context(\"c\"); x }\n";
+        let m = model_of(&[("src/lib.rs", wrapped)], "src/lib.rs#wrap", "");
+        assert!(m.unknown_calls().is_empty(), "{:?}", m.unknown_calls());
         let taught = model_of(
             &[("src/lib.rs", src)],
             "src/lib.rs#finish",
