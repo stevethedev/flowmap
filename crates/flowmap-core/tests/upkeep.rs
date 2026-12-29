@@ -128,7 +128,8 @@ fn every_fixture_entry_is_healthy() {
                 continue;
             }
             let e = Entry::load(&file).unwrap();
-            let src: &Path = &dir.join("src");
+            // A Rust fixture is a crate, read from its folder; the others from `src/`.
+            let src: &Path = &if dir.join("Cargo.toml").is_file() { dir.clone() } else { dir.join("src") };
             let catalog = std::fs::read_to_string(dir.join("catalog.toml"))
                 .map_or_else(|_| flowmap_core::builtin_catalog(), |t| flowmap_core::builtin_catalog().with(Catalog::parse(&t).unwrap()));
             let h = check(src, &[("case".to_owned(), e.clone())], &catalog).unwrap();
