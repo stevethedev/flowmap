@@ -10,6 +10,7 @@
 
 mod facts;
 mod resolve;
+mod suggest;
 mod walk;
 mod workspace;
 
@@ -21,13 +22,14 @@ use flowmap_model::catalog::Catalog;
 use flowmap_model::diagnostics::Diagnostics;
 use flowmap_model::health::Health;
 use flowmap_model::lang::{Done, Files, Kept, Language, Session, Settings, entry_file};
-use flowmap_model::model::{Datum, Exchange, Model, Names};
+use flowmap_model::model::{D, Datum, Exchange, Model, Names};
 use flowmap_model::suggestion::{Suggestion, slug};
 use flowmap_model::{AnalyzeError, Entry};
 
 use crate::facts::FnFact;
 use crate::resolve::{Callee, Index, ModKey};
-use crate::walk::{Value, Walk};
+use crate::suggest::Offer;
+use crate::walk::{Handled, Value, Walk};
 use crate::workspace::{RootKind, Workspace};
 
 /// The Rust language: `.rs` files, and `Cargo.toml` for crates.
@@ -77,8 +79,25 @@ impl Lookup {
     }
 }
 
-/// Entries by site are not read yet: analysis refuses them, and upkeep says so.
-const NO_SITES: &str = "Rust entries by site are not read yet";
+/// A site's file and line: Rust sites are lines (`src/routes.rs:12`), which name the closure or async block made
+/// there (Rule 6.10).
+fn line_site(site: &str) -> Option<(&str, u32)> {
+    let (file, line) = site.rsplit_once(':')?;
+    Some((file, line.parse().ok()?))
+}
+
+/// What is wrong with `site`, read without a walk (Rule 6.17): no line, or nothing made on it in its file.
+fn site_problem(ws: &Workspace, files: &Files, site: &str) -> Option<String> {
+    let Some((file, line)) = line_site(site) else { return Some(format!("{site}: a Rust site is a file and a line")) };
+    let _spans = Spans;
+    let text = files.as_slice().iter().find(|(rel, _)| rel == file).map(|(_, text)| text);
+    match text.and_then(|t| syn::parse_file(t).ok()) {
+        Some(parsed) if walk::made_on(&parsed, line) => None,
+        Some(_) => Some(format!("{site}: no closure or async block is made on that line")),
+        None if ws.facts.contains_key(file) || ws.broken.iter().any(|b| b.file == file) => Some(format!("{site}: the file does not parse")),
+        None => Some(format!("{site}: no such file")),
+    }
+}
 
 impl Workspace {
     /// The one function an entry names: `file#name`, `file#Type.method`, `file#module::name`.
@@ -116,9 +135,10 @@ impl Workspace {
 /// The model of `entry`: the actor hands the entry function its parameters (a method's receiver is not
 /// something the actor gives), and the walk through its body finds the rest (Rules 1 to 5).
 fn model(ws: &Workspace, files: &Files, entry: &Entry, catalog: &Catalog, names: &Names) -> Result<Model, AnalyzeError> {
-    if let Some(site) = &entry.site {
-        return Err(AnalyzeError::SiteNotFound(format!("{site}: {NO_SITES}")));
-    }
+    let wanted = match &entry.site {
+        Some(site) => Some(line_site(site).ok_or_else(|| AnalyzeError::SiteNotFound(format!("{site}: a Rust site is a file and a line")))?),
+        None => None,
+    };
     let (file, f) = ws.function(&entry.entry).map_err(|l| l.error(&entry.entry))?;
     let at = format!("{file}:{}", f.line);
     // The walk parses each file it enters; their spans are freed when it is done.
@@ -129,7 +149,11 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, catalog: &Catalog, names:
     let callee = Callee { id: entry.entry.clone(), file, fact: f, module };
     let texts = files.as_slice().iter().map(|(rel, text)| (rel.as_str(), text.as_str())).collect();
     let mut walk = Walk::new(&index, texts, catalog);
-    walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
+    if let Some((file, line)) = wanted {
+        walk.wanting(file, line);
+    } else {
+        walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
+    }
     let mut types = walk.param_types(&callee);
     let mut env = BTreeMap::new();
     let mut given = BTreeSet::new();
@@ -157,6 +181,9 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, catalog: &Catalog, names:
         env.insert("self".to_owned(), Value::of_type(f.owner.clone(), &callee.module));
     }
     let (got, changes) = walk.enter(&callee, env);
+    if let Some(site) = &entry.site {
+        return handled(walk, ws, entry, site, given, names);
+    }
     let mut parts = walk.parts;
     // What the entry changed of what it was given is got back by the actor (Rule 5.4), with what was delivered
     // to it (Rule 6.3).
@@ -188,6 +215,74 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, catalog: &Catalog, names:
     Ok(m)
 }
 
+/// The model of a site's use case (Rule 6.10): the setup has run, and only what it computed stays, for the
+/// handler to use; then the handler runs as the use case, the actor giving its parameters and getting what it
+/// hands back, delivers, or changes of what it was given.
+fn handled(
+    mut walk: Walk<'_>,
+    ws: &Workspace,
+    entry: &Entry,
+    site: &str,
+    mut setup_given: BTreeSet<D>,
+    names: &Names,
+) -> Result<Model, AnalyzeError> {
+    let handler = walk
+        .handler
+        .take()
+        .ok_or_else(|| AnalyzeError::SiteNotFound(format!("{site}: the setup makes no closure or async block there")))?;
+    let box_id = entry.entry.clone();
+    let parts = &mut walk.parts;
+    // The setup's own effects are not the use case: its requests to actors, store writes, deliveries and gaps.
+    // What its box read from stores the handler has as the setup saw it.
+    parts.actors.clear();
+    parts.exchanges.retain(|x| {
+        let read = x.asker == box_id && x.answerer.starts_with("store:") && x.given.is_empty();
+        if read {
+            setup_given.extend(&x.got);
+        }
+        let asked = x.answerer.starts_with("actor:");
+        let written = x.answerer.starts_with("store:") && !x.given.is_empty();
+        !(read || asked || written)
+    });
+    parts.reads.remove(&box_id);
+    parts.updates.clear();
+    parts.store_updates.clear();
+    parts.delivers.clear();
+    parts.sink_inputs.clear();
+    parts.called.clear();
+    parts.gaps.clear();
+    parts.setup_given = Some((box_id.clone(), setup_given));
+    parts.actors.push(format!("actor {} : handler {site}", entry.actor));
+    let Handled { given, got, changes } =
+        walk.handle(handler, site).ok_or_else(|| AnalyzeError::SiteNotFound(format!("{site}: the handler is no longer found")))?;
+    let mut back = got.data;
+    back.extend(changes.delivered);
+    for (d, from) in changes.updated {
+        if given.contains(&d) {
+            back.insert(d);
+        }
+        walk.parts.updates.entry((box_id.clone(), d)).or_default().extend(from);
+    }
+    walk.parts.exchanges.push(Exchange {
+        asker: format!("actor:{}", entry.actor),
+        answerer: box_id,
+        given,
+        got: back,
+        case: 1,
+        when: None,
+        written: None,
+        site: None,
+        function: None,
+        target: None,
+        at: None,
+        line: Some(site.to_owned()),
+    });
+    let mut m = Model::new(walk.parts);
+    m.rename(names);
+    m.diagnostics = ws.diagnostics();
+    Ok(m)
+}
+
 /// A binary's `fn main`: its package, the binary's name, its root file and the line `main` is on.
 struct Main<'w> {
     package: &'w str,
@@ -200,7 +295,7 @@ struct Main<'w> {
 /// entries analysis accepts (a `main` per platform is ambiguous until cfg alternatives are told apart). A
 /// binary's name is its id, with its package's in front when another package has a binary of that name, and
 /// `-2`, `-3` … after an id already given.
-fn suggestions(ws: &Workspace) -> Vec<Suggestion> {
+fn suggestions(ws: &Workspace, files: &Files) -> Vec<Suggestion> {
     let mut entries = BTreeSet::new();
     let mains: Vec<Main<'_>> = ws
         .crates
@@ -214,18 +309,24 @@ fn suggestions(ws: &Workspace) -> Vec<Suggestion> {
         .filter(|m| entries.insert(m.file))
         .collect();
     let packages_with = |bin: &str| mains.iter().filter(|m| m.bin == bin).map(|m| m.package).collect::<BTreeSet<_>>().len();
+    let offers = mains.iter().map(|m| Offer {
+        base: if packages_with(m.bin) > 1 { slug(&format!("{}-{}", m.package, m.bin)) } else { slug(m.bin) },
+        title: m.bin.to_owned(),
+        entry: Entry { entry: format!("{}#main", m.file), actor: "User".into(), event: None, site: None, language: None },
+        at: format!("{}:{}", m.file, m.line),
+        package: Some(m.package.to_owned()),
+    });
+    let all: Vec<Offer> = offers.chain(suggest::offers(ws, files)).collect();
     let mut ids = BTreeSet::new();
-    mains
-        .iter()
-        .map(|m| {
-            let base = if packages_with(m.bin) > 1 { slug(&format!("{}-{}", m.package, m.bin)) } else { slug(m.bin) };
-            // Fewer ids are taken than there are binaries, so one of these is free.
-            let id = (1..=mains.len() + 1)
-                .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+    let count = all.len();
+    all.into_iter()
+        .map(|o| {
+            // Fewer ids are taken than there are offers, so one of these is free.
+            let id = (1..=count + 1)
+                .map(|n| if n == 1 { o.base.clone() } else { format!("{}-{n}", o.base) })
                 .find(|id| ids.insert(id.clone()))
-                .unwrap_or(base);
-            let entry = Entry { entry: format!("{}#main", m.file), actor: "User".into(), event: None, site: None, language: None };
-            Suggestion { id, title: m.bin.to_owned(), entry, at: format!("{}:{}", m.file, m.line), package: Some(m.package.to_owned()) }
+                .unwrap_or_else(|| o.base.clone());
+            Suggestion { id, title: o.title, entry: o.entry, at: o.at, package: o.package }
         })
         .collect()
 }
@@ -296,11 +397,13 @@ impl Language for Rust {
     }
 
     fn suggest(&self, src: &Path, _catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
-        Ok(suggestions(&read(&Files::load(src, self)?)))
+        let files = Files::load(src, self)?;
+        Ok(suggestions(&read(&files), &files))
     }
 
     fn check(&self, src: &Path, cases: &[(String, Entry)], _catalog: &Catalog) -> Result<Vec<Health>, AnalyzeError> {
-        let ws = read(&Files::load(src, self)?);
+        let files = Files::load(src, self)?;
+        let ws = read(&files);
         Ok(cases
             .iter()
             .map(|(id, e)| Health {
@@ -309,7 +412,7 @@ impl Language for Rust {
                 site: e.site.clone(),
                 problem: match ws.function(&e.entry) {
                     Err(l) => Some(l.problem(e)),
-                    Ok(_) => e.site.as_ref().map(|site| format!("{site}: {NO_SITES}")),
+                    Ok(_) => e.site.as_ref().and_then(|site| site_problem(&ws, &files, site)),
                 },
                 candidates: Vec::new(),
                 key_site: None,
@@ -319,7 +422,7 @@ impl Language for Rust {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use flowmap_model::{Level, Tier};
 
     use super::*;
@@ -334,7 +437,7 @@ mod tests {
         Settings { tier: Tier::One, level: Level::Function, catalog, names: Names::default() }
     }
 
-    fn settings() -> Settings {
+    pub(crate) fn settings() -> Settings {
         settings_with("")
     }
 
@@ -354,7 +457,7 @@ mod tests {
     /// The model of `entry` (actor Host) in a crate `k` of `files`, with a project catalog `catalog`. The crate
     /// depends on the outside crates the tests call.
     fn model_of(sources: &[(&str, &str)], at: &str, catalog: &str) -> Model {
-        let manifest = "[package]\nname = \"k\"\n[dependencies]\nanyhow = \"1\"\nhooks = \"1\"\nitertools = \"1\"\nreqwest = \"1\"\nrusqlite = \"1\"\ntokio = \"1\"\nureq = \"1\"\n";
+        let manifest = "[package]\nname = \"k\"\n[dependencies]\nactix-web = \"4\"\nanyhow = \"1\"\naxum = \"0.8\"\nhooks = \"1\"\nitertools = \"1\"\nreqwest = \"1\"\nrusqlite = \"1\"\ntokio = \"1\"\nureq = \"1\"\n";
         let mut all = vec![("Cargo.toml", manifest)];
         all.extend_from_slice(sources);
         let mut e = entry(at);
@@ -1218,7 +1321,7 @@ mod tests {
         let health = health.unwrap();
         assert!(health[0].problem.is_none());
         assert!(health[1].problem.is_some());
-        assert!(health[2].problem.as_deref().is_some_and(|p| p.contains("site")), "{:?}", health[2]);
+        assert!(health[2].problem.as_deref().is_some_and(|p| p.starts_with("src/main.rs:3")), "{:?}", health[2]);
     }
 
     #[test]
@@ -1253,7 +1356,7 @@ mod tests {
         let fs = files(&[("Cargo.toml", "[package]\nname = \"k\"\n"), ("src/main.rs", src)]);
         let m = Rust.analyze_files(Path::new("."), &fs, &entry("src/main.rs#main"), &settings()).unwrap();
         assert_eq!(m.code_of("src/main.rs#main").as_deref(), Some("src/main.rs:2"));
-        let s = suggestions(&read(&fs));
+        let s = suggestions(&read(&fs), &fs);
         assert_eq!(s.iter().map(|s| s.entry.entry.as_str()).collect::<Vec<_>>(), ["src/main.rs#main"]);
     }
 
@@ -1285,7 +1388,7 @@ mod tests {
             ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
             ("b/src/bin/tool.rs", "fn main() {}"),
         ]);
-        let s = suggestions(&read(&fs));
+        let s = suggestions(&read(&fs), &fs);
         let got: Vec<(&str, &str)> = s.iter().map(|s| (s.id.as_str(), s.entry.entry.as_str())).collect();
         assert_eq!(got, [("a-tool", "a/src/t.rs#main"), ("b-tool", "b/src/bin/tool.rs#main")]);
     }
@@ -1301,7 +1404,7 @@ mod tests {
             ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
             ("b/src/bin/twin.rs", "fn main() {}"),
         ]);
-        let ids: Vec<String> = suggestions(&read(&fs)).into_iter().map(|s| s.id).collect();
+        let ids: Vec<String> = suggestions(&read(&fs), &fs).into_iter().map(|s| s.id).collect();
         assert_eq!(ids, ["tool", "twin"]);
     }
 
@@ -1314,7 +1417,7 @@ mod tests {
             ("b/src/bin/foo-bar.rs", "fn main() {}"),
             ("b/src/bin/foo_bar.rs", "fn main() {}"),
         ]);
-        let ids: Vec<String> = suggestions(&read(&fs)).into_iter().map(|s| s.id).collect();
+        let ids: Vec<String> = suggestions(&read(&fs), &fs).into_iter().map(|s| s.id).collect();
         assert_eq!(ids, ["foo-bar", "foo-bar-2"]);
     }
 
@@ -2031,6 +2134,88 @@ mod tests {
         e.actor = "Host".into();
         let m = Rust.analyze_files(Path::new("."), &files(&all), &e, &settings()).unwrap();
         has(&m.trace_at(Level::Function).to_string(), &["actor Server : answers Client.send"]);
+    }
+
+    /// The model of `entry` at `site`, run by `actor`, in a crate `k` of `sources` (`model_of`'s manifest).
+    fn sited(sources: &[(&str, &str)], at: &str, site: &str, actor: &str) -> Result<Model, AnalyzeError> {
+        let manifest = "[package]\nname = \"k\"\n[dependencies]\naxum = \"0.8\"\ntokio = \"1\"\n";
+        let mut all = vec![("Cargo.toml", manifest)];
+        all.extend_from_slice(sources);
+        let mut e = entry(at);
+        e.actor = actor.into();
+        e.site = Some(site.into());
+        Rust.analyze_files(Path::new("."), &files(&all), &e, &settings())
+    }
+
+    // Rule 6.10 in Rust: a closure the setup makes on the site's line is the use case. The actor gives its
+    // parameters and gets what it hands back; the setup runs first, and its own effects are not the use case.
+    #[test]
+    fn a_closure_at_the_site_is_the_use_case() {
+        let src = "use axum::{routing::get, Router};\n\
+                   pub fn app(pool: u32) -> Router {\n\
+                   \x20   println!(\"ready\");\n\
+                   \x20   Router::new().route(\"/notes\", get(move |title: String| async move { save(title, pool) }))\n}\n\
+                   fn save(title: String, pool: u32) -> u32 { pool }\n";
+        let trace =
+            sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:4", "Client").unwrap().trace_at(Level::Function).to_string();
+        has(
+            &trace,
+            &[
+                "actor Client : handler src/lib.rs:4",
+                "exchange actor:Client -> src/lib.rs#app : {title} -> {pool}",
+                "exchange src/lib.rs#app -> src/lib.rs#save : {pool, title} -> {pool}",
+            ],
+        );
+        assert!(!trace.contains("Terminal") && !trace.contains(": entry "), "{trace}");
+    }
+
+    // A spawned async block is a site too: it is given nothing, and uses what the setup's names held.
+    #[test]
+    fn an_async_block_at_the_site_is_the_use_case() {
+        let src = "pub async fn run(jobs: Vec<u32>) {\n\
+                   \x20   tokio::spawn(async move { for job in jobs { work(job); } });\n}\n\
+                   fn work(job: u32) { println!(\"{job}\"); }\n";
+        let trace = sited(&[("src/lib.rs", src)], "src/lib.rs#run", "src/lib.rs:2", "Host").unwrap().trace_at(Level::Function).to_string();
+        has(
+            &trace,
+            &[
+                "actor Host : handler src/lib.rs:2",
+                "exchange actor:Host -> src/lib.rs#run : ∅ -> ∅",
+                "exchange src/lib.rs#run -> src/lib.rs#work :",
+                "actor Terminal : receives println!",
+            ],
+        );
+    }
+
+    // A site that names no closure or async block, or is no line, is an error, not an empty diagram.
+    #[test]
+    fn a_site_that_makes_nothing_is_not_found() {
+        let src = "pub fn run(x: u32) -> u32 {\n\
+                   \x20   x\n}\n";
+        for site in ["src/lib.rs:2", "src/lib.rs:/notes", "src/other.rs:2"] {
+            let got = sited(&[("src/lib.rs", src)], "src/lib.rs#run", site, "Host");
+            assert!(matches!(&got, Err(AnalyzeError::SiteNotFound(s)) if s.starts_with(site)), "{site}: {got:?}");
+        }
+    }
+
+    // Upkeep finds a line site by a lookup: a closure or async block made on that line of the site's file.
+    #[test]
+    fn upkeep_finds_a_line_site_by_what_is_made_there() {
+        let dir = std::env::temp_dir().join(format!("flowmap-rust-sites-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"k\"\n").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn run(v: Vec<u32>) {\n    v.iter().map(|x| x + 1);\n    let n = 2;\n}\n").unwrap();
+        let at = |site: &str| {
+            let mut e = entry("src/lib.rs#run");
+            e.site = Some(site.into());
+            (site.to_owned(), e)
+        };
+        let health = Rust.check(&dir, &[at("src/lib.rs:2"), at("src/lib.rs:3"), at("src/lib.rs:x")], &Catalog::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let health = health.unwrap();
+        assert!(health[0].problem.is_none(), "{:?}", health[0]);
+        assert!(health[1].problem.as_deref().is_some_and(|p| p.starts_with("src/lib.rs:3")), "{:?}", health[1]);
+        assert!(health[2].problem.is_some(), "{:?}", health[2]);
     }
 
     // A `macro_rules!` is seen only from where it is written: a call before it is still the standard macro's.

@@ -16,6 +16,7 @@ use flowmap_model::unknown::{UnknownCall, one_line, widen};
 use proc_macro2::Span;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 use syn::{BinOp, Block, Expr, FnArg, ImplItem, Item, Member, Pat, Signature, Stmt, Token, TraitItem, UnOp};
 
 use crate::facts::{self, FnFact, TypeKind, line_of, name_of};
@@ -261,6 +262,7 @@ enum Leave {
 
 /// A loop or labelled block that `break` may hand a value to, and what the names held at each `break` or
 /// `continue` that leaves or restarts it.
+#[derive(Clone)]
 struct Target {
     label: Option<String>,
     kind: Kind,
@@ -278,6 +280,7 @@ struct Arm {
 }
 
 /// One function running: its box, where its names are read from, and what its locals hold.
+#[derive(Clone)]
 struct Frame {
     id: String,
     file: String,
@@ -337,6 +340,63 @@ pub(crate) struct Changes {
     pub(crate) delivered: BTreeSet<D>,
 }
 
+/// A site's handler (Rule 6.10): the closure or async block the setup made on the site's line, in the file it
+/// is written in, and the frame it was made in, which holds what the setup's names held there.
+pub(crate) struct Handler {
+    file: Rc<syn::File>,
+    start: usize,
+    frame: Frame,
+}
+
+/// What a handler's use case did: what the actor gave it, what it handed back, and what it changed in place.
+pub(crate) struct Handled {
+    pub(crate) given: BTreeSet<D>,
+    pub(crate) got: Value,
+    pub(crate) changes: Changes,
+}
+
+/// A function made in the code: a closure, or an async block.
+enum Made<'f> {
+    Closure(&'f syn::ExprClosure),
+    Async(&'f syn::ExprAsync),
+}
+
+impl Made<'_> {
+    fn start(&self) -> Span {
+        match self {
+            Self::Closure(c) => c.span(),
+            Self::Async(a) => a.span(),
+        }
+    }
+}
+
+/// Each closure and async block in a file, outermost first.
+#[derive(Default)]
+struct MadeIn<'f>(Vec<Made<'f>>);
+
+impl<'f> Visit<'f> for MadeIn<'f> {
+    fn visit_expr_closure(&mut self, i: &'f syn::ExprClosure) {
+        self.0.push(Made::Closure(i));
+        visit::visit_expr_closure(self, i);
+    }
+
+    fn visit_expr_async(&mut self, i: &'f syn::ExprAsync) {
+        self.0.push(Made::Async(i));
+        visit::visit_expr_async(self, i);
+    }
+}
+
+fn made_in(file: &syn::File) -> Vec<Made<'_>> {
+    let mut found = MadeIn::default();
+    found.visit_file(file);
+    found.0
+}
+
+/// Whether `file` makes a closure or an async block on `line`: a line site names one (Rule 6.17).
+pub(crate) fn made_on(file: &syn::File, line: u32) -> bool {
+    made_in(file).iter().any(|m| line_of(m.start()) == line)
+}
+
 /// One use case's walk: what it found so far.
 pub(crate) struct Walk<'w> {
     index: &'w Index<'w>,
@@ -353,6 +413,12 @@ pub(crate) struct Walk<'w> {
     /// The boxes running, outermost first.
     stack: Vec<String>,
     walks: usize,
+    /// The use case its data and exchanges are in: a site's setup is case 0, its handler case 1 (Rule 6.10).
+    case: usize,
+    /// The line a site names (file, line), until the setup makes a closure or async block there.
+    site: Option<(String, u32)>,
+    /// What the setup made at the site, kept to run as the use case once the setup is done.
+    pub(crate) handler: Option<Handler>,
     pub(crate) parts: Parts,
 }
 
@@ -368,6 +434,9 @@ impl<'w> Walk<'w> {
             stores: BTreeMap::new(),
             stack: Vec::new(),
             walks: 0,
+            case: 0,
+            site: None,
+            handler: None,
             parts: Parts::default(),
         }
     }
@@ -458,8 +527,74 @@ impl<'w> Walk<'w> {
 
     /// A new datum: an entry's parameter, which the actor gives.
     pub(crate) fn given(&mut self, datum: Datum) -> D {
-        self.parts.data.push(datum);
+        self.parts.data.push(Datum { case: self.case, ..datum });
         self.parts.data.len() - 1
+    }
+
+    /// The setup runs to find the closure or async block made on `line` of `file`, which it then keeps
+    /// rather than runs (Rule 6.10).
+    pub(crate) fn wanting(&mut self, file: &str, line: u32) {
+        self.site = Some((file.to_owned(), line));
+    }
+
+    /// Whether what the frame makes at `span` is the site's handler: the first closure or async block made on
+    /// its line. It is kept with the frame, to run once the setup is done.
+    fn claims(&mut self, frame: &Frame, span: Span) -> bool {
+        if !self.site.as_ref().is_some_and(|(file, line)| *file == frame.file && *line == line_of(span)) {
+            return false;
+        }
+        let Some(file) = self.parsed.get(&frame.file).cloned().flatten() else { return false };
+        self.site = None;
+        self.handler = Some(Handler { file, start: span.byte_range().start, frame: frame.clone() });
+        true
+    }
+
+    /// Runs `handler` as the use case (Rule 6.10): in the box it was made in, with the names the setup left there,
+    /// and each name its parameters bind a datum the actor gives, at `at`. `None` when it is no longer found.
+    pub(crate) fn handle(&mut self, handler: Handler, at: &str) -> Option<Handled> {
+        let Handler { file, start, mut frame } = handler;
+        let made = made_in(&file).into_iter().find(|m| m.start().byte_range().start == start)?;
+        self.case += 1;
+        // Only the names stay: the setup's paths, scopes and effects are its own.
+        frame.ended = false;
+        frame.returned = Value::default();
+        frame.targets.clear();
+        frame.scopes.clear();
+        frame.declared.clear();
+        frame.updated.clear();
+        frame.delivered.clear();
+        self.stack = vec![frame.id.clone()];
+        let mut given = BTreeSet::new();
+        let got = match made {
+            Made::Closure(c) => {
+                for input in &c.inputs {
+                    let mut types = BTreeMap::new();
+                    let untyped = Value { at: Some(frame.module.clone()), ..Value::default() };
+                    self.pattern_types(input, untyped, frame.owner.as_deref(), &mut types);
+                    let names = facts::pattern_bindings(input);
+                    let one = names.len() == 1;
+                    for name in names {
+                        let mut value = types.remove(&name).unwrap_or_default();
+                        let d = self.given(Datum {
+                            name: Some(name.clone()),
+                            site: Some(at.to_owned()),
+                            at: Some(at.to_owned()),
+                            optional: one && value.ty.as_deref().is_some_and(is_optional),
+                            locals: vec![(frame.id.clone(), name.clone())],
+                            ..Datum::default()
+                        });
+                        value.data.insert(d);
+                        frame.env.insert(name, value);
+                        frame.inset.insert(d);
+                        given.insert(d);
+                    }
+                }
+                self.isolated(&mut frame, |walk, frame| walk.expr(frame, &c.body))
+            }
+            Made::Async(a) => self.isolated(&mut frame, |walk, frame| walk.block(frame, &a.block)),
+        };
+        self.stack.clear();
+        Some(Handled { given, got, changes: Changes { updated: frame.updated, delivered: frame.delivered } })
     }
 
     fn frame(callee: &Callee<'w>, found: &Found<'_>) -> Frame {
@@ -582,7 +717,7 @@ impl<'w> Walk<'w> {
             answerer: answerer.to_owned(),
             given,
             got,
-            case: 0,
+            case: self.case,
             when: None,
             written: None,
             site: Some(site),
@@ -601,6 +736,7 @@ impl<'w> Walk<'w> {
     /// A datum the frame's box makes at `span` from `deps`.
     fn made(&mut self, frame: &Frame, deps: BTreeSet<D>, span: Span, hint: Option<String>) -> D {
         self.parts.data.push(Datum {
+            case: self.case,
             created_in: Some(frame.id.clone()),
             deps,
             at: Some(format!("{}:{}", frame.file, line_of(span))),
@@ -614,6 +750,7 @@ impl<'w> Walk<'w> {
     /// A datum that no box makes: what a call chosen at run time hands back (Rule 9.3).
     fn opaque(&mut self, frame: &Frame, span: Span, hint: Option<String>) -> D {
         self.parts.data.push(Datum {
+            case: self.case,
             at: Some(format!("{}:{}", frame.file, line_of(span))),
             site: Some(format!("{}:{}", frame.file, offset(span))),
             hint,
@@ -645,6 +782,7 @@ impl<'w> Walk<'w> {
         }
         let (at, site, store) = self.parts.data.get(parent).map(|p| (p.at.clone(), p.site.clone(), p.store.clone())).unwrap_or_default();
         self.parts.data.push(Datum {
+            case: self.case,
             part_of: Some((parent, element)),
             part_key: Some(key.to_owned()),
             optional,
@@ -1220,6 +1358,7 @@ impl<'w> Walk<'w> {
             Expr::Unsafe(u) => self.block(frame, &u.block),
             Expr::Const(c) => self.block(frame, &c.block),
             // An async block returns from itself, not from the function around it.
+            Expr::Async(a) if self.claims(frame, a.span()) => Value::default(),
             Expr::Async(a) => self.isolated(frame, |walk, frame| walk.block(frame, &a.block)),
             Expr::TryBlock(t) => self.block(frame, &t.block),
             Expr::If(i) => self.if_expr(frame, i).0,
@@ -2062,6 +2201,9 @@ impl<'w> Walk<'w> {
     /// Runs a closure where it is written, in the box that encloses it and in a scope of its own: its parameters
     /// are bound to `args`, and past them to `rest`. A `return` in it ends only the closure.
     fn closure(&mut self, frame: &mut Frame, c: &syn::ExprClosure, args: &[Value], rest: &Value) -> Value {
+        if self.claims(frame, c.span()) {
+            return Value::default();
+        }
         self.isolated(frame, |walk, frame| {
             walk.scoped(frame, |walk, frame| {
                 for (i, p) in c.inputs.iter().enumerate() {
@@ -2229,25 +2371,30 @@ fn use_names(tree: &syn::UseTree, last: Option<&syn::Ident>) -> Vec<String> {
 
 /// A function found again in the syntax tree: its signature, its body, and the generics of the impl or trait it
 /// is written in.
-struct Found<'f> {
+pub(crate) struct Found<'f> {
     sig: &'f Signature,
-    block: &'f Block,
+    pub(crate) block: &'f Block,
     outer: Option<&'f syn::Generics>,
+    pub(crate) attrs: &'f [syn::Attribute],
 }
 
 /// The function `fact` describes, in `items` at the inline modules `scope`.
-fn find<'f>(items: &'f [Item], scope: &[String], fact: &FnFact) -> Option<Found<'f>> {
+pub(crate) fn find<'f>(items: &'f [Item], scope: &[String], fact: &FnFact) -> Option<Found<'f>> {
     let here = |sig: &Signature| name_of(&sig.ident) == fact.name && line_of(sig.ident.span()) == fact.line;
     items.iter().find_map(|item| match (item, scope.split_first()) {
-        (Item::Fn(f), None) if here(&f.sig) => Some(Found { sig: &f.sig, block: &f.block, outer: None }),
+        (Item::Fn(f), None) if here(&f.sig) => Some(Found { sig: &f.sig, block: &f.block, outer: None, attrs: &f.attrs }),
         (Item::Impl(imp), None) if facts::impl_names(imp) == (fact.owner.clone().unwrap_or_default(), fact.trait_name.clone()) => {
             imp.items.iter().find_map(|m| match m {
-                ImplItem::Fn(m) if here(&m.sig) => Some(Found { sig: &m.sig, block: &m.block, outer: Some(&imp.generics) }),
+                ImplItem::Fn(m) if here(&m.sig) => {
+                    Some(Found { sig: &m.sig, block: &m.block, outer: Some(&imp.generics), attrs: &m.attrs })
+                }
                 _ => None,
             })
         }
         (Item::Trait(t), None) if fact.owner.as_deref() == Some(name_of(&t.ident).as_str()) => t.items.iter().find_map(|m| match m {
-            TraitItem::Fn(m) if here(&m.sig) => m.default.as_ref().map(|block| Found { sig: &m.sig, block, outer: Some(&t.generics) }),
+            TraitItem::Fn(m) if here(&m.sig) => {
+                m.default.as_ref().map(|block| Found { sig: &m.sig, block, outer: Some(&t.generics), attrs: &m.attrs })
+            }
             _ => None,
         }),
         (Item::Mod(m), Some((first, rest))) if name_of(&m.ident) == *first => {

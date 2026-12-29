@@ -33,8 +33,9 @@ crates/flowmap-lang-ts the TypeScript/JavaScript frontend: workspace.rs (oxc fac
 crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macros are never expanded): facts.rs (one file's
                       items), workspace.rs (crates from Cargo.toml, module trees), resolve.rs (paths to functions, methods
                       by written type, statics, outside paths through `use`), walk.rs (Rules 1–6: statics are stores,
-                      catalog actors), catalog.toml (keys: crate, then the path dotted, `fs.File.write_all`, `println!`);
-                      not yet in `Languages::default`
+                      catalog actors; a line site's closure or async block runs after its setup), suggest.rs (axum routes,
+                      actix route attributes, `tokio::spawn`; a named handler is its own entry), catalog.toml (keys: crate,
+                      then the path dotted, `fs.File.write_all`, `println!`); not yet in `Languages::default`
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
