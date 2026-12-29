@@ -2229,6 +2229,21 @@ pub(crate) mod tests {
         assert!(!trace.contains("unbalanced") && !trace.contains("FileSystem"), "{trace}");
     }
 
+    // A store another box of the setup read stays when the handler uses it, as lineage, as in TypeScript.
+    #[test]
+    fn a_store_the_entry_reads_for_its_handler_is_lineage() {
+        let src = "use axum::{routing::get, Router};\n\
+                   static PORT: u32 = 80;\n\
+                   pub fn app() -> Router { let port = PORT; routes(port) }\n\
+                   fn routes(port: u32) -> Router {\n\
+                   \x20   Router::new().route(\"/n\", get(move |id: u32| async move { id + port }))\n}\n";
+        let trace =
+            sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:5", "Client").unwrap().trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange src/lib.rs#app -> store:src/lib.rs#PORT : ∅ -> {PORT}"), "{trace}");
+        assert!(trace.contains("annotate src/lib.rs#routes : creates {_} from {PORT, id}"), "{trace}");
+        assert!(!trace.contains("gap"), "{trace}");
+    }
+
     // A closure bound to a local, or handed to a workspace function, is claimed where it is made; one claimed
     // and then handed to an outside call is not run during the setup.
     #[test]
