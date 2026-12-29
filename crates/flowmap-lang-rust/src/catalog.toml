@@ -1,0 +1,275 @@
+# Flowmap's built-in catalog for Rust (spec: Rule 5 and Rule 6). A project extends it with
+# .flowmap/catalog.toml in the same format; entries are data, never code.
+#
+# `module` is the crate a path starts at (`std`, `tokio`, `reqwest`), and `function` the rest of
+# the path, dotted: `fs.read_to_string` is `std::fs::read_to_string`. A method is named by its
+# receiver's written type, `fs.File.write_all`, and a macro by its name with `!`. Paths are read
+# through `use` declarations; macros are never expanded.
+
+# The file system answers what is read from it (Rule 6.7).
+[[exchange]]
+module = "std"
+function = "fs.read_to_string"
+actor = "FileSystem"
+
+[[exchange]]
+module = "std"
+function = "fs.read"
+actor = "FileSystem"
+
+[[exchange]]
+module = "std"
+function = "fs.read_dir"
+actor = "FileSystem"
+
+[[exchange]]
+module = "std"
+function = "fs.metadata"
+actor = "FileSystem"
+
+# Opening a file hands the file system its path and gets the file back.
+[[exchange]]
+module = "std"
+function = "fs.File.open"
+actor = "FileSystem"
+
+[[exchange]]
+module = "std"
+function = "fs.File.create"
+actor = "FileSystem"
+
+[[exchange]]
+module = "tokio"
+function = "fs.read_to_string"
+actor = "FileSystem"
+
+[[exchange]]
+module = "tokio"
+function = "fs.read"
+actor = "FileSystem"
+
+[[exchange]]
+module = "tokio"
+function = "fs.File.open"
+actor = "FileSystem"
+
+[[exchange]]
+module = "tokio"
+function = "fs.File.create"
+actor = "FileSystem"
+
+# The file system takes what is written to it (Rule 6.8).
+[[sink]]
+module = "std"
+function = "fs.write"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "std"
+function = "fs.create_dir_all"
+payload = 0
+actor = "FileSystem"
+
+[[sink]]
+module = "std"
+function = "fs.remove_file"
+payload = 0
+actor = "FileSystem"
+
+[[sink]]
+module = "std"
+function = "fs.File.write_all"
+payload = 0
+actor = "FileSystem"
+
+[[sink]]
+module = "std"
+function = "fs.File.write_fmt"
+payload = 0
+actor = "FileSystem"
+
+[[sink]]
+module = "tokio"
+function = "fs.write"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "tokio"
+function = "fs.File.write_all"
+payload = 0
+actor = "FileSystem"
+
+# The terminal takes what is printed: the printing macros, and `write!` to stdout or stderr,
+# which is a `write_fmt` call on its destination.
+[[sink]]
+module = "std"
+function = "println!"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "std"
+function = "print!"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "std"
+function = "eprintln!"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "std"
+function = "eprint!"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "std"
+function = "io.Stdout.write_fmt"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "std"
+function = "io.Stdout.write_all"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "std"
+function = "io.Stderr.write_fmt"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "std"
+function = "io.Stderr.write_all"
+payload = 0
+actor = "Terminal"
+
+# The person running the program gives its arguments and what they type; the host gives its
+# environment.
+[[exchange]]
+module = "std"
+function = "env.args"
+actor = "User"
+
+[[exchange]]
+module = "std"
+function = "env.args_os"
+actor = "User"
+
+[[exchange]]
+module = "std"
+function = "io.Stdin.read_line"
+actor = "User"
+
+[[exchange]]
+module = "std"
+function = "env.var"
+actor = "Host"
+
+[[exchange]]
+module = "std"
+function = "env.var_os"
+actor = "Host"
+
+# HTTP requests are answered by the server. A request builder is read as the client it came
+# from: its setters hand the client back, and `send` asks the server.
+[[exchange]]
+module = "reqwest"
+function = "get"
+actor = "Server"
+
+[[exchange]]
+module = "reqwest"
+function = "blocking.get"
+actor = "Server"
+
+[[exchange]]
+module = "reqwest"
+function = "Client.send"
+actor = "Server"
+
+[[exchange]]
+module = "reqwest"
+function = "Client.execute"
+actor = "Server"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.get"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.post"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.put"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.patch"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.delete"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.header"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.json"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.query"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.body"
+
+[[fluent]]
+module = "reqwest"
+function = "Client.bearer_auth"
+
+# SQLite through rusqlite: the database answers queries and statements.
+[[exchange]]
+module = "rusqlite"
+function = "Connection.execute"
+actor = "Database"
+
+[[exchange]]
+module = "rusqlite"
+function = "Connection.query_row"
+actor = "Database"
+
+# A channel's sender hands a job to the queue; its receiver gets one from it.
+[[sink]]
+module = "tokio"
+function = "sync.mpsc.Sender.send"
+payload = 0
+actor = "Queue"
+
+[[sink]]
+module = "std"
+function = "sync.mpsc.Sender.send"
+payload = 0
+actor = "Queue"
+
+[[exchange]]
+module = "tokio"
+function = "sync.mpsc.Receiver.recv"
+actor = "Queue"
+
+[[exchange]]
+module = "std"
+function = "sync.mpsc.Receiver.recv"
+actor = "Queue"

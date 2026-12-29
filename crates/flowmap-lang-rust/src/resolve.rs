@@ -86,6 +86,9 @@ enum Named<'w> {
     Module(ModKey),
 }
 
+/// The crates every Rust program has, which no manifest names.
+pub(crate) const STANDARD: [&str; 3] = ["std", "core", "alloc"];
+
 /// `use` chains longer than this are given up on: a glob importing itself would not end.
 const MAX_STEPS: usize = 16;
 
@@ -327,6 +330,31 @@ impl<'w> Index<'w> {
                 },
             );
         nearest(found, near)
+    }
+
+    /// The whole path of the outside item `segments` names in module `at`, read through the module's `use`
+    /// declarations: `fs::read` after `use std::fs;` is `std::fs::read`. It starts at the standard library or a
+    /// crate the package depends on; none when it names something of the workspace, a crate the workspace
+    /// builds, or anything else (a primitive's method, a name a `use` in a body brings in).
+    pub(crate) fn outside(&self, at: &ModKey, segments: &[String]) -> Option<Vec<String>> {
+        self.outside_from(at, segments, 0)
+    }
+
+    fn outside_from(&self, at: &ModKey, segments: &[String], steps: usize) -> Option<Vec<String>> {
+        let (first, rest) = segments.split_first()?;
+        let relative = matches!(first.as_str(), "crate" | "self" | "super" | "Self");
+        if steps > MAX_STEPS || relative || self.path(at, None, segments, 0).is_some() || self.extern_root(at.krate, first).is_some() {
+            return None;
+        }
+        let used = self.places.get(at).and_then(|place| {
+            let facts = self.ws.facts.get(&place.file)?;
+            facts.uses.iter().find(|u| u.scope == place.scope && u.alias == *first)
+        });
+        let Some(u) = used else {
+            let depends = self.ws.crates.get(at.krate).is_some_and(|c| c.deps.contains_key(first.as_str()));
+            return (STANDARD.contains(&first.as_str()) || depends).then(|| segments.to_vec());
+        };
+        self.outside_from(at, &u.path.iter().chain(rest).cloned().collect::<Vec<_>>(), steps + 1)
     }
 
     /// Whether some type or trait of the workspace has a method `name`: a call by that name on a value of

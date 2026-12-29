@@ -4,7 +4,9 @@
 //!
 //! It reads the code ([`facts`], [`workspace`]), looks names up ([`resolve`]) and walks a use case from its entry
 //! ([`walk`]): calls into the workspace are exchanges, data keep one name, projections are parts, statics are
-//! stores, and what a box changes in place is got back by its callers (Rules 1 to 5). Actors come next.
+//! stores, and what a box changes in place is got back by its callers (Rules 1 to 5). Calls that leave the
+//! workspace are read by their whole path through `use`, and the catalog (`catalog.toml`, the project's added)
+//! says which an actor answers or takes data from (Rule 6); the rest into other crates are listed for teaching.
 
 mod facts;
 mod resolve;
@@ -113,7 +115,7 @@ impl Workspace {
 
 /// The model of `entry`: the actor hands the entry function its parameters (a method's receiver is not
 /// something the actor gives), and the walk through its body finds the rest (Rules 1 to 5).
-fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
+fn model(ws: &Workspace, files: &Files, entry: &Entry, catalog: &Catalog, names: &Names) -> Result<Model, AnalyzeError> {
     if let Some(site) = &entry.site {
         return Err(AnalyzeError::SiteNotFound(format!("{site}: {NO_SITES}")));
     }
@@ -126,7 +128,7 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<
     let module = index.module_of(file, &f.scope).unwrap_or(ModKey { krate: usize::MAX, root: 0, path: Vec::new() });
     let callee = Callee { id: entry.entry.clone(), file, fact: f, module };
     let texts = files.as_slice().iter().map(|(rel, text)| (rel.as_str(), text.as_str())).collect();
-    let mut walk = Walk::new(&index, texts);
+    let mut walk = Walk::new(&index, texts, catalog);
     walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
     let mut types = walk.param_types(&callee);
     let mut env = BTreeMap::new();
@@ -154,11 +156,13 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, names: &Names) -> Result<
     if f.params.iter().any(|p| p.name == "self") {
         env.insert("self".to_owned(), Value::of_type(f.owner.clone(), &callee.module));
     }
-    let (got, updated) = walk.enter(&callee, env);
+    let (got, changes) = walk.enter(&callee, env);
     let mut parts = walk.parts;
-    // What the entry changed of what it was given is got back by the actor (Rule 5.4).
+    // What the entry changed of what it was given is got back by the actor (Rule 5.4), with what was delivered
+    // to it (Rule 6.3).
     let mut back = got.data;
-    for (d, from) in updated {
+    back.extend(changes.delivered);
+    for (d, from) in changes.updated {
         if given.contains(&d) {
             back.insert(d);
         }
@@ -255,7 +259,7 @@ impl Language for Rust {
     }
 
     fn builtin_catalog(&self) -> &'static str {
-        ""
+        include_str!("catalog.toml")
     }
 
     fn analyze(
@@ -269,14 +273,14 @@ impl Language for Rust {
     }
 
     fn analyze_files(&self, _root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<Model, AnalyzeError> {
-        model(&read(files), files, entry, &settings.names)
+        model(&read(files), files, entry, &settings.catalog, &settings.names)
     }
 
     fn analyze_each(
         &self,
         src: &Path,
         cases: &[(Entry, Names)],
-        _catalog: &Catalog,
+        catalog: &Catalog,
         stop: &AtomicBool,
         done: &Done<'_>,
     ) -> Result<(), AnalyzeError> {
@@ -286,7 +290,7 @@ impl Language for Rust {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            done(i, model(&ws, &files, entry, names));
+            done(i, model(&ws, &files, entry, catalog, names));
         }
         Ok(())
     }
@@ -324,8 +328,14 @@ mod tests {
         Files::new(list.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect())
     }
 
+    /// Tier 1 with the built-in catalog and `more`, a project's.
+    fn settings_with(more: &str) -> Settings {
+        let catalog = Catalog::parse(Rust.builtin_catalog()).unwrap().with(Catalog::parse(more).unwrap());
+        Settings { tier: Tier::One, level: Level::Function, catalog, names: Names::default() }
+    }
+
     fn settings() -> Settings {
-        Settings { tier: Tier::One, level: Level::Function, catalog: Catalog::default(), names: Names::default() }
+        settings_with("")
     }
 
     fn entry(e: &str) -> Entry {
@@ -341,14 +351,21 @@ mod tests {
         ),
     ];
 
-    /// The function-level trace of `entry` (actor Host) in a crate `k` of `files`.
-    fn trace_of(sources: &[(&str, &str)], at: &str) -> String {
-        let mut all = vec![("Cargo.toml", "[package]\nname = \"k\"\n")];
+    /// The model of `entry` (actor Host) in a crate `k` of `files`, with a project catalog `catalog`. The crate
+    /// depends on the outside crates the tests call.
+    fn model_of(sources: &[(&str, &str)], at: &str, catalog: &str) -> Model {
+        let manifest =
+            "[package]\nname = \"k\"\n[dependencies]\nhooks = \"1\"\nitertools = \"1\"\nreqwest = \"1\"\ntokio = \"1\"\nureq = \"1\"\n";
+        let mut all = vec![("Cargo.toml", manifest)];
         all.extend_from_slice(sources);
         let mut e = entry(at);
         e.actor = "Host".into();
-        let m = Rust.analyze_files(Path::new("."), &files(&all), &e, &settings()).unwrap();
-        m.trace_at(Level::Function).to_string()
+        Rust.analyze_files(Path::new("."), &files(&all), &e, &settings_with(catalog)).unwrap()
+    }
+
+    /// The function-level trace of `entry` (actor Host) in a crate `k` of `files`.
+    fn trace_of(sources: &[(&str, &str)], at: &str) -> String {
+        model_of(sources, at, "").trace_at(Level::Function).to_string()
     }
 
     // Rule 1, fixture exchanges/basic in Rust: a call into the workspace is an exchange; an unbound returned
@@ -1711,6 +1728,157 @@ mod tests {
             let trace = trace_one(src, at);
             assert!(!trace.contains(&format!("updates {{{datum}}}")), "{trace}");
         }
+    }
+
+    // Rule 6.7: a call the catalog says an actor answers is an exchange with it, named by its path through `use`.
+    #[test]
+    fn the_file_system_answers_a_read_named_through_use() {
+        let src = "use std::fs;\n\
+                   pub fn load(path: String) -> String { let text = fs::read_to_string(path).unwrap(); text }\n";
+        has(
+            &trace_one(src, "load"),
+            &["actor FileSystem : answers fs.read_to_string", "exchange src/lib.rs#load -> actor:FileSystem : {path} -> {text}"],
+        );
+    }
+
+    // Rule 6.8: a sink with its own actor receives its payload. A printing macro delivers what it formats.
+    #[test]
+    fn the_terminal_receives_what_a_macro_prints() {
+        let src = "pub fn greet(name: String) { println!(\"hello {name}\"); }\n";
+        let trace = trace_one(src, "greet");
+        has(
+            &trace,
+            &[
+                "actor Terminal : receives println!",
+                "exchange src/lib.rs#greet -> actor:Terminal : {println!()} -> ∅",
+                "annotate src/lib.rs#greet : creates {println!()} from {name}",
+                "annotate src/lib.rs#greet : delivers {println!()}",
+            ],
+        );
+    }
+
+    // `write!` is a `write_fmt` call on its destination: to stdout, it is the terminal's.
+    #[test]
+    fn writing_to_stdout_is_the_terminals() {
+        let src = "use std::io::Write;\n\
+                   pub fn show(n: u32) { let mut out = std::io::stdout(); writeln!(out, \"{n}\").unwrap(); }\n";
+        has(
+            &trace_one(src, "show"),
+            &["actor Terminal : receives io.Stdout.write_fmt", "annotate src/lib.rs#show : creates {writeln!()} from {n}"],
+        );
+    }
+
+    // A method is named by its receiver's written type, and `Type::f` hands back a value of that type.
+    #[test]
+    fn a_files_methods_are_named_by_its_type() {
+        let src = "use std::fs::File;\n\
+                   use std::io::Write;\n\
+                   pub fn save(path: String, body: Vec<u8>) -> std::io::Result<()> {\n\
+                   \x20   let mut f = File::create(path)?;\n\
+                   \x20   f.write_all(&body)?;\n\
+                   \x20   Ok(())\n\
+                   }\n";
+        has(
+            &trace_one(src, "save"),
+            &[
+                "actor FileSystem : answers fs.File.create",
+                "actor FileSystem : receives fs.File.write_all",
+                "exchange src/lib.rs#save -> actor:FileSystem : {path} -> {f}",
+                "exchange src/lib.rs#save -> actor:FileSystem : {body} -> ∅",
+            ],
+        );
+    }
+
+    // Rule 1.6: a call into an outside crate that no entry covers is listed, keys narrowest first; the standard
+    // library's are not, nor are dismissed ones. A project's entry covers it.
+    #[test]
+    fn an_outside_call_no_entry_covers_is_listed() {
+        let src = "pub fn fetch(url: String, names: &[String]) -> String {\n\
+                   \x20   let body = ureq::get(&url).call();\n\
+                   \x20   let n = String::from(\"x\");\n\
+                   \x20   let k = names.len() + n.trim().len() + nothing::here(1);\n\
+                   \x20   let o = ureq::Agent::new().map_err(drop);\n\
+                   \x20   body\n\
+                   }\n\
+                   pub fn quiet(x: u32) -> u32 { let y = itertools::max(x); y }\n";
+        let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#fetch", "");
+        let keys: Vec<(&str, &str)> =
+            m.unknown_calls().iter().flat_map(|u| &u.keys).map(|k| (k.module.as_str(), k.function.as_str())).collect();
+        // Only paths into crates the package depends on are outside calls; a `Result` method on what `Type::f`
+        // hands back is no method of `Type`.
+        assert_eq!(keys, [("ureq", "get"), ("ureq", "Agent.new"), ("ureq", "Agent.*")], "{:?}", m.unknown_calls());
+        let ignored = model_of(&[("src/lib.rs", src)], "src/lib.rs#quiet", "[[ignore]]\nmodule = \"itertools\"\nfunction = \"*\"\n");
+        assert!(ignored.unknown_calls().is_empty(), "{:?}", ignored.unknown_calls());
+        assert!(ignored.catalog_hits().iter().any(|h| h.kind == "ignore"), "{:?}", ignored.catalog_hits());
+        let taught = model_of(
+            &[("src/lib.rs", src)],
+            "src/lib.rs#fetch",
+            "[[exchange]]\nmodule = \"ureq\"\nfunction = \"get\"\nactor = \"Server\"\n",
+        );
+        assert!(!taught.unknown_calls().iter().any(|u| u.callee == "ureq::get"), "{:?}", taught.unknown_calls());
+        assert!(taught.catalog_hits().iter().any(|h| h.kind == "exchange" && h.function == "get"), "{:?}", taught.catalog_hits());
+        has(&taught.trace_at(Level::Function).to_string(), &["actor Server : answers get"]);
+    }
+
+    // A request builder is read as its client: its setters hand it back with what they are given, and `send`
+    // asks the server.
+    #[test]
+    fn a_request_built_on_a_client_asks_the_server() {
+        let src = "pub async fn fetch(client: reqwest::Client, url: String, token: String) -> reqwest::Response {\n\
+                   \x20   let res = client.get(url).bearer_auth(token).send().await.unwrap();\n\
+                   \x20   res\n\
+                   }\n";
+        has(
+            &trace_one(src, "fetch"),
+            &["actor Server : answers Client.send", "exchange src/lib.rs#fetch -> actor:Server : {client, token, url} -> {res}"],
+        );
+    }
+
+    // A channel's sender, typed through `use`, hands its job to the queue.
+    #[test]
+    fn a_channels_sender_hands_the_queue_its_job() {
+        let src = "use tokio::sync::mpsc;\n\
+                   pub async fn enqueue(tx: mpsc::Sender<u32>, job: u32) { tx.send(job).await.unwrap(); }\n";
+        has(
+            &trace_one(src, "enqueue"),
+            &["actor Queue : receives sync.mpsc.Sender.send", "exchange src/lib.rs#enqueue -> actor:Queue : {job} -> ∅"],
+        );
+    }
+
+    // The User answers a read from stdin, and the line it fills is written from the answer; the program's
+    // arguments are the User's too.
+    #[test]
+    fn the_user_gives_a_line_and_the_arguments() {
+        let src = "pub fn ask() -> String { let mut line = String::new(); std::io::stdin().read_line(&mut line).unwrap(); line }\n\
+                   pub fn args() -> Vec<String> { let all: Vec<String> = std::env::args().collect(); all }\n";
+        has(
+            &trace_one(src, "ask"),
+            &["actor User : answers io.Stdin.read_line", "annotate src/lib.rs#ask : creates {line} from {read_line()}"],
+        );
+        has(&trace_one(src, "args"), &["actor User : answers env.args", "exchange src/lib.rs#args -> actor:User : ∅ -> {args()}"]);
+    }
+
+    // `write!` into a value no entry covers writes what it formats into that value (Rule 5.2).
+    #[test]
+    fn writing_into_a_string_changes_it() {
+        let src = "use std::fmt::Write;\n\
+                   pub fn label(n: u32, mut out: String) -> String { write!(out, \"{n}\").unwrap(); out }\n";
+        has(&trace_one(src, "label"), &["annotate src/lib.rs#label : updates {out} from {n}"]);
+    }
+
+    // A sink with no actor of its own delivers to the use case's actor, through every caller (Rule 6.3).
+    #[test]
+    fn a_sink_without_an_actor_delivers_to_the_use_cases() {
+        let src = "pub fn run(x: u32) { emit(x); }\nfn emit(v: u32) { hooks::send(v); }\n";
+        let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#run", "[[sink]]\nmodule = \"hooks\"\nfunction = \"send\"\npayload = 0\n");
+        has(
+            &m.trace_at(Level::Function).to_string(),
+            &[
+                "exchange actor:Host -> src/lib.rs#run : {x} -> {x}",
+                "exchange src/lib.rs#run -> src/lib.rs#emit : {x} -> {x}",
+                "annotate src/lib.rs#emit : delivers {x}",
+            ],
+        );
     }
 
     // A parameter written `&mut` handed to a call that leaves the workspace is changed by it.
