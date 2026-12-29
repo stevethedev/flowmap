@@ -2004,6 +2004,50 @@ mod tests {
         assert!(!trace.contains("Terminal"), "{trace}");
     }
 
+    // A dependency renamed in the manifest is its package's crate to the catalog.
+    #[test]
+    fn a_renamed_dependency_is_its_packages_crate() {
+        let all = [
+            ("Cargo.toml", "[package]\nname = \"k\"\n[dependencies]\nhttp = { package = \"reqwest\", version = \"1\" }\n"),
+            ("src/lib.rs", "pub async fn fetch(url: String) -> String { let res = http::get(url).await.unwrap(); res }\n"),
+        ];
+        let mut e = entry("src/lib.rs#fetch");
+        e.actor = "Host".into();
+        let m = Rust.analyze_files(Path::new("."), &files(&all), &e, &settings()).unwrap();
+        has(&m.trace_at(Level::Function).to_string(), &["actor Server : answers get"]);
+    }
+
+    // A `macro_rules!` is seen only from where it is written: a call before it is still the standard macro's.
+    #[test]
+    fn a_body_macro_is_seen_from_where_it_is_written() {
+        let src = "pub fn run(v: u32) -> u32 { println!(\"x\"); macro_rules! println { ($e:expr) => { $e }; } let w = println!(v); w }\n";
+        has(&trace_one(src, "run"), &["actor Terminal : receives println!"]);
+    }
+
+    // A static's method no entry covers is listed, and still writes the static.
+    #[test]
+    fn a_statics_outside_method_is_listed() {
+        let src = "static SLOT: hooks::Slot = hooks::Slot::new();\npub fn put(x: u32) { SLOT.set(x); }\n";
+        let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#put", "");
+        assert!(m.unknown_calls().iter().any(|u| u.keys.iter().any(|k| k.function == "Slot.set")), "{:?}", m.unknown_calls());
+        has(&m.trace_at(Level::Function).to_string(), &["store:src/lib.rs#SLOT : updates"]);
+    }
+
+    // A closure that maps an actor's answer to nothing hands back nothing: the answer is no output.
+    #[test]
+    fn a_mapper_that_makes_nothing_hands_back_nothing() {
+        let src = "pub fn touch(conn: rusqlite::Connection) -> u32 { let n = conn.query_row(\"q\", [], |_| Ok(())); n }\n";
+        has(&trace_one(src, "touch"), &["exchange actor:Host -> src/lib.rs#touch : {conn} -> ∅"]);
+    }
+
+    // A macro whose body reads as no expressions is still the one its path names, listed when no entry covers it.
+    #[test]
+    fn a_macro_of_odd_tokens_is_still_listed() {
+        let src = "pub fn run(channel: u32, job: u32) { hooks::emit!(channel => job); }\n";
+        let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#run", "");
+        assert!(m.unknown_calls().iter().any(|u| u.keys.iter().any(|k| k.function == "emit!")), "{:?}", m.unknown_calls());
+    }
+
     // An unknown method call's callee is what is called, without its arguments.
     #[test]
     fn an_unknown_methods_callee_is_written_without_its_arguments() {

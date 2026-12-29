@@ -410,9 +410,12 @@ impl<'w> Index<'w> {
         if let Some(u) = alias {
             return self.outside_from(at, &u.path.iter().chain(rest).cloned().collect::<Vec<_>>(), steps + 1, globs);
         }
-        let depends = self.ws.crates.get(at.krate).is_some_and(|c| c.deps.contains_key(first.as_str()));
-        if STANDARD.contains(&first.as_str()) || depends {
+        if STANDARD.contains(&first.as_str()) {
             return Some(segments.to_vec());
+        }
+        // A dependency is its package's crate, whatever the manifest renames it to (`http = { package = "reqwest" }`).
+        if let Some(package) = self.ws.crates.get(at.krate).and_then(|c| c.deps.get(first.as_str())) {
+            return Some(std::iter::once(package.replace('-', "_")).chain(rest.iter().cloned()).collect());
         }
         // A name only one outside glob can bring in is that glob's: with two, which one is not known.
         if !globs || PRELUDE.contains(&first.as_str()) || PRIMITIVES.contains(&first.as_str()) {

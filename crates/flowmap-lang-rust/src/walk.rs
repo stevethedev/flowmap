@@ -314,6 +314,12 @@ impl Written {
     fn new(callee: Range<usize>, args: impl IntoIterator<Item = Span>) -> Self {
         Self { callee, args: args.into_iter().map(|a| a.byte_range()).collect() }
     }
+
+    /// A method call: its receiver and name (with its turbofish), and its arguments.
+    fn method(m: &syn::ExprMethodCall) -> Self {
+        let end = m.turbofish.as_ref().map_or_else(|| m.method.span(), Spanned::span).byte_range().end;
+        Self::new(m.receiver.span().byte_range().start..end, m.args.iter().map(Spanned::span))
+    }
 }
 
 /// Data changed in place, each with what was written in.
@@ -1094,7 +1100,14 @@ impl<'w> Walk<'w> {
                         let v = walk.macro_call(frame, &m.mac);
                         if m.semi_token.is_none() { v } else { Value::default() }
                     }
-                    Stmt::Item(_) => Value::default(),
+                    Stmt::Item(item) => {
+                        if let Item::Macro(m) = item
+                            && let Some(ident) = &m.ident
+                        {
+                            frame.items.insert(name_of(ident));
+                        }
+                        Value::default()
+                    }
                 };
                 if frame.ended {
                     return Value::default();
@@ -1729,8 +1742,7 @@ impl<'w> Walk<'w> {
         }
         // A method of an outside crate's type means what the catalog says of it (Rules 6.3, 6.7, 6.8), before what
         // its name alone would.
-        let end = m.turbofish.as_ref().map_or_else(|| m.method.span(), Spanned::span).byte_range().end;
-        let written = Written::new(m.receiver.span().byte_range().start..end, m.args.iter().map(Spanned::span));
+        let written = Written::method(m);
         let path = self.method_path(frame, &receiver, &name);
         let covered = path.as_deref().is_some_and(|p| self.covers(p));
         if covered
@@ -1785,6 +1797,11 @@ impl<'w> Walk<'w> {
         let args: Vec<Value> = m.args.iter().map(|a| self.arg(frame, a)).collect();
         if frame.ended {
             return Value::default();
+        }
+        // A method of an outside crate's type: no entry covers it (one that does is no store method), so it is
+        // listed, or dismissed (Rule 1.6).
+        if let Some(path) = self.method_path(frame, value, name) {
+            self.catalog_call(frame, &path, Some(value), &args, &[], m.span(), &Written::method(m));
         }
         let closures: Vec<&syn::ExprClosure> = closures(m.args.iter());
         if WITH.contains(&name) {
@@ -1887,7 +1904,7 @@ impl<'w> Walk<'w> {
                 let v = self.closure(frame, c, std::slice::from_ref(&answer), &answer);
                 out.or(v)
             });
-            return Some(if made.data.is_empty() { answer } else { made });
+            return Some(if closures.is_empty() { answer } else { made });
         }
         if let Some(sink) = self.catalog.sink(module, &function).cloned() {
             self.hit(frame, "sink", module, &sink.function, span);
@@ -2072,13 +2089,17 @@ impl<'w> Walk<'w> {
                     Ok(vec![item, count])
                 })
             });
-        let Ok(exprs) = exprs else { return Value::default() };
         // The macro its path names, a bare one the standard library's by name unless the body declares it.
         let segments: Vec<String> = mac.path.segments.iter().map(|s| name_of(&s.ident)).collect();
         let path = match (self.index.outside_named(&frame.module, &segments), segments.as_slice()) {
             (Some(path), _) => Some(path),
             (None, [bare]) if !frame.items.contains(bare) => Some(vec!["std".to_owned(), bare.clone()]),
             _ => None,
+        };
+        // A body that reads as no expressions is still the macro's: the catalog has it, given nothing it can name.
+        let Ok(exprs) = exprs else {
+            let written = Written::new(mac.path.span().byte_range(), []);
+            return self.catalog_macro(frame, path, &[], mac.span(), &written).unwrap_or_default();
         };
         // What the standard library's macros do goes only for them, by the name they resolve to.
         let standard = match path.as_deref() {
@@ -2134,17 +2155,25 @@ impl<'w> Walk<'w> {
             }
             return Value::default();
         }
-        // The catalog knows a macro by its path, the last name with `!`.
-        if let Some(mut path) = path
-            && let Some(last) = path.last_mut()
-        {
-            last.push('!');
-            let args = if matches!(format, Format::Any) { each } else { vec![Value::of(d)] };
-            if let Some(v) = self.catalog_call(frame, &path, None, &args, &[], mac.span(), &written) {
-                return v;
-            }
+        let args = if matches!(format, Format::Any) { each } else { vec![Value::of(d)] };
+        if let Some(v) = self.catalog_macro(frame, path, &args, mac.span(), &written) {
+            return v;
         }
         if makes { Value::of(d) } else { Value::default() }
+    }
+
+    /// A macro call by the whole `path` of the macro, as the catalog has it: by its last name with `!`.
+    fn catalog_macro(
+        &mut self,
+        frame: &mut Frame,
+        path: Option<Vec<String>>,
+        args: &[Value],
+        span: Span,
+        written: &Written,
+    ) -> Option<Value> {
+        let mut path = path?;
+        path.last_mut()?.push('!');
+        self.catalog_call(frame, &path, None, args, &[], span, written)
     }
 
     /// The source text at the bytes `at` of the frame's file.
@@ -2158,8 +2187,8 @@ impl<'w> Walk<'w> {
     }
 }
 
-/// The names an item binds that a path can start with: what it declares, what a `use` brings in, and a
-/// `macro_rules!`'s macro.
+/// The names an item binds that a path can start with, all through its block: what it declares and what a `use`
+/// brings in. A `macro_rules!`'s macro is seen only after it.
 fn item_names(item: &Item) -> Vec<String> {
     let ident = match item {
         Item::Fn(f) => &f.sig.ident,
@@ -2171,10 +2200,6 @@ fn item_names(item: &Item) -> Vec<String> {
         Item::Const(c) => &c.ident,
         Item::Static(s) => &s.ident,
         Item::Mod(m) => &m.ident,
-        Item::Macro(m) => match &m.ident {
-            Some(ident) => ident,
-            None => return Vec::new(),
-        },
         Item::Use(u) => return use_names(&u.tree, None),
         _ => return Vec::new(),
     };
