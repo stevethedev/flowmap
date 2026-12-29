@@ -182,6 +182,9 @@ pub(crate) struct Value {
     store: Option<String>,
     /// A mutable borrow of the data (`&mut x`), wherever it is bound: a call it is handed to may change them.
     mut_borrow: bool,
+    /// Its type is guessed from the path that made it (`Type::f` hands back a `Type`), and may be an `Option` or a
+    /// `Result` of it.
+    guessed: bool,
 }
 
 impl Value {
@@ -202,7 +205,7 @@ impl Value {
     /// This value, of the type `ty` written in module `at`.
     fn with_type(self, ty: Option<String>, at: &ModKey) -> Self {
         let at = ty.is_some().then(|| at.clone());
-        Self { ty, at, ..self }
+        Self { ty, at, guessed: false, ..self }
     }
 
     /// Either this or `other`: the data of both, the type both agree on.
@@ -212,6 +215,7 @@ impl Value {
         if self.ty.is_none() {
             self.ty = other.ty;
             self.at = other.at;
+            self.guessed = other.guessed;
         }
         for (k, v) in other.fields {
             let merged = match self.fields.remove(&k) {
@@ -1072,7 +1076,7 @@ impl<'w> Walk<'w> {
     fn block(&mut self, frame: &mut Frame, block: &Block) -> Value {
         // An item a block declares can be called before it is written, and only inside the block.
         let outer = frame.items.clone();
-        frame.items.extend(block.stmts.iter().filter_map(|s| if let Stmt::Item(item) = s { item_name(item) } else { None }));
+        frame.items.extend(block.stmts.iter().flat_map(|s| if let Stmt::Item(item) = s { item_names(item) } else { Vec::new() }));
         let value = self.scoped(frame, |walk, frame| {
             let mut tail = Value::default();
             let last = block.stmts.len().saturating_sub(1);
@@ -1665,15 +1669,22 @@ impl<'w> Walk<'w> {
         }
         // A path into an outside crate means what the catalog says of its whole path (Rules 6.3, 6.7, 6.8).
         let path = (!local && p.qself.is_none()).then(|| self.outside_path(frame, &frame.module, &segments)).flatten();
-        let ty = path.as_deref().and_then(returned_type);
+        let (ty, guessed) = path.as_deref().and_then(returned_type).map_or((None, false), |(ty, guessed)| (Some(ty), guessed));
         if let Some(path) = &path {
             let written = Written::new(c.func.span().byte_range(), c.args.iter().map(Spanned::span));
-            if let Some(v) = self.catalog_call(frame, path, None, &args, &closures, c.span(), &written) {
-                return v.with_type(ty, &frame.module);
+            // `Type::method(&mut x, …)` is `x.method(…)`: its receiver is no argument the catalog counts.
+            let owner = path.split_last().map(|(_, owner)| owner);
+            let by_path = args.first().is_some_and(|a| owner.is_some_and(|o| self.outside_type(frame, a).as_deref() == Some(o)));
+            let (receiver, given) = match args.split_first() {
+                Some((receiver, rest)) if by_path => (Some(receiver), rest),
+                _ => (None, args.as_slice()),
+            };
+            if let Some(v) = self.catalog_call(frame, path, receiver, given, &closures, c.span(), &written) {
+                return Value { guessed, ..v.with_type(ty, &frame.module) };
             }
         }
         self.borrowed_mut(frame, &args, None, c.span());
-        self.outside(frame, None, args, &closures, &last, c.span()).with_type(ty, &frame.module)
+        Value { guessed, ..self.outside(frame, None, args, &closures, &last, c.span()).with_type(ty, &frame.module) }
     }
 
     fn method_call(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall) -> Value {
@@ -1684,6 +1695,7 @@ impl<'w> Walk<'w> {
         if unread
             && !frame.ended
             && let Some((store, d, value)) = self.store_root(frame, &m.receiver)
+            && self.covered(frame, &value, &name).is_none()
         {
             return self.store_method(frame, m, &name, &store, d, &value);
         }
@@ -1715,6 +1727,16 @@ impl<'w> Walk<'w> {
         {
             return self.call(frame, &callee, std::iter::once(receiver).chain(args).collect(), m.span());
         }
+        // A method of an outside crate's type means what the catalog says of it (Rules 6.3, 6.7, 6.8), before what
+        // its name alone would.
+        let end = m.turbofish.as_ref().map_or_else(|| m.method.span(), Spanned::span).byte_range().end;
+        let written = Written::new(m.receiver.span().byte_range().start..end, m.args.iter().map(Spanned::span));
+        let covered = self.covered(frame, &receiver, &name);
+        if let Some(path) = &covered
+            && let Some(v) = self.catalog_call(frame, path, Some(&receiver), &args, &closures, m.span(), &written)
+        {
+            return v;
+        }
         // A lock's `read()` and `write()` reach what it holds; with arguments they are io's.
         let same = SAME.contains(&name.as_str()) || (matches!(name.as_str(), "read" | "write") && m.args.is_empty());
         if same && closures.is_empty() {
@@ -1727,13 +1749,12 @@ impl<'w> Walk<'w> {
             }
             return Value { ty, ..receiver };
         }
-        // A method of an outside crate's type means what the catalog says of it (Rules 6.3, 6.7, 6.8).
-        if let Some(path) = self.method_path(frame, &receiver, &name) {
-            let end = m.turbofish.as_ref().map_or_else(|| m.method.span(), Spanned::span).byte_range().end;
-            let written = Written::new(m.receiver.span().byte_range().start..end, m.args.iter().map(Spanned::span));
-            if let Some(v) = self.catalog_call(frame, &path, Some(&receiver), &args, &closures, m.span(), &written) {
-                return v;
-            }
+        // One no entry covers is listed (Rule 1.6).
+        if covered.is_none()
+            && let Some(path) = self.method_path(frame, &receiver, &name)
+            && let Some(v) = self.catalog_call(frame, &path, Some(&receiver), &args, &closures, m.span(), &written)
+        {
+            return v;
         }
         let mut from: BTreeSet<D> = args.iter().flat_map(|a| a.data.iter().copied()).collect();
         self.borrowed_mut(frame, &args, Some(&receiver), m.span());
@@ -1742,6 +1763,7 @@ impl<'w> Walk<'w> {
         if unwraps || ADAPTERS.contains(&name.as_str()) {
             result.ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
             result.at.clone_from(&receiver.at);
+            result.guessed = receiver.guessed;
         }
         if mutates(&name, m.args.len()) {
             if !closures.is_empty() {
@@ -1795,13 +1817,18 @@ impl<'w> Walk<'w> {
     /// The whole path of the method `name` on `receiver`, when its type is an outside crate's: `f.write_all` on a
     /// `File` read after `use std::fs::File` is `std::fs::File::write_all`.
     fn method_path(&self, frame: &Frame, receiver: &Value, name: &str) -> Option<Vec<String>> {
-        if COMBINATORS.contains(&name) {
+        if receiver.guessed && COMBINATORS.contains(&name) {
             return None;
         }
-        let ty = type_path(receiver.ty.as_deref()?)?;
-        let mut path = self.outside_path(frame, receiver.at.as_ref().unwrap_or(&frame.module), &ty)?;
+        let mut path = self.outside_type(frame, receiver)?;
         path.push(name.to_owned());
         Some(path)
+    }
+
+    /// The whole path of `value`'s type, when it is an outside crate's.
+    fn outside_type(&self, frame: &Frame, value: &Value) -> Option<Vec<String>> {
+        let ty = type_path(value.ty.as_deref()?)?;
+        self.outside_path(frame, value.at.as_ref().unwrap_or(&frame.module), &ty)
     }
 
     /// The whole path of the outside item `segments` names in module `at`, unless its first name is the frame's
@@ -1812,6 +1839,20 @@ impl<'w> Walk<'w> {
             return None;
         }
         self.index.outside(at, segments)
+    }
+
+    /// The whole path of the method `name` on `receiver` when a catalog entry covers it: the entry then says what
+    /// the call means, whatever the method's name alone would.
+    fn covered(&self, frame: &Frame, receiver: &Value, name: &str) -> Option<Vec<String>> {
+        let path = self.method_path(frame, receiver, name)?;
+        let (module, rest) = path.split_first()?;
+        let function = rest.join(".");
+        let c = self.catalog;
+        let covers = c.exchange_entry(module, &function).is_some()
+            || c.sink(module, &function).is_some()
+            || c.fluent_entry(module, &function).is_some()
+            || c.ignore_entry(module, &function).is_some();
+        covers.then_some(path)
     }
 
     /// A call into an outside crate, by its whole `path`, as the catalog has it: an actor answers it (Rule 6.7),
@@ -2030,8 +2071,20 @@ impl<'w> Walk<'w> {
                 })
             });
         let Ok(exprs) = exprs else { return Value::default() };
+        // The macro its path names, a bare one the standard library's by name unless the body declares it.
+        let segments: Vec<String> = mac.path.segments.iter().map(|s| name_of(&s.ident)).collect();
+        let path = match (self.index.outside_named(&frame.module, &segments), segments.as_slice()) {
+            (Some(path), _) => Some(path),
+            (None, [bare]) if !frame.items.contains(bare) => Some(vec!["std".to_owned(), bare.clone()]),
+            _ => None,
+        };
+        // What the standard library's macros do goes only for them, by the name they resolve to.
+        let standard = match path.as_deref() {
+            Some([krate, name]) if STANDARD.contains(&krate.as_str()) => name.as_str(),
+            _ => "",
+        };
         // `write!(dst, …)` is `dst.write_fmt(…)`: its destination is no part of what it formats.
-        let writes = matches!(name.as_str(), "write" | "writeln");
+        let writes = matches!(standard, "write" | "writeln");
         let dest = match exprs.first() {
             Some(e) if writes => Some(self.expr(frame, e)),
             _ => None,
@@ -2040,7 +2093,7 @@ impl<'w> Walk<'w> {
         // Only a formatting macro's format string captures names: the first argument, `write!`'s and `assert!`'s
         // second, `assert_eq!`'s third. A macro known to take none captures nothing; any other may be one, so each
         // of its literals may capture.
-        let format = match name.as_str() {
+        let format = match standard {
             "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Format::At(1),
             "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Format::At(2),
             "vec" | "matches" | "concat" | "stringify" | "include_str" | "include_bytes" | "env" | "option_env" | "cfg" => Format::None,
@@ -2062,11 +2115,12 @@ impl<'w> Walk<'w> {
             data.extend(v.data.iter().copied());
             each.push(v);
         }
-        // `println!()` prints a line all the same.
-        let prints = matches!(name.as_str(), "println" | "eprintln");
-        if frame.ended || (exprs.is_empty() && name != "vec" && !prints) {
+        if frame.ended {
             return Value::default();
         }
+        // A macro given nothing makes nothing, but `vec![]` and `println!()` (a line all the same); it still
+        // reaches the catalog.
+        let makes = !exprs.is_empty() || matches!(standard, "vec" | "println" | "eprintln");
         let d = self.made(frame, data, mac.span(), Some(format!("{name}!()")));
         let written = Written::new(mac.path.span().byte_range(), exprs.iter().map(Spanned::span));
         if let Some(dest) = dest {
@@ -2078,13 +2132,7 @@ impl<'w> Walk<'w> {
             }
             return Value::default();
         }
-        // Any other macro is the one its path names, a bare one the standard library's, by name with `!`.
-        let segments: Vec<String> = mac.path.segments.iter().map(|s| name_of(&s.ident)).collect();
-        let path = match (self.index.outside_named(&frame.module, &segments), segments.as_slice()) {
-            (Some(path), _) => Some(path),
-            (None, [bare]) => Some(vec!["std".to_owned(), bare.clone()]),
-            _ => None,
-        };
+        // The catalog knows a macro by its path, the last name with `!`.
         if let Some(mut path) = path
             && let Some(last) = path.last_mut()
         {
@@ -2094,7 +2142,7 @@ impl<'w> Walk<'w> {
                 return v;
             }
         }
-        Value::of(d)
+        if makes { Value::of(d) } else { Value::default() }
     }
 
     /// The source text at the bytes `at` of the frame's file.
@@ -2108,8 +2156,9 @@ impl<'w> Walk<'w> {
     }
 }
 
-/// The name an item declares, when it declares one a path can start with.
-fn item_name(item: &Item) -> Option<String> {
+/// The names an item binds that a path can start with: what it declares, what a `use` brings in, and a
+/// `macro_rules!`'s macro.
+fn item_names(item: &Item) -> Vec<String> {
     let ident = match item {
         Item::Fn(f) => &f.sig.ident,
         Item::Struct(s) => &s.ident,
@@ -2120,9 +2169,26 @@ fn item_name(item: &Item) -> Option<String> {
         Item::Const(c) => &c.ident,
         Item::Static(s) => &s.ident,
         Item::Mod(m) => &m.ident,
-        _ => return None,
+        Item::Macro(m) => match &m.ident {
+            Some(ident) => ident,
+            None => return Vec::new(),
+        },
+        Item::Use(u) => return use_names(&u.tree, None),
+        _ => return Vec::new(),
     };
-    Some(name_of(ident))
+    vec![name_of(ident)]
+}
+
+/// The names a `use` tree binds, `last` being the segment before it (what `self` names).
+fn use_names(tree: &syn::UseTree, last: Option<&syn::Ident>) -> Vec<String> {
+    match tree {
+        syn::UseTree::Path(p) => use_names(&p.tree, Some(&p.ident)),
+        syn::UseTree::Name(n) if n.ident == "self" => last.map(name_of).into_iter().collect(),
+        syn::UseTree::Name(n) => vec![name_of(&n.ident)],
+        syn::UseTree::Rename(r) => vec![name_of(&r.rename)],
+        syn::UseTree::Glob(_) => Vec::new(),
+        syn::UseTree::Group(g) => g.items.iter().flat_map(|t| use_names(t, last)).collect(),
+    }
 }
 
 /// A function found again in the syntax tree: its signature, its body, and the generics of the impl or trait it
@@ -2442,14 +2508,15 @@ fn inner(ty: &str) -> Option<String> {
 }
 
 /// The type a call into an outside crate hands back, as far as its `path` says: `File::create` makes a
-/// `std::fs::File`, and `io::stdout()` the `Stdout`. A function of a module says nothing.
-fn returned_type(path: &[String]) -> Option<String> {
+/// `std::fs::File`, and `io::stdout()` the `Stdout`. A function of a module says nothing. Whether the type is
+/// guessed: a `Type::f` may hand back an `Option` or a `Result` of it.
+fn returned_type(path: &[String]) -> Option<(String, bool)> {
     let joined = path.join("::");
     if let Some((_, ty)) = RETURNS.iter().find(|(f, _)| *f == joined) {
-        return Some((*ty).to_owned());
+        return Some(((*ty).to_owned(), false));
     }
     let (_, owner) = path.split_last()?;
-    owner.last()?.starts_with(char::is_uppercase).then(|| owner.join("::"))
+    owner.last()?.starts_with(char::is_uppercase).then(|| (owner.join("::"), true))
 }
 
 pub(crate) fn is_optional(ty: &str) -> bool {

@@ -1917,6 +1917,89 @@ mod tests {
         has(&trace_one(src, "load"), &["actor FileSystem : answers fs.read_to_string"]);
     }
 
+    // A `use` inside a body binds its names there: the module's `use` of the same name is not the one called.
+    #[test]
+    fn a_use_inside_a_body_hides_the_modules() {
+        let src = "use std::fs::read_to_string;\n\
+                   pub fn load(path: String) -> String { use hooks::read_to_string; let text = read_to_string(path); text }\n";
+        let trace = trace_one(src, "load");
+        assert!(!trace.contains("FileSystem"), "{trace}");
+    }
+
+    // A method called by its path takes its receiver first: the catalog's payload counts past it.
+    #[test]
+    fn a_method_called_by_its_path_hands_on_its_receiver_apart() {
+        let src = "use std::fs::File;\n\
+                   use std::io::Write;\n\
+                   pub fn save(mut f: File, body: Vec<u8>) { File::write_all(&mut f, &body).unwrap(); }\n";
+        has(&trace_one(src, "save"), &["exchange src/lib.rs#save -> actor:FileSystem : {body} -> ∅"]);
+    }
+
+    // A catalog entry for an outside type's method wins over what its name alone would say: `read()` is no
+    // lock's read, and `set` on a static is the entry's sink.
+    #[test]
+    fn a_catalog_entry_wins_over_a_methods_name() {
+        let src = "static SLOT: hooks::Slot = hooks::Slot::new();\n\
+                   pub fn poll(sensor: hooks::Sensor) -> u32 { let v = sensor.read(); v }\n\
+                   pub fn put(x: u32) { SLOT.set(x); }\n";
+        let catalog = "[[exchange]]\nmodule = \"hooks\"\nfunction = \"Sensor.read\"\nactor = \"Server\"\n\n\
+                       [[sink]]\nmodule = \"hooks\"\nfunction = \"Slot.set\"\npayload = 0\nactor = \"Queue\"\n";
+        let poll = model_of(&[("src/lib.rs", src)], "src/lib.rs#poll", catalog);
+        has(&poll.trace_at(Level::Function).to_string(), &["actor Server : answers Sensor.read"]);
+        let put = model_of(&[("src/lib.rs", src)], "src/lib.rs#put", catalog);
+        has(&put.trace_at(Level::Function).to_string(), &["actor Queue : receives Slot.set"]);
+    }
+
+    // `Option`'s and `Result`'s names are skipped only on a type guessed from `Type::f`: on a written type they
+    // are its own methods, listed when no entry covers them.
+    #[test]
+    fn a_written_types_ok_is_its_own_method() {
+        let src = "pub fn finish(reply: hooks::Reply) -> u32 { let r = reply.ok(); r }\n";
+        let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#finish", "");
+        assert!(m.unknown_calls().iter().any(|u| u.keys.iter().any(|k| k.function == "Reply.ok")), "{:?}", m.unknown_calls());
+        let taught = model_of(
+            &[("src/lib.rs", src)],
+            "src/lib.rs#finish",
+            "[[exchange]]\nmodule = \"hooks\"\nfunction = \"Reply.ok\"\nactor = \"Server\"\n",
+        );
+        has(&taught.trace_at(Level::Function).to_string(), &["actor Server : answers Reply.ok"]);
+    }
+
+    // A macro is the one its path names before it is the standard library's by name: `hooks::write!` is no
+    // `write!`, and `p!` after `use std::println as p` formats as `println!` does.
+    #[test]
+    fn a_macro_is_read_by_what_it_resolves_to() {
+        let src = "use std::println as p;\n\
+                   pub fn run(channel: u32, job: u32) { hooks::write!(channel, job); }\n\
+                   pub fn show(v: u32) { p!(\"{}\", v); }\n";
+        let m = model_of(&[("src/lib.rs", src)], "src/lib.rs#run", "[[sink]]\nmodule = \"hooks\"\nfunction = \"write!\"\npayload = 1\n");
+        let trace = m.trace_at(Level::Function).to_string();
+        has(&trace, &["annotate src/lib.rs#run : delivers {job}"]);
+        assert!(!trace.contains("updates {channel"), "{trace}");
+        has(&trace_one(src, "show"), &["actor Terminal : receives println!", "annotate src/lib.rs#show : creates {p!()} from {v}"]);
+    }
+
+    // A macro given nothing still reaches the catalog, and is listed when no entry covers it.
+    #[test]
+    fn an_empty_outside_macro_reaches_the_catalog() {
+        let src = "pub fn get() -> u32 { let value = hooks::fetch!(); hooks::other!(); value }\n";
+        let m = model_of(
+            &[("src/lib.rs", src)],
+            "src/lib.rs#get",
+            "[[exchange]]\nmodule = \"hooks\"\nfunction = \"fetch!\"\nactor = \"Server\"\n",
+        );
+        has(&m.trace_at(Level::Function).to_string(), &["actor Server : answers fetch!"]);
+        assert!(m.unknown_calls().iter().any(|u| u.keys.iter().any(|k| k.function == "other!")), "{:?}", m.unknown_calls());
+    }
+
+    // A `macro_rules!` a body declares is no standard macro of the same name.
+    #[test]
+    fn a_body_macro_hides_the_standard_one() {
+        let src = "pub fn quiet(v: u32) -> u32 { macro_rules! println { ($e:expr) => { $e }; } let w = println!(v); w }\n";
+        let trace = trace_one(src, "quiet");
+        assert!(!trace.contains("Terminal"), "{trace}");
+    }
+
     // An unknown method call's callee is what is called, without its arguments.
     #[test]
     fn an_unknown_methods_callee_is_written_without_its_arguments() {
