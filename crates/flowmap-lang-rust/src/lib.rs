@@ -2017,6 +2017,22 @@ mod tests {
         has(&m.trace_at(Level::Function).to_string(), &["actor Server : answers get"]);
     }
 
+    // A value a renamed dependency's call made keeps its type's whole path: its methods are the package's.
+    #[test]
+    fn a_renamed_dependencys_value_keeps_its_methods() {
+        let all = [
+            ("Cargo.toml", "[package]\nname = \"k\"\n[dependencies]\nhttp = { package = \"reqwest\", version = \"1\" }\n"),
+            (
+                "src/lib.rs",
+                "pub async fn fetch(url: String) -> String { let res = http::Client::new().get(url).send().await.unwrap(); res }\n",
+            ),
+        ];
+        let mut e = entry("src/lib.rs#fetch");
+        e.actor = "Host".into();
+        let m = Rust.analyze_files(Path::new("."), &files(&all), &e, &settings()).unwrap();
+        has(&m.trace_at(Level::Function).to_string(), &["actor Server : answers Client.send"]);
+    }
+
     // A `macro_rules!` is seen only from where it is written: a call before it is still the standard macro's.
     #[test]
     fn a_body_macro_is_seen_from_where_it_is_written() {

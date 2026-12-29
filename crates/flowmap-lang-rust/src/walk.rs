@@ -185,6 +185,9 @@ pub(crate) struct Value {
     /// Its type is guessed from the path that made it (`Type::f` hands back a `Type`), and may be an `Option` or a
     /// `Result` of it.
     guessed: bool,
+    /// Its type is already an outside type's whole path (what a call into a crate hands back, `reqwest::Client`),
+    /// not a name to read in a module: a renamed dependency's package is no name there.
+    resolved: bool,
 }
 
 impl Value {
@@ -205,7 +208,7 @@ impl Value {
     /// This value, of the type `ty` written in module `at`.
     fn with_type(self, ty: Option<String>, at: &ModKey) -> Self {
         let at = ty.is_some().then(|| at.clone());
-        Self { ty, at, guessed: false, ..self }
+        Self { ty, at, guessed: false, resolved: false, ..self }
     }
 
     /// Either this or `other`: the data of both, the type both agree on.
@@ -216,6 +219,7 @@ impl Value {
             self.ty = other.ty;
             self.at = other.at;
             self.guessed = other.guessed;
+            self.resolved = other.resolved;
         }
         for (k, v) in other.fields {
             let merged = match self.fields.remove(&k) {
@@ -1683,6 +1687,7 @@ impl<'w> Walk<'w> {
         // A path into an outside crate means what the catalog says of its whole path (Rules 6.3, 6.7, 6.8).
         let path = (!local && p.qself.is_none()).then(|| self.outside_path(frame, &frame.module, &segments)).flatten();
         let (ty, guessed) = path.as_deref().and_then(returned_type).map_or((None, false), |(ty, guessed)| (Some(ty), guessed));
+        let resolved = ty.is_some();
         if let Some(path) = &path {
             let written = Written::new(c.func.span().byte_range(), c.args.iter().map(Spanned::span));
             // `Type::method(&mut x, …)` is `x.method(…)`: its receiver is no argument the catalog counts.
@@ -1693,11 +1698,11 @@ impl<'w> Walk<'w> {
                 _ => (None, args.as_slice()),
             };
             if let Some(v) = self.catalog_call(frame, path, receiver, given, &closures, c.span(), &written) {
-                return Value { guessed, ..v.with_type(ty, &frame.module) };
+                return Value { guessed, resolved, ..v.with_type(ty, &frame.module) };
             }
         }
         self.borrowed_mut(frame, &args, None, c.span());
-        Value { guessed, ..self.outside(frame, None, args, &closures, &last, c.span()).with_type(ty, &frame.module) }
+        Value { guessed, resolved, ..self.outside(frame, None, args, &closures, &last, c.span()).with_type(ty, &frame.module) }
     }
 
     fn method_call(&mut self, frame: &mut Frame, m: &syn::ExprMethodCall) -> Value {
@@ -1778,6 +1783,7 @@ impl<'w> Walk<'w> {
             result.ty = if unwraps { receiver.ty.as_deref().and_then(inner) } else { receiver.ty.clone() };
             result.at.clone_from(&receiver.at);
             result.guessed = receiver.guessed;
+            result.resolved = receiver.resolved;
         }
         if mutates(&name, m.args.len()) {
             if !closures.is_empty() {
@@ -1849,6 +1855,9 @@ impl<'w> Walk<'w> {
     /// The whole path of `value`'s type, when it is an outside crate's.
     fn outside_type(&self, frame: &Frame, value: &Value) -> Option<Vec<String>> {
         let ty = type_path(value.ty.as_deref()?)?;
+        if value.resolved {
+            return Some(ty);
+        }
         self.outside_path(frame, value.at.as_ref().unwrap_or(&frame.module), &ty)
     }
 
