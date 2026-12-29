@@ -57,8 +57,11 @@ pub(crate) fn offers(ws: &Workspace, files: &Files) -> Vec<Offer> {
             }));
         }
     }
+    // An entry that names no one function (twins under `#[cfg]`) would not analyze, so it is not offered.
     let mut seen = BTreeSet::new();
-    out.retain(|o| seen.insert((o.entry.entry.clone(), o.entry.site.clone(), o.entry.actor.clone())));
+    out.retain(|o| {
+        ws.function(&o.entry.entry).is_ok() && seen.insert((o.entry.entry.clone(), o.entry.site.clone(), o.entry.actor.clone()))
+    });
     out
 }
 
@@ -294,6 +297,22 @@ mod tests {
                 row("get-w", "GET /w", "src/lib.rs#work", "Client", None, "src/lib.rs:2"),
             ]
         );
+    }
+
+    // A handler written twice under `#[cfg]` is no one function: it is not offered, since it would not analyze.
+    #[test]
+    fn a_handler_defined_twice_is_not_offered() {
+        let lib = "use axum::{routing::get, Router};\n\
+                   #[cfg(unix)]\n\
+                   async fn h() -> u32 { 1 }\n\
+                   #[cfg(windows)]\n\
+                   async fn h() -> u32 { 2 }\n\
+                   pub async fn one() -> u32 { 3 }\n\
+                   pub fn app() -> Router { Router::new().route(\"/h\", get(h)).route(\"/one\", get(one)) }\n";
+        let fs = files(&[("Cargo.toml", MANIFEST), ("src/lib.rs", lib)]);
+        let s = suggestions(&read(&fs), &fs);
+        assert_eq!(rows(&s), [row("get-one", "GET /one", "src/lib.rs#one", "Client", None, "src/lib.rs:6")]);
+        all_analyze(&fs, &s);
     }
 
     // An actix route attribute makes its function the Client's use case; an attribute of that name from

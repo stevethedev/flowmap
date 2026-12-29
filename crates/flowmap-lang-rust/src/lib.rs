@@ -182,6 +182,10 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, catalog: &Catalog, names:
     }
     let (got, changes) = walk.enter(&callee, env);
     if let Some(site) = &entry.site {
+        // What the setup changed in place stays, for the data its handler uses (lineage).
+        for (d, from) in changes.updated {
+            walk.parts.updates.entry((entry.entry.clone(), d)).or_default().extend(from);
+        }
         return handled(walk, ws, entry, site, given, names);
     }
     let mut parts = walk.parts;
@@ -234,6 +238,7 @@ fn handled(
     let box_id = handler.box_id().to_owned();
     let parts = &mut walk.parts;
     // The setup's own effects are not the use case: its requests to actors, store writes, deliveries and gaps.
+    // What it changed in place stays: slicing keeps of it what the handler uses.
     // What the handler's box read from stores or got back from actors the handler has as the setup saw it.
     parts.actors.clear();
     parts.exchanges.retain(|x| {
@@ -246,7 +251,6 @@ fn handled(
         !((read && x.asker == box_id) || asked || written)
     });
     parts.reads.remove(&box_id);
-    parts.updates.clear();
     parts.store_updates.clear();
     parts.delivers.clear();
     parts.sink_inputs.clear();
@@ -254,8 +258,7 @@ fn handled(
     parts.gaps.clear();
     parts.setup_given = Some((box_id.clone(), setup_given));
     parts.actors.push(format!("actor {} : handler {site}", entry.actor));
-    let Handled { given, got, changes } =
-        walk.handle(handler, site).ok_or_else(|| AnalyzeError::SiteNotFound(format!("{site}: the handler is no longer found")))?;
+    let Handled { given, got, changes } = walk.handle(handler, site);
     let mut back = got.data;
     back.extend(changes.delivered);
     for (d, from) in changes.updated {
@@ -2296,6 +2299,43 @@ pub(crate) mod tests {
         assert!(health[0].problem.is_none(), "{:?}", health[0]);
         assert!(health[1].problem.as_deref().is_some_and(|p| p.starts_with("src/lib.rs:3")), "{:?}", health[1]);
         assert!(health[2].problem.is_some(), "{:?}", health[2]);
+    }
+
+    // A closure written in a macro's arguments the walk reads is made there too: a site on it is found, by the
+    // analysis and by upkeep.
+    #[test]
+    fn a_closure_in_a_macros_arguments_is_the_handler() {
+        let src = "pub fn app(n: u32) -> usize {\n    let hs = vec![move |x: u32| x + n];\n    hs.len()\n}\n";
+        let trace =
+            sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:2", "Client").unwrap().trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange actor:Client -> src/lib.rs#app : {x} -> {_}"), "{trace}");
+        let dir = std::env::temp_dir().join(format!("flowmap-rust-macro-sites-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"k\"\n").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), src).unwrap();
+        let mut e = entry("src/lib.rs#app");
+        e.site = Some("src/lib.rs:2".into());
+        let health = Rust.check(&dir, &[("src/lib.rs:2".to_owned(), e)], &Catalog::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let health = health.unwrap();
+        assert!(health[0].problem.is_none(), "{:?}", health[0]);
+    }
+
+    // What the setup changed in place, of data the handler uses, stays: a helper's `updates` with what it wrote
+    // in, and the entry's own.
+    #[test]
+    fn a_setup_helpers_update_the_handler_uses_stays() {
+        let src = "use axum::{routing::get, Router};\n\
+                   static SEED: u32 = 1;\n\
+                   fn fill(v: &mut Vec<u32>) { v.push(SEED); }\n\
+                   pub fn app() -> Router { let mut v = Vec::new(); fill(&mut v); v.push(SEED);\n\
+                   \x20   Router::new().route(\"/n\", get(move || async move { v }))\n}\n";
+        let trace =
+            sited(&[("src/lib.rs", src)], "src/lib.rs#app", "src/lib.rs:5", "Client").unwrap().trace_at(Level::Function).to_string();
+        assert!(trace.contains("annotate src/lib.rs#fill : updates {v} from {SEED}"), "{trace}");
+        assert!(trace.contains("exchange src/lib.rs#fill -> store:src/lib.rs#SEED : ∅ -> {SEED}"), "{trace}");
+        assert!(trace.contains("annotate src/lib.rs#app : creates {v} from {SEED}"), "{trace}");
+        assert!(!trace.contains("gap"), "{trace}");
     }
 
     // A `macro_rules!` is seen only from where it is written: a call before it is still the standard macro's.

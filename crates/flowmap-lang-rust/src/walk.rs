@@ -340,10 +340,10 @@ pub(crate) struct Changes {
     pub(crate) delivered: BTreeSet<D>,
 }
 
-/// A site's handler (Rule 6.10): the closure or async block the setup made on the site's line, in the file it
-/// is written in, and the frame it was made in, which holds what the setup's names held there.
+/// A site's handler (Rule 6.10): the closure or async block the setup made on the site's line, as written, where
+/// it starts, and the frame it was made in, which holds what the setup's names held there.
 pub(crate) struct Handler {
-    file: Rc<syn::File>,
+    made: Made,
     start: usize,
     frame: Frame,
 }
@@ -362,46 +362,52 @@ pub(crate) struct Handled {
     pub(crate) changes: Changes,
 }
 
-/// A function made in the code: a closure, or an async block.
-enum Made<'f> {
-    Closure(&'f syn::ExprClosure),
-    Async(&'f syn::ExprAsync),
+/// A function made in the code: a closure, or an async block, kept as written.
+enum Made {
+    Closure(syn::ExprClosure),
+    Async(syn::ExprAsync),
 }
 
-impl Made<'_> {
-    fn start(&self) -> Span {
-        match self {
-            Self::Closure(c) => c.span(),
-            Self::Async(a) => a.span(),
-        }
-    }
-}
-
-/// Each closure and async block in a file, outermost first.
+/// The lines a file makes closures and async blocks on, macro arguments the walk reads included.
 #[derive(Default)]
-struct MadeIn<'f>(Vec<Made<'f>>);
+struct MadeOn(BTreeSet<u32>);
 
-impl<'f> Visit<'f> for MadeIn<'f> {
+impl<'f> Visit<'f> for MadeOn {
     fn visit_expr_closure(&mut self, i: &'f syn::ExprClosure) {
-        self.0.push(Made::Closure(i));
+        self.0.insert(line_of(i.span()));
         visit::visit_expr_closure(self, i);
     }
 
     fn visit_expr_async(&mut self, i: &'f syn::ExprAsync) {
-        self.0.push(Made::Async(i));
+        self.0.insert(line_of(i.span()));
         visit::visit_expr_async(self, i);
     }
-}
 
-fn made_in(file: &syn::File) -> Vec<Made<'_>> {
-    let mut found = MadeIn::default();
-    found.visit_file(file);
-    found.0
+    fn visit_macro(&mut self, i: &'f syn::Macro) {
+        for e in macro_args(i).unwrap_or_default() {
+            self.visit_expr(&e);
+        }
+    }
 }
 
 /// Whether `file` makes a closure or an async block on `line`: a line site names one (Rule 6.17).
 pub(crate) fn made_on(file: &syn::File, line: u32) -> bool {
-    made_in(file).iter().any(|m| line_of(m.start()) == line)
+    let mut found = MadeOn::default();
+    found.visit_file(file);
+    found.0.contains(&line)
+}
+
+/// A macro's arguments as the walk reads them: expressions apart by commas, or `[item; count]`. `Err` when its
+/// body reads as neither.
+fn macro_args(mac: &syn::Macro) -> syn::Result<Vec<Expr>> {
+    mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated).map(|p| p.into_iter().collect::<Vec<_>>()).or_else(|_| {
+        mac.parse_body_with(|input: syn::parse::ParseStream<'_>| {
+            let item: Expr = input.parse()?;
+            input.parse::<Token![;]>()?;
+            let count: Expr = input.parse()?;
+            Ok(vec![item, count])
+        })
+    })
 }
 
 /// One use case's walk: what it found so far.
@@ -545,25 +551,23 @@ impl<'w> Walk<'w> {
     }
 
     /// Whether what the frame makes at `span` is the site's handler: the first closure or async block made on
-    /// its line. It is kept with the frame, to run once the setup is done, and never runs during the setup.
-    fn claims(&mut self, frame: &Frame, span: Span) -> bool {
+    /// its line. It is kept, as written, with the frame, to run once the setup is done, and never runs during the setup.
+    fn claims(&mut self, frame: &Frame, span: Span, made: impl FnOnce() -> Made) -> bool {
         if self.handler.as_ref().is_some_and(|h| h.frame.file == frame.file && h.start == span.byte_range().start) {
             return true;
         }
         if !self.site.as_ref().is_some_and(|(file, line)| *file == frame.file && *line == line_of(span)) {
             return false;
         }
-        let Some(file) = self.parsed.get(&frame.file).cloned().flatten() else { return false };
         self.site = None;
-        self.handler = Some(Handler { file, start: span.byte_range().start, frame: frame.clone() });
+        self.handler = Some(Handler { made: made(), start: span.byte_range().start, frame: frame.clone() });
         true
     }
 
     /// Runs `handler` as the use case (Rule 6.10): in the box it was made in, with the names the setup left there,
-    /// and each name its parameters bind a datum the actor gives, at `at`. `None` when it is no longer found.
-    pub(crate) fn handle(&mut self, handler: Handler, at: &str) -> Option<Handled> {
-        let Handler { file, start, mut frame } = handler;
-        let made = made_in(&file).into_iter().find(|m| m.start().byte_range().start == start)?;
+    /// and each name its parameters bind a datum the actor gives, at `at`.
+    pub(crate) fn handle(&mut self, handler: Handler, at: &str) -> Handled {
+        let Handler { made, mut frame, .. } = handler;
         self.case += 1;
         // Only the names stay: the setup's paths, scopes and effects are its own.
         frame.ended = false;
@@ -604,7 +608,7 @@ impl<'w> Walk<'w> {
             Made::Async(a) => self.isolated(&mut frame, |walk, frame| walk.block(frame, &a.block)),
         };
         self.stack.clear();
-        Some(Handled { given, got, changes: Changes { updated: frame.updated, delivered: frame.delivered } })
+        Handled { given, got, changes: Changes { updated: frame.updated, delivered: frame.delivered } }
     }
 
     fn frame(callee: &Callee<'w>, found: &Found<'_>) -> Frame {
@@ -1367,13 +1371,13 @@ impl<'w> Walk<'w> {
             },
             // A closure runs where it is called or handed to the outside (Rule 1.17); made here, it may be the site's.
             Expr::Closure(c) => {
-                self.claims(frame, c.span());
+                self.claims(frame, c.span(), || Made::Closure(c.clone()));
                 Value::default()
             }
             Expr::Unsafe(u) => self.block(frame, &u.block),
             Expr::Const(c) => self.block(frame, &c.block),
             // An async block returns from itself, not from the function around it.
-            Expr::Async(a) if self.claims(frame, a.span()) => Value::default(),
+            Expr::Async(a) if self.claims(frame, a.span(), || Made::Async(a.clone())) => Value::default(),
             Expr::Async(a) => self.isolated(frame, |walk, frame| walk.block(frame, &a.block)),
             Expr::TryBlock(t) => self.block(frame, &t.block),
             Expr::If(i) => self.if_expr(frame, i).0,
@@ -1781,7 +1785,7 @@ impl<'w> Walk<'w> {
         match e {
             Expr::Struct(s) => self.struct_lit(frame, s, true),
             _ if let Some(c) = closure_of(e) => {
-                self.claims(frame, c.span());
+                self.claims(frame, c.span(), || Made::Closure(c.clone()));
                 Value::default()
             }
             _ => self.expr(frame, e),
@@ -2219,7 +2223,7 @@ impl<'w> Walk<'w> {
     /// Runs a closure where it is written, in the box that encloses it and in a scope of its own: its parameters
     /// are bound to `args`, and past them to `rest`. A `return` in it ends only the closure.
     fn closure(&mut self, frame: &mut Frame, c: &syn::ExprClosure, args: &[Value], rest: &Value) -> Value {
-        if self.claims(frame, c.span()) {
+        if self.claims(frame, c.span(), || Made::Closure(c.clone())) {
             return Value::default();
         }
         self.isolated(frame, |walk, frame| {
@@ -2249,15 +2253,7 @@ impl<'w> Walk<'w> {
     /// makes its result from them and from the names a format string captures (`{name}`).
     fn macro_call(&mut self, frame: &mut Frame, mac: &syn::Macro) -> Value {
         let name = mac.path.segments.last().map(|s| name_of(&s.ident)).unwrap_or_default();
-        let exprs =
-            mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated).map(|p| p.into_iter().collect::<Vec<_>>()).or_else(|_| {
-                mac.parse_body_with(|input: syn::parse::ParseStream<'_>| {
-                    let item: Expr = input.parse()?;
-                    input.parse::<Token![;]>()?;
-                    let count: Expr = input.parse()?;
-                    Ok(vec![item, count])
-                })
-            });
+        let exprs = macro_args(mac);
         // The macro its path names, a bare one the standard library's by name unless the body declares it.
         let segments: Vec<String> = mac.path.segments.iter().map(|s| name_of(&s.ident)).collect();
         let path = match (self.index.outside_named(&frame.module, &segments), segments.as_slice()) {
