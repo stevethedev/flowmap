@@ -92,23 +92,41 @@ pub(crate) const STANDARD: [&str; 3] = ["std", "core", "alloc"];
 /// `use` chains longer than this are given up on: a glob importing itself would not end.
 const MAX_STEPS: usize = 16;
 
+/// The primitive types: a glob import never names them.
+const PRIMITIVES: [&str; 17] =
+    ["bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8", "isize", "str", "u128", "u16", "u32", "u64", "u8", "usize"];
+
 /// Names the prelude brings into every module: a glob import never names them.
-const PRELUDE: [&str; 24] = [
+const PRELUDE: [&str; 39] = [
+    "AsMut",
+    "AsRef",
     "Box",
     "Clone",
+    "Copy",
     "Default",
+    "DoubleEndedIterator",
     "Drop",
+    "Eq",
     "Err",
+    "ExactSizeIterator",
+    "Extend",
+    "Fn",
+    "FnMut",
+    "FnOnce",
     "From",
+    "FromIterator",
     "Into",
     "IntoIterator",
     "Iterator",
     "None",
     "Ok",
     "Option",
+    "Ord",
     "PartialEq",
+    "PartialOrd",
     "Result",
     "Send",
+    "Sized",
     "Some",
     "String",
     "Sync",
@@ -116,6 +134,7 @@ const PRELUDE: [&str; 24] = [
     "ToString",
     "TryFrom",
     "TryInto",
+    "Unpin",
     "Vec",
     "drop",
 ];
@@ -368,6 +387,12 @@ impl<'w> Index<'w> {
         self.outside_from(at, segments, 0, true)
     }
 
+    /// As `outside`, but never through a glob import: for a macro, which a glob of an outside crate would claim
+    /// from the standard library's (`println!` after `use std::io::*`).
+    pub(crate) fn outside_named(&self, at: &ModKey, segments: &[String]) -> Option<Vec<String>> {
+        self.outside_from(at, segments, 0, false)
+    }
+
     /// `globs`: whether a name may be a glob import's; a glob's own path may not, so globs are never chained.
     fn outside_from(&self, at: &ModKey, segments: &[String], steps: usize, globs: bool) -> Option<Vec<String>> {
         let (first, rest) = segments.split_first()?;
@@ -390,7 +415,7 @@ impl<'w> Index<'w> {
             return Some(segments.to_vec());
         }
         // A name only one outside glob can bring in is that glob's: with two, which one is not known.
-        if !globs || PRELUDE.contains(&first.as_str()) {
+        if !globs || PRELUDE.contains(&first.as_str()) || PRIMITIVES.contains(&first.as_str()) {
             return None;
         }
         let mut found = uses.iter().filter_map(|u| {

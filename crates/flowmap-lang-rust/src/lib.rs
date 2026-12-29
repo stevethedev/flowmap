@@ -1885,8 +1885,21 @@ mod tests {
             "use std::fs::*;\nuse std::io::*;\npub fn load(path: String) -> String { let text = read_to_string(path).unwrap(); text }\n";
         let trace = trace_one(two, "load");
         assert!(!trace.contains("FileSystem"), "{trace}");
-        let dep = "use hooks::*;\npub fn run(x: u32) -> Vec<u32> { send(x); let v = Vec::new(); drop(x); v }\n";
+        // Neither are a type parameter, an item declared in the body, nor a macro.
+        let dep = "use hooks::*;\n\
+                   pub fn run<T: Default>(x: u32, s: &str) -> Vec<u32> {\n\
+                   \x20   send(x);\n\
+                   \x20   let v = Vec::new();\n\
+                   \x20   drop(x + x.count_ones() + s.len() as u32 + helper(x));\n\
+                   \x20   let t = T::default();\n\
+                   \x20   let o = Ord::cmp(&x, &x);\n\
+                   \x20   println!(\"cmp\");\n\
+                   \x20   fn helper(v: u32) -> u32 { v }\n\
+                   \x20   drop((t, o));\n\
+                   \x20   v\n\
+                   }\n";
         let m = model_of(&[("src/lib.rs", dep)], "src/lib.rs#run", "");
+        has(&m.trace_at(Level::Function).to_string(), &["actor Terminal : receives println!"]);
         let keys: Vec<(&str, &str)> =
             m.unknown_calls().iter().flat_map(|u| &u.keys).map(|k| (k.module.as_str(), k.function.as_str())).collect();
         assert_eq!(keys, [("hooks", "send")], "{:?}", m.unknown_calls());

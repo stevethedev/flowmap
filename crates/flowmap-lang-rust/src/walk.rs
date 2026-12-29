@@ -277,6 +277,8 @@ struct Frame {
     owner: Option<String>,
     /// The function's type parameters: a value of one of these types may be any type.
     generics: BTreeSet<String>,
+    /// The items its body declares (`fn helper`), which no `use` names.
+    items: BTreeSet<String>,
     env: Env,
     /// For each block, closure or arm being walked, innermost last, what each name it binds held before it.
     scopes: Vec<BTreeMap<String, Option<Value>>>,
@@ -455,6 +457,7 @@ impl<'w> Walk<'w> {
             module: callee.module.clone(),
             owner: callee.fact.owner.clone(),
             generics: own.chain(outer).map(|p| name_of(&p.ident)).collect(),
+            items: BTreeSet::new(),
             env: BTreeMap::new(),
             scopes: Vec::new(),
             declared: Vec::new(),
@@ -1067,6 +1070,8 @@ impl<'w> Walk<'w> {
 
     /// A block's statements in its own scope, up to one that ends the path; its tail is its value unless it ended.
     fn block(&mut self, frame: &mut Frame, block: &Block) -> Value {
+        // An item a block declares can be called before it is written.
+        frame.items.extend(block.stmts.iter().filter_map(|s| if let Stmt::Item(item) = s { item_name(item) } else { None }));
         self.scoped(frame, |walk, frame| {
             let mut tail = Value::default();
             let last = block.stmts.len().saturating_sub(1);
@@ -1656,7 +1661,7 @@ impl<'w> Walk<'w> {
             }
         }
         // A path into an outside crate means what the catalog says of its whole path (Rules 6.3, 6.7, 6.8).
-        let path = (!local && p.qself.is_none()).then(|| self.index.outside(&frame.module, &segments)).flatten();
+        let path = (!local && p.qself.is_none()).then(|| self.outside_path(frame, &frame.module, &segments)).flatten();
         let ty = path.as_deref().and_then(returned_type);
         if let Some(path) = &path {
             let written = Written::new(c.func.span().byte_range(), c.args.iter().map(Spanned::span));
@@ -1791,9 +1796,19 @@ impl<'w> Walk<'w> {
             return None;
         }
         let ty = type_path(receiver.ty.as_deref()?)?;
-        let mut path = self.index.outside(receiver.at.as_ref().unwrap_or(&frame.module), &ty)?;
+        let mut path = self.outside_path(frame, receiver.at.as_ref().unwrap_or(&frame.module), &ty)?;
         path.push(name.to_owned());
         Some(path)
+    }
+
+    /// The whole path of the outside item `segments` names in module `at`, unless its first name is the frame's
+    /// own: a type parameter (`T::default`) or an item its body declares.
+    fn outside_path(&self, frame: &Frame, at: &ModKey, segments: &[String]) -> Option<Vec<String>> {
+        let first = segments.first()?;
+        if frame.generics.contains(first) || frame.items.contains(first) {
+            return None;
+        }
+        self.index.outside(at, segments)
     }
 
     /// A call into an outside crate, by its whole `path`, as the catalog has it: an actor answers it (Rule 6.7),
@@ -2062,7 +2077,7 @@ impl<'w> Walk<'w> {
         }
         // Any other macro is the one its path names, a bare one the standard library's, by name with `!`.
         let segments: Vec<String> = mac.path.segments.iter().map(|s| name_of(&s.ident)).collect();
-        let path = match (self.index.outside(&frame.module, &segments), segments.as_slice()) {
+        let path = match (self.index.outside_named(&frame.module, &segments), segments.as_slice()) {
             (Some(path), _) => Some(path),
             (None, [bare]) => Some(vec!["std".to_owned(), bare.clone()]),
             _ => None,
@@ -2088,6 +2103,23 @@ impl<'w> Walk<'w> {
         let text = self.texts.get(frame.file.as_str())?.get(span.byte_range())?;
         Some(text.chars().filter(|c| !c.is_whitespace()).take(60).collect())
     }
+}
+
+/// The name an item declares, when it declares one a path can start with.
+fn item_name(item: &Item) -> Option<String> {
+    let ident = match item {
+        Item::Fn(f) => &f.sig.ident,
+        Item::Struct(s) => &s.ident,
+        Item::Enum(e) => &e.ident,
+        Item::Union(u) => &u.ident,
+        Item::Trait(t) => &t.ident,
+        Item::Type(t) => &t.ident,
+        Item::Const(c) => &c.ident,
+        Item::Static(s) => &s.ident,
+        Item::Mod(m) => &m.ident,
+        _ => return None,
+    };
+    Some(name_of(ident))
 }
 
 /// A function found again in the syntax tree: its signature, its body, and the generics of the impl or trait it
