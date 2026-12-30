@@ -1,7 +1,9 @@
 //! Opening the code a box or a line stands for, in the person's editor (design: Jumping to
 //! the code). The path is always one the analysis found inside the use case's source
 //! folder, checked again here; the webview names boxes, never paths. The editor is reached
-//! by its URL scheme, handed to the system's opener as one argument, never through a shell.
+//! by its URL scheme, handed to the system's opener as one argument, or on Windows, for a
+//! `JetBrains` IDE, by running its launcher with the file and line as arguments; never
+//! through a shell.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
