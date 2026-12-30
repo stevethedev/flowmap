@@ -1,0 +1,8 @@
+actor Host : entry src/lib.rs#summarize
+exchange actor:Host -> src/lib.rs#summarize : {order} -> {summary}
+exchange src/lib.rs#summarize -> src/sum.rs#total : {items} -> {sum}
+annotate src/lib.rs#summarize : creates {summary} from {coupon?, sum}
+annotate src/sum.rs#total : creates {sum} from {items}
+name sum : src/lib.rs#summarize=t src/sum.rs#total=sum
+part coupon of order
+part items of order

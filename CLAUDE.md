@@ -35,7 +35,9 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
                       by written type, statics, outside paths through `use`), walk.rs (Rules 1–6: statics are stores,
                       catalog actors; a line site's closure or async block runs after its setup), suggest.rs (axum routes,
                       actix route attributes, `tokio::spawn`; a named handler is its own entry), catalog.toml (keys: crate,
-                      then the path dotted, `fs.File.write_all`, `println!`); not yet in `Languages::default`
+                      then the path dotted, `fs.File.write_all`, `println!`); second in `Languages::default`.
+                      Its fixtures are crates (`fixtures/rust/`, `Cargo.toml` beside `entry.json`); tests/compile.rs
+                      compiles each with rustc against `fixtures/_stubs/rust/`
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
@@ -107,7 +109,8 @@ npm run changeset                                # a changelog note for a change
 - Config: `.flowmap/` TOML at repo root (sorted keys, one entry per line).
 - Test corpus: excalidraw @ `4372494d` (acceptance: Export as PNG), hono 5.0.0 @ `f2d1868` (acceptance: app.fetch),
   express 5.3.0 @ `43fca52` (acceptance: res.json), cal.com @ `ae027bb` (acceptance: reserveSlot),
-  hedge @ `8ebde9f` (acceptance: hedge build; also a time bound), vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
+  hedge @ `8ebde9f` (acceptance: hedge build; also a time bound), Flowmap itself @ `d3ab621` (acceptance: flowmap analyze,
+  Rust, `FLOWMAP_SELF`), vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
 
 ## Security rules (the analyzed repo is untrusted)
 

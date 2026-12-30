@@ -222,6 +222,13 @@ jobs:
           cd "$RUNNER_TEMP/hedge"
           git -c core.hooksPath=/dev/null fetch -q --depth 1 https://github.com/hedge-lang/hedge 8ebde9faa884480b405b81c2ea07b079884d7620
           git -c core.hooksPath=/dev/null checkout -q FETCH_HEAD
+      # Flowmap itself, at a pinned commit, for the Rust frontend: read, never built.
+      - name: Fetch Flowmap
+        run: |
+          git init -q "$RUNNER_TEMP/flowmap-self"
+          cd "$RUNNER_TEMP/flowmap-self"
+          git -c core.hooksPath=/dev/null fetch -q --depth 1 https://github.com/stevethedev/flowmap d3ab621dbfdbed1615ac29dea98c0ac876d2aab1
+          git -c core.hooksPath=/dev/null checkout -q FETCH_HEAD
       - run: rustup show active-toolchain
       # Saved by main only, as in the rust job.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -233,6 +240,8 @@ jobs:
           FLOWMAP_HEDGE: ${{ runner.temp }}/hedge
           # A runner is slower than a laptop; the exponential walk this guards against takes minutes.
           FLOWMAP_HEDGE_SECONDS: 180
+          FLOWMAP_SELF: ${{ runner.temp }}/flowmap-self
+          FLOWMAP_SELF_SECONDS: 10
 
   deny:
     name: cargo-deny

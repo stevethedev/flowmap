@@ -1,0 +1,4 @@
+actor Host : entry src/lib.rs#on_submit
+exchange actor:Host -> src/lib.rs#on_submit : {email, name, phone?} -> {card}
+exchange src/lib.rs#on_submit -> src/cards.rs#make_card : {email, name, phone?} -> {card}
+annotate src/cards.rs#make_card : creates {card} from {email, name, phone?}

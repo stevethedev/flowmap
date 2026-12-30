@@ -104,8 +104,9 @@ pub struct Parts {
     pub actors: Vec<String>,
     /// Data handed to an actor's sink.
     pub sink_inputs: BTreeSet<D>,
-    /// For a site's use case: the setup's box and what it gave the handler.
-    pub setup_given: Option<(String, BTreeSet<D>)>,
+    /// For a site's use case: what each box of the setup had for the handler from outside it (the entry's
+    /// parameters, replies and store reads the setup's own effects were, dropped with them).
+    pub setup_given: Option<BTreeMap<String, BTreeSet<D>>>,
     /// A schedule the setup made (Rule 6.18): its calls that lead to the add are kept.
     pub scheduled: bool,
     /// What each box reads (`reads {x}`).
@@ -136,7 +137,7 @@ pub struct Model {
     exchanges: Vec<Exchange>,
     actors: Vec<String>,
     sink_inputs: BTreeSet<D>,
-    setup_given: Option<(String, BTreeSet<D>)>,
+    setup_given: Option<BTreeMap<String, BTreeSet<D>>>,
     /// A schedule the setup made (Rule 6.18): its calls that lead to the add are kept.
     scheduled: bool,
     reads: BTreeMap<String, BTreeSet<D>>,
@@ -774,7 +775,7 @@ impl Model {
             ins.entry(&x.answerer).or_default().extend(&x.given);
             ins.entry(&x.asker).or_default().extend(&x.got);
         }
-        if let Some((b, given)) = &self.setup_given {
+        for (b, given) in self.setup_given.iter().flatten() {
             ins.entry(b).or_default().extend(given);
         }
         for (x, _) in self.exchanges.iter().zip(kept).filter(|(_, k)| **k) {

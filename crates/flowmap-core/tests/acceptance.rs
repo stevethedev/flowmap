@@ -253,3 +253,34 @@ fn hedge_build() {
     }
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
+
+/// Flowmap's own `flowmap` command, read by the Rust frontend (spec: Acceptance: flowmap). Set `FLOWMAP_SELF`
+/// to a checkout of Flowmap at d3ab621. Tier 1, from the repository root; the run must also finish within
+/// `FLOWMAP_SELF_SECONDS` (default 2; release build).
+#[test]
+fn flowmap_analyze() {
+    let Some(corpus) = std::env::var_os("FLOWMAP_SELF").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_SELF to a Flowmap checkout");
+        return;
+    };
+    let limit: f64 = std::env::var("FLOWMAP_SELF_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let dir = fixtures_root().join("flowmap-analyze");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
+    let mut fails = Vec::new();
+    for (tier, checks) in sections(&text) {
+        let started = std::time::Instant::now();
+        // Every language's built-in catalog, as the CLI and the app read it (`Options::new` has JavaScript's).
+        let opts = Options { catalog: flowmap_core::builtin_catalog(), ..Options::new(tier, Level::Function) };
+        let trace = analyze(&corpus, &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        let took = started.elapsed();
+        eprintln!("flowmap analyze, {tier:?}: {} ms", took.as_millis());
+        if took.as_secs_f64() > limit {
+            fails.push(format!("{tier:?} took {:.2} s, over {limit} s", took.as_secs_f64()));
+        }
+        for f in check(&trace, &checks) {
+            fails.push(format!("{tier:?} {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
+}

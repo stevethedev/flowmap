@@ -1,10 +1,11 @@
 //! Flowmap core: reads a codebase without executing anything in it and produces the data flow trace
 //! defined in `docs/analyzer-spec.md`.
 //!
-//! The analysis is a language's (`flowmap-lang-ts` for TypeScript and JavaScript); what it found, and everything
-//! drawn from it, is `flowmap-model`'s. This crate is the one place that names languages: [`Languages`] picks
-//! each use case's language and hands it the work (design: Languages).
+//! The analysis is a language's (`flowmap-lang-ts` for TypeScript and JavaScript, `flowmap-lang-rust` for Rust);
+//! what it found, and everything drawn from it, is `flowmap-model`'s. This crate is the one place that names
+//! languages: [`Languages`] picks each use case's language and hands it the work (design: Languages).
 
+pub use flowmap_lang_rust::Rust;
 pub use flowmap_lang_ts::*;
 pub use flowmap_model::lang::{Done, FileChanges, Files, Kept, Language, Session, Settings};
 pub use flowmap_model::{arena, catalog, compare, diagnostics, export, model, system, trace, unknown, view};
@@ -33,7 +34,7 @@ impl std::fmt::Debug for Languages {
 impl Default for Languages {
     /// Every language Flowmap has, at Tier 1.
     fn default() -> Self {
-        Self::new(vec![Box::new(TypeScript::default())])
+        Self::new(vec![Box::new(TypeScript::default()), Box::new(Rust)])
     }
 }
 
@@ -47,7 +48,7 @@ impl Languages {
     /// Every language Flowmap has, with the Tier 2 tools `opts` names.
     #[must_use]
     pub fn for_options(opts: &Options) -> Self {
-        Self::new(vec![Box::new(TypeScript { tsc: opts.tsc.clone(), tsconfig: opts.tsconfig.clone() })])
+        Self::new(vec![Box::new(TypeScript { tsc: opts.tsc.clone(), tsconfig: opts.tsconfig.clone() }), Box::new(Rust)])
     }
 
     /// The language of `entry`'s code: the one it names, else the first that reads its file as source.
@@ -443,9 +444,23 @@ mod tests {
         }
     }
 
+    // Each file goes to the language that reads it: a `.rs` entry is Rust's, a `.ts` one TypeScript's, and
+    // folders either language reads are watched.
+    #[test]
+    fn rust_is_one_of_the_languages() {
+        let langs = Languages::default();
+        let entry = |e: &str| crate::Entry { entry: e.into(), actor: "User".into(), event: None, site: None, language: None };
+        assert_eq!(langs.of(&entry("src/main.rs#main")).unwrap().id(), "rust");
+        assert_eq!(langs.of(&entry("src/index.ts#main")).unwrap().id(), "typescript");
+        assert!(langs.keeps("crates/a/src/lib.rs") && langs.keeps("crates/a/Cargo.toml") && !langs.keeps("target/debug/x.rs"));
+        assert!(langs.watches(std::path::Path::new("/p/src/lib.rs")) && langs.skipped_dir("target") && !langs.skipped_dir("src"));
+    }
+
     #[test]
     fn the_builtin_catalog_is_every_languages_in_order() {
+        use flowmap_model::lang::Language as _;
         let ts = Catalog::parse(flowmap_lang_ts::BUILTIN_CATALOG).unwrap();
-        assert_eq!(super::builtin_catalog(), ts, "TypeScript is the only language with entries, so its catalog is the whole");
+        let rust = Catalog::parse(super::Rust.builtin_catalog()).unwrap();
+        assert_eq!(super::builtin_catalog(), ts.with(rust));
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! For every `fixtures/<rule>/<name>/` with an `entry.json`, and every golden it has
 //! (`expected.trace`, `expected.level-file.trace`, ...), runs the analyzer at Tier 1 and
-//! Tier 2 and diffs each run against the golden's lines for that tier.
+//! Tier 2 and diffs each run against the golden's lines for that tier. Rust fixtures
+//! (`fixtures/rust/`) are crates, read at Tier 1 both times: Rust has no Tier 2.
 //!
 //! - Goldens listed in `fixtures/PENDING` must FAIL; once one passes, this test fails
 //!   until its line is deleted, so progress is always recorded. A function-level golden is
@@ -90,7 +91,9 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
         return Err(format!("{} is not in canonical order; expected:\n{}", golden_path.display(), golden.canonical()));
     }
     let entry = Entry::load(&dir.join("entry.json")).map_err(|e| e.to_string())?;
-    let src = dir.join("src");
+    // A Rust fixture is a crate: its `Cargo.toml` beside `entry.json`, its code under `src/`. Others are `src/`.
+    let src = if dir.join("Cargo.toml").is_file() { dir.to_path_buf() } else { dir.join("src") };
+    let tsconfig = Some(dir.join("tsconfig.json")).filter(|p| p.is_file());
     // A fixture may extend the built-in catalog, as a project does in .flowmap/catalog.toml.
     let catalog = match fs::read_to_string(dir.join("catalog.toml")) {
         Ok(text) => flowmap_core::builtin_catalog().with(Catalog::parse(&text)?),
@@ -103,13 +106,8 @@ fn run(dir: &Path, level: Level, bless: bool) -> Result<(), String> {
     };
     let mut runs = Vec::new();
     for tier in [Tier::One, Tier::Two] {
-        let opts = Options {
-            tsconfig: Some(dir.join("tsconfig.json")),
-            tsc: tsc(),
-            catalog: catalog.clone(),
-            names: names.clone(),
-            ..Options::new(tier, level)
-        };
+        let opts =
+            Options { tsconfig: tsconfig.clone(), tsc: tsc(), catalog: catalog.clone(), names: names.clone(), ..Options::new(tier, level) };
         let got = analyze(&src, &entry, &opts).map_err(|e| format!("tier {tier:?}: {e}"))?.canonical();
         runs.push(got);
     }

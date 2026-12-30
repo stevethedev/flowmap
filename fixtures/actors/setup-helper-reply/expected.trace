@@ -1,0 +1,4 @@
+actor Client : handler routes.ts:18
+exchange actor:Client -> routes.ts#noteRoutes : {request} -> {note}
+exchange routes.ts#noteRoutes -> routes.ts#loadTemplate : ∅ -> {template}
+annotate routes.ts#noteRoutes : creates {note} from {request, template}

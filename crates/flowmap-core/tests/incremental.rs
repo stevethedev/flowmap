@@ -70,8 +70,11 @@ fn fixture_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        // The kept compiler is TypeScript's: a fixture with no tsconfig (Rust's crates) has none.
         if dir.join("entry.json").is_file() {
-            out.push(dir);
+            if dir.join("tsconfig.json").is_file() {
+                out.push(dir);
+            }
             continue;
         }
         for e in fs::read_dir(&dir).unwrap().flatten() {

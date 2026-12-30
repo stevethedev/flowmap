@@ -1,0 +1,6 @@
+actor Client : handler src/lib.rs:9
+actor FileSystem : answers fs.read_to_string
+exchange actor:Client -> src/lib.rs#app : {id} -> {read_to_string()}
+exchange src/lib.rs#app -> actor:FileSystem : {format!()} -> {read_to_string()}
+annotate src/lib.rs#app : creates {format!()} from {NOTES, id}
+name NOTES : src/lib.rs#app=dir
