@@ -1,0 +1,129 @@
+//! Finding the method a call reaches, by what the code says statically: a constant's class methods
+//! (`Store.save`), `self`'s methods for a call with no receiver, and an object's methods when the walk knows its
+//! class (`Mailer.new(…).deliver`). Nothing about Ruby's run-time lookup is guessed: superclasses, modules
+//! mixed in and `method_missing` are not followed yet, so such calls leave the code (Rule 1.6).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::facts::{FileFacts, MethodFact};
+
+/// A method a call reaches: its box id, its file and its facts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Callee<'c> {
+    pub(crate) file: &'c str,
+    pub(crate) fact: &'c MethodFact,
+}
+
+impl Callee<'_> {
+    pub(crate) fn id(&self) -> String {
+        format!("{}#{}", self.file, self.fact.local_id())
+    }
+}
+
+/// What a call's name finds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Found<'c> {
+    /// One method, in one file.
+    One(Callee<'c>),
+    /// Definitions in several files: which one runs depends on load order, which nothing here knows.
+    Several(usize),
+    None,
+}
+
+/// Every method and class of the code, for lookups.
+#[derive(Debug, Default)]
+pub(crate) struct Index<'c> {
+    /// By owner (`None` at the top level), whether it is the owner's own, and name; each file's last
+    /// definition, as Ruby keeps the last.
+    methods: BTreeMap<(Option<&'c str>, bool, &'c str), BTreeMap<&'c str, &'c MethodFact>>,
+    /// Every class and module some file opens.
+    owners: BTreeSet<&'c str>,
+    /// The names of instance methods, for telling a call on a value of no known class that it may reach the code.
+    instance_names: BTreeSet<&'c str>,
+}
+
+impl<'c> Index<'c> {
+    pub(crate) fn new(facts: &'c BTreeMap<String, FileFacts>) -> Self {
+        let mut index = Self::default();
+        for (file, f) in facts {
+            index.owners.extend(f.owners.iter().map(String::as_str));
+            for m in &f.methods {
+                let key = (m.owner.as_deref(), m.singleton, m.name.as_str());
+                index.methods.entry(key).or_default().insert(file.as_str(), m);
+                if !m.singleton && m.owner.is_some() {
+                    index.instance_names.insert(m.name.as_str());
+                }
+            }
+        }
+        index
+    }
+
+    /// The method `name` of `owner`: its own when `singleton`, its instances' otherwise.
+    pub(crate) fn method(&self, owner: Option<&str>, singleton: bool, name: &str) -> Found<'c> {
+        match self.methods.get(&(owner, singleton, name)) {
+            None => Found::None,
+            Some(defs) if defs.len() > 1 => Found::Several(defs.len()),
+            Some(defs) => defs.iter().next().map_or(Found::None, |(file, fact)| Found::One(Callee { file, fact })),
+        }
+    }
+
+    /// The class or module a constant written inside `nesting` names: the innermost that some file opens,
+    /// as Ruby looks a constant up through the lexical scope (`Store` inside `App` is `App::Store`, else `Store`).
+    pub(crate) fn constant(&self, nesting: Option<&str>, written: &str) -> Option<&'c str> {
+        if let Some(top) = written.strip_prefix("::") {
+            return self.owners.get(top).copied();
+        }
+        let mut scope = nesting.unwrap_or_default();
+        loop {
+            let full = if scope.is_empty() { written.to_owned() } else { format!("{scope}::{written}") };
+            if let Some(found) = self.owners.get(full.as_str()) {
+                return Some(found);
+            }
+            if scope.is_empty() {
+                return None;
+            }
+            scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
+        }
+    }
+
+    /// Whether some class of the code has an instance method called `name`.
+    pub(crate) fn has_instance_method(&self, name: &str) -> bool {
+        self.instance_names.contains(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts;
+
+    fn read(list: &[(&str, &str)]) -> BTreeMap<String, FileFacts> {
+        list.iter().map(|(rel, text)| ((*rel).to_owned(), facts::read(text).unwrap())).collect()
+    }
+
+    #[test]
+    fn constants_are_looked_up_from_the_innermost_scope() {
+        let code = read(&[("a.rb", "module App\n  module Store; end\nend\nmodule Store; end\nmodule Other; end\n")]);
+        let index = Index::new(&code);
+        assert_eq!(index.constant(Some("App"), "Store"), Some("App::Store"));
+        assert_eq!(index.constant(Some("App::Deep"), "Other"), Some("Other"));
+        assert_eq!(index.constant(Some("App"), "::Store"), Some("Store"));
+        assert_eq!(index.constant(None, "Missing"), None);
+    }
+
+    #[test]
+    fn methods_by_owner_kind_and_name_and_ones_defined_twice() {
+        let code = read(&[
+            ("a.rb", "class A\n  def self.make; end\n  def run; end\n  def run(x); end\nend\ndef helper; end\n"),
+            ("b.rb", "class B\n  def go; end\nend\n"),
+            ("c.rb", "class B\n  def go; end\nend\n"),
+        ]);
+        let index = Index::new(&code);
+        assert!(matches!(index.method(Some("A"), true, "make"), Found::One(c) if c.id() == "a.rb#A.make"));
+        assert!(matches!(index.method(Some("A"), false, "make"), Found::None));
+        assert!(matches!(index.method(Some("A"), false, "run"), Found::One(c) if c.fact.line == 4));
+        assert!(matches!(index.method(None, false, "helper"), Found::One(c) if c.id() == "a.rb#helper"));
+        assert!(matches!(index.method(Some("B"), false, "go"), Found::Several(2)));
+        assert!(index.has_instance_method("run") && !index.has_instance_method("make"));
+    }
+}

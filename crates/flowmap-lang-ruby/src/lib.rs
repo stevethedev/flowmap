@@ -2,13 +2,16 @@
 //! prism, Ruby's own parser, and never runs anything in them: no `ruby`, no Bundler, no Rake, no gem's code.
 //! Tier 1 only.
 //!
-//! So far it reads the code ([`facts`]) and reports a use case's entry: the actor's exchange with the entry
-//! method, its named parameters as what the actor gives. The walk through the entry's body comes next.
+//! It reads the code ([`facts`]), finds what each call reaches ([`resolve`]) and walks a use case from its
+//! entry method ([`walk`], Rules 1, 2 and 4): the actor gives the entry its named parameters and gets back
+//! what it returns.
 //!
 //! An entry names a method by file and its Ruby name: `app/models/user.rb#Admin::User#save` for an instance
 //! method, `…#Admin::User.find` for a class method, `lib/tasks.rb#helper` at the top level.
 
 mod facts;
+mod resolve;
+mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,11 +21,13 @@ use flowmap_model::catalog::Catalog;
 use flowmap_model::diagnostics::{Broken, Diagnostics};
 use flowmap_model::health::Health;
 use flowmap_model::lang::{Done, Files, Kept, Language, Session, Settings, entry_file};
-use flowmap_model::model::{Datum, Exchange, Model, Names, Parts};
+use flowmap_model::model::{Datum, Exchange, Model, Names};
 use flowmap_model::suggestion::Suggestion;
 use flowmap_model::{AnalyzeError, Entry};
 
 use crate::facts::{FileFacts, MethodFact};
+use crate::resolve::{Callee, Index};
+use crate::walk::{Sources, Walk};
 
 /// The Ruby language: `.rb`, `.rake` and `.ru` files, and `Rakefile`s.
 #[derive(Clone, Copy, Debug, Default)]
@@ -84,34 +89,42 @@ fn unread_site(site: &str) -> String {
     format!("{site}: Ruby entries by site are not read yet")
 }
 
-/// The model of `entry`: the actor hands the entry method its named parameters and gets back nothing yet; the
-/// walk through its body is still to come.
-fn model(code: &Code, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
+/// The model of `entry` in `files`: the actor hands the entry method its named parameters, and the walk follows
+/// its body from there; the actor gets back what the entry returns.
+fn model(code: &Code, files: &Files, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
     if let Some(site) = &entry.site {
         return Err(AnalyzeError::SiteNotFound(unread_site(site)));
     }
     let (file, m) = code.method(&entry.entry).ok_or_else(|| AnalyzeError::EntryNotFound(entry.entry.clone()))?;
     let at = format!("{file}:{}", m.line);
-    let mut parts = Parts::default();
-    parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
-    parts.code.insert(entry.entry.clone(), at.clone());
+    let index = Index::new(&code.facts);
+    let sources =
+        Sources::new(files.as_slice().iter().filter(|(rel, _)| code.facts.contains_key(rel)).map(|(r, t)| (r.as_str(), t.as_str())));
+    let mut walk = Walk::new(&index, &sources);
+    walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
+    let mut params = BTreeMap::new();
     let mut given = BTreeSet::new();
     for p in &m.params {
-        parts.data.push(Datum {
+        let d = walk.given(Datum {
             name: Some(p.name.clone()),
             site: Some(at.clone()),
             at: Some(at.clone()),
+            optional: p.optional,
             // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
             locals: vec![(entry.entry.clone(), p.name.clone())],
             ..Datum::default()
         });
-        given.insert(parts.data.len() - 1);
+        params.insert(p.name.clone(), d);
+        given.insert(d);
     }
+    let got = walk.enter(Callee { file, fact: m }, params);
+    let mut parts = walk.parts;
+    parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
     parts.exchanges.push(Exchange {
         asker: format!("actor:{}", entry.actor),
         answerer: entry.entry.clone(),
         given,
-        got: BTreeSet::new(),
+        got,
         case: 0,
         when: None,
         written: None,
@@ -164,7 +177,7 @@ impl Language for Ruby {
     }
 
     fn analyze_files(&self, _root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<Model, AnalyzeError> {
-        model(&Code::read(files), entry, &settings.names)
+        model(&Code::read(files), files, entry, &settings.names)
     }
 
     fn analyze_each(
@@ -175,12 +188,13 @@ impl Language for Ruby {
         stop: &AtomicBool,
         done: &Done<'_>,
     ) -> Result<(), AnalyzeError> {
-        let code = Code::read(&Files::load(src, self)?);
+        let files = Files::load(src, self)?;
+        let code = Code::read(&files);
         for (i, (entry, names)) in cases.iter().enumerate() {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            done(i, model(&code, entry, names));
+            done(i, model(&code, &files, entry, names));
         }
         Ok(())
     }
@@ -232,6 +246,99 @@ mod tests {
         ("app/models/todo.rb", "class Todo\n  def self.add(title, done: false, &_)\n    new(title).save\n  end\n\n  def save; end\nend\n"),
         ("Rakefile", "task :default do\n  Todo.add(\"x\")\nend\n"),
     ];
+
+    /// The function-level trace of `entry` in `list`, run by the Host.
+    fn trace(list: &[(&str, &str)], e: &str) -> String {
+        let mut by_host = entry(e);
+        by_host.actor = "Host".into();
+        Ruby.analyze_files(Path::new("."), &files(list), &by_host, &settings()).unwrap().trace_at(Level::Function).to_string()
+    }
+
+    // The fixtures exchanges/basic, identity/rename and annotations/projections, in Ruby: the same traces.
+
+    const BASIC: [(&str, &str); 2] = [
+        (
+            "app.rb",
+            "require_relative \"cards\"\n\nmodule App\n  def self.on_submit(name, email, phone = nil)\n    card = Cards.make_card(name, email, phone)\n    card\n  end\nend\n",
+        ),
+        (
+            "cards.rb",
+            "module Cards\n  def self.make_card(name, email, phone = nil)\n    { name: name, email: email, phone: phone }\n  end\nend\n",
+        ),
+    ];
+
+    #[test]
+    fn exchanges_basic() {
+        let expected = "\
+actor Host : entry app.rb#App.on_submit
+exchange actor:Host -> app.rb#App.on_submit : {email, name, phone?} -> {card}
+exchange app.rb#App.on_submit -> cards.rb#Cards.make_card : {email, name, phone?} -> {card}
+annotate cards.rb#Cards.make_card : creates {card} from {email, name, phone?}
+";
+        assert_eq!(trace(&BASIC, "app.rb#App.on_submit"), expected);
+    }
+
+    const RENAME: [(&str, &str); 2] = [
+        (
+            "app.rb",
+            "module App\n  def self.on_save(draft)\n    confirmation = Store.save(draft, { tag: \"note\" })\n    confirmation\n  end\nend\n",
+        ),
+        (
+            "store.rb",
+            "module Store\n  def self.save(doc, opts)\n    receipt = persist(doc, opts[:tag])\n    receipt\n  end\n\n  def self.persist(record, tag)\n    { id: record.length, tag: tag }\n  end\nend\n",
+        ),
+    ];
+
+    const RENAMED: &str = "\
+actor Host : entry app.rb#App.on_save
+exchange actor:Host -> app.rb#App.on_save : {draft} -> {receipt}
+exchange app.rb#App.on_save -> store.rb#Store.save : {draft, tag} -> {receipt}
+exchange store.rb#Store.save -> store.rb#Store.persist : {draft, tag} -> {receipt}
+annotate app.rb#App.on_save : creates {tag}
+annotate store.rb#Store.persist : creates {receipt} from {draft, tag}
+name draft : app.rb#App.on_save=draft store.rb#Store.persist=record store.rb#Store.save=doc
+name receipt : app.rb#App.on_save=confirmation store.rb#Store.save=receipt
+name tag : app.rb#App.on_save=tag store.rb#Store.persist=tag store.rb#Store.save=opts.tag
+";
+
+    #[test]
+    fn identity_rename() {
+        assert_eq!(trace(&RENAME, "app.rb#App.on_save"), RENAMED);
+    }
+
+    #[test]
+    fn a_bare_keyword_argument_is_the_hash_it_makes() {
+        let mut bare = RENAME;
+        bare[0].1 =
+            "module App\n  def self.on_save(draft)\n    confirmation = Store.save(draft, tag: \"note\")\n    confirmation\n  end\nend\n";
+        assert_eq!(trace(&bare, "app.rb#App.on_save"), RENAMED);
+    }
+
+    const PROJECTIONS: [(&str, &str); 2] = [
+        (
+            "order.rb",
+            "module Order\n  def self.summarize(order)\n    items = order.fetch(:items)\n    coupon = order[:coupon]\n    t = Sum.total(items)\n    summary = { total: t, coupon: coupon }\n    summary\n  end\nend\n",
+        ),
+        (
+            "sum.rb",
+            "module Sum\n  def self.total(items)\n    sum = 0\n    items.each { |item| sum += item.fetch(:price) }\n    sum\n  end\nend\n",
+        ),
+    ];
+
+    #[test]
+    fn annotations_projections() {
+        let expected = "\
+actor Host : entry order.rb#Order.summarize
+exchange actor:Host -> order.rb#Order.summarize : {order} -> {summary}
+exchange order.rb#Order.summarize -> sum.rb#Sum.total : {items} -> {sum}
+annotate order.rb#Order.summarize : creates {summary} from {coupon?, sum}
+annotate sum.rb#Sum.total : creates {sum} from {items}
+name sum : order.rb#Order.summarize=t sum.rb#Sum.total=sum
+part coupon of order
+part items of order
+";
+        assert_eq!(trace(&PROJECTIONS, "order.rb#Order.summarize"), expected);
+    }
 
     #[test]
     fn keeps_ruby_sources_and_skips_gems_and_runtime_output() {
@@ -292,7 +399,7 @@ mod tests {
         let f = files(&[("lib/echo.rb", "def echo(_) = _\n")]);
         let m = Ruby.analyze_files(Path::new("."), &f, &entry("lib/echo.rb#echo"), &settings()).unwrap();
         let trace = m.trace_at(Level::Function).to_string();
-        assert!(trace.contains("exchange actor:User -> lib/echo.rb#echo : {_} -> ∅"), "{trace}");
+        assert!(trace.contains("exchange actor:User -> lib/echo.rb#echo : {_} -> {_}"), "{trace}");
     }
 
     #[test]
@@ -304,6 +411,33 @@ mod tests {
         assert!(trace.contains(": {_, done, heading} -> ∅"), "{trace}");
         assert!(trace.contains("name heading : app/models/todo.rb#Todo.add=title"), "{trace}");
         assert_eq!(m.label_of("app/models/todo.rb#Todo.add=done").as_deref(), Some("done"));
+    }
+
+    const OBJECTS: [(&str, &str); 4] = [
+        (
+            "app.rb",
+            "class App\n  def self.run(input, other)\n    cart = Cart.new(input)\n    total = cart.total\n    \
+             other.total\n    each_line { |l| l }\n    Shared.go(total)\n  end\n\n  def self.each_line\n    \
+             yield 1\n  end\nend\n",
+        ),
+        (
+            "cart.rb",
+            "class Cart\n  def initialize(items)\n    @items = items\n  end\n\n  def total\n    sum = @items.sum\n    sum\n  end\nend\n",
+        ),
+        ("a.rb", "class Shared\n  def self.go(x) = x\nend\n"),
+        ("b.rb", "class Shared\n  def self.go(x) = x\nend\n"),
+    ];
+
+    #[test]
+    fn objects_are_made_by_new_and_their_methods_run() {
+        let t = trace(&OBJECTS, "app.rb#App.run");
+        // `initialize` runs (its name for the input is recorded), and is sliced away: what it sets is not
+        // read back yet, since instance variables are not followed across methods.
+        assert!(t.contains("name input : app.rb#App.run=input cart.rb#Cart#initialize=items"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#total : {cart} -> {sum}"), "{t}");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch other.total"), "{t}");
+        assert!(t.contains("gap app.rb#App.each_line : unresolved-call yield to the block it is given"), "{t}");
+        assert!(t.contains("gap app.rb#App.run : unresolved-call Shared.go is defined in 2 files"), "{t}");
     }
 
     #[test]

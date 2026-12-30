@@ -39,8 +39,11 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
                       Its fixtures are crates (`fixtures/rust/`, `Cargo.toml` beside `entry.json`); tests/compile.rs
                       compiles each with rustc against `fixtures/_stubs/rust/`
 crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by owner,
-                      their named parameters); so far a use case is the actor's exchange with its entry method; suggest
-                      finds none yet; not yet in `Languages::default`
+                      their named parameters), resolve.rs (methods by owner and kind, constants looked up lexically),
+                      walk.rs (Rules 1, 2, 4 from the entry's body: calls to the code's methods, `Class.new` and
+                      `initialize`, hash parts by key, outside calls and their blocks); suggest finds none yet; not yet
+                      in `Languages::default`, so its fixtures are tests in lib.rs (the TS traces of exchanges/basic,
+                      identity/rename, annotations/projections)
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
@@ -109,7 +112,13 @@ npm run changeset                                # a changelog note for a change
   bans `ruby-prism` outside `flowmap-lang-ruby`. No `ruby`, Bundler or Rake: Gemfiles are not read yet. A file with
   any syntax error has no facts (prism recovers, but half a file would look whole). Entries name methods the Ruby way:
   `file#Admin::User#save` (instance), `file#Admin::User.find` (the owner's own: `def self.x`, `class << self`).
-  Methods made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts; the walk will gap them.
+  Methods made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts.
+  The walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new`
+  makes an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class
+  is that class's. A name some class defines, called on a value of no known class, is a `dynamic-dispatch` gap; a
+  method defined in several files is `unresolved-call`, and so is `yield`. `h.fetch(:k)` bound to a name is part `k`,
+  `h[:k]` and `h.dig(:k)` an optional one; a `nil` default makes a parameter optional. Blocks share their method's
+  frame. Not yet: instance variables across methods (Rule 3), superclasses and mixins, blocks given to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
