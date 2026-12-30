@@ -47,6 +47,14 @@ pub struct TreeNode {
 pub struct Tree {
     pub nodes: BTreeMap<String, TreeNode>,
     groups: Groups,
+    /// For each folder or file of the tree that a group could hold, the group that holds it, if any: worked out
+    /// once while the tree is built, so `chain` (and every `fold`) runs no glob for the tree's own boxes.
+    holders: BTreeMap<String, Option<String>>,
+}
+
+/// Whether a group could stand between `parent` and `child`: a folder's (or the system's) folder or file.
+fn holdable(parent: &str, child: &str) -> bool {
+    matches!(kind_of(parent), BoxKind::System | BoxKind::Folder) && matches!(kind_of(child), BoxKind::Folder | BoxKind::File)
 }
 
 /// The chain of containers from the system down to `b`, `b` included, as its id names them.
@@ -143,7 +151,7 @@ impl Tree {
     /// If a box's parent is not in the tree, which building it from `trace` rules out.
     #[must_use]
     pub fn grouped(trace: &Trace, system: &str, groups: Groups) -> Self {
-        let mut t = Self { nodes: BTreeMap::new(), groups };
+        let mut t = Self { nodes: BTreeMap::new(), groups, holders: BTreeMap::new() };
         t.add(SYSTEM, system);
         for l in &trace.lines {
             for b in boxes_of(&l.fact, l.kind) {
@@ -180,11 +188,10 @@ impl Tree {
         let mut prev: Option<&str> = None;
         for id in &plain {
             if let Some(p) = prev
-                && matches!(kind_of(p), BoxKind::System | BoxKind::Folder)
-                && matches!(kind_of(id), BoxKind::Folder | BoxKind::File)
-                && let Some(g) = self.groups.holder(p, id)
+                && holdable(p, id)
+                && let Some(g) = self.holders.get(id).map_or_else(|| self.groups.holder(p, id).map(|g| g.id.as_str()), Option::as_deref)
             {
-                out.push(g.id.clone());
+                out.push(g.to_owned());
             }
             out.push(id.clone());
             prev = Some(id);
@@ -192,7 +199,25 @@ impl Tree {
         out
     }
 
+    /// Works out once which group holds each box of `b`'s plain chain that one could hold.
+    fn learn_holders(&mut self, b: &str) {
+        if self.groups.is_empty() {
+            return;
+        }
+        let plain = chain(b);
+        for pair in plain.windows(2) {
+            if let [p, id] = pair
+                && holdable(p, id)
+                && !self.holders.contains_key(id)
+            {
+                let holder = self.groups.holder(p, id).map(|g| g.id.clone());
+                self.holders.insert(id.clone(), holder);
+            }
+        }
+    }
+
     fn add(&mut self, b: &str, system: &str) {
+        self.learn_holders(b);
         let mut parent: Option<String> = None;
         for id in self.chain(b) {
             if self.nodes.contains_key(&id) {
@@ -700,6 +725,8 @@ mod tests {
         let t = grouped();
         assert_eq!(t.chain("a/c.ts#g"), [".", "a/", "group:a/|drawing", "a/c.ts", "a/c.ts#g"]);
         assert_eq!(t.chain("a/b/x.ts#f"), [".", "a/", "a/b/", "a/b/x.ts", "a/b/x.ts#f"]);
+        // A box the tree has not seen is still placed by the globs.
+        assert_eq!(t.chain("a/d.js#z"), [".", "a/", "group:a/|drawing", "a/d.js", "a/d.js#z"]);
         let g = &t.nodes["group:a/|drawing"];
         assert_eq!((g.kind, g.label.as_str(), g.note.as_deref()), (BoxKind::Group, "Drawing", Some("Makes the blob")));
         assert_eq!(g.children, ["a/c.ts", "a/d.ts"]);
