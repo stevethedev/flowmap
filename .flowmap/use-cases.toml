@@ -17,3 +17,10 @@ title = "flowmap"
 source = "."
 entry = "crates/flowmap-cli/src/main.rs#main"
 actor = "User"
+
+# The desktop app's `main`, read by the Rust frontend: it hands Tauri the app (`flowmap_app::run`).
+["flowmap-app"]
+title = "flowmap-app"
+source = "."
+entry = "crates/flowmap-app/src/main.rs#main"
+actor = "User"
