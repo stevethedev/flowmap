@@ -251,7 +251,10 @@ npm run changeset                                # a changelog note for a change
    `open_code` finds the place again, checks it with `editor::inside` (inside the source folder, no `..`, no link,
    a file) and hands one URL or path to `open` / `xdg-open` / `rundll32` as a single argument. Editors by URL
    scheme (`editor::EDITORS`: vscode, cursor, idea, webstorm, zed, default), chosen in the inspector and kept in
-   the store's `settings` table. Webview `CodePlaces` in the inspector for a box or a line.
+   the store's `settings` table. Webview `CodePlaces` in the inspector for a box or a line. Paths lose Windows'
+   verbatim prefix (`editor::plain`). On Windows nothing registers `idea://` or `webstorm://`, so those run the IDE's
+   launcher (`idea64.exe --line N <file>`, `editor::find_ide`: the installer's and Toolbox's folders, newest `.exe`,
+   no links, never a `.cmd`).
    Hedge `hedge build` (`fixtures/acceptance/hedge-build/`): **done**, Tier 1 from the repository root. Run with
    `FLOWMAP_HEDGE=/tmp/hedge` (clone hedge-lang/hedge, check out `8ebde9f`; nothing to install); it also fails over
    `FLOWMAP_HEDGE_SECONDS` (default 60, CI 180). The walk entered a function once per call path, which is
