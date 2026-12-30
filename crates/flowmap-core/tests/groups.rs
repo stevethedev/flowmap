@@ -93,3 +93,15 @@ fn a_group_whose_members_are_gone_is_reported() {
     let problems: Vec<(String, String)> = g.check(&children).into_iter().map(|p| (p.group, p.problem)).collect();
     assert_eq!(problems, [("Old storage".to_owned(), "`legacy` matches nothing in `src/`".to_owned())]);
 }
+
+#[test]
+fn search_names_a_members_group_by_its_name() {
+    let m = model();
+    let tree = Tree::grouped(&m.trace_at(Level::Function), "src", groups());
+    let hits = view::search(&m, &tree, "data", 10);
+    let data = hits.iter().find(|h| h.box_id == "data/").unwrap();
+    assert_eq!(data.detail, "Persistence");
+    // Deeper boxes still say which folder they are in.
+    let store = view::search(&m, &tree, "store.ts", 10).into_iter().find(|h| h.box_id == "data/store.ts").unwrap();
+    assert_eq!(store.detail, "data/");
+}

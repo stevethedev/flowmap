@@ -538,7 +538,8 @@ pub fn search(model: &Model, tree: &Tree, query: &str, limit: usize) -> Vec<Hit>
                 .as_ref()
                 .and_then(|p| tree.nodes.get(p))
                 .filter(|p| p.kind != BoxKind::System)
-                .map(|p| p.id.clone())
+                // A group's id is not a path: it is named by its label.
+                .map(|p| if p.kind == BoxKind::Group { p.label.clone() } else { p.id.clone() })
                 .unwrap_or_default();
             hits.push((score, Hit { kind: HitKind::Box, box_id: n.id.clone(), label: n.label.clone(), detail, datum: None }));
         }
