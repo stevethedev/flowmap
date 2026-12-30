@@ -1,4 +1,4 @@
-# Acceptance checks for Flowmap's own `flowmap` command, read by the Rust frontend (spec: Acceptance: flowmap).
+# Acceptance checks for Flowmap's own `flowmap` command, read by the Rust frontend (spec: Acceptance: flowmap analyze).
 # Corpus: Flowmap at commit d3ab621, from the repository root. Tier 1 (Rust has no Tier 2); nothing to build.
 # Check kinds as in ../excalidraw-export-png/checks.txt. The test also fails when the analysis takes longer
 # than FLOWMAP_SELF_SECONDS (default 2).
