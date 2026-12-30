@@ -1,8 +1,19 @@
+version = 1
+
+# The webview's Open folder: TopBar's button calls the `onOpenFolder` prop, which Workspace hands `openFolder`
+# (event = the prop's name without `on`).
 [open-folder]
 title = "Open folder"
 source = "crates/flowmap-app/ui/src"
 tsconfig = "crates/flowmap-app/ui/tsconfig.json"
 entry = "App.tsx#Workspace"
 actor = "User"
-event = "Click"
+event = "OpenFolder"
 site = "App.tsx:openFolder"
+
+# The `flowmap` command, read by the Rust frontend (spec: Acceptance: flowmap analyze).
+[flowmap]
+title = "flowmap"
+source = "."
+entry = "crates/flowmap-cli/src/main.rs#main"
+actor = "User"
