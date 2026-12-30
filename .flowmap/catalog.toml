@@ -67,3 +67,56 @@ function = "Builder.new"
 [[ignore]]
 module = "tauri_plugin_updater"
 function = "Builder.build"
+
+# serde_json and toml turn data from one form into another: no actor. An ignored call still makes its result from
+# its arguments.
+[[ignore]]
+module = "serde_json"
+function = "to_string_pretty"
+
+[[ignore]]
+module = "serde_json"
+function = "from_str"
+
+[[ignore]]
+module = "toml"
+function = "from_str"
+
+# Comparing commits reads the repository's objects with gix (history.rs), from the `.git` folder: the file system
+# answers. Nothing in the repository runs.
+[[exchange]]
+module = "gix"
+function = "ThreadSafeRepository.discover_opts"
+actor = "FileSystem"
+
+[[exchange]]
+module = "gix"
+function = "Repository.head_commit"
+actor = "FileSystem"
+
+[[exchange]]
+module = "gix"
+function = "Repository.rev_parse_single"
+actor = "FileSystem"
+
+[[exchange]]
+module = "gix"
+function = "Repository.find_object"
+actor = "FileSystem"
+
+# gix's options, its thread-local handle and its tree recorder are made in memory.
+[[ignore]]
+module = "gix"
+function = "ThreadSafeRepository.to_thread_local"
+
+[[ignore]]
+module = "gix"
+function = "discover.upwards.Options.default"
+
+[[ignore]]
+module = "gix"
+function = "open.Options.isolated"
+
+[[ignore]]
+module = "gix"
+function = "traverse.tree.Recorder.default"
