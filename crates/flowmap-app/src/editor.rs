@@ -270,19 +270,19 @@ mod tests {
         // The standalone installer.
         let standalone = program_files.join("JetBrains/IntelliJ IDEA 2025.3/bin/idea64.exe");
         exe_at(&standalone, old);
-        assert_eq!(find_ide(&roots, &IDEA), Some(standalone.clone()));
+        assert_eq!(find_ide(&roots, &IDEA).as_deref(), Some(standalone.as_path()));
         assert_eq!(find_ide(&roots, &WEBSTORM), None);
 
         // Old Toolbox, updated later: the newest launcher wins.
         let toolbox = local.join("JetBrains/Toolbox/apps/IDEA-U/ch-0/261.123.4/bin/idea64.exe");
         exe_at(&toolbox, old + day);
-        assert_eq!(find_ide(&roots, &IDEA), Some(toolbox));
+        assert_eq!(find_ide(&roots, &IDEA).as_deref(), Some(toolbox.as_path()));
 
         // Toolbox 2, newer still; its script is never what runs.
         let programs = local.join("Programs/IntelliJ IDEA Ultimate/bin/idea64.exe");
         exe_at(&programs, old + 2 * day);
         exe_at(&local.join("JetBrains/Toolbox/scripts/idea.cmd"), old + 3 * day);
-        assert_eq!(find_ide(&roots, &IDEA), Some(programs.clone()));
+        assert_eq!(find_ide(&roots, &IDEA).as_deref(), Some(programs.as_path()));
 
         // A launcher reached through a link is not run.
         #[cfg(unix)]
@@ -293,7 +293,7 @@ mod tests {
             let other = tmp.join("elsewhere/bin");
             exe_at(&other.join("idea64.exe"), old + 4 * day);
             std::os::unix::fs::symlink(&other, program_files.join("JetBrains/IntelliJ IDEA 2026.1")).unwrap();
-            assert_eq!(find_ide(&roots, &IDEA), Some(programs));
+            assert_eq!(find_ide(&roots, &IDEA).as_deref(), Some(programs.as_path()));
         }
         drop(std::fs::remove_dir_all(&tmp));
     }
