@@ -111,6 +111,29 @@ fn constant(node: &Node<'_>) -> String {
     }
 }
 
+/// Whether a constant path starts at the top (`::A::B`): its leftmost part has no parent.
+fn from_the_top(path: &Node<'_>) -> bool {
+    let mut part = path.as_constant_path_node();
+    while let Some(p) = part {
+        match p.parent() {
+            None => return true,
+            Some(parent) => part = parent.as_constant_path_node(),
+        }
+    }
+    false
+}
+
+/// Calls that make a class at run time from a block (`Class.new do … end`): its methods have no owner a fact can
+/// name, so the walk will report them.
+const CLASS_MAKERS: [(&str, &str); 4] = [("Class", "new"), ("Module", "new"), ("Struct", "new"), ("Data", "define")];
+
+fn makes_a_class(call: &ruby_prism::CallNode<'_>) -> bool {
+    let Some(receiver) = call.receiver() else { return false };
+    let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
+    let (receiver, method) = (constant(&receiver), text(&call.name()));
+    is_constant && CLASS_MAKERS.iter().any(|(r, m)| receiver == *r && method == *m)
+}
+
 /// Where the reader is: the owners it is inside, outermost first, and whether it is in a `class << x`.
 #[derive(Default)]
 struct Reader {
@@ -127,9 +150,8 @@ impl Reader {
     /// The owner a nested `class`/`module` named `name` gets: `::X` and paths inside a `class << x` start again.
     fn nested(&self, path: &Node<'_>) -> String {
         let name = constant(path);
-        let absolute = path.as_constant_path_node().is_some_and(|p| p.parent().is_none());
         match self.owners.last() {
-            Some(outer) if !absolute && !outer.singleton => format!("{}::{name}", outer.name),
+            Some(outer) if !from_the_top(path) && !outer.singleton => format!("{}::{name}", outer.name),
             _ => name,
         }
     }
@@ -167,11 +189,21 @@ impl<'pr> Visit<'pr> for Reader {
         self.within(Scope { name, singleton: true }, node.body());
     }
 
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if !makes_a_class(node) {
+            ruby_prism::visit_call_node(self, node);
+        } else if let Some(args) = node.arguments() {
+            // Its arguments (`Class.new(Base)`) are read; its block is the class being made.
+            self.visit_arguments_node(&args);
+        }
+    }
+
     fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
         let current = self.owners.last();
         let (owner, singleton) = match node.receiver() {
             None => (current.map(|s| s.name.clone()), current.is_some_and(|s| s.singleton)),
-            Some(r) if r.as_self_node().is_some() => (current.map(|s| s.name.clone()), current.is_some()),
+            // At the top level `self` is `main`, as in `class << self` there.
+            Some(r) if r.as_self_node().is_some() => (Some(current.map_or_else(|| "main".to_owned(), |s| s.name.clone())), true),
             Some(r) => (Some(constant(&r)), true),
         };
         self.methods.push(MethodFact {
@@ -256,6 +288,30 @@ mod tests {
     fn singleton_methods_belong_to_the_owner_itself() {
         let src = "class User\n  def self.find(id); end\n  class << self\n    def create(attrs); end\n  end\n  def name; end\nend\ndef Config.load; end\nclass << Registry\n  def add(x); end\nend\n";
         assert_eq!(ids(src), ["User.find", "User.create", "User#name", "Config.load", "Registry.add"]);
+    }
+
+    #[test]
+    fn a_path_from_the_top_starts_again_however_long() {
+        let src = "module Admin\n  class ::Top::User\n    def save; end\n  end\nend\n";
+        assert_eq!(ids(src), ["Top::User#save"]);
+    }
+
+    #[test]
+    fn top_level_singleton_methods_belong_to_main_written_either_way() {
+        let src = "def load; end\ndef self.load; end\nclass << self\n  def save; end\nend\n";
+        assert_eq!(ids(src), ["load", "main.load", "main.save"]);
+    }
+
+    #[test]
+    fn methods_of_classes_made_at_run_time_are_not_facts() {
+        let src = "class Host\n  Generated = Class.new(Base) do\n    def call(other); end\n  end\n  Point = Struct.new(:x) do\n    def norm; end\n  end\n  Mod = Module.new { def helper; end }\n  Pair = Data.define(:a) do\n    def swap; end\n  end\n  def call; end\nend\n";
+        assert_eq!(ids(src), ["Host#call"]);
+    }
+
+    #[test]
+    fn methods_in_other_blocks_stay_the_owners() {
+        let src = "module Trackable\n  included do\n    def track; end\n  end\nend\n";
+        assert_eq!(ids(src), ["Trackable#track"]);
     }
 
     #[test]

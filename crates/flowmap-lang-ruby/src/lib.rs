@@ -51,7 +51,8 @@ struct Code {
 impl Code {
     fn read(files: &Files) -> Self {
         let mut code = Self::default();
-        for (rel, text) in files.as_slice() {
+        // A snapshot may hold other languages' files: only Ruby's are read, as `Files::load` would pick them.
+        for (rel, text) in files.as_slice().iter().filter(|(rel, _)| Ruby.keeps(rel) == Kept::Source) {
             match facts::read(text) {
                 Ok(f) => {
                     code.facts.insert(rel.clone(), f);
@@ -78,11 +79,16 @@ impl Code {
     }
 }
 
+/// Why an entry with `site` cannot be analyzed yet: what `model` refuses it with and `check` reports.
+fn unread_site(site: &str) -> String {
+    format!("{site}: Ruby entries by site are not read yet")
+}
+
 /// The model of `entry`: the actor hands the entry method its named parameters and gets back nothing yet; the
 /// walk through its body is still to come.
 fn model(code: &Code, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
     if let Some(site) = &entry.site {
-        return Err(AnalyzeError::SiteNotFound(format!("{site}: Ruby entries by site are not read yet")));
+        return Err(AnalyzeError::SiteNotFound(unread_site(site)));
     }
     let (file, m) = code.method(&entry.entry).ok_or_else(|| AnalyzeError::EntryNotFound(entry.entry.clone()))?;
     let at = format!("{file}:{}", m.line);
@@ -90,8 +96,16 @@ fn model(code: &Code, entry: &Entry, names: &Names) -> Result<Model, AnalyzeErro
     parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
     parts.code.insert(entry.entry.clone(), at.clone());
     let mut given = BTreeSet::new();
-    for p in m.params.iter().filter(|p| p.name != "_") {
-        parts.data.push(Datum { name: Some(p.name.clone()), site: Some(at.clone()), at: Some(at.clone()), ..Datum::default() });
+    // `_` is a name like any other in Ruby: the body can read it.
+    for p in &m.params {
+        parts.data.push(Datum {
+            name: Some(p.name.clone()),
+            site: Some(at.clone()),
+            at: Some(at.clone()),
+            // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
+            locals: vec![(entry.entry.clone(), p.name.clone())],
+            ..Datum::default()
+        });
         given.insert(parts.data.len() - 1);
     }
     parts.exchanges.push(Exchange {
@@ -185,7 +199,11 @@ impl Language for Ruby {
                 id: id.clone(),
                 entry: e.entry.clone(),
                 site: e.site.clone(),
-                problem: code.method(&e.entry).is_none().then(|| format!("no method {} in {}", e.entry, entry_file(e))),
+                problem: if code.method(&e.entry).is_none() {
+                    Some(format!("no method {} in {}", e.entry, entry_file(e)))
+                } else {
+                    e.site.as_deref().map(unread_site)
+                },
                 candidates: Vec::new(),
                 key_site: None,
             })
@@ -262,6 +280,34 @@ mod tests {
     }
 
     #[test]
+    fn other_languages_files_in_a_snapshot_are_neither_read_nor_counted() {
+        let mut mixed = APP.to_vec();
+        mixed.extend([("web/index.ts", "export const x = {"), ("Cargo.toml", "[package]\nname = \"x\"\n")]);
+        let m = Ruby.analyze_files(Path::new("."), &files(&mixed), &entry("app/models/todo.rb#Todo.add"), &settings()).unwrap();
+        assert!(m.diagnostics.broken.is_empty(), "{:?}", m.diagnostics.broken);
+        assert_eq!(m.diagnostics.files, 2);
+    }
+
+    #[test]
+    fn an_underscore_parameter_is_still_given() {
+        let f = files(&[("lib/echo.rb", "def echo(_) = _\n")]);
+        let m = Ruby.analyze_files(Path::new("."), &f, &entry("lib/echo.rb#echo"), &settings()).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange actor:User -> lib/echo.rb#echo : {_} -> ∅"), "{trace}");
+    }
+
+    #[test]
+    fn a_name_given_in_the_app_renames_a_parameter() {
+        let mut s = settings();
+        s.names.0.insert("app/models/todo.rb#Todo.add=title".into(), "heading".into());
+        let m = Ruby.analyze_files(Path::new("."), &files(&APP), &entry("app/models/todo.rb#Todo.add"), &s).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains(": {_, done, heading} -> ∅"), "{trace}");
+        assert!(trace.contains("name heading : app/models/todo.rb#Todo.add=title"), "{trace}");
+        assert_eq!(m.label_of("app/models/todo.rb#Todo.add=done").as_deref(), Some("done"));
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {
@@ -271,13 +317,20 @@ mod tests {
         }
         std::fs::create_dir_all(dir.join("vendor/bundle")).unwrap();
         std::fs::write(dir.join("vendor/bundle/gem.rb"), "def (").unwrap();
-        let cases = [("add".to_owned(), entry("app/models/todo.rb#Todo.add")), ("gone".to_owned(), entry("app/models/todo.rb#Todo.old"))];
+        let mut sited = entry("app/models/todo.rb#Todo.add");
+        sited.site = Some("Rakefile:1".into());
+        let cases = [
+            ("add".to_owned(), entry("app/models/todo.rb#Todo.add")),
+            ("gone".to_owned(), entry("app/models/todo.rb#Todo.old")),
+            ("sited".to_owned(), sited),
+        ];
         let health = Ruby.check(&dir, &cases, &Catalog::default());
         let loaded = Files::load(&dir, &Ruby);
         std::fs::remove_dir_all(&dir).unwrap();
         let health = health.unwrap();
         assert!(health[0].problem.is_none());
         assert!(health[1].problem.is_some());
+        assert!(health[2].problem.as_deref().is_some_and(|p| p.contains("by site")), "{:?}", health[2]);
         let rels: Vec<String> = loaded.unwrap().into_vec().into_iter().map(|(rel, _)| rel).collect();
         assert_eq!(rels, ["Rakefile", "app/models/todo.rb"]);
     }
