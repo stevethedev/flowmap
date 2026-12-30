@@ -1,0 +1,366 @@
+//! One Ruby file's facts, read with prism and never run: the methods it defines, where, on what, and with
+//! which parameters.
+//!
+//! A method's owner is the class or module it is written in, by its constant path joined from the outermost
+//! (`Admin::User`), or the written expression when the path is not constant. `def self.x` and methods in
+//! `class << self` belong to the owner itself; `def obj.x` and `class << obj` to what is written there.
+//! Methods made at run time (`define_method`, `method_missing`, `Class.new do … end`) are not facts: nothing
+//! here runs, so they are what the walk will report as gaps.
+
+use ruby_prism::{ConstantId, FullName, Node, ParametersNode, Visit};
+
+/// What a file defines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FileFacts {
+    /// In the order they are written.
+    pub(crate) methods: Vec<MethodFact>,
+}
+
+/// A `def`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MethodFact {
+    /// The class or module it is defined on, `None` at the top level.
+    pub(crate) owner: Option<String>,
+    /// Whether it is a method of the owner itself (`def self.x`), not of its instances.
+    pub(crate) singleton: bool,
+    pub(crate) name: String,
+    pub(crate) params: Vec<Param>,
+    /// Where `def` is, counted from 1.
+    pub(crate) line: u32,
+}
+
+impl MethodFact {
+    /// Its name within its file, as an entry writes it after `#`: `Admin::User#save` for an instance method,
+    /// `Admin::User.find` for the owner's own, `helper` at the top level.
+    #[must_use]
+    pub(crate) fn local_id(&self) -> String {
+        self.owner
+            .as_ref()
+            .map_or_else(|| self.name.clone(), |owner| format!("{owner}{}{}", if self.singleton { "." } else { "#" }, self.name))
+    }
+}
+
+/// A named parameter. Anonymous ones (`*`, `**`, `&`, `...`) name nothing the code can use, so they are not
+/// facts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Param {
+    pub(crate) name: String,
+    pub(crate) kind: ParamKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParamKind {
+    /// `a`, or one name of `(a, b)`.
+    Required,
+    /// `a = 1`.
+    Optional,
+    /// `*rest`.
+    Rest,
+    /// `key:` or `key: 1`.
+    Keyword,
+    /// `**opts`.
+    KeywordRest,
+    /// `&block`.
+    Block,
+}
+
+/// The first error prism found in a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParseError {
+    pub(crate) line: u32,
+    pub(crate) message: String,
+}
+
+/// The facts of `text`, or its first syntax error. A file with any error has no facts, though prism recovers
+/// from them: a diagram of half a file would look whole.
+///
+/// # Errors
+///
+/// The first syntax error prism reports.
+pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
+    let result = ruby_prism::parse(text.as_bytes());
+    if let Some(e) = result.errors().next() {
+        let message = String::from_utf8_lossy(e.message()).into_owned();
+        return Err(ParseError { line: line_of(e.location().start_line()), message });
+    }
+    let mut reader = Reader::default();
+    reader.visit(&result.node());
+    Ok(FileFacts { methods: reader.methods })
+}
+
+/// prism counts lines from 1; a line it cannot have is line 1.
+fn line_of(line: i32) -> u32 {
+    u32::try_from(line).unwrap_or(1)
+}
+
+fn text(id: &ConstantId<'_>) -> String {
+    String::from_utf8_lossy(id.as_slice()).into_owned()
+}
+
+fn written(node: &Node<'_>) -> String {
+    String::from_utf8_lossy(node.location().as_slice()).into_owned()
+}
+
+/// A class or module's name as written: its constant path, else the expression's text.
+fn constant(node: &Node<'_>) -> String {
+    let full = node.as_constant_read_node().map(|n| n.full_name()).or_else(|| node.as_constant_path_node().map(|n| n.full_name()));
+    match full {
+        // `::X` is written from the top; the reader starts it again there, so the name drops the `::`.
+        Some(Ok(bytes)) => String::from_utf8_lossy(bytes.strip_prefix(b"::").unwrap_or(&bytes)).into_owned(),
+        _ => written(node),
+    }
+}
+
+/// Whether a constant path starts at the top (`::A::B`): its leftmost part has no parent.
+fn from_the_top(path: &Node<'_>) -> bool {
+    let mut part = path.as_constant_path_node();
+    while let Some(p) = part {
+        match p.parent() {
+            None => return true,
+            Some(parent) => part = parent.as_constant_path_node(),
+        }
+    }
+    false
+}
+
+/// Calls that make a class at run time from a block (`Class.new do … end`): its methods have no owner a fact can
+/// name, so the walk will report them.
+const CLASS_MAKERS: [(&str, &str); 4] = [("Class", "new"), ("Module", "new"), ("Struct", "new"), ("Data", "define")];
+
+fn makes_a_class(call: &ruby_prism::CallNode<'_>) -> bool {
+    let Some(receiver) = call.receiver() else { return false };
+    if receiver.as_constant_read_node().is_none() && receiver.as_constant_path_node().is_none() {
+        return false;
+    }
+    let (class, method) = (constant(&receiver), text(&call.name()));
+    CLASS_MAKERS.iter().any(|(c, m)| class == *c && method == *m)
+}
+
+/// Where the reader is: the owners it is inside, outermost first, and whether it is in a `class << x`.
+#[derive(Default)]
+struct Reader {
+    owners: Vec<Scope>,
+    methods: Vec<MethodFact>,
+}
+
+struct Scope {
+    name: String,
+    singleton: bool,
+}
+
+impl Reader {
+    /// The owner a nested `class`/`module` written as `path` gets: `::X` and paths inside a `class << x` start again.
+    fn nested(&self, path: &Node<'_>) -> String {
+        let name = constant(path);
+        match self.owners.last() {
+            Some(outer) if !from_the_top(path) && !outer.singleton => format!("{}::{name}", outer.name),
+            _ => name,
+        }
+    }
+
+    fn within(&mut self, scope: Scope, body: Option<Node<'_>>) {
+        self.owners.push(scope);
+        if let Some(body) = body {
+            self.visit(&body);
+        }
+        self.owners.pop();
+    }
+}
+
+impl<'pr> Visit<'pr> for Reader {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if let Some(superclass) = node.superclass() {
+            self.visit(&superclass);
+        }
+        let name = self.nested(&node.constant_path());
+        self.within(Scope { name, singleton: false }, node.body());
+    }
+
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        let name = self.nested(&node.constant_path());
+        self.within(Scope { name, singleton: false }, node.body());
+    }
+
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        let target = node.expression();
+        let name = match (target.as_self_node(), self.owners.last()) {
+            (Some(_), Some(outer)) => outer.name.clone(),
+            (Some(_), None) => "main".to_owned(),
+            (None, _) => constant(&target),
+        };
+        self.within(Scope { name, singleton: true }, node.body());
+    }
+
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if !makes_a_class(node) {
+            ruby_prism::visit_call_node(self, node);
+        } else if let Some(args) = node.arguments() {
+            // Its arguments (`Class.new(Base)`) are read; its block is the class being made, so it is not.
+            self.visit_arguments_node(&args);
+        }
+    }
+
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        let current = self.owners.last();
+        let (owner, singleton) = match node.receiver() {
+            None => (current.map(|s| s.name.clone()), current.is_some_and(|s| s.singleton)),
+            // At the top level `self` is `main`, as in `class << self` there.
+            Some(r) if r.as_self_node().is_some() => (Some(current.map_or_else(|| "main".to_owned(), |s| s.name.clone())), true),
+            Some(r) => (Some(constant(&r)), true),
+        };
+        self.methods.push(MethodFact {
+            owner,
+            singleton,
+            name: text(&node.name()),
+            params: node.parameters().map(|p| params(&p)).unwrap_or_default(),
+            line: line_of(node.location().start_line()),
+        });
+        // A `def` inside a method body defines on the same owner when it runs; the walk sees it there.
+        if let Some(body) = node.body() {
+            self.visit(&body);
+        }
+    }
+}
+
+/// The named parameters of a `def`, in the order they are written.
+fn params(p: &ParametersNode<'_>) -> Vec<Param> {
+    let mut out = Vec::new();
+    for n in &p.requireds() {
+        required(&n, &mut out);
+    }
+    for n in &p.optionals() {
+        if let Some(o) = n.as_optional_parameter_node() {
+            out.push(Param { name: text(&o.name()), kind: ParamKind::Optional });
+        }
+    }
+    if let Some(r) = p.rest().and_then(|r| r.as_rest_parameter_node()).and_then(|r| r.name()) {
+        out.push(Param { name: text(&r), kind: ParamKind::Rest });
+    }
+    for n in &p.posts() {
+        required(&n, &mut out);
+    }
+    for n in &p.keywords() {
+        let name =
+            n.as_required_keyword_parameter_node().map(|k| k.name()).or_else(|| n.as_optional_keyword_parameter_node().map(|k| k.name()));
+        if let Some(name) = name {
+            out.push(Param { name: text(&name), kind: ParamKind::Keyword });
+        }
+    }
+    if let Some(r) = p.keyword_rest().and_then(|r| r.as_keyword_rest_parameter_node()).and_then(|r| r.name()) {
+        out.push(Param { name: text(&r), kind: ParamKind::KeywordRest });
+    }
+    if let Some(b) = p.block().and_then(|b| b.as_block_parameter_node()).and_then(|b| b.name()) {
+        out.push(Param { name: text(&b), kind: ParamKind::Block });
+    }
+    out
+}
+
+/// A required parameter, or each name of a destructured one (`(a, (b, *c))`).
+fn required(n: &Node<'_>, out: &mut Vec<Param>) {
+    if let Some(r) = n.as_required_parameter_node() {
+        out.push(Param { name: text(&r.name()), kind: ParamKind::Required });
+    } else if let Some(m) = n.as_multi_target_node() {
+        for inner in &m.lefts() {
+            required(&inner, out);
+        }
+        if let Some(r) = m.rest().and_then(|r| r.as_splat_node()).and_then(|s| s.expression()) {
+            required(&r, out);
+        }
+        for inner in &m.rights() {
+            required(&inner, out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(text: &str) -> Vec<String> {
+        read(text).unwrap().methods.iter().map(MethodFact::local_id).collect()
+    }
+
+    #[test]
+    fn methods_are_named_by_their_owners_constant_path() {
+        let src = "def helper; end\nmodule Admin\n  class User < Base\n    def save; end\n    class Role\n      def grant; end\n    end\n  end\nend\nclass Admin::Audit\n  def log; end\n  class ::Top\n    def up; end\n  end\nend\n";
+        assert_eq!(ids(src), ["helper", "Admin::User#save", "Admin::User::Role#grant", "Admin::Audit#log", "Top#up"]);
+    }
+
+    #[test]
+    fn singleton_methods_belong_to_the_owner_itself() {
+        let src = "class User\n  def self.find(id); end\n  class << self\n    def create(attrs); end\n  end\n  def name; end\nend\ndef Config.load; end\nclass << Registry\n  def add(x); end\nend\n";
+        assert_eq!(ids(src), ["User.find", "User.create", "User#name", "Config.load", "Registry.add"]);
+    }
+
+    #[test]
+    fn a_path_from_the_top_starts_again_however_long() {
+        let src = "module Admin\n  class ::Top::User\n    def save; end\n  end\nend\n";
+        assert_eq!(ids(src), ["Top::User#save"]);
+    }
+
+    #[test]
+    fn top_level_singleton_methods_belong_to_main_written_either_way() {
+        let src = "def load; end\ndef self.load; end\nclass << self\n  def save; end\nend\n";
+        assert_eq!(ids(src), ["load", "main.load", "main.save"]);
+    }
+
+    #[test]
+    fn methods_of_classes_made_at_run_time_are_not_facts() {
+        let src = "class Host\n  Generated = Class.new(Base) do\n    def call(other); end\n  end\n  Point = Struct.new(:x) do\n    def norm; end\n  end\n  Mod = Module.new { def helper; end }\n  Pair = Data.define(:a) do\n    def swap; end\n  end\n  def call; end\nend\n";
+        assert_eq!(ids(src), ["Host#call"]);
+    }
+
+    #[test]
+    fn methods_in_other_blocks_stay_the_owners() {
+        let src = "module Trackable\n  included do\n    def track; end\n  end\nend\n";
+        assert_eq!(ids(src), ["Trackable#track"]);
+    }
+
+    #[test]
+    fn reopened_classes_and_lines() {
+        let f = read("class A\n  def x; end\nend\n\nclass A\n  def x; end\nend\n").unwrap();
+        let lines: Vec<(String, u32)> = f.methods.iter().map(|m| (m.local_id(), m.line)).collect();
+        assert_eq!(lines, [("A#x".to_owned(), 2), ("A#x".to_owned(), 6)]);
+    }
+
+    #[test]
+    fn parameters_of_every_kind_with_names() {
+        use ParamKind::{Block, Keyword, KeywordRest, Optional, Required, Rest};
+        let f = read(
+            "def m(a, (b, c), d = 1, *rest, e, key:, opt: 2, **opts, &blk); end\ndef anon(*, **, &); end\ndef fwd(...) = other(...)\n",
+        )
+        .unwrap();
+        let [m, anon, fwd] = f.methods.as_slice() else { panic!("{f:?}") };
+        let got: Vec<(&str, ParamKind)> = m.params.iter().map(|p| (p.name.as_str(), p.kind)).collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Required),
+                ("b", Required),
+                ("c", Required),
+                ("d", Optional),
+                ("rest", Rest),
+                ("e", Required),
+                ("key", Keyword),
+                ("opt", Keyword),
+                ("opts", KeywordRest),
+                ("blk", Block),
+            ]
+        );
+        assert!(anon.params.is_empty() && fwd.params.is_empty());
+    }
+
+    #[test]
+    fn current_syntax_reads() {
+        // `it` (3.4), anonymous argument forwarding (3.2), endless methods (3.0): the reason for prism.
+        let f = read("def double(xs) = xs.map { it * 2 }\ndef pass(*, **) = other(*, **)\n").unwrap();
+        assert_eq!(f.methods.len(), 2);
+    }
+
+    #[test]
+    fn a_syntax_error_is_the_first_one_with_its_line() {
+        let e = read("class A\n  def ok; end\n  def broken(\nend\n").unwrap_err();
+        assert!(e.line >= 3, "{e:?}");
+        assert!(!e.message.is_empty());
+    }
+}

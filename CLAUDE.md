@@ -38,6 +38,9 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
                       then the path dotted, `fs.File.write_all`, `println!`); second in `Languages::default`.
                       Its fixtures are crates (`fixtures/rust/`, `Cargo.toml` beside `entry.json`); tests/compile.rs
                       compiles each with rustc against `fixtures/_stubs/rust/`
+crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by owner,
+                      their named parameters); so far a use case is the actor's exchange with its entry method; suggest
+                      finds none yet; not yet in `Languages::default`
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
@@ -101,6 +104,12 @@ npm run changeset                                # a changelog note for a change
   from `Cargo.toml` read as data (members, package names with `-` as `_`), modules from `mod` items. Calls through trait
   objects, `impl Trait` or type parameters are `dynamic-dispatch` gaps. Walks are not summarized (Rule 5.1): deep calls
   end in a `depth-limit` gap. Its catalog keys a macro by its name with `!` (`println!`).
+- Ruby frontend (design: Languages): Tier 1 only, ruby-prism (Ruby's own parser, C built by its build script), chosen
+  over lib-ruby-parser (stops at Ruby 3.1) and tree-sitter-ruby (a concrete tree, behind the language). `cargo deny`
+  bans `ruby-prism` outside `flowmap-lang-ruby`. No `ruby`, Bundler or Rake: Gemfiles are not read yet. A file with
+  any syntax error has no facts (prism recovers, but half a file would look whole). Entries name methods the Ruby way:
+  `file#Admin::User#save` (instance), `file#Admin::User.find` (the owner's own: `def self.x`, `class << self`).
+  Methods made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts; the walk will gap them.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

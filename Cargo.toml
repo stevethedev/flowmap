@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/flowmap-model", "crates/flowmap-lang-ts", "crates/flowmap-lang-toy", "crates/flowmap-lang-rust", "crates/flowmap-core", "crates/flowmap-cli", "crates/flowmap-app"]
+members = ["crates/flowmap-model", "crates/flowmap-lang-ts", "crates/flowmap-lang-toy", "crates/flowmap-lang-rust", "crates/flowmap-lang-ruby", "crates/flowmap-core", "crates/flowmap-cli", "crates/flowmap-app"]
 # The app embeds crates/flowmap-app/ui/dist, so it builds only after `npm run build` there.
-default-members = ["crates/flowmap-model", "crates/flowmap-lang-ts", "crates/flowmap-lang-toy", "crates/flowmap-lang-rust", "crates/flowmap-core", "crates/flowmap-cli"]
+default-members = ["crates/flowmap-model", "crates/flowmap-lang-ts", "crates/flowmap-lang-toy", "crates/flowmap-lang-rust", "crates/flowmap-lang-ruby", "crates/flowmap-core", "crates/flowmap-cli"]
 
 [workspace.package]
 version = "0.3.0"
@@ -15,6 +15,7 @@ rust-version = "1.97"
 flowmap-core = { path = "crates/flowmap-core", version = "0.3.0" }
 flowmap-lang-ts = { path = "crates/flowmap-lang-ts", version = "0.3.0" }
 flowmap-lang-rust = { path = "crates/flowmap-lang-rust", version = "0.3.0" }
+flowmap-lang-ruby = { path = "crates/flowmap-lang-ruby", version = "0.3.0" }
 flowmap-lang-toy = { path = "crates/flowmap-lang-toy", version = "0.3.0" }
 flowmap-model = { path = "crates/flowmap-model", version = "0.3.0" }
 serde = { version = "1", features = ["derive"] }
