@@ -83,7 +83,11 @@ fn plain(text: &str) -> String {
 }
 
 /// `path` as a URL's path: `/Users/…`, `/C:/Users/…` (the drive's colon kept), `//server/share/…`.
+/// A Unix path keeps its backslashes, which are part of a file's name there (`%5C`).
 fn url_path(path: &str) -> Result<String, std::fmt::Error> {
+    if path.starts_with('/') {
+        return encode(path, true);
+    }
     let slashed = path.replace('\\', "/");
     if let [drive, b':', b'/', ..] = slashed.as_bytes()
         && drive.is_ascii_alphabetic()
@@ -142,31 +146,39 @@ fn folders(dir: &Path) -> Vec<(String, PathBuf)> {
 /// The newest launcher of `ide` under `roots` (by when it was written: an update rewrites it):
 /// `JetBrains\<Product> <version>` (standalone installer), `Programs\<Product>…` (Toolbox 2),
 /// `JetBrains\Toolbox\apps\<code>\<channel>\<build>` (older Toolbox), each with `bin\<exe>`. Only
-/// an `.exe` file reached through no link counts, never a script (`scripts\idea.cmd` would run
-/// through `cmd.exe`).
+/// an `.exe` file reached through no link below its root counts, never a script
+/// (`scripts\idea.cmd` would run through `cmd.exe`).
 fn find_ide(roots: &[PathBuf], ide: &JetBrains) -> Option<PathBuf> {
     let mut installs = Vec::new();
     for root in roots {
         for parent in [root.join("JetBrains"), root.join("Programs")] {
-            installs.extend(folders(&parent).into_iter().filter(|(name, _)| name.starts_with(ide.product)).map(|(_, dir)| dir));
+            installs.extend(folders(&parent).into_iter().filter(|(name, _)| name.starts_with(ide.product)).map(|(_, dir)| (root, dir)));
         }
         for code in ide.toolbox {
             for (_, channel) in folders(&root.join("JetBrains").join("Toolbox").join("apps").join(code)) {
-                installs.extend(folders(&channel).into_iter().map(|(_, dir)| dir));
+                installs.extend(folders(&channel).into_iter().map(|(_, dir)| (root, dir)));
             }
         }
     }
     installs
         .into_iter()
-        .filter(|dir| folders(dir).iter().any(|(name, _)| name == "bin"))
-        .map(|dir| dir.join("bin").join(ide.exe))
-        .filter_map(|exe| {
+        .map(|(root, dir)| (root, dir.join("bin").join(ide.exe)))
+        .filter(|(root, exe)| linkless_below(root, exe))
+        .filter_map(|(_, exe)| {
             let meta = std::fs::symlink_metadata(&exe).ok()?;
             meta.is_file().then_some(())?;
             Some((meta.modified().ok()?, exe))
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, exe)| exe)
+}
+
+/// Whether `path`, under `root`, is reached through no link below the root. The root itself
+/// may be one: some machines move Program Files or the user's app data.
+fn linkless_below(root: &Path, path: &Path) -> bool {
+    let (Ok(base), Ok(rel)) = (root.canonicalize(), path.strip_prefix(root)) else { return false };
+    // Canonical and as joined are the same only when no part below the root is a link.
+    path.canonicalize().is_ok_and(|real| real == base.join(rel))
 }
 
 /// Opens what `target` names: a URL through the system's opener, or an IDE's launcher.
@@ -245,6 +257,11 @@ mod tests {
     }
 
     #[test]
+    fn unix_paths_keep_their_backslashes() {
+        assert_eq!(link("vscode", r"/tmp/a\b.ts", 3).unwrap(), "vscode://file/tmp/a%5Cb.ts:3");
+    }
+
+    #[test]
     fn unc_shares_keep_their_server() {
         assert_eq!(plain(r"\\?\UNC\server\share\a.ts"), r"\\server\share\a.ts");
         assert_eq!(link("zed", &plain(r"\\?\UNC\server\share\a.ts"), 4).unwrap(), "zed://file//server/share/a.ts:4");
@@ -294,6 +311,20 @@ mod tests {
             exe_at(&other.join("idea64.exe"), old + 4 * day);
             std::os::unix::fs::symlink(&other, program_files.join("JetBrains/IntelliJ IDEA 2026.1")).unwrap();
             assert_eq!(find_ide(&roots, &IDEA).as_deref(), Some(programs.as_path()));
+
+            // A link above the install, below the root: a linked `Programs`.
+            let moved = tmp.join("Moved");
+            exe_at(&moved.join("Programs/IntelliJ IDEA Ultimate/bin/idea64.exe"), old + 5 * day);
+            let linked_root = tmp.join("Linked");
+            std::fs::create_dir_all(&linked_root).unwrap();
+            std::os::unix::fs::symlink(moved.join("Programs"), linked_root.join("Programs")).unwrap();
+            assert_eq!(find_ide(std::slice::from_ref(&linked_root), &IDEA), None);
+
+            // The root itself may be a link: some machines move Program Files or AppData.
+            let root_link = tmp.join("RootLink");
+            std::os::unix::fs::symlink(&moved, &root_link).unwrap();
+            let found = root_link.join("Programs/IntelliJ IDEA Ultimate/bin/idea64.exe");
+            assert_eq!(find_ide(std::slice::from_ref(&root_link), &IDEA).as_deref(), Some(found.as_path()));
         }
         drop(std::fs::remove_dir_all(&tmp));
     }
