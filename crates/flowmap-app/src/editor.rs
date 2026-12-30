@@ -205,6 +205,14 @@ fn run_ide(exe: &Path, line: u32, path: &str) -> Result<(), String> {
 }
 
 fn spawn(cmd: &mut Command) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        /// No console for a launcher that is a console program: the app runs without one, and
+        /// Windows would open a new console window for it. GUI programs ignore the flag.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
