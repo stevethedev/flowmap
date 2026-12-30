@@ -88,6 +88,8 @@ struct App {
     /// under this lock with the generation and the settings epoch, so neither side misses the other.
     /// The use case it opens goes with it: removing another one leaves it be (`reread`).
     analyzing: Mutex<Option<(u64, String)>>,
+    /// The diagram on screen is older than the code: the last run found a file that does not parse and kept it.
+    kept_stale: AtomicBool,
 }
 
 struct Earlier {
@@ -114,6 +116,7 @@ impl App {
             *lock(&self.case) = Some(case);
         }
         self.shown.fetch_add(1, Ordering::SeqCst);
+        self.kept_stale.store(false, Ordering::SeqCst);
         *guard = Some(analysis);
     }
 
@@ -269,6 +272,19 @@ struct Analysis {
     src: PathBuf,
     /// The use case as read for this analysis (`Job::like`): a start beside it takes its folder.
     like: Option<project::UseCase>,
+}
+
+impl Analysis {
+    /// Draws the same analysis with the project's `groups` (rebased to its use case's folder): only the tree is
+    /// made again, since groups never change what the analysis found. False for an analysis of no use case.
+    fn regroup(&mut self, groups: &flowmap_core::groups::Groups) -> bool {
+        let Some(case) = &self.like else {
+            return false;
+        };
+        let system = self.tree.nodes.get(flowmap_core::view::SYSTEM).map(|n| n.label.clone()).unwrap_or_default();
+        self.tree = Tree::grouped(&self.model.trace_at(Level::Function), &system, groups.for_source(&case.source));
+        true
+    }
 }
 
 #[derive(Clone, Serialize, ts_rs::TS)]
@@ -507,10 +523,10 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
             while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(300)) {
                 settings |= note(&app, &root, &mut changes, ev);
             }
-            let reread = settings && reread(&app, &root);
+            let after = if settings { reread(&app, &root) } else { AfterSettings::Nothing };
             // A batch the last project's watcher collected touches none of this one's state.
             let state = app.state::<App>();
-            if !changes.is_empty() || reread {
+            if !changes.is_empty() || after != AfterSettings::Nothing {
                 // Any change can change any use case: the system view is made again. Forgotten under the
                 // root lock, so a folder opened meanwhile keeps its own.
                 let open = lock(&state.root);
@@ -524,7 +540,10 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
                 if !changes.is_empty() {
                     drop(app.emit("flowmap://sources", ()));
                 }
-                reanalyze(&app, &root, &changes);
+                // Only the groups changed: the analysis on screen is drawn again with them, not run again.
+                if !(after == AfterSettings::Regroup && changes.is_empty() && regroup(&app, &root)) {
+                    reanalyze(&app, &root, &changes);
+                }
             }
         }
     });
@@ -660,6 +679,8 @@ fn note(app: &AppHandle, root: &std::path::Path, changes: &mut FileChanges, ev: 
 enum Reread {
     /// They differ from those in use.
     Changed,
+    /// Only their groups differ from those in use.
+    Regrouped,
     /// They are those in use.
     Same,
     /// A file does not read.
@@ -670,7 +691,7 @@ enum Reread {
 /// or when they read again after a failure, so the webview's error clears.
 const fn tell(now: Reread, failed_before: bool) -> bool {
     match now {
-        Reread::Changed => true,
+        Reread::Changed | Reread::Regrouped => true,
         Reread::Same => failed_before,
         Reread::Failed => false,
     }
@@ -777,21 +798,42 @@ fn forget_named(state: &App) {
     *lock(&state.earlier) = None;
 }
 
-/// Reads the project's settings again after a `.flowmap/*.toml` file changed. True when
-/// the use case on screen should run again (`tell`); the settings are then replaced and the
-/// webview told. A file that does not read keeps the settings in use, and the webview is
-/// told why. Nothing is done when another folder was opened since the batch began.
-fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
+/// What the watcher does once the settings were read again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AfterSettings {
+    /// Nothing the settings hold changed.
+    Nothing,
+    /// The use case on screen runs again.
+    Rerun,
+    /// Only the groups changed: the analysis on screen is drawn again with them (`regroup`).
+    Regroup,
+}
+
+/// What follows reading the settings again, `now` being what the read found.
+const fn after_settings(now: Reread, failed_before: bool) -> AfterSettings {
+    match (tell(now, failed_before), now) {
+        (false, _) => AfterSettings::Nothing,
+        (true, Reread::Regrouped) => AfterSettings::Regroup,
+        (true, _) => AfterSettings::Rerun,
+    }
+}
+
+/// Reads the project's settings again after a `.flowmap/*.toml` file changed, and says what
+/// follows (`after_settings`): when they changed, they are replaced and the webview told. A file
+/// that does not read keeps the settings in use, and the webview is told why. Nothing is done
+/// when another folder was opened since the batch began.
+fn reread(app: &AppHandle, root: &std::path::Path) -> AfterSettings {
     let state = app.state::<App>();
     let read = Project::open(root);
     let open = lock(&state.root);
     if !same_root(open.as_deref(), root) {
-        return false;
+        return AfterSettings::Nothing;
     }
     let mut guard = lock(&state.project);
     let now = match &read {
         Err(_) => Reread::Failed,
         Ok(fresh) if guard.as_ref().is_some_and(|p| p.same_settings(fresh)) => Reread::Same,
+        Ok(fresh) if guard.as_ref().is_some_and(|p| p.analyzes_alike(fresh)) => Reread::Regrouped,
         Ok(_) => Reread::Changed,
     };
     let failed_before = state.settings_failed.swap(now == Reread::Failed, Ordering::SeqCst);
@@ -800,18 +842,19 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
         Err(e) => {
             let problem = Some(format!("{e}; still using the settings read before"));
             drop(app.emit("flowmap://updated", Updated { tier: 0, millis: 0, problem, diagnostics: None, stale: false }));
-            return false;
+            return AfterSettings::Nothing;
         }
     };
-    if !tell(now, failed_before) {
-        return false;
+    let after = after_settings(now, failed_before);
+    if after == AfterSettings::Nothing {
+        return after;
     }
-    if now == Reread::Changed {
+    if matches!(now, Reread::Changed | Reread::Regrouped) {
         *guard = Some(fresh);
         state.settings_epoch.fetch_add(1, Ordering::SeqCst);
     }
     let Some(p) = guard.as_ref() else {
-        return false;
+        return AfterSettings::Nothing;
     };
     // A use case removed or renamed by hand is not run again; the webview picks another.
     let mut case = lock(&state.case);
@@ -822,6 +865,42 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> bool {
     // The system view, the per-key reach and the earlier commit were made with the old settings.
     forget_derived(&state);
     drop(app.emit("flowmap://project", opened));
+    drop(open);
+    after
+}
+
+/// Draws the analysis on screen again with the project's groups, which are all that changed, and tells the
+/// webview to redraw. False when the use case should run instead: no analysis of a use case is on screen, or
+/// the one on screen is a last good diagram kept over a file that does not parse (a run says so again).
+fn regroup(app: &AppHandle, root: &std::path::Path) -> bool {
+    let state = app.state::<App>();
+    let started = std::time::Instant::now();
+    let open = lock(&state.root);
+    if !same_root(open.as_deref(), root) {
+        return true;
+    }
+    if state.kept_stale.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some(groups) = lock(&state.project).as_ref().map(|p| p.groups.clone()) else {
+        return false;
+    };
+    let mut guard = lock(&state.analysis);
+    let Some(analysis) = guard.as_mut() else {
+        return false;
+    };
+    if !analysis.regroup(&groups) {
+        return false;
+    }
+    let updated = Updated {
+        tier: analysis.tier,
+        millis: millis(started),
+        problem: None,
+        diagnostics: Some(analysis.model.diagnostics.clone()),
+        stale: false,
+    };
+    drop(guard);
+    drop(app.emit("flowmap://updated", updated));
     drop(open);
     true
 }
@@ -878,6 +957,7 @@ fn reanalyze(app: &AppHandle, root: &std::path::Path, changes: &FileChanges) -> 
             let d = analysis.model.diagnostics;
             let problem =
                 d.broken.first().map(|b| format!("{}:{} does not parse ({}); showing the last good diagram", b.file, b.line, b.message));
+            state.kept_stale.store(true, Ordering::SeqCst);
             Updated { tier, millis: millis(started), problem, diagnostics: Some(d), stale: true }
         }
         Ok((analysis, tier)) => {
@@ -1283,6 +1363,44 @@ mod settings_tests {
         assert!(tell(Reread::Same, true));
         assert!(!tell(Reread::Failed, false));
         assert!(!tell(Reread::Failed, true));
+    }
+
+    #[test]
+    fn only_groups_changing_draws_again_without_running() {
+        assert_eq!(after_settings(Reread::Regrouped, false), AfterSettings::Regroup);
+        assert_eq!(after_settings(Reread::Regrouped, true), AfterSettings::Regroup);
+        assert_eq!(after_settings(Reread::Changed, false), AfterSettings::Rerun);
+        assert_eq!(after_settings(Reread::Same, true), AfterSettings::Rerun);
+        assert_eq!(after_settings(Reread::Same, false), AfterSettings::Nothing);
+        assert_eq!(after_settings(Reread::Failed, true), AfterSettings::Nothing);
+    }
+
+    #[test]
+    fn regrouping_an_analysis_draws_it_as_a_fresh_run_with_the_groups_would() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/groups/project");
+        let entry: flowmap_core::Entry = serde_json::from_str(r#"{"entry": "app.ts#onSave", "actor": "Host"}"#).unwrap();
+        let model = flowmap_core::analyze_model(&fixture.join("src"), &entry, &Options::new(Tier::One, Level::Function)).unwrap();
+        let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
+        let groups = flowmap_core::groups::Groups::parse(&std::fs::read_to_string(fixture.join("groups.toml")).unwrap()).unwrap();
+        let like: project::UseCase = serde_json::from_str(r#"{"source": "src", "entry": "app.ts#onSave", "actor": "Host"}"#).unwrap();
+        let mut a = Analysis { model, tree: tree.clone(), tier: 1, src: fixture.join("src"), like: Some(like) };
+        let before = a.model.trace_at(Level::Function).canonical();
+        assert!(a.regroup(&groups));
+        let fresh = Tree::grouped(&a.model.trace_at(Level::Function), "src", groups.for_source("src"));
+        for open in [BTreeSet::new(), [".".to_owned()].into(), fresh.nodes.keys().cloned().collect()] {
+            assert_eq!(flowmap_core::view::view(&a.model, &a.tree, &open), flowmap_core::view::view(&a.model, &fresh, &open));
+        }
+        assert!(a.tree.nodes.contains_key("group:.|persistence"));
+        assert_eq!(a.model.trace_at(Level::Function).canonical(), before, "the analysis itself is kept");
+        // With no groups left, the folders are the boxes again.
+        assert!(a.regroup(&flowmap_core::groups::Groups::default()));
+        assert_eq!(
+            flowmap_core::view::view(&a.model, &a.tree, &[".".to_owned()].into()),
+            flowmap_core::view::view(&a.model, &tree, &[".".to_owned()].into())
+        );
+        // A suggestion being tried has no use case to rebase the groups to: it runs instead.
+        a.like = None;
+        assert!(!a.regroup(&groups));
     }
 
     #[test]

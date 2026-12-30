@@ -510,6 +510,7 @@ parent = "crates/"
 - **Parents are folders of the project**, and each use case sees them from its own source folder (`Groups::for_source`): a group whose parent is outside the analyzed folder, or above it, is left out of that use case. The CLI's `--groups` takes parents as folders of the analyzed folder, as its box ids are.
 - **A claim, shown as one.** A group is a `BoxKind::Group` box, `group:<parent>|<slug>`, labelled by its name and drawn with a dashed border, open or closed, in the app and the SVG export. The Inspector shows its note and says a person named it. Names are escaped wherever they are drawn or exported, as code names are.
 - **Flagged, never fixed.** `Groups::check` lists a parent that is not a folder, a member pattern that matches nothing on disk, and a child already in an earlier group, which leaves a group holding nothing; the Diagnostics panel lists them (`group_problems`). A file that does not read keeps the last settings, as a broken catalog does.
+- **Groups only redraw.** They never change what the analysis finds, so when `groups.toml` is all that changed (`Project::analyzes_alike`), the app makes the tree of the analysis on screen again (`Analysis::regroup`) and the webview redraws, without running the use case. A diagram kept over a file that does not parse runs instead, so the stale mark stays honest.
 - Not yet: groups in the system view, and making or editing groups in the app (select sibling boxes, then "Group…", written through `toml_edit` like the catalog).
 
 ## Persistence

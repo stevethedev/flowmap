@@ -922,7 +922,7 @@ pub(crate) async fn replace_entry(
 /// again, and the use case on screen runs with it.
 async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -> Res<bool> {
     state.forget_caches();
-    if !crate::reread(&app, root) {
+    if crate::reread(&app, root) == crate::AfterSettings::Nothing {
         return Ok(false);
     }
     let root = root.to_path_buf();

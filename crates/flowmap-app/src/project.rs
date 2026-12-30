@@ -569,9 +569,15 @@ impl Project {
         self.groups.check(&children)
     }
 
-    /// Whether `other`, the same project read again, has the same use cases, catalog and names.
+    /// Whether `other`, the same project read again, has the same use cases, catalog, names and groups.
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
-        self.cases == other.cases && self.catalog == other.catalog && self.names == other.names && self.groups == other.groups
+        self.analyzes_alike(other) && self.groups == other.groups
+    }
+
+    /// Whether `other` analyzes as this does: the same use cases, catalog and names. Groups only change
+    /// which boxes are drawn, never what is found.
+    pub(crate) fn analyzes_alike(&self, other: &Self) -> bool {
+        self.cases == other.cases && self.catalog == other.catalog && self.names == other.names
     }
 
     pub(crate) fn open(root: &Path) -> Result<Self, ProjectError> {
@@ -1246,6 +1252,7 @@ mod tests {
         .unwrap();
         let q = Project::open(&dir).unwrap();
         assert!(!p.same_settings(&q));
+        assert!(p.analyzes_alike(&q), "groups change no analysis");
         assert_eq!(q.groups.for_source("src").list().first().map(|g| g.id.as_str()), Some("group:.|persistence"));
         let problems: Vec<String> = q.group_problems().into_iter().map(|p| format!("{}: {}", p.group, p.problem)).collect();
         assert_eq!(

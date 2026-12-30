@@ -507,7 +507,8 @@ npm run changeset                                # a changelog note for a change
    each child it holds, and `fold`, `open`, `close`, `reveal` go through it (`Tree::fold` is a method now), so
    `Model::trace(fold)` and Rule 10 are unchanged. `BoxKind::Group`; `VisibleBox.note`; `View.members` (each group on
    screen and what it holds, for the webview's `holderOf`). CLI `--groups <file>` (parents from the analyzed folder).
-   App: `Project.groups`, `Job.groups` and `Job::tree`, command `group_problems` (Diagnostics lists them). Dashed in
+   App: `Project.groups`, `Job.groups` and `Job::tree`, command `group_problems` (Diagnostics lists them); a change to
+   `groups.toml` alone redraws without running the use case (`Project::analyzes_alike`, `Analysis::regroup`). Dashed in
    the webview (`.box.k-group`) and the SVG export. Fixture fixtures/groups/project (`use-case.json`), tests/groups.rs.
    Not yet: making groups in the app, groups in the system view.
 
