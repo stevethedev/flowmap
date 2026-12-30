@@ -1,0 +1,16 @@
+[package]
+name = "flowmap-lang-ruby"
+description = "Flowmap's Ruby frontend: reads Ruby with prism, never running it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flowmap-model.workspace = true
+# Ruby's own parser (C, built by its build script): current syntax, and it recovers from errors.
+ruby-prism = "2.3"
+
+[lints]
+workspace = true
