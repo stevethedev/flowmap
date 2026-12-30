@@ -184,6 +184,14 @@ impl Tsgo {
             .arg(for_tsc(cwd))
             .arg(format!("--useCaseSensitiveFileNames={}", !CASE_INSENSITIVE))
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            /// No console for tsc: the app runs without one, and Windows opens a new console window
+            /// for a console program started by a program that has none. tsc talks over a pipe.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         let (child, reader, writer) = if cfg!(windows) {
             // On Windows the server talks over a named pipe it creates (`--pipe`).
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
