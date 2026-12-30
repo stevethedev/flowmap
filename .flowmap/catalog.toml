@@ -1,5 +1,28 @@
+version = 1
+
 # Flowmap's webview asks its Rust backend through Tauri's IPC.
 [[exchange]]
 module = "@tauri-apps/api/core"
 function = "invoke"
 actor = "Backend"
+
+# React Flow's hooks hold the canvas's own view state (nodes, edges, camera): no data the use case exchanges.
+[[ignore]]
+module = "@xyflow/react"
+function = "useEdgesState"
+
+[[ignore]]
+module = "@xyflow/react"
+function = "useNodesState"
+
+[[ignore]]
+module = "@xyflow/react"
+function = "useReactFlow"
+
+[[ignore]]
+module = "@xyflow/react"
+function = "useViewport"
+
+[[ignore]]
+module = "@xyflow/react"
+function = "useViewportStore"
