@@ -679,6 +679,20 @@ pub(crate) mod tests {
         assert!(trace.contains("annotate src/lib.rs#total : creates {sum} from {i, items}"), "{trace}");
     }
 
+    // Rule 1.17: a `fold`'s closure takes the fold's first argument as its accumulator, so a method called on an
+    // untyped accumulator resolves by that argument's type; the fold hands back what the closure does.
+    #[test]
+    fn a_folds_accumulator_is_typed_by_its_first_argument() {
+        let src = "#[derive(Default)]\npub struct Bag { pub n: u32 }\n\
+                   impl Bag { fn with(self, k: u32) -> Self { Bag { n: self.n + k } } }\n\
+                   pub fn collect(ks: Vec<u32>) -> Bag {\n\
+                   \x20   let bag = ks.into_iter().fold(Bag::default(), |all, k| all.with(k));\n\
+                   \x20   bag\n}\n";
+        let trace = trace_one(src, "collect");
+        has(&trace, &["exchange src/lib.rs#collect -> src/lib.rs#Bag.with : "]);
+        assert!(!trace.contains("dynamic-dispatch"), "{trace}");
+    }
+
     /// The trace of `entry` in a one-file crate.
     fn trace_one(src: &str, at: &str) -> String {
         trace_of(&[("src/lib.rs", src)], &format!("src/lib.rs#{at}"))

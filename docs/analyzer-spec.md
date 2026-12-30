@@ -877,7 +877,7 @@ Corpus: Flowmap at commit `d3ab621`, the repository root, nothing built.
 ### What the run found
 
 - Found while building the frontend: a site handler’s setup credited only the entry box with what it was given, so a setup helper’s reply from an actor (a file read in `load()` that the handler captures) showed a false `unbalanced` gap. The setup’s inputs are now kept per box, in both frontends (fixture actors/setup-helper-reply).
-- Still wrong: a closure parameter with no written type in a `fold` takes no type from the fold’s first argument, so a method called on it is a false `dynamic-dispatch` gap (elsewhere in Flowmap, not on this use case’s path).
+- A closure parameter with no written type in a `fold` took no type from the fold’s first argument, so a method called on the accumulator was a false `dynamic-dispatch` gap, and a derived `Type::default()` had no type at all. A fold’s closure now takes its first argument as the accumulator, and a derived `Default` is made by the box (Rule 1.7). This use case’s trace is unchanged: the gap was elsewhere in Flowmap.
 
 ## Trial: a private monorepo, a queue stage
 
