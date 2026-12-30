@@ -26,3 +26,44 @@ function = "useViewport"
 [[ignore]]
 module = "@xyflow/react"
 function = "useViewportStore"
+
+# The desktop app keeps its saved views in SQLite (`views.sqlite`, store.rs): opening it and its schema are
+# exchanges with the Database, as the built-in `Connection.execute` is.
+[[exchange]]
+module = "rusqlite"
+function = "Connection.open"
+actor = "Database"
+
+[[exchange]]
+module = "rusqlite"
+function = "Connection.execute_batch"
+actor = "Database"
+
+# Tauri's builder, its plugins and its macros wire the app together when it starts: no data the use case exchanges.
+[[ignore]]
+module = "tauri"
+function = "Builder.default"
+
+[[ignore]]
+module = "tauri"
+function = "Builder.plugin"
+
+[[ignore]]
+module = "tauri"
+function = "generate_context!"
+
+[[ignore]]
+module = "tauri"
+function = "generate_handler!"
+
+[[ignore]]
+module = "tauri_plugin_dialog"
+function = "init"
+
+[[ignore]]
+module = "tauri_plugin_updater"
+function = "Builder.new"
+
+[[ignore]]
+module = "tauri_plugin_updater"
+function = "Builder.build"
