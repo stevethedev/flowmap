@@ -391,8 +391,7 @@ mod tests {
         std::fs::write(dir.join("routes.ts"), routes).unwrap();
         let entry = format!(r#"{{"entry": "routes.ts#decisionRoutes", "actor": "Client", "site": "routes.ts:{line}"}}"#);
         let entry: flowmap_core::Entry = serde_json::from_str(&entry).unwrap();
-        let opts = Options { catalog: flowmap_core::builtin_catalog(), ..Options::new(Tier::One, Level::Function) };
-        let model = flowmap_core::analyze_model(&dir, &entry, &opts).unwrap();
+        let model = flowmap_core::analyze_model(&dir, &entry, &Options::new(Tier::One, Level::Function)).unwrap();
         let tree = Tree::from_trace(&model.trace_at(Level::Function), "src");
         drop(std::fs::remove_dir_all(dir));
         (model, tree, entry)

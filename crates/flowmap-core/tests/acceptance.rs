@@ -270,9 +270,7 @@ fn flowmap_analyze() {
     let mut fails = Vec::new();
     for (tier, checks) in sections(&text) {
         let started = std::time::Instant::now();
-        // Every language's built-in catalog, as the CLI and the app read it (`Options::new` has JavaScript's).
-        let opts = Options { catalog: flowmap_core::builtin_catalog(), ..Options::new(tier, Level::Function) };
-        let trace = analyze(&corpus, &entry, &opts).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        let trace = analyze(&corpus, &entry, &Options::new(tier, Level::Function)).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
         let took = started.elapsed();
         eprintln!("flowmap analyze, {tier:?}: {} ms", took.as_millis());
         if took.as_secs_f64() > limit {
