@@ -129,9 +129,11 @@ const CLASS_MAKERS: [(&str, &str); 4] = [("Class", "new"), ("Module", "new"), ("
 
 fn makes_a_class(call: &ruby_prism::CallNode<'_>) -> bool {
     let Some(receiver) = call.receiver() else { return false };
-    let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
-    let (receiver, method) = (constant(&receiver), text(&call.name()));
-    is_constant && CLASS_MAKERS.iter().any(|(r, m)| receiver == *r && method == *m)
+    if receiver.as_constant_read_node().is_none() && receiver.as_constant_path_node().is_none() {
+        return false;
+    }
+    let (class, method) = (constant(&receiver), text(&call.name()));
+    CLASS_MAKERS.iter().any(|(c, m)| class == *c && method == *m)
 }
 
 /// Where the reader is: the owners it is inside, outermost first, and whether it is in a `class << x`.
@@ -147,7 +149,7 @@ struct Scope {
 }
 
 impl Reader {
-    /// The owner a nested `class`/`module` named `name` gets: `::X` and paths inside a `class << x` start again.
+    /// The owner a nested `class`/`module` written as `path` gets: `::X` and paths inside a `class << x` start again.
     fn nested(&self, path: &Node<'_>) -> String {
         let name = constant(path);
         match self.owners.last() {
@@ -193,7 +195,7 @@ impl<'pr> Visit<'pr> for Reader {
         if !makes_a_class(node) {
             ruby_prism::visit_call_node(self, node);
         } else if let Some(args) = node.arguments() {
-            // Its arguments (`Class.new(Base)`) are read; its block is the class being made.
+            // Its arguments (`Class.new(Base)`) are read; its block is the class being made, so it is not.
             self.visit_arguments_node(&args);
         }
     }

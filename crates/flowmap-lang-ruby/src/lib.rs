@@ -96,7 +96,6 @@ fn model(code: &Code, entry: &Entry, names: &Names) -> Result<Model, AnalyzeErro
     parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
     parts.code.insert(entry.entry.clone(), at.clone());
     let mut given = BTreeSet::new();
-    // `_` is a name like any other in Ruby: the body can read it.
     for p in &m.params {
         parts.data.push(Datum {
             name: Some(p.name.clone()),
