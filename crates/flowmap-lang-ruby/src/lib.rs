@@ -431,13 +431,70 @@ part items of order
     #[test]
     fn objects_are_made_by_new_and_their_methods_run() {
         let t = trace(&OBJECTS, "app.rb#App.run");
-        // `initialize` runs (its name for the input is recorded), and is sliced away: what it sets is not
-        // read back yet, since instance variables are not followed across methods.
-        assert!(t.contains("name input : app.rb#App.run=input cart.rb#Cart#initialize=items"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#initialize : {cart, input} -> ∅"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#total : creates {sum} from {items}"), "{t}");
         assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#total : {cart} -> {sum}"), "{t}");
         assert!(t.contains("gap app.rb#App.run : dynamic-dispatch other.total"), "{t}");
         assert!(t.contains("gap app.rb#App.each_line : unresolved-call yield to the block it is given"), "{t}");
         assert!(t.contains("gap app.rb#App.run : unresolved-call Shared.go is defined in 2 files"), "{t}");
+    }
+
+    // The fixture stores/class-fields, in Ruby: instance variables are the class's fields (Rule 3).
+    const FIELDS: [(&str, &str); 2] = [
+        (
+            "editor.rb",
+            "class Editor\n  def initialize\n    @state = { name: \"untitled\", zoom: 1 }\n    @files = []\n  end\n\n  \
+             def label\n    label = pack(@state.fetch(:name), @files)\n    label\n  end\nend\n",
+        ),
+        ("pack.rb", "def pack(name, files)\n  \"#{name} (#{files})\"\nend\n"),
+    ];
+
+    #[test]
+    fn stores_class_fields() {
+        assert_eq!(
+            trace(&FIELDS, "editor.rb#Editor#label"),
+            "actor Host : entry editor.rb#Editor#label\n\
+             exchange actor:Host -> editor.rb#Editor#label : ∅ -> {label}\n\
+             exchange editor.rb#Editor#label -> pack.rb#pack : {files, name} -> {label}\n\
+             exchange editor.rb#Editor#label -> store:editor.rb#Editor#@files : ∅ -> {files}\n\
+             exchange editor.rb#Editor#label -> store:editor.rb#Editor#@state : ∅ -> {name}\n\
+             annotate editor.rb#Editor#label : reads {files, name}\n\
+             annotate pack.rb#pack : creates {label} from {files, name}\n\
+             part name of state\n"
+        );
+    }
+
+    const COUNTER: [(&str, &str); 2] = [
+        ("app.rb", "class App\n  def self.run(input, step)\n    cart = Cart.new(input)\n    cart.bump(step)\n    cart.total\n  end\nend\n"),
+        (
+            "cart.rb",
+            "class Cart\n  def initialize(items)\n    @items = items\n    @unused = items\n    @@made ||= 0\n  end\n\n  \
+             def bump(step)\n    @count += step\n  end\n\n  def total\n    sum = @items.sum\n    sum\n  end\nend\n",
+        ),
+    ];
+
+    #[test]
+    fn what_one_method_writes_another_reads() {
+        let t = trace(&COUNTER, "app.rb#App.run");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@items : {input} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#total -> store:cart.rb#Cart#@items : ∅ -> {items}"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {input}"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#total : creates {sum} from {items}"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#initialize : {cart, input} -> ∅"), "{t}");
+        // A write outside `initialize` changes state the use case had.
+        assert!(t.contains("exchange cart.rb#Cart#bump -> store:cart.rb#Cart#@count : {step} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@count : updates {count} from {step}"), "{t}");
+        // `initialize` sets up the object: a field nothing reads is not part of the use case (Rule 3.8).
+        assert!(!t.contains("@unused"), "{t}");
+        // A class variable is the class's, shared by every object: writing it is not setting one object up.
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart.@@made : {0} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_class_method_s_instance_variables_are_the_class_s() {
+        let src = [("config.rb", "class Config\n  def self.load(path)\n    @path = path\n  end\n\n  def self.path = @path\nend\n")];
+        let t = trace(&src, "config.rb#Config.load");
+        assert!(t.contains("exchange config.rb#Config.load -> store:config.rb#Config.@path : {path} -> ∅"), "{t}");
     }
 
     #[test]

@@ -36,8 +36,9 @@ pub(crate) struct Index<'c> {
     /// By owner (`None` at the top level), whether it is the owner's own, and name; each file's last
     /// definition, as Ruby keeps the last.
     methods: BTreeMap<(Option<&'c str>, bool, &'c str), BTreeMap<&'c str, &'c MethodFact>>,
-    /// Every class and module some file opens.
-    owners: BTreeSet<&'c str>,
+    /// Every class and module some file opens, with the first such file (in path order): its home, where its
+    /// fields' stores are.
+    owners: BTreeMap<&'c str, &'c str>,
     /// The names of instance methods, for telling a call on a value of no known class that it may reach the code.
     instance_names: BTreeSet<&'c str>,
 }
@@ -46,7 +47,9 @@ impl<'c> Index<'c> {
     pub(crate) fn new(facts: &'c BTreeMap<String, FileFacts>) -> Self {
         let mut index = Self::default();
         for (file, f) in facts {
-            index.owners.extend(f.owners.iter().map(String::as_str));
+            for owner in &f.owners {
+                index.owners.entry(owner.as_str()).or_insert(file.as_str());
+            }
             for m in &f.methods {
                 let key = (m.owner.as_deref(), m.singleton, m.name.as_str());
                 index.methods.entry(key).or_default().insert(file.as_str(), m);
@@ -67,16 +70,21 @@ impl<'c> Index<'c> {
         }
     }
 
+    /// The file a class or module is first opened in.
+    pub(crate) fn home(&self, owner: &str) -> Option<&'c str> {
+        self.owners.get(owner).copied()
+    }
+
     /// The class or module a constant written inside `nesting` names: the innermost that some file opens,
     /// as Ruby looks a constant up through the lexical scope (`Store` inside `App` is `App::Store`, else `Store`).
     pub(crate) fn constant(&self, nesting: Option<&str>, written: &str) -> Option<&'c str> {
         if let Some(top) = written.strip_prefix("::") {
-            return self.owners.get(top).copied();
+            return self.owners.get_key_value(top).map(|(name, _)| *name);
         }
         let mut scope = nesting.unwrap_or_default();
         loop {
             let full = if scope.is_empty() { written.to_owned() } else { format!("{scope}::{written}") };
-            if let Some(found) = self.owners.get(full.as_str()) {
+            if let Some((found, _)) = self.owners.get_key_value(full.as_str()) {
                 return Some(found);
             }
             if scope.is_empty() {
