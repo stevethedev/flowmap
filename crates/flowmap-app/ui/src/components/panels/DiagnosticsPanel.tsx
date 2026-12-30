@@ -1,4 +1,5 @@
 import { startsOf } from "../../model/start";
+import { codeSpans } from "../../model/text";
 import type { Diagnostics, GroupProblem, StartFrom, UnknownCall, View } from "../../types";
 
 /** What the run says about itself (design: Edge cases, "Trust"). */
@@ -95,7 +96,8 @@ export function DiagnosticsPanel({
           <ul>
             {groups.map((g) => (
               <li key={`${g.group} ${g.problem}`}>
-                <strong>{g.group}</strong>: {g.problem}
+                <strong>{g.group}</strong>:{" "}
+                {codeSpans(g.problem).map((p, i) => (p.code ? <code key={i}>{p.text}</code> : <span key={i}>{p.text}</span>))}
               </li>
             ))}
           </ul>
