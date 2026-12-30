@@ -497,8 +497,9 @@ npm run changeset                                # a changelog note for a change
    `tests/compile.rs`. Acceptance on Flowmap itself, `flowmap analyze` (`fixtures/acceptance/flowmap-analyze/`): run with
    `FLOWMAP_SELF=/path` (a checkout of `d3ab621`; nothing to build), about 0.25 s; it fails over `FLOWMAP_SELF_SECONDS`
    (default 2, CI 10). A site's setup inputs are kept per box (`Parts.setup_given`), so a setup helper's actor reply
-   balances (actors/setup-helper-reply). Not yet: Rule 2.9's error path for `?`, Rule 5.1 summaries, a closure parameter
-   typed by a `fold`'s first argument.
+   balances (actors/setup-helper-reply). A `fold`'s closure takes its first argument as the
+   accumulator, and a derived `Default` (`Type::default()`) is made by the box. Not yet: Rule 2.9's error path for `?`,
+   Rule 5.1 summaries.
 
 ## Code rules
 

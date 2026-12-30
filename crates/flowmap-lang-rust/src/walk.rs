@@ -29,6 +29,9 @@ const MAX_DEPTH: usize = 24;
 /// for each call path that reaches it.
 const MAX_WALKS: usize = 20_000;
 
+/// Iterator methods whose closure takes the first argument as an accumulator before each element (Rule 1.17).
+const FOLDS: [&str; 3] = ["fold", "rfold", "try_fold"];
+
 /// Methods that hand back the value they are called on, the same datum (Rule 2.1).
 const SAME: [&str; 22] = [
     "as_deref",
@@ -1836,6 +1839,14 @@ impl<'w> Walk<'w> {
                 let data = args.iter().flat_map(|a| a.data.iter().copied()).collect();
                 return self.construct(frame, data, &segments, c.span());
             }
+            // A derived `Default` of a workspace type: the box makes the value (Rule 1.7).
+            if let Some((name, ty)) = segments.split_last()
+                && name == "default"
+                && args.is_empty()
+                && self.index.is_type(&frame.module, frame.owner.as_deref(), ty)
+            {
+                return self.construct(frame, BTreeSet::new(), ty, c.span());
+            }
             if let Some(e) = self.variant_of(frame, &segments) {
                 let data = args.iter().flat_map(|a| a.data.iter().copied()).collect();
                 return self.construct(frame, data, e, c.span());
@@ -2197,7 +2208,8 @@ impl<'w> Walk<'w> {
     }
 
     /// A call that leaves the workspace: the box makes its result from what it hands the call (Rule 1.6). Each
-    /// closure it is given runs, with an element of the receiver as its argument (Rule 1.17).
+    /// closure it is given runs, with an element of the receiver as its argument (Rule 1.17); a fold's closure
+    /// takes the fold's first argument as its accumulator, and `fold`'s result has that argument's type.
     fn outside(
         &mut self,
         frame: &mut Frame,
@@ -2207,10 +2219,21 @@ impl<'w> Walk<'w> {
         name: &str,
         span: Span,
     ) -> Value {
+        let init = match args.first() {
+            Some(init) if FOLDS.contains(&name) && !closures.is_empty() => Some(init.clone()),
+            _ => None,
+        };
         let mut deps: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
         deps.extend(args.into_iter().flat_map(|a| a.data));
-        deps.extend(self.run_closures(frame, receiver, closures));
-        Value::of(self.made(frame, deps, span, Some(format!("{name}()"))))
+        let each = receiver.map(|r| self.element(r)).unwrap_or_default();
+        let lead = init.iter().cloned().collect::<Vec<_>>();
+        deps.extend(closures.iter().flat_map(|c| self.closure(frame, c, &lead, &each).data).collect::<BTreeSet<D>>());
+        let made = Value::of(self.made(frame, deps, span, Some(format!("{name}()"))));
+        // `fold` hands back the accumulator; `try_fold` the closure's `Result` or `Option` of it, left untyped.
+        match init {
+            Some(init) if name != "try_fold" => Value { ty: init.ty, at: init.at, guessed: init.guessed, resolved: init.resolved, ..made },
+            _ => made,
+        }
     }
 
     /// Runs each closure a call that leaves the workspace is given, with an element of its receiver as the
