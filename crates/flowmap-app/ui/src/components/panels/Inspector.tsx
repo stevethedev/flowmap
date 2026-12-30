@@ -50,6 +50,17 @@ function BoxHead({
         {box.kind}
         {countsFunctions(box.kind) ? ` · ${box.functions} functions` : ""}
       </p>
+      {box.kind === "group" && (
+        <p className="panel-note">
+          {box.note && (
+            <>
+              {box.note}
+              <br />
+            </>
+          )}
+          <small>Named by you in .flowmap/groups.toml, not by the code.</small>
+        </p>
+      )}
     </header>
   );
 }

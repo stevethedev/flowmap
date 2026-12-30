@@ -5,6 +5,7 @@
 use flowmap_core::Entry;
 use flowmap_core::catalog::{Catalog, Teach};
 use flowmap_core::flow::Names;
+use flowmap_core::groups::{GroupProblem, Groups};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -17,6 +18,8 @@ pub(crate) const CATALOG: &str = ".flowmap/catalog.toml";
 /// Names given to data in the app, one table per use case (spec: Rule 2.11). Flowmap
 /// writes this file; it holds only `"box=local" = "name"` pairs.
 pub(crate) const NAMES: &str = ".flowmap/names.toml";
+/// Children of folders named as one box (spec: Rule 10.6). People write this file.
+pub(crate) const GROUPS: &str = ".flowmap/groups.toml";
 const MAX_CONFIG: u64 = 256 * 1024;
 /// The `.flowmap/` file format this Flowmap reads. A file may say `version = 1` at the top;
 /// a newer version is refused rather than misread (design: Config).
@@ -103,6 +106,8 @@ pub(crate) struct Project {
     pub catalog: Catalog,
     /// Each use case's names from `names.toml`.
     pub names: BTreeMap<String, Names>,
+    /// The groups in `groups.toml`, their parents folders of the project.
+    pub groups: Groups,
 }
 
 #[derive(Debug)]
@@ -535,10 +540,38 @@ pub(crate) fn catalog_of(root: &Path) -> Result<Catalog, ProjectError> {
     })
 }
 
+/// The groups a folder at `root` reads from its `groups.toml`, if it has one.
+pub(crate) fn groups_of(root: &Path) -> Result<Groups, ProjectError> {
+    Ok(match read_config(&root.join(GROUPS))? {
+        Some(t) => Groups::parse(&t).map_err(|e| ProjectError::Config(format!("{GROUPS}: {e}")))?,
+        None => Groups::default(),
+    })
+}
+
 impl Project {
+    /// What no longer holds of the project's groups: parents that are not plain folders of the project, and
+    /// members that match nothing in them (spec: Rule 10.6). Folders are listed, never followed through a link.
+    pub(crate) fn group_problems(&self) -> Vec<GroupProblem> {
+        let children = |parent: &str| -> Option<Vec<String>> {
+            let dir = if parent == "." { self.root.clone() } else { self.inside(parent.trim_end_matches('/')).ok()? };
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                return None;
+            }
+            let entries = std::fs::read_dir(&dir).ok()?;
+            Some(
+                entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
+                    .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                    .collect(),
+            )
+        };
+        self.groups.check(&children)
+    }
+
     /// Whether `other`, the same project read again, has the same use cases, catalog and names.
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
-        self.cases == other.cases && self.catalog == other.catalog && self.names == other.names
+        self.cases == other.cases && self.catalog == other.catalog && self.names == other.names && self.groups == other.groups
     }
 
     pub(crate) fn open(root: &Path) -> Result<Self, ProjectError> {
@@ -565,8 +598,9 @@ impl Project {
             Some(t) => read_names(&t)?,
             None => BTreeMap::new(),
         };
+        let groups = groups_of(&root)?;
         let name = root.file_name().map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
-        let p = Self { root, name, cases, catalog, names };
+        let p = Self { root, name, cases, catalog, names, groups };
         for c in p.cases.values() {
             p.inside(&c.source)?;
             if let Some(t) = &c.tsconfig {
@@ -1192,6 +1226,35 @@ mod tests {
         assert!(p.same_settings(&Project::open(&dir).unwrap()));
         std::fs::write(dir.join(CATALOG), "[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n").unwrap();
         assert!(!p.same_settings(&Project::open(&dir).unwrap()));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn groups_are_read_their_problems_listed_and_a_change_is_a_settings_change() {
+        let case = "[save]\nsource = \"src\"\nentry = \"app.ts#onSave\"\nactor = \"User\"\n";
+        let (dir, p) = project(case);
+        let p = p.unwrap();
+        assert!(p.groups.is_empty());
+        for d in ["src/data", "src/cache", "src/ui"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(
+            dir.join(GROUPS),
+            "[[group]]\nname = \"Persistence\"\nparent = \"src/\"\nmembers = [\"data\", \"cache\", \"gone\"]\n\
+             [[group]]\nname = \"Elsewhere\"\nparent = \"nowhere/\"\nmembers = [\"x\"]\n",
+        )
+        .unwrap();
+        let q = Project::open(&dir).unwrap();
+        assert!(!p.same_settings(&q));
+        assert_eq!(q.groups.for_source("src").list().first().map(|g| g.id.as_str()), Some("group:.|persistence"));
+        let problems: Vec<String> = q.group_problems().into_iter().map(|p| format!("{}: {}", p.group, p.problem)).collect();
+        assert_eq!(
+            problems,
+            ["Persistence: `gone` matches nothing in `src/`", "Elsewhere: its parent `nowhere/` is not a folder of the project"]
+        );
+        // A file that does not read keeps the project from opening, as a broken catalog does: the app keeps the old settings.
+        std::fs::write(dir.join(GROUPS), "[[group]]\nname = \"\"\nparent = \".\"\nmembers = [\"a\"]\n").unwrap();
+        assert!(Project::open(&dir).is_err_and(|e| e.to_string().starts_with(GROUPS)));
         drop(std::fs::remove_dir_all(dir));
     }
 

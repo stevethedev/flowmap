@@ -1,7 +1,7 @@
 // Generated from the Rust types by `FLOWMAP_BLESS=1 cargo test -p flowmap-app bindings`.
 // Do not edit by hand.
 
-export type BoxKind = "actor" | "system" | "usecase" | "folder" | "file" | "function" | "store";
+export type BoxKind = "actor" | "system" | "usecase" | "group" | "folder" | "file" | "function" | "store";
 
 export type Verb = "reads" | "creates" | "updates" | "delivers";
 
@@ -13,7 +13,11 @@ parent: string | null, open: boolean,
 /**
  * Boxes inside, for a closed box's Open button.
  */
-children: number, functions: number, };
+children: number, functions: number, 
+/**
+ * A group's note (Rule 10.6).
+ */
+note: string | null, };
 
 export type Exchange = { id: number, asker: string, answerer: string, given: Array<string>, got: Array<string>, 
 /**
@@ -35,7 +39,11 @@ at: string | null,
  */
 locals: Array<[string, string]>, };
 
-export type View = { actors: Array<string>, boxes: Array<VisibleBox>, exchanges: Array<Exchange>, notes: Array<Note>, gaps: Array<Gap>, parts: Array<[string, string]>, names: Array<Name>, };
+export type View = { actors: Array<string>, boxes: Array<VisibleBox>, exchanges: Array<Exchange>, notes: Array<Note>, gaps: Array<Gap>, parts: Array<[string, string]>, names: Array<Name>, 
+/**
+ * Each group on screen and the folders and files it holds (Rule 10.6): what an id alone does not say.
+ */
+members: Array<[string, Array<string>]>, };
 
 export type Path = { upstream: Array<string>, downstream: Array<string>, };
 
@@ -332,6 +340,12 @@ packages: number,
  * Milliseconds per stage, in order.
  */
 stages: Array<Stage>, };
+
+export type GroupProblem = { 
+/**
+ * The group's name, as written.
+ */
+group: string, problem: string, };
 
 export type Broken = { file: string, line: number, message: string, };
 

@@ -88,7 +88,7 @@ impl Trying {
     pub(crate) fn run(id: &str, job: &Job) -> Result<Self, String> {
         let opts = Options { catalog: job.catalog.clone(), names: job.names.clone(), ..Options::new(Tier::One, Level::Function) };
         let model = flowmap_core::analyze_model(&job.src, &job.entry, &opts).map_err(|e| e.to_string())?;
-        let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
+        let tree = job.tree(&model);
         Ok(Self { id: id.to_owned(), model, tree, src: job.src.clone(), actor: job.entry.actor.clone(), catalog: job.catalog.clone() })
     }
 
@@ -120,6 +120,7 @@ mod tests {
             name: "src".into(),
             catalog: flowmap_core::builtin_catalog().with(Catalog::parse(queue).unwrap()),
             names: flowmap_core::flow::Names::default(),
+            groups: flowmap_core::groups::Groups::default(),
             like: None,
         }
     }

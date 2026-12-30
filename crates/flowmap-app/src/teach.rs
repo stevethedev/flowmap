@@ -48,7 +48,7 @@ fn preview_of(sources: &Files, job: &Job, teach: &Teach, open: &BTreeSet<String>
     let run = |catalog: Catalog| -> Result<(Model, Tree), String> {
         let opts = Options { catalog, names: job.names.clone(), ..Options::new(Tier::One, Level::Function) };
         let m = flowmap_core::analyze_sources(sources, &job.src, &job.entry, &opts).map_err(|e| e.to_string())?;
-        let tree = Tree::from_trace(&m.trace_at(Level::Function), &job.name);
+        let tree = job.tree(&m);
         Ok((m, tree))
     };
     let entry = Catalog::parse(&teach.to_toml("preview").map_err(|e| e.to_string())?)?;
@@ -86,7 +86,7 @@ pub(crate) enum Target<'a> {
 /// the actor's own exchange, so it is behind that actor and every line touching it, when the box
 /// that makes the call delivers in the use case (not in setup only).
 pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: &BTreeSet<String>, own: &Own<'_>) -> Vec<Hit> {
-    let fold = |b: &str| Tree::fold(b, open);
+    let fold = |b: &str| tree.fold(b, open);
     let actor = format!("actor:{}", own.actor);
     // The entry with the hit's key that the walk applied: the first, as `Catalog::sink` finds.
     let actor_less = |h: &Hit| {
@@ -109,7 +109,7 @@ pub(crate) fn provenance(model: &Model, tree: &Tree, target: &Target<'_>, open: 
         // Folded with the box itself closed: what is inside it, whichever boxes inside it are open.
         Target::Box(id) => {
             let shut: BTreeSet<String> = open.iter().filter(|o| o.as_str() != *id).cloned().collect();
-            return dedup(model.catalog_hits().iter().filter(|h| Tree::fold(&h.box_id, &shut) == *id));
+            return dedup(model.catalog_hits().iter().filter(|h| tree.fold(&h.box_id, &shut) == *id));
         }
     };
     dedup(model.catalog_hits().iter().filter(|h| sites.contains(&h.site) || delivered(h)))
@@ -266,6 +266,7 @@ mod tests {
             name: "src".into(),
             catalog: flowmap_core::builtin_catalog(),
             names: flowmap_core::flow::Names::default(),
+            groups: flowmap_core::groups::Groups::default(),
             like: None,
         }
     }

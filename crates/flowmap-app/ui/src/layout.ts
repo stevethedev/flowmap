@@ -48,6 +48,7 @@ const SHAPE: Readonly<Record<BoxKind, { readonly w: number; readonly h: number }
   actor: { w: 4, h: 4 },
   folder: { w: 0, h: 6 },
   file: { w: 0, h: 0 },
+  group: { w: 0, h: 0 },
   function: { w: 0, h: 0 },
   system: { w: 0, h: 0 },
 };

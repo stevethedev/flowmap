@@ -2,8 +2,9 @@
 //! and the model writes the trace for exactly that view. The webview sends box ids only.
 //!
 //! Box ids: `.` is the system, `a/b/` a folder, `a/b/c.ts` a file, `a/b/c.ts#f` a function,
-//! `store:a/b/c.ts#S.x` a store, `actor:User` an actor.
+//! `store:a/b/c.ts#S.x` a store, `actor:User` an actor, `group:a/|name` a group of `a/`'s children (Rule 10.6).
 
+use crate::groups::Groups;
 use crate::model::Model;
 use crate::trace::{Kind, Trace, split_set};
 use serde::Serialize;
@@ -20,6 +21,8 @@ pub enum BoxKind {
     System,
     /// A use case, in the system view: opening it shows its own diagram.
     UseCase,
+    /// Children of one folder a person named as one box (Rule 10.6).
+    Group,
     Folder,
     File,
     Function,
@@ -35,19 +38,30 @@ pub struct TreeNode {
     pub children: Vec<String>,
     /// Functions inside, at any depth (design: Visual encoding).
     pub functions: usize,
+    /// A group's note, as its person wrote it.
+    pub note: Option<String>,
 }
 
-/// Every box of a use case, from its function-level trace.
+/// Every box of a use case, from its function-level trace, with the groups it was given.
 #[derive(Clone, Debug)]
 pub struct Tree {
     pub nodes: BTreeMap<String, TreeNode>,
+    groups: Groups,
 }
 
-/// The chain of containers from the system down to `b`, `b` included.
+/// The chain of containers from the system down to `b`, `b` included, as its id names them.
+///
+/// It leaves out the groups of `b`'s folders, which only a [`Tree`] knows (`Tree::chain`). A group's own chain is
+/// its parent's.
 #[must_use]
 pub fn chain(b: &str) -> Vec<String> {
     if b.starts_with("actor:") {
         return vec![b.to_owned()];
+    }
+    if let Some((parent, _)) = b.strip_prefix("group:").and_then(|g| g.split_once('|')) {
+        let mut out = if parent == SYSTEM { vec![SYSTEM.to_owned()] } else { chain(parent) };
+        out.push(b.to_owned());
+        return out;
     }
     let mut out = vec![SYSTEM.to_owned()];
     let path = b.strip_prefix("store:").unwrap_or(b);
@@ -78,6 +92,8 @@ fn kind_of(id: &str) -> BoxKind {
         BoxKind::Actor
     } else if id == SYSTEM {
         BoxKind::System
+    } else if id.starts_with("group:") {
+        BoxKind::Group
     } else if id.starts_with("store:") {
         BoxKind::Store
     } else if id.contains('#') {
@@ -94,6 +110,7 @@ fn label_of(id: &str, system: &str) -> String {
         BoxKind::Actor => id.strip_prefix("actor:").unwrap_or(id).to_owned(),
         BoxKind::System => system.to_owned(),
         BoxKind::UseCase => id.strip_prefix("case:").unwrap_or(id).to_owned(),
+        BoxKind::Group => id.rsplit_once('|').map_or(id, |(_, s)| s).to_owned(),
         BoxKind::Function | BoxKind::Store => id.split_once('#').map_or(id, |(_, m)| m).to_owned(),
         BoxKind::Folder => id.trim_end_matches('/').rsplit('/').next().unwrap_or(id).to_owned() + "/",
         BoxKind::File => id.rsplit('/').next().unwrap_or(id).to_owned(),
@@ -113,13 +130,20 @@ fn boxes_of(fact: &str, kind: Kind) -> Vec<&str> {
 
 impl Tree {
     /// `system` labels the system box, usually the analyzed folder's name.
+    #[must_use]
+    pub fn from_trace(trace: &Trace, system: &str) -> Self {
+        Self::grouped(trace, system, Groups::default())
+    }
+
+    /// The tree with `groups` (already as seen from the analyzed folder: `Groups::for_source`) between their
+    /// parents and the children they hold.
     ///
     /// # Panics
     ///
     /// If a box's parent is not in the tree, which building it from `trace` rules out.
     #[must_use]
-    pub fn from_trace(trace: &Trace, system: &str) -> Self {
-        let mut t = Self { nodes: BTreeMap::new() };
+    pub fn grouped(trace: &Trace, system: &str, groups: Groups) -> Self {
+        let mut t = Self { nodes: BTreeMap::new(), groups };
         t.add(SYSTEM, system);
         for l in &trace.lines {
             for b in boxes_of(&l.fact, l.kind) {
@@ -138,9 +162,39 @@ impl Tree {
         t
     }
 
+    /// The groups this tree was built with.
+    #[must_use]
+    pub const fn groups(&self) -> &Groups {
+        &self.groups
+    }
+
+    /// The chain of containers from the system down to `b`, `b` included, each group between its parent and
+    /// the child it holds.
+    #[must_use]
+    pub fn chain(&self, b: &str) -> Vec<String> {
+        let plain = chain(b);
+        if self.groups.is_empty() {
+            return plain;
+        }
+        let mut out = Vec::with_capacity(plain.len() + 1);
+        let mut prev: Option<&str> = None;
+        for id in &plain {
+            if let Some(p) = prev
+                && matches!(kind_of(p), BoxKind::System | BoxKind::Folder)
+                && matches!(kind_of(id), BoxKind::Folder | BoxKind::File)
+                && let Some(g) = self.groups.holder(p, id)
+            {
+                out.push(g.id.clone());
+            }
+            out.push(id.clone());
+            prev = Some(id);
+        }
+        out
+    }
+
     fn add(&mut self, b: &str, system: &str) {
         let mut parent: Option<String> = None;
-        for id in chain(b) {
+        for id in self.chain(b) {
             if self.nodes.contains_key(&id) {
                 parent = Some(id);
                 continue;
@@ -151,15 +205,19 @@ impl Tree {
                 kids.push(id.clone());
                 kids.sort();
             }
+            let group = self.groups.get(&id);
+            let label = group.map_or_else(|| label_of(&id, system), |g| g.name.clone());
+            let note = group.and_then(|g| g.note.clone());
             self.nodes.insert(
                 id.clone(),
                 TreeNode {
                     id: id.clone(),
                     kind: kind_of(&id),
-                    label: label_of(&id, system),
+                    label,
                     parent: parent.replace(id),
                     children: Vec::new(),
                     functions: 0,
+                    note,
                 },
             );
         }
@@ -186,14 +244,14 @@ impl Tree {
 
     /// Closes `id` and everything inside it.
     pub fn close(&self, open: &mut BTreeSet<String>, id: &str) {
-        open.retain(|o| !chain(o).iter().any(|c| c == id));
+        open.retain(|o| !self.chain(o).iter().any(|c| c == id));
     }
 
     /// The box that shows `b` when `open` are the open boxes: `b` itself if every container
     /// above it is open, else the outermost closed one.
     #[must_use]
-    pub fn fold(b: &str, open: &BTreeSet<String>) -> String {
-        let c = chain(b);
+    pub fn fold(&self, b: &str, open: &BTreeSet<String>) -> String {
+        let c = self.chain(b);
         // A chain starts at the system, or is an actor on its own: never empty.
         let Some((mut cur, below)) = c.split_first() else {
             return b.to_owned();
@@ -220,6 +278,8 @@ pub struct VisibleBox {
     /// Boxes inside, for a closed box's Open button.
     pub children: usize,
     pub functions: usize,
+    /// A group's note (Rule 10.6).
+    pub note: Option<String>,
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -284,11 +344,13 @@ pub struct View {
     pub gaps: Vec<Gap>,
     pub parts: Vec<(String, String)>,
     pub names: Vec<Name>,
+    /// Each group on screen and the folders and files it holds (Rule 10.6): what an id alone does not say.
+    pub members: Vec<(String, Vec<String>)>,
 }
 
 /// The view for one set of open boxes.
 pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
-    let trace = model.trace(&|b: &str| Tree::fold(b, open));
+    let trace = model.trace(&|b: &str| tree.fold(b, open));
     let mut v = View {
         actors: Vec::new(),
         boxes: Vec::new(),
@@ -297,6 +359,7 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
         gaps: Vec::new(),
         parts: Vec::new(),
         names: Vec::new(),
+        members: Vec::new(),
     };
     let mut visible: BTreeSet<String> = BTreeSet::new();
     for l in &trace.lines {
@@ -366,12 +429,17 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
             }
         }
     }
-    // Every box of the tree whose container is open shows, with or without lines.
+    shown_boxes(tree, open, &visible, &mut v);
+    v
+}
+
+/// Every box of the tree whose container is open, with or without lines, and each group's members.
+fn shown_boxes(tree: &Tree, open: &BTreeSet<String>, visible: &BTreeSet<String>, v: &mut View) {
     for n in tree.nodes.values() {
         let shown = n
             .parent
             .as_ref()
-            .map_or_else(|| n.kind != BoxKind::Actor || visible.contains(&n.id), |p| open.contains(p) && Tree::fold(p, open) == *p);
+            .map_or_else(|| n.kind != BoxKind::Actor || visible.contains(&n.id), |p| open.contains(p) && tree.fold(p, open) == *p);
         if !shown {
             continue;
         }
@@ -383,9 +451,12 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
             open: open.contains(&n.id) && !n.children.is_empty(),
             children: n.children.len(),
             functions: n.functions,
+            note: n.note.clone(),
         });
+        if n.kind == BoxKind::Group {
+            v.members.push((n.id.clone(), n.children.clone()));
+        }
     }
-    v
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -415,7 +486,7 @@ pub struct Hit {
 impl Tree {
     /// Opens every container of `id`, so the box itself shows (design: Search).
     pub fn reveal(&self, open: &mut BTreeSet<String>, id: &str) {
-        let c = chain(id);
+        let c = self.chain(id);
         let containers = c.split_last().map(|(_, up)| up).unwrap_or_default();
         for a in containers {
             if self.nodes.get(a).is_some_and(|n| !n.children.is_empty()) {
@@ -569,6 +640,8 @@ mod tests {
         assert_eq!(chain("store:c.ts#S.x"), [".", "c.ts", "store:c.ts#S.x"]);
         assert_eq!(chain("a/"), [".", "a/"]);
         assert_eq!(chain("actor:User"), ["actor:User"]);
+        assert_eq!(chain("group:a/|ui"), [".", "a/", "group:a/|ui"]);
+        assert_eq!(chain("group:.|ui"), [".", "group:.|ui"]);
     }
 
     fn tree() -> Tree {
@@ -584,11 +657,12 @@ mod tests {
 
     #[test]
     fn folds_to_the_outermost_closed_box() {
+        let t = tree();
         let open: BTreeSet<String> = [".".into(), "a/".into()].into();
-        assert_eq!(Tree::fold("a/b/x.ts#f", &open), "a/b/");
-        assert_eq!(Tree::fold("a/c.ts#g", &open), "a/c.ts");
-        assert_eq!(Tree::fold("a/c.ts#g", &BTreeSet::new()), ".");
-        assert_eq!(Tree::fold("actor:User", &BTreeSet::new()), "actor:User");
+        assert_eq!(t.fold("a/b/x.ts#f", &open), "a/b/");
+        assert_eq!(t.fold("a/c.ts#g", &open), "a/c.ts");
+        assert_eq!(t.fold("a/c.ts#g", &BTreeSet::new()), ".");
+        assert_eq!(t.fold("actor:User", &BTreeSet::new()), "actor:User");
     }
 
     #[test]
@@ -604,5 +678,66 @@ mod tests {
         assert_eq!(open, [".".to_owned()].into());
         assert_eq!(t.nodes["."].functions, 2);
         assert_eq!(t.nodes["a/b/"].label, "b/");
+    }
+
+    fn grouped() -> Tree {
+        let t = Trace::parse(
+            "actor User : entry a/b/x.ts#f\n\
+             exchange actor:User -> a/b/x.ts#f : {Click} -> {blob}\n\
+             exchange a/b/x.ts#f -> a/c.ts#g : {canvas} -> {blob}\n\
+             exchange a/c.ts#g -> a/d.ts#h : {canvas} -> {blob}\n\
+             annotate a/d.ts#h : creates {blob} from {canvas}",
+        )
+        .unwrap();
+        let g = Groups::parse("[[group]]\nname = \"Drawing\"\nnote = \"Makes the blob\"\nparent = \"a/\"\nmembers = [\"c.ts\", \"d.*\"]")
+            .unwrap();
+        Tree::grouped(&t, "demo", g)
+    }
+
+    #[test]
+    fn a_group_sits_between_its_parent_and_the_children_it_holds() {
+        let t = grouped();
+        assert_eq!(t.chain("a/c.ts#g"), [".", "a/", "group:a/|drawing", "a/c.ts", "a/c.ts#g"]);
+        assert_eq!(t.chain("a/b/x.ts#f"), [".", "a/", "a/b/", "a/b/x.ts", "a/b/x.ts#f"]);
+        let g = &t.nodes["group:a/|drawing"];
+        assert_eq!((g.kind, g.label.as_str(), g.note.as_deref()), (BoxKind::Group, "Drawing", Some("Makes the blob")));
+        assert_eq!(g.children, ["a/c.ts", "a/d.ts"]);
+        assert_eq!(g.functions, 2);
+        assert_eq!(t.nodes["a/"].children, ["a/b/", "group:a/|drawing"]);
+        let open: BTreeSet<String> = [".".into(), "a/".into()].into();
+        assert_eq!(t.fold("a/d.ts#h", &open), "group:a/|drawing");
+        let mut closing = open.clone();
+        closing.insert("group:a/|drawing".into());
+        closing.insert("a/c.ts".into());
+        t.close(&mut closing, "group:a/|drawing");
+        assert_eq!(closing, open);
+        let mut shown = BTreeSet::new();
+        t.reveal(&mut shown, "a/d.ts#h");
+        assert!(shown.contains("group:a/|drawing") && shown.contains("a/d.ts"));
+    }
+
+    #[test]
+    fn a_closed_group_is_drawn_as_one_box_with_its_lines_redrawn_to_it() {
+        let t = grouped();
+        let trace = Trace::parse(
+            "actor User : entry a/b/x.ts#f\n\
+             exchange actor:User -> a/b/x.ts#f : {Click} -> {blob}\n\
+             exchange a/b/x.ts#f -> a/c.ts#g : {canvas} -> {blob}\n\
+             exchange a/c.ts#g -> a/d.ts#h : {canvas} -> {blob}\n\
+             annotate a/d.ts#h : creates {blob} from {canvas}",
+        )
+        .unwrap();
+        // Folding by the tree: the exchange inside the group disappears, the one crossing it is redrawn.
+        let open: BTreeSet<String> = [".".into(), "a/".into()].into();
+        let folded: BTreeSet<(String, String)> = trace
+            .lines
+            .iter()
+            .filter(|l| l.kind == Kind::Exchange)
+            .filter_map(|l| {
+                boxes_of(&l.fact, l.kind).split_first().map(|(a, b)| (t.fold(a, &open), t.fold(b.first().copied().unwrap_or(""), &open)))
+            })
+            .filter(|(a, b)| a != b)
+            .collect();
+        assert_eq!(folded, [("a/b/".to_owned(), "group:a/|drawing".to_owned()), ("actor:User".to_owned(), "a/b/".to_owned())].into());
     }
 }

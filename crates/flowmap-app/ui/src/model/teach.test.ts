@@ -155,6 +155,16 @@ describe("holderOf", () => {
     expect(holderOf("a/b/c.ts#f", new Set(["a/b/c.ts#f", "a/b/c.ts"]))).toBe("a/b/c.ts#f");
     expect(holderOf("z.ts#f", new Set(["actor:User"]))).toBeNull();
   });
+
+  it("is a closed group on screen when the group holds the box's folder or file", () => {
+    const members: [string, string[]][] = [["group:a/|ui", ["a/b/", "a/x.ts"]]];
+    const shown = new Set([".", "a/", "group:a/|ui"]);
+    expect(holderOf("a/b/c.ts#f", shown, members)).toBe("group:a/|ui");
+    expect(holderOf("a/x.ts#g", shown, members)).toBe("group:a/|ui");
+    expect(holderOf("a/y.ts#g", shown, members)).toBe("a/");
+    // Open, the group shows what it holds.
+    expect(holderOf("a/b/c.ts#f", new Set([...shown, "a/b/"]), members)).toBe("a/b/");
+  });
 });
 
 describe("unknownOf", () => {

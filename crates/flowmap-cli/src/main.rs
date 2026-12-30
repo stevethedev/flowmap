@@ -5,6 +5,8 @@
 //!                                         print the view with these boxes open (JSON by default),
 //!                                         and the containers of each revealed box
 //!                  --search <query>       print the boxes and data whose names hold it, as JSON
+//!                  --groups <groups.toml> name children of folders as one box (Rule 10.6); parents
+//!                                         are folders of <src-dir>, as box ids are
 //!   flowmap suggest <src-dir>      print use cases found in the code, as use-cases.toml tables
 //!   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>]
 //!                                  print the system view: each use case's exchanges with actors
@@ -13,7 +15,7 @@
 //!                                  with the keys an entry could take and how many calls each matches
 //!   flowmap commits <src-dir>      list the commits before the one checked out
 //!   flowmap compare <src-dir> --entry <entry.json> --rev <commit> [--catalog <catalog.toml>]
-//!                  [--open <box-id>]... [--reveal <box-id>]... [--json]
+//!                  [--open <box-id>]... [--reveal <box-id>]... [--groups <groups.toml>] [--json]
 //!                                  print what differs in the use case since that commit
 //!   flowmap check-trace <file>     validate a trace and report whether it is canonical
 //!   flowmap fmt-trace <file>       print a trace in canonical form
@@ -29,13 +31,13 @@ const USAGE: &str = "usage:
   flowmap analyze <src-dir> --entry <entry.json> [--tier 1|2] [--level fn|file|folder]
                   [--tsconfig <tsconfig.json>] [--tsc <path>] [--catalog <catalog.toml>] [--names <names.toml>]
                   [--open <box-id>]... [--reveal <box-id>]... [--format mermaid|markdown|json]
-                  [--search <query>]
+                  [--search <query>] [--groups <groups.toml>]
   flowmap suggest <src-dir>
   flowmap system <src-dir> --entry <entry.json>... [--catalog <catalog.toml>] [--tier 1|2]
   flowmap unknown <src-dir> --entry <entry.json>... [--catalog <catalog.toml>]
   flowmap commits <src-dir>
   flowmap compare <src-dir> --entry <entry.json> --rev <commit> [--catalog <catalog.toml>]
-                  [--open <box-id>]... [--reveal <box-id>]... [--json]
+                  [--open <box-id>]... [--reveal <box-id>]... [--groups <groups.toml>] [--json]
   flowmap check-trace <file>
   flowmap fmt-trace <file>
 
@@ -79,6 +81,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut open = std::collections::BTreeSet::new();
             let mut reveal = Vec::new();
             let mut json = false;
+            let mut groups = flowmap_core::groups::Groups::default();
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -95,6 +98,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     }
                     "--reveal" => reveal.push(it.next().ok_or("--reveal needs a box id")?.clone()),
                     "--json" => json = true,
+                    "--groups" => groups = read_groups(it.next())?,
                     _ if src.is_none() && !a.starts_with('-') => src = Some(PathBuf::from(a)),
                     _ => return Err(format!("unexpected argument `{a}`\n{USAGE}")),
                 }
@@ -107,7 +111,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let sources = flowmap_core::history::sources_at(&src, &rev).map_err(|e| e.to_string())?;
             let root = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
             let then = flowmap_core::analyze_sources(&sources, &root, &entry, &opts).map_err(|e| format!("at {rev}: {e}"))?;
-            let tree = |m: &flowmap_core::flow::Model| flowmap_core::view::Tree::from_trace(&m.trace_at(Level::Function), "src");
+            let tree =
+                |m: &flowmap_core::flow::Model| flowmap_core::view::Tree::grouped(&m.trace_at(Level::Function), "src", groups.clone());
             let (tn, tt) = (tree(&now), tree(&then));
             for id in &reveal {
                 tn.reveal(&mut open, id);
@@ -160,6 +165,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut format: Option<String> = None;
             let mut reveal: Vec<String> = Vec::new();
             let mut search: Option<String> = None;
+            let mut groups = flowmap_core::groups::Groups::default();
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -191,6 +197,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         search = Some(it.next().ok_or("--search needs a query")?.clone());
                         open.get_or_insert_with(Default::default);
                     }
+                    "--groups" => {
+                        groups = read_groups(it.next())?;
+                        open.get_or_insert_with(Default::default);
+                    }
                     "--tsc" => tsc = Some(PathBuf::from(it.next().ok_or("--tsc needs a path")?)),
                     "--catalog" => {
                         let path = it.next().ok_or("--catalog needs a path")?;
@@ -217,7 +227,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 let open = open.unwrap_or_default();
                 let model = flowmap_core::analyze_model(&src, &entry, &opts).map_err(|e| e.to_string())?;
                 let name = src.file_name().map_or_else(|| "system".into(), |n| n.to_string_lossy());
-                let tree = flowmap_core::view::Tree::from_trace(&model.trace_at(Level::Function), &name);
+                let tree = flowmap_core::view::Tree::grouped(&model.trace_at(Level::Function), &name, groups);
                 if let Some(q) = search {
                     let hits = flowmap_core::view::search(&model, &tree, &q, 30);
                     println!("{}", serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?);
@@ -304,4 +314,11 @@ fn use_cases(rest: &[String]) -> Result<Vec<(PathBuf, flowmap_core::flow::Model)
             Err(e) => Err(format!("{}: {e}", path.display())),
         })
         .collect()
+}
+
+/// The groups in the file `path` names (Rule 10.6).
+fn read_groups(path: Option<&String>) -> Result<flowmap_core::groups::Groups, String> {
+    let path = path.ok_or("--groups needs a path")?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    flowmap_core::groups::Groups::parse(&text).map_err(|e| format!("{path}: {e}"))
 }

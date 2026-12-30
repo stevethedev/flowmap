@@ -1,5 +1,5 @@
 import { startsOf } from "../../model/start";
-import type { Diagnostics, StartFrom, UnknownCall, View } from "../../types";
+import type { Diagnostics, GroupProblem, StartFrom, UnknownCall, View } from "../../types";
 
 /** What the run says about itself (design: Edge cases, "Trust"). */
 export function DiagnosticsPanel({
@@ -7,6 +7,7 @@ export function DiagnosticsPanel({
   view,
   stale,
   unknown,
+  groups = [],
   onTeach,
   onStart,
   onClose,
@@ -16,6 +17,8 @@ export function DiagnosticsPanel({
   stale: string | null;
   /** Calls out of the workspace no catalog entry covers, once read (design: Teaching Flowmap). */
   unknown: readonly UnknownCall[] | null;
+  /** What no longer holds of the project's groups (spec: Rule 10.6). */
+  groups?: readonly GroupProblem[];
   onTeach: (call: UnknownCall) => void;
   /** Starts a use case from a function a call is handed; unset while starting is off (a preview or a try is on screen). */
   onStart?: (from: StartFrom) => void;
@@ -85,6 +88,18 @@ export function DiagnosticsPanel({
             </li>
           ))}
         </ul>
+      )}
+      {groups.length > 0 && (
+        <>
+          <h3>Groups</h3>
+          <ul>
+            {groups.map((g) => (
+              <li key={`${g.group} ${g.problem}`}>
+                <strong>{g.group}</strong>: {g.problem}
+              </li>
+            ))}
+          </ul>
+        </>
       )}
       <h3>
         Calls Flowmap cannot see into <small>{unknown?.length ?? ""}</small>

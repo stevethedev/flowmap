@@ -80,6 +80,7 @@ pub fn system(cases: &[Case]) -> View {
             open: false,
             children: 1,
             functions: 0,
+            note: None,
         });
         for t in &c.touches {
             let r = resource(t, &queues);
@@ -99,6 +100,7 @@ pub fn system(cases: &[Case]) -> View {
             open: false,
             children: 0,
             functions: 0,
+            note: None,
         });
     }
     let exchanges = lines
@@ -121,6 +123,7 @@ pub fn system(cases: &[Case]) -> View {
         gaps: Vec::new(),
         parts: Vec::new(),
         names: Vec::new(),
+        members: Vec::new(),
     }
 }
 

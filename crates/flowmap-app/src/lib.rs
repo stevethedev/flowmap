@@ -248,8 +248,17 @@ struct Job {
     name: String,
     catalog: flowmap_core::catalog::Catalog,
     names: flowmap_core::flow::Names,
+    /// The project's groups as seen from `src` (`Groups::for_source`).
+    groups: flowmap_core::groups::Groups,
     /// The use case as read when the job was made; none for a suggestion.
     like: Option<project::UseCase>,
+}
+
+impl Job {
+    /// `model`'s boxes, with the job's groups between their parents and the children they hold.
+    fn tree(&self, model: &Model) -> Tree {
+        Tree::grouped(&model.trace_at(Level::Function), &self.name, self.groups.clone())
+    }
 }
 
 struct Analysis {
@@ -385,6 +394,7 @@ fn job(state: &App, case: &str) -> Res<Job> {
         name,
         catalog: p.catalog.clone(),
         names: p.names.get(case).cloned().unwrap_or_default(),
+        groups: p.groups.for_source(&c.source),
         like: Some(c.clone()),
     };
     drop(guard);
@@ -429,7 +439,7 @@ fn run_job(
         Err(e @ flowmap_core::AnalyzeError::Tier2(_)) => return (Err(e.to_string()), None),
         Err(e) => return (Err(e.to_string()), compiler),
     };
-    let tree = Tree::from_trace(&model.trace_at(Level::Function), &job.name);
+    let tree = Tree::grouped(&model.trace_at(Level::Function), &job.name, job.groups);
     let tier = if tier == Tier::Two { 2 } else { 1 };
     (Ok((Analysis { model, tree, tier, src: job.src, like: job.like }, tier)), compiler)
 }
@@ -966,12 +976,12 @@ struct Ranked {
     total: usize,
 }
 
-fn places(model: &Model, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
+fn places(model: &Model, tree: &Tree, target: &CodeTarget, open: Vec<String>) -> Vec<String> {
     match target {
         CodeTarget::Box { id } => model.code_of(id).into_iter().collect(),
         CodeTarget::Line { asker, answerer } => {
             let set: BTreeSet<String> = open.into_iter().collect();
-            let fold = |b: &str| Tree::fold(b, &set);
+            let fold = |b: &str| tree.fold(b, &set);
             let mut v = model.calls_between(&fold, asker, answerer);
             // A line from an actor to the entry: the entry where it is written.
             if v.is_empty() && asker.starts_with("actor:") {
@@ -1048,6 +1058,7 @@ pub fn run() -> tauri::Result<()> {
             commands::preview_entry,
             commands::key_reach,
             commands::catalog_entries,
+            commands::group_problems,
             commands::remove_entry,
             commands::replace_entry,
             commands::provenance,
@@ -1121,6 +1132,7 @@ mod bindings {
             Ranked::decl(&cfg),
             Updated::decl(&cfg),
             Diagnostics::decl(&cfg),
+            flowmap_core::groups::GroupProblem::decl(&cfg),
             flowmap_core::diagnostics::Broken::decl(&cfg),
             flowmap_core::diagnostics::Unresolved::decl(&cfg),
             flowmap_core::diagnostics::Stage::decl(&cfg),

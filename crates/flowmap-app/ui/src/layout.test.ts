@@ -25,6 +25,7 @@ const box = (id: string, over: Partial<VisibleBox> = {}): VisibleBox => ({
   parent: null,
   open: false,
   children: 0,
+  note: null,
   functions: 0,
   ...over,
 });
@@ -49,6 +50,7 @@ const view = (over: Partial<View> = {}): View => ({
   gaps: [],
   parts: [],
   names: [],
+  members: [],
   ...over,
 });
 

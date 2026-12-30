@@ -60,6 +60,7 @@ import type {
   BoxKind,
   CatalogRow,
   Diagnostics,
+  GroupProblem,
   Health,
   Draft,
   Hit,
@@ -124,12 +125,29 @@ function Workspace(): React.JSX.Element {
   const [diag, setDiag] = useState<Diagnostics | null>(null);
   const [stale, setStale] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel>("inspector");
+  const [groupProblems, setGroupProblems] = useState<readonly GroupProblem[]>([]);
   const [mode, setMode] = useState<Mode>("diagram");
   // A saved file's redraw is on its way: what is on screen until it lands may be a try's, never the use case's.
   const [redrawing, setRedrawing] = useState(false);
   // The system view is made again after a settings change: a try started now would be drawn over.
   const [redrawingSystem, setRedrawingSystem] = useState(false);
   const side = usePanel();
+  // What no longer holds of the groups, read when Diagnostics opens and after each run while it is open.
+  useEffect(() => {
+    if (panel !== "diagnostics") return;
+    let live = true;
+    backend
+      .groupProblems()
+      .then((p): void => {
+        if (live) setGroupProblems(p);
+      })
+      .catch((): void => {
+        if (live) setGroupProblems([]);
+      });
+    return (): void => {
+      live = false;
+    };
+  }, [panel, diag]);
   const { show: showSide } = side;
   // Find use cases, Diagnostics and Stale bring the side panel back when it is hidden, even when
   // their panel is already the chosen one (so setting it again changes nothing).
@@ -1128,6 +1146,7 @@ function Workspace(): React.JSX.Element {
                 view={view}
                 stale={stale}
                 unknown={marks ? teach.unknown : null}
+                groups={groupProblems}
                 onTeach={(c) => {
                   void startTeaching(c);
                 }}

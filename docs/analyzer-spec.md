@@ -632,6 +632,15 @@ A closed box is computed from the function-level trace, never by re-analysis, so
 3. **Annotations.** `B`'s annotations are the union of its children's, restricted to data that cross `B`'s edge (Rule 4.2 at `B`'s boundary). `from` sets are traced through internal exchanges back to data entering `B`.
 4. **Create then update.** A datum created inside `B` and updated inside `B` becomes one `creates {x} from {…}`, joining both sets.
 5. `name` lines are written at function level only; `part` lines survive only for data still shown.
+6. **Groups.** A person may name some of a folder's direct children (or the system's) as one box, in
+   `.flowmap/groups.toml`: `[[group]]` tables with `name`, `parent` (a folder id such as `crates/`, or `.`), `members`
+   (globs matched against each child's own name, `flowmap-lang-*`) and an optional `note`. A group is a box between its
+   parent and the children it matches: `parent ⊃ group ⊃ member`. Its id is `group:<parent>|<slug>`, the slug being the
+   name in lowercase with every run of other characters as one `-`. Rules 10.2 to 10.4 hold at its edge unchanged, since
+   a group only changes which box a function folds to. Groups are claims, not facts from the code: a child in two
+   groups belongs to the first, and a group that matches nothing, a member pattern that matches nothing, a missing
+   parent and a child in two groups are reported, never fixed. Groups do not nest, and the system view has none. With
+   no groups the boxes are the folders'. Fixture `groups/project` (with `groups.toml`, read by `tests/groups.rs`).
 
 ### Fixture `identity/rename`, `--level file`
 

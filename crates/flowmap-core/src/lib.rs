@@ -8,7 +8,7 @@
 pub use flowmap_lang_rust::Rust;
 pub use flowmap_lang_ts::*;
 pub use flowmap_model::lang::{Done, FileChanges, Files, Kept, Language, Session, Settings};
-pub use flowmap_model::{arena, catalog, compare, diagnostics, export, model, system, trace, unknown, view};
+pub use flowmap_model::{arena, catalog, compare, diagnostics, export, groups, model, system, trace, unknown, view};
 
 use flowmap_model::health::Health;
 use flowmap_model::lang::entry_file;

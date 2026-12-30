@@ -26,7 +26,7 @@ zoomable **data flow diagram** (DFD). It is not a dependency graph and not a seq
 
 ```
 crates/flowmap-model  what an analysis found, in no language's terms: model.rs (Model, built from Parts), trace, view,
-                      export, compare, system, unknown, diagnostics, catalog types, history (feature git); lang.rs is the
+                      export, compare, system, unknown, diagnostics, groups, catalog types, history (feature git); lang.rs is the
                       interface a language implements (Language, Session, Files, FileChanges, Settings). No oxc
 crates/flowmap-lang-ts the TypeScript/JavaScript frontend: workspace.rs (oxc facts), flow.rs (use-case walk), suggest.rs,
                       check.rs, tsgo.rs (Tier 2); `TypeScript` implements Language, `Tsgo` is its Session
@@ -500,6 +500,16 @@ npm run changeset                                # a changelog note for a change
    balances (actors/setup-helper-reply). A `fold`'s closure takes its first argument as the
    accumulator, and a derived `Default` (`Type::default()`) is made by the box. Not yet: Rule 2.9's error path for `?`,
    Rule 5.1 summaries.
+10. Groups (spec: Rule 10.6; design: Groups): **done**, read-only. `.flowmap/groups.toml` names some of one folder's
+   direct children as one box (`[[group]]` name, parent, members globs, note). `flowmap_model::groups::Groups` (parse,
+   `for_source` rebases project-rooted parents to a use case's folder, `holder`, `check` for stale members, missing
+   parents and overlaps). `Tree::grouped` keeps them; `Tree::chain` puts `group:<parent>|<slug>` between a parent and
+   each child it holds, and `fold`, `open`, `close`, `reveal` go through it (`Tree::fold` is a method now), so
+   `Model::trace(fold)` and Rule 10 are unchanged. `BoxKind::Group`; `VisibleBox.note`; `View.members` (each group on
+   screen and what it holds, for the webview's `holderOf`). CLI `--groups <file>` (parents from the analyzed folder).
+   App: `Project.groups`, `Job.groups` and `Job::tree`, command `group_problems` (Diagnostics lists them). Dashed in
+   the webview (`.box.k-group`) and the SVG export. Fixture fixtures/groups/project (`use-case.json`), tests/groups.rs.
+   Not yet: making groups in the app, groups in the system view.
 
 ## Code rules
 

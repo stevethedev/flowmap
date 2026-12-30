@@ -277,6 +277,11 @@ main {
   border: 1px solid var(--edge);
   border-radius: var(--radius-lg);
 }
+
+/* A group: dashed, open or closed, since a person named it and the code did not (spec: Rule 10.6). */
+.box.k-group {
+  border: 1.5px dashed var(--edge);
+}
 .box.is-open .box-head {
   align-self: flex-start;
   max-width: 100%;
