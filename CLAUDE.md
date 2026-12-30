@@ -83,7 +83,8 @@ npm run changeset                                # a changelog note for a change
 
 ## Decisions
 
-- Languages: TypeScript/JavaScript first. Rust core + CLI + thin Tauri shell.
+- Languages: TypeScript/JavaScript first, then Rust (`Languages::default` = TypeScript, Rust). Rust core + CLI + thin
+  Tauri shell.
 - Language interface (design: Languages): a frontend implements `flowmap_model::lang::Language` (`id`, `keeps`,
   `enters`, `watches`, `skipped_dir`, `analyze`, `analyze_files`, `analyze_each`, `suggest`, `check`) and reports a
   `Model` (`Model::new(Parts)`); a Tier 2 helper is a `Session` (`apply`, `needs_restart`). Each use case has one
@@ -95,6 +96,11 @@ npm run changeset                                # a changelog note for a change
   Each language ships its built-in catalog (`Language::builtin_catalog`, TOML text; JavaScript's is
   `flowmap-lang-ts/src/catalog.toml`); `flowmap_core::builtin_catalog()` joins every language's in the languages'
   order, and a project's `.flowmap/catalog.toml` is added to it. The model keeps only the catalog's types.
+- Rust frontend (spec: Rust frontend; design: Languages): Tier 1 only, syn with proc-macro2's `span-locations`. No
+  rust-analyzer: it needs `cargo metadata`, build scripts and proc macros, all code from the analyzed repo. Crates come
+  from `Cargo.toml` read as data (members, package names with `-` as `_`), modules from `mod` items. Calls through trait
+  objects, `impl Trait` or type parameters are `dynamic-dispatch` gaps. Walks are not summarized (Rule 5.1): deep calls
+  end in a `depth-limit` gap. Its catalog keys a macro by its name with `!` (`println!`).
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
@@ -485,6 +491,14 @@ npm run changeset                                # a changelog note for a change
      6 hours unless turned off, never in `tauri dev`), `UpdateBanner` over the stage, and the More menu's "Check for
      updates" and automatic-check items; the setting is `update_check` in the store's `settings` table.
    - `freezePrototype` is off: with it on, the bundle fails to start in WebKitGTK (blank window).
+9. Rust frontend (`crates/flowmap-lang-rust`, PRs [#37](https://github.com/stevethedev/flowmap/pull/37) to [#43](https://github.com/stevethedev/flowmap/pull/43)): **done**, Tier 1. Each language has its own built-in
+   catalog; the walk covers Rules 1 to 6 (statics as stores, `&mut` as mutation, catalog actors); suggest finds mains,
+   axum and actix routes and `tokio::spawn`; check uses the same lookups. Five fixtures under `fixtures/rust/`, compiled by
+   `tests/compile.rs`. Acceptance on Flowmap itself, `flowmap analyze` (`fixtures/acceptance/flowmap-analyze/`): run with
+   `FLOWMAP_SELF=/path` (a checkout of `d3ab621`; nothing to build), about 0.25 s; it fails over `FLOWMAP_SELF_SECONDS`
+   (default 2, CI 10). A site's setup inputs are kept per box (`Parts.setup_given`), so a setup helper's actor reply
+   balances (actors/setup-helper-reply). Not yet: Rule 2.9's error path for `?`, Rule 5.1 summaries, a closure parameter
+   typed by a `fold`'s first argument.
 
 ## Code rules
 
