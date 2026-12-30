@@ -693,6 +693,22 @@ pub(crate) mod tests {
         assert!(!trace.contains("dynamic-dispatch"), "{trace}");
     }
 
+    // `try_fold` hands back the closure's `Result` or `Option`, not the accumulator: a method called on what it
+    // hands back is no method of the accumulator's type.
+    #[test]
+    fn a_try_folds_result_is_not_its_accumulator() {
+        let src = "#[derive(Default)]\npub struct Bag { pub n: u32 }\n\
+                   impl Bag {\n\
+                   \x20   fn with(self, k: u32) -> Self { Bag { n: self.n + k } }\n\
+                   \x20   fn is_ok(&self) -> bool { self.n > 0 }\n}\n\
+                   pub fn check(ks: Vec<u32>) -> bool {\n\
+                   \x20   let ok = ks.into_iter().try_fold(Bag::default(), |all, k| Ok::<_, ()>(all.with(k))).is_ok();\n\
+                   \x20   ok\n}\n";
+        let trace = trace_one(src, "check");
+        has(&trace, &["exchange src/lib.rs#check -> src/lib.rs#Bag.with : "]);
+        assert!(!trace.contains("Bag.is_ok"), "{trace}");
+    }
+
     /// The trace of `entry` in a one-file crate.
     fn trace_one(src: &str, at: &str) -> String {
         trace_of(&[("src/lib.rs", src)], &format!("src/lib.rs#{at}"))

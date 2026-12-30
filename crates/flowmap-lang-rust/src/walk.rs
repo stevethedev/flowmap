@@ -2209,7 +2209,7 @@ impl<'w> Walk<'w> {
 
     /// A call that leaves the workspace: the box makes its result from what it hands the call (Rule 1.6). Each
     /// closure it is given runs, with an element of the receiver as its argument (Rule 1.17); a fold's closure
-    /// takes the fold's first argument as its accumulator, and the fold's result has that argument's type.
+    /// takes the fold's first argument as its accumulator, and `fold`'s result has that argument's type.
     fn outside(
         &mut self,
         frame: &mut Frame,
@@ -2229,9 +2229,10 @@ impl<'w> Walk<'w> {
         let lead = init.iter().cloned().collect::<Vec<_>>();
         deps.extend(closures.iter().flat_map(|c| self.closure(frame, c, &lead, &each).data).collect::<BTreeSet<D>>());
         let made = Value::of(self.made(frame, deps, span, Some(format!("{name}()"))));
+        // `fold` hands back the accumulator; `try_fold` the closure's `Result` or `Option` of it, left untyped.
         match init {
-            Some(init) => Value { ty: init.ty, at: init.at, guessed: init.guessed, resolved: init.resolved, ..made },
-            None => made,
+            Some(init) if name != "try_fold" => Value { ty: init.ty, at: init.at, guessed: init.guessed, resolved: init.resolved, ..made },
+            _ => made,
         }
     }
 
