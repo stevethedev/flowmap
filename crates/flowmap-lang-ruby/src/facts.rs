@@ -7,6 +7,8 @@
 //! Methods made at run time (`define_method`, `method_missing`, `Class.new do … end`) are not facts: nothing
 //! here runs, so they are what the walk will report as gaps.
 
+use std::collections::BTreeSet;
+
 use ruby_prism::{ConstantId, FullName, Node, ParametersNode, Visit};
 
 /// What a file defines.
@@ -14,6 +16,8 @@ use ruby_prism::{ConstantId, FullName, Node, ParametersNode, Visit};
 pub(crate) struct FileFacts {
     /// In the order they are written.
     pub(crate) methods: Vec<MethodFact>,
+    /// The classes and modules it opens, by their full names.
+    pub(crate) owners: BTreeSet<String>,
 }
 
 /// A `def`.
@@ -46,6 +50,8 @@ impl MethodFact {
 pub(crate) struct Param {
     pub(crate) name: String,
     pub(crate) kind: ParamKind,
+    /// Whether it may be nil when the caller leaves it out: its default is `nil` (`phone = nil`, `phone: nil`).
+    pub(crate) optional: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,15 +91,15 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
     }
     let mut reader = Reader::default();
     reader.visit(&result.node());
-    Ok(FileFacts { methods: reader.methods })
+    Ok(FileFacts { methods: reader.methods, owners: reader.opened })
 }
 
 /// prism counts lines from 1; a line it cannot have is line 1.
-fn line_of(line: i32) -> u32 {
+pub(crate) fn line_of(line: i32) -> u32 {
     u32::try_from(line).unwrap_or(1)
 }
 
-fn text(id: &ConstantId<'_>) -> String {
+pub(crate) fn text(id: &ConstantId<'_>) -> String {
     String::from_utf8_lossy(id.as_slice()).into_owned()
 }
 
@@ -102,7 +108,7 @@ fn written(node: &Node<'_>) -> String {
 }
 
 /// A class or module's name as written: its constant path, else the expression's text.
-fn constant(node: &Node<'_>) -> String {
+pub(crate) fn constant(node: &Node<'_>) -> String {
     let full = node.as_constant_read_node().map(|n| n.full_name()).or_else(|| node.as_constant_path_node().map(|n| n.full_name()));
     match full {
         // `::X` is written from the top; the reader starts it again there, so the name drops the `::`.
@@ -141,6 +147,7 @@ fn makes_a_class(call: &ruby_prism::CallNode<'_>) -> bool {
 struct Reader {
     owners: Vec<Scope>,
     methods: Vec<MethodFact>,
+    opened: BTreeSet<String>,
 }
 
 struct Scope {
@@ -159,6 +166,9 @@ impl Reader {
     }
 
     fn within(&mut self, scope: Scope, body: Option<Node<'_>>) {
+        if !scope.singleton {
+            self.opened.insert(scope.name.clone());
+        }
         self.owners.push(scope);
         if let Some(body) = body {
             self.visit(&body);
@@ -222,35 +232,42 @@ impl<'pr> Visit<'pr> for Reader {
     }
 }
 
-/// The named parameters of a `def`, in the order they are written.
-fn params(p: &ParametersNode<'_>) -> Vec<Param> {
+/// Whether a default value is `nil`.
+const fn is_nil(value: &Node<'_>) -> bool {
+    value.as_nil_node().is_some()
+}
+
+/// The named parameters of a `def` or a block, in the order they are written.
+pub(crate) fn params(p: &ParametersNode<'_>) -> Vec<Param> {
     let mut out = Vec::new();
     for n in &p.requireds() {
         required(&n, &mut out);
     }
     for n in &p.optionals() {
         if let Some(o) = n.as_optional_parameter_node() {
-            out.push(Param { name: text(&o.name()), kind: ParamKind::Optional });
+            out.push(Param { name: text(&o.name()), kind: ParamKind::Optional, optional: is_nil(&o.value()) });
         }
     }
     if let Some(r) = p.rest().and_then(|r| r.as_rest_parameter_node()).and_then(|r| r.name()) {
-        out.push(Param { name: text(&r), kind: ParamKind::Rest });
+        out.push(Param { name: text(&r), kind: ParamKind::Rest, optional: false });
     }
     for n in &p.posts() {
         required(&n, &mut out);
     }
     for n in &p.keywords() {
-        let name =
-            n.as_required_keyword_parameter_node().map(|k| k.name()).or_else(|| n.as_optional_keyword_parameter_node().map(|k| k.name()));
-        if let Some(name) = name {
-            out.push(Param { name: text(&name), kind: ParamKind::Keyword });
+        let name = n
+            .as_required_keyword_parameter_node()
+            .map(|k| (k.name(), false))
+            .or_else(|| n.as_optional_keyword_parameter_node().map(|k| (k.name(), is_nil(&k.value()))));
+        if let Some((name, optional)) = name {
+            out.push(Param { name: text(&name), kind: ParamKind::Keyword, optional });
         }
     }
     if let Some(r) = p.keyword_rest().and_then(|r| r.as_keyword_rest_parameter_node()).and_then(|r| r.name()) {
-        out.push(Param { name: text(&r), kind: ParamKind::KeywordRest });
+        out.push(Param { name: text(&r), kind: ParamKind::KeywordRest, optional: false });
     }
     if let Some(b) = p.block().and_then(|b| b.as_block_parameter_node()).and_then(|b| b.name()) {
-        out.push(Param { name: text(&b), kind: ParamKind::Block });
+        out.push(Param { name: text(&b), kind: ParamKind::Block, optional: false });
     }
     out
 }
@@ -258,7 +275,7 @@ fn params(p: &ParametersNode<'_>) -> Vec<Param> {
 /// A required parameter, or each name of a destructured one (`(a, (b, *c))`).
 fn required(n: &Node<'_>, out: &mut Vec<Param>) {
     if let Some(r) = n.as_required_parameter_node() {
-        out.push(Param { name: text(&r.name()), kind: ParamKind::Required });
+        out.push(Param { name: text(&r.name()), kind: ParamKind::Required, optional: false });
     } else if let Some(m) = n.as_multi_target_node() {
         for inner in &m.lefts() {
             required(&inner, out);
@@ -348,6 +365,19 @@ mod tests {
             ]
         );
         assert!(anon.params.is_empty() && fwd.params.is_empty());
+    }
+
+    #[test]
+    fn a_nil_default_makes_a_parameter_optional() {
+        let f = read("def m(a, b = nil, c = 1, d: nil, e: 2, f:); end\n").unwrap();
+        let optional: Vec<(&str, bool)> = f.methods[0].params.iter().map(|p| (p.name.as_str(), p.optional)).collect();
+        assert_eq!(optional, [("a", false), ("b", true), ("c", false), ("d", true), ("e", false), ("f", false)]);
+    }
+
+    #[test]
+    fn the_classes_and_modules_a_file_opens() {
+        let f = read("module Admin\n  class User; end\n  class << self\n    def x; end\n  end\nend\nclass ::Top; end\n").unwrap();
+        assert_eq!(f.owners.into_iter().collect::<Vec<_>>(), ["Admin", "Admin::User", "Top"]);
     }
 
     #[test]
