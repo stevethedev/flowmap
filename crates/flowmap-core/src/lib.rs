@@ -22,6 +22,35 @@ pub fn builtin_catalog() -> catalog::Catalog {
     Languages::default().builtin_catalog()
 }
 
+/// How to analyze, for every language: `flowmap_lang_ts::Options` with every language's built-in catalog.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub tier: Tier,
+    pub level: Level,
+    /// The project's tsconfig, for TypeScript's Tier 2.
+    pub tsconfig: Option<std::path::PathBuf>,
+    /// The pinned native TypeScript compiler, for TypeScript's Tier 2 (`tsgo::dev_binary`, or the app's bundled one).
+    pub tsc: Option<std::path::PathBuf>,
+    /// What calls leaving the workspace mean: every language's built-in catalog, plus a project's.
+    pub catalog: catalog::Catalog,
+    /// Names given in the app (Rule 2.11).
+    pub names: flow::Names,
+}
+
+impl Options {
+    /// `tier` and `level`, with every language's built-in catalog and nothing else.
+    #[must_use]
+    pub fn new(tier: Tier, level: Level) -> Self {
+        Self { tier, level, tsconfig: None, tsc: None, catalog: builtin_catalog(), names: flow::Names::default() }
+    }
+
+    /// TypeScript's own options: these, with its compiler and tsconfig.
+    #[must_use]
+    pub fn typescript(&self) -> flowmap_lang_ts::Options {
+        TypeScript { tsc: self.tsc.clone(), tsconfig: self.tsconfig.clone() }.options(&settings(self))
+    }
+}
+
 /// The languages Flowmap reads, in the order a file's language is looked for.
 pub struct Languages(Vec<Box<dyn Language>>);
 
@@ -326,7 +355,16 @@ pub fn analyze_with(src: &Path, entry: &Entry, opts: &Options, kept: Option<&mut
     if lang.id() != TypeScript::default().id() {
         return Err(AnalyzeError::NoLanguage(lang.id().to_owned()));
     }
-    flowmap_lang_ts::analyze_with(src, entry, opts, kept)
+    flowmap_lang_ts::analyze_with(src, entry, &opts.typescript(), kept)
+}
+
+/// Starts TypeScript's native compiler for `opts`' tsconfig, to keep between analyses (`analyze_with`).
+///
+/// # Errors
+///
+/// As `flowmap_lang_ts::open_tsgo`.
+pub fn open_tsgo(opts: &Options) -> Result<tsgo::Tsgo, AnalyzeError> {
+    flowmap_lang_ts::open_tsgo(&opts.typescript())
 }
 
 /// Several use cases of one folder at Tier 1, for the system view (design: System view), in the cases' order.
@@ -462,5 +500,21 @@ mod tests {
         let ts = Catalog::parse(flowmap_lang_ts::BUILTIN_CATALOG).unwrap();
         let rust = Catalog::parse(super::Rust.builtin_catalog()).unwrap();
         assert_eq!(super::builtin_catalog(), ts.with(rust));
+    }
+
+    // `Options::new` reads with every language's built-in catalog: a Rust use case's file read reaches the
+    // FileSystem without the caller naming Rust's catalog.
+    #[test]
+    fn new_options_carry_every_languages_catalog() {
+        let files = crate::Files::new(vec![
+            ("Cargo.toml".into(), "[package]\nname = \"app\"\n".into()),
+            ("src/main.rs".into(), "fn main() {\n    let text = std::fs::read_to_string(\"a.txt\");\n}\n".into()),
+        ]);
+        let entry = crate::Entry { entry: "src/main.rs#main".into(), actor: "User".into(), event: None, site: None, language: None };
+        let opts = crate::Options::new(crate::Tier::One, crate::Level::Function);
+        let model = crate::analyze_sources(&files, std::path::Path::new("/p"), &entry, &opts).unwrap();
+        let trace = model.trace_at(crate::Level::Function).to_string();
+        assert!(trace.contains("actor:FileSystem"), "{trace}");
+        assert_eq!(opts.catalog, super::builtin_catalog());
     }
 }
