@@ -1275,4 +1275,30 @@ mod tests {
         assert!(matches!(p, Err(ProjectError::Config(e)) if e.contains("newer")));
         drop(std::fs::remove_dir_all(dir));
     }
+
+    #[test]
+    fn this_repositorys_use_cases_call_nothing_the_catalog_does_not_cover() {
+        // Flowmap's own `.flowmap/`, read as the app reads a project and walked as `flowmap unknown` walks it.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let p = Project::open(&root).unwrap();
+        let ids: Vec<&str> = p.cases.keys().map(String::as_str).collect();
+        assert_eq!(
+            ids,
+            ["flowmap", "flowmap-app", "open-folder"],
+            "a use case was added to or removed from .flowmap/use-cases.toml: list it here"
+        );
+        let mut opts = flowmap_core::Options::new(flowmap_core::Tier::One, flowmap_core::Level::Function);
+        opts.catalog = p.catalog.clone();
+        for (id, case) in &p.cases {
+            let model = flowmap_core::analyze_model(&p.inside(&case.source).unwrap(), &case.entry, &opts).unwrap();
+            // A file that does not parse hides its calls.
+            assert!(model.diagnostics.broken.is_empty(), "{id}: {:?}", model.diagnostics.broken);
+            let unknown: Vec<String> = model
+                .unknown_calls()
+                .iter()
+                .map(|u| format!("{} {}", u.site, u.keys.first().map_or_else(String::new, |k| format!("{} {}", k.module, k.function))))
+                .collect();
+            assert!(unknown.is_empty(), "{id} calls what no catalog entry covers (add an entry to .flowmap/catalog.toml): {unknown:#?}");
+        }
+    }
 }
