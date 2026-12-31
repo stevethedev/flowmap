@@ -2156,6 +2156,29 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(m.unknown_calls().is_empty(), "{:?}", m.unknown_calls());
     }
 
+    // Rule 5.2: what an outside call hands back is still changed in place by Ruby's own mutators, and copied by `dup`,
+    // when no catalog entry covers the call.
+    #[test]
+    fn ruby_s_own_mutators_change_what_an_outside_call_hands_back() {
+        let svc = "class Svc\n  def self.run(body, x, y)\n    data = JSON.parse(body)\n    data[\"seen\"] = x\n    list = Redis.new.lrange(\"k\", 0, -1).dup\n    list << y\n    [data, list]\n  end\nend\n";
+        let src = [("lib/svc.rb", svc)];
+        let t = cataloged(&src, "lib/svc.rb#Svc.run", "Host", "").trace_at(Level::Function).to_string();
+        let made = t.lines().find(|l| l.starts_with("annotate lib/svc.rb#Svc.run : creates")).unwrap_or_default();
+        for d in ["body", "x", "y"] {
+            assert!(made.contains(d), "`{d}` missing from `{made}` in\n{t}");
+        }
+    }
+
+    // A taught entry on a mutator's name wins over Ruby's own mutator.
+    #[test]
+    fn a_taught_entry_on_a_mutator_s_name_wins() {
+        let svc = "class Svc\n  def self.run(x)\n    Redis.new.lrange(\"k\", 0, -1) << x\n  end\nend\n";
+        let taught = "[[sink]]\nmodule = \"Redis\"\nfunction = \"lrange.<<\"\npayload = 0\nactor = \"Database\"\n";
+        let m = cataloged(&[("lib/svc.rb", svc)], "lib/svc.rb#Svc.run", "Host", taught);
+        let t = m.trace_at(Level::Function).to_string();
+        has(&t, &["actor Database : receives lrange.<<"]);
+    }
+
     // Rule 6.7: a block given to a call an actor answers runs, with an element of the answer.
     #[test]
     fn a_block_given_to_an_answered_call_runs_on_its_answer() {

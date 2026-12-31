@@ -1878,7 +1878,7 @@ impl<'a, 't> Walk<'a, 't> {
                 let on_self = holds_self(frame, &receiver);
                 return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, on_self);
             }
-        } else if let Some(path) = this.path.clone() {
+        } else if let Some(path) = this.path.clone().filter(|p| is_constant || self.keyed_on(p, &name)) {
             return self.on_outside(frame, c, &receiver, &this, &args, path);
         } else if self.index.has_instance_method(&name) && !is_constant && !own {
             self.may_be_the_codes(frame, &receiver, &name);
@@ -1965,6 +1965,23 @@ impl<'a, 't> Walk<'a, 't> {
             return None;
         }
         Some(written.split("::").map(str::to_owned).collect())
+    }
+
+    /// Whether `name` called on what an outside call handed back, keyed `path`, is the catalog's: Ruby's own mutators
+    /// and copies are Ruby's (Rule 5.2), unless an entry covers the call.
+    fn keyed_on(&self, path: &[String], name: &str) -> bool {
+        !(mutates(name) || COPIES.contains(&name)) || self.covered(path, name)
+    }
+
+    /// Whether some catalog entry covers `name` called on what `path` keys.
+    fn covered(&self, path: &[String], name: &str) -> bool {
+        let Some((module, rest)) = path.split_first() else { return false };
+        let function = rest.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join(".");
+        let c = self.catalog;
+        c.exchange_entry(module, &function).is_some()
+            || c.sink(module, &function).is_some()
+            || c.fluent_entry(module, &function).is_some()
+            || c.ignore_entry(module, &function).is_some()
     }
 
     /// The paths of the outside classes and modules `owner`'s methods (its own when `own`) may come from, nearest
@@ -2214,6 +2231,8 @@ impl<'a, 't> Walk<'a, 't> {
             self.sink_call(frame, sink, function, args, &at);
             let yielded = self.yields(&text(&c.name()), receiver, args);
             self.block(frame, c, yielded);
+            // What a sink hands back is not what it delivers, and an action's last `render` is what it returns: the
+            // actor gets nothing back from it (Rule 6.12).
             return Applied::Value(Value::default());
         }
         if let Some(f) = catalog.fluent_entry(module, function) {
