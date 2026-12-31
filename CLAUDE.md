@@ -146,9 +146,10 @@ npm run changeset                                # a changelog note for a change
   the FileSystem, `puts` and `p` the Terminal. Only a call on an outside constant, or on what one handed back, that no
   entry covers, dismisses or goes on from is listed as unknown (a model's column readers are not), and none of Ruby's
   own (`STANDARD`); each call of a chain no entry covers is listed (`Rails.logger`, `Rails.logger.info`), so its last
-  call can be taught. Not yet: the Queue's target
-  (joining `perform_later` to the job's `perform` in the system view), `Database.<model>` per model, `params` given by
-  the actor rather than asked of it, relations as objects (`Order.where(…).each`), `ReceiptJob.set(…)`, Rails' logger,
+  call can be taught. A job enqueued by its class (`ReceiptJob.perform_later`, `Mail::Worker.perform_async`) goes to the
+  queue named for the class in kebab case (walk.rs `queue_name`: `receipt-job`, `mail-worker`), which a Queue use case
+  entering the class's `perform` consumes, so the system view joins them (tests/system.rs). Not yet: a job enqueued on
+  a value of no known class, `Database.<model>` per model, `params` given by the actor rather than asked of it, relations as objects (`Order.where(…).each`), `ReceiptJob.set(…)`, Rails' logger,
   mailers. The
   walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
   an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that

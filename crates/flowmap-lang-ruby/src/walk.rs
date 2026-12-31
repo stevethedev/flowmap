@@ -146,6 +146,28 @@ const STANDARD: [&str; 30] = [
     "Time",
 ];
 
+/// The queue a job of `class` goes to and its `perform` runs from, as the system view names queues: its full name in
+/// kebab case (`Jobs::ReceiptJob` is `jobs-receipt-job`).
+pub(crate) fn queue_name(class: &str) -> String {
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for c in class.chars() {
+        if c.is_ascii_alphanumeric() {
+            if c.is_ascii_uppercase() && prev_lower {
+                out.push('-');
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            out.push(c.to_ascii_lowercase());
+        } else {
+            prev_lower = false;
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
 /// What an expression evaluates to: its data, the class of the object when the walk knows it, for a hash
 /// literal what each key holds, and, for an outside constant or what a call on one handed back, the path the
 /// catalog keys its calls by (`["Net", "HTTP"]`).
@@ -2243,6 +2265,12 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(sink) = catalog.sink(module, function) {
             self.hit(frame, "sink", module, &sink.function, &at);
             self.sink_call(frame, sink, function, args, &at);
+            // A job enqueued by its class goes to the queue named for the class (`ReceiptJob.perform_later`).
+            if sink.actor.as_deref() == Some("Queue")
+                && let (Some(class), Some(x)) = (class, self.parts.exchanges.last_mut())
+            {
+                x.target = Some(queue_name(class));
+            }
             let yielded = self.yields(&text(&c.name()), receiver, args);
             self.block(frame, c, yielded);
             // What a sink hands back is not what it delivers, and an action's last `render` is what it returns: the

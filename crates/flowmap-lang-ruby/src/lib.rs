@@ -123,6 +123,11 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
     let (mut got, changes) = walk.enter(Callee::defined(file, m), params);
     let mut parts = walk.parts;
     parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
+    // A job's `perform` runs from the queue named for its class, where enqueuing the class puts it (design: System
+    // view).
+    if entry.actor == "Queue" && m.name == "perform" && !m.singleton {
+        parts.consumes = m.owner.as_deref().map(walk::queue_name);
+    }
     // What the entry delivered is got back by the actor (Rule 6.3), and so is what it changed of what it was given
     // (Rule 5.4).
     got.extend(changes.delivered);
@@ -2181,6 +2186,28 @@ annotate store:app.rb#App.@a : updates {a} from {x}
             "{:?}",
             m.unknown_calls()
         );
+    }
+
+    // Design: System view. A job enqueued by its class goes to the queue named for the class, and the job's `perform`
+    // runs from it, a namespaced class's by its full name.
+    #[test]
+    fn a_job_s_queue_is_named_for_its_class_on_both_sides() {
+        let worker =
+            ("app/workers/mail_worker.rb", "module Mail\n  class Worker\n    include Sidekiq::Job\n    def perform(to); end\n  end\nend\n");
+        let signup = ("app/services/signup.rb", "class Signup\n  def self.run(to)\n    Mail::Worker.perform_async(to)\n  end\nend\n");
+        let src = [worker, signup];
+        let queues = |e: &str, actor: &str| -> Vec<(bool, Option<String>)> {
+            let m = cataloged(&src, e, actor, "");
+            m.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| (t.from_actor, t.target)).collect()
+        };
+        assert_eq!(queues("app/services/signup.rb#Signup.run", "Host"), [(false, Some("mail-worker".to_owned()))]);
+        assert_eq!(queues("app/workers/mail_worker.rb#Mail::Worker#perform", "Queue"), [(true, Some("mail-worker".to_owned()))]);
+    }
+
+    #[test]
+    fn a_queue_name_is_the_class_s_full_name_in_kebab_case() {
+        assert_eq!(walk::queue_name("ReceiptJob"), "receipt-job");
+        assert_eq!(walk::queue_name("Jobs::Legacy"), "jobs-legacy");
     }
 
     // A taught entry on a mutator's name wins over Ruby's own mutator.
