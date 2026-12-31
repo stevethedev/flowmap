@@ -980,6 +980,18 @@ part item of items
     }
 
     #[test]
+    fn a_field_written_from_a_literal_a_callee_filled_in_writes_it() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def fill(item)\n    list = []\n    collect(list, item)\n    @items = list\n    nil\n  end\n\n  \
+             def collect(list, item)\n    list << item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#fill");
+        assert!(t.contains("exchange cart.rb#Cart#fill -> store:cart.rb#Cart#@items : {list} -> ∅"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#collect : updates {list} from {item}"), "{t}");
+    }
+
+    #[test]
     fn a_field_written_from_a_literal_filled_in_writes_what_filled_it() {
         let src = [("cart.rb", "class Cart\n  def fill(item)\n    list = []\n    list << item\n    @items = list\n    nil\n  end\nend\n")];
         let t = trace(&src, "cart.rb#Cart#fill");

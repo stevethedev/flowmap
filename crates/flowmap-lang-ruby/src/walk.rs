@@ -247,7 +247,7 @@ pub(crate) struct Walk<'a, 't> {
     store_classes: BTreeMap<String, Option<String>>,
     /// Store data `initialize` writes, and those written anywhere else (Rule 3.8).
     inits: BTreeSet<(String, D)>,
-    /// Collection literals made with nothing in them (`[]`, `{}`).
+    /// Collection literals made with nothing in them (`[]`, `{}`) and not changed since.
     empties: BTreeSet<D>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
@@ -346,6 +346,8 @@ impl<'a, 't> Walk<'a, 't> {
         // A change is got back by every caller that passed the datum in (Rule 5.4). The caller changes only what it
         // had before the call: a datum made and changed below it is part of what the call made (Rule 5.6).
         for (d, from) in updated {
+            // A literal changed below the call holds something now, though its maker gains no deps for it.
+            self.empties.remove(&d);
             self.parts.updates.entry((id.clone(), d)).or_default().extend(&from);
             if given.contains(&d) {
                 back.insert(d);
@@ -707,6 +709,7 @@ impl<'a, 't> Walk<'a, 't> {
                 let written = from.iter().copied().filter(|&x| x != d).collect();
                 self.store_change(frame, &store, d, written, at, false);
             } else if datum.created_in.as_deref() == Some(frame.id.as_str()) {
+                self.empties.remove(&d);
                 if let Some(datum) = self.parts.data.get_mut(d) {
                     datum.deps.extend(from.iter().copied().filter(|&x| x != d));
                 }
@@ -741,10 +744,10 @@ impl<'a, 't> Walk<'a, 't> {
         out
     }
 
-    /// A collection literal made with nothing in it (`[]`, `{}`) and still holding nothing: written to a store, it
-    /// writes no data in (Rule 3.4).
+    /// A collection literal made with nothing in it (`[]`, `{}`) and not changed since, here or below a call:
+    /// written to a store, it writes no data in (Rule 3.4).
     fn made_empty(&self, d: D) -> bool {
-        self.empties.contains(&d) && self.parts.data.get(d).is_some_and(|x| x.deps.is_empty())
+        self.empties.contains(&d)
     }
 
     fn is_constant(&self, d: D) -> bool {
