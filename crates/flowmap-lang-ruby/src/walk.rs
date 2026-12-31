@@ -92,7 +92,17 @@ fn mutates(name: &str) -> bool {
     MUTATORS.contains(&name)
 }
 
-const SAME: [&str; 8] = ["clone", "dup", "each", "each_pair", "each_with_index", "freeze", "itself", "tap"];
+/// Ruby's own methods that hand back their receiver: what they give is the same datum (Rule 2).
+const SAME: [&str; 6] = ["each", "each_pair", "each_with_index", "freeze", "itself", "tap"];
+
+/// Ruby's own classes a literal, or a field the facts see written from one, is of (`core_class`, facts.rs), with
+/// `Set`.
+const RUBY_CLASSES: [&str; 12] =
+    ["Array", "Complex", "FalseClass", "Float", "Hash", "Integer", "Rational", "Regexp", "Set", "String", "Symbol", "TrueClass"];
+
+/// Ruby's own methods that copy their receiver: the copy is a datum the box makes, so changing it changes no
+/// original (Rule 5.3).
+const COPIES: [&str; 2] = ["clone", "dup"];
 
 /// What an expression evaluates to: its data, the class of the object when the walk knows it, and, for a hash
 /// literal, what each key holds.
@@ -126,7 +136,7 @@ impl Value {
 }
 
 /// What a call hands over: values in order, the keywords (`save(doc, tag: "x")`) and whether a block comes with it.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Args {
     positional: Vec<Value>,
     keywords: Option<Value>,
@@ -166,7 +176,16 @@ struct Frame<'a> {
     returned: Value,
     /// An `initialize`: its writes to its own fields set the new object up (Rule 3.8).
     init: bool,
+    /// What the box has as itself: what it was given and got back (Rule 4.1).
+    inset: BTreeSet<D>,
+    /// What it changed in place of data it did not make, and from what (Rule 5.2).
+    updated: Updated,
+    /// The instance fields' data the box read, each with whether every read was of its own object's field.
+    held: BTreeMap<D, bool>,
 }
+
+/// Data changed in place, each with what was written into it.
+type Updated = BTreeMap<D, BTreeSet<D>>;
 
 /// What a call is made on, as far as finding its method goes.
 #[derive(Clone, Debug)]
@@ -235,6 +254,11 @@ pub(crate) struct Walk<'a, 't> {
     store_classes: BTreeMap<String, Option<String>>,
     /// Store data `initialize` writes, and those written anywhere else (Rule 3.8).
     inits: BTreeSet<(String, D)>,
+    /// Collection literals made with nothing in them (`[]`, `{}`) and not changed since.
+    empties: BTreeSet<D>,
+    /// Values of Ruby's own classes, with the class: literals, copies of them, and `X.new` for a class the code
+    /// does not define.
+    ruby_own: BTreeMap<D, String>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -251,6 +275,8 @@ impl<'a, 't> Walk<'a, 't> {
             stores: BTreeMap::new(),
             store_classes: BTreeMap::new(),
             inits: BTreeSet::new(),
+            empties: BTreeSet::new(),
+            ruby_own: BTreeMap::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -262,14 +288,16 @@ impl<'a, 't> Walk<'a, 't> {
         self.parts.data.len() - 1
     }
 
-    /// Runs the entry `callee` with `params` its parameters' data; the data it hands back.
-    pub(crate) fn enter(&mut self, callee: Callee<'a>, params: BTreeMap<String, D>) -> BTreeSet<D> {
-        let Some(def) = self.def(callee) else { return BTreeSet::new() };
+    /// Runs the entry `callee` with `params` its parameters' data: the data it hands back, and what it changed of
+    /// data it did not make.
+    pub(crate) fn enter(&mut self, callee: Callee<'a>, params: BTreeMap<String, D>) -> (BTreeSet<D>, Updated) {
+        let Some(def) = self.def(callee) else { return (BTreeSet::new(), Updated::new()) };
         let mut frame = Self::frame(callee);
+        frame.inset = params.values().copied().collect();
         frame.env = params.into_iter().map(|(name, d)| (name, Value::of(d))).collect();
-        let got = self.body(frame, &def).data;
+        let (got, updated) = self.body(frame, &def);
         self.parts.init_only = self.inits.difference(&self.later).cloned().collect();
-        got
+        (got.data, updated)
     }
 
     fn frame(callee: Callee<'a>) -> Frame<'a> {
@@ -285,6 +313,9 @@ impl<'a, 't> Walk<'a, 't> {
             env: BTreeMap::new(),
             returned: Value::default(),
             init: !singleton && owner.is_some() && name == "initialize",
+            inset: BTreeSet::new(),
+            updated: Updated::new(),
+            held: BTreeMap::new(),
         }
     }
 
@@ -296,38 +327,58 @@ impl<'a, 't> Walk<'a, 't> {
         find.found
     }
 
-    /// A method's body runs; what it hands back is its last expression's value and what its `return`s give.
-    fn body(&mut self, mut frame: Frame<'a>, def: &DefNode<'a>) -> Value {
+    /// A method's body runs; what it hands back is its last expression's value and what its `return`s give, with
+    /// what it changed in place.
+    fn body(&mut self, mut frame: Frame<'a>, def: &DefNode<'a>) -> (Value, Updated) {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(def.location().start_line())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
         let tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
         self.stack.pop();
-        frame.returned.or(tail)
+        (frame.returned.or(tail), frame.updated)
     }
 
     /// The call `callee`, made in `frame` on `this` with `args`: an exchange (Rule 1.1), and the callee walked
     /// unless it is already running (Rule 1.12) or the walk is too deep.
-    fn call_method(&mut self, frame: &Frame<'a>, callee: Callee<'a>, this: Value, args: Args, at: &Location<'_>) -> Value {
+    fn call_method(&mut self, frame: &mut Frame<'a>, callee: Callee<'a>, this: Value, args: Args, at: &Location<'_>) -> Value {
         let id = callee.id();
         let given: BTreeSet<D> = this.data.iter().copied().chain(args.data()).collect();
-        let got = if self.stack.contains(&id) {
-            Value::default()
+        let born = self.parts.data.len();
+        let (got, updated) = if self.stack.contains(&id) {
+            (Value::default(), Updated::new())
         } else if self.stack.len() >= MAX_DEPTH || self.walks >= MAX_WALKS {
             self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {id} not entered")));
-            Value::default()
+            (Value::default(), Updated::new())
         } else {
             self.run(callee, this, args)
         };
         // `new` hands back the object, whatever `initialize` ends with.
         let got = if callee.fact.name == "initialize" && !callee.fact.singleton { Value::default() } else { got };
-        self.exchange(frame, &id, given, got.data.clone(), at);
+        let mut back = got.data.clone();
+        // A change is got back by every caller that passed the datum in (Rule 5.4). The caller changes only what it
+        // had before the call: a datum made and changed below it is part of what the call made (Rule 5.6).
+        for (d, from) in updated {
+            // A literal changed below the call holds something now, though its maker gains no deps for it.
+            self.empties.remove(&d);
+            self.parts.updates.entry((id.clone(), d)).or_default().extend(&from);
+            if given.contains(&d) {
+                back.insert(d);
+            }
+            let made_here = self.parts.data.get(d).is_some_and(|x| x.created_in.as_deref() == Some(frame.id.as_str()));
+            if d < born && !made_here {
+                let from = self.resolve_in(frame, &from);
+                frame.updated.entry(d).or_default().extend(from);
+            }
+        }
+        frame.inset.extend(&back);
+        self.exchange(frame, &id, given, back, at);
         got
     }
 
-    fn run(&mut self, callee: Callee<'a>, this: Value, args: Args) -> Value {
-        let Some(def) = self.def(callee) else { return Value::default() };
+    fn run(&mut self, callee: Callee<'a>, this: Value, args: Args) -> (Value, Updated) {
+        let Some(def) = self.def(callee) else { return (Value::default(), Updated::new()) };
         let mut frame = Self::frame(callee);
+        frame.inset = this.data.iter().copied().chain(args.data()).collect();
         if this.class.is_some() || !this.data.is_empty() {
             frame.this = this;
         }
@@ -413,6 +464,13 @@ impl<'a, 't> Walk<'a, 't> {
         Some(Value { class, ..Value::of(d) })
     }
 
+    /// What reading an instance field gave the frame (`read`), with `on_self` when it is its own object's field.
+    fn hold(frame: &mut Frame<'a>, read: &Value, on_self: bool) {
+        for &d in &read.data {
+            frame.held.entry(d).and_modify(|all| *all &= on_self).or_insert(on_self);
+        }
+    }
+
     /// The one class a field's objects are of: what every `new` written to it makes, wherever it is written
     /// (whether the walk has been there or not), and what the walk saw written. Two classes are none.
     fn field_class(&self, store: &str, field: &Field<'_>) -> Option<String> {
@@ -448,7 +506,7 @@ impl<'a, 't> Walk<'a, 't> {
     fn field_write(&mut self, frame: &Frame<'a>, field: &Field<'_>, value: &Value, at: &Location<'_>, on_self: bool) {
         let Some(store) = self.field_store(field) else { return };
         let d = self.store_datum(frame, &store, field.name, at);
-        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
+        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d && !self.made_empty(w)).collect();
         let label = self.parts.data.get(d).and_then(|x| x.name.clone());
         for &w in &written {
             if let Some(datum) = self.parts.data.get_mut(w)
@@ -476,12 +534,17 @@ impl<'a, 't> Walk<'a, 't> {
     /// (Rule 3.4).
     fn store_write(&mut self, frame: &Frame<'a>, slot: Slot<'_>, written: BTreeSet<D>, at: &Location<'_>, on_self: bool) {
         let Slot { field, store, d } = slot;
+        // `initialize` writing its own object's field sets the object up (Rule 3.8).
+        self.store_change(frame, store, d, written, at, frame.init && on_self && !field.own);
+    }
+
+    /// The store's datum `d` changed from `written`; `init` when that sets a new object up (Rule 3.8).
+    fn store_change(&mut self, frame: &Frame<'a>, store: &str, d: D, written: BTreeSet<D>, at: &Location<'_>, init: bool) {
+        let written: BTreeSet<D> = written.into_iter().filter(|&w| !self.made_empty(w)).collect();
         self.store_exchange(frame, store, written.clone(), BTreeSet::new(), at);
         if let Some(x) = self.parts.exchanges.last_mut() {
             x.written = Some(d);
         }
-        // `initialize` writing its own object's field sets the object up (Rule 3.8).
-        let init = frame.init && on_self && !field.own;
         if init { &mut self.inits } else { &mut self.later }.insert((store.to_owned(), d));
         self.parts.store_updates.entry((store.to_owned(), d)).or_default().extend(written);
     }
@@ -548,6 +611,13 @@ impl<'a, 't> Walk<'a, 't> {
         (!runs).then_some(changed)
     }
 
+    /// The field `changed` reaches holds objects of one class, which the code gives `method`.
+    fn field_runs(&self, changed: &Changed, method: &str) -> bool {
+        let field = changed.field();
+        let Some(store) = self.field_store(&field) else { return false };
+        self.field_class(&store, &field).is_some_and(|class| !matches!(self.index.method(Some(&class), false, method), Found::None))
+    }
+
     /// What reaching a changed field reads on the way: the object an attr is called on (`@cart.items` reads
     /// `@cart`), or the mutation a chain starts with. A field itself is read, if at all, by the change.
     fn reach_field(&mut self, frame: &mut Frame<'a>, receiver: &Node<'a>) {
@@ -586,7 +656,7 @@ impl<'a, 't> Walk<'a, 't> {
         for (i, v) in args.positional.iter().chain(&args.keywords).enumerate() {
             written.extend(v.data.iter().copied().filter(|&x| i >= keys || !self.is_constant(x)));
         }
-        written.extend(self.roots(&decided.data, d));
+        written.extend(self.roots(&decided.data, &BTreeSet::from([d])));
         self.store_write(frame, Slot { field, store: &store, d }, written, &at, changed.on_self);
         // A taker hands back an element; a mutator given a block, the field (or `nil`).
         if TAKERS.contains(&method.as_str()) {
@@ -625,23 +695,140 @@ impl<'a, 't> Walk<'a, 't> {
         Value::of(old).or(value)
     }
 
+    /// A mutator `c` on `this`, a value of no known class the code has no method `c` for (Rule 5.2): `this` is
+    /// changed from what the call is handed and what its block decided with. A taker hands back an element, `[]=`
+    /// and `store` the value, and the rest what they changed.
+    fn changes(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, this: &Value, args: &Args) -> Value {
+        let method = text(&c.name());
+        let each = self.element(this);
+        let decided = self.block(frame, c, &each);
+        let keys = if method == "[]=" { args.positional.len().saturating_sub(1) } else { 0 };
+        let mut from: BTreeSet<D> = BTreeSet::new();
+        for (i, v) in args.positional.iter().chain(&args.keywords).enumerate() {
+            from.extend(v.data.iter().copied().filter(|&x| i >= keys || !self.is_constant(x)));
+        }
+        from.extend(self.roots(&decided.data, &this.data));
+        self.mutate(frame, &this.data, &from, &c.location());
+        if TAKERS.contains(&method.as_str()) {
+            each
+        } else if method == "[]=" || method == "store" {
+            args.positional.last().cloned().unwrap_or_default()
+        } else {
+            this.clone()
+        }
+    }
+
+    /// `ds` changed in place with `from` written in (Rule 5.2). Changing a part changes its whole, and a store's
+    /// datum is written. Changing what the box made is part of making it (Rule 4.3); anything else the box
+    /// updates, from what it has of `from` (Rule 5.4).
+    fn mutate(&mut self, frame: &mut Frame<'a>, ds: &BTreeSet<D>, from: &BTreeSet<D>, at: &Location<'_>) {
+        for &start in ds {
+            if let Some(part) = self.parts.data.get_mut(start) {
+                part.constant = None;
+            }
+            let mut d = start;
+            while let Some(x) = self.parts.data.get(d)
+                && x.store.is_none()
+                && let Some((whole, _)) = x.part_of
+            {
+                d = whole;
+            }
+            // Whoever changes it, a literal changed in place holds something and is no longer its source text.
+            self.empties.remove(&d);
+            let Some(datum) = self.parts.data.get_mut(d) else { continue };
+            if let Some(store) = datum.store.clone() {
+                let written = from.iter().copied().filter(|&x| x != d).collect();
+                // A local holding the new object's own field, changed in `initialize`, sets the object up (Rule 3.8).
+                let init = frame.init && frame.held.get(&d) == Some(&true);
+                self.store_change(frame, &store, d, written, at, init);
+                continue;
+            }
+            datum.constant = None;
+            if datum.created_in.as_deref() == Some(frame.id.as_str()) {
+                datum.deps.extend(from.iter().copied().filter(|&x| x != d));
+            } else {
+                let from = self.resolve_in(frame, from);
+                frame.updated.entry(d).or_default().extend(from);
+            }
+        }
+    }
+
+    /// The classes of Ruby's own that `v`'s data are, when each is one.
+    fn own_classes(&self, v: &Value) -> Option<BTreeSet<String>> {
+        if v.data.is_empty() {
+            return None;
+        }
+        v.data.iter().map(|d| self.ruby_own.get(d).cloned()).collect()
+    }
+
+    /// The one class of Ruby's own that every datum of `v` is.
+    fn own_class(&self, v: &Value) -> Option<String> {
+        Self::only(self.own_classes(v).as_ref())
+    }
+
+    /// The class, when `classes` (`own_classes`) holds one.
+    fn only(classes: Option<&BTreeSet<String>>) -> Option<String> {
+        classes.filter(|cs| cs.len() == 1).and_then(|cs| cs.first().cloned())
+    }
+
+    /// Every datum of `v` is a value of Ruby's own classes and the code adds no `method` to any of them, so a
+    /// mutator on it is Ruby's own, whatever methods of that name the code defines elsewhere.
+    fn rubys_own(&self, v: &Value, method: &str) -> bool {
+        self.adds_none(self.own_classes(v).as_ref(), method)
+    }
+
+    /// `classes` (`own_classes`) are some, and the code adds `method` to none of them.
+    fn adds_none(&self, classes: Option<&BTreeSet<String>>, method: &str) -> bool {
+        classes.is_some_and(|cs| cs.iter().all(|c| matches!(self.index.method(Some(c), false, method), Found::None)))
+    }
+
+    /// `ys` traced back to what the frame's box has as itself: what it was given or got back (Rule 4.1). A part is
+    /// its whole, what the box made is what it made it from, and a literal nothing names is nothing.
+    fn resolve_in(&self, frame: &Frame<'a>, ys: &BTreeSet<D>) -> BTreeSet<D> {
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<D> = ys.iter().copied().collect();
+        while let Some(y) = todo.pop() {
+            if !seen.insert(y) {
+                continue;
+            }
+            let Some(datum) = self.parts.data.get(y) else { continue };
+            if frame.inset.contains(&y) {
+                out.insert(y);
+            } else if let Some((whole, _)) = datum.part_of {
+                todo.push(whole);
+            } else if datum.created_in.as_deref() == Some(frame.id.as_str()) {
+                todo.extend(datum.deps.iter().copied());
+            } else if datum.literal.is_none() || datum.name.is_some() {
+                out.insert(y);
+            }
+        }
+        out
+    }
+
+    /// A collection literal made with nothing in it (`[]`, `{}`) and not changed since, here or below a call:
+    /// written to a store, it writes no data in (Rule 3.4).
+    fn made_empty(&self, d: D) -> bool {
+        self.empties.contains(&d)
+    }
+
     fn is_constant(&self, d: D) -> bool {
         self.parts.data.get(d).is_some_and(|x| x.constant.is_some())
     }
 
-    /// What `data` were made from, back to data made from nothing, leaving out literals and `store`'s datum and
-    /// its parts: what a block that picks a field's elements decided with.
-    fn roots(&self, data: &BTreeSet<D>, store: D) -> BTreeSet<D> {
+    /// What `data` were made from, back to data made from nothing, leaving out literals and `changed` and their
+    /// parts: what a block that picks the elements of what a mutator changes decided with.
+    fn roots(&self, data: &BTreeSet<D>, changed: &BTreeSet<D>) -> BTreeSet<D> {
         let mut out = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut todo: Vec<D> = data.iter().copied().collect();
         while let Some(x) = todo.pop() {
-            if !seen.insert(x) || x == store || self.is_constant(x) {
+            if !seen.insert(x) || changed.contains(&x) || self.is_constant(x) {
                 continue;
             }
             let Some(datum) = self.parts.data.get(x) else { continue };
             if let Some((whole, _)) = datum.part_of {
-                if self.root_of(whole) != store {
+                if !changed.contains(&self.root_of(whole)) {
                     out.insert(x);
                 }
             } else if datum.deps.is_empty() {
@@ -679,7 +866,15 @@ impl<'a, 't> Walk<'a, 't> {
             datum.literal = Some(source.clone());
             datum.constant = Some(source);
         }
+        self.own_literal(d, node);
         Value::of(d)
+    }
+
+    /// Keeps the class of Ruby's own the literal `node` that made `d` is of.
+    fn own_literal(&mut self, d: D, node: &Node<'_>) {
+        if let Some(class) = core_class(node) {
+            self.ruby_own.insert(d, class.to_owned());
+        }
     }
 
     /// The part `key` of `parent` (Rule 4.4): an element when `element`, else what a key holds.
@@ -780,7 +975,11 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some(name) = field_read(node) {
             let Some(field) = Field::of(frame, &name) else { return Some(Value::default()) };
-            return Some(self.field_read(frame, &field, &node.location()).unwrap_or_default());
+            let (own, read) = (field.own, self.field_read(frame, &field, &node.location()).unwrap_or_default());
+            if !own {
+                Self::hold(frame, &read, true);
+            }
+            return Some(read);
         }
         if let Some(c) = node.as_call_node() {
             return Some(self.call(frame, &c));
@@ -790,15 +989,31 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(h) = node.as_hash_node() {
             let v = self.hash(frame, &h.elements(), false);
             let d = self.made(frame, v.data.clone(), &node.location(), None);
+            if v.data.is_empty() {
+                self.empties.insert(d);
+            }
+            self.own_literal(d, node);
             return Some(Value { data: BTreeSet::from([d]), fields: v.fields, class: None });
         }
+        // An array the box makes is one datum, empty or not, so what changes it in place has something to change.
         if let Some(a) = node.as_array_node() {
-            let data = a.elements().iter().flat_map(|e| self.expr(frame, &unsplat(e)).data).collect();
-            return Some(self.made_from(frame, data, &node.location()));
+            let data: BTreeSet<D> = a.elements().iter().flat_map(|e| self.expr(frame, &unsplat(e)).data).collect();
+            let empty = data.is_empty();
+            let d = self.made(frame, data, &node.location(), None);
+            if empty {
+                self.empties.insert(d);
+            }
+            self.own_literal(d, node);
+            return Some(Value::of(d));
         }
         if let Some(parts) = interpolated(node) {
             let data: BTreeSet<D> = parts.iter().flat_map(|p| self.expr(frame, p).data).collect();
-            return Some(if data.is_empty() { self.literal(frame, node) } else { self.made_from(frame, data, &node.location()) });
+            if data.is_empty() {
+                return Some(self.literal(frame, node));
+            }
+            let d = self.made(frame, data, &node.location(), None);
+            self.own_literal(d, node);
+            return Some(Value::of(d));
         }
         if let Some(e) = node.as_embedded_statements_node() {
             return Some(e.statements().map(|s| self.expr(frame, &s.as_node())).unwrap_or_default());
@@ -836,7 +1051,11 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some((name, value, reads)) = field_write(node) {
             let at = node.location();
-            let old = if reads { Field::of(frame, &name).and_then(|f| self.field_read(frame, &f, &at)) } else { None };
+            let old = if reads { Field::of(frame, &name).and_then(|f| self.field_read(frame, &f, &at).map(|v| (f.own, v))) } else { None };
+            if let Some((false, read)) = &old {
+                Self::hold(frame, read, true);
+            }
+            let old = old.map(|(_, read)| read);
             let value = self.bound(frame, &value);
             if let Some(field) = Field::of(frame, &name) {
                 self.field_write(frame, &field, &value, &at, true);
@@ -867,14 +1086,36 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(self.compound_write(frame, &target, &method, value, &at));
         }
         if let Some((receiver, args, value)) = index_write(node) {
+            // A field whose class the code gives `[]=` is read, and its writer runs, as for a local.
             if let Some(r) = &receiver
                 && let Some(changed) = self.changed_field(frame, r)
+                && !self.field_runs(&changed, "[]=")
             {
                 return Some(self.index_write(frame, r, &changed, args, &value, &node.location()));
             }
+            let what: Option<String> =
+                receiver.as_ref().map(|r| String::from_utf8_lossy(r.location().as_slice()).split_whitespace().collect());
             let whole = receiver.map(|r| self.expr(frame, &r)).unwrap_or_default();
-            self.arguments(frame, args);
+            let keys = self.arguments(frame, args);
             let value = self.expr(frame, &value);
+            let class = whole.class.clone().or_else(|| self.own_class(&whole));
+            if let Some(class) = class
+                && let Found::One(writer) = self.index.method(Some(&class), false, "[]=")
+            {
+                let this = Value { class: Some(class.clone()), ..whole };
+                return Some(self.index_compound(frame, &class, writer, this, keys, value, &node.location()));
+            }
+            if whole.class.is_none() && !whole.data.is_empty() {
+                if self.index.has_instance_method("[]=") && !self.rubys_own(&whole, "[]=") {
+                    // An object of no known class may be one of the code's whose writer runs here.
+                    let what = what.unwrap_or_default();
+                    self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.[]=")));
+                } else {
+                    let mut from: BTreeSet<D> = keys.data().filter(|&x| !self.is_constant(x)).collect();
+                    from.extend(value.data.iter().copied());
+                    self.mutate(frame, &whole.data, &from, &node.location());
+                }
+            }
             return Some(whole.or(value));
         }
         if let Some(m) = node.as_multi_write_node() {
@@ -1117,18 +1358,46 @@ impl<'a, 't> Walk<'a, 't> {
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
         let this = self.expr(frame, &receiver);
         let args = self.arguments(frame, c.arguments());
+        let classes = self.own_classes(&this);
+        // A value of one of Ruby's own classes that the code adds this method to runs it, as a field's does.
+        if let Some(class) = Self::only(classes.as_ref()).filter(|_| this.class.is_none()) {
+            let found = self.index.method(Some(&class), false, &name);
+            if !matches!(found, Found::None) {
+                return self.reach(frame, c, found, Value { class: Some(class.clone()), ..this }, args, &format!("{class}#{name}"));
+            }
+        }
+        let own = self.adds_none(classes.as_ref(), &name);
         if let Some(class) = this.class.clone() {
             let found = self.index.method(Some(&class), false, &name);
             if !matches!(found, Found::None) {
                 return self.reach(frame, c, found, this, args, &format!("{class}#{name}"));
             }
             if let Some(attr) = self.index.attr(&class, false, &name) {
-                return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, false);
+                let on_self = holds_self(frame, &receiver);
+                return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, on_self);
             }
-        } else if self.index.has_instance_method(&name) && !is_constant {
+        } else if self.index.has_instance_method(&name) && !is_constant && !own {
             // An object of no known class may be one of the code's whose method has this name.
             let what: String = String::from_utf8_lossy(receiver.location().as_slice()).split_whitespace().collect();
             self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
+        }
+        if this.class.is_none()
+            && !is_constant
+            && !this.data.is_empty()
+            && mutates(&name)
+            && (own || !self.index.has_instance_method(&name))
+        {
+            return self.changes(frame, c, &this, &args);
+        }
+        if COPIES.contains(&name.as_str()) && !is_constant {
+            return self.copy(frame, this, Self::only(classes.as_ref()), &name, &at);
+        }
+        // `X.new` for a class the code does not define (`Set.new`) is one of Ruby's own, or a library's.
+        if is_constant && name == "new" {
+            let made = self.outside(frame, c, Some(&this), &args);
+            let class = constant(&receiver);
+            self.ruby_own.extend(made.data.iter().map(|&d| (d, class.clone())));
+            return made;
         }
         if SAME.contains(&name.as_str()) {
             let each = self.element(&this);
@@ -1151,10 +1420,46 @@ impl<'a, 't> Walk<'a, 't> {
         this.class.clone().map(|class| Receiver::Object(class, this))
     }
 
+    /// `this[keys] op= value` on an object whose class the code gives `[]=`: its `[]` runs, if the code gives it
+    /// one, then `writer` is handed the keys and what `op` makes from what `[]` gave and `value`.
+    #[expect(clippy::too_many_arguments, reason = "the parts of one index write, each read where it is written")]
+    fn index_compound(
+        &mut self,
+        frame: &mut Frame<'a>,
+        class: &str,
+        writer: Callee<'a>,
+        this: Value,
+        keys: Args,
+        value: Value,
+        at: &Location<'_>,
+    ) -> Value {
+        let old = match self.index.method(Some(class), false, "[]") {
+            Found::One(reader) => self.call_method(frame, reader, this.clone(), keys.clone(), at),
+            // Ruby's own `[]`, on a value of one of Ruby's own classes, whoever holds it, hands back an element of it.
+            _ if RUBY_CLASSES.contains(&class) => self.element(&this),
+            _ => Value::default(),
+        };
+        let new = old.or(value);
+        let mut args = keys;
+        args.positional.push(new.clone());
+        self.call_method(frame, writer, this, args, at);
+        new
+    }
+
+    /// `this.dup` or `this.clone`: a shallow copy the box makes, so its parts are the original's parts, of the
+    /// original's class.
+    fn copy(&mut self, frame: &Frame<'a>, this: Value, class: Option<String>, name: &str, at: &Location<'_>) -> Value {
+        let copy = self.made(frame, this.data.clone(), at, Some(format!("{name}()")));
+        if let Some(class) = class {
+            self.ruby_own.insert(copy, class);
+        }
+        Value { data: BTreeSet::from([copy]), ..this }
+    }
+
     /// `x op= v` on `target`'s `x`: the reader runs, then the writer is handed what `op` makes from what it gave
     /// and `value`. Each is a `def`, else an attr, whose field is read or written (Rule 3); an attr's write is
     /// from `value` alone, as for a field's own `@x += v`. What the write gives back.
-    fn compound_write(&mut self, frame: &Frame<'a>, target: &Receiver, method: &str, value: Value, at: &Location<'_>) -> Value {
+    fn compound_write(&mut self, frame: &mut Frame<'a>, target: &Receiver, method: &str, value: Value, at: &Location<'_>) -> Value {
         let (owner, own, this) = match target {
             Receiver::Myself => (frame.owner.clone(), frame.singleton, frame.this.clone()),
             Receiver::Class(class) => (Some(class.clone()), true, Value::default()),
@@ -1203,9 +1508,13 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// A call an `attr_*` method answers: a read of its field, or with `writes` a write of the value it is
     /// handed, which the call gives back. No box runs: the caller reads or writes the store (Rule 3).
-    fn attr_call(&mut self, frame: &Frame<'a>, field: Field<'_>, writes: bool, args: Args, at: &Location<'_>, on_self: bool) -> Value {
+    fn attr_call(&mut self, frame: &mut Frame<'a>, field: Field<'_>, writes: bool, args: Args, at: &Location<'_>, on_self: bool) -> Value {
         if !writes {
-            return self.field_read(frame, &field, at).unwrap_or_default();
+            let read = self.field_read(frame, &field, at).unwrap_or_default();
+            if !field.own {
+                Self::hold(frame, &read, on_self);
+            }
+            return read;
         }
         let value = args.positional.into_iter().next().unwrap_or_default();
         self.field_write(frame, &field, &value, at, on_self);
@@ -1226,7 +1535,7 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// `Class.new(…)`: the box makes the object from what it is given (Rule 1.7), and the class's `initialize`
     /// runs on it.
-    fn construct(&mut self, frame: &Frame<'a>, class: &str, args: Args, at: &Location<'_>) -> Value {
+    fn construct(&mut self, frame: &mut Frame<'a>, class: &str, args: Args, at: &Location<'_>) -> Value {
         let d = self.made(frame, args.data().collect(), at, Some(format!("{class}.new()")));
         let object = Value { class: Some(class.to_owned()), ..Value::of(d) };
         if let Found::One(init) = self.index.method(Some(class), false, "initialize") {
@@ -1391,6 +1700,39 @@ fn interpolated<'a>(node: &Node<'a>) -> Option<Vec<Node<'a>>> {
     Some(parts.iter().filter(|p| p.as_string_node().is_none()).collect())
 }
 
+/// The class of Ruby's own a literal is, or none for a node that is no literal.
+const fn core_class(node: &Node<'_>) -> Option<&'static str> {
+    Some(if node.as_array_node().is_some() {
+        "Array"
+    } else if node.as_hash_node().is_some() {
+        "Hash"
+    } else if node.as_string_node().is_some()
+        || node.as_interpolated_string_node().is_some()
+        || node.as_x_string_node().is_some()
+        || node.as_interpolated_x_string_node().is_some()
+    {
+        "String"
+    } else if node.as_symbol_node().is_some() || node.as_interpolated_symbol_node().is_some() {
+        "Symbol"
+    } else if node.as_integer_node().is_some() {
+        "Integer"
+    } else if node.as_float_node().is_some() {
+        "Float"
+    } else if node.as_rational_node().is_some() {
+        "Rational"
+    } else if node.as_imaginary_node().is_some() {
+        "Complex"
+    } else if node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() {
+        "Regexp"
+    } else if node.as_true_node().is_some() {
+        "TrueClass"
+    } else if node.as_false_node().is_some() {
+        "FalseClass"
+    } else {
+        return None;
+    })
+}
+
 /// Finds a `def` by its name and line.
 struct FindDef<'f, 'pr> {
     name: &'f str,
@@ -1507,4 +1849,36 @@ impl<'a> Visit<'a> for Sweep<'_, '_, 'a, '_> {
     fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'a>) {}
 
     fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'a>) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_class_a_literal_is_of_is_one_of_rubys_own() {
+        let literals =
+            ["\"s\"", "\"#{x}\"", "`#{x}`", ":s", ":\"#{x}\"", "1", "1.0", "1r", "1i", "/r/", "/#{x}/", "true", "false", "[]", "{}"];
+        for src in literals {
+            let parsed = ruby_prism::parse(src.as_bytes());
+            let program = parsed.node();
+            let node = program.as_program_node().and_then(|p| p.statements().body().iter().next()).expect(src);
+            let walked = core_class(&node).expect(src);
+            assert!(RUBY_CLASSES.contains(&walked), "{src}: the walk's {walked}");
+            if let Some(fact) = facts::made_class(&node) {
+                assert!(RUBY_CLASSES.contains(&fact.as_str()), "{src}: the facts' {fact}");
+                assert_eq!(fact, walked, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_that_is_no_literal_has_no_class_of_rubys_own() {
+        for src in ["nil", "__FILE__", "__LINE__", "x", "X"] {
+            let parsed = ruby_prism::parse(src.as_bytes());
+            let program = parsed.node();
+            let node = program.as_program_node().and_then(|p| p.statements().body().iter().next()).expect(src);
+            assert_eq!(core_class(&node), None, "{src}");
+        }
+    }
 }

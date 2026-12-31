@@ -117,9 +117,16 @@ fn model(code: &Code, files: &Files, entry: &Entry, names: &Names) -> Result<Mod
         params.insert(p.name.clone(), d);
         given.insert(d);
     }
-    let got = walk.enter(Callee { file, fact: m }, params);
+    let (mut got, updated) = walk.enter(Callee { file, fact: m }, params);
     let mut parts = walk.parts;
     parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
+    // What the entry changed of what it was given is got back by the actor (Rule 5.4).
+    for (d, from) in updated {
+        if given.contains(&d) {
+            got.insert(d);
+        }
+        parts.updates.entry((entry.entry.clone(), d)).or_default().extend(from);
+    }
     parts.exchanges.push(Exchange {
         asker: format!("actor:{}", entry.actor),
         answerer: entry.entry.clone(),
@@ -834,6 +841,352 @@ part items of order
         let t = trace(&src, "app.rb#App.run");
         assert!(t.contains("gap app.rb#App.run : dynamic-dispatch cart.items"), "{t}");
         assert!(!t.contains("store:cart.rb#Cart#@items"), "{t}");
+    }
+
+    // Rule 5, fixture mutation/through-callees in Ruby: a mutator on a local or a parameter changes it in place, and
+    // the change is got back by every caller that passed it in.
+
+    #[test]
+    fn a_change_two_calls_deep_is_got_back_by_each_caller() {
+        let src = [(
+            "render.rb",
+            "class Render\n  def self.on_render(items)\n    canvas = []\n    paint(canvas, items)\n    canvas\n  end\n\n  \
+             def self.paint(canvas, items)\n    items.each { |item| add_line(canvas, item) }\n    nil\n  end\n\n  \
+             def self.add_line(canvas, item)\n    canvas << item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "render.rb#Render.on_render");
+        let want = "actor Host : entry render.rb#Render.on_render
+exchange actor:Host -> render.rb#Render.on_render : {items} -> {canvas}
+exchange render.rb#Render.on_render -> render.rb#Render.paint : {canvas, items} -> {canvas}
+exchange render.rb#Render.paint -> render.rb#Render.add_line : {canvas, item} -> {canvas}
+annotate render.rb#Render.add_line : updates {canvas} from {item}
+annotate render.rb#Render.on_render : creates {canvas}
+annotate render.rb#Render.paint : updates {canvas} from {items}
+part item of items
+";
+        assert_eq!(t, want);
+    }
+
+    #[test]
+    fn an_entry_that_changes_its_parameter_hands_it_back() {
+        let src = [("list.rb", "class List\n  def self.add(list, item)\n    list.push(item)\n    nil\n  end\nend\n")];
+        let t = trace(&src, "list.rb#List.add");
+        assert!(t.contains("exchange actor:Host -> list.rb#List.add : {item, list} -> {list}"), "{t}");
+        assert!(t.contains("annotate list.rb#List.add : updates {list} from {item}"), "{t}");
+    }
+
+    #[test]
+    fn an_index_write_on_a_parameter_changes_it_from_the_value_and_a_key_that_is_data() {
+        let src = [(
+            "opts.rb",
+            "class Opts\n  def self.set(opts, key, made, value)\n    opts[:name] = value\n    opts[key] ||= made\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "opts.rb#Opts.set");
+        assert!(t.contains("annotate opts.rb#Opts.set : updates {opts} from {key, made, value}"), "{t}");
+    }
+
+    #[test]
+    fn a_change_to_a_part_changes_its_whole() {
+        let src =
+            [("opts.rb", "class Opts\n  def self.add(opts, item)\n    list = opts.fetch(:list)\n    list << item\n    nil\n  end\nend\n")];
+        let t = trace(&src, "opts.rb#Opts.add");
+        assert!(t.contains("annotate opts.rb#Opts.add : updates {opts} from {item}"), "{t}");
+        assert!(t.contains("exchange actor:Host -> opts.rb#Opts.add : {item, opts} -> {opts}"), "{t}");
+    }
+
+    #[test]
+    fn a_local_holding_a_field_writes_its_store() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def initialize\n    @items = []\n  end\n\n  def add(item)\n    items = @items\n    items << item\n    \
+             nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {item} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {item}"), "{t}");
+    }
+
+    #[test]
+    fn changing_what_the_box_made_is_part_of_making_it() {
+        let src = [("list.rb", "class List\n  def self.make(item)\n    list = []\n    list << item\n    list\n  end\nend\n")];
+        let t = trace(&src, "list.rb#List.make");
+        assert!(t.contains("annotate list.rb#List.make : creates {list} from {item}"), "{t}");
+        assert!(!t.contains("updates"), "{t}");
+    }
+
+    #[test]
+    fn a_datum_made_below_a_call_is_updated_only_where_it_is_changed() {
+        let src = [(
+            "list.rb",
+            "class List\n  def self.run(item)\n    build(item)\n  end\n\n  def self.build(item)\n    list = {}\n    fill(list, item)\n    \
+             list\n  end\n\n  def self.fill(list, item)\n    list[:first] = item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "list.rb#List.run");
+        assert!(t.contains("annotate list.rb#List.fill : updates {list} from {item}"), "{t}");
+        assert!(!t.contains("annotate list.rb#List.build : updates"), "{t}");
+        assert!(!t.contains("annotate list.rb#List.run : updates"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_given_a_block_changes_a_parameter_from_what_the_block_decided_with() {
+        let src = [("list.rb", "class List\n  def self.keep(list, limit)\n    list.select! { |x| x > limit }\n    nil\n  end\nend\n")];
+        let t = trace(&src, "list.rb#List.keep");
+        assert!(t.contains("annotate list.rb#List.keep : updates {list} from {limit}"), "{t}");
+    }
+
+    #[test]
+    fn changing_a_copy_changes_no_original() {
+        let src = [("list.rb", "class List\n  def self.with(list, item)\n    copy = list.dup\n    copy << item\n    copy\n  end\nend\n")];
+        let t = trace(&src, "list.rb#List.with");
+        assert!(t.contains("annotate list.rb#List.with : creates {copy} from {item, list}"), "{t}");
+        assert!(t.contains("exchange actor:Host -> list.rb#List.with : {item, list} -> {copy}"), "{t}");
+        assert!(!t.contains("updates"), "{t}");
+    }
+
+    #[test]
+    fn an_index_write_on_a_parameter_of_no_known_class_when_the_code_defines_its_writer_is_a_gap() {
+        let src = [
+            ("conf.rb", "class Conf\n  def []=(key, value)\n    value\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(opts, key, made)\n    opts[key] ||= made\n    nil\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch opts.[]="), "{t}");
+        assert!(!t.contains("updates"), "{t}");
+    }
+
+    #[test]
+    fn a_field_set_up_with_an_empty_literal_writes_no_data() {
+        for empty in ["[]", "{}"] {
+            let body = format!(
+                "class Cart\n  def initialize\n    @items = {empty}\n  end\n\n  def items\n    @items\n  end\n\n  def self.make\n    \
+                 Cart.new.items\n  end\nend\n"
+            );
+            let t = trace(&[("cart.rb", body.as_str())], "cart.rb#Cart.make");
+            assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from ∅"), "{empty}: {t}");
+            assert!(!t.contains("items#2"), "{empty}: {t}");
+            assert!(!t.contains("annotate cart.rb#Cart#initialize : creates"), "{empty}: {t}");
+        }
+    }
+
+    #[test]
+    fn an_empty_literal_a_mutator_puts_in_a_field_writes_no_data() {
+        for (change, empty) in [("@items << ", "[]"), ("@items[:k] = ", "{}"), ("items = @items\n    items << ", "[]")] {
+            let body = format!("class Cart\n  def add\n    {change}{empty}\n    nil\n  end\nend\n");
+            let t = trace(&[("cart.rb", body.as_str())], "cart.rb#Cart#add");
+            // The write carries nothing, so it draws no line (as `@items = []` does).
+            assert!(!t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {"), "{change}{empty}: {t}");
+            assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from ∅"), "{change}{empty}: {t}");
+        }
+    }
+
+    #[test]
+    fn a_field_written_from_a_literal_a_callee_filled_in_writes_it() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def fill(item)\n    list = []\n    collect(list, item)\n    @items = list\n    nil\n  end\n\n  \
+             def collect(list, item)\n    list << item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#fill");
+        assert!(t.contains("exchange cart.rb#Cart#fill -> store:cart.rb#Cart#@items : {list} -> ∅"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#collect : updates {list} from {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_field_written_from_a_literal_filled_in_writes_what_filled_it() {
+        let src = [("cart.rb", "class Cart\n  def fill(item)\n    list = []\n    list << item\n    @items = list\n    nil\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#fill");
+        assert!(t.contains("exchange cart.rb#Cart#fill -> store:cart.rb#Cart#@items : {list} -> ∅"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#fill : creates {list} from {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_field_written_from_a_literal_the_callee_filled_in_itself_writes_it() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def fill(item)\n    keep([], item)\n    nil\n  end\n\n  \
+             def keep(list, item)\n    list << item\n    @items = list\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#fill");
+        assert!(t.contains("exchange cart.rb#Cart#keep -> store:cart.rb#Cart#@items : {list} -> ∅"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#keep : updates {list} from {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_string_literal_changed_in_place_is_no_longer_a_constant() {
+        let src =
+            [("memo.rb", "class Memo\n  def put(name, made)\n    key = \"id:\"\n    key << name\n    @cache[key] = made\n  end\nend\n")];
+        let t = trace(&src, "memo.rb#Memo#put");
+        assert!(t.contains("exchange memo.rb#Memo#put -> store:memo.rb#Memo#@cache : {key, made} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_method_that_returns_an_empty_literal_makes_it() {
+        let src = [("cart.rb", "class Cart\n  def self.blank\n    return []\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart.blank");
+        assert!(t.contains("annotate cart.rb#Cart.blank : creates {"), "{t}");
+    }
+
+    #[test]
+    fn an_index_op_write_on_a_literal_runs_the_reader_and_writer_the_code_adds_to_its_class() {
+        let ext = ("ext.rb", "class Hash\n  def [](k)\n    @asked = k\n  end\n\n  def []=(k, v)\n    @put = v\n  end\nend\n");
+        for change in ["h[key] = item", "h[key] ||= item", "h[key] += item", "h[key] &&= item"] {
+            let app = format!("class App\n  def self.run(item, key)\n    h = {{}}\n    {change}\n    nil\n  end\nend\n");
+            let t = trace(&[ext, ("app.rb", &app)], "app.rb#App.run");
+            assert!(!t.contains("dynamic-dispatch"), "{change}: {t}");
+            assert!(t.contains("exchange app.rb#App.run -> ext.rb#Hash#[]= : {h, item, key}"), "{change}: {t}");
+            let reads = change != "h[key] = item";
+            assert_eq!(t.contains("exchange app.rb#App.run -> ext.rb#Hash#[] : {h, key}"), reads, "{change}: {t}");
+        }
+    }
+
+    #[test]
+    fn an_index_or_write_on_an_object_of_a_class_with_a_writer_runs_it() {
+        let src = [(
+            "memo.rb",
+            "class Memo\n  def []=(k, v)\n    @put = v\n  end\n\n  def self.run(item, key)\n    memo = Memo.new\n    \
+             memo[key] ||= item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "memo.rb#Memo.run");
+        assert!(t.contains("exchange memo.rb#Memo.run -> memo.rb#Memo#[]= : {item, key, memo} -> {item}"), "{t}");
+    }
+
+    #[test]
+    fn an_index_or_write_on_a_field_of_a_class_with_a_writer_runs_it() {
+        let src = [(
+            "memo.rb",
+            "class Memo\n  def []=(k, v)\n    @put = v\n  end\nend\n\nclass App\n  def initialize\n    @memo = Memo.new\n  end\n\n  \
+             def run(item, key)\n    @memo[key] ||= item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "memo.rb#App#run");
+        assert!(t.contains("exchange memo.rb#App#run -> memo.rb#Memo#[]= : {item, key, memo} -> {item}"), "{t}");
+        assert!(!t.contains("updates {memo}"), "{t}");
+    }
+
+    #[test]
+    fn an_index_op_write_through_rubys_own_reader_writes_what_it_held() {
+        let src = [
+            ("ext.rb", "class Hash\n  def []=(k, v)\n    @put = v\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(item, key, seed)\n    h = {key => seed}\n    h[key] += item\n    nil\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        // What `h[key]` held is a part of `h`, named by the writer's parameter it is handed in.
+        assert!(t.contains("exchange app.rb#App.run -> ext.rb#Hash#[]= : {h, item, key, v} -> {item, v}"), "{t}");
+    }
+
+    #[test]
+    fn an_index_op_write_on_a_field_through_rubys_own_reader_writes_what_it_held() {
+        let src = [
+            ("ext.rb", "class Hash\n  def []=(k, v)\n    @put = v\n  end\nend\n"),
+            ("app.rb", "class App\n  def run(item, key, seed)\n    @h = {key => seed}\n    @h[key] += item\n    nil\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("exchange app.rb#App#run -> ext.rb#Hash#[]= : {h#2, item, key, v} -> {item, v}"), "{t}");
+    }
+
+    #[test]
+    fn a_change_in_initialize_to_a_field_a_helper_hands_back_is_no_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def initialize(item)\n    @tags = []\n    tags = own_tags\n    tags << item\n  end\n\n  \
+             def own_tags\n    @tags\n  end\n\n  def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@tags : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_on_a_local_holding_a_ruby_collection_is_rubys_own_though_the_code_defines_it() {
+        let stack = ("stack.rb", "class Stack\n  def <<(x)\n    x\n  end\n\n  def []=(k, v)\n    v\n  end\nend\n");
+        for (made, change, from) in [
+            ("Set.new", "bag << item", "{item}"),
+            ("[]", "bag << item", "{item}"),
+            ("\"\"", "bag << item", "{item}"),
+            ("{}", "bag[key] = item", "{item, key}"),
+            ("{}", "bag[key] ||= item", "{item, key}"),
+            ("[].dup", "bag << item", "{item}"),
+        ] {
+            let app =
+                format!("class App\n  def self.run(item, key)\n    bag = {made}\n    {change}\n    @all = bag\n    nil\n  end\nend\n");
+            let t = trace(&[stack, ("app.rb", &app)], "app.rb#App.run");
+            assert!(!t.contains("dynamic-dispatch"), "{made}: {t}");
+            assert!(t.contains(&format!("annotate app.rb#App.run : creates {{bag}} from {from}")), "{made}: {t}");
+        }
+    }
+
+    #[test]
+    fn a_method_the_code_adds_to_a_core_class_runs_on_a_literal_of_it() {
+        let src = [
+            ("ext.rb", "class Array\n  def keep_in(store)\n    @kept = store\n  end\n\n  def <<(x)\n    @last = x\n  end\nend\n"),
+            (
+                "app.rb",
+                "class App\n  def self.run(item, store)\n    list = [item]\n    list.keep_in(store)\n    list << item\n    \
+                 copy = list.dup\n    copy << store\n    nil\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> ext.rb#Array#keep_in : {list, store} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> ext.rb#Array#<< : {item, list} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> ext.rb#Array#<< : {copy, store} -> "), "{t}");
+        assert!(!t.contains("creates {list} from"), "{t}");
+    }
+
+    #[test]
+    fn a_method_the_code_adds_to_one_of_a_locals_core_classes_is_a_gap() {
+        let src = [
+            ("ext.rb", "class String\n  def <<(x)\n    @last = x\n  end\nend\n"),
+            (
+                "app.rb",
+                "class App\n  def self.run(item, flag)\n    bag = flag ? [] : \"\"\n    bag << item\n    @all = bag\n    nil\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch bag.<<"), "{t}");
+    }
+
+    #[test]
+    fn a_change_in_initialize_through_a_local_holding_another_objects_field_is_no_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  attr_reader :tags\n\n  def initialize(item)\n    @tags = []\n    other = Cart.new(nil)\n    \
+             tags = other.tags\n    tags << item\n  end\n\n  def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@tags : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_change_in_initialize_through_a_local_holding_selfs_attr_is_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  attr_reader :tags\n\n  def initialize(item)\n    @tags = []\n    me = self\n    \
+             tags = me.tags\n    tags << item\n  end\n\n  def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(!t.contains("-> store:cart.rb#Cart#@tags : {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_change_through_a_local_holding_its_own_field_in_initialize_is_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def initialize(item)\n    @tags = []\n    tags = @tags\n    tags << item\n  end\n\n  \
+             def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(!t.contains("-> store:cart.rb#Cart#@tags : {item}"), "{t}");
+        assert!(!t.contains("@tags"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_the_code_also_defines_on_a_parameter_of_no_known_class_is_a_gap() {
+        let src = [
+            ("stack.rb", "class Stack\n  def push(x)\n    x\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(list, item)\n    list.push(item)\n    nil\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch list.push"), "{t}");
+        assert!(!t.contains("updates"), "{t}");
     }
 
     #[test]

@@ -40,11 +40,11 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
                       compiles each with rustc against `fixtures/_stubs/rust/`
 crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by owner,
                       their named parameters), resolve.rs (methods by owner and kind, constants looked up lexically),
-                      walk.rs (Rules 1–4 from the entry's body: calls to the code's methods, `Class.new` and
+                      walk.rs (Rules 1–5 from the entry's body: calls to the code's methods, `Class.new` and
                       `initialize`, hash parts by key, outside calls and their blocks, instance and class variables
-                      as stores); suggest finds none yet; not yet in `Languages::default`, so its fixtures are tests
-                      in lib.rs (the TS traces of exchanges/basic, identity/rename, annotations/projections,
-                      stores/class-fields)
+                      as stores, mutators changing values in place); suggest finds none yet; not yet in
+                      `Languages::default`, so its fixtures are tests in lib.rs (the TS traces of exchanges/basic,
+                      identity/rename, annotations/projections, stores/class-fields, mutation/through-callees)
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
@@ -142,8 +142,23 @@ npm run changeset                                # a changelog note for a change
   `self.tags.push(t)`, `cart.items << x` and `@cart.items << x` for an object of known class, `Registry.names << n`,
   `self.cache[k] ||= v`; walk.rs `changed_field`), unless a `def` of that name answers; the object it is called on is
   read, the field is not. A local holding `self` (`me = self`) is on `self`, so in `initialize` it sets the object
-  up (`holds_self`). Not yet: mutation of locals and parameters (Rule 5.2) and through callees (Rule 5.4), globals,
-  superclasses and mixins, blocks given to the code's methods.
+  up (`holds_self`). A mutator on a local or a parameter of no known class, where the code defines no method of that
+  name, changes it in place (walk.rs `changes`, `mutate`, as the Rust walk does): a part changes its whole, a local
+  holding a field's datum writes its store (in `initialize`, when every read of it there was of the new object's own
+  field, as initialization: `Frame::held`; one a helper hands back is a later write), what the box made gains deps
+  (`creates {x} from {y}`), and anything else is `updates {x} from {y}`, got back by every caller that passed it in
+  (Rule 5.4) but by none above where it was made (Rule 5.6); `h[k] = v` and `h[k] ||= v` change `h` (a
+  `dynamic-dispatch` gap when the code defines `[]=`); on an object whose class the code gives `[]=` (one of the code's,
+  or a reopened `Hash`), `h[k] op= v` runs its `[]` (Ruby's own gives an element), then its `[]=` (`index_compound`),
+  for a local or a field (`field_runs`). A value of Ruby's own class (a literal, a copy of one, `X.new` for a class the
+  code doesn't define: `ruby_own`, with the class) runs a method the code adds to that class (`class Array; def
+  keep_in`), as a field does; otherwise Ruby's own mutator changes it even when the code defines one of that name
+  elsewhere, and a value that may be of two such classes, one of which the code adds the method to, is a
+  `dynamic-dispatch` gap. Every array literal, `[]` too, is a datum (written to a store, an empty `[]` or `{}` writes no
+  data until something, here or in a callee, changes it: `made_empty`); a literal changed in place is no longer a
+  constant; `dup` and `clone` make a shallow copy, so changing it changes no original but its parts are the original's.
+  Not yet: a store written from a local before the local is changed does not learn the change (`l = []; @items = l; l <<
+  x`), globals, superclasses and mixins, blocks given to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
