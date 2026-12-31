@@ -155,8 +155,9 @@ npm run changeset                                # a changelog note for a change
   `ActionController::Base` or `API`: lib.rs `is_action`) gets back only what it delivered and changed, not what it
   returns, as Rails ignores that. Not yet: a job enqueued on a value of no known class, `Database.<model>` per model,
   `params` given by the actor rather than asked of it, relations as objects (`Order.where(…).each`), Rails' logger,
-  mailers, callbacks (`before_action`, `after_commit`), and an action's implicit render (its view and the instance
-  variables it shows). The
+  mailers, callbacks (`before_action`, `after_commit`), an action's implicit render (its view and the instance
+  variables it shows), a controller's private helper as an entry (facts do not record visibility, so it is taken for
+  an action and its return is dropped), and what `set` is given reaching the Queue (`wait:`). The
   walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
   an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that
   class's. Methods are looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes
