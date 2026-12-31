@@ -122,6 +122,10 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
     }
     let (mut got, changes) = walk.enter(Callee::defined(file, m), params);
     let mut parts = walk.parts;
+    // Rails sends what a controller's action renders or redirects to, not what the action returns.
+    if in_controller(&index, m) {
+        got.clear();
+    }
     parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
     // A job's `perform` runs from the queue named for its class, where enqueuing the class puts it (design: System
     // view).
@@ -155,6 +159,14 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
     model.rename(names);
     model.diagnostics = code.diagnostics();
     Ok(model)
+}
+
+/// Whether `m` is an instance method of a class that comes from one of Rails' controllers (`ActionController::Base`,
+/// `ActionController::API`). Facts do not record visibility, so a private helper (`story_params`) counts too: an entry
+/// on one gets back only what it delivered and changed.
+fn in_controller(index: &Index<'_>, m: &MethodFact) -> bool {
+    let Some(owner) = m.owner.as_deref().filter(|_| !m.singleton) else { return false };
+    index.outside_ancestors(owner, false).iter().any(|a| a.starts_with("ActionController::"))
 }
 
 /// What `suggest` finds, each with an id of its own: a base taken twice is `-2` the second time, or the next number
@@ -2218,6 +2230,42 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         };
         assert_eq!(queues("app/models/order.rb#Order.place", "Host"), [(false, Some("base-job".to_owned()))]);
         assert_eq!(queues("app/jobs/base_job.rb#BaseJob#perform", "Queue"), [(true, Some("base-job".to_owned()))]);
+    }
+
+    // A job configured before it is enqueued (`set(wait: …)`) is still the class, so it goes to its queue.
+    #[test]
+    fn a_job_set_up_before_it_is_enqueued_goes_to_its_queue() {
+        let base = ("app/jobs/application_job.rb", "class ApplicationJob < ActiveJob::Base\nend\n");
+        let mention = ("app/jobs/mention_job.rb", "class MentionJob < ApplicationJob\n  def perform(story); end\nend\n");
+        let worker = ("app/workers/mail_worker.rb", "class MailWorker\n  include Sidekiq::Job\n  def perform(to); end\nend\n");
+        let post = "class Post\n  def self.publish(story, to)\n    MentionJob.set(wait: 300).perform_later(story)\n    MailWorker.set(queue: \"low\").perform_async(to)\n  end\nend\n";
+        let src = [base, mention, worker, ("app/models/post.rb", post)];
+        let m = cataloged(&src, "app/models/post.rb#Post.publish", "Host", "");
+        let queues: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
+        assert_eq!(queues, [Some("mention-job".to_owned()), Some("mail-worker".to_owned())]);
+        let t = m.trace_at(Level::Function).to_string();
+        has(&t, &["annotate app/models/post.rb#Post.publish : delivers {story, to}"]);
+    }
+
+    // Rails sends what an action renders or redirects to, not what the action returns: the Client gets back only what
+    // it delivered.
+    #[test]
+    fn the_client_gets_nothing_an_action_returns() {
+        let base = ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n");
+        let posts = "class PostsController < ApplicationController\n  def create\n    Post.transaction do\n      redirect_to \"/posts\"\n    end\n  end\n\n  def show\n    head 204\n    params[:id]\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            base,
+            ("app/controllers/posts_controller.rb", posts),
+        ];
+        let got = |e: &str| -> String {
+            let t = cataloged(&src, e, "Client", "").trace_at(Level::Function).to_string();
+            let entry = format!("exchange actor:Client -> {e} : ");
+            t.lines().find_map(|l| l.strip_prefix(entry.as_str())).unwrap_or_else(|| panic!("no entry line in\n{t}")).to_owned()
+        };
+        assert_eq!(got("app/controllers/posts_controller.rb#PostsController#create"), "∅ -> {\"/posts\"}");
+        assert_eq!(got("app/controllers/posts_controller.rb#PostsController#show"), "∅ -> {204}");
     }
 
     // A taught entry on a mutator's name wins over Ruby's own mutator.

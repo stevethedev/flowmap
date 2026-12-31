@@ -239,6 +239,16 @@ function = "Job.perform_in"
 payload = 1
 actor = "Queue"
 
+# A job configured before it is enqueued (`ReceiptJob.set(wait: 5.minutes).perform_later(id)`) is
+# still the job's class (Rule 6.12).
+[[fluent]]
+module = "ActiveJob"
+function = "Base.set"
+
+[[fluent]]
+module = "Sidekiq"
+function = "Job.set"
+
 [[sink]]
 module = "Sidekiq"
 function = "Job.perform_at"

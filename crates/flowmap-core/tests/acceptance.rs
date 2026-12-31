@@ -282,3 +282,66 @@ fn flowmap_analyze() {
     }
     assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
 }
+
+/// Lobsters' story submission, read by the Ruby frontend (spec: Acceptance: Lobsters submit story). Set
+/// `FLOWMAP_LOBSTERS` to a checkout of lobsters/lobsters at 063b69dc. Tier 1, from the repository root; the run must
+/// also finish within `FLOWMAP_LOBSTERS_SECONDS` (default 2; release build).
+#[test]
+fn lobsters_submit_story() {
+    let Some(corpus) = std::env::var_os("FLOWMAP_LOBSTERS").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_LOBSTERS to a Lobsters checkout");
+        return;
+    };
+    let limit: f64 = std::env::var("FLOWMAP_LOBSTERS_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let dir = fixtures_root().join("lobsters-submit-story");
+    let entry = Entry::load(&dir.join("entry.json")).unwrap();
+    let text = fs::read_to_string(dir.join("checks.txt")).unwrap();
+    let mut fails = Vec::new();
+    for (tier, checks) in sections(&text) {
+        let started = std::time::Instant::now();
+        let trace = analyze(&corpus, &entry, &Options::new(tier, Level::Function)).unwrap_or_else(|e| panic!("{tier:?}: {e}"));
+        let took = started.elapsed();
+        eprintln!("lobsters submit story, {tier:?}: {} ms", took.as_millis());
+        if took.as_secs_f64() > limit {
+            fails.push(format!("{tier:?} took {:.2} s, over {limit} s", took.as_secs_f64()));
+        }
+        for f in check(&trace, &checks) {
+            fails.push(format!("{tier:?} {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "acceptance failed:\n{}", fails.join("\n"));
+}
+
+/// Every use case suggest finds in Lobsters (routes and jobs) analyzes, and the system view joins the story's jobs to
+/// the use cases that run them. Same corpus as `lobsters_submit_story`.
+#[test]
+fn lobsters_every_suggestion() {
+    use flowmap_core::system::{Case, system};
+    let Some(corpus) = std::env::var_os("FLOWMAP_LOBSTERS").map(PathBuf::from) else {
+        eprintln!("skipped: set FLOWMAP_LOBSTERS to a Lobsters checkout");
+        return;
+    };
+    let found = flowmap_core::suggest::suggest(&corpus).unwrap();
+    assert!(found.len() >= 180, "suggest found {} use cases", found.len());
+    let cases: Vec<_> = found.iter().map(|s| (s.entry.clone(), flowmap_core::flow::Names::default())).collect();
+    let models = flowmap_core::analyze_many(&corpus, &cases, &flowmap_core::builtin_catalog()).unwrap();
+    let mut fails = Vec::new();
+    let mut joined = Vec::new();
+    for (s, m) in found.iter().zip(models) {
+        match m {
+            Ok(m) => joined.push(Case { id: s.id.clone(), title: s.title.clone(), touches: m.touches() }),
+            Err(e) => fails.push(format!("{}: {e}", s.id)),
+        }
+    }
+    assert!(fails.is_empty(), "use cases that do not analyze:\n{}", fails.join("\n"));
+    let v = system(&joined);
+    let lines: Vec<String> = v.exchanges.iter().map(|x| format!("{} -> {}", x.asker, x.answerer)).collect();
+    for want in [
+        "case:post-stories -> actor:Queue.create-story-card-job",
+        "case:post-stories -> actor:Queue.send-webmention-job",
+        "actor:Queue.create-story-card-job -> case:create-story-card-job",
+        "actor:Queue.send-webmention-job -> case:send-webmention-job",
+    ] {
+        assert!(lines.iter().any(|l| l == want), "missing `{want}` in {lines:#?}");
+    }
+}
