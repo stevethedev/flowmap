@@ -725,6 +725,83 @@ part items of order
     }
 
     #[test]
+    fn a_mutating_call_on_a_field_writes_its_store_without_reading_it() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item, a, b)\n    @items << item\n    @items.push(a, b)\n    @log.merge!(item)\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {item} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {a, b} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {a, b, item}"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@log : updates {log} from {item}"), "{t}");
+        assert!(!t.contains("∅ -> {items}"), "{t}");
+        assert!(!t.contains("reads"), "{t}");
+    }
+
+    #[test]
+    fn a_model_s_bang_method_on_a_field_is_not_a_change_to_it() {
+        let src = [("job.rb", "class Job\n  def finish(state)\n    @record.save!\n    @record.update(state)\n  end\nend\n")];
+        let t = trace(&src, "job.rb#Job#finish");
+        assert!(t.contains("exchange job.rb#Job#finish -> store:job.rb#Job#@record : ∅ -> {record}"), "{t}");
+        assert!(!t.contains("updates"), "{t}");
+    }
+
+    #[test]
+    fn an_index_write_on_a_field_writes_its_store_from_the_value_and_a_key_that_is_data() {
+        let src =
+            [("cache.rb", "class Cache\n  def put(key, value, hits)\n    @data[key] = value\n    @stats[:hits] = hits\n  end\nend\n")];
+        let t = trace(&src, "cache.rb#Cache#put");
+        assert!(t.contains("annotate store:cache.rb#Cache#@data : updates {data} from {key, value}"), "{t}");
+        assert!(t.contains("annotate store:cache.rb#Cache#@stats : updates {stats} from {hits}"), "{t}");
+        assert!(!t.contains("∅ -> {data}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_that_hands_back_what_the_field_held_reads_it_too() {
+        let src = [("queue.rb", "class Jobs\n  def take\n    job = @pending.shift\n    job\n  end\nend\n")];
+        let t = trace(&src, "queue.rb#Jobs#take");
+        assert!(t.contains("exchange queue.rb#Jobs#take -> store:queue.rb#Jobs#@pending : ∅ -> {pending}"), "{t}");
+        assert!(t.contains("annotate queue.rb#Jobs#take : reads {pending}"), "{t}");
+        assert!(t.contains("annotate store:queue.rb#Jobs#@pending : updates {pending} from ∅"), "{t}");
+        assert!(t.contains("exchange actor:Host -> queue.rb#Jobs#take : ∅ -> {job}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_given_a_block_reads_the_field_and_writes_it_from_what_the_block_decided_with() {
+        let src = [("list.rb", "class List\n  def prune(min)\n    @items.delete_if { |i| i.score < min }\n  end\nend\n")];
+        let t = trace(&src, "list.rb#List#prune");
+        assert!(t.contains("exchange list.rb#List#prune -> store:list.rb#List#@items : ∅ -> {items}"), "{t}");
+        assert!(t.contains("annotate store:list.rb#List#@items : updates {items} from {min}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutating_call_on_a_field_of_a_class_with_that_method_runs_the_method() {
+        let src = [
+            ("log.rb", "class Log\n  def <<(line)\n    @lines = line\n  end\nend\n"),
+            ("app.rb", "class App\n  def initialize\n    @log = Log.new\n  end\n\n  def run(line)\n    @log << line\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("exchange app.rb#App#run -> log.rb#Log#<< : "), "{t}");
+        assert!(!t.contains("store:app.rb#App#@log : {line}"), "{t}");
+    }
+
+    #[test]
+    fn an_index_or_write_on_a_field_reads_then_writes_it() {
+        let src = [("memo.rb", "class Memo\n  def get(key, made)\n    @cache[key] ||= made\n  end\nend\n")];
+        let t = trace(&src, "memo.rb#Memo#get");
+        assert!(t.contains("exchange memo.rb#Memo#get -> store:memo.rb#Memo#@cache : ∅ -> {cache}"), "{t}");
+        assert!(t.contains("annotate store:memo.rb#Memo#@cache : updates {cache} from {key, made}"), "{t}");
+    }
+
+    #[test]
+    fn chained_appends_to_a_field_all_write_it() {
+        let src = [("cart.rb", "class Cart\n  def add(a, b)\n    @items << a << b\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {a, b}"), "{t}");
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {

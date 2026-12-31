@@ -24,6 +24,74 @@ const MAX_DEPTH: usize = 24;
 const MAX_WALKS: usize = 20_000;
 
 /// Methods of Ruby's core classes that hand back the value they are called on, the same datum (Rule 2.1).
+/// Methods of Ruby's own arrays, hashes, sets and strings that change what they are called on (Rule 5.2). Not every
+/// `!` method: `save!` and `update!` are a model's, not a change to the value the field holds.
+const MUTATORS: [&str; 52] = [
+    "<<",
+    "[]=",
+    "add",
+    "add?",
+    "append",
+    "capitalize!",
+    "chomp!",
+    "chop!",
+    "clear",
+    "collect!",
+    "compact!",
+    "compare_by_identity",
+    "concat",
+    "delete",
+    "delete?",
+    "delete_at",
+    "delete_if",
+    "downcase!",
+    "fill",
+    "filter!",
+    "flatten!",
+    "gsub!",
+    "insert",
+    "keep_if",
+    "lstrip!",
+    "map!",
+    "merge!",
+    "pop",
+    "prepend",
+    "push",
+    "reject!",
+    "replace",
+    "reverse!",
+    "rotate!",
+    "rstrip!",
+    "select!",
+    "shift",
+    "shuffle!",
+    "slice!",
+    "sort!",
+    "sort_by!",
+    "squeeze!",
+    "store",
+    "strip!",
+    "sub!",
+    "subtract",
+    "swapcase!",
+    "transform_keys!",
+    "transform_values!",
+    "uniq!",
+    "unshift",
+    "upcase!",
+];
+
+/// Mutators that hand back what their receiver held: called on a field, they read it too.
+const TAKERS: [&str; 5] = ["delete", "delete_at", "pop", "shift", "slice!"];
+
+/// Mutators that hand back their receiver, so the next call in a chain (`@items << a << b`) changes it too.
+const CHAINS: [&str; 6] = ["<<", "append", "concat", "prepend", "push", "unshift"];
+
+/// Whether the method `name` of Ruby's own types changes its receiver.
+fn mutates(name: &str) -> bool {
+    MUTATORS.contains(&name)
+}
+
 const SAME: [&str; 8] = ["clone", "dup", "each", "each_pair", "each_with_index", "freeze", "itself", "tap"];
 
 /// What an expression evaluates to: its data, the class of the object when the walk knows it, and, for a hash
@@ -367,16 +435,10 @@ impl<'a, 't> Walk<'a, 't> {
                 datum.name.clone_from(&label);
             }
         }
-        self.store_exchange(frame, &store, written.clone(), BTreeSet::new(), at);
-        if let Some(x) = self.parts.exchanges.last_mut() {
-            x.written = Some(d);
-        }
-        // `initialize` writing its own object's field sets the object up (Rule 3.8).
-        let init = frame.init && on_self && !field.own;
-        if init { &mut self.inits } else { &mut self.later }.insert((store.clone(), d));
+        self.store_write(frame, field, &store, d, written, at, on_self);
         if let Some(class) = &value.class {
             self.store_classes
-                .entry(store.clone())
+                .entry(store)
                 .and_modify(|held| {
                     if held.as_ref() != Some(class) {
                         *held = None;
@@ -384,7 +446,144 @@ impl<'a, 't> Walk<'a, 't> {
                 })
                 .or_insert_with(|| Some(class.clone()));
         }
-        self.parts.store_updates.entry((store, d)).or_default().extend(written);
+    }
+
+    /// The field's store, its datum `d`, changed from `written`: an exchange giving them, and the store `updates
+    /// {x} from {written}` (Rule 3.4).
+    #[expect(clippy::too_many_arguments, reason = "a write is its field, store, datum, data, place and whose object")]
+    fn store_write(
+        &mut self,
+        frame: &Frame<'a>,
+        field: &Field<'_>,
+        store: &str,
+        d: D,
+        written: BTreeSet<D>,
+        at: &Location<'_>,
+        on_self: bool,
+    ) {
+        self.store_exchange(frame, store, written.clone(), BTreeSet::new(), at);
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.written = Some(d);
+        }
+        // `initialize` writing its own object's field sets the object up (Rule 3.8).
+        let init = frame.init && on_self && !field.own;
+        if init { &mut self.inits } else { &mut self.later }.insert((store.to_owned(), d));
+        self.parts.store_updates.entry((store.to_owned(), d)).or_default().extend(written);
+    }
+
+    /// The field a call changes, when `receiver` is a field (`@items`) or a chain of mutators that hand it back
+    /// (`@items << a`), and the method is one of Ruby's own that changes it: not a method of the field's class,
+    /// nor, when its class is not known, a method the code defines (that is a `dynamic-dispatch` gap).
+    fn mutated(&self, frame: &Frame<'a>, receiver: &Node<'a>, method: &str) -> Option<String> {
+        if !mutates(method) {
+            return None;
+        }
+        let name = if let Some(name) = field_read(receiver) {
+            name
+        } else {
+            let c = receiver.as_call_node().filter(|c| CHAINS.contains(&text(&c.name()).as_str()))?;
+            self.mutated(frame, &c.receiver()?, &text(&c.name()))?
+        };
+        let field = Field::of(frame, &name)?;
+        let store = self.field_store(&field)?;
+        let runs = self.field_class(&store, &field).map_or_else(
+            || self.index.has_instance_method(method),
+            |class| !matches!(self.index.method(Some(&class), false, method), Found::None),
+        );
+        (!runs).then_some(name)
+    }
+
+    /// A mutator `c` on the field `name` (Rule 5.2): the store is written from what the call is handed, and from
+    /// what its block decided with; a mutator that hands back what the field held, or hands its elements to a
+    /// block, reads it too. A key `[]=` is handed is written from only when it is data, not a literal.
+    fn mutation(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, name: &str) -> Value {
+        let at = c.location();
+        let method = text(&c.name());
+        if let Some(receiver) = c.receiver().filter(|r| field_read(r).is_none()) {
+            self.expr(frame, &receiver);
+        }
+        let args = self.arguments(frame, c.arguments());
+        let Some(field) = Field::of(frame, name) else { return Value::default() };
+        let (owner, own) = (field.owner.to_owned(), field.own);
+        let Some(store) = self.field_store(&field) else { return Value::default() };
+        let d = self.store_datum(frame, &store, name, &at);
+        let reads = TAKERS.contains(&method.as_str()) || c.block().is_some();
+        if reads {
+            self.store_read(frame, &store, d, &at);
+        }
+        let each = self.element(&Value::of(d));
+        let decided = self.block(frame, c, &each);
+        let keys = if method == "[]=" { args.positional.len().saturating_sub(1) } else { 0 };
+        let mut written: BTreeSet<D> = BTreeSet::new();
+        for (i, v) in args.positional.iter().chain(&args.keywords).enumerate() {
+            written.extend(v.data.iter().copied().filter(|&x| i >= keys || !self.is_constant(x)));
+        }
+        written.extend(self.roots(&decided.data, d));
+        let field = Field { owner: &owner, own, name };
+        self.store_write(frame, &field, &store, d, written, &at, true);
+        if reads { each } else { Value::default() }
+    }
+
+    /// `@h[k] op= v`, `@h[k] ||= v`, `@h[k] &&= v`: the field is read (the part `k` when `k` is a key literal),
+    /// then written from `v` and a key that is data. What the write gives back.
+    fn index_write(
+        &mut self,
+        frame: &mut Frame<'a>,
+        name: &str,
+        args: Option<ArgumentsNode<'a>>,
+        value: &Node<'a>,
+        at: &Location<'_>,
+    ) -> Value {
+        let key = args.as_ref().and_then(|a| a.arguments().iter().next()).and_then(|k| key_text(&k));
+        let given = self.arguments(frame, args);
+        let value = self.expr(frame, value);
+        let Some(field) = Field::of(frame, name) else { return value };
+        let (owner, own) = (field.owner.to_owned(), field.own);
+        let Some(store) = self.field_store(&field) else { return value };
+        let whole = self.store_datum(frame, &store, name, at);
+        let old = key.map_or(whole, |k| self.part(whole, &k, false, true));
+        self.store_read(frame, &store, old, at);
+        let mut written: BTreeSet<D> = given.data().filter(|&x| !self.is_constant(x)).collect();
+        written.extend(value.data.iter().copied());
+        let field = Field { owner: &owner, own, name };
+        self.store_write(frame, &field, &store, whole, written, at, true);
+        Value::of(old).or(value)
+    }
+
+    fn is_constant(&self, d: D) -> bool {
+        self.parts.data.get(d).is_some_and(|x| x.constant.is_some())
+    }
+
+    /// What `data` were made from, back to data made from nothing, leaving out literals and `store`'s datum and
+    /// its parts: what a block that picks a field's elements decided with.
+    fn roots(&self, data: &BTreeSet<D>, store: D) -> BTreeSet<D> {
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<D> = data.iter().copied().collect();
+        while let Some(x) = todo.pop() {
+            if !seen.insert(x) || x == store || self.is_constant(x) {
+                continue;
+            }
+            let Some(datum) = self.parts.data.get(x) else { continue };
+            if let Some((whole, _)) = datum.part_of {
+                if self.root_of(whole) != store {
+                    out.insert(x);
+                }
+            } else if datum.deps.is_empty() {
+                out.insert(x);
+            } else {
+                todo.extend(datum.deps.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// The whole a part is of, up to the root.
+    fn root_of(&self, mut d: D) -> D {
+        while let Some((whole, _)) = self.parts.data.get(d).and_then(|x| x.part_of) {
+            d = whole;
+        }
+        d
     }
 
     /// An exchange with a store. Only a call to a method is one line however many callers reach it (Rule 1.19):
@@ -592,6 +791,16 @@ impl<'a, 't> Walk<'a, 't> {
             };
             return Some(self.compound_write(frame, &target, &method, value, &at));
         }
+        if let Some((receiver, args, value)) = index_write(node) {
+            let at = node.location();
+            if let Some(name) = receiver.as_ref().and_then(field_read) {
+                return Some(self.index_write(frame, &name, args, &value, &at));
+            }
+            let whole = receiver.map(|r| self.expr(frame, &r)).unwrap_or_default();
+            self.arguments(frame, args);
+            let value = self.expr(frame, &value);
+            return Some(whole.or(value));
+        }
         if let Some(m) = node.as_multi_write_node() {
             self.multi_write(frame, &m);
             return Some(Value::default());
@@ -790,6 +999,9 @@ impl<'a, 't> Walk<'a, 't> {
             return whole.fields.get(&key).cloned().unwrap_or(whole);
         }
         let receiver = c.receiver();
+        if let Some(field) = receiver.as_ref().and_then(|r| self.mutated(frame, r, &name)) {
+            return self.mutation(frame, c, &field);
+        }
         // A call with no receiver, or on `self`, is one of `self`'s methods, else a method defined at the top level.
         if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
             let args = self.arguments(frame, c.arguments());
@@ -1046,6 +1258,14 @@ fn call_write<'pr>(node: &Node<'pr>) -> Option<(Option<Node<'pr>>, String, Node<
         .or_else(|| node.as_call_and_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
 }
 
+/// `h[k] op= v`, `h[k] ||= v` and `h[k] &&= v`: the receiver, if written, the keys and the value.
+fn index_write<'pr>(node: &Node<'pr>) -> Option<(Option<Node<'pr>>, Option<ArgumentsNode<'pr>>, Node<'pr>)> {
+    node.as_index_operator_write_node()
+        .map(|w| (w.receiver(), w.arguments(), w.value()))
+        .or_else(|| node.as_index_or_write_node().map(|w| (w.receiver(), w.arguments(), w.value())))
+        .or_else(|| node.as_index_and_write_node().map(|w| (w.receiver(), w.arguments(), w.value())))
+}
+
 /// The field an expression reads: `@x` or `@@x`.
 fn field_read(node: &Node<'_>) -> Option<String> {
     node.as_instance_variable_read_node().map(|n| text(&n.name())).or_else(|| node.as_class_variable_read_node().map(|n| text(&n.name())))
@@ -1152,6 +1372,18 @@ impl<'a> Visit<'a> for Sweep<'_, '_, 'a, '_> {
     }
 
     fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'a>) {
         self.walk.expr(self.frame, &node.as_node());
     }
 
