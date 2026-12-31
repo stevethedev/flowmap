@@ -450,7 +450,13 @@
   top: calc(100% + 4px);
   right: 0;
   display: grid;
+  /*
+   * An absolute box's width is bounded by its containing block, here the button that opens it (32 px for
+   * More), so without this the items' unwrapped text draws past the menu's border.
+   */
+  width: max-content;
   min-width: 190px;
+  max-width: calc(100vw - 16px);
   padding: 4px;
   background: var(--bg);
   border: var(--border);

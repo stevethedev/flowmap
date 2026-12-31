@@ -47,3 +47,16 @@ describe("the toolbar's middling layout", () => {
     expect(Math.max(start, START_NEEDS_PX + START_ICONS_PX) + search + ACTIONS_PX + CHROME_PX).toBeLessThanOrEqual(NARROW_PX + 1);
   });
 });
+
+describe("the toolbar's menus", () => {
+  /** The declarations of the top-level `.menu { … }` rule. */
+  const menu = /\n\.menu\s*\{([^}]*)\}/.exec(bars)?.[1] ?? "";
+
+  it("are as wide as their longest item, not bounded by the button that opens them", () => {
+    expect(menu).toMatch(/\bwidth:\s*max-content;/);
+  });
+
+  it("never grow wider than the window", () => {
+    expect(menu).toMatch(/max-width:\s*calc\(100vw - \d+px\);/);
+  });
+});
