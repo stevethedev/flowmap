@@ -34,7 +34,7 @@ pub(crate) enum Found<'c> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Made<'c> {
     One(&'c str),
-    /// Two or more: which one a read gets depends on what ran last.
+    /// Two or more, or one the code doesn't define: which one a read gets depends on what ran last.
     Several,
 }
 
@@ -71,16 +71,17 @@ impl<'c> Index<'c> {
         }
         // Classes are looked up once every file's owners are known.
         for w in facts.values().flat_map(|f| &f.fields) {
-            let Some(class) = index.constant(Some(&w.owner), &w.class) else { continue };
+            // A class the code doesn't define is another class: its objects' methods are not the code's.
+            let made = index.constant(Some(&w.owner), &w.class).map_or(Made::Several, Made::One);
             index
                 .fields
                 .entry((w.owner.as_str(), w.own, w.name.as_str()))
                 .and_modify(|held| {
-                    if *held != Made::One(class) {
+                    if *held != made {
                         *held = Made::Several;
                     }
                 })
-                .or_insert(Made::One(class));
+                .or_insert(made);
         }
         index
     }

@@ -124,7 +124,8 @@ npm run changeset                                # a changelog note for a change
   without the `@`, `@h.fetch(:k)` reads part `k`, `initialize` writing its own `@x` is initialization (Rule 3.8; a
   class variable is not), and `new` gets nothing back from `initialize`. A field read is an object of the one class its
   writes give: every `@repo = Repo.new` or `||=` in the code (facts.rs `FieldNew`, whether the walk ran it or not) and
-  what the walk saw written, so `@repo.save` runs `Repo#save` from any method, entry or not; two classes are none. Not yet: `attr_reader`/`attr_accessor`
+  what the walk saw written, so `@repo.save` runs `Repo#save` from any method, entry or not; two classes, or one the code doesn't define
+  (`Redis.new`), are none. Not yet: `attr_reader`/`attr_accessor`
   methods, mutating calls on a field (`@items << x`, Rule 5), globals, superclasses and mixins, blocks given to the
   code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.

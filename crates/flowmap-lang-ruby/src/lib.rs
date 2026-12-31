@@ -555,6 +555,21 @@ part items of order
     }
 
     #[test]
+    fn a_field_sometimes_made_outside_the_code_is_no_one_class() {
+        let src = [
+            (
+                "app.rb",
+                "class App\n  def initialize(fast)\n    if fast\n      @store = Redis.new\n    else\n      @store = Memory.new\n    end\n  \
+                 end\n\n  def get(k)\n    @store.get(k)\n  end\nend\n",
+            ),
+            ("memory.rb", "class Memory\n  def get(k)\n    puts(k)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#get");
+        assert!(t.contains("gap app.rb#App#get : dynamic-dispatch @store.get"), "{t}");
+        assert!(!t.contains("memory.rb#Memory#get"), "{t}");
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {
