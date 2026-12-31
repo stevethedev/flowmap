@@ -606,6 +606,13 @@ impl<'a, 't> Walk<'a, 't> {
         (!runs).then_some(changed)
     }
 
+    /// The field `changed` reaches holds objects of one class, which the code gives `method`.
+    fn field_runs(&self, changed: &Changed, method: &str) -> bool {
+        let field = changed.field();
+        let Some(store) = self.field_store(&field) else { return false };
+        self.field_class(&store, &field).is_some_and(|class| !matches!(self.index.method(Some(&class), false, method), Found::None))
+    }
+
     /// What reaching a changed field reads on the way: the object an attr is called on (`@cart.items` reads
     /// `@cart`), or the mutation a chain starts with. A field itself is read, if at all, by the change.
     fn reach_field(&mut self, frame: &mut Frame<'a>, receiver: &Node<'a>) {
@@ -1067,8 +1074,10 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(self.compound_write(frame, &target, &method, value, &at));
         }
         if let Some((receiver, args, value)) = index_write(node) {
+            // A field whose class the code gives `[]=` is read, and its writer runs, as for a local.
             if let Some(r) = &receiver
                 && let Some(changed) = self.changed_field(frame, r)
+                && !self.field_runs(&changed, "[]=")
             {
                 return Some(self.index_write(frame, r, &changed, args, &value, &node.location()));
             }
@@ -1414,6 +1423,8 @@ impl<'a, 't> Walk<'a, 't> {
     ) -> Value {
         let old = match self.index.method(Some(class), false, "[]") {
             Found::One(reader) => self.call_method(frame, reader, this.clone(), keys.clone(), at),
+            // Ruby's own `[]`, on a value of Ruby's own class, hands back an element of it.
+            _ if self.own_classes(&this).is_some() => self.element(&this),
             _ => Value::default(),
         };
         let new = old.or(value);
