@@ -772,11 +772,26 @@ part items of order
     fn a_mutating_call_through_an_attr_in_initialize_is_initialization() {
         let src = [(
             "cart.rb",
-            "class Cart\n  attr_reader :items\n\n  def initialize(first)\n    items << first\n  end\n\n  def self.make(first)\n    Cart.new(first).items\n  end\nend\n",
+            "class Cart\n  attr_reader :items, :tags\n\n  def initialize(first)\n    items << first\n    tags << first\n  end\n\n  \
+             def self.make(first)\n    Cart.new(first).items\n  end\nend\n",
         )];
         let t = trace(&src, "cart.rb#Cart.make");
         assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@items : {first} -> ∅"), "{t}");
         assert!(t.contains("exchange cart.rb#Cart.make -> store:cart.rb#Cart#@items : ∅ -> {items}"), "{t}");
+        // A field only initialize sets up, and nothing reads, is not drawn (Rule 3.8).
+        assert!(!t.contains("@tags"), "{t}");
+    }
+
+    #[test]
+    fn a_mutating_call_through_an_attr_of_a_local_holding_self_in_initialize_is_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  attr_reader :items, :tags\n\n  def initialize(first)\n    me = self\n    me.items << first\n    \
+             me.tags << first\n  end\n\n  def self.make(first)\n    Cart.new(first).items\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@items : {first} -> ∅"), "{t}");
+        assert!(!t.contains("@tags"), "{t}");
     }
 
     #[test]

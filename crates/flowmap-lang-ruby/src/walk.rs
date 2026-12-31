@@ -501,7 +501,7 @@ impl<'a, 't> Walk<'a, 't> {
             Some(r) if r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some() => {
                 (self.index.constant(frame.owner.as_deref(), &constant(&r))?.to_owned(), true, false)
             }
-            Some(r) => (self.class_of(frame, &r)?, false, false),
+            Some(r) => (self.class_of(frame, &r)?, false, holds_self(frame, &r)),
         };
         if !matches!(self.index.method(Some(&owner), own, &reader), Found::None) {
             return None;
@@ -608,20 +608,20 @@ impl<'a, 't> Walk<'a, 't> {
         changed: &Changed,
         args: Option<ArgumentsNode<'a>>,
         value: &Node<'a>,
+        at: &Location<'_>,
     ) -> Value {
-        let at = receiver.location();
         self.reach_field(frame, receiver);
         let key = args.as_ref().and_then(|a| a.arguments().iter().next()).and_then(|k| key_text(&k));
         let given = self.arguments(frame, args);
         let value = self.expr(frame, value);
         let field = changed.field();
         let Some(store) = self.field_store(&field) else { return value };
-        let whole = self.store_datum(frame, &store, field.name, &at);
+        let whole = self.store_datum(frame, &store, field.name, at);
         let old = key.map_or(whole, |k| self.part(whole, &k, false, true));
-        self.store_read(frame, &store, old, &at);
+        self.store_read(frame, &store, old, at);
         let mut written: BTreeSet<D> = given.data().filter(|&x| !self.is_constant(x)).collect();
         written.extend(value.data.iter().copied());
-        self.store_write(frame, Slot { field, store: &store, d: whole }, written, &at, changed.on_self);
+        self.store_write(frame, Slot { field, store: &store, d: whole }, written, at, changed.on_self);
         Value::of(old).or(value)
     }
 
@@ -870,7 +870,7 @@ impl<'a, 't> Walk<'a, 't> {
             if let Some(r) = &receiver
                 && let Some(changed) = self.changed_field(frame, r)
             {
-                return Some(self.index_write(frame, r, &changed, args, &value));
+                return Some(self.index_write(frame, r, &changed, args, &value, &node.location()));
             }
             let whole = receiver.map(|r| self.expr(frame, &r)).unwrap_or_default();
             self.arguments(frame, args);
@@ -1332,6 +1332,13 @@ fn call_write<'pr>(node: &Node<'pr>) -> Option<(Option<Node<'pr>>, String, Node<
         .map(|w| (w.receiver(), text(&w.read_name()), w.value()))
         .or_else(|| node.as_call_or_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
         .or_else(|| node.as_call_and_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
+}
+
+/// Whether `node` is a local holding the frame's own object (`me = self`), so a write through it is on `self`.
+fn holds_self(frame: &Frame<'_>, node: &Node<'_>) -> bool {
+    node.as_local_variable_read_node()
+        .and_then(|n| frame.env.get(&text(&n.name())))
+        .is_some_and(|v| !frame.this.data.is_empty() && v.data == frame.this.data)
 }
 
 /// `h[k] op= v`, `h[k] ||= v` and `h[k] &&= v`: the receiver, if written, the keys and the value.
