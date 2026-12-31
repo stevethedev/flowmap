@@ -1074,6 +1074,16 @@ part item of items
     }
 
     #[test]
+    fn an_index_op_write_on_a_field_through_rubys_own_reader_writes_what_it_held() {
+        let src = [
+            ("ext.rb", "class Hash\n  def []=(k, v)\n    @put = v\n  end\nend\n"),
+            ("app.rb", "class App\n  def run(item, key, seed)\n    @h = {key => seed}\n    @h[key] += item\n    nil\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("exchange app.rb#App#run -> ext.rb#Hash#[]= : {h#2, item, key, v} -> {item, v}"), "{t}");
+    }
+
+    #[test]
     fn a_change_in_initialize_to_a_field_a_helper_hands_back_is_no_initialization() {
         let src = [(
             "cart.rb",

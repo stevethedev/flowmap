@@ -95,6 +95,11 @@ fn mutates(name: &str) -> bool {
 /// Ruby's own methods that hand back their receiver: what they give is the same datum (Rule 2).
 const SAME: [&str; 6] = ["each", "each_pair", "each_with_index", "freeze", "itself", "tap"];
 
+/// Ruby's own classes a literal, or a field the facts see written from one, is of (`core_class`, facts.rs), with
+/// `Set`.
+const RUBY_CLASSES: [&str; 12] =
+    ["Array", "Complex", "FalseClass", "Float", "Hash", "Integer", "Rational", "Regexp", "Set", "String", "Symbol", "TrueClass"];
+
 /// Ruby's own methods that copy their receiver: the copy is a datum the box makes, so changing it changes no
 /// original (Rule 5.3).
 const COPIES: [&str; 2] = ["clone", "dup"];
@@ -1423,8 +1428,8 @@ impl<'a, 't> Walk<'a, 't> {
     ) -> Value {
         let old = match self.index.method(Some(class), false, "[]") {
             Found::One(reader) => self.call_method(frame, reader, this.clone(), keys.clone(), at),
-            // Ruby's own `[]`, on a value of Ruby's own class, hands back an element of it.
-            _ if self.own_classes(&this).is_some() => self.element(&this),
+            // Ruby's own `[]`, on a value of one of Ruby's own classes, whoever holds it, hands back an element of it.
+            _ if RUBY_CLASSES.contains(&class) => self.element(&this),
             _ => Value::default(),
         };
         let new = old.or(value);
