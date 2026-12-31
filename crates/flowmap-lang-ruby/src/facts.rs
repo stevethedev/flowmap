@@ -314,10 +314,13 @@ impl Reader {
     /// A write of `value` to the field `name`: a fact when `value` is `K.new(…)`. Outside a method, a class
     /// body's fields are the class's own.
     fn field(&mut self, name: String, value: &Node<'_>) {
-        let class = made_class(value);
-        if class.is_none() && holds_no_object(value) {
-            return;
+        if let Held::Object(class) = held(value) {
+            self.field_new(name, class);
         }
+    }
+
+    /// A field written an object of `class` (`None`: one the facts cannot tell).
+    fn field_new(&mut self, name: String, class: Option<String>) {
         let (owner, singleton) = match &self.def {
             Some((owner, singleton)) => (owner.clone(), *singleton),
             None => (self.owners.last().map(|s| s.name.clone()), true),
@@ -328,18 +331,37 @@ impl Reader {
         self.fields.push(FieldNew { owner, own, name, class, scope });
     }
 
-    /// The global `name` read, or written: with the `value` it is given, as a field's (`$x = v`, `$x ||= v`), or
-    /// none (`$x += v`, `$x &&= v`).
-    fn global(&mut self, name: String, writes: bool, value: Option<&Node<'_>>) {
+    /// One target of a destructuring, written what it `holds`: a field or global, each of `(a, @b)`, and `*@rest`.
+    fn target(&mut self, node: &Node<'_>, holds: Held) {
+        if let Some(s) = node.as_splat_node() {
+            if let Some(e) = s.expression() {
+                self.target(&e, Held::array());
+            }
+        } else if let Some(m) = node.as_multi_target_node() {
+            for t in m.lefts().iter().chain(m.rights().iter()) {
+                self.target(&t, Held::Object(None));
+            }
+            if let Some(rest) = m.rest() {
+                self.target(&rest, Held::array());
+            }
+        } else if let Some(g) = node.as_global_variable_target_node() {
+            self.global(text(&g.name()), true, holds);
+        } else if let Some(name) =
+            node.as_instance_variable_target_node().map(|n| n.name()).or_else(|| node.as_class_variable_target_node().map(|n| n.name()))
+            && let Held::Object(class) = holds
+        {
+            self.field_new(text(&name), class);
+        }
+    }
+
+    /// The global `name` read, or written: with what it then `holds`, as a field is (`$x = v`, `$x ||= v`), or
+    /// nothing the facts follow (`$x += v`, `$x &&= v`, `$x = 1`).
+    fn global(&mut self, name: String, writes: bool, holds: Held) {
         if is_rubys_global(&name) {
             return;
         }
         *self.globals.entry(name.clone()).or_default() |= writes;
-        let Some(value) = value else { return };
-        let class = made_class(value);
-        if class.is_none() && holds_no_object(value) {
-            return;
-        }
+        let Held::Object(class) = holds else { return };
         // A constant is looked up lexically: from the class or module the write is in.
         let scope = self.owners.iter().rev().find(|s| !s.singleton).map(|s| s.name.clone());
         self.fields.push(FieldNew { owner: String::new(), own: true, name, class, scope });
@@ -506,8 +528,34 @@ impl<'pr> Visit<'pr> for Reader {
         ruby_prism::visit_class_variable_or_write_node(self, node);
     }
 
+    /// `@a, $b = x, y` writes each field as `@a = x` would; one of `@a, @b = pair`, or in parentheses, is given a
+    /// part of no class the facts can tell, and a `*@rest` an array.
+    fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
+        let value = node.value();
+        let values: Option<Vec<Node<'_>>> = value.as_array_node().map(|a| a.elements().iter().collect());
+        let spread = values.as_ref().is_some_and(|v| v.iter().any(|e| e.as_splat_node().is_some()));
+        let class = |i: Option<usize>| match (&values, i) {
+            (Some(values), Some(i)) if !spread => values.get(i).map_or(Held::Object(None), held),
+            _ => Held::Object(None),
+        };
+        let lefts: Vec<Node<'_>> = node.lefts().iter().collect();
+        let rights: Vec<Node<'_>> = node.rights().iter().collect();
+        let given = values.as_ref().map_or(0, Vec::len);
+        let from = given.saturating_sub(rights.len()).max(lefts.len());
+        for (i, t) in lefts.iter().enumerate() {
+            self.target(t, class(Some(i)));
+        }
+        if let Some(rest) = node.rest() {
+            self.target(&rest, Held::array());
+        }
+        for (j, t) in rights.iter().enumerate() {
+            self.target(t, class(values.is_some().then_some(from + j)));
+        }
+        ruby_prism::visit_multi_write_node(self, node);
+    }
+
     fn visit_global_variable_read_node(&mut self, node: &ruby_prism::GlobalVariableReadNode<'pr>) {
-        self.global(text(&node.name()), false, None);
+        self.global(text(&node.name()), false, Held::Nothing);
     }
 
     fn visit_alias_global_variable_node(&mut self, node: &ruby_prism::AliasGlobalVariableNode<'pr>) {
@@ -519,24 +567,44 @@ impl<'pr> Visit<'pr> for Reader {
     }
 
     fn visit_global_variable_write_node(&mut self, node: &ruby_prism::GlobalVariableWriteNode<'pr>) {
-        self.global(text(&node.name()), true, Some(&node.value()));
+        self.global(text(&node.name()), true, held(&node.value()));
         ruby_prism::visit_global_variable_write_node(self, node);
     }
 
     fn visit_global_variable_or_write_node(&mut self, node: &ruby_prism::GlobalVariableOrWriteNode<'pr>) {
-        self.global(text(&node.name()), true, Some(&node.value()));
+        self.global(text(&node.name()), true, held(&node.value()));
         ruby_prism::visit_global_variable_or_write_node(self, node);
     }
 
     fn visit_global_variable_and_write_node(&mut self, node: &ruby_prism::GlobalVariableAndWriteNode<'pr>) {
-        self.global(text(&node.name()), true, None);
+        self.global(text(&node.name()), true, Held::Nothing);
         ruby_prism::visit_global_variable_and_write_node(self, node);
     }
 
     fn visit_global_variable_operator_write_node(&mut self, node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>) {
-        self.global(text(&node.name()), true, None);
+        self.global(text(&node.name()), true, Held::Nothing);
         ruby_prism::visit_global_variable_operator_write_node(self, node);
     }
+}
+
+/// What a write gives a field, as the facts see it: an object, of the class `FieldNew` holds (`None`: one the facts
+/// cannot tell), or nothing they follow (`nil`, literal numbers and symbols, `+=`).
+enum Held {
+    Object(Option<String>),
+    Nothing,
+}
+
+impl Held {
+    /// The new array a `*rest` holds.
+    fn array() -> Self {
+        Self::Object(Some("Array".to_owned()))
+    }
+}
+
+/// What writing `value` gives a field.
+fn held(value: &Node<'_>) -> Held {
+    let class = made_class(value);
+    if class.is_none() && holds_no_object(value) { Held::Nothing } else { Held::Object(class) }
 }
 
 /// Whether a default value is `nil`.
