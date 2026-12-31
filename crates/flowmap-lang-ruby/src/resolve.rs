@@ -52,6 +52,9 @@ pub(crate) struct Index<'c> {
     /// The classes `new` makes each field's objects of, across all its writes (Rule 1.16): by owner, whether the
     /// field is the owner's own, and name.
     fields: BTreeMap<(&'c str, bool, &'c str), Made<'c>>,
+    /// The fields some write gives a value of no class the facts can tell (a parameter): they may hold the code's
+    /// objects, whatever `fields` says.
+    unknown: BTreeSet<(&'c str, bool, &'c str)>,
     /// The fields `attr_*` make methods for: by owner, whether they are its own (`class << self`), and name
     /// without the `@`; whether they are read and written.
     attrs: BTreeMap<(&'c str, bool, &'c str), Access>,
@@ -100,10 +103,15 @@ impl<'c> Index<'c> {
         }
         // Classes are looked up once every file's owners are known.
         for w in facts.values().flat_map(|f| &f.fields) {
-            let made = index.constant(Some(&w.owner), &w.class).map_or(Made::Outside, Made::One);
+            let key = (w.owner.as_str(), w.own, w.name.as_str());
+            let Some(class) = &w.class else {
+                index.unknown.insert(key);
+                continue;
+            };
+            let made = index.constant(Some(&w.owner), class).map_or(Made::Outside, Made::One);
             index
                 .fields
-                .entry((w.owner.as_str(), w.own, w.name.as_str()))
+                .entry(key)
                 .and_modify(|held| {
                     if *held != made {
                         *held = Made::Several;
@@ -112,6 +120,11 @@ impl<'c> Index<'c> {
                 .or_insert(made);
         }
         index
+    }
+
+    /// Whether some write gives the field a value of no class the facts can tell.
+    pub(crate) fn field_unknown(&self, owner: &str, own: bool, name: &str) -> bool {
+        self.unknown.contains(&(owner, own, name))
     }
 
     /// The classes of the objects `new` writes to a field, if any write makes one.

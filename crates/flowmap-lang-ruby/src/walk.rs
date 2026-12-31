@@ -194,6 +194,14 @@ impl<'f> Field<'f> {
     }
 }
 
+/// A field's store and the datum it holds, as a write changes them.
+#[derive(Clone, Copy)]
+struct Slot<'s> {
+    field: Field<'s>,
+    store: &'s str,
+    d: D,
+}
+
 /// One use case's walk: what it found so far.
 pub(crate) struct Walk<'a, 't> {
     index: &'a Index<'a>,
@@ -435,7 +443,7 @@ impl<'a, 't> Walk<'a, 't> {
                 datum.name.clone_from(&label);
             }
         }
-        self.store_write(frame, field, &store, d, written, at, on_self);
+        self.store_write(frame, Slot { field: *field, store: &store, d }, written, at, on_self);
         if let Some(class) = &value.class {
             self.store_classes
                 .entry(store)
@@ -448,19 +456,10 @@ impl<'a, 't> Walk<'a, 't> {
         }
     }
 
-    /// The field's store, its datum `d`, changed from `written`: an exchange giving them, and the store `updates
-    /// {x} from {written}` (Rule 3.4).
-    #[expect(clippy::too_many_arguments, reason = "a write is its field, store, datum, data, place and whose object")]
-    fn store_write(
-        &mut self,
-        frame: &Frame<'a>,
-        field: &Field<'_>,
-        store: &str,
-        d: D,
-        written: BTreeSet<D>,
-        at: &Location<'_>,
-        on_self: bool,
-    ) {
+    /// The slot changed from `written`: an exchange giving them, and the store `updates {x} from {written}`
+    /// (Rule 3.4).
+    fn store_write(&mut self, frame: &Frame<'a>, slot: Slot<'_>, written: BTreeSet<D>, at: &Location<'_>, on_self: bool) {
+        let Slot { field, store, d } = slot;
         self.store_exchange(frame, store, written.clone(), BTreeSet::new(), at);
         if let Some(x) = self.parts.exchanges.last_mut() {
             x.written = Some(d);
@@ -488,6 +487,7 @@ impl<'a, 't> Walk<'a, 't> {
         let store = self.field_store(&field)?;
         // What the walk saw written may be the code's objects (a parameter's), which the facts do not know of.
         let outside = !self.store_classes.contains_key(&store)
+            && !self.index.field_unknown(field.owner, field.own, field.name)
             && matches!(self.index.field_class(field.owner, field.own, field.name), Some(Made::Outside));
         let runs = !outside
             && self.field_class(&store, &field).map_or_else(
@@ -524,8 +524,15 @@ impl<'a, 't> Walk<'a, 't> {
         }
         written.extend(self.roots(&decided.data, d));
         let field = Field { owner: &owner, own, name };
-        self.store_write(frame, &field, &store, d, written, &at, true);
-        if reads { each } else { Value::default() }
+        self.store_write(frame, Slot { field, store: &store, d }, written, &at, true);
+        // A taker hands back an element; a mutator given a block, the field (or `nil`).
+        if TAKERS.contains(&method.as_str()) {
+            each
+        } else if reads {
+            Value::of(d)
+        } else {
+            Value::default()
+        }
     }
 
     /// `@h[k] op= v`, `@h[k] ||= v`, `@h[k] &&= v`: the field is read (the part `k` when `k` is a key literal),
@@ -550,7 +557,7 @@ impl<'a, 't> Walk<'a, 't> {
         let mut written: BTreeSet<D> = given.data().filter(|&x| !self.is_constant(x)).collect();
         written.extend(value.data.iter().copied());
         let field = Field { owner: &owner, own, name };
-        self.store_write(frame, &field, &store, whole, written, at, true);
+        self.store_write(frame, Slot { field, store: &store, d: whole }, written, at, true);
         Value::of(old).or(value)
     }
 

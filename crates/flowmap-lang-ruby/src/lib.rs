@@ -812,6 +812,37 @@ part items of order
     }
 
     #[test]
+    fn a_mutator_on_a_field_also_written_from_a_value_of_no_known_class_is_a_gap() {
+        let src = [
+            ("log.rb", "class Log\n  def <<(line)\n    @x = line\n  end\nend\n"),
+            (
+                "app.rb",
+                "class App\n  def initialize(out)\n    @out = out\n  end\n\n  def reset = @out = []\n\n  def run(line)\n    @out << line\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("gap app.rb#App#run : dynamic-dispatch @out.<<"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_reopened_in_the_code_runs_on_a_literal_field() {
+        let src = [
+            ("ext.rb", "class Array\n  def <<(item)\n    @last = item\n  end\nend\n"),
+            ("cart.rb", "class Cart\n  def initialize\n    @items = []\n  end\n\n  def add(item)\n    @items << item\n  end\nend\n"),
+        ];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> ext.rb#Array#<< : "), "{t}");
+        assert!(!t.contains("store:cart.rb#Cart#@items"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_given_a_block_hands_back_the_field() {
+        let src = [("list.rb", "class List\n  def prune(min)\n    kept = @items.delete_if { |i| i.score < min }\n    kept\n  end\nend\n")];
+        let t = trace(&src, "list.rb#List#prune");
+        assert!(t.contains("exchange actor:Host -> list.rb#List#prune : {min} -> {items}"), "{t}");
+    }
+
+    #[test]
     fn an_index_or_write_on_a_field_reads_then_writes_it() {
         let src = [("memo.rb", "class Memo\n  def get(key, made)\n    @cache[key] ||= made\n  end\nend\n")];
         let t = trace(&src, "memo.rb#Memo#get");
