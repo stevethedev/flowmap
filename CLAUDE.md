@@ -110,55 +110,58 @@ npm run changeset                                # a changelog note for a change
   end in a `depth-limit` gap. Its catalog keys a macro by its name with `!` (`println!`).
 - Ruby frontend (design: Languages): Tier 1 only, ruby-prism (Ruby's own parser, C built by its build script), chosen
   over lib-ruby-parser (stops at Ruby 3.1) and tree-sitter-ruby (a concrete tree, behind the language). `cargo deny`
-  bans `ruby-prism` outside `flowmap-lang-ruby`. No `ruby`, Bundler or Rake: Gemfiles are not read yet. A file with
-  any syntax error has no facts (prism recovers, but half a file would look whole). Entries name methods the Ruby way:
-  `file#Admin::User#save` (instance), `file#Admin::User.find` (the owner's own: `def self.x`, `class << self`).
-  Methods made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts.
-  The walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new`
-  makes an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class
-  is that class's. A name some class defines, called on a value of no known class, is a `dynamic-dispatch` gap; a
-  method defined in several files is `unresolved-call`, and so is `yield`. `h.fetch(:k)` bound to a name is part `k`,
-  `h[:k]` and `h.dig(:k)` an optional one; a `nil` default makes a parameter optional. Blocks share their method's
-  frame. Instance and class variables are stores (Rule 3), one per class field, in the file that first opens the class:
-  `store:<file>#Cart#@items` (an instance's), `Cart.@x` (the class's own, in `def self.x`), `Cart.@@x`; data are named
-  without the `@`, `@h.fetch(:k)` reads part `k`, `initialize` writing its own `@x` is initialization (Rule 3.8; a
-  class variable is not), and `new` gets nothing back from `initialize`. A field read is an object of the one class its
-  writes give: every `@repo = Repo.new` or `||=` in the code (facts.rs `FieldNew`, whether the walk ran it or not) and
-  what the walk saw written, so `@repo.save` runs `Repo#save` from any method, entry or not; two classes, or one the
-  code doesn't define (`Redis.new`), are none. `attr_reader`, `attr_writer`, `attr_accessor` and `attr` in a class body
-  (facts.rs `AttrFact`; `class << self` for the class's own) answer `cart.items`, `cart.items = x` and `cart.total += x`
-  (also `||=`, `&&=`) as reads and writes of `@items` by the calling box, no box of their own; a `def` of the same name
-  wins, for the reader and the writer apart (`c.count += x` runs `def count` or reads `@count`, then runs `def count=`
-  or writes it; on an object of no known class it is a `dynamic-dispatch` gap), and `self.x =` in `initialize` is
-  initialization. Ruby's own mutators on a field (walk.rs `MUTATORS`: `@items << x`, `push`, `@h[k] = v`, `merge!`;
-  not `save!` or `update`, a model's) write its store from their arguments without reading it (Rule 5.2), and from
-  what their block decided with; one that hands back what it held (`shift`, `pop`) or takes a block reads it too.
-  `@cache[k] ||= v` (and `op=`, `&&=`) reads the field, or its part `k`, then writes it. A key is written from only
-  when it is data. Chains that hand the field back (`@items << a << b`) all write it. A field of a class that defines
-  the method runs it; one only ever written a class the code doesn't define (`Set.new`, or a literal `[]`, `{}`, `""`,
-  facts too) is Ruby's own, though the code has a method of that name, unless some write gives it a value of no class
-  the facts can tell (a parameter: facts.rs `FieldNew` with no class, `Index::field_unknown`). A mutator given a block
-  hands back the field, a taker an element. An attr reader reaches its field the same way (`items << x`,
-  `self.tags.push(t)`, `cart.items << x` and `@cart.items << x` for an object of known class, `Registry.names << n`,
-  `self.cache[k] ||= v`; walk.rs `changed_field`), unless a `def` of that name answers; the object it is called on is
-  read, the field is not. A local holding `self` (`me = self`) is on `self`, so in `initialize` it sets the object
-  up (`holds_self`). A mutator on a local or a parameter of no known class, where the code defines no method of that
-  name, changes it in place (walk.rs `changes`, `mutate`, as the Rust walk does): a part changes its whole, a local
-  holding a field's datum writes its store (in `initialize`, when every read of it there was of the new object's own
-  field, as initialization: `Frame::held`; one a helper hands back is a later write), what the box made gains deps
-  (`creates {x} from {y}`), and anything else is `updates {x} from {y}`, got back by every caller that passed it in
-  (Rule 5.4) but by none above where it was made (Rule 5.6); `h[k] = v` and `h[k] ||= v` change `h` (a
-  `dynamic-dispatch` gap when the code defines `[]=`); on an object whose class the code gives `[]=` (one of the code's,
-  or a reopened `Hash`), `h[k] op= v` runs its `[]` (Ruby's own gives an element), then its `[]=` (`index_compound`),
-  for a local or a field (`field_runs`). A value of Ruby's own class (a literal, a copy of one, `X.new` for a class the
-  code doesn't define: `ruby_own`, with the class) runs a method the code adds to that class (`class Array; def
-  keep_in`), as a field does; otherwise Ruby's own mutator changes it even when the code defines one of that name
-  elsewhere, and a value that may be of two such classes, one of which the code adds the method to, is a
-  `dynamic-dispatch` gap. Every array literal, `[]` too, is a datum (written to a store, an empty `[]` or `{}` writes no
-  data until something, here or in a callee, changes it: `made_empty`); a literal changed in place is no longer a
-  constant; `dup` and `clone` make a shallow copy, so changing it changes no original but its parts are the original's.
-  Not yet: a store written from a local before the local is changed does not learn the change (`l = []; @items = l; l <<
-  x`), globals, superclasses and mixins, blocks given to the code's methods.
+  bans `ruby-prism` outside `flowmap-lang-ruby`. No `ruby`, Bundler or Rake: Gemfiles are not read yet. A file with any
+  syntax error has no facts (prism recovers, but half a file would look whole). Entries name methods the Ruby way:
+  `file#Admin::User#save` (instance), `file#Admin::User.find` (the owner's own: `def self.x`, `class << self`). Methods
+  made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts. The walk: a call with no receiver
+  (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes an object of the class
+  (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that class's. A name some
+  class defines, called on a value of no known class, is a `dynamic-dispatch` gap; a method defined in several files is
+  `unresolved-call`, and so is `yield`. `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional
+  one; a `nil` default makes a parameter optional. Blocks share their method's frame. Instance and class variables are
+  stores (Rule 3), one per class field, in the file that first opens the class: `store:<file>#Cart#@items` (an
+  instance's), `Cart.@x` (the class's own, in `def self.x`), `Cart.@@x`; data are named without the `@`, `@h.fetch(:k)`
+  reads part `k`, `initialize` writing its own `@x` is initialization (Rule 3.8; a class variable is not), and `new`
+  gets nothing back from `initialize`. A field read is an object of the one class its writes give: every `@repo =
+  Repo.new` or `||=` in the code (facts.rs `FieldNew`, whether the walk ran it or not) and what the walk saw written, so
+  `@repo.save` runs `Repo#save` from any method, entry or not; two classes, or one the code doesn't define
+  (`Redis.new`), are none. `attr_reader`, `attr_writer`, `attr_accessor` and `attr` in a class body (facts.rs
+  `AttrFact`; `class << self` for the class's own) answer `cart.items`, `cart.items = x` and `cart.total += x` (also
+  `||=`, `&&=`) as reads and writes of `@items` by the calling box, no box of their own; a `def` of the same name wins,
+  for the reader and the writer apart (`c.count += x` runs `def count` or reads `@count`, then runs `def count=` or
+  writes it; on an object of no known class it is a `dynamic-dispatch` gap), and `self.x =` in `initialize` is
+  initialization. Ruby's own mutators on a field (walk.rs `MUTATORS`: `@items << x`, `push`, `@h[k] = v`, `merge!`; not
+  `save!` or `update`, a model's) write its store from their arguments without reading it (Rule 5.2), and from what
+  their block decided with; one that hands back what it held (`shift`, `pop`) or takes a block reads it too. `@cache[k]
+  ||= v` (and `op=`, `&&=`) reads the field, or its part `k`, then writes it. A key is written from only when it is
+  data. Chains that hand the field back (`@items << a << b`) all write it. A field of a class that defines the method
+  runs it; one only ever written a class the code doesn't define (`Set.new`, or a literal `[]`, `{}`, `""`, facts too)
+  is Ruby's own, though the code has a method of that name, unless some write gives it a value of no class the facts can
+  tell (a parameter: facts.rs `FieldNew` with no class, `Index::field_unknown`). A mutator given a block hands back the
+  field, a taker an element. An attr reader reaches its field the same way (`items << x`, `self.tags.push(t)`,
+  `cart.items << x` and `@cart.items << x` for an object of known class, `Registry.names << n`, `self.cache[k] ||= v`;
+  walk.rs `changed_field`), unless a `def` of that name answers; the object it is called on is read, the field is not. A
+  local holding `self` (`me = self`) is on `self`, so in `initialize` it sets the object up (`holds_self`). A mutator on
+  a local or a parameter of no known class, where the code defines no method of that name, changes it in place (walk.rs
+  `changes`, `mutate`, as the Rust walk does): a part changes its whole, a local holding a field's datum writes its
+  store (in `initialize`, when every read of it there was of the new object's own field, as initialization:
+  `Frame::held`; one a helper hands back is a later write), what the box made gains deps (`creates {x} from {y}`), and
+  anything else is `updates {x} from {y}`, got back by every caller that passed it in (Rule 5.4) but by none above where
+  it was made (Rule 5.6); `h[k] = v` and `h[k] ||= v` change `h` (a `dynamic-dispatch` gap when the code defines `[]=`);
+  on an object whose class the code gives `[]=` (one of the code's, or a reopened `Hash`), `h[k] op= v` runs its `[]`
+  (Ruby's own gives an element), then its `[]=` (`index_compound`), for a local or a field (`field_runs`). A value of
+  Ruby's own class (a literal, a copy of one, `X.new` for a class the code doesn't define: `ruby_own`, with the class)
+  runs a method the code adds to that class (`class Array; def keep_in`), as a field does; otherwise Ruby's own mutator
+  changes it even when the code defines one of that name elsewhere, and a value that may be of two such classes, one of
+  which the code adds the method to, is a `dynamic-dispatch` gap. Every array literal, `[]` too, is a datum (written to
+  a store, an empty `[]` or `{}` writes no data until something, here or in a callee, changes it: `made_empty`); a
+  literal changed in place is no longer a constant; `dup` and `clone` make a shallow copy, so changing it changes no
+  original but its parts are the original's. What is written into a store stays the store's (walk.rs `stored`): changed
+  in place later, through a local, a parameter, a callee or another field holding the same object (`l = []; @items = l;
+  l << x`, `@shown = @items; @items << x`), it writes that store too, and each store written from that one
+  (`stored_change`); in the `initialize` whose write set the new object up that is initialization, and a field given a
+  new object no longer changes with the old. Not yet: globals, superclasses and mixins, blocks given to the code's
+  methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

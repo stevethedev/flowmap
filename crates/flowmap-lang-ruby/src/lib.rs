@@ -1179,6 +1179,85 @@ part item of items
     }
 
     #[test]
+    fn a_local_changed_after_it_is_stored_in_a_field_writes_the_field() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item, key, v)\n    list = []\n    @items = list\n    list << item\n    h = {}\n    @cache = h\n    h[key] = v\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {item} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {item}"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@cache : updates {cache} from {key, v}"), "{t}");
+        assert!(!t.contains("reads"), "{t}");
+    }
+
+    #[test]
+    fn a_local_a_callee_changes_after_it_is_stored_writes_the_field_from_the_callee() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item)\n    list = []\n    @items = list\n    Cart.fill(list, item)\n    nil\n  end\n\n  \
+             def self.fill(l, x)\n    l << x\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart.fill -> store:cart.rb#Cart#@items : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_parameter_changed_after_it_is_stored_writes_the_field() {
+        let src = [("cart.rb", "class Cart\n  def keep(list, item)\n    @items = list\n    list.push(item)\n    nil\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#keep");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {item, list}"), "{t}");
+    }
+
+    #[test]
+    fn a_local_changed_in_initialize_after_it_sets_up_the_new_object_is_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def initialize(item)\n    tags = []\n    @tags = tags\n    tags << item\n  end\n\n  \
+             def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(!t.contains("@tags"), "{t}");
+    }
+
+    #[test]
+    fn a_field_written_from_another_field_changes_with_it() {
+        let src = [("cart.rb", "class Cart\n  def add(item)\n    @shown = @items\n    @items << item\n    nil\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {item}"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@shown : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_change_reaches_every_field_down_a_chain_of_shared_objects_and_ends_on_a_cycle() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item)\n    @a = @items\n    @b = @a\n    @a = @b\n    @items << item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@a : {item} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@b : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_field_given_a_new_object_does_not_change_the_fields_sharing_its_old_one() {
+        let src = [("cart.rb", "class Cart\n  def add(item)\n    @shown = @items\n    @items = [item]\n    nil\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(!t.contains("@shown : {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_local_changed_after_it_is_replaced_does_not_write_the_field() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item)\n    list = []\n    @items = list\n    list = []\n    list << item\n    list\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(!t.contains("@items : {item}"), "{t}");
+        assert!(!t.contains("updates {items} from {item}"), "{t}");
+    }
+
+    #[test]
     fn a_mutator_the_code_also_defines_on_a_parameter_of_no_known_class_is_a_gap() {
         let src = [
             ("stack.rb", "class Stack\n  def push(x)\n    x\n  end\nend\n"),

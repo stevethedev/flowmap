@@ -237,6 +237,15 @@ struct Slot<'s> {
     d: D,
 }
 
+/// A store a datum was written into: the store, its datum, and the `initialize` box whose write of it set a new
+/// object up (Rule 3.8), if it did.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Stored {
+    store: String,
+    d: D,
+    init_in: Option<String>,
+}
+
 /// One use case's walk: what it found so far.
 pub(crate) struct Walk<'a, 't> {
     index: &'a Index<'a>,
@@ -259,6 +268,9 @@ pub(crate) struct Walk<'a, 't> {
     /// Values of Ruby's own classes, with the class: literals, copies of them, and `X.new` for a class the code
     /// does not define.
     ruby_own: BTreeMap<D, String>,
+    /// Data written into a store, with each store they were written into: changed in place later, through any
+    /// name, they change the store too (Rule 5.2).
+    stored: BTreeMap<D, BTreeSet<Stored>>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -277,6 +289,7 @@ impl<'a, 't> Walk<'a, 't> {
             inits: BTreeSet::new(),
             empties: BTreeSet::new(),
             ruby_own: BTreeMap::new(),
+            stored: BTreeMap::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -506,9 +519,9 @@ impl<'a, 't> Walk<'a, 't> {
     fn field_write(&mut self, frame: &Frame<'a>, field: &Field<'_>, value: &Value, at: &Location<'_>, on_self: bool) {
         let Some(store) = self.field_store(field) else { return };
         let d = self.store_datum(frame, &store, field.name, at);
-        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d && !self.made_empty(w)).collect();
+        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
         let label = self.parts.data.get(d).and_then(|x| x.name.clone());
-        for &w in &written {
+        for &w in written.iter().filter(|&&w| !self.empties.contains(&w)) {
             if let Some(datum) = self.parts.data.get_mut(w)
                 && datum.name.is_none()
                 && datum.literal.is_none()
@@ -539,7 +552,12 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// The store's datum `d` changed from `written`; `init` when that sets a new object up (Rule 3.8).
+    /// What is written stays the store's, so a later change to it changes the store (`stored`), empty or not.
     fn store_change(&mut self, frame: &Frame<'a>, store: &str, d: D, written: BTreeSet<D>, at: &Location<'_>, init: bool) {
+        let init_in = init.then(|| frame.id.clone());
+        for &w in written.iter().filter(|&&w| w != d) {
+            self.stored.entry(w).or_default().insert(Stored { store: store.to_owned(), d, init_in: init_in.clone() });
+        }
         let written: BTreeSet<D> = written.into_iter().filter(|&w| !self.made_empty(w)).collect();
         self.store_exchange(frame, store, written.clone(), BTreeSet::new(), at);
         if let Some(x) = self.parts.exchanges.last_mut() {
@@ -657,6 +675,7 @@ impl<'a, 't> Walk<'a, 't> {
             written.extend(v.data.iter().copied().filter(|&x| i >= keys || !self.is_constant(x)));
         }
         written.extend(self.roots(&decided.data, &BTreeSet::from([d])));
+        self.stored_change(frame, &[d], &written, &at);
         self.store_write(frame, Slot { field, store: &store, d }, written, &at, changed.on_self);
         // A taker hands back an element; a mutator given a block, the field (or `nil`).
         if TAKERS.contains(&method.as_str()) {
@@ -691,6 +710,7 @@ impl<'a, 't> Walk<'a, 't> {
         self.store_read(frame, &store, old, at);
         let mut written: BTreeSet<D> = given.data().filter(|&x| !self.is_constant(x)).collect();
         written.extend(value.data.iter().copied());
+        self.stored_change(frame, &[whole], &written, at);
         self.store_write(frame, Slot { field, store: &store, d: whole }, written, at, changed.on_self);
         Value::of(old).or(value)
     }
@@ -727,12 +747,15 @@ impl<'a, 't> Walk<'a, 't> {
                 part.constant = None;
             }
             let mut d = start;
+            let mut chain = vec![start];
             while let Some(x) = self.parts.data.get(d)
                 && x.store.is_none()
                 && let Some((whole, _)) = x.part_of
             {
                 d = whole;
+                chain.push(d);
             }
+            self.stored_change(frame, &chain, from, at);
             // Whoever changes it, a literal changed in place holds something and is no longer its source text.
             self.empties.remove(&d);
             let Some(datum) = self.parts.data.get_mut(d) else { continue };
@@ -750,6 +773,32 @@ impl<'a, 't> Walk<'a, 't> {
                 let from = self.resolve_in(frame, from);
                 frame.updated.entry(d).or_default().extend(from);
             }
+        }
+    }
+
+    /// `chain` (a datum, then the wholes it is part of) changed in place from `from`: each store any of them was
+    /// written into changes too, and each store that store's datum was written into, and so on. In the
+    /// `initialize` whose write set the new object up, that is initialization.
+    fn stored_change(&mut self, frame: &Frame<'a>, chain: &[D], from: &BTreeSet<D>, at: &Location<'_>) {
+        let mut into: BTreeSet<Stored> = BTreeSet::new();
+        let mut todo: Vec<D> = chain.to_vec();
+        let mut seen: BTreeSet<D> = BTreeSet::new();
+        while let Some(c) = todo.pop() {
+            if !seen.insert(c) {
+                continue;
+            }
+            for s in self.stored.get(&c).into_iter().flatten() {
+                todo.push(s.d);
+                into.insert(s.clone());
+            }
+        }
+        for Stored { store, d, init_in } in into {
+            if chain.contains(&d) {
+                continue;
+            }
+            let written = from.iter().copied().filter(|&x| x != d && !chain.contains(&x)).collect();
+            let init = frame.init && init_in.as_deref() == Some(frame.id.as_str());
+            self.store_change(frame, &store, d, written, at, init);
         }
     }
 
