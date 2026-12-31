@@ -269,6 +269,12 @@ impl<'c> Index<'c> {
             .unwrap_or(Found::None)
     }
 
+    /// The files that define `owner`'s method `name` themselves, not through its ancestors, with each file's last
+    /// definition: its own when `singleton`.
+    pub(crate) fn defined_in(&self, owner: &str, singleton: bool, name: &str) -> Vec<(&'c str, &'c MethodFact)> {
+        self.methods.get(&(Some(owner), singleton, name)).into_iter().flatten().map(|(file, fact)| (*file, *fact)).collect()
+    }
+
     /// The method `super` reaches from the method `name` of `defined_on` (and whether it is its owner's own),
     /// running on `owner` (its own when `singleton`): the next in `owner`'s chain after it.
     pub(crate) fn above(&self, owner: &str, singleton: bool, defined_on: (&str, bool), name: &str) -> Found<'c> {

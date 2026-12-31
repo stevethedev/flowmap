@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flowmap-lang-ruby.workspace = true
 flowmap-lang-rust.workspace = true
 flowmap-lang-ts.workspace = true
 flowmap-model.workspace = true

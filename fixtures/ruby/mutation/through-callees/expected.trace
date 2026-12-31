@@ -1,0 +1,8 @@
+actor Host : entry render.rb#Render.on_render
+exchange actor:Host -> render.rb#Render.on_render : {items} -> {canvas}
+exchange render.rb#Render.on_render -> render.rb#Render.paint : {canvas, items} -> {canvas}
+exchange render.rb#Render.paint -> render.rb#Render.add_line : {canvas, item} -> {canvas}
+annotate render.rb#Render.add_line : updates {canvas} from {item}
+annotate render.rb#Render.on_render : creates {canvas}
+annotate render.rb#Render.paint : updates {canvas} from {items}
+part item of items

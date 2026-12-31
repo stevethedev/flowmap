@@ -1,0 +1,9 @@
+actor Host : entry app.rb#App.on_save
+exchange actor:Host -> app.rb#App.on_save : {draft} -> {receipt}
+exchange app.rb#App.on_save -> store.rb#Store.save : {draft, tag} -> {receipt}
+exchange store.rb#Store.save -> store.rb#Store.persist : {draft, tag} -> {receipt}
+annotate app.rb#App.on_save : creates {tag}
+annotate store.rb#Store.persist : creates {receipt} from {draft, tag}
+name draft : app.rb#App.on_save=draft store.rb#Store.persist=record store.rb#Store.save=doc
+name receipt : app.rb#App.on_save=confirmation store.rb#Store.save=receipt
+name tag : app.rb#App.on_save=tag store.rb#Store.persist=tag store.rb#Store.save=opts.tag

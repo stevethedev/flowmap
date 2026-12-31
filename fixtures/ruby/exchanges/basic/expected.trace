@@ -1,0 +1,4 @@
+actor Host : entry app.rb#App.on_submit
+exchange actor:Host -> app.rb#App.on_submit : {email, name, phone?} -> {card}
+exchange app.rb#App.on_submit -> cards.rb#Cards.make_card : {email, name, phone?} -> {card}
+annotate cards.rb#Cards.make_card : creates {card} from {email, name, phone?}

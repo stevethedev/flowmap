@@ -1,0 +1,8 @@
+actor Host : entry editor.rb#Editor#label
+exchange actor:Host -> editor.rb#Editor#label : ∅ -> {label}
+exchange editor.rb#Editor#label -> pack.rb#pack : {files, name} -> {label}
+exchange editor.rb#Editor#label -> store:editor.rb#Editor#@files : ∅ -> {files}
+exchange editor.rb#Editor#label -> store:editor.rb#Editor#@state : ∅ -> {name}
+annotate editor.rb#Editor#label : reads {files, name}
+annotate pack.rb#pack : creates {label} from {files, name}
+part name of state

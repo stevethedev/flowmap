@@ -1010,6 +1010,7 @@ dependencies = [
 name = "flowmap-core"
 version = "0.4.0"
 dependencies = [
+ "flowmap-lang-ruby",
  "flowmap-lang-rust",
  "flowmap-lang-toy",
  "flowmap-lang-ts",

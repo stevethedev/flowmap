@@ -813,3 +813,39 @@ fn a_schedule_on_a_queue_named_with_queue_twice_analyzes() {
     analyze_model(&dir, &found[0].entry, &Options::new(Tier::One, Level::Function)).unwrap();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+// Ruby's: each Rails route to an action the code defines is the Client's, each job's `perform` the Queue's, and
+// the spec's job is not offered. Every one analyzes and checks healthy.
+#[test]
+fn rails_routes_and_jobs_are_found_and_each_analyzes() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/rails");
+    let found = suggest(&src).unwrap();
+    let rows: Vec<String> =
+        found.iter().map(|s| format!("{} | {} | {} | {} | {}", s.id, s.title, s.entry.entry, s.entry.actor, s.at)).collect();
+    assert_eq!(
+        rows,
+        [
+            "post-orders | POST /orders | app/controllers/orders_controller.rb#OrdersController#create | Client | config/routes.rb:2",
+            "get-orders-id | GET /orders/:id | app/controllers/orders_controller.rb#OrdersController#show | Client | config/routes.rb:2",
+            "receipt-job | ReceiptJob | app/jobs/receipt_job.rb#ReceiptJob#perform | Queue | app/jobs/receipt_job.rb:2",
+        ],
+        "{rows:#?}"
+    );
+    let opts = Options::new(Tier::One, Level::Function);
+    let create = analyze_model(&src, &found[0].entry, &opts).unwrap().trace_at(Level::Function).to_string();
+    // An action is called with nothing: what it reads of `params` and hands `render` is no catalog's yet, so the
+    // Client gives nothing and gets back what `render` makes. The code's own objects and stores are followed.
+    assert!(
+        create.contains("exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#create : ∅ -> {render()}"),
+        "{create}"
+    );
+    assert!(create.contains("annotate app/controllers/orders_controller.rb#OrdersController#create : creates {item}\n"), "{create}");
+    assert!(create.contains("exchange app/models/order.rb#Order#save -> store:app/models/order.rb#Order#@saved"), "{create}");
+    for s in &found[1..] {
+        analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
+    }
+    let cases: Vec<(String, flowmap_core::Entry)> = found.iter().map(|s| (s.id.clone(), s.entry.clone())).collect();
+    for h in flowmap_core::check::check(&src, &cases, &flowmap_core::builtin_catalog()).unwrap() {
+        assert_eq!(h.problem, None, "{}", h.id);
+    }
+}
