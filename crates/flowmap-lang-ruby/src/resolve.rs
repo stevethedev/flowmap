@@ -77,6 +77,10 @@ pub(crate) struct Index<'c> {
     instance_names: BTreeSet<String>,
     /// Each class's superclass and the modules each class or module mixes in, where the code defines them.
     links: BTreeMap<&'c str, Links<'c>>,
+    /// The same, where the code does not define them (`ActiveRecord::Base`, `Sidekiq::Job`), as written.
+    outside: BTreeMap<&'c str, Links<'c>>,
+    /// The constants the code gives a value, by their full names (`App::LIMIT = 5`).
+    values: BTreeSet<&'c str>,
     /// Each of the code's global variables, with its home: the first file (in path order) that writes it, else the
     /// first that reads it. Its store is there. An alias's reads and writes are its global's.
     globals: BTreeMap<&'c str, &'c str>,
@@ -115,6 +119,7 @@ impl<'c> Index<'c> {
             for owner in &f.owners {
                 index.owners.entry(owner.as_str()).or_insert(file.as_str());
             }
+            index.values.extend(f.values.iter().map(String::as_str));
             for m in &f.methods {
                 let key = (m.owner.as_deref(), m.singleton, m.name.as_str());
                 index.methods.entry(key).or_default().insert(file.as_str(), m);
@@ -147,9 +152,11 @@ impl<'c> Index<'c> {
         }
         // Classes are looked up once every file's owners are known.
         for l in facts.values().flat_map(|f| &f.links) {
-            let Some(target) = index.constant(l.nesting.as_deref(), &l.written) else { continue };
-            let Some((owner, _)) = index.owners.get_key_value(l.owner.as_str()) else { continue };
-            let links = index.links.entry(owner).or_default();
+            let Some((&owner, _)) = index.owners.get_key_value(l.owner.as_str()) else { continue };
+            let (target, links) = match index.constant(l.nesting.as_deref(), &l.written) {
+                Some(target) => (target, index.links.entry(owner).or_default()),
+                None => (l.written.strip_prefix("::").unwrap_or(&l.written), index.outside.entry(owner).or_default()),
+            };
             match l.kind {
                 // A class has one superclass; Ruby refuses a second, so the first written is it.
                 Link::Superclass => {
@@ -214,6 +221,30 @@ impl<'c> Index<'c> {
         }
         chain.extend(above);
         chain
+    }
+
+    /// The outside classes and modules `owner`'s methods (its own when `own`) may come from, nearest first, as
+    /// written: for each of its ancestors, what it extends (for its own) or prepends and includes, the last first,
+    /// then its outside superclass. `class Order < ApplicationRecord` with `ApplicationRecord < ActiveRecord::Base`
+    /// is `ActiveRecord::Base`'s.
+    pub(crate) fn outside_ancestors(&self, owner: &str, own: bool) -> Vec<&'c str> {
+        let mut out: Vec<&'c str> = Vec::new();
+        for (o, s) in self.ancestors(owner, own) {
+            let Some(links) = self.outside.get(o) else { continue };
+            // A module an outside one includes may give the class its own methods too, by a hook Ruby runs then
+            // (`include Sidekiq::Job` gives `perform_async`).
+            let mixed: Vec<&'c str> = if s {
+                links.extends.iter().rev().chain(links.includes.iter().rev()).copied().collect()
+            } else {
+                links.prepends.iter().rev().chain(links.includes.iter().rev()).copied().collect()
+            };
+            for x in mixed.into_iter().chain(links.superclass) {
+                if !out.contains(&x) {
+                    out.push(x);
+                }
+            }
+        }
+        out
     }
 
     /// A module mixed in: the modules it prepends, itself, the modules it includes. One already `seen` is not met
@@ -330,20 +361,13 @@ impl<'c> Index<'c> {
     /// The class or module a constant written inside `nesting` names: the innermost that some file opens,
     /// as Ruby looks a constant up through the lexical scope (`Store` inside `App` is `App::Store`, else `Store`).
     pub(crate) fn constant(&self, nesting: Option<&str>, written: &str) -> Option<&'c str> {
-        if let Some(top) = written.strip_prefix("::") {
-            return self.owners.get_key_value(top).map(|(name, _)| *name);
-        }
-        let mut scope = nesting.unwrap_or_default();
-        loop {
-            let full = if scope.is_empty() { written.to_owned() } else { format!("{scope}::{written}") };
-            if let Some((found, _)) = self.owners.get_key_value(full.as_str()) {
-                return Some(found);
-            }
-            if scope.is_empty() {
-                return None;
-            }
-            scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
-        }
+        lexical(nesting, written).into_iter().find_map(|full| self.owners.get_key_value(full.as_str()).map(|(name, _)| *name))
+    }
+
+    /// Whether the constant written inside `nesting` is one the code gives a value (`LIMIT = 5`), looked up as Ruby
+    /// looks a constant up: it is then no class.
+    pub(crate) fn is_value(&self, nesting: Option<&str>, written: &str) -> bool {
+        lexical(nesting, written).iter().any(|full| self.values.contains(full.as_str()))
     }
 
     /// The field the `attr_*` method `name` of `owner` reads or, named `x=`, writes: its own when `singleton`.
@@ -367,6 +391,23 @@ impl<'c> Index<'c> {
     /// Whether some class of the code has an instance method called `name`.
     pub(crate) fn has_instance_method(&self, name: &str) -> bool {
         self.instance_names.contains(name)
+    }
+}
+
+/// The full names a constant written inside `nesting` may have, innermost first, as Ruby looks it up through the
+/// lexical scope (`Store` inside `App` is `App::Store`, else `Store`); `::X` is written from the top.
+fn lexical(nesting: Option<&str>, written: &str) -> Vec<String> {
+    if let Some(top) = written.strip_prefix("::") {
+        return vec![top.to_owned()];
+    }
+    let mut names = Vec::new();
+    let mut scope = nesting.unwrap_or_default();
+    loop {
+        names.push(if scope.is_empty() { written.to_owned() } else { format!("{scope}::{written}") });
+        if scope.is_empty() {
+            return names;
+        }
+        scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
     }
 }
 

@@ -4,7 +4,8 @@
 //!
 //! It reads the code ([`facts`]), finds what each call reaches ([`resolve`]) and walks a use case from its
 //! entry method ([`walk`], Rules 1, 2 and 4): the actor gives the entry its named parameters and gets back
-//! what it returns.
+//! what it returns, and what it delivers. Its built-in catalog (`catalog.toml`) names Rails', Active Record's,
+//! Active Job's, Sidekiq's, HTTP clients' and Ruby's own outside calls.
 //!
 //! An entry names a method by file and its Ruby name: `app/models/user.rb#Admin::User#save` for an instance
 //! method, `…#Admin::User.find` for a class method, `lib/tasks.rb#helper` at the top level.
@@ -93,7 +94,7 @@ fn unread_site(site: &str) -> String {
 
 /// The model of `entry` in `files`: the actor hands the entry method its named parameters, and the walk follows
 /// its body from there; the actor gets back what the entry returns.
-fn model(code: &Code, files: &Files, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
+fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &Names) -> Result<Model, AnalyzeError> {
     if let Some(site) = &entry.site {
         return Err(AnalyzeError::SiteNotFound(unread_site(site)));
     }
@@ -102,7 +103,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, names: &Names) -> Result<Mod
     let index = Index::new(&code.facts);
     let sources =
         Sources::new(files.as_slice().iter().filter(|(rel, _)| code.facts.contains_key(rel)).map(|(r, t)| (r.as_str(), t.as_str())));
-    let mut walk = Walk::new(&index, &sources);
+    let mut walk = Walk::new(&index, &sources, catalog);
     walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
     let mut params = BTreeMap::new();
     let mut given = BTreeSet::new();
@@ -119,11 +120,13 @@ fn model(code: &Code, files: &Files, entry: &Entry, names: &Names) -> Result<Mod
         params.insert(p.name.clone(), d);
         given.insert(d);
     }
-    let (mut got, updated) = walk.enter(Callee::defined(file, m), params);
+    let (mut got, changes) = walk.enter(Callee::defined(file, m), params);
     let mut parts = walk.parts;
     parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
-    // What the entry changed of what it was given is got back by the actor (Rule 5.4).
-    for (d, from) in updated {
+    // What the entry delivered is got back by the actor (Rule 6.3), and so is what it changed of what it was given
+    // (Rule 5.4).
+    got.extend(changes.delivered);
+    for (d, from) in changes.updated {
         if given.contains(&d) {
             got.insert(d);
         }
@@ -190,7 +193,7 @@ impl Language for Ruby {
     }
 
     fn builtin_catalog(&self) -> &'static str {
-        ""
+        include_str!("catalog.toml")
     }
 
     fn analyze(
@@ -204,14 +207,14 @@ impl Language for Ruby {
     }
 
     fn analyze_files(&self, _root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<Model, AnalyzeError> {
-        model(&Code::read(files), files, entry, &settings.names)
+        model(&Code::read(files), files, entry, &settings.catalog, &settings.names)
     }
 
     fn analyze_each(
         &self,
         src: &Path,
         cases: &[(Entry, Names)],
-        _catalog: &Catalog,
+        catalog: &Catalog,
         stop: &AtomicBool,
         done: &Done<'_>,
     ) -> Result<(), AnalyzeError> {
@@ -221,7 +224,7 @@ impl Language for Ruby {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            done(i, model(&code, &files, entry, names));
+            done(i, model(&code, &files, entry, catalog, names));
         }
         Ok(())
     }
@@ -1994,6 +1997,242 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let src = [("cart.rb", "class Cart\n  def add(a, b)\n    @items << a << b\n  end\nend\n")];
         let t = trace(&src, "cart.rb#Cart#add");
         assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {a, b}"), "{t}");
+    }
+
+    /// The model of `e` in `list`, run by `actor`, with the built-in catalog and `more`, a project's.
+    fn cataloged(list: &[(&str, &str)], e: &str, actor: &str, more: &str) -> Model {
+        let catalog = Catalog::parse(Ruby.builtin_catalog()).unwrap().with(Catalog::parse(more).unwrap());
+        let s = Settings { catalog, ..settings() };
+        let mut by = entry(e);
+        by.actor = actor.into();
+        Ruby.analyze_files(Path::new("."), &files(list), &by, &s).unwrap()
+    }
+
+    fn has(trace: &str, lines: &[&str]) {
+        for line in lines {
+            assert!(trace.lines().any(|l| l == *line), "missing `{line}` in\n{trace}");
+        }
+    }
+
+    const RECORDS: [(&str, &str); 2] = [
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        ("app/models/order.rb", "class Order < ApplicationRecord\n  def pay\n    update(paid: true)\n  end\nend\n"),
+    ];
+
+    // Rule 6.7: a model's query and its saves are asked of the Database, keyed by the outside class its class comes
+    // from (`ActiveRecord` / `Base.find`), through the code's own superclass, on the class, an object and `self`.
+    #[test]
+    fn a_model_s_queries_and_saves_ask_the_database() {
+        let checkout = "class Checkout\n  def self.run(id, note)\n    order = Order.find(id)\n    order.update(note: note)\n    order.pay\n    Order.new(note: note).pay\n    order\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/services/checkout.rb", checkout)];
+        let m = cataloged(&src, "app/services/checkout.rb#Checkout.run", "Host", "");
+        let t = m.trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                "actor Database : answers Base.find",
+                "actor Database : answers Base.update",
+                "exchange app/services/checkout.rb#Checkout.run -> actor:Database : {id} -> {order}",
+                "exchange app/services/checkout.rb#Checkout.run -> actor:Database : {note, order} -> {update()}",
+                // One call reached by two call paths is one line (Rule 1.19).
+                "exchange app/models/order.rb#Order#pay -> actor:Database : {Order.new(), order, paid} -> {update()}",
+                "exchange app/services/checkout.rb#Checkout.run -> app/models/order.rb#Order#pay : {order} -> {update()}",
+            ],
+        );
+        let hits: Vec<(&str, &str, &str)> =
+            m.catalog_hits().iter().map(|h| (h.kind.as_str(), h.module.as_str(), h.function.as_str())).collect();
+        assert!(hits.contains(&("exchange", "ActiveRecord", "Base.find")), "{hits:?}");
+        // A column's reader is the model's own: not something for a person to teach.
+        assert!(m.unknown_calls().is_empty(), "{:?}", m.unknown_calls());
+    }
+
+    // Rule 6.3: what an action hands `render` is delivered to the Client, through every caller, and `params` is
+    // what the Client gives.
+    #[test]
+    fn an_action_renders_to_the_client_what_it_makes_of_its_params() {
+        let base = (
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n  private\n\n  def show_json(x)\n    render json: x\n  end\nend\n",
+        );
+        let orders = "class OrdersController < ApplicationController\n  def show\n    order = Order.find(params[:id])\n    show_json(order)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], base, ("app/controllers/orders_controller.rb", orders)];
+        let t = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#show", "Client", "")
+            .trace_at(Level::Function)
+            .to_string();
+        has(
+            &t,
+            &[
+                "actor Client : answers Base.params",
+                "exchange app/controllers/orders_controller.rb#OrdersController#show -> actor:Client : ∅ -> {params()}",
+                "exchange app/controllers/orders_controller.rb#OrdersController#show -> actor:Database : {params()} -> {order}",
+                "annotate app/controllers/application_controller.rb#ApplicationController#show_json : delivers {order}",
+                "exchange app/controllers/orders_controller.rb#OrdersController#show -> app/controllers/application_controller.rb#ApplicationController#show_json : {order} -> {order}",
+                "exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#show : ∅ -> {order}",
+            ],
+        );
+    }
+
+    // Rule 6.8: a job enqueued is handed to the Queue, by ActiveJob or Sidekiq.
+    #[test]
+    fn an_enqueued_job_goes_to_the_queue() {
+        let jobs = [
+            ("app/jobs/application_job.rb", "class ApplicationJob < ActiveJob::Base\nend\n"),
+            ("app/jobs/receipt_job.rb", "class ReceiptJob < ApplicationJob\n  def perform(id); end\nend\n"),
+            ("app/workers/mail_worker.rb", "class MailWorker\n  include Sidekiq::Job\n\n  def perform(id); end\nend\n"),
+            (
+                "app/services/pay.rb",
+                "class Pay\n  def self.run(id)\n    ReceiptJob.perform_later(id)\n    MailWorker.perform_async(id)\n  end\nend\n",
+            ),
+        ];
+        let t = cataloged(&jobs, "app/services/pay.rb#Pay.run", "Host", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                "actor Queue : receives Base.perform_later",
+                "actor Queue : receives Job.perform_async",
+                "annotate app/services/pay.rb#Pay.run : delivers {id}",
+                "exchange app/services/pay.rb#Pay.run -> actor:Queue : {id} -> ∅",
+            ],
+        );
+    }
+
+    // Rule 6.7: an outside constant keys its calls by its path (`Net` / `HTTP.get`), and an object `new` makes of it
+    // by its class's (`Faraday.new(…).post` is `Faraday` / `post`).
+    #[test]
+    fn calls_on_an_outside_constant_and_its_objects_reach_the_catalog() {
+        let src = [(
+            "lib/fetch.rb",
+            "class Fetch\n  def self.run(uri, body)\n    page = Net::HTTP.get(uri)\n    conn = Faraday.new(url: uri)\n    conn.post(\"/x\", body)\n    puts(page)\n  end\nend\n",
+        )];
+        let t = cataloged(&src, "lib/fetch.rb#Fetch.run", "Host", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                "actor Server : answers HTTP.get",
+                "actor Server : answers post",
+                "actor Terminal : receives puts",
+                "exchange lib/fetch.rb#Fetch.run -> actor:Server : {uri} -> {page}",
+                "exchange lib/fetch.rb#Fetch.run -> actor:Server : {\"/x\", body, conn} -> {post()}",
+                "exchange lib/fetch.rb#Fetch.run -> actor:Terminal : {page} -> ∅",
+            ],
+        );
+    }
+
+    // Rule 1.6: an outside call no entry covers is listed with its keys, narrowest first, unless the catalog
+    // dismisses it, it is Ruby's own, or an entry goes on from it (`Rails.logger` before `.info`).
+    #[test]
+    fn an_outside_call_no_entry_covers_is_listed() {
+        let src = [(
+            "lib/charge.rb",
+            "class Charge\n  LIMIT = 3\n\n  def self.run(amount)\n    LIMIT.clamp(1, amount)\n    Stripe::Charge.create(amount: amount)\n    Rails.logger.info(amount)\n    Statsd.increment(\"charge\")\n    Time.now\n    [amount].map { |a| a }\n  end\nend\n",
+        )];
+        let taught = "[[sink]]\nmodule = \"Rails\"\nfunction = \"logger.info\"\npayload = 0\nactor = \"Log\"\n\n[[ignore]]\nmodule = \"Statsd\"\nfunction = \"increment\"\n";
+        let m = cataloged(&src, "lib/charge.rb#Charge.run", "Host", taught);
+        let listed: Vec<(&str, Vec<String>)> = m
+            .unknown_calls()
+            .iter()
+            .map(|u| (u.site.as_str(), u.keys.iter().map(|k| format!("{}.{}", k.module, k.function)).collect()))
+            .collect();
+        assert_eq!(listed, [("lib/charge.rb:6", vec!["Stripe.Charge.create".to_owned(), "Stripe.Charge.*".to_owned()])]);
+        assert_eq!(m.unknown_calls()[0].callee, "Stripe::Charge.create");
+        let t = m.trace_at(Level::Function).to_string();
+        has(&t, &["actor Log : receives logger.info", "exchange lib/charge.rb#Charge.run -> actor:Log : {amount} -> ∅"]);
+        assert!(m.catalog_hits().iter().any(|h| h.kind == "ignore" && h.module == "Statsd"), "{:?}", m.catalog_hits());
+    }
+
+    // Rule 6.12: a fluent entry hands back its receiver with what it was given, still keyed, so the call after it
+    // reaches the catalog. `tap` hands back the receiver itself.
+    #[test]
+    fn a_fluent_call_keeps_its_receiver_keyed() {
+        let src = [(
+            "lib/fetch.rb",
+            "class Fetch\n  def self.run(uri, token)\n    conn = Faraday.new(url: uri)\n    conn.authorize(token).tap { |c| c }.get(\"/x\")\n  end\nend\n",
+        )];
+        let taught = "[[fluent]]\nmodule = \"Faraday\"\nfunction = \"authorize\"\n";
+        let m = cataloged(&src, "lib/fetch.rb#Fetch.run", "Host", taught);
+        let t = m.trace_at(Level::Function).to_string();
+        has(&t, &["exchange lib/fetch.rb#Fetch.run -> actor:Server : {\"/x\", conn, token} -> {get()}"]);
+        assert!(m.catalog_hits().iter().any(|h| h.kind == "fluent" && h.function == "authorize"), "{:?}", m.catalog_hits());
+        assert!(m.unknown_calls().is_empty(), "{:?}", m.unknown_calls());
+    }
+
+    // Rule 5.2: what an outside call hands back is still changed in place by Ruby's own mutators, and copied by `dup`,
+    // when no catalog entry covers the call.
+    #[test]
+    fn ruby_s_own_mutators_change_what_an_outside_call_hands_back() {
+        let svc = "class Svc\n  def self.run(body, x, y)\n    data = JSON.parse(body)\n    data[\"seen\"] = x\n    list = Redis.new.lrange(\"k\", 0, -1).dup\n    list << y\n    [data, list]\n  end\nend\n";
+        let src = [("lib/svc.rb", svc)];
+        let t = cataloged(&src, "lib/svc.rb#Svc.run", "Host", "").trace_at(Level::Function).to_string();
+        has(&t, &["annotate lib/svc.rb#Svc.run : creates {_} from {body, x, y}"]);
+    }
+
+    // A library method named like one of Ruby's mutators (`delete`) changes what it is called on as Ruby's would, and is
+    // still listed for a person to teach; one on what Ruby's own library handed back (`JSON.parse`) is not, nor is a
+    // copy (`dup`), which is never a library's request.
+    #[test]
+    fn a_library_method_named_like_a_mutator_is_still_listed() {
+        let cancel = "class Cancel\n  def self.run(id, s)\n    Stripe::Subscription.retrieve(id).delete\n    Stripe::Subscription.retrieve(s).dup\n    JSON.parse(s).delete(\"k\")\n  end\nend\n";
+        let m = cataloged(&[("lib/cancel.rb", cancel)], "lib/cancel.rb#Cancel.run", "Host", "");
+        let keys: Vec<String> =
+            m.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{}.{}", k.module, k.function)).collect();
+        assert_eq!(
+            keys,
+            ["Stripe.Subscription.retrieve", "Stripe.Subscription.retrieve.delete", "Stripe.Subscription.retrieve"],
+            "{:?}",
+            m.unknown_calls()
+        );
+    }
+
+    // A taught entry on a mutator's name wins over Ruby's own mutator.
+    #[test]
+    fn a_taught_entry_on_a_mutator_s_name_wins() {
+        let svc = "class Svc\n  def self.run(x)\n    Redis.new.lrange(\"k\", 0, -1) << x\n  end\nend\n";
+        let taught = "[[sink]]\nmodule = \"Redis\"\nfunction = \"lrange.<<\"\npayload = 0\nactor = \"Database\"\n";
+        let m = cataloged(&[("lib/svc.rb", svc)], "lib/svc.rb#Svc.run", "Host", taught);
+        let t = m.trace_at(Level::Function).to_string();
+        has(&t, &["actor Database : receives lrange.<<"]);
+    }
+
+    // Rule 6.7: a block given to a call an actor answers runs, with an element of the answer.
+    #[test]
+    fn a_block_given_to_an_answered_call_runs_on_its_answer() {
+        let sweep = "class Sweep\n  def self.run\n    Order.find_each { |o| puts(o) }\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/services/sweep.rb", sweep)];
+        let t = cataloged(&src, "app/services/sweep.rb#Sweep.run", "Host", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                "exchange app/services/sweep.rb#Sweep.run -> actor:Database : ∅ -> {find_each()}",
+                "exchange app/services/sweep.rb#Sweep.run -> actor:Terminal : {o} -> ∅",
+                "part o of find_each()",
+            ],
+        );
+    }
+
+    // A constant the code gives a value is no class, where it is written: `Client = Struct.new` in one module leaves
+    // `Aws::S3::Client` an outside class elsewhere.
+    #[test]
+    fn a_value_constant_hides_only_its_own_name() {
+        let src = [
+            ("lib/app.rb", "module App\n  Client = Struct.new(:id)\nend\n"),
+            ("lib/upload.rb", "class Upload\n  def self.run(body)\n    Aws::S3::Client.new.put_object(body: body)\n  end\nend\n"),
+        ];
+        let m = cataloged(&src, "lib/upload.rb#Upload.run", "Host", "");
+        let keys: Vec<String> = m.unknown_calls().iter().map(|u| format!("{}.{}", u.keys[0].module, u.keys[0].function)).collect();
+        assert_eq!(keys, ["Aws.S3.Client.put_object"]);
+    }
+
+    // A call no entry covers hands back what the next call is keyed by: each is listed, so `Rails.logger.info` can be
+    // taught from the list, and once it is, `Rails.logger` leads on to it and is no longer listed.
+    #[test]
+    fn each_call_of_an_unknown_chain_is_listed() {
+        let src = [("lib/log.rb", "class Log\n  def self.run(x)\n    Rails.logger.info(x)\n  end\nend\n")];
+        let keys = |m: &Model| -> Vec<String> {
+            m.unknown_calls().iter().map(|u| format!("{}.{}", u.keys[0].module, u.keys[0].function)).collect()
+        };
+        assert_eq!(keys(&cataloged(&src, "lib/log.rb#Log.run", "Host", "")), ["Rails.logger", "Rails.logger.info"]);
+        let taught = "[[sink]]\nmodule = \"Rails\"\nfunction = \"logger.info\"\npayload = 0\nactor = \"Log\"\n";
+        assert!(keys(&cataloged(&src, "lib/log.rb#Log.run", "Host", taught)).is_empty());
     }
 
     #[test]

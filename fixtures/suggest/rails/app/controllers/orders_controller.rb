@@ -1,8 +1,7 @@
 class OrdersController < ApplicationController
   def create
-    order = Order.new(params.fetch(:item))
-    order.save
-    render json: order
+    order = Order.place(params.fetch(:item))
+    render json: order, status: :created
   end
 
   def show

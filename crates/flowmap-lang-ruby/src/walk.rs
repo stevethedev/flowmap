@@ -5,13 +5,18 @@
 //! its parent. A call that leaves the code makes its result from what it is given (Rule 1.6) and runs the block
 //! it is given with an element of its receiver (Rule 1.17). Instance and class variables are the class's
 //! fields, one store each (Rule 3): reading one gets its datum, writing one updates it, and what `initialize`
-//! writes sets the object up (Rule 3.8). Nothing runs: the syntax tree is read.
+//! writes sets the object up (Rule 3.8). A call that leaves the code is looked up in the catalog by the outside
+//! constant it is made on, or the outside classes its class comes from (`ActiveRecord` / `Base.find`): an actor
+//! answers it, a sink takes its payload, or it is listed for a person to teach (Rules 1.6, 6.3, 6.7, 6.8). Nothing
+//! runs: the syntax tree is read.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use flowmap_model::catalog::{Catalog, Hit, Sink, module_is};
 use flowmap_model::model::{D, Datum, Exchange, Parts};
+use flowmap_model::unknown::{UnknownCall, one_line, widen};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
 use crate::facts::{self, MethodFact, ParamKind, constant, line_of, text};
@@ -106,13 +111,50 @@ const RUBY_CLASSES: [&str; 12] =
 /// original (Rule 5.3).
 const COPIES: [&str; 2] = ["clone", "dup"];
 
-/// What an expression evaluates to: its data, the class of the object when the walk knows it, and, for a hash
-/// literal, what each key holds.
+/// Outside constants whose calls are Ruby's own or its standard library's: one no catalog entry covers is not listed
+/// for a person to teach.
+const STANDARD: [&str; 30] = [
+    "Array",
+    "BasicObject",
+    "Class",
+    "Comparable",
+    "Date",
+    "DateTime",
+    "Dir",
+    "Encoding",
+    "Enumerable",
+    "Enumerator",
+    "File",
+    "FileUtils",
+    "Float",
+    "Hash",
+    "IO",
+    "Integer",
+    "JSON",
+    "Kernel",
+    "Marshal",
+    "Math",
+    "Module",
+    "Object",
+    "Pathname",
+    "Process",
+    "Random",
+    "Range",
+    "Set",
+    "String",
+    "Struct",
+    "Time",
+];
+
+/// What an expression evaluates to: its data, the class of the object when the walk knows it, for a hash
+/// literal what each key holds, and, for an outside constant or what a call on one handed back, the path the
+/// catalog keys its calls by (`["Net", "HTTP"]`).
 #[derive(Clone, Debug, Default)]
 struct Value {
     data: BTreeSet<D>,
     class: Option<String>,
     fields: BTreeMap<String, Self>,
+    path: Option<Vec<String>>,
 }
 
 impl Value {
@@ -125,6 +167,9 @@ impl Value {
         self.data.extend(other.data);
         if self.class != other.class {
             self.class = self.class.or(other.class);
+        }
+        if self.path != other.path {
+            self.path = self.path.or(other.path);
         }
         for (k, v) in other.fields {
             let merged = match self.fields.remove(&k) {
@@ -189,6 +234,8 @@ struct Frame<'a> {
     inset: BTreeSet<D>,
     /// What it changed in place of data it did not make, and from what (Rule 5.2).
     updated: Updated,
+    /// What it, or a call below it, delivered to the use case's actor (Rule 6.3).
+    delivered: BTreeSet<D>,
     /// The instance fields' data the box read, each with whether every read was of its own object's field.
     held: BTreeMap<D, bool>,
     /// Which walk of a body this is: each run of a method, so each `new`'s `initialize`, has its own.
@@ -237,6 +284,36 @@ struct BlockRun {
 
 /// Data changed in place, each with what was written into it.
 type Updated = BTreeMap<D, BTreeSet<D>>;
+
+/// What a walked body did besides what it handed back: what it changed in place of data it did not make, and what
+/// it, or a call below it, delivered to the use case's actor (Rule 6.3).
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub(crate) updated: Updated,
+    pub(crate) delivered: BTreeSet<D>,
+}
+
+/// The outside names a call that leaves the code is keyed by in the catalog, nearest first, and whether one no entry
+/// covers is listed for a person to teach. A call on an outside constant, or on what such a call handed back, is; a
+/// method the code's class does not define is not, as most are a model's column readers and writers. A call of the
+/// class's own (`Order.find`) names the class: what an actor answers it with is one of its objects, as a model's
+/// queries hand back.
+#[derive(Default)]
+struct Keyed {
+    under: Vec<Vec<String>>,
+    listed: bool,
+    class: Option<String>,
+}
+
+/// What the catalog made of a call that leaves the code.
+enum Applied {
+    /// An entry answered it, with what the call hands back.
+    Value(Value),
+    /// An entry dismisses it: the call is the box's own.
+    Ignored,
+    /// No entry covers it.
+    None,
+}
 
 /// What a call is made on, as far as finding its method goes.
 #[derive(Clone, Debug)]
@@ -331,6 +408,7 @@ impl Gives {
 pub(crate) struct Walk<'a, 't> {
     index: &'a Index<'a>,
     sources: &'a Sources<'t>,
+    catalog: &'a Catalog,
     /// A number for each file, for telling calls apart (Rule 1.19).
     file_ids: BTreeMap<&'a str, usize>,
     /// Each part made, by its parent and key: one datum however often it is taken apart.
@@ -365,10 +443,11 @@ pub(crate) struct Walk<'a, 't> {
 }
 
 impl<'a, 't> Walk<'a, 't> {
-    pub(crate) fn new(index: &'a Index<'a>, sources: &'a Sources<'t>) -> Self {
+    pub(crate) fn new(index: &'a Index<'a>, sources: &'a Sources<'t>, catalog: &'a Catalog) -> Self {
         Self {
             index,
             sources,
+            catalog,
             file_ids: BTreeMap::new(),
             made_parts: BTreeMap::new(),
             stack: Vec::new(),
@@ -393,18 +472,18 @@ impl<'a, 't> Walk<'a, 't> {
         self.parts.data.len() - 1
     }
 
-    /// Runs the entry `callee` with `params` its parameters' data: the data it hands back, and what it changed of
-    /// data it did not make.
-    pub(crate) fn enter(&mut self, callee: Callee<'a>, params: BTreeMap<String, D>) -> (BTreeSet<D>, Updated) {
-        let Some(def) = self.def(callee) else { return (BTreeSet::new(), Updated::new()) };
+    /// Runs the entry `callee` with `params` its parameters' data: the data it hands back, what it changed of data
+    /// it did not make, and what it delivered to the actor.
+    pub(crate) fn enter(&mut self, callee: Callee<'a>, params: BTreeMap<String, D>) -> (BTreeSet<D>, Changes) {
+        let Some(def) = self.def(callee) else { return (BTreeSet::new(), Changes::default()) };
         let mut frame = Self::frame(callee);
         // The entry's block, if it has one, is the actor's.
         frame.block = Given::Unseen;
         frame.inset = params.values().copied().collect();
         frame.env = params.into_iter().map(|(name, d)| (name, Value::of(d))).collect();
-        let (got, updated) = self.body(frame, &def);
+        let (got, changes) = self.body(frame, &def);
         self.parts.init_only = self.inits.difference(&self.later).cloned().collect();
-        (got.data, updated)
+        (got.data, changes)
     }
 
     fn frame(callee: Callee<'a>) -> Frame<'a> {
@@ -426,6 +505,7 @@ impl<'a, 't> Walk<'a, 't> {
             init: !singleton && owner.is_some() && name == "initialize",
             inset: BTreeSet::new(),
             updated: Updated::new(),
+            delivered: BTreeSet::new(),
             held: BTreeMap::new(),
             run: 0,
             block: Given::None,
@@ -443,14 +523,14 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// A method's body runs; what it hands back is its last expression's value and what its `return`s give, with
     /// what it changed in place.
-    fn body(&mut self, mut frame: Frame<'a>, def: &DefNode<'a>) -> (Value, Updated) {
+    fn body(&mut self, mut frame: Frame<'a>, def: &DefNode<'a>) -> (Value, Changes) {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(def.location().start_line())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
         frame.run = self.walks;
         let tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
         self.stack.pop();
-        (frame.returned.or(tail), frame.updated)
+        (frame.returned.or(tail), Changes { updated: frame.updated, delivered: frame.delivered })
     }
 
     /// The call `callee`, made in `frame` on `this` with `args` and `block`: an exchange (Rule 1.1), and the callee
@@ -474,13 +554,13 @@ impl<'a, 't> Walk<'a, 't> {
             self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {id} not entered")));
         }
         let mut yielded = BTreeSet::new();
-        let (got, updated) = match block {
+        let (got, Changes { updated, delivered }) = match block {
             Handed::Block(node) if !entered => {
                 self.bind_block(frame, &node, Args::default());
                 node.body().map(|body| self.expr(frame, &body));
-                (Value::default(), Updated::new())
+                (Value::default(), Changes::default())
             }
-            _ if !entered => (Value::default(), Updated::new()),
+            _ if !entered => (Value::default(), Changes::default()),
             Handed::Block(node) => {
                 let owner = std::mem::take(frame);
                 self.blocks.push(Lent {
@@ -509,6 +589,9 @@ impl<'a, 't> Walk<'a, 't> {
         let got = if callee.fact.name == "initialize" && !callee.fact.singleton { Value::default() } else { got };
         let mut back = got.data.clone();
         back.extend(yielded);
+        // What the callee delivered to the use case's actor goes back through each caller (Rule 6.3).
+        back.extend(&delivered);
+        frame.delivered.extend(delivered);
         // A change is got back by every caller that passed the datum in (Rule 5.4). The caller changes only what it
         // had before the call: a datum made and changed below it is part of what the call made (Rule 5.6).
         for (d, from) in updated {
@@ -532,7 +615,7 @@ impl<'a, 't> Walk<'a, 't> {
     /// What a call used of what its caller's block handed back: what it returned, gave the exchanges it asked below
     /// it (from exchange `asked` on), made data from (from datum `born` on), or changed data from. What the block's
     /// `runs` recorded, at any depth, is the caller's work and does not count.
-    fn used_below(&self, ran: &(Value, Updated), asked: usize, born: usize, runs: &[BlockRun]) -> BTreeSet<D> {
+    fn used_below(&self, ran: &(Value, Changes), asked: usize, born: usize, runs: &[BlockRun]) -> BTreeSet<D> {
         let passed = self.parts.exchanges.iter().enumerate().skip(asked);
         let passed = passed.filter(|(k, _)| !within(runs, *k, |r| &r.asked)).map(|(_, e)| e);
         let made = self.parts.data.iter().enumerate().skip(born);
@@ -543,12 +626,12 @@ impl<'a, 't> Walk<'a, 't> {
             .copied()
             .chain(passed.flat_map(|e| e.given.iter().copied()))
             .chain(made.flat_map(|x| x.deps.iter().copied()))
-            .chain(ran.1.values().flatten().copied())
+            .chain(ran.1.updated.values().flatten().copied())
             .collect()
     }
 
-    fn run(&mut self, callee: Callee<'a>, this: Value, args: Args, block: Given) -> (Value, Updated) {
-        let Some(def) = self.def(callee) else { return (Value::default(), Updated::new()) };
+    fn run(&mut self, callee: Callee<'a>, this: Value, args: Args, block: Given) -> (Value, Changes) {
+        let Some(def) = self.def(callee) else { return (Value::default(), Changes::default()) };
         let mut frame = Self::frame(callee);
         frame.block = block;
         frame.inset = this.data.iter().copied().chain(args.data()).collect();
@@ -1241,7 +1324,7 @@ impl<'a, 't> Walk<'a, 't> {
                 self.empties.insert(d);
             }
             self.own_literal(d, node);
-            return Some(Value { data: BTreeSet::from([d]), fields: v.fields, class: None });
+            return Some(Value { data: BTreeSet::from([d]), fields: v.fields, ..Value::default() });
         }
         // An array the box makes is one datum, empty or not, so what changes it in place has something to change.
         if let Some(a) = node.as_array_node() {
@@ -1270,8 +1353,10 @@ impl<'a, 't> Walk<'a, 't> {
             let data = r.left().into_iter().chain(r.right()).flat_map(|e| self.expr(frame, &e).data).collect();
             return Some(self.made_from(frame, data, &node.location()));
         }
-        (node.as_nil_node().is_some() || node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some())
-            .then(Value::default)
+        if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() {
+            return Some(Value { path: self.outside_path(frame, node), ..Value::default() });
+        }
+        node.as_nil_node().is_some().then(Value::default)
     }
 
     /// Assignments to locals, `self`'s instance variables and several names at once.
@@ -1749,7 +1834,10 @@ impl<'a, 't> Walk<'a, 't> {
                 found => found,
             };
             let this = frame.this.clone();
-            return self.reach(frame, c, found, this, args, &format!("{}{name}", owner.map(|o| o + ".").unwrap_or_default()));
+            // Its keys are only needed for a call that leaves the code.
+            let keyed = if matches!(found, Found::None) { self.self_keyed(owner.as_deref(), singleton) } else { Keyed::default() };
+            let written = format!("{}{name}", owner.map(|o| o + ".").unwrap_or_default());
+            return self.reach(frame, c, found, this, args, &written, &keyed);
         }
         let Some(receiver) = receiver else { return Value::default() };
         let class = (receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some())
@@ -1765,7 +1853,8 @@ impl<'a, 't> Walk<'a, 't> {
             if let (Found::None, Some(attr)) = (&found, self.index.attr(class, true, &name)) {
                 return self.attr_call(frame, Field { owner: class, own: true, name: &attr.field }, attr.writes, args, &at, false);
             }
-            return self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"));
+            let keyed = if matches!(found, Found::None) { self.class_keyed(class, true) } else { Keyed::default() };
+            return self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"), &keyed);
         }
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
         let this = self.expr(frame, &receiver);
@@ -1775,23 +1864,24 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(class) = Self::only(classes.as_ref()).filter(|_| this.class.is_none()) {
             let found = self.index.method(Some(&class), false, &name);
             if !matches!(found, Found::None) {
-                return self.reach(frame, c, found, Value { class: Some(class.clone()), ..this }, args, &format!("{class}#{name}"));
+                let this = Value { class: Some(class.clone()), ..this };
+                return self.reach(frame, c, found, this, args, &format!("{class}#{name}"), &Keyed::default());
             }
         }
         let own = self.adds_none(classes.as_ref(), &name);
         if let Some(class) = this.class.clone() {
             let found = self.index.method(Some(&class), false, &name);
             if !matches!(found, Found::None) {
-                return self.reach(frame, c, found, this, args, &format!("{class}#{name}"));
+                return self.reach(frame, c, found, this, args, &format!("{class}#{name}"), &Keyed::default());
             }
             if let Some(attr) = self.index.attr(&class, false, &name) {
                 let on_self = holds_self(frame, &receiver);
                 return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, on_self);
             }
+        } else if let Some(path) = this.path.clone().filter(|p| is_constant || self.goes_to_catalog(frame, c, p, &name)) {
+            return self.on_outside(frame, c, &receiver, &this, &args, path);
         } else if self.index.has_instance_method(&name) && !is_constant && !own {
-            // An object of no known class may be one of the code's whose method has this name.
-            let what: String = String::from_utf8_lossy(receiver.location().as_slice()).split_whitespace().collect();
-            self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
+            self.may_be_the_codes(frame, &receiver, &name);
         }
         if this.class.is_none()
             && !is_constant
@@ -1804,19 +1894,114 @@ impl<'a, 't> Walk<'a, 't> {
         if COPIES.contains(&name.as_str()) && !is_constant {
             return self.copy(frame, this, Self::only(classes.as_ref()), &name, &at);
         }
-        // `X.new` for a class the code does not define (`Set.new`) is one of Ruby's own, or a library's.
-        if is_constant && name == "new" {
-            let made = self.outside(frame, c, Some(&this), &args);
-            let class = constant(&receiver);
-            self.ruby_own.extend(made.data.iter().map(|&d| (d, class.clone())));
-            return made;
-        }
         if SAME.contains(&name.as_str()) {
             let yielded = self.yields(&name, Some(&this), &args);
             self.block(frame, c, yielded);
             return this;
         }
-        self.outside(frame, c, Some(&this), &args)
+        let keyed = this.class.as_deref().map_or_else(Keyed::default, |class| self.class_keyed(class, false));
+        self.outside(frame, c, Some(&this), &args, &keyed)
+    }
+
+    /// A call of `name` on `receiver`, an object of no known class: it may be one of the code's whose method has this
+    /// name, a `dynamic-dispatch` gap.
+    fn may_be_the_codes(&mut self, frame: &Frame<'a>, receiver: &Node<'_>, name: &str) {
+        let what: String = String::from_utf8_lossy(receiver.location().as_slice()).split_whitespace().collect();
+        self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
+    }
+
+    /// The keys of a call `class` does not define, on the class itself when `own`, else on one of its objects: its
+    /// outside ancestors'.
+    fn class_keyed(&self, class: &str, own: bool) -> Keyed {
+        Keyed { under: self.outside_under(class, own), listed: false, class: own.then(|| class.to_owned()) }
+    }
+
+    /// A call on `this`, an outside constant or what a call on one handed back, keyed by its `path`. `X.new` for a
+    /// class the code does not define makes an object of one of Ruby's own classes (`Set.new`), or a library's, whose
+    /// calls are keyed by the class.
+    fn on_outside(
+        &mut self,
+        frame: &mut Frame<'a>,
+        c: &CallNode<'a>,
+        receiver: &Node<'a>,
+        this: &Value,
+        args: &Args,
+        path: Vec<String>,
+    ) -> Value {
+        let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
+        let name = text(&c.name());
+        // `tap` and its kind hand back the object itself, still keyed.
+        if SAME.contains(&name.as_str()) {
+            let yielded = self.yields(&name, Some(this), args);
+            self.block(frame, c, yielded);
+            return this.clone();
+        }
+        if !(is_constant && name == "new") {
+            return self.outside(frame, c, Some(this), args, &Keyed { under: vec![path], listed: true, class: None });
+        }
+        let mut made = self.outside(frame, c, Some(this), args, &Keyed::default());
+        let class = constant(receiver);
+        self.ruby_own.extend(made.data.iter().map(|&d| (d, class.clone())));
+        let standard = path.first().is_some_and(|m| STANDARD.contains(&m.as_str()));
+        made.path = (!RUBY_CLASSES.contains(&class.as_str()) && !standard).then_some(path);
+        made
+    }
+
+    /// The keys of a call with no receiver, or on `self`, that no class of the code defines: `owner`'s outside
+    /// ancestors (its own when `singleton`), else `Kernel` (`puts`).
+    fn self_keyed(&self, owner: Option<&str>, singleton: bool) -> Keyed {
+        let mut under = owner.map(|o| self.outside_under(o, singleton)).unwrap_or_default();
+        under.push(vec!["Kernel".to_owned()]);
+        Keyed { under, listed: false, class: owner.filter(|_| singleton).map(str::to_owned) }
+    }
+
+    /// The path the catalog keys calls on the constant `node` by, when the code does not define it: its names
+    /// (`Net::HTTP` is `["Net", "HTTP"]`). None for one the code defines, and for one it gives a value (`LIMIT =
+    /// 5`), which is no class, each looked up from where it is written.
+    fn outside_path(&self, frame: &Frame<'a>, node: &Node<'_>) -> Option<Vec<String>> {
+        let written = constant(node);
+        let nesting = frame.owner.as_deref();
+        if self.index.constant(nesting, &written).is_some() || self.index.is_value(nesting, &written) {
+            return None;
+        }
+        Some(written.split("::").map(str::to_owned).collect())
+    }
+
+    /// Lists `c`, a call of `name` on what an outside call handed back keyed `path`, for a person to teach when it is
+    /// one of Ruby's own mutators on a library's value (`Subscription.retrieve(id).delete`) that no entry covers, and
+    /// says whether the call goes to the catalog: such a mutator, or a copy, is Ruby's (Rule 5.2), unless an entry
+    /// covers the call. A copy is never listed: no library is asked for it.
+    fn goes_to_catalog(&mut self, frame: &Frame<'a>, c: &CallNode<'a>, path: &[String], name: &str) -> bool {
+        if !(mutates(name) || COPIES.contains(&name)) || self.covered(path, name) {
+            return true;
+        }
+        if let Some((module, rest)) = path.split_first()
+            && !STANDARD.contains(&module.as_str())
+            && !COPIES.contains(&name)
+        {
+            let function = rest.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join(".");
+            if !self.leads_on(module, &function) {
+                self.unknown(frame, c, module, &function);
+            }
+        }
+        false
+    }
+
+    /// Whether some catalog entry covers `name` called on what `path` keys.
+    fn covered(&self, path: &[String], name: &str) -> bool {
+        let Some((module, rest)) = path.split_first() else { return false };
+        let function = rest.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join(".");
+        let c = self.catalog;
+        c.exchange_entry(module, &function).is_some()
+            || c.sink(module, &function).is_some()
+            || c.fluent_entry(module, &function).is_some()
+            || c.ignore_entry(module, &function).is_some()
+    }
+
+    /// The paths of the outside classes and modules `owner`'s methods (its own when `own`) may come from, nearest
+    /// first (`["ActiveRecord", "Base"]`).
+    fn outside_under(&self, owner: &str, own: bool) -> Vec<Vec<String>> {
+        self.index.outside_ancestors(owner, own).into_iter().map(|x| x.split("::").map(str::to_owned).collect()).collect()
     }
 
     /// What a call is made on, for finding the method it reaches: the frame's own object or class, a class
@@ -1942,7 +2127,17 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// The call `c` to what `found` names, or, when it names no single method, a call that leaves the code.
-    fn reach(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, found: Found<'a>, this: Value, args: Args, written: &str) -> Value {
+    #[expect(clippy::too_many_arguments, reason = "a call's parts as written and as looked up; a struct would only rename them")]
+    fn reach(
+        &mut self,
+        frame: &mut Frame<'a>,
+        c: &CallNode<'a>,
+        found: Found<'a>,
+        this: Value,
+        args: Args,
+        written: &str,
+        keyed: &Keyed,
+    ) -> Value {
         match found {
             Found::One(callee) => {
                 let block = self.handed(frame, c);
@@ -1950,9 +2145,9 @@ impl<'a, 't> Walk<'a, 't> {
             }
             Found::Several(n) => {
                 self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {written} is defined in {n} files")));
-                self.outside(frame, c, Some(&this), &args)
+                self.outside(frame, c, Some(&this), &args, &Keyed::default())
             }
-            Found::None => self.outside(frame, c, Some(&this), &args),
+            Found::None => self.outside(frame, c, Some(&this), &args, keyed),
         }
     }
 
@@ -1967,14 +2162,196 @@ impl<'a, 't> Walk<'a, 't> {
         object
     }
 
-    /// A call that leaves the code: the box makes its result from what it hands the call (Rule 1.6), and the
-    /// block it is given runs where it is written, with an element of the receiver (Rule 1.17).
-    fn outside(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, receiver: Option<&Value>, args: &Args) -> Value {
+    /// A call that leaves the code. The catalog says what it means under the first of its `keyed` names an entry
+    /// covers (Rules 6.3, 6.7, 6.8, 6.12). Else the box makes its result from what it hands the call (Rule 1.6), and
+    /// the block it is given runs where it is written, with an element of the receiver (Rule 1.17). A call on an
+    /// outside constant, or on what one handed back, that no entry covers or dismisses hands back what the next call
+    /// is keyed by (`Rails.logger`, then `logger.info`), and is listed for a person to teach unless an entry goes on
+    /// from it.
+    fn outside(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, receiver: Option<&Value>, args: &Args, keyed: &Keyed) -> Value {
+        let name = text(&c.name());
+        let keys: Vec<(&str, String)> = keyed
+            .under
+            .iter()
+            .filter_map(|path| path.split_first())
+            .map(|(module, rest)| (module.as_str(), rest.iter().map(String::as_str).chain([name.as_str()]).collect::<Vec<_>>().join(".")))
+            .collect();
+        let mut ignored = false;
+        for (module, function) in &keys {
+            match self.catalog_call(frame, c, (module, function), receiver, args, keyed.class.as_deref()) {
+                Applied::Value(v) => return v,
+                Applied::Ignored => {
+                    ignored = true;
+                    break;
+                }
+                Applied::None => {}
+            }
+        }
         let mut deps: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
         deps.extend(args.data());
-        let yielded = self.yields(&text(&c.name()), receiver, args);
+        let yielded = self.yields(&name, receiver, args);
         deps.extend(self.block(frame, c, yielded).data);
-        Value::of(self.made(frame, deps, &c.location(), Some(format!("{}()", text(&c.name())))))
+        let mut made = Value::of(self.made(frame, deps, &c.location(), Some(format!("{name}()"))));
+        if let (Some((module, function)), Some(path)) = (keys.first(), keyed.under.first())
+            && keyed.listed
+            && !ignored
+        {
+            if !self.leads_on(module, function) && !STANDARD.contains(module) {
+                self.unknown(frame, c, module, function);
+            }
+            made.path = Some(path.iter().cloned().chain([name]).collect());
+        }
+        made
+    }
+
+    /// What the catalog makes of the call `c`, keyed `module` / `function`: an actor answers it (Rule 6.7), with an
+    /// object of `class` when it is a class's own call, a sink takes its payload (Rules 6.3 and 6.8), a fluent method
+    /// hands back its receiver with what it was given (Rule 6.12), or an entry dismisses it. A keyword argument counts
+    /// as the last argument. The block it is given runs, with an element of an actor's answer.
+    fn catalog_call(
+        &mut self,
+        frame: &mut Frame<'a>,
+        c: &CallNode<'a>,
+        (module, function): (&str, &str),
+        receiver: Option<&Value>,
+        args: &Args,
+        class: Option<&str>,
+    ) -> Applied {
+        let at = c.location();
+        let catalog = self.catalog;
+        let mut given: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
+        given.extend(args.data());
+        if let Some(x) = catalog.exchange_entry(module, function) {
+            self.hit(frame, "exchange", module, &x.function, &at);
+            self.parts.data.push(Datum {
+                deps: given.clone(),
+                at: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
+                site: Some(format!("{}:{}", frame.file, at.start())),
+                hint: Some(format!("{}()", text(&c.name()))),
+                ..Datum::default()
+            });
+            let d = self.parts.data.len() - 1;
+            self.actor_line(format!("actor {} : answers {function}", x.actor));
+            self.exchange(frame, &format!("actor:{}", x.actor), given, BTreeSet::from([d]), &at);
+            self.with_function(function);
+            frame.inset.insert(d);
+            let answer = Value { class: class.map(str::to_owned), ..Value::of(d) };
+            let each = self.element(&answer);
+            self.block(frame, c, vec![each]);
+            return Applied::Value(answer);
+        }
+        if let Some(sink) = catalog.sink(module, function) {
+            self.hit(frame, "sink", module, &sink.function, &at);
+            self.sink_call(frame, sink, function, args, &at);
+            let yielded = self.yields(&text(&c.name()), receiver, args);
+            self.block(frame, c, yielded);
+            // What a sink hands back is not what it delivers, and an action's last `render` is what it returns: the
+            // actor gets nothing back from it (Rule 6.12).
+            return Applied::Value(Value::default());
+        }
+        if let Some(f) = catalog.fluent_entry(module, function) {
+            self.hit(frame, "fluent", module, &f.function, &at);
+            let yielded = self.yields(&text(&c.name()), receiver, args);
+            self.block(frame, c, yielded);
+            let receiver = receiver.cloned().unwrap_or_default();
+            return Applied::Value(Value { data: given, ..receiver });
+        }
+        if let Some(i) = catalog.ignore_entry(module, function) {
+            self.hit(frame, "ignore", module, &i.function, &at);
+            return Applied::Ignored;
+        }
+        Applied::None
+    }
+
+    /// A call the catalog names a sink: it delivers its payload argument (Rule 6.3), to its own actor in an exchange
+    /// that gives what the call was handed when it names one (Rule 6.8), else to the use case's actor through each
+    /// caller.
+    fn sink_call(&mut self, frame: &mut Frame<'a>, sink: &Sink, function: &str, args: &Args, at: &Location<'_>) {
+        let list: Vec<&Value> = args.positional.iter().chain(&args.keywords).collect();
+        let delivered = list.get(sink.payload).map(|a| a.data.clone()).unwrap_or_default();
+        if let Some(actor) = &sink.actor {
+            self.actor_line(format!("actor {actor} : receives {function}"));
+            self.exchange(frame, &format!("actor:{actor}"), args.data().collect(), BTreeSet::new(), at);
+            self.with_function(function);
+        } else {
+            let inputs = list.iter().enumerate().filter(|(i, _)| *i != sink.payload).flat_map(|(_, a)| a.data.iter().copied());
+            self.parts.sink_inputs.extend(inputs);
+            frame.delivered.extend(&delivered);
+        }
+        if !delivered.is_empty() {
+            self.parts.delivers.entry(frame.id.clone()).or_default().extend(delivered);
+        }
+    }
+
+    /// Whether some catalog entry keys a call that goes on from `module` / `function` (`logger.info` from `logger`).
+    fn leads_on(&self, module: &str, function: &str) -> bool {
+        let c = self.catalog;
+        let keys = c.exchange.iter().map(|x| (&x.module, &x.function));
+        let keys = keys.chain(c.sink.iter().map(|x| (&x.module, &x.function)));
+        let keys = keys.chain(c.fluent.iter().map(|x| (&x.module, &x.function)));
+        let keys = keys.chain(c.ignore.iter().map(|x| (&x.module, &x.function)));
+        let head: Vec<&str> = function.split('.').collect();
+        keys.into_iter().any(|(m, f)| {
+            let names: Vec<&str> = f.split('.').collect();
+            module_is(m, module)
+                && names.len() > head.len()
+                && names.iter().zip(&head).all(|(pattern, name)| *pattern == "*" || pattern == name)
+        })
+    }
+
+    /// The catalog entry `module`'s `function` (its own key, `*` and all) applied at `at`.
+    fn hit(&mut self, frame: &Frame<'a>, kind: &str, module: &str, function: &str, at: &Location<'_>) {
+        let hit = Hit {
+            site: format!("{}:{}", frame.file, line_of(at.start_line())),
+            kind: kind.to_owned(),
+            module: module.to_owned(),
+            function: function.to_owned(),
+            box_id: frame.id.clone(),
+        };
+        if !self.parts.hits.contains(&hit) {
+            self.parts.hits.push(hit);
+        }
+    }
+
+    /// A call no entry covers, listed once per line and key, with its keys narrowest first and its callee and
+    /// arguments as written.
+    fn unknown(&mut self, frame: &Frame<'a>, c: &CallNode<'a>, module: &str, function: &str) {
+        let keys = widen(module, function);
+        let site = format!("{}:{}", frame.file, line_of(c.location().start_line()));
+        if self.parts.unknown.iter().any(|u| u.site == site && u.keys.first() == keys.first()) {
+            return;
+        }
+        let whole = c.location();
+        let end = c.message_loc().map_or_else(|| whole.end(), |m| m.end());
+        let len = usize::try_from(end.saturating_sub(whole.start())).unwrap_or(usize::MAX);
+        let callee = whole.as_slice().get(..len).unwrap_or_default();
+        let args = c
+            .arguments()
+            .into_iter()
+            .flat_map(|a| a.arguments().iter())
+            .map(|a| one_line(&String::from_utf8_lossy(a.location().as_slice())));
+        let call = UnknownCall {
+            site,
+            box_id: frame.id.clone(),
+            keys,
+            callee: one_line(&String::from_utf8_lossy(callee)),
+            args: args.collect(),
+            starts: Vec::new(),
+        };
+        self.parts.unknown.push(call);
+    }
+
+    fn actor_line(&mut self, line: String) {
+        if !self.parts.actors.contains(&line) {
+            self.parts.actors.push(line);
+        }
+    }
+
+    /// The last exchange is a call of the catalog's `function`.
+    fn with_function(&mut self, function: &str) {
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.function = Some(function.to_owned());
+        }
     }
 
     /// What Ruby's own method `name` on `receiver` yields its block: the receiver (`tap`, `then`), an element and its

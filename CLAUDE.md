@@ -45,7 +45,9 @@ crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing run
                       outside calls, blocks run where the method given them yields, instance, class and global variables
                       as stores, mutators changing values in place), links.rs (which data hold one object and which are
                       inside another, so a change reaches every store holding it), suggest.rs (Rails routes to the
-                      actions the code defines, jobs' `perform`); third in `Languages::default`. Its fixtures are under
+                      actions the code defines, jobs' `perform`), catalog.toml (keys: the outside constant's first name,
+                      then the rest dotted with the method, `ActiveRecord` / `Base.find`, `Kernel` / `puts`); third in
+                      `Languages::default`. Its fixtures are under
                       `fixtures/ruby/` (the TS traces of exchanges/basic, identity/rename, annotations/projections,
                       stores/class-fields, mutation/through-callees), and lib.rs's tests read them too
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
@@ -124,10 +126,30 @@ npm run changeset                                # a changelog note for a change
   `ProfilesController`). A class whose ancestors name `ActiveJob::Base` or `ApplicationJob` as superclass, or include
   `Sidekiq::Job` or `Sidekiq::Worker`, none of them the code's, offers its `perform` to the Queue. Nothing under `test/`
   or `spec/`; a `to:` that is not `controller#action` (`redirect`, a Rack app) is no action. Not yet: Rake tasks (a
-  block, so a site), `draw`, `mount`, `resources` given `path:` or `module:`, engines (`isolate_namespace`: an engine's
-  routes look its controllers up without the engine's module), and a Ruby catalog: an action is called with nothing, so
-  until `params` is the Client's input and `render` and `redirect_to` its reply, a route's diagram shows only the code's
-  own calls and stores. The
+  block, so a site), `draw`, `mount`, `resources` given `path:` or `module:`, and engines (`isolate_namespace`: an
+  engine's routes look its controllers up without the engine's module). The catalog (`catalog.toml`, Rules 6.3, 6.7,
+  6.8; walk.rs `outside`, `catalog_call`) keys an outside call by the constant it is made on, as Rust's does by crate:
+  `Net::HTTP.get` is `Net` / `HTTP.get`, a call on what `X.new` made of an outside class by the class
+  (`Faraday.new(…).post` is `Faraday` / `post`), and a call on what a call an entry goes on from handed back by both
+  (`Rails.logger.info`); a method no class of the code defines, on the class, one of its objects or `self`, by each
+  outside class or module its class comes from (resolve.rs `outside_ancestors`: `Order < ApplicationRecord <
+  ActiveRecord::Base` makes `order.save` `ActiveRecord` / `Base.save`; an outside include counts for the class's own, as
+  `Sidekiq::Job` gives `perform_async`), then with no receiver by `Kernel` (`puts`). A constant the code gives a value
+  (`LIMIT = 5`, facts.rs `values`, by its full name, looked up from where it is written) keys nothing. Ruby's own
+  mutators and copies on what an outside call handed back (`JSON.parse(s)[k] = v`, `.dup`) are Ruby's, unless an entry
+  covers the call (walk.rs `goes_to_catalog`); such a mutator, not a copy, is listed when the value is a library's
+  (`Subscription.retrieve(id).delete`). Built in:
+  `params` is the Client's (an exchange), `render`, `redirect_to`, `head`, `send_data`, `send_file` deliver to the use
+  case's actor through every caller (a keyword argument is the last argument), ActiveRecord's queries and writes, by
+  name, ask the Database, a class's own one handing back an object of the class (`Order.find(id).pay` runs `Order#pay`),
+  `perform_later` and Sidekiq's `perform_async` hand the Queue the job, `Net::HTTP` and Faraday ask the Server, `File`
+  the FileSystem, `puts` and `p` the Terminal. Only a call on an outside constant, or on what one handed back, that no
+  entry covers, dismisses or goes on from is listed as unknown (a model's column readers are not), and none of Ruby's
+  own (`STANDARD`); each call of a chain no entry covers is listed (`Rails.logger`, `Rails.logger.info`), so its last
+  call can be taught. Not yet: the Queue's target
+  (joining `perform_later` to the job's `perform` in the system view), `Database.<model>` per model, `params` given by
+  the actor rather than asked of it, relations as objects (`Order.where(…).each`), `ReceiptJob.set(…)`, Rails' logger,
+  mailers. The
   walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
   an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that
   class's. Methods are looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes

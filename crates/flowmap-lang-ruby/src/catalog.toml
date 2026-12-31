@@ -1,0 +1,384 @@
+# Flowmap's built-in catalog for Ruby (spec: Rule 5 and Rule 6). A project extends it with
+# .flowmap/catalog.toml in the same format; entries are data, never code.
+#
+# `module` is the first name of the outside constant a call is keyed by, and `function` the rest
+# of it with the method, dotted: `Net::HTTP.get` is `Net` / `HTTP.get`. A call on an object `new`
+# made of an outside class is keyed by the class (`Faraday.new(…).post` is `Faraday` / `post`), and
+# a call on what a keyed call handed back goes on from its key (`Rails.logger.info` is `Rails` /
+# `logger.info`). A method the code's class does not define, on the class, one of its objects or
+# `self`, is keyed by each outside class or module its class comes from, nearest first
+# (`class Order < ApplicationRecord`, `ApplicationRecord < ActiveRecord::Base`: `order.save` is
+# `ActiveRecord` / `Base.save`), then, with no receiver, by `Kernel` (`puts` is `Kernel` / `puts`).
+# A keyword argument counts as the last argument (`render json: order` hands `render` its payload 0).
+
+# What a request sent: an action reads it from the Client that sent it (Rule 6.7).
+[[exchange]]
+module = "ActionController"
+function = "*.params"
+actor = "Client"
+
+# What an action renders, redirects to or sends is delivered to the use case's actor (Rule 6.3).
+[[sink]]
+module = "ActionController"
+function = "*.render"
+payload = 0
+
+[[sink]]
+module = "ActionController"
+function = "*.redirect_to"
+payload = 0
+
+[[sink]]
+module = "ActionController"
+function = "*.head"
+payload = 0
+
+[[sink]]
+module = "ActionController"
+function = "*.send_data"
+payload = 0
+
+[[sink]]
+module = "ActionController"
+function = "*.send_file"
+payload = 0
+
+# A model's queries and writes are asked of the Database (Rule 6.7). Listed one by one: a model's
+# other methods are mostly its columns' readers and writers, which the Database does not answer.
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.all"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.count"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.create"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.create!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.delete"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.delete_all"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.destroy"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.destroy!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.destroy_all"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.exists?"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.find"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.find_by"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.find_by!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.find_each"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.find_or_create_by"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.find_or_create_by!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.find_or_initialize_by"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.first"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.first!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.increment!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.insert_all"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.last"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.last!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.pluck"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.reload"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.save"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.save!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.sum"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.take"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.touch"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.update"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.update!"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.update_all"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.upsert_all"
+actor = "Database"
+
+[[exchange]]
+module = "ActiveRecord"
+function = "Base.where"
+actor = "Database"
+
+# A job enqueued is handed to the Queue (Rule 6.8): its arguments are what `perform` is given.
+[[sink]]
+module = "ActiveJob"
+function = "Base.perform_later"
+payload = 0
+actor = "Queue"
+
+[[sink]]
+module = "Sidekiq"
+function = "Job.perform_async"
+payload = 0
+actor = "Queue"
+
+[[sink]]
+module = "Sidekiq"
+function = "Job.perform_in"
+payload = 1
+actor = "Queue"
+
+[[sink]]
+module = "Sidekiq"
+function = "Job.perform_at"
+payload = 1
+actor = "Queue"
+
+[[sink]]
+module = "Sidekiq"
+function = "Worker.perform_async"
+payload = 0
+actor = "Queue"
+
+[[sink]]
+module = "Sidekiq"
+function = "Worker.perform_in"
+payload = 1
+actor = "Queue"
+
+[[sink]]
+module = "Sidekiq"
+function = "Worker.perform_at"
+payload = 1
+actor = "Queue"
+
+# A request made over HTTP is answered by the Server (Rule 6.7).
+[[exchange]]
+module = "Net"
+function = "HTTP.get"
+actor = "Server"
+
+[[exchange]]
+module = "Net"
+function = "HTTP.get_response"
+actor = "Server"
+
+[[exchange]]
+module = "Net"
+function = "HTTP.post"
+actor = "Server"
+
+[[exchange]]
+module = "Net"
+function = "HTTP.post_form"
+actor = "Server"
+
+[[exchange]]
+module = "Net"
+function = "HTTP.request"
+actor = "Server"
+
+[[exchange]]
+module = "Net"
+function = "HTTP.start"
+actor = "Server"
+
+[[exchange]]
+module = "Faraday"
+function = "get"
+actor = "Server"
+
+[[exchange]]
+module = "Faraday"
+function = "post"
+actor = "Server"
+
+[[exchange]]
+module = "Faraday"
+function = "put"
+actor = "Server"
+
+[[exchange]]
+module = "Faraday"
+function = "patch"
+actor = "Server"
+
+[[exchange]]
+module = "Faraday"
+function = "delete"
+actor = "Server"
+
+# The file system answers what is read from it, and takes what is written to it (Rules 6.7, 6.8).
+[[exchange]]
+module = "File"
+function = "read"
+actor = "FileSystem"
+
+[[exchange]]
+module = "File"
+function = "readlines"
+actor = "FileSystem"
+
+[[exchange]]
+module = "File"
+function = "foreach"
+actor = "FileSystem"
+
+[[exchange]]
+module = "File"
+function = "binread"
+actor = "FileSystem"
+
+[[sink]]
+module = "File"
+function = "write"
+payload = 1
+actor = "FileSystem"
+
+[[sink]]
+module = "File"
+function = "binwrite"
+payload = 1
+actor = "FileSystem"
+
+# What is printed goes to the Terminal (Rule 6.8).
+[[sink]]
+module = "Kernel"
+function = "puts"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "Kernel"
+function = "print"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "Kernel"
+function = "p"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "Kernel"
+function = "pp"
+payload = 0
+actor = "Terminal"
+
+[[sink]]
+module = "Kernel"
+function = "warn"
+payload = 0
+actor = "Terminal"

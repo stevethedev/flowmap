@@ -514,7 +514,8 @@ mod tests {
         use flowmap_model::lang::Language as _;
         let ts = Catalog::parse(flowmap_lang_ts::BUILTIN_CATALOG).unwrap();
         let rust = Catalog::parse(super::Rust.builtin_catalog()).unwrap();
-        assert_eq!(super::builtin_catalog(), ts.with(rust));
+        let ruby = Catalog::parse(super::Ruby.builtin_catalog()).unwrap();
+        assert_eq!(super::builtin_catalog(), ts.with(rust).with(ruby));
     }
 
     // `Options::new` reads with every language's built-in catalog: a Rust use case's file read reaches the
