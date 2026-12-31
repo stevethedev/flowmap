@@ -669,6 +669,38 @@ part items of order
     }
 
     #[test]
+    fn a_compound_write_without_an_attr_calls_the_methods_or_is_a_gap() {
+        let src = [
+            (
+                "cart.rb",
+                "class Cart\n  attr_accessor :total\n\n  def count = @count\n\n  def count=(value)\n    @count = value\n  end\nend\n",
+            ),
+            (
+                "app.rb",
+                "class App\n  def self.run(cart, step)\n    cart.total += step\n    c = Cart.new\n    c.count += step\n    [cart, c]\n  \
+                 end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch cart.total="), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#count= : "), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#count= -> store:cart.rb#Cart#@count : "), "{t}");
+        let updates = t.lines().find(|l| l.starts_with("annotate store:cart.rb#Cart#@count : updates")).unwrap_or_default();
+        assert!(updates.contains("step"), "{t}");
+    }
+
+    #[test]
+    fn a_compound_write_through_a_writer_defined_twice_is_a_gap() {
+        let src = [
+            ("a.rb", "class Cart\n  def count = @count\n\n  def count=(value)\n    @count = value\n  end\nend\n"),
+            ("b.rb", "class Cart\n  def count=(value)\n    @other = value\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(step)\n    c = Cart.new\n    c.count += step\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : unresolved-call Cart#count= is defined in 2 files"), "{t}");
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {

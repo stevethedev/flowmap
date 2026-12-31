@@ -107,8 +107,8 @@ enum Receiver {
     Myself,
     /// A class named by a constant: its own methods.
     Class(String),
-    /// An object of this class: its instance methods.
-    Object(String),
+    /// An object of this class (the value it is): its instance methods.
+    Object(String, Value),
 }
 
 /// A class's field: whose it is, whether it is the owner's own (not its instances'), and its name with the `@`.
@@ -574,14 +574,23 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some((receiver, method, value)) = call_write(node) {
             let at = node.location();
+            let written: Option<(String, bool)> = receiver.as_ref().map(|r| {
+                let what = String::from_utf8_lossy(r.location().as_slice()).split_whitespace().collect();
+                (what, r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some())
+            });
             let target = receiver.map_or(Some(Receiver::Myself), |r| self.receiver(frame, &r));
-            let on_self = matches!(target, Some(Receiver::Myself));
             let value = self.bound(frame, &value);
-            let Some((owner, own, attr)) = target.and_then(|r| self.attr_target(frame, r, &method)) else { return Some(value) };
-            let field = Field { owner: &owner, own, name: &attr.field };
-            let old = self.field_read(frame, &field, &at).unwrap_or_default();
-            self.field_write(frame, &field, &value, &at, on_self);
-            return Some(old.or(value));
+            let Some(target) = target else {
+                // An object of no known class may be one of the code's whose writer has this name.
+                let writer = format!("{method}=");
+                if let Some((what, false)) = written
+                    && self.index.has_instance_method(&writer)
+                {
+                    self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{writer}")));
+                }
+                return Some(value);
+            };
+            return Some(self.compound_write(frame, &target, &method, value, &at));
         }
         if let Some(m) = node.as_multi_write_node() {
             self.multi_write(frame, &m);
@@ -850,16 +859,58 @@ impl<'a, 't> Walk<'a, 't> {
         if receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some() {
             return self.index.constant(frame.owner.as_deref(), &constant(receiver)).map(|c| Receiver::Class(c.to_owned()));
         }
-        self.expr(frame, receiver).class.map(Receiver::Object)
+        let this = self.expr(frame, receiver);
+        this.class.clone().map(|class| Receiver::Object(class, this))
+    }
+
+    /// `x op= v` on `target`'s `x`: an attr's field is read then written (Rule 3), else the reader `def` runs
+    /// and the writer `def` is handed what `op` makes from what it gave and `value`. What the write gives back.
+    fn compound_write(&mut self, frame: &Frame<'a>, target: &Receiver, method: &str, value: Value, at: &Location<'_>) -> Value {
+        if let Some((owner, own, attr)) = self.attr_target(frame, target, method) {
+            let field = Field { owner: &owner, own, name: &attr.field };
+            let old = self.field_read(frame, &field, at).unwrap_or_default();
+            self.field_write(frame, &field, &value, at, matches!(target, Receiver::Myself));
+            return old.or(value);
+        }
+        let (owner, own, this) = match target {
+            Receiver::Myself => (frame.owner.clone(), frame.singleton, frame.this.clone()),
+            Receiver::Class(class) => (Some(class.clone()), true, Value::default()),
+            Receiver::Object(class, this) => (Some(class.clone()), false, this.clone()),
+        };
+        let sep = if own { "." } else { "#" };
+        let old = match self.index.method(owner.as_deref(), own, method) {
+            Found::One(reader) => self.call_method(frame, reader, this.clone(), Args::default(), at),
+            found => self.unresolved(frame, found, owner.as_deref(), sep, method),
+        };
+        let new = old.or(value);
+        let writer = format!("{method}=");
+        match self.index.method(owner.as_deref(), own, &writer) {
+            Found::One(callee) => {
+                self.call_method(frame, callee, this, Args { positional: vec![new.clone()], keywords: None }, at);
+            }
+            found => {
+                self.unresolved(frame, found, owner.as_deref(), sep, &writer);
+            }
+        }
+        new
+    }
+
+    /// A method `found` names more than one of: a gap, as for a call (`reach`). Nothing comes back.
+    fn unresolved(&mut self, frame: &Frame<'a>, found: Found<'a>, owner: Option<&str>, sep: &str, method: &str) -> Value {
+        if let Found::Several(n) = found {
+            let written = owner.map_or_else(|| method.to_owned(), |o| format!("{o}{sep}{method}"));
+            self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {written} is defined in {n} files")));
+        }
+        Value::default()
     }
 
     /// The field the `attr_*` method `method` of `receiver` reads or writes, unless a `def` of that name answers
     /// instead: its owner, whether it is the owner's own, and the attr.
-    fn attr_target(&self, frame: &Frame<'a>, receiver: Receiver, method: &str) -> Option<(String, bool, AttrCall)> {
+    fn attr_target(&self, frame: &Frame<'a>, receiver: &Receiver, method: &str) -> Option<(String, bool, AttrCall)> {
         let (owner, own) = match receiver {
             Receiver::Myself => (frame.owner.clone()?, frame.singleton),
-            Receiver::Class(class) => (class, true),
-            Receiver::Object(class) => (class, false),
+            Receiver::Class(class) => (class.clone(), true),
+            Receiver::Object(class, _) => (class.clone(), false),
         };
         let writer = format!("{method}=");
         let defined = [method, writer.as_str()].iter().any(|m| !matches!(self.index.method(Some(&owner), own, m), Found::None));
