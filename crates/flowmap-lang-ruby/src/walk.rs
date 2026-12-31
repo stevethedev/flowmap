@@ -9,6 +9,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use flowmap_model::model::{D, Datum, Exchange, Parts};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
@@ -212,12 +213,20 @@ enum Handed<'a> {
 }
 
 /// A block written at a call to one of the code's methods, and the frame that wrote it, lent while the method runs
-/// (a block runs in its method's frame): what the method yielded to it and what it handed back.
+/// (a block runs in its method's frame): what the method yielded to it, what it handed back, and what each of its
+/// runs recorded.
 struct Lent<'a> {
     node: Option<BlockNode<'a>>,
     frame: Frame<'a>,
     yielded: BTreeSet<D>,
     gave: BTreeSet<D>,
+    runs: Vec<BlockRun>,
+}
+
+/// The exchanges and data the walk recorded while a block ran, at any depth: the caller's work, not the method's.
+struct BlockRun {
+    asked: Range<usize>,
+    made: Range<usize>,
 }
 
 /// Data changed in place, each with what was written into it.
@@ -456,14 +465,20 @@ impl<'a, 't> Walk<'a, 't> {
             _ if !entered => (Value::default(), Updated::new()),
             Handed::Block(node) => {
                 let owner = std::mem::take(frame);
-                self.blocks.push(Lent { node: Some(node), frame: owner, yielded: BTreeSet::new(), gave: BTreeSet::new() });
+                self.blocks.push(Lent {
+                    node: Some(node),
+                    frame: owner,
+                    yielded: BTreeSet::new(),
+                    gave: BTreeSet::new(),
+                    runs: Vec::new(),
+                });
                 let at_block = Given::Lent(self.blocks.len() - 1);
                 let asked = self.parts.exchanges.len();
                 let ran = self.run(callee, this, args, at_block);
                 // What the caller gave, yielded to its block, and what the callee yielded, handed back, are not new.
                 if let Some(lent) = self.blocks.pop() {
                     *frame = lent.frame;
-                    let used = self.used_below(frame, &ran, asked, born);
+                    let used = self.used_below(&ran, asked, born, &lent.runs);
                     given.extend(lent.gave.difference(&lent.yielded).filter(|d| used.contains(d)));
                     yielded = lent.yielded.into_iter().filter(|d| !given.contains(d)).collect();
                 }
@@ -498,10 +513,12 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// What a call used of what its caller's block handed back: what it returned, gave the exchanges it asked below
     /// it (from exchange `asked` on), made data from (from datum `born` on), or changed data from. What the block's
-    /// own run in `owner`'s frame asks or makes does not count.
-    fn used_below(&self, owner: &Frame<'a>, ran: &(Value, Updated), asked: usize, born: usize) -> BTreeSet<D> {
-        let passed = self.parts.exchanges.get(asked..).unwrap_or_default().iter().filter(|e| e.asker != owner.id);
-        let made = self.parts.data.iter().skip(born).filter(|x| x.created_in.as_deref() != Some(owner.id.as_str()));
+    /// `runs` recorded, at any depth, is the caller's work and does not count.
+    fn used_below(&self, ran: &(Value, Updated), asked: usize, born: usize, runs: &[BlockRun]) -> BTreeSet<D> {
+        let passed = self.parts.exchanges.iter().enumerate().skip(asked);
+        let passed = passed.filter(|(k, _)| !runs.iter().any(|r| r.asked.contains(k))).map(|(_, e)| e);
+        let made = self.parts.data.iter().enumerate().skip(born);
+        let made = made.filter(|(k, _)| !runs.iter().any(|r| r.made.contains(k))).map(|(_, x)| x);
         ran.0
             .data
             .iter()
@@ -1838,8 +1855,11 @@ impl<'a, 't> Walk<'a, 't> {
         for (name, value) in block_params(&node).into_iter().zip(values) {
             self.bind(&mut owner, &name, value, true);
         }
+        let (asked, born) = (self.parts.exchanges.len(), self.parts.data.len());
         let value = node.body().map(|body| self.expr(&mut owner, &body)).unwrap_or_default();
+        let run = BlockRun { asked: asked..self.parts.exchanges.len(), made: born..self.parts.data.len() };
         if let Some(lent) = self.blocks.get_mut(i) {
+            lent.runs.push(run);
             lent.node = Some(node);
             lent.frame = owner;
             lent.gave.extend(value.data.iter().copied());
