@@ -16,8 +16,9 @@ const SHARED = [/^Cargo\.(toml|lock)$/, /^rust-toolchain\.toml$/, /^sidecar\//, 
 const JOBS = {
   rust: [
     /^crates\/(?!flowmap-app\/ui\/)/,
-    // The webview's generated types are compared with the Rust types by a Rust test.
-    /^crates\/flowmap-app\/ui\/src\/bindings\.ts$/,
+    // The webview's code: an app test reads it as Flowmap's `open-folder` use case, and another compares its generated
+    // types (`bindings.ts`) with the Rust types. Its build files and dependencies are not read by a Rust test.
+    /^crates\/flowmap-app\/ui\/src\//,
     /^fixtures\//,
     // Flowmap's own settings: an app test opens them as the app does (use cases, catalog, names) and checks that
     // no call is left unknown. All of the folder, so a settings file that test comes to read is never missed.
