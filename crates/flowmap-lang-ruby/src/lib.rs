@@ -1315,6 +1315,24 @@ part item of items
     }
 
     #[test]
+    fn a_field_given_a_new_object_later_in_the_same_initialize_no_longer_changes_with_the_first() {
+        for second in ["@items = items.dup", "@items = []", "self.items = items.dup"] {
+            let src = format!(
+                "class Cart\n  attr_accessor :items\n\n  def initialize(items)\n    @items = items\n    {second}\n  end\nend\n\nclass App\n  def self.run(x, y)\n    a = Cart.new(x)\n    x << y\n    nil\n  end\nend\n"
+            );
+            let t = trace(&[("cart.rb", src.as_str())], "cart.rb#App.run");
+            assert!(!t.contains("store:cart.rb#Cart#@items : {y}"), "{second}\n{t}");
+        }
+    }
+
+    #[test]
+    fn a_second_objects_initialize_giving_its_field_a_new_object_does_not_end_what_the_first_holds() {
+        let src = "class Cart\n  def initialize(items)\n    @items = []\n    @items = items\n  end\nend\n\nclass App\n  def self.run(x, y, z)\n    a = Cart.new(x)\n    b = Cart.new(z)\n    x << y\n    nil\n  end\nend\n";
+        let t = trace(&[("cart.rb", src)], "cart.rb#App.run");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@items : {y} -> ∅"), "{t}");
+    }
+
+    #[test]
     fn a_write_to_another_objects_field_does_not_end_what_the_others_hold() {
         let src = "class Cart\n  attr_accessor :items\n\n  def initialize(items)\n    @items = items\n  end\nend\n\nclass App\n  def self.run(x, y, list)\n    a = Cart.new(list)\n    b = Cart.new(list)\n    a.items = x\n    list << y\n    nil\n  end\nend\n";
         let t = trace(&[("cart.rb", src)], "cart.rb#App.run");

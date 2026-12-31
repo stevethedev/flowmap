@@ -183,6 +183,8 @@ struct Frame<'a> {
     updated: Updated,
     /// The instance fields' data the box read, each with whether every read was of its own object's field.
     held: BTreeMap<D, bool>,
+    /// Which walk of a body this is: each run of a method, so each `new`'s `initialize`, has its own.
+    run: usize,
 }
 
 /// Data changed in place, each with what was written into it.
@@ -291,6 +293,9 @@ pub(crate) struct Walk<'a, 't> {
     /// Which data hold one object and which are inside another, so a change in place reaches every store that
     /// holds it (Rule 5.2).
     objects: Objects,
+    /// What each `initialize` run's writes gave its object's fields, by run and field, so a later write in the
+    /// same run ends just those links (`Objects::unlink`).
+    set_up: BTreeMap<(usize, D), BTreeSet<D>>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -310,6 +315,7 @@ impl<'a, 't> Walk<'a, 't> {
             empties: BTreeSet::new(),
             ruby_own: BTreeMap::new(),
             objects: Objects::default(),
+            set_up: BTreeMap::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -349,6 +355,7 @@ impl<'a, 't> Walk<'a, 't> {
             inset: BTreeSet::new(),
             updated: Updated::new(),
             held: BTreeMap::new(),
+            run: 0,
         }
     }
 
@@ -366,6 +373,7 @@ impl<'a, 't> Walk<'a, 't> {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(def.location().start_line())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
+        frame.run = self.walks;
         let tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
         self.stack.pop();
         (frame.returned.or(tail), frame.updated)
@@ -540,13 +548,21 @@ impl<'a, 't> Walk<'a, 't> {
         let Some(store) = self.field_store(field) else { return };
         let d = self.store_datum(frame, &store, field.name, at);
         let sets_up = frame.init && on_self && !field.own;
-        // The store is every object's of the class: only a write on the object an earlier write was on can end
-        // what that one left, so a new object's and another object's leave the links.
-        if gives != Gives::OrKept && on_self && !sets_up {
-            self.objects.leave(d);
+        // The store is every object's of the class. A write on `self` ends what an earlier write on it left; in
+        // `initialize` that is only what this run's own writes left, since every earlier object keeps its field.
+        // Another object's write ends nothing: which object it is, is not known.
+        if gives != Gives::OrKept && on_self {
+            if !sets_up {
+                self.objects.leave(d);
+            } else if let Some(old) = self.set_up.remove(&(frame.run, d)) {
+                self.objects.unlink(d, &old);
+            }
         }
         if gives != Gives::New {
             self.objects.assign(d, &value.data, sets_up.then_some(frame.id.as_str()));
+            if sets_up {
+                self.set_up.entry((frame.run, d)).or_default().extend(value.data.iter().copied().filter(|&w| w != d));
+            }
         }
         let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
         let label = self.parts.data.get(d).and_then(|x| x.name.clone());

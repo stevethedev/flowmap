@@ -72,6 +72,17 @@ impl Objects {
         }
     }
 
+    /// `d` no longer holds the object `values` hold: one run gave it another. Its other links stay.
+    pub(crate) fn unlink(&mut self, d: D, values: &BTreeSet<D>) {
+        for w in values {
+            for (from, to) in [(d, *w), (*w, d)] {
+                if let Some(links) = self.same.get_mut(&from) {
+                    links.remove(&to);
+                }
+            }
+        }
+    }
+
     /// What a change in place to `chain` (a datum, then the wholes it is part of) reaches, `chain` left out: what
     /// holds the same object as one of them, or holds what one of them is inside, and so on. Each is `true` when
     /// every link that reaches it was set up by `box_id` (the `initialize` running, or none).
@@ -147,6 +158,17 @@ mod tests {
         assert_eq!(reached(&o, 0), Vec::<D>::new());
         assert_eq!(reached(&o, 1), vec![3]);
         assert_eq!(reached(&o, 2), vec![1, 3]);
+    }
+
+    #[test]
+    fn unlinking_ends_only_the_links_named() {
+        let mut o = Objects::default();
+        o.assign(1, &set(&[0, 2]), None);
+        o.contain(&set(&[3]), 1, None);
+        o.unlink(1, &set(&[0]));
+        assert_eq!(reached(&o, 0), Vec::<D>::new());
+        assert_eq!(reached(&o, 1), vec![2]);
+        assert_eq!(reached(&o, 3), vec![1, 2]);
     }
 
     #[test]
