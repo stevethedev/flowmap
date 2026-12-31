@@ -145,17 +145,19 @@ npm run changeset                                # a changelog note for a change
   up (`holds_self`). A mutator on a local or a parameter of no known class, where the code defines no method of that
   name, changes it in place (walk.rs `changes`, `mutate`, as the Rust walk does): a part changes its whole, a local
   holding a field's datum writes its store (in `initialize`, when every read of it there was of the new object's own
-  field, as initialization: `Frame::held`), what the box made gains deps (`creates {x} from {y}`), and anything else is
-  `updates {x} from {y}`, got back by every caller that passed it in (Rule 5.4) but by none above where it was made
-  (Rule 5.6); `h[k] = v` and `h[k] ||= v` change `h` (a `dynamic-dispatch` gap when the code defines `[]=`). A value of
-  Ruby's own class (a literal, a copy of one, `X.new` for a class the code doesn't define: `ruby_own`, with the class)
-  runs a method the code adds to that class (`class Array; def keep_in`), as a field does; otherwise Ruby's own mutator
-  changes it even when the code defines one of that name elsewhere, and a value that may be of two such classes, one of
-  which the code adds the method to, is a `dynamic-dispatch` gap. Every array literal, `[]` too, is a datum (written to
-  a store, an empty `[]` or `{}` writes no data until something, here or in a callee, changes it: `made_empty`); a
-  literal changed in place is no longer a constant; `dup` and `clone` make a shallow copy, so changing it changes no
-  original but its parts are the original's. Not yet: a store written from a local before the local is changed does not
-  learn the change (`l = []; @items = l; l << x`), globals, superclasses and mixins, blocks given to the code's methods.
+  field, as initialization: `Frame::held`; one a helper hands back is a later write), what the box made gains deps
+  (`creates {x} from {y}`), and anything else is `updates {x} from {y}`, got back by every caller that passed it in
+  (Rule 5.4) but by none above where it was made (Rule 5.6); `h[k] = v` and `h[k] ||= v` change `h` (a
+  `dynamic-dispatch` gap when the code defines `[]=`); on an object whose class the code gives `[]=` (one of the code's,
+  or a reopened `Hash`), `h[k] op= v` runs its `[]`, if any, then its `[]=` (`index_compound`). A value of Ruby's own
+  class (a literal, a copy of one, `X.new` for a class the code doesn't define: `ruby_own`, with the class) runs a
+  method the code adds to that class (`class Array; def keep_in`), as a field does; otherwise Ruby's own mutator changes
+  it even when the code defines one of that name elsewhere, and a value that may be of two such classes, one of which
+  the code adds the method to, is a `dynamic-dispatch` gap. Every array literal, `[]` too, is a datum (written to a
+  store, an empty `[]` or `{}` writes no data until something, here or in a callee, changes it: `made_empty`); a literal
+  changed in place is no longer a constant; `dup` and `clone` make a shallow copy, so changing it changes no original
+  but its parts are the original's. Not yet: a store written from a local before the local is changed does not learn the
+  change (`l = []; @items = l; l << x`), globals, superclasses and mixins, blocks given to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

@@ -131,7 +131,7 @@ impl Value {
 }
 
 /// What a call hands over: values in order, the keywords (`save(doc, tag: "x")`) and whether a block comes with it.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Args {
     positional: Vec<Value>,
     keywords: Option<Value>,
@@ -751,15 +751,23 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// The one class of Ruby's own that every datum of `v` is.
     fn own_class(&self, v: &Value) -> Option<String> {
-        let mut classes = self.own_classes(v)?.into_iter();
-        let class = classes.next()?;
-        classes.next().is_none().then_some(class)
+        Self::only(self.own_classes(v).as_ref())
+    }
+
+    /// The class, when `classes` (`own_classes`) holds one.
+    fn only(classes: Option<&BTreeSet<String>>) -> Option<String> {
+        classes.filter(|cs| cs.len() == 1).and_then(|cs| cs.first().cloned())
     }
 
     /// Every datum of `v` is a value of Ruby's own classes and the code adds no `method` to any of them, so a
     /// mutator on it is Ruby's own, whatever methods of that name the code defines elsewhere.
     fn rubys_own(&self, v: &Value, method: &str) -> bool {
-        self.own_classes(v).is_some_and(|classes| classes.iter().all(|c| matches!(self.index.method(Some(c), false, method), Found::None)))
+        self.adds_none(self.own_classes(v).as_ref(), method)
+    }
+
+    /// `classes` (`own_classes`) are some, and the code adds `method` to none of them.
+    fn adds_none(&self, classes: Option<&BTreeSet<String>>, method: &str) -> bool {
+        classes.is_some_and(|cs| cs.iter().all(|c| matches!(self.index.method(Some(c), false, method), Found::None)))
     }
 
     /// `ys` traced back to what the frame's box has as itself: what it was given or got back (Rule 4.1). A part is
@@ -1069,6 +1077,13 @@ impl<'a, 't> Walk<'a, 't> {
             let whole = receiver.map(|r| self.expr(frame, &r)).unwrap_or_default();
             let keys = self.arguments(frame, args);
             let value = self.expr(frame, &value);
+            let class = whole.class.clone().or_else(|| self.own_class(&whole));
+            if let Some(class) = class
+                && let Found::One(writer) = self.index.method(Some(&class), false, "[]=")
+            {
+                let this = Value { class: Some(class.clone()), ..whole };
+                return Some(self.index_compound(frame, &class, writer, this, keys, value, &node.location()));
+            }
             if whole.class.is_none() && !whole.data.is_empty() {
                 if self.index.has_instance_method("[]=") && !self.rubys_own(&whole, "[]=") {
                     // An object of no known class may be one of the code's whose writer runs here.
@@ -1322,14 +1337,15 @@ impl<'a, 't> Walk<'a, 't> {
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
         let this = self.expr(frame, &receiver);
         let args = self.arguments(frame, c.arguments());
+        let classes = self.own_classes(&this);
         // A value of one of Ruby's own classes that the code adds this method to runs it, as a field's does.
-        if let Some(class) = self.own_class(&this).filter(|_| this.class.is_none()) {
+        if let Some(class) = Self::only(classes.as_ref()).filter(|_| this.class.is_none()) {
             let found = self.index.method(Some(&class), false, &name);
             if !matches!(found, Found::None) {
                 return self.reach(frame, c, found, Value { class: Some(class.clone()), ..this }, args, &format!("{class}#{name}"));
             }
         }
-        let own = self.rubys_own(&this, &name);
+        let own = self.adds_none(classes.as_ref(), &name);
         if let Some(class) = this.class.clone() {
             let found = self.index.method(Some(&class), false, &name);
             if !matches!(found, Found::None) {
@@ -1353,7 +1369,7 @@ impl<'a, 't> Walk<'a, 't> {
             return self.changes(frame, c, &this, &args);
         }
         if COPIES.contains(&name.as_str()) && !is_constant {
-            return self.copy(frame, this, &name, &at);
+            return self.copy(frame, this, Self::only(classes.as_ref()), &name, &at);
         }
         // `X.new` for a class the code does not define (`Set.new`) is one of Ruby's own, or a library's.
         if is_constant && name == "new" {
@@ -1383,11 +1399,35 @@ impl<'a, 't> Walk<'a, 't> {
         this.class.clone().map(|class| Receiver::Object(class, this))
     }
 
+    /// `this[keys] op= value` on an object whose class the code gives `[]=`: its `[]` runs, if the code gives it
+    /// one, then `writer` is handed the keys and what `op` makes from what `[]` gave and `value`.
+    #[expect(clippy::too_many_arguments, reason = "the parts of one index write, each read where it is written")]
+    fn index_compound(
+        &mut self,
+        frame: &mut Frame<'a>,
+        class: &str,
+        writer: Callee<'a>,
+        this: Value,
+        keys: Args,
+        value: Value,
+        at: &Location<'_>,
+    ) -> Value {
+        let old = match self.index.method(Some(class), false, "[]") {
+            Found::One(reader) => self.call_method(frame, reader, this.clone(), keys.clone(), at),
+            _ => Value::default(),
+        };
+        let new = old.or(value);
+        let mut args = keys;
+        args.positional.push(new.clone());
+        self.call_method(frame, writer, this, args, at);
+        new
+    }
+
     /// `this.dup` or `this.clone`: a shallow copy the box makes, so its parts are the original's parts, of the
     /// original's class.
-    fn copy(&mut self, frame: &Frame<'a>, this: Value, name: &str, at: &Location<'_>) -> Value {
+    fn copy(&mut self, frame: &Frame<'a>, this: Value, class: Option<String>, name: &str, at: &Location<'_>) -> Value {
         let copy = self.made(frame, this.data.clone(), at, Some(format!("{name}()")));
-        if let Some(class) = self.own_class(&this) {
+        if let Some(class) = class {
             self.ruby_own.insert(copy, class);
         }
         Value { data: BTreeSet::from([copy]), ..this }

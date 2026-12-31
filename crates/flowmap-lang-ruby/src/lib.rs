@@ -1027,6 +1027,41 @@ part item of items
     }
 
     #[test]
+    fn an_index_op_write_on_a_literal_runs_the_reader_and_writer_the_code_adds_to_its_class() {
+        let ext = ("ext.rb", "class Hash\n  def [](k)\n    @asked = k\n  end\n\n  def []=(k, v)\n    @put = v\n  end\nend\n");
+        for change in ["h[key] = item", "h[key] ||= item", "h[key] += item", "h[key] &&= item"] {
+            let app = format!("class App\n  def self.run(item, key)\n    h = {{}}\n    {change}\n    nil\n  end\nend\n");
+            let t = trace(&[ext, ("app.rb", &app)], "app.rb#App.run");
+            assert!(!t.contains("dynamic-dispatch"), "{change}: {t}");
+            assert!(t.contains("exchange app.rb#App.run -> ext.rb#Hash#[]= : {h, item, key}"), "{change}: {t}");
+            let reads = change != "h[key] = item";
+            assert_eq!(t.contains("exchange app.rb#App.run -> ext.rb#Hash#[] : {h, key}"), reads, "{change}: {t}");
+        }
+    }
+
+    #[test]
+    fn an_index_or_write_on_an_object_of_a_class_with_a_writer_runs_it() {
+        let src = [(
+            "memo.rb",
+            "class Memo\n  def []=(k, v)\n    @put = v\n  end\n\n  def self.run(item, key)\n    memo = Memo.new\n    \
+             memo[key] ||= item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "memo.rb#Memo.run");
+        assert!(t.contains("exchange memo.rb#Memo.run -> memo.rb#Memo#[]= : {item, key, memo} -> {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_change_in_initialize_to_a_field_a_helper_hands_back_is_no_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def initialize(item)\n    @tags = []\n    tags = own_tags\n    tags << item\n  end\n\n  \
+             def own_tags\n    @tags\n  end\n\n  def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@tags : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
     fn a_mutator_on_a_local_holding_a_ruby_collection_is_rubys_own_though_the_code_defines_it() {
         let stack = ("stack.rb", "class Stack\n  def <<(x)\n    x\n  end\n\n  def []=(k, v)\n    v\n  end\nend\n");
         for (made, change, from) in [
