@@ -795,6 +795,18 @@ part items of order
     }
 
     #[test]
+    fn an_index_write_through_an_attr_of_a_local_holding_self_in_initialize_is_initialization() {
+        let src = [(
+            "memo.rb",
+            "class Memo\n  attr_reader :cache, :seen\n\n  def initialize(key, made)\n    me = self\n    me.cache[key] = made\n    \
+             me.seen[key] ||= made\n  end\n\n  def self.make(key, made)\n    Memo.new(key, made).cache\n  end\nend\n",
+        )];
+        let t = trace(&src, "memo.rb#Memo.make");
+        assert!(t.contains("exchange memo.rb#Memo#initialize -> store:memo.rb#Memo#@cache : {key, made} -> ∅"), "{t}");
+        assert!(!t.contains("@seen"), "{t}");
+    }
+
+    #[test]
     fn an_index_or_write_through_an_attr_reads_then_writes_its_field() {
         let src = [("memo.rb", "class Memo\n  attr_reader :cache\n\n  def get(key, made)\n    self.cache[key] ||= made\n  end\nend\n")];
         let t = trace(&src, "memo.rb#Memo#get");
