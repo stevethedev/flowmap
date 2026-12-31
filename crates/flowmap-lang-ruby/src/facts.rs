@@ -18,7 +18,7 @@ pub(crate) struct FileFacts {
     pub(crate) methods: Vec<MethodFact>,
     /// The classes and modules it opens, by their full names.
     pub(crate) owners: BTreeSet<String>,
-    /// Fields written with a new object (`@client = Client.new`), in the order they are written.
+    /// Fields written with a new object (`@client = Client.new`, `@items = []`), in the order they are written.
     pub(crate) fields: Vec<FieldNew>,
     /// Fields `attr_reader`, `attr_writer`, `attr_accessor` and `attr` make methods for, in the order they are
     /// written.
@@ -38,7 +38,9 @@ pub(crate) struct AttrFact {
     pub(crate) writes: bool,
 }
 
-/// `@x = K.new` or `@x ||= K.new`, `K` a constant: the field holds an object of `K` (Rule 1.16).
+/// `@x = K.new` or `@x ||= K.new`, `K` a constant: the field holds an object of `K` (Rule 1.16). A literal array,
+/// hash or string is an `Array`, `Hash` or `String`. A value whose class the facts cannot tell (a parameter, what a
+/// call returns) is a write of no class; `nil` and literal numbers and symbols are no fact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FieldNew {
     /// The class or module whose field it is.
@@ -48,8 +50,9 @@ pub(crate) struct FieldNew {
     pub(crate) own: bool,
     /// As written, with its `@` or `@@`.
     pub(crate) name: String,
-    /// The class as written (`Client`, `Api::Client`), looked up from the owner like any constant.
-    pub(crate) class: String,
+    /// The class as written (`Client`, `Api::Client`), looked up from the owner like any constant; `None` when
+    /// the facts cannot tell it.
+    pub(crate) class: Option<String>,
 }
 
 /// A `def`.
@@ -237,10 +240,8 @@ impl Reader {
     /// A write of `value` to the field `name`: a fact when `value` is `K.new(…)`. Outside a method, a class
     /// body's fields are the class's own.
     fn field(&mut self, name: String, value: &Node<'_>) {
-        let Some(call) = value.as_call_node() else { return };
-        let Some(receiver) = call.receiver() else { return };
-        let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
-        if !is_constant || call.name().as_slice() != b"new" || makes_a_class(&call) {
+        let class = made_class(value);
+        if class.is_none() && holds_no_object(value) {
             return;
         }
         let (owner, singleton) = match &self.def {
@@ -249,8 +250,37 @@ impl Reader {
         };
         let Some(owner) = owner else { return };
         let own = singleton || name.starts_with("@@");
-        self.fields.push(FieldNew { owner, own, name, class: constant(&receiver) });
+        self.fields.push(FieldNew { owner, own, name, class });
     }
+}
+
+/// Whether `value` is `nil` or a literal no method of the code's classes is called on.
+const fn holds_no_object(value: &Node<'_>) -> bool {
+    value.as_nil_node().is_some()
+        || value.as_integer_node().is_some()
+        || value.as_float_node().is_some()
+        || value.as_rational_node().is_some()
+        || value.as_imaginary_node().is_some()
+        || value.as_symbol_node().is_some()
+        || value.as_true_node().is_some()
+        || value.as_false_node().is_some()
+}
+
+/// The class of the object `value` makes: `K` for `K.new(…)`, Ruby's own for a literal array, hash or string.
+fn made_class(value: &Node<'_>) -> Option<String> {
+    if value.as_array_node().is_some() {
+        return Some("Array".to_owned());
+    }
+    if value.as_hash_node().is_some() {
+        return Some("Hash".to_owned());
+    }
+    if value.as_string_node().is_some() || value.as_interpolated_string_node().is_some() {
+        return Some("String".to_owned());
+    }
+    let call = value.as_call_node()?;
+    let receiver = call.receiver()?;
+    let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
+    (is_constant && call.name().as_slice() == b"new" && !makes_a_class(&call)).then(|| constant(&receiver))
 }
 
 impl<'pr> Visit<'pr> for Reader {
@@ -488,7 +518,7 @@ mod tests {
         )
         .unwrap();
         let got: Vec<(&str, bool, &str, &str)> =
-            f.fields.iter().map(|w| (w.owner.as_str(), w.own, w.name.as_str(), w.class.as_str())).collect();
+            f.fields.iter().filter_map(|w| Some((w.owner.as_str(), w.own, w.name.as_str(), w.class.as_deref()?))).collect();
         assert_eq!(
             got,
             [
@@ -499,6 +529,23 @@ mod tests {
                 ("Service", true, "@y", "Y::Z"),
             ]
         );
+    }
+
+    #[test]
+    fn fields_written_with_a_literal_collection_hold_ruby_s_own_class() {
+        let f = read("class Cart\n  def initialize\n    @items = []\n    @index = {}\n    @note = \"\"\n    @n = 1\n  end\nend\n").unwrap();
+        let got: Vec<(&str, Option<&str>)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_deref())).collect();
+        assert_eq!(got, [("@items", Some("Array")), ("@index", Some("Hash")), ("@note", Some("String"))]);
+    }
+
+    #[test]
+    fn fields_written_from_a_value_of_no_known_class_are_facts_with_no_class() {
+        let f = read(
+            "class App\n  def initialize(out)\n    @out = out\n    @made = build\n    @none = nil\n    @n = 1\n    @k = :k\n  end\nend\n",
+        )
+        .unwrap();
+        let got: Vec<(&str, Option<&str>)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_deref())).collect();
+        assert_eq!(got, [("@out", None), ("@made", None)]);
     }
 
     #[test]

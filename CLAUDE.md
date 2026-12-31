@@ -130,8 +130,17 @@ npm run changeset                                # a changelog note for a change
   (also `||=`, `&&=`) as reads and writes of `@items` by the calling box, no box of their own; a `def` of the same name
   wins, for the reader and the writer apart (`c.count += x` runs `def count` or reads `@count`, then runs `def count=`
   or writes it; on an object of no known class it is a `dynamic-dispatch` gap), and `self.x =` in `initialize` is
-  initialization. Not yet: mutating calls on a field (`@items << x`, Rule 5), globals,
-  superclasses and mixins, blocks given to the code's methods.
+  initialization. Ruby's own mutators on a field (walk.rs `MUTATORS`: `@items << x`, `push`, `@h[k] = v`, `merge!`;
+  not `save!` or `update`, a model's) write its store from their arguments without reading it (Rule 5.2), and from
+  what their block decided with; one that hands back what it held (`shift`, `pop`) or takes a block reads it too.
+  `@cache[k] ||= v` (and `op=`, `&&=`) reads the field, or its part `k`, then writes it. A key is written from only
+  when it is data. Chains that hand the field back (`@items << a << b`) all write it. A field of a class that defines
+  the method runs it; one only ever written a class the code doesn't define (`Set.new`, or a literal `[]`, `{}`, `""`,
+  facts too) is Ruby's own, though the code has a method of that name, unless some write gives it a value of no class
+  the facts can tell (a parameter: facts.rs `FieldNew` with no class, `Index::field_unknown`). A mutator given a block
+  hands back the field, a taker an element. Not yet: mutation of locals and parameters (Rule 5.2), through attrs
+  (`cart.items << x`) and through callees (Rule 5.4), globals, superclasses and mixins, blocks given to the code's
+  methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
