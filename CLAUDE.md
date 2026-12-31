@@ -152,7 +152,7 @@ npm run changeset                                # a changelog note for a change
   consumes, so the system view joins them (tests/system.rs). A fluent entry on a class's own method hands back the class
   itself (walk.rs `Value::itself`, `class_call`): `ReceiptJob.set(wait: 5.minutes).perform_later` goes to `receipt-job`
   (built in: ActiveJob's `Base.set`, Sidekiq's `Job.set`). An entry on an action (an instance method of a class from
-  `ActionController::Base` or `API`: lib.rs `is_action`) gets back only what it delivered and changed, not what it
+  `ActionController::Base` or `API`: lib.rs `in_controller`) gets back only what it delivered and changed, not what it
   returns, as Rails ignores that. Not yet: a job enqueued on a value of no known class, `Database.<model>` per model,
   `params` given by the actor rather than asked of it, relations as objects (`Order.where(…).each`), Rails' logger,
   mailers, callbacks (`before_action`, `after_commit`), an action's implicit render (its view and the instance

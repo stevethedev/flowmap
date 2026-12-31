@@ -123,7 +123,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
     let (mut got, changes) = walk.enter(Callee::defined(file, m), params);
     let mut parts = walk.parts;
     // Rails sends what a controller's action renders or redirects to, not what the action returns.
-    if is_action(&index, m) {
+    if in_controller(&index, m) {
         got.clear();
     }
     parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
@@ -164,7 +164,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
 /// Whether `m` is an instance method of a class that comes from one of Rails' controllers (`ActionController::Base`,
 /// `ActionController::API`). Facts do not record visibility, so a private helper (`story_params`) counts too: an entry
 /// on one gets back only what it delivered and changed.
-fn is_action(index: &Index<'_>, m: &MethodFact) -> bool {
+fn in_controller(index: &Index<'_>, m: &MethodFact) -> bool {
     let Some(owner) = m.owner.as_deref().filter(|_| !m.singleton) else { return false };
     index.outside_ancestors(owner, false).iter().any(|a| a.starts_with("ActionController::"))
 }
