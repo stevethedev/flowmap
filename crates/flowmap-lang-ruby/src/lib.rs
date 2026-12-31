@@ -1127,6 +1127,108 @@ part items of order
         assert!(!t.contains("store:cart.rb#Cart#@items"), "{t}");
     }
 
+    // Taking a value apart (Rule 4.4): a block with several parameters given one value, and an assignment to several
+    // names, give each name a part by its place; names in parentheses take their own value apart.
+
+    #[test]
+    fn a_block_with_several_parameters_takes_one_yielded_value_apart() {
+        let app = "class App\n  def self.go(pair)\n    seen = nil\n    each_pair_of(pair) { |a, b| seen = b }\n    seen\n  end\n\n  def self.each_pair_of(pair)\n    yield pair\n  end\nend\n";
+        let expected = "\
+actor Host : entry app.rb#App.go
+exchange actor:Host -> app.rb#App.go : {pair} -> {b}
+exchange app.rb#App.go -> app.rb#App.each_pair_of : {b, pair} -> {b}
+part b of pair
+";
+        assert_eq!(trace(&[("app.rb", app)], "app.rb#App.go"), expected);
+        // Given several values, or with one parameter, the block takes each whole; in parentheses, one apart.
+        let whole = "class App\n  def self.go(pair, z)\n    seen = nil\n    two(pair, z) { |p, c| seen = p }\n    seen\n  end\n\n  def self.two(pair, z)\n    yield pair, z\n  end\nend\n";
+        assert!(trace(&[("app.rb", whole)], "app.rb#App.go").contains("exchange actor:Host -> app.rb#App.go : {pair, z} -> {pair}\n"));
+        let nested = whole.replace("|p, c| seen = p", "|(a, b), c| seen = b");
+        let t = trace(&[("app.rb", &nested)], "app.rb#App.go");
+        assert!(t.contains("exchange actor:Host -> app.rb#App.go : {pair, z} -> {b}\n") && t.contains("part b of pair\n"), "{t}");
+    }
+
+    #[test]
+    fn a_hash_s_each_takes_each_pair_apart_and_each_with_index_does_not() {
+        let app = "class App\n  def self.go(h)\n    seen = nil\n    h.each { |k, v| seen = v }\n    seen\n  end\nend\n";
+        let expected = "\
+actor Host : entry app.rb#App.go
+exchange actor:Host -> app.rb#App.go : {h} -> {v}
+part v of h
+";
+        assert_eq!(trace(&[("app.rb", app)], "app.rb#App.go"), expected);
+        // `each_with_index` yields an element and its index, so the element is whole; `each_with_object` hands the memo.
+        let indexed =
+            "class App\n  def self.go(list)\n    seen = nil\n    list.each_with_index { |x, i| seen = x }\n    seen\n  end\nend\n";
+        let each = indexed.replace("each_with_index { |x, i|", "each { |x|");
+        assert_eq!(trace(&[("app.rb", indexed)], "app.rb#App.go"), trace(&[("app.rb", &each)], "app.rb#App.go"));
+        let index = indexed.replace("seen = x", "seen = i");
+        assert!(trace(&[("app.rb", &index)], "app.rb#App.go").contains("exchange actor:Host -> app.rb#App.go : {list} -> ∅\n"));
+        let handed = "class App\n  def self.go(list, memo)\n    list.each_with_object(memo) { |x, m| m << x }\n    memo\n  end\nend\n";
+        // `inject` with no memo starts from an element: the accumulator is not that element's name.
+        let summed = "class App\n  def self.go(list)\n    total = nil\n    list.inject { |sum, x| total = x }\n    total\n  end\nend\n";
+        assert!(trace(&[("app.rb", summed)], "app.rb#App.go").contains("-> {x}\n"));
+        let t = trace(&[("app.rb", handed)], "app.rb#App.go");
+        assert!(t.contains("annotate app.rb#App.go : updates {memo} from {list}\n"), "{t}");
+    }
+
+    #[test]
+    fn an_assignment_to_several_names_takes_a_value_apart() {
+        let app = "class App\n  def self.go(list)\n    first, (a, b), *rest = list\n    rest\n  end\nend\n";
+        let expected = "\
+actor Host : entry app.rb#App.go
+exchange actor:Host -> app.rb#App.go : {list} -> {rest}
+annotate app.rb#App.go : creates {rest} from {list}
+";
+        assert_eq!(trace(&[("app.rb", app)], "app.rb#App.go"), expected);
+        let nested = trace(&[("app.rb", &app.replace("    rest\n", "    b\n"))], "app.rb#App.go");
+        assert!(nested.contains("-> {b}\n") && nested.contains("part b of list\n"), "{nested}");
+        let last = "class App\n  def self.go(list)\n    *init, last = list\n    last\n  end\nend\n";
+        assert!(trace(&[("app.rb", last)], "app.rb#App.go").contains("part last of list\n"));
+        let splat = "class App\n  def self.go(pair)\n    a, b = *pair\n    b\n  end\nend\n";
+        assert!(trace(&[("app.rb", splat)], "app.rb#App.go").contains("part b of pair\n"));
+        // A rest of several values is a new array too: changing it changes none of them.
+        let several = "class App\n  def self.go(x, y)\n    a, *rest = x, y\n    rest << 1\n    rest\n  end\nend\n";
+        let t = trace(&[("app.rb", several)], "app.rb#App.go");
+        assert!(t.contains("annotate app.rb#App.go : creates {rest} from {y}\n") && !t.contains("updates"), "{t}");
+        let yielded = "class App\n  def self.go(x, y)\n    two(x, y) { |*r| r << 1 }\n    nil\n  end\n\n  def self.two(x, y)\n    yield x, y\n  end\nend\n";
+        let t = trace(&[("app.rb", yielded)], "app.rb#App.go");
+        assert!(!t.contains("updates"), "{t}");
+        // `a, b = [pair]` gives `a` the whole of `pair`.
+        let listed = "class App\n  def self.go(pair)\n    a, b = [pair]\n    a\n  end\nend\n";
+        assert!(trace(&[("app.rb", listed)], "app.rb#App.go").contains("exchange actor:Host -> app.rb#App.go : {pair} -> {pair}\n"));
+    }
+
+    #[test]
+    fn an_assignment_to_several_fields_writes_each_store() {
+        let app = "class App\n  def self.go(x, y)\n    @a, $b = x, y\n    nil\n  end\nend\n";
+        let expected = "\
+actor Host : entry app.rb#App.go
+exchange actor:Host -> app.rb#App.go : {x, y} -> ∅
+exchange app.rb#App.go -> store:app.rb#$b : {y} -> ∅
+exchange app.rb#App.go -> store:app.rb#App.@a : {x} -> ∅
+annotate store:app.rb#$b : updates {b} from {y}
+annotate store:app.rb#App.@a : updates {a} from {x}
+";
+        assert_eq!(trace(&[("app.rb", app)], "app.rb#App.go"), expected);
+        // Each field's class is the one its own value makes, so its methods run from any method.
+        let classes = "class Repo\n  def save(x)\n    @saved = x\n  end\nend\n\nclass Log\n  def write(x)\n    @line = x\n  end\nend\n\nclass App\n  def initialize\n    @repo, @log = Repo.new, Log.new\n  end\n\n  def go(x)\n    @repo.save(x)\n    @log.write(x)\n  end\nend\n";
+        let t = trace(&[("app.rb", classes)], "app.rb#App#go");
+        for line in [
+            "exchange app.rb#App#go -> app.rb#Repo#save : {repo, x} -> {x}\n",
+            "exchange app.rb#App#go -> app.rb#Log#write : {log, x} -> {x}\n",
+        ] {
+            assert!(t.contains(line), "{line}{t}");
+        }
+        let f = facts::read(
+            "class App\n  def go(pair)\n    @a, *@rest = pair\n    $g, @c = 1, Repo.new\n    @d, @e = [Repo.new]\n  end\nend\n",
+        )
+        .unwrap();
+        let fields: Vec<(&str, Option<&str>)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_deref())).collect();
+        assert_eq!(fields, [("@a", None), ("@rest", Some("Array")), ("@c", Some("Repo")), ("@d", Some("Repo"))]);
+        assert_eq!(f.globals.get("$g"), Some(&true));
+    }
+
     // Global variables are stores too (Rule 3): one per name, in the first file (in path order) that writes it, else
     // the first that reads it. Ruby's own (`$stdout`, `$0`, `$LOAD_PATH`) are not the code's.
 

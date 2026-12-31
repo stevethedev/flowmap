@@ -476,10 +476,7 @@ impl<'a, 't> Walk<'a, 't> {
         let mut yielded = BTreeSet::new();
         let (got, updated) = match block {
             Handed::Block(node) if !entered => {
-                let names = block_params(&node);
-                for name in names {
-                    self.bind(frame, &name, Value::default(), true);
-                }
+                self.bind_block(frame, &node, Args::default());
                 node.body().map(|body| self.expr(frame, &body));
                 (Value::default(), Updated::new())
             }
@@ -880,7 +877,7 @@ impl<'a, 't> Walk<'a, 't> {
             self.store_read(frame, &store, d, &at);
         }
         let each = self.element(&Value::of(d));
-        let decided = self.block(frame, c, &each);
+        let decided = self.block(frame, c, vec![each.clone()]);
         let keys = if method == "[]=" { args.positional.len().saturating_sub(1) } else { 0 };
         let mut written: BTreeSet<D> = BTreeSet::new();
         for (i, v) in args.positional.iter().chain(&args.keywords).enumerate() {
@@ -935,7 +932,7 @@ impl<'a, 't> Walk<'a, 't> {
     fn changes(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, this: &Value, args: &Args) -> Value {
         let method = text(&c.name());
         let each = self.element(this);
-        let decided = self.block(frame, c, &each);
+        let decided = self.block(frame, c, vec![each.clone()]);
         let keys = if method == "[]=" { args.positional.len().saturating_sub(1) } else { 0 };
         let mut from: BTreeSet<D> = BTreeSet::new();
         for (i, v) in args.positional.iter().chain(&args.keywords).enumerate() {
@@ -1376,20 +1373,146 @@ impl<'a, 't> Walk<'a, 't> {
         None
     }
 
-    /// `a, b = x, y` binds each name to its value; `a, b = pair` takes `pair` apart (Rule 4.4).
+    /// `a, @b, $c = x, y, z` gives each target its value in order, a `*rest` what is left; `a, (b, c), *d = list`
+    /// and `a, b = *list` take `list` apart (Rule 4.4). A field is written as `@b = y` writes it (Rule 3).
     fn multi_write(&mut self, frame: &mut Frame<'a>, m: &ruby_prism::MultiWriteNode<'a>) {
-        let names: Vec<Option<String>> = m.lefts().iter().map(|t| t.as_local_variable_target_node().map(|n| text(&n.name()))).collect();
+        let at = m.location();
+        let targets = Spread::new(m.lefts().iter(), m.rest(), m.rights().iter());
         let value = m.value();
-        let values: Vec<Value> = if let Some(a) = value.as_array_node() {
-            a.elements().iter().map(|e| self.expr(frame, &e)).collect()
-        } else {
+        let Some(list) = value.as_array_node() else {
             let whole = self.expr(frame, &value);
-            (0..names.len()).map(|i| self.project(&whole, &i.to_string(), false)).collect()
+            return self.take_apart(frame, &targets, &whole, &at);
         };
-        for (name, v) in names.into_iter().zip(values) {
-            if let Some(name) = name {
-                self.bind(frame, &name, v, true);
+        let elements: Vec<Node<'a>> = list.elements().iter().collect();
+        if let [one] = elements.as_slice()
+            && let Some(splat) = one.as_splat_node()
+        {
+            let whole = splat.expression().map(|e| self.expr(frame, &e)).unwrap_or_default();
+            return self.take_apart(frame, &targets, &whole, &at);
+        }
+        let values = elements.into_iter().map(|e| self.bound(frame, &unsplat(e))).collect();
+        self.spread(frame, &targets, values, &at);
+    }
+
+    /// The block `b`'s parameters (`|a, (b, c), *d|`, `it`, `_1`) take what it is `given`: in order, or, when it has
+    /// several and is given one value, that value taken apart, as Ruby's blocks take it (`pairs.each { |k, v| }`).
+    /// Keyword parameters take keywords by name; a block with none takes them as its last value.
+    fn bind_block(&mut self, frame: &mut Frame<'a>, b: &BlockNode<'a>, mut given: Args) {
+        let Some(params) = b.parameters() else { return };
+        let targets = if let Some(p) = params.as_block_parameters_node() {
+            let Some(p) = p.parameters() else { return };
+            let keywords: Vec<facts::Param> =
+                facts::params(&p).into_iter().filter(|p| matches!(p.kind, ParamKind::Keyword | ParamKind::KeywordRest)).collect();
+            if !keywords.is_empty() {
+                let by_name = Args { positional: Vec::new(), keywords: given.keywords.take() };
+                for (name, value) in bind_params(&keywords, by_name) {
+                    self.bind(frame, &name, value, true);
+                }
             }
+            Spread::new(p.requireds().iter().chain(p.optionals().iter()), p.rest(), p.posts().iter())
+        } else if params.as_it_parameters_node().is_some() {
+            Spread { before: vec![Target::Local("it".to_owned())], ..Spread::default() }
+        } else if let Some(n) = params.as_numbered_parameters_node() {
+            Spread { before: (1..=n.maximum()).map(|i| Target::Local(format!("_{i}"))).collect(), ..Spread::default() }
+        } else {
+            return;
+        };
+        given.positional.extend(given.keywords.take());
+        let at = b.location();
+        if let [one] = given.positional.as_slice()
+            && targets.splats()
+        {
+            let whole = one.clone();
+            return self.take_apart(frame, &targets, &whole, &at);
+        }
+        self.spread(frame, &targets, given.positional, &at);
+    }
+
+    /// `targets` take `values` in order: those before the rest first, then those after it, and the rest a new array
+    /// made from what is left. A target given nothing still binds its name, to nothing.
+    fn spread(&mut self, frame: &mut Frame<'a>, targets: &Spread<'_>, values: Vec<Value>, at: &Location<'_>) {
+        let mut values = values.into_iter();
+        for t in &targets.before {
+            let v = values.next().unwrap_or_default();
+            self.assign(frame, t, v, at);
+        }
+        let left: Vec<Value> = values.collect();
+        let (middle, tail) = left.split_at(left.len().saturating_sub(targets.after.len()));
+        if let Some((rest, made_at)) = &targets.rest {
+            let data = middle.iter().flat_map(|v| v.data.iter().copied()).collect();
+            let v = self.new_array(frame, data, made_at);
+            self.assign(frame, rest, v, at);
+        }
+        let mut tail = tail.iter().cloned();
+        for t in &targets.after {
+            let v = tail.next().unwrap_or_default();
+            self.assign(frame, t, v, at);
+        }
+    }
+
+    /// `targets` take `whole` apart (Rule 4.4): each a part of it by its place, `0` on from the start and `-1` on
+    /// from the end, and the rest a new array made from it.
+    fn take_apart(&mut self, frame: &mut Frame<'a>, targets: &Spread<'_>, whole: &Value, at: &Location<'_>) {
+        self.take_apart_at(frame, targets, whole, None, at);
+    }
+
+    /// `targets` take apart the piece of `whole` at `path` (`None`: `whole` itself). Names in parentheses take their
+    /// piece apart in turn, so `b` of `(a, b), c = list` is the part `0.1` of `list`.
+    fn take_apart_at(&mut self, frame: &mut Frame<'a>, targets: &Spread<'_>, whole: &Value, path: Option<&str>, at: &Location<'_>) {
+        let n = targets.after.len();
+        let places = targets.before.iter().enumerate().map(|(i, t)| (i.to_string(), t));
+        let from_end = targets.after.iter().enumerate().map(|(j, t)| (format!("-{}", n - j), t));
+        for (place, t) in places.chain(from_end) {
+            let key = path.map_or_else(|| place.clone(), |p| format!("{p}.{place}"));
+            if let Target::Apart(inner) = t {
+                self.take_apart_at(frame, inner, whole, Some(&key), at);
+            } else {
+                let v = self.piece(whole, &key);
+                self.assign(frame, t, v, at);
+            }
+        }
+        if let Some((rest, made_at)) = &targets.rest {
+            let source = path.map_or_else(|| whole.clone(), |p| self.piece(whole, p));
+            let v = self.new_array(frame, source.data, made_at);
+            self.assign(frame, rest, v, at);
+        }
+    }
+
+    /// A `*rest`: a new array the box makes from `data`, so changing it changes none of them.
+    fn new_array(&mut self, frame: &Frame<'a>, data: BTreeSet<D>, at: &Location<'_>) -> Value {
+        let v = self.made_from(frame, data, at);
+        self.ruby_own.extend(v.data.iter().map(|&d| (d, "Array".to_owned())));
+        v
+    }
+
+    /// What place `key` of `whole` holds. A piece of an element is an element of its collection too (the key and the
+    /// value of `h.each { |k, v| }` are `h`'s), keyed apart from the collection's own parts by `[]`.
+    fn piece(&mut self, whole: &Value, key: &str) -> Value {
+        if let Some(v) = whole.fields.get(key) {
+            return v.clone();
+        }
+        let data = whole
+            .data
+            .iter()
+            .map(|&d| match self.parts.data.get(d).and_then(|x| x.part_of) {
+                Some((collection, true)) => self.part(collection, &format!("[]{key}"), true, false),
+                _ => self.part(d, key, false, false),
+            })
+            .collect();
+        Value { data, ..Value::default() }
+    }
+
+    /// `target` takes `value`: a local holds it, a field is written with it, and names in parentheses take it apart.
+    fn assign(&mut self, frame: &mut Frame<'a>, target: &Target<'_>, value: Value, at: &Location<'_>) {
+        match target {
+            Target::Local(name) => self.bind(frame, name, value, true),
+            Target::Field(name) => {
+                if let Some(field) = Field::of(frame, name) {
+                    self.field_write(frame, &field, &value, at, true, Gives::Value);
+                }
+            }
+            Target::Apart(inner) => self.take_apart(frame, inner, &value, at),
+            Target::Unseen => {}
         }
     }
 
@@ -1689,8 +1812,8 @@ impl<'a, 't> Walk<'a, 't> {
             return made;
         }
         if SAME.contains(&name.as_str()) {
-            let each = self.element(&this);
-            self.block(frame, c, &each);
+            let yielded = self.yields(&name, Some(&this), &args);
+            self.block(frame, c, yielded);
             return this;
         }
         self.outside(frame, c, Some(&this), &args)
@@ -1849,25 +1972,38 @@ impl<'a, 't> Walk<'a, 't> {
     fn outside(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, receiver: Option<&Value>, args: &Args) -> Value {
         let mut deps: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
         deps.extend(args.data());
-        let each = receiver.map(|r| self.element(r)).unwrap_or_default();
-        deps.extend(self.block(frame, c, &each).data);
+        let yielded = self.yields(&text(&c.name()), receiver, args);
+        deps.extend(self.block(frame, c, yielded).data);
         Value::of(self.made(frame, deps, &c.location(), Some(format!("{}()", text(&c.name())))))
     }
 
+    /// What Ruby's own method `name` on `receiver` yields its block: the receiver (`tap`, `then`), an element and its
+    /// index (`each_with_index`), an element and the memo it is handed (`each_with_object`), the memo and an element
+    /// (`inject`, `reduce`; with no memo the first is an element too, already the second), and otherwise an element.
+    fn yields(&mut self, name: &str, receiver: Option<&Value>, args: &Args) -> Vec<Value> {
+        let each = receiver.map(|r| self.element(r)).unwrap_or_default();
+        let memo = args.positional.first().cloned();
+        match name {
+            "tap" | "then" | "yield_self" => vec![receiver.cloned().unwrap_or_default()],
+            "each_with_index" | "with_index" => vec![each, Value::default()],
+            "each_with_object" | "with_object" => vec![each, memo.unwrap_or_default()],
+            "inject" | "reduce" => vec![memo.unwrap_or_default(), each],
+            _ => vec![each],
+        }
+    }
+
     /// The block a call is given, run in the frame that writes it (a block sees its method's locals), its
-    /// parameters bound to `each`; what it gives. A block passed as `&name` is that value.
-    fn block(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, each: &Value) -> Value {
+    /// parameters bound to what is `yielded`; what it gives. A block passed as `&name` is that value.
+    fn block(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, yielded: Vec<Value>) -> Value {
         let Some(block) = c.block() else { return Value::default() };
         if let Some(arg) = block.as_block_argument_node() {
             if forwards(frame, &arg) {
-                return self.yield_to(frame, Args { positional: vec![each.clone()], keywords: None });
+                return self.yield_to(frame, Args { positional: yielded, keywords: None });
             }
             return arg.expression().map(|e| self.expr(frame, &e)).unwrap_or_default();
         }
         let Some(b) = block.as_block_node() else { return Value::default() };
-        for name in block_params(&b) {
-            self.bind(frame, &name, each.clone(), true);
-        }
+        self.bind_block(frame, &b, Args { positional: yielded, keywords: None });
         b.body().map(|body| self.expr(frame, &body)).unwrap_or_default()
     }
 
@@ -1933,10 +2069,7 @@ impl<'a, 't> Walk<'a, 't> {
             self.parts.gaps.insert((frame.id.clone(), "unresolved-call yield to a block already running".to_owned()));
             return Value::default();
         };
-        let values = args.positional.into_iter().chain(args.keywords);
-        for (name, value) in block_params(&node).into_iter().zip(values) {
-            self.bind(&mut owner, &name, value, true);
-        }
+        self.bind_block(&mut owner, &node, args);
         let (asked, born) = (self.parts.exchanges.len(), self.parts.data.len());
         let value = node.body().map(|body| self.expr(&mut owner, &body)).unwrap_or_default();
         let run = BlockRun { asked: asked..self.parts.exchanges.len(), made: born..self.parts.data.len() };
@@ -1993,16 +2126,72 @@ fn is_block_param(frame: &Frame<'_>, node: &Node<'_>) -> bool {
     })
 }
 
-/// The names a block's parameters bind: written ones, `it`, or `_1` to `_9`.
-fn block_params(b: &BlockNode<'_>) -> Vec<String> {
-    let Some(params) = b.parameters() else { return Vec::new() };
-    if let Some(p) = params.as_block_parameters_node() {
-        return p.parameters().map(|p| facts::params(&p).into_iter().map(|p| p.name).collect()).unwrap_or_default();
+/// What one name of a destructuring takes (a block's parameters, `a, b = pair`): a local, a field, names in
+/// parentheses taking one value apart (`(a, b)`), or nothing the walk follows (a bare `*`, `self.x`, `h[k]`).
+enum Target<'n> {
+    Local(String),
+    Field(String),
+    Apart(Spread<'n>),
+    Unseen,
+}
+
+impl<'n> Target<'n> {
+    fn of(node: &Node<'n>) -> Self {
+        let local = node
+            .as_local_variable_target_node()
+            .map(|n| n.name())
+            .or_else(|| node.as_required_parameter_node().map(|n| n.name()))
+            .or_else(|| node.as_optional_parameter_node().map(|n| n.name()));
+        if let Some(name) = local {
+            return Self::Local(text(&name));
+        }
+        let field = node
+            .as_instance_variable_target_node()
+            .map(|n| n.name())
+            .or_else(|| node.as_class_variable_target_node().map(|n| n.name()))
+            .or_else(|| node.as_global_variable_target_node().map(|n| n.name()));
+        if let Some(name) = field {
+            return Self::Field(text(&name));
+        }
+        if let Some(m) = node.as_multi_target_node() {
+            return Self::Apart(Spread::new(m.lefts().iter(), m.rest(), m.rights().iter()));
+        }
+        Self::Unseen
     }
-    if params.as_it_parameters_node().is_some() {
-        return vec!["it".to_owned()];
+
+    /// A rest: `*rest` in an assignment or a block's parameters; a bare `*`, or the `,` of `|a, |`, takes nothing.
+    fn rest(node: &Node<'n>) -> Self {
+        if let Some(s) = node.as_splat_node() {
+            return s.expression().map_or(Self::Unseen, |e| Self::of(&e));
+        }
+        node.as_rest_parameter_node().and_then(|r| r.name()).map_or(Self::Unseen, |n| Self::Local(text(&n)))
     }
-    params.as_numbered_parameters_node().map(|n| (1..=n.maximum()).map(|i| format!("_{i}")).collect()).unwrap_or_default()
+}
+
+/// The names of a destructuring in order: those before a rest, the rest (with where it is written, where its new
+/// array is made), those after it.
+#[derive(Default)]
+struct Spread<'n> {
+    before: Vec<Target<'n>>,
+    rest: Option<(Box<Target<'n>>, Location<'n>)>,
+    after: Vec<Target<'n>>,
+}
+
+impl<'n> Spread<'n> {
+    fn new(before: impl Iterator<Item = Node<'n>>, rest: Option<Node<'n>>, after: impl Iterator<Item = Node<'n>>) -> Self {
+        Self {
+            before: before.map(|n| Target::of(&n)).collect(),
+            rest: rest.map(|r| (Box::new(Target::rest(&r)), r.location())),
+            after: after.map(|n| Target::of(&n)).collect(),
+        }
+    }
+
+    /// Whether a block with these parameters takes one value apart: `|k, v|`, `|a, *rest|` and `|a, |` do, `|a|`
+    /// and `|*all|` take it whole.
+    const fn splats(&self) -> bool {
+        let named = self.before.len() + self.after.len();
+        named >= 2 || (named == 1 && self.rest.is_some())
+    }
 }
 
 /// Each parameter's name and what it is given. Positional values fill the required and optional parameters,

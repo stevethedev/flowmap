@@ -41,10 +41,10 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
 crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by
                       owner, their named parameters), resolve.rs (methods by owner and kind through superclasses and
                       mixins, constants looked up lexically), walk.rs (Rules 1–5 from the entry's body: calls to the
-                      code's methods, `Class.new` and `initialize`, hash parts by key, outside calls, blocks run where
-                      the method given them yields, instance, class and global variables as stores, mutators
-                      changing values in place), links.rs (which data hold one object and which are inside
-                      another, so a change reaches every store holding it); suggest finds none yet; not yet in
+                      code's methods, `Class.new` and `initialize`, hash parts by key, values taken apart (`|k, v|`),
+                      outside calls, blocks run where the method given them yields, instance, class and global variables
+                      as stores, mutators changing values in place), links.rs (which data hold one object and which are
+                      inside another, so a change reaches every store holding it); suggest finds none yet; not yet in
                       `Languages::default`, so its fixtures are tests in lib.rs (the TS traces of exchanges/basic,
                       identity/rename, annotations/projections, stores/class-fields, mutation/through-callees)
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
@@ -128,12 +128,20 @@ npm run changeset                                # a changelog note for a change
   (`Index::above`); one the code does not define is an `unresolved-call` gap. A name some class defines, called on a
   value of no known class, is a `dynamic-dispatch` gap; a method defined in several files is `unresolved-call`.
   `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional one; a `nil` default
-  makes a parameter optional. Blocks share their method's frame. A block given to one of the code's methods (`Class.new`
-  too) runs where it yields, in the frame that wrote it (walk.rs `Lent`, `yield_to`): what `yield` passes is got back on
-  that call, what the block hands back is given if the method uses it (returns it, passes it on, makes or changes data
-  from it: `used_below`); `block.call`, `block.()`, `block[]` on a `&block` parameter run it too, and `&block` or a bare
-  `&` hands it on, to the code's methods or to an outside call. An entry's block is the actor's,
-  so its `yield` is an `unresolved-call` gap, as is one handed as a value (`&:save`); a method given none yields
+  makes a parameter optional. Taking a value apart (walk.rs `Spread`, `take_apart`): `a, (b, c), *d = list` and a block
+  with several parameters given one value (`h.each { |k, v| }`, `|a, *rest|`, `|a, |`, `_2`; not `|a|` or `|*all|`) give
+  each name a part by its place (`0` on, `-1` on from the end; `b` of `(a, b), c = list` is `list`'s `0.1`), and the
+  rest a new array made from it; a part of an element is an element of its collection (`v` is `h`'s, `piece`). Several
+  values go in order (`@a, $b = x, y`, a yield of several), the rest what is left; a field target is written as `@b = y`
+  is (facts.rs `visit_multi_write_node`: `@r, @l = Repo.new, Log.new` gives each its class). Ruby's own methods yield
+  what they do (`yields`): `each_with_index` an element and nothing, `each_with_object(m)` an element and `m`,
+  `inject(m)` `m` and an element, `tap` the receiver. Blocks share their method's frame. A block given to one of the
+  code's methods (`Class.new` too) runs where it yields, in the frame that wrote it (walk.rs `Lent`, `yield_to`): what
+  `yield` passes is got back on that call, what the block hands back is given if the method uses it (returns it, passes
+  it on, makes or changes data from it: `used_below`); `block.call`, `block.()`, `block[]` on a `&block` parameter run
+  it too, and `&block` or a bare `&` hands it on, to the code's methods or to an outside call. An entry's block is the
+  actor's, so its `yield` is an `unresolved-call` gap, as is one handed as a value (`&:save`); a method given none
+  yields
   nothing, and one not walked (recursion, depth) runs its block once at the call. Instance and class variables are
   stores (Rule 3), one per class field, in the file that first opens the class: `store:<file>#Cart#@items` (an
   instance's), `Cart.@x` (the class's own, in `def self.x`), `Cart.@@x`; data are named without the `@`, `@h.fetch(:k)`
@@ -189,9 +197,10 @@ npm run changeset                                # a changelog note for a change
   variable does, and writing it in `initialize` sets nothing up. Ruby's own (`$stdout`, `$0`, `$LOAD_PATH`, `$-w`,
   `English`'s `$PROCESS_ID`: `facts::is_rubys_global`) are none. Not yet: links are not per branch (a field given a
   new object in one branch of an `if` loses its links after it) or per object (`a.reset` ends what `b` holds too, and
-  so does a second `initialize` run unlinking what both linked), assigning several fields at once (`@a, $b = x, y`),
-  `method_missing`, `module_function`, `included` hooks, procs and lambdas held in a value (`-> { }`), a block's `next`
-  and `break`, and a block's parameters taking one yielded array apart (`|k, v|`).
+  so does a second `initialize` run unlinking what both linked), attr and index targets of a destructuring
+  (`self.x, h[k] = a, b`), a method's `*args` as a new array (it holds the arguments, so `args << x` updates them; a new
+  array needs `run(*args)` and `super` to hand on its elements, not the array), `method_missing`, `module_function`,
+  `included` hooks, procs and lambdas held in a value (`-> { }`), and a block's `next` and `break`.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
