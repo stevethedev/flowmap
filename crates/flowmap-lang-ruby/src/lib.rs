@@ -443,8 +443,126 @@ part items of order
         assert!(t.contains("annotate cart.rb#Cart#total : creates {sum} from {items}"), "{t}");
         assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#total : {cart} -> {sum}"), "{t}");
         assert!(t.contains("gap app.rb#App.run : dynamic-dispatch other.total"), "{t}");
-        assert!(t.contains("gap app.rb#App.each_line : unresolved-call yield to the block it is given"), "{t}");
+        assert!(!t.contains("gap app.rb#App.each_line"), "{t}");
         assert!(t.contains("gap app.rb#App.run : unresolved-call Shared.go is defined in 2 files"), "{t}");
+    }
+
+    // Blocks given to the code's methods run where the method yields, in the frame that writes them.
+
+    const YIELDS: [(&str, &str); 2] = [
+        (
+            "cart.rb",
+            "class Cart\n  def initialize(items)\n    @items = items\n  end\n\n  def each_item\n    @items.each { |i| yield i }\n    nil\n  end\nend\n",
+        ),
+        (
+            "app.rb",
+            "class App\n  def self.run(items)\n    cart = Cart.new(items)\n    cart.each_item { |item| @seen = item }\n    nil\n  end\nend\n",
+        ),
+    ];
+
+    #[test]
+    fn a_block_given_to_the_codes_method_runs_where_it_yields_in_the_box_that_writes_it() {
+        let t = trace(&YIELDS, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#each_item : {cart} -> {i}"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> store:app.rb#App.@seen : {i} -> ∅"), "{t}");
+        assert!(t.contains("part i of items#2"), "{t}");
+        assert!(!t.contains("unresolved-call yield"), "{t}");
+    }
+
+    #[test]
+    fn what_a_block_hands_back_is_what_the_method_got_from_yield() {
+        let src = [
+            ("pick.rb", "class Pick\n  def self.one(x)\n    chosen = yield(x)\n    chosen\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(input)\n    best = Pick.one(input) { |v| v.strip }\n    best\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> pick.rb#Pick.one : {chosen, input} -> {chosen}"), "{t}");
+        assert!(t.contains("annotate app.rb#App.run : creates {chosen} from {input}"), "{t}");
+    }
+
+    #[test]
+    fn what_a_block_hands_back_is_not_given_to_a_method_that_drops_it() {
+        let src = [(
+            "app.rb",
+            "class Cart\n  def initialize(items)\n    @items = items\n  end\n\n  def each_item\n    @items.each { |i| yield i }\n    nil\n  end\nend\n\nclass App\n  def self.run(items)\n    cart = Cart.new(items)\n    cart.each_item { |i| @total = i.price }\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> app.rb#Cart#each_item : {cart} -> {i}"), "{t}");
+    }
+
+    #[test]
+    fn what_the_block_makes_from_its_own_value_is_not_the_methods_use_of_it() {
+        let src = [(
+            "app.rb",
+            "class Pick\n  def self.twice(x)\n    @seen = x\n    yield x\n    yield x\n    nil\n  end\nend\n\nclass App\n  def self.run(item, input)\n    Pick.twice(item) { |v| @n = input.strip; input }\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> app.rb#Pick.twice : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn what_the_blocks_callees_do_with_its_value_is_not_the_methods_use_of_it() {
+        for block in ["{ |v| Fmt.show(input); input }", "{ |v| Fmt.made(input) }"] {
+            let src = format!(
+                "class Fmt\n  def self.show(s)\n    @last = s\n  end\n\n  def self.made(s)\n    t = s.strip\n    @last = t\n    t\n  end\nend\n\nclass Pick\n  def self.twice(x)\n    @seen = x\n    yield x\n    yield x\n    nil\n  end\nend\n\nclass App\n  def self.run(item, input)\n    Pick.twice(item) {block}\n    nil\n  end\nend\n"
+            );
+            let t = trace(&[("app.rb", src.as_str())], "app.rb#App.run");
+            assert!(t.contains("exchange app.rb#App.run -> app.rb#Pick.twice : {item} -> ∅"), "{block}\n{t}");
+        }
+    }
+
+    #[test]
+    fn a_block_parameter_called_or_handed_on_runs_the_block() {
+        for body in ["blk.call(x)", "blk.(x)", "blk[x]", "yield(x)", "@list.each(&blk)", "Pick.two(x, &blk)", "Pick.two(x, &)"] {
+            let params = if body.ends_with("&)") { "x, &" } else { "x, &blk" };
+            let src = format!(
+                "class Pick\n  def self.one({params})\n    @list = [x]\n    {body}\n    nil\n  end\n\n  def self.two(y)\n    yield y\n  end\nend\n\nclass App\n  def self.run(input)\n    Pick.one(input) {{ |v| @seen = v }}\n    nil\n  end\nend\n"
+            );
+            let t = trace(&[("app.rb", src.as_str())], "app.rb#App.run");
+            assert!(t.contains("exchange app.rb#App.run -> store:app.rb#App.@seen : {"), "{body}\n{t}");
+            assert!(!t.contains("unresolved-call yield"), "{body}\n{t}");
+        }
+    }
+
+    #[test]
+    fn a_method_given_no_block_yields_nothing_and_an_entrys_block_is_not_seen() {
+        let src = [(
+            "app.rb",
+            "class App\n  def self.run(x)\n    each_one(x)\n    yield x\n    nil\n  end\n\n  def self.each_one(y)\n    yield y\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : unresolved-call yield to the block it is given"), "{t}");
+        assert!(!t.contains("gap app.rb#App.each_one"), "{t}");
+    }
+
+    #[test]
+    fn a_block_handed_as_something_else_is_not_seen() {
+        let src = [(
+            "app.rb",
+            "class App\n  def self.run(x)\n    each_one(x, &:save)\n    nil\n  end\n\n  def self.each_one(y)\n    yield y\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.each_one : unresolved-call yield to the block it is given"), "{t}");
+    }
+
+    #[test]
+    fn a_block_given_to_new_runs_where_initialize_yields() {
+        let src = [
+            ("cart.rb", "class Cart\n  def initialize(items)\n    @items = items\n    yield self\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(items)\n    Cart.new(items) { |c| @last = c }\n    nil\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:app.rb#App.@last : {"), "{t}");
+    }
+
+    #[test]
+    fn a_block_given_to_a_method_not_entered_still_runs() {
+        let src = [(
+            "app.rb",
+            "class App\n  def self.run(x)\n    again(x)\n    nil\n  end\n\n  def self.again(y)\n    again(y) { |v| @seen = y }\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.again -> store:app.rb#App.@seen : {x} -> ∅"), "{t}");
     }
 
     // The fixture stores/class-fields, in Ruby: instance variables are the class's fields (Rule 3).
