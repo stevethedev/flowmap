@@ -380,6 +380,16 @@ fn shape(out: &mut String, kind: BoxKind, p: &Placed, gap: bool) -> Result<Insid
             )?;
             Ok(plain)
         }
+        // A dashed border: a person named it, the code did not (Rule 10.6).
+        BoxKind::Group => {
+            writeln!(
+                out,
+                r#"<rect x="{nx}" y="{ny}" width="{nw}" height="{nh}" rx="8" fill="{}" stroke="{}" stroke-width="1.5" stroke-dasharray="4 3"/>"#,
+                ink::BG,
+                line(ink::EDGE)
+            )?;
+            Ok(plain)
+        }
         // A heavier border.
         BoxKind::System => {
             writeln!(
@@ -489,9 +499,10 @@ pub fn svg(v: &View, boxes: &[Placed], lines: &[Line]) -> Result<String, fmt::Er
         let Some(p) = at.get(b.id.as_str()) else {
             continue;
         };
-        // A quiet frame, its title in a tab at the top left.
+        // A quiet frame, its title in a tab at the top left; a group's dashed.
         let (x, y, w, h) = (num(p.x), num(p.y), num(p.w), num(p.h));
-        writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="none" stroke="{}"/>"#, ink::EDGE)?;
+        let dash = if b.kind == BoxKind::Group { r#" stroke-dasharray="4 3""# } else { "" };
+        writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="none" stroke="{}"{dash}/>"#, ink::EDGE)?;
         let label = fit(&b.label, p.w - 20.0, 7.6);
         #[expect(clippy::cast_precision_loss, reason = "a label's length: a few hundred at most")]
         let tab = (label.chars().count() as f64).mul_add(7.6, 20.0).min(p.w);
@@ -724,6 +735,7 @@ mod tests {
                 open: false,
                 children: 0,
                 functions: 1,
+                note: None,
             })
             .collect();
         let exchanges = (1..boxes.len())
@@ -749,6 +761,7 @@ mod tests {
             exchanges,
             parts: vec![],
             names: vec![],
+            members: vec![],
         }
     }
 
@@ -812,7 +825,16 @@ mod tests {
 
     /// One closed box of each kind side by side, the first with a gap, and one open box.
     fn every_kind() -> (View, Vec<Placed>) {
-        let kinds = [BoxKind::Function, BoxKind::UseCase, BoxKind::Store, BoxKind::Actor, BoxKind::Folder, BoxKind::File, BoxKind::System];
+        let kinds = [
+            BoxKind::Function,
+            BoxKind::UseCase,
+            BoxKind::Store,
+            BoxKind::Actor,
+            BoxKind::Folder,
+            BoxKind::File,
+            BoxKind::System,
+            BoxKind::Group,
+        ];
         let mut boxes: Vec<VisibleBox> = kinds
             .iter()
             .enumerate()
@@ -824,6 +846,7 @@ mod tests {
                 open: false,
                 children: 0,
                 functions: 1,
+                note: None,
             })
             .collect();
         boxes.push(VisibleBox {
@@ -832,8 +855,9 @@ mod tests {
             label: "src".into(),
             parent: None,
             open: true,
-            children: 7,
-            functions: 7,
+            children: 8,
+            functions: 8,
+            note: None,
         });
         let placed = (0_u32..)
             .zip(&boxes)
@@ -854,7 +878,7 @@ mod tests {
             when: Some("ready".into()),
         }];
         let gaps = vec![Gap { box_id: "b0".into(), text: "g".into() }];
-        (View { actors: vec![], notes: vec![], gaps, boxes, exchanges, parts: vec![], names: vec![] }, placed)
+        (View { actors: vec![], notes: vec![], gaps, boxes, exchanges, parts: vec![], names: vec![], members: vec![] }, placed)
     }
 
     #[test]
@@ -889,6 +913,9 @@ mod tests {
         assert!(s.contains(r#"<path d="M1166.0 50.0 L1180.0 64.0 H1166.0 Z""#), "the fold");
         // The system: a heavier border.
         assert!(s.contains(r#"stroke-width="2.5""#), "the system");
+        // The group: a dashed border.
+        assert!(s.contains(r##"<rect x="1400.0" y="50.0" width="180.0" height="90.0" rx="8" fill="#ffffff" stroke="#"##), "the group: {s}");
+        assert_eq!(s.matches(r#"stroke-dasharray="4 3""#).count(), 1, "only the group is dashed");
         // The open box: a quiet frame, its title in a tab.
         assert!(s.contains(r#"<rect x="0.0" y="0.0" width="1500.0" height="200.0" rx="8" fill="none""#), "the frame");
         // An actor's title is on the actor's colour.

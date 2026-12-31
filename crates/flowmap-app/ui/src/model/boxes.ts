@@ -16,6 +16,7 @@ export function groupBy<T, K>(items: readonly T[], key: (item: T) => K): Map<K, 
 const COUNTS_FUNCTIONS: Readonly<Record<BoxKind, boolean>> = {
   system: true,
   folder: true,
+  group: true,
   file: true,
   usecase: false,
   function: false,
@@ -66,6 +67,7 @@ export function kindOfId(id: string, known: ReadonlyMap<string, BoxKind>): BoxKi
   if (id.startsWith("actor:")) return "actor";
   if (id.startsWith("store:")) return "store";
   if (id.startsWith("case:")) return "usecase";
+  if (id.startsWith("group:")) return "group";
   if (id.includes("#")) return "function";
   if (id.endsWith("/")) return "folder";
   return known.get(id) ?? "file";

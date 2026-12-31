@@ -155,8 +155,9 @@ export function actorsOf(v: View | null): string[] {
   return [...new Set((v?.boxes ?? []).filter((b) => b.kind === "actor").map((b) => b.label))].sort();
 }
 
-/** The boxes that hold a box of the code, deepest first, as its id names them (the core's `view::chain`). */
-function holders(id: string): string[] {
+/** The boxes that hold a box of the code, deepest first, as its id names them (the core's `Tree::chain`), with each
+ * group on screen put between its parent and the folder or file it holds: an id does not say which group that is. */
+function holders(id: string, members: readonly (readonly [string, readonly string[]])[] = []): string[] {
   if (id.startsWith("actor:")) return [id];
   const path = id.startsWith("store:") ? id.slice("store:".length) : id;
   const hash = path.indexOf("#");
@@ -164,19 +165,25 @@ function holders(id: string): string[] {
   const folderOnly = file.endsWith("/");
   const dirs = file.replace(/\/+$/, "").split("/");
   const out = ["."];
+  const groupOf = (child: string): string | undefined => members.find(([, kids]) => kids.includes(child))?.[0];
+  const push = (child: string): void => {
+    const g = groupOf(child);
+    if (g !== undefined) out.push(g);
+    out.push(child);
+  };
   let folder = "";
   for (const d of dirs.slice(0, folderOnly ? dirs.length : dirs.length - 1)) {
     folder += `${d}/`;
-    out.push(folder);
+    push(folder);
   }
-  if (!folderOnly && file !== "") out.push(file);
+  if (!folderOnly && file !== "") push(file);
   if (hash >= 0) out.push(id);
   return out.reverse();
 }
 
-/** The deepest box on screen that holds `id`, or null when none does. */
-export function holderOf(id: string, shown: ReadonlySet<string>): string | null {
-  return holders(id).find((h) => shown.has(h)) ?? null;
+/** The deepest box on screen that holds `id`, or null when none does. `members` are the view's groups. */
+export function holderOf(id: string, shown: ReadonlySet<string>, members: View["members"] = []): string | null {
+  return holders(id, members).find((h) => shown.has(h)) ?? null;
 }
 
 /** How many calls Flowmap cannot see into each box on screen makes, itself or inside. */
@@ -184,7 +191,7 @@ export function unknownOf(calls: readonly UnknownCall[] | null, v: View | null):
   const shown = new Set((v?.boxes ?? []).map((b) => b.id));
   const out = new Map<string, number>();
   for (const c of calls ?? []) {
-    const h = holderOf(c.box_id, shown);
+    const h = holderOf(c.box_id, shown, v?.members);
     if (h !== null) out.set(h, (out.get(h) ?? 0) + 1);
   }
   return out;

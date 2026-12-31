@@ -1,0 +1,12 @@
+version = 1
+
+[[group]]
+members = ["data", "cache"]
+name = "Persistence"
+note = "Where a saved draft ends up"
+parent = "src/"
+
+[[group]]
+members = ["legacy"]
+name = "Old storage"
+parent = "src/"

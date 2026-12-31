@@ -492,6 +492,27 @@ Usability: one moderated session with a teammate new to Flowmap, on a repo they 
 
 Review, 2026-12-15: Copilot reviewed all seven PRs twice. In the first round 62 of 65 comments were applied and 3 answered on their threads; in the second, 39 of 51 were applied, 11 were already fixed and 1 was answered. Open follow-ups: the folders are walked twice when a project opens; a tsconfig alias that does not resolve is read as outside; a preview drawn late can still cover a newer redraw (draws are not serialized); a mutator entry is matched for removal only by its place in the file; an entry point's `event` is matched case-sensitively; numeric keys and line sites share one map; a stale repair try is dropped without moving the try generation; an inner const does not shadow an outer queue client of the same name.
 
+## Groups
+
+Folders carry one axis, often the technical layer (`routes/`, `services/`, `db/`). A reader of someone else's repository often wants another, its responsibilities ("these four folders are billing"), and cannot move the code. A group names some of one folder's direct children as one box, in `.flowmap/groups.toml` (spec: Rule 10.6):
+
+```toml
+version = 1
+
+[[group]]
+members = ["flowmap-lang-*"]
+name = "Languages"
+note = "One frontend per language"
+parent = "crates/"
+```
+
+- **A tree stays a tree.** A group sits between its parent (a folder of the project, or `.`) and the children its `members` globs match by name, so new files join on their own. A child is in one group at most, the first that matches; groups do not nest. Closed boxes are still folded from the function-level trace (`Tree::chain` puts the group in each member's chain, and `Tree::fold` does the rest), so balance, closed-box annotations and incremental-equals-rebuild hold unchanged. With no groups the boxes are the folders'.
+- **Parents are folders of the project**, and each use case sees them from its own source folder (`Groups::for_source`): a group whose parent is outside the analyzed folder, or above it, is left out of that use case. The CLI's `--groups` takes parents as folders of the analyzed folder, as its box ids are.
+- **A claim, shown as one.** A group is a `BoxKind::Group` box, `group:<parent>|<slug>`, labelled by its name and drawn with a dashed border, open or closed, in the app and the SVG export. The Inspector shows its note and says a person named it. Names are escaped wherever they are drawn or exported, as code names are.
+- **Flagged, never fixed.** `Groups::check` lists a parent that is not a folder, a member pattern that matches nothing on disk, and a child already in an earlier group, which leaves a group holding nothing; the Diagnostics panel lists them (`group_problems`). A file that does not read keeps the last settings, as a broken catalog does.
+- **Groups only redraw.** They never change what the analysis finds, so when `groups.toml` is all that changed (`Project::analyzes_alike`), the app makes the tree of the analysis on screen again (`Analysis::regroup`) and the webview redraws, without running the use case. A diagram kept over a file that does not parse runs instead, so the stale mark stays honest.
+- Not yet: groups in the system view, and making or editing groups in the app (select sibling boxes, then "Group…", written through `toml_edit` like the catalog).
+
 ## Persistence
 
 Three kinds of data, each with its own owner and location.
@@ -506,15 +527,15 @@ A bumped extractor version invalidates the cache automatically.
 
 ```
 .flowmap/
-  config.toml   # ignore patterns, test filtering, settings
-  groups.toml   # logical groupings
-  notes.toml    # descriptions for containers and nodes
-  views/        # saved views
+  use-cases.toml  # each use case's folder, entry and actor
+  catalog.toml    # the project's boundary entries
+  groups.toml     # children of folders named as one box
+  names.toml      # names given to data in the app
 ```
 
 TOML keys are sorted, one entry per line, to minimize merge conflicts.
 
-`.flowmap/` holds three files, each with an optional `version = 1`: `use-cases.toml` (each use case's source folder, tsconfig, entry, actor and, for a handler, its `site`), `catalog.toml` (the project's boundary entries) and `names.toml` (names given in the app, one table per use case). People write the first two; Flowmap writes `names.toml`, inside the project only, through a temporary file and a rename.
+`.flowmap/` holds four files, each with an optional `version = 1`: `use-cases.toml` (each use case's source folder, tsconfig, entry, actor and, for a handler, its `site`), `catalog.toml` (the project's boundary entries), `groups.toml` (see Groups) and `names.toml` (names given in the app, one table per use case). People write the first three; Flowmap writes `names.toml`, inside the project only, through a temporary file and a rename. A `config.toml` (ignore patterns, test filtering), `notes.toml` (descriptions) and committed `views/` are planned, not built.
 
 ### Onboarding features
 

@@ -32,6 +32,7 @@ import type {
   UpdateOffer,
   UpdateProgress,
   UpdateSettings,
+  GroupProblem,
 } from "./types";
 
 /** The editor code opens in, and the ones Flowmap knows, as `[id, name]`. */
@@ -68,6 +69,8 @@ export const backend = {
   keyReach: (keys: Key[]): Promise<Reach[]> => invoke<Reach[]>("key_reach", { keys }),
   /** Writes the entry to `.flowmap/catalog.toml`; the use case on screen re-runs. True when an update will redraw the diagram: that run's, or a run that took over. */
   saveEntry: (toml: string, site: string): Promise<boolean> => invoke<boolean>("save_entry", { toml, site }),
+  /** What no longer holds of the project's groups in `.flowmap/groups.toml`; nothing is changed. */
+  groupProblems: (): Promise<GroupProblem[]> => invoke<GroupProblem[]>("group_problems"),
   /** The project's catalog entries and Flowmap's own, each with its use across every use case. */
   catalogEntries: (): Promise<CatalogList> => invoke<CatalogList>("catalog_entries"),
   /** Removes the project's entry `kind` number `index`, if it still reads as `expect` (its row's `text`). */

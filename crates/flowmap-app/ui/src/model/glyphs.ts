@@ -21,6 +21,8 @@ const OTHER_ACTOR: Glyph = "cloud";
 const BY_KIND: Readonly<Record<Exclude<BoxKind, "actor">, Glyph | null>> = {
   system: null,
   usecase: null,
+  // Its dashed border says a person named it.
+  group: null,
   function: null,
   folder: "folder",
   file: "file",
@@ -39,6 +41,7 @@ export function glyphOf(b: Pick<VisibleBox, "kind" | "id">): Glyph | null {
 export const KIND_NAME: Readonly<Record<BoxKind, string>> = {
   system: "system",
   usecase: "use case",
+  group: "group",
   folder: "folder",
   file: "file",
   function: "function",

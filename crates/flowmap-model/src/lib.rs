@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod compare;
 pub mod diagnostics;
 pub mod export;
+pub mod groups;
 pub mod health;
 #[cfg(feature = "git")]
 pub mod history;

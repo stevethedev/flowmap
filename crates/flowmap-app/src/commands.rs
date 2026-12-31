@@ -629,10 +629,11 @@ pub(crate) fn decline_key_site(state: State<'_, App>, case: String) -> Res<()> {
 /// A suggestion as a job: the whole folder, its entry, the project's catalog.
 fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job> {
     let root = lock(&state.root).clone().ok_or("no folder is open")?;
-    let held = lock(&state.project).as_ref().map(|p| p.catalog.clone());
-    let catalog = match held {
-        Some(c) => c,
-        None => project::catalog_of(&root).map_err(|e| e.to_string())?,
+    let held = lock(&state.project).as_ref().map(|p| (p.catalog.clone(), p.groups.clone()));
+    let (catalog, groups) = match held {
+        Some(both) => both,
+        // A folder with no use cases yet still reads its settings; groups that do not read are left out.
+        None => (project::catalog_of(&root).map_err(|e| e.to_string())?, project::groups_of(&root).unwrap_or_default()),
     };
     let name = root.file_name().map_or_else(|| "project".to_owned(), |n| n.to_string_lossy().into_owned());
     Ok(Job {
@@ -643,6 +644,7 @@ fn suggestion_job(state: &App, s: &flowmap_core::suggest::Suggestion) -> Res<Job
         name,
         catalog,
         names: flowmap_core::flow::Names::default(),
+        groups,
         like: None,
     })
 }
@@ -863,6 +865,13 @@ async fn across(state: &App) -> Res<(Arc<Across>, u64)> {
     .await
 }
 
+/// What no longer holds of the project's groups (spec: Rule 10.6): the Diagnostics panel lists it, and nothing is
+/// changed. Empty when no project is open.
+#[tauri::command]
+pub(crate) fn group_problems(state: State<'_, App>) -> Vec<flowmap_core::groups::GroupProblem> {
+    lock(&state.project).as_ref().map(project::Project::group_problems).unwrap_or_default()
+}
+
 /// The catalog as the panel lists it (design: Teaching Flowmap): the project's entries, then
 /// Flowmap's own, each with the calls and use cases it was applied in across every use case.
 /// `complete` is false when a use case did not run or read a file that does not parse, or the settings on disk did not
@@ -913,7 +922,7 @@ pub(crate) async fn replace_entry(
 /// again, and the use case on screen runs with it.
 async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -> Res<bool> {
     state.forget_caches();
-    if !crate::reread(&app, root) {
+    if crate::reread(&app, root) == crate::AfterSettings::Nothing {
         return Ok(false);
     }
     let root = root.to_path_buf();
@@ -983,14 +992,14 @@ pub(crate) fn code_places(state: State<'_, App>, target: CodeTarget, open: Vec<S
 
 /// The try's places while one is kept (see `provenance_shown`), else the use case's.
 fn places_shown(state: &App, target: &CodeTarget, open: Vec<String>) -> Res<Vec<String>> {
-    let tried = lock(&state.trying).as_ref().map(|t| places(&t.model, target, open.clone()));
+    let tried = lock(&state.trying).as_ref().map(|t| places(&t.model, &t.tree, target, open.clone()));
     tried.map_or_else(|| saved_places(state, target, open), Ok)
 }
 
 fn saved_places(state: &App, target: &CodeTarget, open: Vec<String>) -> Res<Vec<String>> {
     let guard = lock(&state.analysis);
     let a = guard.as_ref().ok_or("nothing is analyzed")?;
-    let places = places(&a.model, target, open);
+    let places = places(&a.model, &a.tree, target, open);
     drop(guard);
     Ok(places)
 }
@@ -1007,7 +1016,7 @@ pub(crate) fn open_code(state: State<'_, App>, target: CodeTarget, open: Vec<Str
 /// The file and line of the `nth` place of `target`, checked to be inside the source folder: the
 /// try's folder and run while one is kept (see `provenance_shown`), else the use case's.
 fn code_at(state: &App, target: &CodeTarget, open: Vec<String>, nth: usize) -> Res<(PathBuf, u32)> {
-    let tried = lock(&state.trying).as_ref().map(|t| (places(&t.model, target, open.clone()), t.src.clone()));
+    let tried = lock(&state.trying).as_ref().map(|t| (places(&t.model, &t.tree, target, open.clone()), t.src.clone()));
     let (all, src) = if let Some(pair) = tried {
         pair
     } else {
@@ -1070,13 +1079,7 @@ pub(crate) async fn compare(state: State<'_, App>, rev: String, open: Vec<String
         let rev2 = rev.clone();
         let (then, now) = tauri::async_runtime::spawn_blocking(move || -> Res<_> {
             let opts = Options { catalog: j.catalog.clone(), names: j.names.clone(), ..Options::new(Tier::One, Level::Function) };
-            let made = |m: Model| Analysis {
-                tree: Tree::from_trace(&m.trace_at(Level::Function), &j.name),
-                model: m,
-                tier: 1,
-                src: j.src.clone(),
-                like: None,
-            };
+            let made = |m: Model| Analysis { tree: j.tree(&m), model: m, tier: 1, src: j.src.clone(), like: None };
             let then = if have_then {
                 None
             } else {
@@ -1591,6 +1594,7 @@ mod tests {
             name: "src".into(),
             catalog: flowmap_core::builtin_catalog(),
             names: flowmap_core::flow::Names::default(),
+            groups: flowmap_core::groups::Groups::default(),
             like: None,
         };
         let tried = |id: &str| find::Trying::run(id, &job).unwrap();
@@ -1618,6 +1622,7 @@ mod tests {
             name: "src".into(),
             catalog: flowmap_core::builtin_catalog(),
             names: flowmap_core::flow::Names::default(),
+            groups: flowmap_core::groups::Groups::default(),
             like: None,
         };
         let health = |candidates: Vec<flowmap_core::check::Candidate>| Health {
@@ -1657,6 +1662,7 @@ mod tests {
             name: "src".into(),
             catalog: flowmap_core::builtin_catalog(),
             names: flowmap_core::flow::Names::default(),
+            groups: flowmap_core::groups::Groups::default(),
             like: None,
         };
         let health = |candidates: Vec<flowmap_core::check::Candidate>| Health {
@@ -1723,6 +1729,7 @@ mod tests {
             name: "src".into(),
             catalog: flowmap_core::builtin_catalog().with(flowmap_core::catalog::Catalog::parse(queue).unwrap()),
             names: flowmap_core::flow::Names::default(),
+            groups: flowmap_core::groups::Groups::default(),
             like: None,
         };
         find::Trying::run(entry, &job).unwrap()

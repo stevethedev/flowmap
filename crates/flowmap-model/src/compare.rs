@@ -7,7 +7,7 @@
 //! rest were added or removed. A closed box is changed inside when its own lines are the same
 //! but something in it differs with every box open.
 
-use crate::view::{self, BoxKind, Exchange, Tree, View, chain};
+use crate::view::{self, BoxKind, Exchange, Tree, View};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -213,7 +213,7 @@ pub fn compare(
         .chain(deep_exchanges.iter().flat_map(|x| [x.asker.clone(), x.answerer.clone()]));
     for id in touched {
         // The innermost closed box shown that holds it, short of the box itself.
-        let c = chain(&id);
+        let c = new_tree.chain(&id);
         if let Some(b) = c.iter().rev().find(|a| closed.contains(a.as_str()) && **a != id)
             && !shown_changes.contains(b.as_str())
         {

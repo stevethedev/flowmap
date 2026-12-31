@@ -3,6 +3,7 @@ export type {
   Analyzed,
   BoxKind,
   Diagnostics,
+  GroupProblem,
   Exchange,
   ExchangeChange,
   CodeTarget,

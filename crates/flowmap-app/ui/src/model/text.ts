@@ -19,3 +19,28 @@ export function whenLabel(when: string | null): string | null {
   if (!when) return null;
   return when.length > 40 ? `when ${when.slice(0, 39)}…` : `when ${when}`;
 }
+
+/** One run of a message: plain text, or words the message put between backticks. */
+export interface Span {
+  readonly text: string;
+  readonly code: boolean;
+}
+
+/** A message from the core split at its backticks, so `name` can show as code; an unclosed backtick stays text. */
+export function codeSpans(s: string): Span[] {
+  const parts = s.split("`");
+  // An even count of parts means the last backtick has no partner: it and what follows are text.
+  const tail = parts.length % 2 === 0 ? `\`${parts.pop() ?? ""}` : "";
+  const out: Span[] = [];
+  const push = (text: string, code: boolean): void => {
+    if (text === "") return;
+    const last = out.at(-1);
+    if (last && !last.code && !code) out[out.length - 1] = { text: last.text + text, code: false };
+    else out.push({ text, code });
+  };
+  parts.forEach((p, i) => {
+    push(p, i % 2 === 1);
+  });
+  push(tail, false);
+  return out;
+}

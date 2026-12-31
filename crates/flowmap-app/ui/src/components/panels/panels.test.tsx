@@ -107,6 +107,20 @@ describe("DiagnosticsPanel", () => {
     expect(onTeach).toHaveBeenCalledWith(unknown[1]);
   });
 
+  it("lists what no longer holds of the groups, the words between backticks as code", () => {
+    const groups = [{ group: "Persistence", problem: "`legacy` matches nothing in `src/`" }];
+    render(<DiagnosticsPanel diag={diag} view={null} stale={null} unknown={[]} groups={groups} onTeach={() => {}} onClose={() => {}} />);
+    expect(screen.getByRole("heading", { name: "Groups" })).toBeTruthy();
+    const item = screen.getByText("Persistence").closest("li");
+    expect(item?.textContent).toBe("Persistence: legacy matches nothing in src/");
+    expect([...(item?.querySelectorAll("code") ?? [])].map((c) => c.textContent)).toEqual(["legacy", "src/"]);
+  });
+
+  it("has no Groups heading when every group holds", () => {
+    render(<DiagnosticsPanel diag={diag} view={null} stale={null} unknown={[]} onTeach={() => {}} onClose={() => {}} />);
+    expect(screen.queryByRole("heading", { name: "Groups" })).toBeNull();
+  });
+
   it("offers to start a use case from a function a call is handed", async () => {
     const onStart = vi.fn();
     const job = { ...call("w.ts:7", "Queue.process"), args: ['"digest"', "async (job) => {…}"] };

@@ -11,6 +11,7 @@ const HIT_KIND: Readonly<Record<BoxKind, string>> = {
   store: "store",
   actor: "actor",
   usecase: "case",
+  group: "group",
 };
 
 /** The search shortcut as this platform writes it. */
