@@ -866,8 +866,15 @@ impl<'a, 't> Walk<'a, 't> {
             datum.literal = Some(source.clone());
             datum.constant = Some(source);
         }
-        self.ruby_own.insert(d, core_class(node).to_owned());
+        self.own_literal(d, node);
         Value::of(d)
+    }
+
+    /// Keeps the class of Ruby's own the literal `node` that made `d` is of.
+    fn own_literal(&mut self, d: D, node: &Node<'_>) {
+        if let Some(class) = core_class(node) {
+            self.ruby_own.insert(d, class.to_owned());
+        }
     }
 
     /// The part `key` of `parent` (Rule 4.4): an element when `element`, else what a key holds.
@@ -985,7 +992,7 @@ impl<'a, 't> Walk<'a, 't> {
             if v.data.is_empty() {
                 self.empties.insert(d);
             }
-            self.ruby_own.insert(d, "Hash".to_owned());
+            self.own_literal(d, node);
             return Some(Value { data: BTreeSet::from([d]), fields: v.fields, class: None });
         }
         // An array the box makes is one datum, empty or not, so what changes it in place has something to change.
@@ -996,7 +1003,7 @@ impl<'a, 't> Walk<'a, 't> {
             if empty {
                 self.empties.insert(d);
             }
-            self.ruby_own.insert(d, "Array".to_owned());
+            self.own_literal(d, node);
             return Some(Value::of(d));
         }
         if let Some(parts) = interpolated(node) {
@@ -1005,7 +1012,7 @@ impl<'a, 't> Walk<'a, 't> {
                 return Some(self.literal(frame, node));
             }
             let d = self.made(frame, data, &node.location(), None);
-            self.ruby_own.insert(d, core_class(node).to_owned());
+            self.own_literal(d, node);
             return Some(Value::of(d));
         }
         if let Some(e) = node.as_embedded_statements_node() {
@@ -1693,9 +1700,19 @@ fn interpolated<'a>(node: &Node<'a>) -> Option<Vec<Node<'a>>> {
     Some(parts.iter().filter(|p| p.as_string_node().is_none()).collect())
 }
 
-/// The class of Ruby's own a literal is.
-const fn core_class(node: &Node<'_>) -> &'static str {
-    if node.as_symbol_node().is_some() || node.as_interpolated_symbol_node().is_some() {
+/// The class of Ruby's own a literal is, or none for a node that is no literal.
+const fn core_class(node: &Node<'_>) -> Option<&'static str> {
+    Some(if node.as_array_node().is_some() {
+        "Array"
+    } else if node.as_hash_node().is_some() {
+        "Hash"
+    } else if node.as_string_node().is_some()
+        || node.as_interpolated_string_node().is_some()
+        || node.as_x_string_node().is_some()
+        || node.as_interpolated_x_string_node().is_some()
+    {
+        "String"
+    } else if node.as_symbol_node().is_some() || node.as_interpolated_symbol_node().is_some() {
         "Symbol"
     } else if node.as_integer_node().is_some() {
         "Integer"
@@ -1712,8 +1729,8 @@ const fn core_class(node: &Node<'_>) -> &'static str {
     } else if node.as_false_node().is_some() {
         "FalseClass"
     } else {
-        "String"
-    }
+        return None;
+    })
 }
 
 /// Finds a `def` by its name and line.
@@ -1846,18 +1863,22 @@ mod tests {
             let parsed = ruby_prism::parse(src.as_bytes());
             let program = parsed.node();
             let node = program.as_program_node().and_then(|p| p.statements().body().iter().next()).expect(src);
-            let walked = if node.as_array_node().is_some() {
-                "Array"
-            } else if node.as_hash_node().is_some() {
-                "Hash"
-            } else {
-                core_class(&node)
-            };
+            let walked = core_class(&node).expect(src);
             assert!(RUBY_CLASSES.contains(&walked), "{src}: the walk's {walked}");
             if let Some(fact) = facts::made_class(&node) {
                 assert!(RUBY_CLASSES.contains(&fact.as_str()), "{src}: the facts' {fact}");
                 assert_eq!(fact, walked, "{src}");
             }
+        }
+    }
+
+    #[test]
+    fn a_node_that_is_no_literal_has_no_class_of_rubys_own() {
+        for src in ["nil", "__FILE__", "__LINE__", "x", "X"] {
+            let parsed = ruby_prism::parse(src.as_bytes());
+            let program = parsed.node();
+            let node = program.as_program_node().and_then(|p| p.statements().body().iter().next()).expect(src);
+            assert_eq!(core_class(&node), None, "{src}");
         }
     }
 }
