@@ -23,17 +23,17 @@ pub(crate) struct Objects {
 
 impl Objects {
     /// `d` now holds the object each of `values` holds, as `init_in`'s write set it up.
-    pub(crate) fn assign(&mut self, d: D, values: &BTreeSet<D>, init_in: Option<&String>) {
+    pub(crate) fn assign(&mut self, d: D, values: &BTreeSet<D>, init_in: Option<&str>) {
         for &w in values.iter().filter(|&&w| w != d) {
-            link(&mut self.same, w, d, init_in.cloned());
-            link(&mut self.same, d, w, init_in.cloned());
+            link(&mut self.same, w, d, init_in.map(str::to_owned));
+            link(&mut self.same, d, w, init_in.map(str::to_owned));
         }
     }
 
     /// `elements` were put into `d` by a change in place, as `init_in`'s write set it up.
-    pub(crate) fn contain(&mut self, elements: &BTreeSet<D>, d: D, init_in: Option<&String>) {
+    pub(crate) fn contain(&mut self, elements: &BTreeSet<D>, d: D, init_in: Option<&str>) {
         for &e in elements.iter().filter(|&&e| e != d) {
-            self.put_inside(e, d, init_in.cloned());
+            self.put_inside(e, d, init_in.map(str::to_owned));
         }
     }
 
@@ -151,13 +151,13 @@ mod tests {
 
     #[test]
     fn a_link_is_set_up_only_while_every_write_behind_it_is_by_the_same_box() {
-        let init = "Cart#initialize".to_owned();
-        let other = "Tag#initialize".to_owned();
+        let init = "Cart#initialize";
+        let other = "Tag#initialize";
         let mut o = Objects::default();
-        o.assign(1, &set(&[0]), Some(&init));
-        assert_eq!(o.reached(&[0], Some(&init)), BTreeMap::from([(1, true)]));
-        o.assign(1, &set(&[0]), Some(&other));
-        assert_eq!(o.reached(&[0], Some(&init)), BTreeMap::from([(1, false)]));
+        o.assign(1, &set(&[0]), Some(init));
+        assert_eq!(o.reached(&[0], Some(init)), BTreeMap::from([(1, true)]));
+        o.assign(1, &set(&[0]), Some(other));
+        assert_eq!(o.reached(&[0], Some(init)), BTreeMap::from([(1, false)]));
         assert_eq!(o.reached(&[0], None), BTreeMap::from([(1, false)]));
     }
 }

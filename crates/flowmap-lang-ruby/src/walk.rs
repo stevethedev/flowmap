@@ -543,7 +543,7 @@ impl<'a, 't> Walk<'a, 't> {
             self.objects.leave(d);
         }
         if gives != Gives::New {
-            let init_in = (frame.init && on_self && !field.own).then_some(&frame.id);
+            let init_in = (frame.init && on_self && !field.own).then_some(frame.id.as_str());
             self.objects.assign(d, &value.data, init_in);
         }
         let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
@@ -580,7 +580,7 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// `elements` were put into `d` by a change in place (Rule 5.2), set up by `init`'s write when it is one.
     fn contain(&mut self, frame: &Frame<'a>, elements: &BTreeSet<D>, d: D, init: bool) {
-        self.objects.contain(elements, d, init.then_some(&frame.id));
+        self.objects.contain(elements, d, init.then_some(frame.id.as_str()));
     }
 
     /// The store's datum `d` changed from `written`; `init` when that sets a new object up (Rule 3.8).
