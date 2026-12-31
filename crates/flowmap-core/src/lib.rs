@@ -1,10 +1,12 @@
 //! Flowmap core: reads a codebase without executing anything in it and produces the data flow trace
 //! defined in `docs/analyzer-spec.md`.
 //!
-//! The analysis is a language's (`flowmap-lang-ts` for TypeScript and JavaScript, `flowmap-lang-rust` for Rust);
+//! The analysis is a language's (`flowmap-lang-ts` for TypeScript and JavaScript, `flowmap-lang-rust` for Rust,
+//! `flowmap-lang-ruby` for Ruby);
 //! what it found, and everything drawn from it, is `flowmap-model`'s. This crate is the one place that names
 //! languages: [`Languages`] picks each use case's language and hands it the work (design: Languages).
 
+pub use flowmap_lang_ruby::Ruby;
 pub use flowmap_lang_rust::Rust;
 pub use flowmap_lang_ts::*;
 pub use flowmap_model::lang::{Done, FileChanges, Files, Kept, Language, Session, Settings};
@@ -63,7 +65,7 @@ impl std::fmt::Debug for Languages {
 impl Default for Languages {
     /// Every language Flowmap has, at Tier 1.
     fn default() -> Self {
-        Self::new(vec![Box::new(TypeScript::default()), Box::new(Rust)])
+        Self::new(vec![Box::new(TypeScript::default()), Box::new(Rust), Box::new(Ruby)])
     }
 }
 
@@ -77,7 +79,7 @@ impl Languages {
     /// Every language Flowmap has, with the Tier 2 tools `opts` names.
     #[must_use]
     pub fn for_options(opts: &Options) -> Self {
-        Self::new(vec![Box::new(TypeScript { tsc: opts.tsc.clone(), tsconfig: opts.tsconfig.clone() }), Box::new(Rust)])
+        Self::new(vec![Box::new(TypeScript { tsc: opts.tsc.clone(), tsconfig: opts.tsconfig.clone() }), Box::new(Rust), Box::new(Ruby)])
     }
 
     /// The language of `entry`'s code: the one it names, else the first that reads its file as source.
@@ -492,6 +494,19 @@ mod tests {
         assert_eq!(langs.of(&entry("src/index.ts#main")).unwrap().id(), "typescript");
         assert!(langs.keeps("crates/a/src/lib.rs") && langs.keeps("crates/a/Cargo.toml") && !langs.keeps("target/debug/x.rs"));
         assert!(langs.watches(std::path::Path::new("/p/src/lib.rs")) && langs.skipped_dir("target") && !langs.skipped_dir("src"));
+    }
+
+    // A `.rb` entry, or one in a `Rakefile`, is Ruby's. Its gems are not read, and a folder another language
+    // skips stays skipped with Ruby among the languages (Rust's `target`).
+    #[test]
+    fn ruby_is_one_of_the_languages() {
+        let langs = Languages::default();
+        let entry = |e: &str| crate::Entry { entry: e.into(), actor: "User".into(), event: None, site: None, language: None };
+        assert_eq!(langs.of(&entry("app/models/user.rb#User#save")).unwrap().id(), "ruby");
+        assert_eq!(langs.of(&entry("Rakefile#helper")).unwrap().id(), "ruby");
+        assert!(langs.keeps("app/models/user.rb") && langs.keeps("lib/tasks/db.rake") && !langs.keeps("vendor/bundle/gems/x.rb"));
+        assert!(langs.watches(std::path::Path::new("/p/app/models/user.rb")));
+        assert!(langs.skipped_dir("target") && langs.skipped_dir("node_modules") && !langs.skipped_dir("app"));
     }
 
     #[test]

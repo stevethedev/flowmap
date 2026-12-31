@@ -12,6 +12,7 @@
 mod facts;
 mod links;
 mod resolve;
+mod suggest;
 mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,9 +35,9 @@ use crate::walk::{Sources, Walk};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ruby;
 
-/// Folders never read: installed gems (`vendor/bundle`), other languages' dependencies, and what a Rails app
-/// writes while it runs.
-const SKIPPED: [&str; 5] = ["vendor", "node_modules", "tmp", "log", "coverage"];
+/// Folders never read: installed gems (`vendor/bundle`), other languages' dependencies and build output, and what
+/// a Rails app writes while it runs.
+const SKIPPED: [&str; 6] = ["vendor", "node_modules", "target", "tmp", "log", "coverage"];
 
 /// Files read as Ruby by name, not by extension.
 const NAMED: [&str; 1] = ["Rakefile"];
@@ -148,6 +149,24 @@ fn model(code: &Code, files: &Files, entry: &Entry, names: &Names) -> Result<Mod
     Ok(model)
 }
 
+/// What `suggest` finds, each with an id of its own: a base taken twice is `-2` the second time, or the next number
+/// no id has.
+fn suggestions(code: &Code, files: &Files) -> Vec<Suggestion> {
+    let all = suggest::offers(code, files, &Index::new(&code.facts));
+    let mut ids = BTreeSet::new();
+    let count = all.len();
+    all.into_iter()
+        .map(|o| {
+            // Fewer ids are taken than there are offers, so one of these is free.
+            let id = (1..=count + 1)
+                .map(|n| if n == 1 { o.base.clone() } else { format!("{}-{n}", o.base) })
+                .find(|id| ids.insert(id.clone()))
+                .unwrap_or_else(|| o.base.clone());
+            Suggestion { id, title: o.title, entry: o.entry, at: o.at, package: None }
+        })
+        .collect()
+}
+
 impl Language for Ruby {
     fn id(&self) -> &'static str {
         "ruby"
@@ -207,9 +226,10 @@ impl Language for Ruby {
         Ok(())
     }
 
-    /// None yet: Rails routes, Rake tasks and job classes come with the walk.
-    fn suggest(&self, _src: &Path, _catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
-        Ok(Vec::new())
+    /// Rails routes, for the Client, and jobs' `perform`, for the Queue (`suggest`).
+    fn suggest(&self, src: &Path, _catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
+        let files = Files::load(src, self)?;
+        Ok(suggestions(&Code::read(&files), &files))
     }
 
     fn check(&self, src: &Path, cases: &[(String, Entry)], _catalog: &Catalog) -> Result<Vec<Health>, AnalyzeError> {
@@ -262,56 +282,31 @@ mod tests {
         Ruby.analyze_files(Path::new("."), &files(list), &by_host, &settings()).unwrap().trace_at(Level::Function).to_string()
     }
 
-    // The fixtures exchanges/basic, identity/rename and annotations/projections, in Ruby: the same traces.
+    /// The file `name` of the fixture `fixtures/ruby/<dir>`, as the fixture harness reads it: `src/<name>`, or
+    /// `expected.trace`.
+    macro_rules! fixture {
+        ($dir:literal, src $name:literal) => {
+            ($name, include_str!(concat!("../../../fixtures/ruby/", $dir, "/src/", $name)))
+        };
+        ($dir:literal, trace) => {
+            include_str!(concat!("../../../fixtures/ruby/", $dir, "/expected.trace"))
+        };
+    }
 
-    const BASIC: [(&str, &str); 2] = [
-        (
-            "app.rb",
-            "require_relative \"cards\"\n\nmodule App\n  def self.on_submit(name, email, phone = nil)\n    card = Cards.make_card(name, email, phone)\n    card\n  end\nend\n",
-        ),
-        (
-            "cards.rb",
-            "module Cards\n  def self.make_card(name, email, phone = nil)\n    { name: name, email: email, phone: phone }\n  end\nend\n",
-        ),
-    ];
+    // The fixtures exchanges/basic, identity/rename and annotations/projections, in Ruby: the same traces as
+    // TypeScript's. The fixture harness runs them through `flowmap-core` too.
 
     #[test]
     fn exchanges_basic() {
-        let expected = "\
-actor Host : entry app.rb#App.on_submit
-exchange actor:Host -> app.rb#App.on_submit : {email, name, phone?} -> {card}
-exchange app.rb#App.on_submit -> cards.rb#Cards.make_card : {email, name, phone?} -> {card}
-annotate cards.rb#Cards.make_card : creates {card} from {email, name, phone?}
-";
-        assert_eq!(trace(&BASIC, "app.rb#App.on_submit"), expected);
+        let src = [fixture!("exchanges/basic", src "app.rb"), fixture!("exchanges/basic", src "cards.rb")];
+        assert_eq!(trace(&src, "app.rb#App.on_submit"), fixture!("exchanges/basic", trace));
     }
 
-    const RENAME: [(&str, &str); 2] = [
-        (
-            "app.rb",
-            "module App\n  def self.on_save(draft)\n    confirmation = Store.save(draft, { tag: \"note\" })\n    confirmation\n  end\nend\n",
-        ),
-        (
-            "store.rb",
-            "module Store\n  def self.save(doc, opts)\n    receipt = persist(doc, opts[:tag])\n    receipt\n  end\n\n  def self.persist(record, tag)\n    { id: record.length, tag: tag }\n  end\nend\n",
-        ),
-    ];
-
-    const RENAMED: &str = "\
-actor Host : entry app.rb#App.on_save
-exchange actor:Host -> app.rb#App.on_save : {draft} -> {receipt}
-exchange app.rb#App.on_save -> store.rb#Store.save : {draft, tag} -> {receipt}
-exchange store.rb#Store.save -> store.rb#Store.persist : {draft, tag} -> {receipt}
-annotate app.rb#App.on_save : creates {tag}
-annotate store.rb#Store.persist : creates {receipt} from {draft, tag}
-name draft : app.rb#App.on_save=draft store.rb#Store.persist=record store.rb#Store.save=doc
-name receipt : app.rb#App.on_save=confirmation store.rb#Store.save=receipt
-name tag : app.rb#App.on_save=tag store.rb#Store.persist=tag store.rb#Store.save=opts.tag
-";
+    const RENAME: [(&str, &str); 2] = [fixture!("identity/rename", src "app.rb"), fixture!("identity/rename", src "store.rb")];
 
     #[test]
     fn identity_rename() {
-        assert_eq!(trace(&RENAME, "app.rb#App.on_save"), RENAMED);
+        assert_eq!(trace(&RENAME, "app.rb#App.on_save"), fixture!("identity/rename", trace));
     }
 
     #[test]
@@ -319,33 +314,35 @@ name tag : app.rb#App.on_save=tag store.rb#Store.persist=tag store.rb#Store.save
         let mut bare = RENAME;
         bare[0].1 =
             "module App\n  def self.on_save(draft)\n    confirmation = Store.save(draft, tag: \"note\")\n    confirmation\n  end\nend\n";
-        assert_eq!(trace(&bare, "app.rb#App.on_save"), RENAMED);
+        assert_eq!(trace(&bare, "app.rb#App.on_save"), fixture!("identity/rename", trace));
     }
-
-    const PROJECTIONS: [(&str, &str); 2] = [
-        (
-            "order.rb",
-            "module Order\n  def self.summarize(order)\n    items = order.fetch(:items)\n    coupon = order[:coupon]\n    t = Sum.total(items)\n    summary = { total: t, coupon: coupon }\n    summary\n  end\nend\n",
-        ),
-        (
-            "sum.rb",
-            "module Sum\n  def self.total(items)\n    sum = 0\n    items.each { |item| sum += item.fetch(:price) }\n    sum\n  end\nend\n",
-        ),
-    ];
 
     #[test]
     fn annotations_projections() {
-        let expected = "\
-actor Host : entry order.rb#Order.summarize
-exchange actor:Host -> order.rb#Order.summarize : {order} -> {summary}
-exchange order.rb#Order.summarize -> sum.rb#Sum.total : {items} -> {sum}
-annotate order.rb#Order.summarize : creates {summary} from {coupon?, sum}
-annotate sum.rb#Sum.total : creates {sum} from {items}
-name sum : order.rb#Order.summarize=t sum.rb#Sum.total=sum
-part coupon of order
-part items of order
-";
-        assert_eq!(trace(&PROJECTIONS, "order.rb#Order.summarize"), expected);
+        let src = [fixture!("annotations/projections", src "order.rb"), fixture!("annotations/projections", src "sum.rb")];
+        assert_eq!(trace(&src, "order.rb#Order.summarize"), fixture!("annotations/projections", trace));
+    }
+
+    // Two apps in one folder can each have `GET /`: the second is `get-2`, and a `get-2` route then the next free.
+    #[test]
+    fn suggestions_have_ids_of_their_own() {
+        let home = "class HomeController\n  def index; end\nend\n";
+        let fs = files(&[
+            ("a/config/routes.rb", "root \"home#index\"\nget \"/2\", to: \"home#index\"\n"),
+            ("a/app/controllers/home_controller.rb", home),
+            ("b/config/routes.rb", "root \"start#index\"\nget \"/2\", to: \"start#two\"\n"),
+            ("b/app/controllers/start_controller.rb", "class StartController\n  def index; end\n  def two; end\nend\n"),
+        ]);
+        let s = suggestions(&Code::read(&fs), &fs);
+        let got: Vec<(&str, &str)> = s.iter().map(|s| (s.id.as_str(), s.entry.entry.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("get", "a/app/controllers/home_controller.rb#HomeController#index"),
+                ("get-2", "b/app/controllers/start_controller.rb#StartController#index"),
+                ("get-2-2", "b/app/controllers/start_controller.rb#StartController#two"),
+            ]
+        );
     }
 
     #[test]
@@ -731,28 +728,10 @@ part items of order
     }
 
     // The fixture stores/class-fields, in Ruby: instance variables are the class's fields (Rule 3).
-    const FIELDS: [(&str, &str); 2] = [
-        (
-            "editor.rb",
-            "class Editor\n  def initialize\n    @state = { name: \"untitled\", zoom: 1 }\n    @files = []\n  end\n\n  \
-             def label\n    label = pack(@state.fetch(:name), @files)\n    label\n  end\nend\n",
-        ),
-        ("pack.rb", "def pack(name, files)\n  \"#{name} (#{files})\"\nend\n"),
-    ];
-
     #[test]
     fn stores_class_fields() {
-        assert_eq!(
-            trace(&FIELDS, "editor.rb#Editor#label"),
-            "actor Host : entry editor.rb#Editor#label\n\
-             exchange actor:Host -> editor.rb#Editor#label : ∅ -> {label}\n\
-             exchange editor.rb#Editor#label -> pack.rb#pack : {files, name} -> {label}\n\
-             exchange editor.rb#Editor#label -> store:editor.rb#Editor#@files : ∅ -> {files}\n\
-             exchange editor.rb#Editor#label -> store:editor.rb#Editor#@state : ∅ -> {name}\n\
-             annotate editor.rb#Editor#label : reads {files, name}\n\
-             annotate pack.rb#pack : creates {label} from {files, name}\n\
-             part name of state\n"
-        );
+        let src = [fixture!("stores/class-fields", src "editor.rb"), fixture!("stores/class-fields", src "pack.rb")];
+        assert_eq!(trace(&src, "editor.rb#Editor#label"), fixture!("stores/class-fields", trace));
     }
 
     const COUNTER: [(&str, &str); 2] = [
@@ -1363,23 +1342,8 @@ annotate store:app.rb#App.@a : updates {a} from {x}
 
     #[test]
     fn a_change_two_calls_deep_is_got_back_by_each_caller() {
-        let src = [(
-            "render.rb",
-            "class Render\n  def self.on_render(items)\n    canvas = []\n    paint(canvas, items)\n    canvas\n  end\n\n  \
-             def self.paint(canvas, items)\n    items.each { |item| add_line(canvas, item) }\n    nil\n  end\n\n  \
-             def self.add_line(canvas, item)\n    canvas << item\n    nil\n  end\nend\n",
-        )];
-        let t = trace(&src, "render.rb#Render.on_render");
-        let want = "actor Host : entry render.rb#Render.on_render
-exchange actor:Host -> render.rb#Render.on_render : {items} -> {canvas}
-exchange render.rb#Render.on_render -> render.rb#Render.paint : {canvas, items} -> {canvas}
-exchange render.rb#Render.paint -> render.rb#Render.add_line : {canvas, item} -> {canvas}
-annotate render.rb#Render.add_line : updates {canvas} from {item}
-annotate render.rb#Render.on_render : creates {canvas}
-annotate render.rb#Render.paint : updates {canvas} from {items}
-part item of items
-";
-        assert_eq!(t, want);
+        let src = [fixture!("mutation/through-callees", src "render.rb")];
+        assert_eq!(trace(&src, "render.rb#Render.on_render"), fixture!("mutation/through-callees", trace));
     }
 
     #[test]

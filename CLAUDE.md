@@ -44,9 +44,10 @@ crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing run
                       code's methods, `Class.new` and `initialize`, hash parts by key, values taken apart (`|k, v|`),
                       outside calls, blocks run where the method given them yields, instance, class and global variables
                       as stores, mutators changing values in place), links.rs (which data hold one object and which are
-                      inside another, so a change reaches every store holding it); suggest finds none yet; not yet in
-                      `Languages::default`, so its fixtures are tests in lib.rs (the TS traces of exchanges/basic,
-                      identity/rename, annotations/projections, stores/class-fields, mutation/through-callees)
+                      inside another, so a change reaches every store holding it), suggest.rs (Rails routes to the
+                      actions the code defines, jobs' `perform`); third in `Languages::default`. Its fixtures are under
+                      `fixtures/ruby/` (the TS traces of exchanges/basic, identity/rename, annotations/projections,
+                      stores/class-fields, mutation/through-callees), and lib.rs's tests read them too
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
@@ -92,8 +93,8 @@ npm run changeset                                # a changelog note for a change
 
 ## Decisions
 
-- Languages: TypeScript/JavaScript first, then Rust (`Languages::default` = TypeScript, Rust). Rust core + CLI + thin
-  Tauri shell.
+- Languages: TypeScript/JavaScript first, then Rust, then Ruby (`Languages::default` = TypeScript, Rust, Ruby). Rust
+  core + CLI + thin Tauri shell. A folder is skipped only when every language skips it, so Ruby skips Rust's `target`.
 - Language interface (design: Languages): a frontend implements `flowmap_model::lang::Language` (`id`, `keeps`,
   `enters`, `watches`, `skipped_dir`, `analyze`, `analyze_files`, `analyze_each`, `suggest`, `check`) and reports a
   `Model` (`Model::new(Parts)`); a Tier 2 helper is a `Session` (`apply`, `needs_restart`). Each use case has one
@@ -115,7 +116,14 @@ npm run changeset                                # a changelog note for a change
   bans `ruby-prism` outside `flowmap-lang-ruby`. No `ruby`, Bundler or Rake: Gemfiles are not read yet. A file with any
   syntax error has no facts (prism recovers, but half a file would look whole). Entries name methods the Ruby way:
   `file#Admin::User#save` (instance), `file#Admin::User.find` (the owner's own: `def self.x`, `class << self`). Methods
-  made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts. The walk: a call with no receiver
+  made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts. Suggest (suggest.rs, Rule 6.13)
+  reads `config/routes.rb` and `config/routes/*.rb` without running them: verbs with `to:`, `=>` or `controller:` and
+  `action:`, `root`, `resources` and `resource` (`only:`, `except:`, `controller:`, nested, `member`, `collection`),
+  `namespace` and `scope`; a `concern` draws nothing. Each route is the Client's, entering `Admin::PostsController#index`
+  when one file defines it (regular plurals only: `resource :profile` is `ProfilesController`). A class whose ancestors
+  name `ActiveJob::Base` or `ApplicationJob` as superclass, or include `Sidekiq::Job` or `Sidekiq::Worker`, none of them
+  the code's, offers its `perform` to the Queue. Nothing under `test/` or `spec/`. Not yet: Rake tasks (a block, so a
+  site), `draw`, `mount`, `resources` given `path:` or `module:`. The walk: a call with no receiver
   (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes an object of the class
   (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that class's. Methods are
   looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes the last first, then
