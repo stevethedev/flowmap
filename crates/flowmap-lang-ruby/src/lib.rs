@@ -2283,7 +2283,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
             "app/controllers/application_controller.rb",
             "class ApplicationController < ActionController::Base\n  include Auth\n  after_action :track\n  before_action :require_login\n  before_action do\n    @seen = true\n  end\n\n  def track\n    puts(@user, params[:id])\n  end\n\n  def require_login\n    path = \"/login\"\n    redirect_to(path)\n    path\n  end\nend\n",
         );
-        let posts = "class PostsController < ApplicationController\n  before_action :find_post, only: [:show]\n  skip_before_action :authenticate, only: :index\n  before_action do\n    @page = params[:page]\n  end\n\n  def create\n    Post.create(author: @user, page: @page)\n  end\n\n  def index\n    head 200\n  end\n\n  def show\n    render(json: @post)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\nend\n";
+        let posts = "class PostsController < ApplicationController\n  before_action :find_post, only: [:show]\n  after_action :echo, only: [:show]\n  skip_before_action :authenticate, only: :index\n  before_action do\n    @page = params[:page]\n  end\n\n  def create\n    Post.create(author: @user, page: @page)\n  end\n\n  def index\n    head 200\n  end\n\n  def show\n    render(json: @post)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def echo\n    @post\n  end\nend\n";
         let src = [
             RECORDS[0],
             ("app/models/user.rb", "class User < ApplicationRecord\nend\n"),
@@ -2319,7 +2319,10 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let index = trace("index");
         assert!(!index.contains("#authenticate"), "index skips authenticate:\n{index}");
         assert!(index.contains("ApplicationController#track"), "{index}");
-        assert!(trace("show").contains(&format!("{c}#show -> {c}#find_post")), "show runs find_post");
+        let show = trace("show");
+        assert!(show.contains(&format!("{c}#show -> {c}#find_post")), "show runs find_post");
+        // `echo` returns the post the action rendered: it delivered nothing itself, so it hands back nothing.
+        has(&show, &[&format!("exchange {c}#show -> {c}#echo : ∅ -> ∅")]);
     }
 
     // Saving, creating, updating or destroying one of a model's objects runs the callbacks Rails runs for it, `on:`

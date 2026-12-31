@@ -689,11 +689,13 @@ impl<'a, 't> Walk<'a, 't> {
             Found::None => return,
         };
         let asked = self.parts.exchanges.len();
+        let had = frame.delivered.clone();
         let returned = self.call_method(frame, callee, this, Args::default(), at, Handed::None);
         let site = (self.file_id(h.file), named.at);
         let id = callee.id();
         if let Some(x) = self.parts.exchanges.get_mut(asked..).and_then(|xs| xs.iter_mut().rev().find(|x| x.answerer == id)) {
-            x.got.retain(|d| !returned.data.contains(d) || frame.delivered.contains(d));
+            // What it returned is dropped, unless the callback itself delivered it to the actor.
+            x.got.retain(|d| !returned.data.contains(d) || (frame.delivered.contains(d) && !had.contains(d)));
             x.site = Some(site);
             x.at = Some(site);
             x.line = Some(format!("{}:{}", h.file, named.line));

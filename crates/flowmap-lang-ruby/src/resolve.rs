@@ -264,6 +264,8 @@ impl<'c> Index<'c> {
         chain
     }
 
+    /// `callback_chain`, adding to `chain`; `seen` holds the classes and modules already on it, so a module the
+    /// superclass mixed in is not chained again, and a class that is its own superclass stops.
     fn chain_callbacks(&self, class: &str, chain: &mut Vec<(&'c str, &'c CallbackFact)>, seen: &mut BTreeSet<&'c str>) {
         let Some((&class, _)) = self.owners.get_key_value(class) else { return };
         if !seen.insert(class) {
