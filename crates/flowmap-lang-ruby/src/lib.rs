@@ -725,6 +725,91 @@ part items of order
     }
 
     #[test]
+    fn a_mutating_call_through_an_attr_reader_writes_its_field() {
+        let src = [
+            (
+                "cart.rb",
+                "class Cart\n  attr_reader :items, :tags\n\n  def add(item, tag)\n    items << item\n    self.tags.push(tag)\n  end\nend\n",
+            ),
+            (
+                "app.rb",
+                "class App\n  def self.run(item, note)\n    cart = Cart.new\n    cart.items << note\n    cart.add(item, note)\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@items : {note} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {item} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@tags : {note} -> ∅"), "{t}");
+        assert!(!t.contains("∅ -> {items}"), "{t}");
+        assert!(!t.contains("∅ -> {tags}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutating_call_through_an_attr_of_an_object_a_field_holds_writes_its_field() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_reader :items\nend\n"),
+            (
+                "shop.rb",
+                "class Shop\n  def initialize\n    @cart = Cart.new\n  end\n\n  def add(item)\n    @cart.items << item\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "shop.rb#Shop#add");
+        assert!(t.contains("exchange shop.rb#Shop#add -> store:cart.rb#Cart#@items : {item} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutating_call_through_a_class_s_own_attr_writes_its_own_field() {
+        let src = [
+            ("registry.rb", "class Registry\n  class << self\n    attr_reader :names\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(name)\n    Registry.names << name\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("annotate store:registry.rb#Registry.@names : updates {names} from {name}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutating_call_through_an_attr_in_initialize_is_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  attr_reader :items\n\n  def initialize(first)\n    items << first\n  end\n\n  def self.make(first)\n    Cart.new(first).items\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@items : {first} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart.make -> store:cart.rb#Cart#@items : ∅ -> {items}"), "{t}");
+    }
+
+    #[test]
+    fn an_index_or_write_through_an_attr_reads_then_writes_its_field() {
+        let src = [("memo.rb", "class Memo\n  attr_reader :cache\n\n  def get(key, made)\n    self.cache[key] ||= made\n  end\nend\n")];
+        let t = trace(&src, "memo.rb#Memo#get");
+        assert!(t.contains("exchange memo.rb#Memo#get -> store:memo.rb#Memo#@cache : ∅ -> {cache}"), "{t}");
+        assert!(t.contains("annotate store:memo.rb#Memo#@cache : updates {cache} from {key, made}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutating_call_through_a_reader_def_runs_the_def() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  attr_reader :items\n\n  def items = @items.dup\n\n  def add(item)\n    items << item\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> cart.rb#Cart#items : "), "{t}");
+        assert!(!t.contains("store:cart.rb#Cart#@items : {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutating_call_through_an_attr_of_an_object_of_no_known_class_writes_nothing() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_reader :items\nend\n"),
+            ("app.rb", "class App\n  def self.run(cart, item)\n    cart.items << item\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch cart.items"), "{t}");
+        assert!(!t.contains("store:cart.rb#Cart#@items"), "{t}");
+    }
+
+    #[test]
     fn a_mutating_call_on_a_field_writes_its_store_without_reading_it() {
         let src = [(
             "cart.rb",
