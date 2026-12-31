@@ -1165,6 +1165,9 @@ part v of h
         let index = indexed.replace("seen = x", "seen = i");
         assert!(trace(&[("app.rb", &index)], "app.rb#App.go").contains("exchange actor:Host -> app.rb#App.go : {list} -> ∅\n"));
         let handed = "class App\n  def self.go(list, memo)\n    list.each_with_object(memo) { |x, m| m << x }\n    memo\n  end\nend\n";
+        // `inject` with no memo starts from an element: the accumulator is not that element's name.
+        let summed = "class App\n  def self.go(list)\n    total = nil\n    list.inject { |sum, x| total = x }\n    total\n  end\nend\n";
+        assert!(trace(&[("app.rb", summed)], "app.rb#App.go").contains("-> {x}\n"));
         let t = trace(&[("app.rb", handed)], "app.rb#App.go");
         assert!(t.contains("annotate app.rb#App.go : updates {memo} from {list}\n"), "{t}");
     }

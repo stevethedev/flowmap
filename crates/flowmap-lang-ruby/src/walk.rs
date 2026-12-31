@@ -1430,7 +1430,7 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// `targets` take `values` in order: those before the rest first, then those after it, and the rest a new array
     /// made from what is left. A target given nothing still binds its name, to nothing.
-    fn spread(&mut self, frame: &mut Frame<'a>, targets: &Spread, values: Vec<Value>, at: &Location<'_>) {
+    fn spread(&mut self, frame: &mut Frame<'a>, targets: &Spread<'_>, values: Vec<Value>, at: &Location<'_>) {
         let mut values = values.into_iter();
         for t in &targets.before {
             let v = values.next().unwrap_or_default();
@@ -1438,9 +1438,9 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let left: Vec<Value> = values.collect();
         let (middle, tail) = left.split_at(left.len().saturating_sub(targets.after.len()));
-        if let Some(rest) = &targets.rest {
+        if let Some((rest, made_at)) = &targets.rest {
             let data = middle.iter().flat_map(|v| v.data.iter().copied()).collect();
-            let v = self.new_array(frame, data, at);
+            let v = self.new_array(frame, data, made_at);
             self.assign(frame, rest, v, at);
         }
         let mut tail = tail.iter().cloned();
@@ -1452,13 +1452,13 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// `targets` take `whole` apart (Rule 4.4): each a part of it by its place, `0` on from the start and `-1` on
     /// from the end, and the rest a new array made from it.
-    fn take_apart(&mut self, frame: &mut Frame<'a>, targets: &Spread, whole: &Value, at: &Location<'_>) {
+    fn take_apart(&mut self, frame: &mut Frame<'a>, targets: &Spread<'_>, whole: &Value, at: &Location<'_>) {
         self.take_apart_at(frame, targets, whole, None, at);
     }
 
     /// `targets` take apart the piece of `whole` at `path` (`None`: `whole` itself). Names in parentheses take their
     /// piece apart in turn, so `b` of `(a, b), c = list` is the part `0.1` of `list`.
-    fn take_apart_at(&mut self, frame: &mut Frame<'a>, targets: &Spread, whole: &Value, path: Option<&str>, at: &Location<'_>) {
+    fn take_apart_at(&mut self, frame: &mut Frame<'a>, targets: &Spread<'_>, whole: &Value, path: Option<&str>, at: &Location<'_>) {
         let n = targets.after.len();
         let places = targets.before.iter().enumerate().map(|(i, t)| (i.to_string(), t));
         let from_end = targets.after.iter().enumerate().map(|(j, t)| (format!("-{}", n - j), t));
@@ -1471,9 +1471,9 @@ impl<'a, 't> Walk<'a, 't> {
                 self.assign(frame, t, v, at);
             }
         }
-        if let Some(rest) = &targets.rest {
+        if let Some((rest, made_at)) = &targets.rest {
             let source = path.map_or_else(|| whole.clone(), |p| self.piece(whole, p));
-            let v = self.new_array(frame, source.data, at);
+            let v = self.new_array(frame, source.data, made_at);
             self.assign(frame, rest, v, at);
         }
     }
@@ -1503,7 +1503,7 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// `target` takes `value`: a local holds it, a field is written with it, and names in parentheses take it apart.
-    fn assign(&mut self, frame: &mut Frame<'a>, target: &Target, value: Value, at: &Location<'_>) {
+    fn assign(&mut self, frame: &mut Frame<'a>, target: &Target<'_>, value: Value, at: &Location<'_>) {
         match target {
             Target::Local(name) => self.bind(frame, name, value, true),
             Target::Field(name) => {
@@ -1978,8 +1978,8 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// What Ruby's own method `name` on `receiver` yields its block: the receiver (`tap`, `then`), an element and its
-    /// index (`each_with_index`), an element and the memo it is handed (`each_with_object`), the memo (else an
-    /// element) and an element (`inject`, `reduce`), and otherwise an element.
+    /// index (`each_with_index`), an element and the memo it is handed (`each_with_object`), the memo and an element
+    /// (`inject`, `reduce`; with no memo the first is an element too, already the second), and otherwise an element.
     fn yields(&mut self, name: &str, receiver: Option<&Value>, args: &Args) -> Vec<Value> {
         let each = receiver.map(|r| self.element(r)).unwrap_or_default();
         let memo = args.positional.first().cloned();
@@ -1987,7 +1987,7 @@ impl<'a, 't> Walk<'a, 't> {
             "tap" | "then" | "yield_self" => vec![receiver.cloned().unwrap_or_default()],
             "each_with_index" | "with_index" => vec![each, Value::default()],
             "each_with_object" | "with_object" => vec![each, memo.unwrap_or_default()],
-            "inject" | "reduce" => vec![memo.unwrap_or_else(|| each.clone()), each],
+            "inject" | "reduce" => vec![memo.unwrap_or_default(), each],
             _ => vec![each],
         }
     }
@@ -2128,15 +2128,15 @@ fn is_block_param(frame: &Frame<'_>, node: &Node<'_>) -> bool {
 
 /// What one name of a destructuring takes (a block's parameters, `a, b = pair`): a local, a field, names in
 /// parentheses taking one value apart (`(a, b)`), or nothing the walk follows (a bare `*`, `self.x`, `h[k]`).
-enum Target {
+enum Target<'n> {
     Local(String),
     Field(String),
-    Apart(Spread),
+    Apart(Spread<'n>),
     Unseen,
 }
 
-impl Target {
-    fn of(node: &Node<'_>) -> Self {
+impl<'n> Target<'n> {
+    fn of(node: &Node<'n>) -> Self {
         let local = node
             .as_local_variable_target_node()
             .map(|n| n.name())
@@ -2160,7 +2160,7 @@ impl Target {
     }
 
     /// A rest: `*rest` in an assignment or a block's parameters; a bare `*`, or the `,` of `|a, |`, takes nothing.
-    fn rest(node: &Node<'_>) -> Self {
+    fn rest(node: &Node<'n>) -> Self {
         if let Some(s) = node.as_splat_node() {
             return s.expression().map_or(Self::Unseen, |e| Self::of(&e));
         }
@@ -2168,19 +2168,20 @@ impl Target {
     }
 }
 
-/// The names of a destructuring in order: those before a rest, the rest, those after it.
+/// The names of a destructuring in order: those before a rest, the rest (with where it is written, where its new
+/// array is made), those after it.
 #[derive(Default)]
-struct Spread {
-    before: Vec<Target>,
-    rest: Option<Box<Target>>,
-    after: Vec<Target>,
+struct Spread<'n> {
+    before: Vec<Target<'n>>,
+    rest: Option<(Box<Target<'n>>, Location<'n>)>,
+    after: Vec<Target<'n>>,
 }
 
-impl Spread {
-    fn new<'n>(before: impl Iterator<Item = Node<'n>>, rest: Option<Node<'n>>, after: impl Iterator<Item = Node<'n>>) -> Self {
+impl<'n> Spread<'n> {
+    fn new(before: impl Iterator<Item = Node<'n>>, rest: Option<Node<'n>>, after: impl Iterator<Item = Node<'n>>) -> Self {
         Self {
             before: before.map(|n| Target::of(&n)).collect(),
-            rest: rest.map(|r| Box::new(Target::rest(&r))),
+            rest: rest.map(|r| (Box::new(Target::rest(&r)), r.location())),
             after: after.map(|n| Target::of(&n)).collect(),
         }
     }
