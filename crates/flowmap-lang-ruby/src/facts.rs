@@ -29,6 +29,8 @@ pub(crate) struct FileFacts {
     /// The code's global variables it reads or writes (not Ruby's own: `is_rubys_global`), with their `$`, and
     /// whether it writes them.
     pub(crate) globals: BTreeMap<String, bool>,
+    /// `alias $new $old`, as `($new, $old)`, in the order they are written: the new name is the old global.
+    pub(crate) global_aliases: Vec<(String, String)>,
 }
 
 /// A class's superclass (`class Cart < Base`), or a module a class or module body mixes in: `include M` and
@@ -165,6 +167,7 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
         attrs: reader.attrs,
         links: reader.links,
         globals: reader.globals,
+        global_aliases: reader.global_aliases,
     })
 }
 
@@ -226,6 +229,7 @@ struct Reader {
     attrs: Vec<AttrFact>,
     links: Vec<LinkFact>,
     globals: BTreeMap<String, bool>,
+    global_aliases: Vec<(String, String)>,
     /// The method being read: its owner, and whether it is the owner's own.
     def: Option<(Option<String>, bool)>,
 }
@@ -506,6 +510,14 @@ impl<'pr> Visit<'pr> for Reader {
         self.global(text(&node.name()), false, None);
     }
 
+    fn visit_alias_global_variable_node(&mut self, node: &ruby_prism::AliasGlobalVariableNode<'pr>) {
+        // `alias $new $&` names a match, not a variable: no store either way.
+        let name = |n: Node<'_>| n.as_global_variable_read_node().map(|g| text(&g.name()));
+        if let (Some(new), Some(old)) = (name(node.new_name()), name(node.old_name())) {
+            self.global_aliases.push((new, old));
+        }
+    }
+
     fn visit_global_variable_write_node(&mut self, node: &ruby_prism::GlobalVariableWriteNode<'pr>) {
         self.global(text(&node.name()), true, Some(&node.value()));
         ruby_prism::visit_global_variable_write_node(self, node);
@@ -708,6 +720,15 @@ mod tests {
         let [w] = f.fields.as_slice() else { panic!("{:?}", f.fields) };
         assert_eq!((w.owner.as_str(), w.own, w.name.as_str()), ("", true, "$repo"));
         assert_eq!((w.class.as_deref(), w.scope.as_deref()), (Some("Repo"), Some("App")));
+    }
+
+    #[test]
+    fn a_global_given_a_parameter_is_a_write_of_no_class_and_an_alias_names_its_global() {
+        let f = read("alias $new $old\nalias $out $stdout\n\ndef set(repo)\n  $repo = repo\nend\n").unwrap();
+        let got: Vec<(&str, Option<&str>)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_deref())).collect();
+        assert_eq!(got, [("$repo", None)]);
+        let aliases: Vec<(&str, &str)> = f.global_aliases.iter().map(|(n, o)| (n.as_str(), o.as_str())).collect();
+        assert_eq!(aliases, [("$new", "$old"), ("$out", "$stdout")]);
     }
 
     #[test]

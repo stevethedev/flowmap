@@ -1201,6 +1201,33 @@ part items of order
     }
 
     #[test]
+    fn an_aliased_global_is_the_store_of_the_global_it_names() {
+        let src = [
+            ("a.rb", "def show\n  $new\nend\n"),
+            ("b.rb", "alias $new $old\nalias $newer $new\n\ndef set(x)\n  $old = x\nend\n\ndef reset(x)\n  $newer = x\nend\n"),
+            ("c.rb", "class App\n  def self.go(x, y)\n    set(x)\n    reset(y)\n    show\n  end\nend\n"),
+        ];
+        let t = trace(&src, "c.rb#App.go");
+        assert!(t.contains("exchange b.rb#set -> store:b.rb#$old : {x} -> ∅"), "{t}");
+        assert!(t.contains("exchange b.rb#reset -> store:b.rb#$old : {y} -> ∅"), "{t}");
+        assert!(t.contains("exchange a.rb#show -> store:b.rb#$old : ∅ -> {old}"), "{t}");
+        assert!(!t.contains("$new"), "{t}");
+        // An alias of one of Ruby's own is Ruby's own.
+        let t = trace(&[("app.rb", "alias $out $stdout\n\ndef go(x)\n  $out = x\n  $out\nend\n")], "app.rb#go");
+        assert!(!t.contains("store:"), "{t}");
+    }
+
+    #[test]
+    fn a_global_given_a_value_of_no_known_class_dispatches_dynamically() {
+        let src = [
+            ("repo.rb", "class Repo\n  def save(x)\n    puts(x)\n  end\nend\n"),
+            ("app.rb", "def setup(repo)\n  $repo = repo\nend\n\ndef go(x)\n  $repo.save(x)\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#go");
+        assert!(t.contains("gap app.rb#go : dynamic-dispatch $repo.save"), "{t}");
+    }
+
+    #[test]
     fn ruby_s_own_globals_are_no_stores() {
         for global in [
             "$stdout",

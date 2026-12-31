@@ -609,18 +609,21 @@ impl<'a, 't> Walk<'a, 't> {
     /// variables `Class.@@x`, in the file that first opens the class. A global is `$x`, in its home file.
     fn field_store(&self, field: &Field<'_>) -> Option<String> {
         if field.name.starts_with('$') {
-            return Some(format!("store:{}#{}", self.index.global_home(field.name)?, field.name));
+            let (global, home) = self.index.global(field.name)?;
+            return Some(format!("store:{home}#{global}"));
         }
         let file = self.index.home(field.owner)?;
         let sep = if field.own { '.' } else { '#' };
         Some(format!("store:{file}#{}{sep}{}", field.owner, field.name))
     }
 
-    /// The datum `store` holds, named by its field without the `@` or `$` (Rule 3.2).
+    /// The datum `store` holds, named by its field without the `@` or `$` (Rule 3.2); an aliased global by the global
+    /// it is.
     fn store_datum(&mut self, frame: &Frame<'a>, store: &str, name: &str, at: &Location<'_>) -> D {
         if let Some(&d) = self.stores.get(store) {
             return d;
         }
+        let name = self.index.global_name(name);
         self.parts.data.push(Datum {
             name: Some(name.trim_start_matches(['@', '$']).to_owned()),
             store: Some(store.to_owned()),

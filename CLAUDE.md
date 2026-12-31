@@ -183,10 +183,10 @@ npm run changeset                                # a changelog note for a change
   put in it (`Frame::run`, `set_up`, `unlink`, `held_in`, `hand_over`: `@opts = opts; @opts = DEFAULTS.merge(@opts)`,
   `@shown = @items` before `@items = items.dup`), and another object's write (`a.items = x`) keeps the links. A global
   variable is a field of no owner, everyone's own (walk.rs `Field::of`): `store:<file>#$config`, in the first file (in
-  path order) that writes it, else the first that reads it (`Index::global_home`, facts.rs `FileFacts::globals`); it
-  is read, written, changed in place and runs its one class's methods (`$repo = Repo.new`, the class looked up from the
-  class or module the write is in: `FieldNew::scope`) as a class variable does, and writing it in `initialize` sets
-  nothing up. Ruby's own (`$stdout`, `$0`, `$LOAD_PATH`, `$-w`, `English`'s `$PROCESS_ID`: `facts::is_rubys_global`)
+  path order) that writes it, else the first that reads it (`Index::global`, facts.rs `FileFacts::globals`; `alias $new
+  $old` makes `$new` the store of `$old`); it is read, written, changed in place and runs its one class's methods
+  (`$repo = Repo.new`, the class looked up from the class or module the write is in: `FieldNew::scope`) as a class
+  variable does, and writing it in `initialize` sets nothing up. Ruby's own (`$stdout`, `$0`, `$LOAD_PATH`, `$-w`, `English`'s `$PROCESS_ID`: `facts::is_rubys_global`)
   are none. Not yet: links are not per branch (a field given a new object in one branch of an `if` loses its links
   after it) or per object (`a.reset` ends what `b` holds too, and so does a second `initialize` run unlinking what
   both linked), assigning several fields at once (`@a, $b = x, y`), `method_missing`, `module_function`, `included`
