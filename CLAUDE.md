@@ -38,13 +38,15 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
                       then the path dotted, `fs.File.write_all`, `println!`); second in `Languages::default`.
                       Its fixtures are crates (`fixtures/rust/`, `Cargo.toml` beside `entry.json`); tests/compile.rs
                       compiles each with rustc against `fixtures/_stubs/rust/`
-crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by owner,
-                      their named parameters), resolve.rs (methods by owner and kind, constants looked up lexically),
-                      walk.rs (Rules 1–5 from the entry's body: calls to the code's methods, `Class.new` and
-                      `initialize`, hash parts by key, outside calls and their blocks, instance and class variables
-                      as stores, mutators changing values in place); suggest finds none yet; not yet in
-                      `Languages::default`, so its fixtures are tests in lib.rs (the TS traces of exchanges/basic,
-                      identity/rename, annotations/projections, stores/class-fields, mutation/through-callees)
+crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by
+                      owner, their named parameters), resolve.rs (methods by owner and kind, constants looked up
+                      lexically), walk.rs (Rules 1–5 from the entry's body: calls to the code's methods, `Class.new`
+                      and `initialize`, hash parts by key, outside calls and their blocks, instance and class
+                      variables as stores, mutators changing values in place), links.rs (which data hold one object
+                      and which are inside another, so a change reaches every store holding it); suggest finds none
+                      yet; not yet in `Languages::default`, so its fixtures are tests in lib.rs (the TS traces of
+                      exchanges/basic, identity/rename, annotations/projections, stores/class-fields,
+                      mutation/through-callees)
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
@@ -156,7 +158,7 @@ npm run changeset                                # a changelog note for a change
   which the code adds the method to, is a `dynamic-dispatch` gap. Every array literal, `[]` too, is a datum (written to
   a store, an empty `[]` or `{}` writes no data until something, here or in a callee, changes it: `made_empty`); a
   literal changed in place is no longer a constant; `dup` and `clone` make a shallow copy, so changing it changes no
-  original but its parts are the original's. Data that hold one object are linked both ways (walk.rs `same`: a field and
+  original but its parts are the original's. Data that hold one object are linked both ways (links.rs `Objects`, `same`: a field and
   what it is assigned, `l = []; @items = l`, `@shown = @items`), and an element a mutator puts in a collection to what
   holds it, one way (`inside`: `@items << tag`); a change in place through any of them (a local, a parameter, a callee,
   another field) writes every store it reaches (`shared_change`), as initialization in the `initialize` whose write

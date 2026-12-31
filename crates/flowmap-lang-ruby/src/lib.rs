@@ -10,6 +10,7 @@
 //! method, `…#Admin::User.find` for a class method, `lib/tasks.rb#helper` at the top level.
 
 mod facts;
+mod links;
 mod resolve;
 mod walk;
 

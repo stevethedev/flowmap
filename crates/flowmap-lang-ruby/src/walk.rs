@@ -14,6 +14,7 @@ use flowmap_model::model::{D, Datum, Exchange, Parts};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
 use crate::facts::{self, MethodFact, ParamKind, constant, line_of, text};
+use crate::links::Objects;
 use crate::resolve::{AttrCall, Callee, Found, Index, Made};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
@@ -237,10 +238,6 @@ struct Slot<'s> {
     d: D,
 }
 
-/// Data that hold one object, or an element of another, each with the `initialize` box whose write set a new
-/// object up that way (Rule 3.8), if one did.
-type Links = BTreeMap<D, BTreeMap<D, Option<String>>>;
-
 /// What an assignment gives a field: the value's object (`@x = v`, `@x &&= v`), that or the object the field
 /// already holds (`@x ||= v`), or a new object made from what it held (`@x += v`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,14 +288,9 @@ pub(crate) struct Walk<'a, 't> {
     /// Values of Ruby's own classes, with the class: literals, copies of them, and `X.new` for a class the code
     /// does not define.
     ruby_own: BTreeMap<D, String>,
-    /// Data that hold the same object, both ways: a field and what it was assigned (`@items = l`, `@shown =
-    /// @items`). A change in place through any of them changes the others (Rule 5.2).
-    same: Links,
-    /// Elements a mutator put into a collection (`@items << item`), each with what holds it: a change to the element
-    /// changes what holds it, not the other way round.
-    inside: Links,
-    /// `inside` the other way: each collection with its elements.
-    holding: Links,
+    /// Which data hold one object and which are inside another, so a change in place reaches every store that
+    /// holds it (Rule 5.2).
+    objects: Objects,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -317,9 +309,7 @@ impl<'a, 't> Walk<'a, 't> {
             inits: BTreeSet::new(),
             empties: BTreeSet::new(),
             ruby_own: BTreeMap::new(),
-            same: Links::new(),
-            inside: Links::new(),
-            holding: Links::new(),
+            objects: Objects::default(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -545,19 +535,16 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// The field written with `value`: an exchange giving it, and the store `updates {x} from {value}`
     /// (Rule 3.4). A value with no name takes the field's (Rule 2.3). `on_self`: the frame's own object's field,
-    /// not another object's. What it `gives` decides which data then hold its object (`same`).
+    /// not another object's. What it `gives` decides which data then hold its object (`Objects`).
     fn field_write(&mut self, frame: &Frame<'a>, field: &Field<'_>, value: &Value, at: &Location<'_>, on_self: bool, gives: Gives) {
         let Some(store) = self.field_store(field) else { return };
         let d = self.store_datum(frame, &store, field.name, at);
         if gives != Gives::OrKept {
-            self.leave(d);
+            self.objects.leave(d);
         }
         if gives != Gives::New {
-            let init_in = (frame.init && on_self && !field.own).then(|| frame.id.clone());
-            for &w in value.data.iter().filter(|&&w| w != d) {
-                Self::link(&mut self.same, w, d, init_in.clone());
-                Self::link(&mut self.same, d, w, init_in.clone());
-            }
+            let init_in = (frame.init && on_self && !field.own).then_some(&frame.id);
+            self.objects.assign(d, &value.data, init_in);
         }
         let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
         let label = self.parts.data.get(d).and_then(|x| x.name.clone());
@@ -591,69 +578,9 @@ impl<'a, 't> Walk<'a, 't> {
         self.store_change(frame, store, d, written, at, frame.init && on_self && !field.own);
     }
 
-    /// `from` holds `to`'s object, or is inside it, as `init_in`'s write set it up. Linked again, it is set up only
-    /// when every write behind it was, by the same box.
-    fn link(links: &mut Links, from: D, to: D, init_in: Option<String>) {
-        links
-            .entry(from)
-            .or_default()
-            .entry(to)
-            .and_modify(|held| *held = held.take().filter(|h| init_in.as_ref() == Some(h)))
-            .or_insert(init_in);
-    }
-
-    /// The element `e` is inside `c` (`inside`, `holding`).
-    fn put_inside(&mut self, e: D, c: D, init_in: Option<String>) {
-        Self::link(&mut self.inside, e, c, init_in.clone());
-        Self::link(&mut self.holding, c, e, init_in);
-    }
-
-    /// `d` is given a new object. What held the old one with it still does: those stay linked to one another,
-    /// and to what the old object holds and what holds it. Nothing is inside the new object yet, nor is it inside
-    /// anything.
-    fn leave(&mut self, d: D) {
-        let others: Vec<(D, Option<String>)> = self.same.remove(&d).unwrap_or_default().into_iter().collect();
-        let held: Vec<(D, Option<String>)> = self.holding.remove(&d).unwrap_or_default().into_iter().collect();
-        let holders: Vec<(D, Option<String>)> = self.inside.remove(&d).unwrap_or_default().into_iter().collect();
-        for (e, _) in &held {
-            if let Some(links) = self.inside.get_mut(e) {
-                links.remove(&d);
-            }
-        }
-        for (c, _) in &holders {
-            if let Some(links) = self.holding.get_mut(c) {
-                links.remove(&d);
-            }
-        }
-        for (a, init_a) in &others {
-            if let Some(links) = self.same.get_mut(a) {
-                links.remove(&d);
-            }
-            for (b, init_b) in &others {
-                if a != b {
-                    Self::link(&mut self.same, *a, *b, Self::both(init_a.as_ref(), init_b.as_ref()));
-                }
-            }
-            for (e, init_e) in &held {
-                self.put_inside(*e, *a, Self::both(init_a.as_ref(), init_e.as_ref()));
-            }
-            for (c, init_c) in &holders {
-                self.put_inside(*a, *c, Self::both(init_a.as_ref(), init_c.as_ref()));
-            }
-        }
-    }
-
-    /// The box that set up both links, when one box set up both.
-    fn both(a: Option<&String>, b: Option<&String>) -> Option<String> {
-        a.filter(|&a| b == Some(a)).cloned()
-    }
-
     /// `elements` were put into `d` by a change in place (Rule 5.2), set up by `init`'s write when it is one.
     fn contain(&mut self, frame: &Frame<'a>, elements: &BTreeSet<D>, d: D, init: bool) {
-        let init_in = init.then(|| frame.id.clone());
-        for &w in elements.iter().filter(|&&w| w != d) {
-            self.put_inside(w, d, init_in.clone());
-        }
+        self.objects.contain(elements, d, init.then_some(&frame.id));
     }
 
     /// The store's datum `d` changed from `written`; `init` when that sets a new object up (Rule 3.8).
@@ -880,25 +807,10 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// `chain` (a datum, then the wholes it is part of) changed in place from `from`: so does every store that
-    /// holds the same object as one of them, or holds what one of them is inside, and so on (`same`, `inside`).
+    /// holds the same object as one of them, or holds what one of them is inside, and so on (`Objects::reached`).
     /// In the `initialize` whose write linked a store that way, that sets the new object up.
     fn shared_change(&mut self, frame: &Frame<'a>, chain: &[D], from: &BTreeSet<D>, at: &Location<'_>) {
-        let mut reached: BTreeMap<D, bool> = BTreeMap::new();
-        let mut todo: Vec<D> = chain.to_vec();
-        let mut seen: BTreeSet<D> = chain.iter().copied().collect();
-        while let Some(c) = todo.pop() {
-            for (&next, init_in) in self.same.get(&c).into_iter().chain(self.inside.get(&c)).flatten() {
-                let init = frame.init && init_in.as_deref() == Some(frame.id.as_str());
-                reached.entry(next).and_modify(|all| *all &= init).or_insert(init);
-                if seen.insert(next) {
-                    todo.push(next);
-                }
-            }
-        }
-        for (d, init) in reached {
-            if chain.contains(&d) {
-                continue;
-            }
+        for (d, init) in self.objects.reached(chain, frame.init.then_some(frame.id.as_str())) {
             let Some(store) = self.parts.data.get(d).and_then(|x| x.store.clone()) else { continue };
             let written = from.iter().copied().filter(|&x| x != d && !chain.contains(&x)).collect();
             self.store_change(frame, &store, d, written, at, init);
