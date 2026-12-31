@@ -1,5 +1,41 @@
 # flowmap
 
+## 0.4.0
+
+### Minor Changes
+
+- [#59](https://github.com/stevethedev/flowmap/pull/59) [`63dc933`](https://github.com/stevethedev/flowmap/commit/63dc933062205ff7295c0a717ae6276664768add) Thanks [@stevethedev](https://github.com/stevethedev)! - Make, edit and remove groups in the app. Select a folder or file and choose "Group with siblings…", or Shift-, Cmd- or
+  Ctrl-click a few sibling boxes on the canvas and choose "Group these…" in the inspector. Name the group, add a note if you like,
+  and tick the boxes it holds. Select a group to edit or remove it. Flowmap writes `.flowmap/groups.toml` for you, keeping your
+  comments and any patterns you wrote by hand, and redraws the diagram without analyzing it again.
+
+- [#53](https://github.com/stevethedev/flowmap/pull/53) [`b0dde73`](https://github.com/stevethedev/flowmap/commit/b0dde73d5f9b1d8ee375aef6842259a7e659d83f) Thanks [@stevethedev](https://github.com/stevethedev)! - Group folders by what they do, not only by where they sit. In `.flowmap/groups.toml`, name some of a folder's children as one
+  box (`[[group]]` with `name`, `parent`, `members` patterns such as `flowmap-lang-*`, and an optional `note`). A group opens and
+  closes like a folder, its lines and annotations are worked out from the code the same way, and it is drawn with a dashed border
+  so it is clear a person named it, not the code. New files that match its patterns join it on their own. Diagnostics lists a group
+  whose patterns no longer match anything, whose parent is gone, or whose children are all in an earlier group; nothing is changed
+  for you. The CLI takes the same file with `flowmap analyze … --groups <file>`.
+
+- [#43](https://github.com/stevethedev/flowmap/pull/43) [`c08ed21`](https://github.com/stevethedev/flowmap/commit/c08ed21ad6e7fc68982bf4eef1399fef7ede60d4) Thanks [@stevethedev](https://github.com/stevethedev)! - Flowmap now reads Rust. Point it at a crate or a Cargo workspace and a use case whose entry is a `.rs` function
+  (`src/main.rs#main`) draws the same data flow diagram as TypeScript: what goes in and out of each function, where data is renamed,
+  struct fields as parts, `&mut` changes through callees, statics as stores, and the file system, terminal, environment, HTTP
+  clients (`reqwest`), a database (`rusqlite`) and channels as actors. Find use cases lists each binary's `main`, axum and actix
+  routes and `tokio::spawn` tasks; a route's closure is its own use case, named by its line. Nothing in the crate is built or run:
+  no `cargo`, no build scripts, no macro expansion. A macro the catalog does not know makes its result from its arguments, as any
+  unknown call does. Rust is read at Tier 1 only. Also fixed for both languages: a value a route's setup read through a helper (a
+  file read before the route is registered) no longer shows that helper as unbalanced.
+
+### Patch Changes
+
+- [#65](https://github.com/stevethedev/flowmap/pull/65) [`accc4e0`](https://github.com/stevethedev/flowmap/commit/accc4e0875bd6106a0e77b26441bf64a0b56dd1e) Thanks [@stevethedev](https://github.com/stevethedev)! - The side panel names each of a use case's actors once, and `flowmap analyze --format json` lists each actor once.
+
+- [#64](https://github.com/stevethedev/flowmap/pull/64) [`29923f3`](https://github.com/stevethedev/flowmap/commit/29923f37587bda0992bb0f6cfae766120090abe8) Thanks [@stevethedev](https://github.com/stevethedev)! - The toolbar's menus widen to fit their items: "Check for updates" and the other long items no longer spill past the menu's edge.
+
+- [#51](https://github.com/stevethedev/flowmap/pull/51) [`4866e9c`](https://github.com/stevethedev/flowmap/commit/4866e9c53099232bbf9472e931cbe0e66d1c6100) Thanks [@stevethedev](https://github.com/stevethedev)! - On Windows, analyzing a project no longer opens a console window for the TypeScript compiler.
+
+- [#50](https://github.com/stevethedev/flowmap/pull/50) [`9f36929`](https://github.com/stevethedev/flowmap/commit/9f36929092378f3666693ad9c905a60e50b32ce6) Thanks [@stevethedev](https://github.com/stevethedev)! - On Windows, Jump to the code now opens IntelliJ IDEA and WebStorm, whether they came from the installer or from JetBrains
+  Toolbox. VS Code, Cursor and Zed now get the file's real path there too.
+
 ## 0.3.0
 
 ### Minor Changes

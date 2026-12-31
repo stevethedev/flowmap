@@ -5,19 +5,19 @@ members = ["crates/flowmap-model", "crates/flowmap-lang-ts", "crates/flowmap-lan
 default-members = ["crates/flowmap-model", "crates/flowmap-lang-ts", "crates/flowmap-lang-toy", "crates/flowmap-lang-rust", "crates/flowmap-lang-ruby", "crates/flowmap-core", "crates/flowmap-cli"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/stevethedev/flowmap"
 rust-version = "1.97"
 
 [workspace.dependencies]
-flowmap-core = { path = "crates/flowmap-core", version = "0.3.0" }
-flowmap-lang-ts = { path = "crates/flowmap-lang-ts", version = "0.3.0" }
-flowmap-lang-rust = { path = "crates/flowmap-lang-rust", version = "0.3.0" }
-flowmap-lang-ruby = { path = "crates/flowmap-lang-ruby", version = "0.3.0" }
-flowmap-lang-toy = { path = "crates/flowmap-lang-toy", version = "0.3.0" }
-flowmap-model = { path = "crates/flowmap-model", version = "0.3.0" }
+flowmap-core = { path = "crates/flowmap-core", version = "0.4.0" }
+flowmap-lang-ts = { path = "crates/flowmap-lang-ts", version = "0.4.0" }
+flowmap-lang-rust = { path = "crates/flowmap-lang-rust", version = "0.4.0" }
+flowmap-lang-ruby = { path = "crates/flowmap-lang-ruby", version = "0.4.0" }
+flowmap-lang-toy = { path = "crates/flowmap-lang-toy", version = "0.4.0" }
+flowmap-model = { path = "crates/flowmap-model", version = "0.4.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
