@@ -23,6 +23,24 @@ fn a_job_one_use_case_adds_reaches_the_stage_that_runs_it() {
     assert!(lines.contains(&"actor:Queue.delivery -> case:deliver".to_owned()), "{lines:#?}");
 }
 
+// Ruby's: a job enqueued by its class (`ReceiptJob.perform_later`) goes to the queue named for the class, the one its
+// `perform` runs from.
+#[test]
+fn a_ruby_job_one_use_case_enqueues_reaches_its_perform() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/suggest/rails");
+    let opts = Options::new(Tier::One, Level::Function);
+    let cases: Vec<Case> = flowmap_core::suggest::suggest(&src)
+        .unwrap()
+        .into_iter()
+        .map(|s| Case { touches: analyze_model(&src, &s.entry, &opts).unwrap().touches(), id: s.id, title: s.title })
+        .collect();
+    let v = system(&cases);
+    let lines: Vec<String> = v.exchanges.iter().map(|x| format!("{} -> {}", x.asker, x.answerer)).collect();
+    assert!(lines.contains(&"case:post-orders -> actor:Queue.receipt-job".to_owned()), "{lines:#?}");
+    assert!(lines.contains(&"actor:Queue.receipt-job -> case:receipt-job".to_owned()), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("actor:Queue ") || l.ends_with("actor:Queue")), "{lines:#?}");
+}
+
 #[test]
 fn many_use_cases_from_one_parse_match_each_on_its_own() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/system/project/src");

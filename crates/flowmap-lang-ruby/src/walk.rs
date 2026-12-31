@@ -16,6 +16,7 @@ use std::ops::Range;
 
 use flowmap_model::catalog::{Catalog, Hit, Sink, module_is};
 use flowmap_model::model::{D, Datum, Exchange, Parts};
+use flowmap_model::system::kebab_name;
 use flowmap_model::unknown::{UnknownCall, one_line, widen};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
@@ -2243,6 +2244,20 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(sink) = catalog.sink(module, function) {
             self.hit(frame, "sink", module, &sink.function, &at);
             self.sink_call(frame, sink, function, args, &at);
+            // A job enqueued by its class goes to the queue named for the class whose `perform` runs it
+            // (`ReceiptJob.perform_later`, design: System view).
+            if sink.actor.as_deref() == Some("Queue")
+                && let Some(class) = class
+            {
+                let runs = match self.index.method(Some(class), false, "perform") {
+                    Found::One(callee) => callee.fact.owner.as_deref().unwrap_or(class),
+                    _ => class,
+                };
+                let queue = kebab_name(runs);
+                if let Some(x) = self.parts.exchanges.last_mut() {
+                    x.target = Some(queue);
+                }
+            }
             let yielded = self.yields(&text(&c.name()), receiver, args);
             self.block(frame, c, yielded);
             // What a sink hands back is not what it delivers, and an action's last `render` is what it returns: the
