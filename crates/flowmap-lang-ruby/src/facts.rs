@@ -20,6 +20,22 @@ pub(crate) struct FileFacts {
     pub(crate) owners: BTreeSet<String>,
     /// Fields written with a new object (`@client = Client.new`), in the order they are written.
     pub(crate) fields: Vec<FieldNew>,
+    /// Fields `attr_reader`, `attr_writer`, `attr_accessor` and `attr` make methods for, in the order they are
+    /// written.
+    pub(crate) attrs: Vec<AttrFact>,
+}
+
+/// A field an `attr_*` call in a class body names: `attr_reader :items` reads `@items` as `items`,
+/// `attr_writer :items` writes it as `items=`, `attr_accessor` does both. The field is the owner's own in
+/// `class << self`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttrFact {
+    pub(crate) owner: String,
+    pub(crate) singleton: bool,
+    /// Without the `@`.
+    pub(crate) name: String,
+    pub(crate) reads: bool,
+    pub(crate) writes: bool,
 }
 
 /// `@x = K.new` or `@x ||= K.new`, `K` a constant: the field holds an object of `K` (Rule 1.16).
@@ -107,7 +123,7 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
     }
     let mut reader = Reader::default();
     reader.visit(&result.node());
-    Ok(FileFacts { methods: reader.methods, owners: reader.opened, fields: reader.fields })
+    Ok(FileFacts { methods: reader.methods, owners: reader.opened, fields: reader.fields, attrs: reader.attrs })
 }
 
 /// prism counts lines from 1; a line it cannot have is line 1.
@@ -165,6 +181,7 @@ struct Reader {
     methods: Vec<MethodFact>,
     opened: BTreeSet<String>,
     fields: Vec<FieldNew>,
+    attrs: Vec<AttrFact>,
     /// The method being read: its owner, and whether it is the owner's own.
     def: Option<(Option<String>, bool)>,
 }
@@ -193,6 +210,28 @@ impl Reader {
             self.visit(&body);
         }
         self.owners.pop();
+    }
+
+    /// `attr_reader :a, :b` and the like, written in a class body: one fact per name. Called in a method, they
+    /// make methods only when it runs, so they are not facts.
+    fn attr(&mut self, call: &ruby_prism::CallNode<'_>) {
+        let (reads, writes) = match call.name().as_slice() {
+            b"attr_reader" | b"attr" => (true, false),
+            b"attr_writer" => (false, true),
+            b"attr_accessor" => (true, true),
+            _ => return,
+        };
+        let Some(scope) = self.owners.last().filter(|_| call.receiver().is_none() && self.def.is_none()) else { return };
+        let (owner, singleton) = (scope.name.clone(), scope.singleton);
+        let Some(args) = call.arguments() else { return };
+        for arg in &args.arguments() {
+            let name =
+                arg.as_symbol_node().map(|s| s.unescaped().to_vec()).or_else(|| arg.as_string_node().map(|s| s.unescaped().to_vec()));
+            if let Some(name) = name {
+                let name = String::from_utf8_lossy(&name).into_owned();
+                self.attrs.push(AttrFact { owner: owner.clone(), singleton, name, reads, writes });
+            }
+        }
     }
 
     /// A write of `value` to the field `name`: a fact when `value` is `K.new(…)`. Outside a method, a class
@@ -239,6 +278,7 @@ impl<'pr> Visit<'pr> for Reader {
     }
 
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        self.attr(node);
         if !makes_a_class(node) {
             ruby_prism::visit_call_node(self, node);
         } else if let Some(args) = node.arguments() {
@@ -457,6 +497,29 @@ mod tests {
                 ("Service", true, "@@pool", "Pool"),
                 ("Service", false, "@cache", "Cache"),
                 ("Service", true, "@y", "Y::Z"),
+            ]
+        );
+    }
+
+    #[test]
+    fn attrs_name_fields_read_and_written() {
+        let f = read(
+            "class Cart\n  attr_reader :items, \"size\"\n  private attr_writer :note\n  attr_accessor :total\n  attr :old\n  \
+             class << self\n    attr_accessor :path\n  end\n\n  def build\n    attr_reader :not_a_fact\n  end\nend\n\
+             attr_reader :top\n",
+        )
+        .unwrap();
+        let got: Vec<(&str, bool, &str, bool, bool)> =
+            f.attrs.iter().map(|a| (a.owner.as_str(), a.singleton, a.name.as_str(), a.reads, a.writes)).collect();
+        assert_eq!(
+            got,
+            [
+                ("Cart", false, "items", true, false),
+                ("Cart", false, "size", true, false),
+                ("Cart", false, "note", false, true),
+                ("Cart", false, "total", true, true),
+                ("Cart", false, "old", true, false),
+                ("Cart", true, "path", true, true),
             ]
         );
     }
