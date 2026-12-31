@@ -138,9 +138,12 @@ npm run changeset                                # a changelog note for a change
   the method runs it; one only ever written a class the code doesn't define (`Set.new`, or a literal `[]`, `{}`, `""`,
   facts too) is Ruby's own, though the code has a method of that name, unless some write gives it a value of no class
   the facts can tell (a parameter: facts.rs `FieldNew` with no class, `Index::field_unknown`). A mutator given a block
-  hands back the field, a taker an element. Not yet: mutation of locals and parameters (Rule 5.2), through attrs
-  (`cart.items << x`) and through callees (Rule 5.4), globals, superclasses and mixins, blocks given to the code's
-  methods.
+  hands back the field, a taker an element. An attr reader reaches its field the same way (`items << x`,
+  `self.tags.push(t)`, `cart.items << x` and `@cart.items << x` for an object of known class, `Registry.names << n`,
+  `self.cache[k] ||= v`; walk.rs `changed_field`), unless a `def` of that name answers; the object it is called on is
+  read, the field is not. A local holding `self` (`me = self`) is on `self`, so in `initialize` it sets the object
+  up (`holds_self`). Not yet: mutation of locals and parameters (Rule 5.2) and through callees (Rule 5.4), globals,
+  superclasses and mixins, blocks given to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

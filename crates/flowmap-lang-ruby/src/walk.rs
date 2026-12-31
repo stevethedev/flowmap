@@ -194,6 +194,22 @@ impl<'f> Field<'f> {
     }
 }
 
+/// A field a change reaches: whose it is, whether it is the owner's own, its name with the `@`, and whether it is
+/// the frame's own object's (Rule 3.8).
+#[derive(Clone, Debug)]
+struct Changed {
+    owner: String,
+    own: bool,
+    name: String,
+    on_self: bool,
+}
+
+impl Changed {
+    fn field(&self) -> Field<'_> {
+        Field { owner: &self.owner, own: self.own, name: &self.name }
+    }
+}
+
 /// A field's store and the datum it holds, as a write changes them.
 #[derive(Clone, Copy)]
 struct Slot<'s> {
@@ -470,20 +486,55 @@ impl<'a, 't> Walk<'a, 't> {
         self.parts.store_updates.entry((store.to_owned(), d)).or_default().extend(written);
     }
 
-    /// The field a call changes, when `receiver` is a field (`@items`) or a chain of mutators that hand it back
-    /// (`@items << a`), and the method is one of Ruby's own that changes it: not a method of the field's class,
-    /// nor, when its class is not known, a method the code defines (that is a `dynamic-dispatch` gap).
-    fn mutated(&self, frame: &Frame<'a>, receiver: &Node<'a>, method: &str) -> Option<String> {
+    /// The field `receiver` reaches without a box of its own: `@items`, or an attr reader (`items`, `self.items`,
+    /// `cart.items`, `@cart.items`, `Registry.names`) whose owner is known and has no `def` of that name.
+    fn changed_field(&self, frame: &Frame<'a>, receiver: &Node<'a>) -> Option<Changed> {
+        if let Some(name) = field_read(receiver) {
+            let field = Field::of(frame, &name)?;
+            return Some(Changed { owner: field.owner.to_owned(), own: field.own, name, on_self: true });
+        }
+        let c = receiver.as_call_node().filter(|c| c.arguments().is_none() && c.block().is_none())?;
+        let reader = text(&c.name());
+        let (owner, own, on_self) = match c.receiver() {
+            None => (frame.owner.clone()?, frame.singleton, true),
+            Some(r) if r.as_self_node().is_some() => (frame.owner.clone()?, frame.singleton, true),
+            Some(r) if r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some() => {
+                (self.index.constant(frame.owner.as_deref(), &constant(&r))?.to_owned(), true, false)
+            }
+            Some(r) => (self.class_of(frame, &r)?, false, holds_self(frame, &r)),
+        };
+        if !matches!(self.index.method(Some(&owner), own, &reader), Found::None) {
+            return None;
+        }
+        let attr = self.index.attr(&owner, own, &reader).filter(|a| !a.writes)?;
+        Some(Changed { owner, own, name: attr.field, on_self })
+    }
+
+    /// The class of what `node` holds, found without running anything: a local's, or a field's (Rule 1.16).
+    fn class_of(&self, frame: &Frame<'a>, node: &Node<'a>) -> Option<String> {
+        if let Some(n) = node.as_local_variable_read_node() {
+            return frame.env.get(&text(&n.name()))?.class.clone();
+        }
+        let name = field_read(node)?;
+        let field = Field::of(frame, &name)?;
+        let store = self.field_store(&field)?;
+        self.field_class(&store, &field)
+    }
+
+    /// The field a call changes, when `receiver` reaches a field (`changed_field`) or is a chain of mutators that
+    /// hand it back (`@items << a`), and the method is one of Ruby's own that changes it: not a method of the
+    /// field's class, nor, when its class is not known, a method the code defines (that is a `dynamic-dispatch`
+    /// gap).
+    fn mutated(&self, frame: &Frame<'a>, receiver: &Node<'a>, method: &str) -> Option<Changed> {
         if !mutates(method) {
             return None;
         }
-        let name = if let Some(name) = field_read(receiver) {
-            name
-        } else {
-            let c = receiver.as_call_node().filter(|c| CHAINS.contains(&text(&c.name()).as_str()))?;
-            self.mutated(frame, &c.receiver()?, &text(&c.name()))?
+        let chained = receiver.as_call_node().filter(|c| CHAINS.contains(&text(&c.name()).as_str()));
+        let changed = match chained {
+            Some(c) => self.mutated(frame, &c.receiver()?, &text(&c.name()))?,
+            None => self.changed_field(frame, receiver)?,
         };
-        let field = Field::of(frame, &name)?;
+        let field = changed.field();
         let store = self.field_store(&field)?;
         // What the walk saw written may be the code's objects (a parameter's), which the facts do not know of.
         let outside = !self.store_classes.contains_key(&store)
@@ -494,23 +545,36 @@ impl<'a, 't> Walk<'a, 't> {
                 || self.index.has_instance_method(method),
                 |class| !matches!(self.index.method(Some(&class), false, method), Found::None),
             );
-        (!runs).then_some(name)
+        (!runs).then_some(changed)
     }
 
-    /// A mutator `c` on the field `name` (Rule 5.2): the store is written from what the call is handed, and from
-    /// what its block decided with; a mutator that hands back what the field held, or hands its elements to a
-    /// block, reads it too. A key `[]=` is handed is written from only when it is data, not a literal.
-    fn mutation(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, name: &str) -> Value {
+    /// What reaching a changed field reads on the way: the object an attr is called on (`@cart.items` reads
+    /// `@cart`), or the mutation a chain starts with. A field itself is read, if at all, by the change.
+    fn reach_field(&mut self, frame: &mut Frame<'a>, receiver: &Node<'a>) {
+        if field_read(receiver).is_some() {
+            return;
+        }
+        let Some(c) = receiver.as_call_node() else { return };
+        if CHAINS.contains(&text(&c.name()).as_str()) {
+            self.expr(frame, receiver);
+        } else if let Some(r) = c.receiver() {
+            self.expr(frame, &r);
+        }
+    }
+
+    /// A mutator `c` on a field (Rule 5.2): the store is written from what the call is handed, and from what its
+    /// block decided with; a mutator that hands back what the field held, or hands its elements to a block,
+    /// reads it too. A key `[]=` is handed is written from only when it is data, not a literal.
+    fn mutation(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, changed: &Changed) -> Value {
         let at = c.location();
         let method = text(&c.name());
-        if let Some(receiver) = c.receiver().filter(|r| field_read(r).is_none()) {
-            self.expr(frame, &receiver);
+        if let Some(receiver) = c.receiver() {
+            self.reach_field(frame, &receiver);
         }
         let args = self.arguments(frame, c.arguments());
-        let Some(field) = Field::of(frame, name) else { return Value::default() };
-        let (owner, own) = (field.owner.to_owned(), field.own);
+        let field = changed.field();
         let Some(store) = self.field_store(&field) else { return Value::default() };
-        let d = self.store_datum(frame, &store, name, &at);
+        let d = self.store_datum(frame, &store, field.name, &at);
         let reads = TAKERS.contains(&method.as_str()) || c.block().is_some();
         if reads {
             self.store_read(frame, &store, d, &at);
@@ -523,8 +587,7 @@ impl<'a, 't> Walk<'a, 't> {
             written.extend(v.data.iter().copied().filter(|&x| i >= keys || !self.is_constant(x)));
         }
         written.extend(self.roots(&decided.data, d));
-        let field = Field { owner: &owner, own, name };
-        self.store_write(frame, Slot { field, store: &store, d }, written, &at, true);
+        self.store_write(frame, Slot { field, store: &store, d }, written, &at, changed.on_self);
         // A taker hands back an element; a mutator given a block, the field (or `nil`).
         if TAKERS.contains(&method.as_str()) {
             each
@@ -535,29 +598,30 @@ impl<'a, 't> Walk<'a, 't> {
         }
     }
 
-    /// `@h[k] op= v`, `@h[k] ||= v`, `@h[k] &&= v`: the field is read (the part `k` when `k` is a key literal),
-    /// then written from `v` and a key that is data. What the write gives back.
+    /// `@h[k] op= v`, `@h[k] ||= v`, `@h[k] &&= v`, and the same through an attr (`self.cache[k] ||= v`): the
+    /// field is read (the part `k` when `k` is a key literal), then written from `v` and a key that is data. What
+    /// the write gives back.
     fn index_write(
         &mut self,
         frame: &mut Frame<'a>,
-        name: &str,
+        receiver: &Node<'a>,
+        changed: &Changed,
         args: Option<ArgumentsNode<'a>>,
         value: &Node<'a>,
         at: &Location<'_>,
     ) -> Value {
+        self.reach_field(frame, receiver);
         let key = args.as_ref().and_then(|a| a.arguments().iter().next()).and_then(|k| key_text(&k));
         let given = self.arguments(frame, args);
         let value = self.expr(frame, value);
-        let Some(field) = Field::of(frame, name) else { return value };
-        let (owner, own) = (field.owner.to_owned(), field.own);
+        let field = changed.field();
         let Some(store) = self.field_store(&field) else { return value };
-        let whole = self.store_datum(frame, &store, name, at);
+        let whole = self.store_datum(frame, &store, field.name, at);
         let old = key.map_or(whole, |k| self.part(whole, &k, false, true));
         self.store_read(frame, &store, old, at);
         let mut written: BTreeSet<D> = given.data().filter(|&x| !self.is_constant(x)).collect();
         written.extend(value.data.iter().copied());
-        let field = Field { owner: &owner, own, name };
-        self.store_write(frame, Slot { field, store: &store, d: whole }, written, at, true);
+        self.store_write(frame, Slot { field, store: &store, d: whole }, written, at, changed.on_self);
         Value::of(old).or(value)
     }
 
@@ -803,9 +867,10 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(self.compound_write(frame, &target, &method, value, &at));
         }
         if let Some((receiver, args, value)) = index_write(node) {
-            let at = node.location();
-            if let Some(name) = receiver.as_ref().and_then(field_read) {
-                return Some(self.index_write(frame, &name, args, &value, &at));
+            if let Some(r) = &receiver
+                && let Some(changed) = self.changed_field(frame, r)
+            {
+                return Some(self.index_write(frame, r, &changed, args, &value, &node.location()));
             }
             let whole = receiver.map(|r| self.expr(frame, &r)).unwrap_or_default();
             self.arguments(frame, args);
@@ -1010,8 +1075,8 @@ impl<'a, 't> Walk<'a, 't> {
             return whole.fields.get(&key).cloned().unwrap_or(whole);
         }
         let receiver = c.receiver();
-        if let Some(field) = receiver.as_ref().and_then(|r| self.mutated(frame, r, &name)) {
-            return self.mutation(frame, c, &field);
+        if let Some(changed) = receiver.as_ref().and_then(|r| self.mutated(frame, r, &name)) {
+            return self.mutation(frame, c, &changed);
         }
         // A call with no receiver, or on `self`, is one of `self`'s methods, else a method defined at the top level.
         if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
@@ -1267,6 +1332,13 @@ fn call_write<'pr>(node: &Node<'pr>) -> Option<(Option<Node<'pr>>, String, Node<
         .map(|w| (w.receiver(), text(&w.read_name()), w.value()))
         .or_else(|| node.as_call_or_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
         .or_else(|| node.as_call_and_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
+}
+
+/// Whether `node` is a local holding the frame's own object (`me = self`), so a write through it is on `self`.
+fn holds_self(frame: &Frame<'_>, node: &Node<'_>) -> bool {
+    node.as_local_variable_read_node()
+        .and_then(|n| frame.env.get(&text(&n.name())))
+        .is_some_and(|v| !frame.this.data.is_empty() && v.data == frame.this.data)
 }
 
 /// `h[k] op= v`, `h[k] ||= v` and `h[k] &&= v`: the receiver, if written, the keys and the value.
