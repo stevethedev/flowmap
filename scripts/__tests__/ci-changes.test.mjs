@@ -31,6 +31,11 @@ describe("jobsFor", () => {
     assert.deepEqual(jobsFor(["crates/flowmap-app/ui/src/bindings.ts"]), { rust: true, acceptance: false, bundle: true });
   });
 
+  it("runs Rust for Flowmap's own .flowmap/, which a Rust test reads", () => {
+    assert.deepEqual(jobsFor([".flowmap/catalog.toml"]), { rust: true, acceptance: false, bundle: false });
+    assert.deepEqual(jobsFor([".flowmap/use-cases.toml"]), { rust: true, acceptance: false, bundle: false });
+  });
+
   it("runs everything for what all of them build with: the toolchain, the lockfile, the compiler pin and CI itself", () => {
     for (const file of ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "sidecar/package-lock.json", ".github/workflows/ci.yml"]) {
       assert.deepEqual(jobsFor([file]), all, file);

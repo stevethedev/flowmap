@@ -19,6 +19,8 @@ const JOBS = {
     // The webview's generated types are compared with the Rust types by a Rust test.
     /^crates\/flowmap-app\/ui\/src\/bindings\.ts$/,
     /^fixtures\//,
+    // Flowmap's own use cases and catalog: an app test checks they leave no call unknown.
+    /^\.flowmap\//,
     /^(clippy|rustfmt)\.toml$/,
   ],
   // The analyzer: the facade, the model and every language frontend.
