@@ -43,7 +43,7 @@ pub(crate) fn offers(code: &Code, files: &Files, index: &Index<'_>) -> Vec<Offer
         let parsed = ruby_prism::parse(text.as_bytes());
         let mut routes = Routes { scope: Scope::default(), found: Vec::new() };
         routes.visit(&parsed.node());
-        out.extend(routes.found.into_iter().filter_map(|r| r.offer(code, rel)));
+        out.extend(routes.found.into_iter().filter_map(|r| r.offer(index, rel)));
     }
     out.extend(jobs(code, index));
     let mut seen = BTreeSet::new();
@@ -65,13 +65,10 @@ fn is_test(rel: &str) -> bool {
 }
 
 /// The file and line of `class`'s instance method `name`, when one file outside the tests defines it.
-fn defined<'c>(code: &'c Code, class: &str, name: &str) -> Option<(&'c str, u32)> {
-    let mut found = code.facts.iter().filter(|(rel, _)| !is_test(rel)).filter_map(|(rel, f)| {
-        let m = f.methods.iter().rev().find(|m| !m.singleton && m.owner.as_deref() == Some(class) && m.name == name)?;
-        Some((rel.as_str(), m.line))
-    });
-    let first = found.next()?;
-    found.next().is_none().then_some(first)
+fn defined<'c>(index: &Index<'c>, class: &str, name: &str) -> Option<(&'c str, u32)> {
+    let mut found = index.defined_in(class, false, name).into_iter().filter(|(rel, _)| !is_test(rel));
+    let (file, fact) = found.next()?;
+    found.next().is_none().then_some((file, fact.line))
 }
 
 /// Every job's `perform`: a class some of whose ancestors (as `Index::ancestors` finds them) name a job's
@@ -97,7 +94,7 @@ fn jobs(code: &Code, index: &Index<'_>) -> Vec<Offer> {
         .into_iter()
         .filter(|class| index.ancestors(class, false).iter().any(|(a, _)| marked(a)))
         .filter_map(|class| {
-            let (file, line) = defined(code, class, "perform")?;
+            let (file, line) = defined(index, class, "perform")?;
             let entry = Entry { entry: format!("{file}#{class}#perform"), actor: "Queue".into(), event: None, site: None, language: None };
             Some(Offer { base: slug(class), title: class.to_owned(), entry, at: format!("{file}:{line}") })
         })
@@ -238,9 +235,9 @@ struct Route {
 
 impl Route {
     /// The route as a use case: the Client entering its controller's action, when the code defines it.
-    fn offer(self, code: &Code, file: &str) -> Option<Offer> {
+    fn offer(self, index: &Index<'_>, file: &str) -> Option<Offer> {
         let class = controller_class(&self.controller);
-        let (defined_in, _) = defined(code, &class, &self.action)?;
+        let (defined_in, _) = defined(index, &class, &self.action)?;
         let title = format!("{} {}", self.verb.to_uppercase(), self.path);
         let entry = Entry {
             entry: format!("{defined_in}#{class}#{}", self.action),

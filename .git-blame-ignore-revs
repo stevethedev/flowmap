@@ -3,3 +3,6 @@
 
 # Format at 140 columns: rustfmt.toml and Prettier for the UI
 3bb946402cc4bc4100c42a87f67dbf2a0eee69d6
+
+# Reflow the Ruby frontend notes in CLAUDE.md at 120 columns
+29e34a7fe1e077cc7c564959b18b1cd87d9659df
