@@ -1308,6 +1308,20 @@ part item of items
     }
 
     #[test]
+    fn a_new_object_of_the_class_does_not_end_what_an_earlier_one_holds() {
+        let src = "class Cart\n  def initialize(items)\n    @items = items\n  end\nend\n\nclass App\n  def self.run(x, y, z)\n    a = Cart.new(x)\n    b = Cart.new(z)\n    x << y\n    nil\n  end\nend\n";
+        let t = trace(&[("cart.rb", src)], "cart.rb#App.run");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@items : {y} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_write_to_another_objects_field_does_not_end_what_the_others_hold() {
+        let src = "class Cart\n  attr_accessor :items\n\n  def initialize(items)\n    @items = items\n  end\nend\n\nclass App\n  def self.run(x, y, list)\n    a = Cart.new(list)\n    b = Cart.new(list)\n    a.items = x\n    list << y\n    nil\n  end\nend\n";
+        let t = trace(&[("cart.rb", src)], "cart.rb#App.run");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@items : {y} -> ∅"), "{t}");
+    }
+
+    #[test]
     fn a_local_changed_after_it_is_replaced_does_not_write_the_field() {
         let src = [(
             "cart.rb",

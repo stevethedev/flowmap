@@ -539,12 +539,14 @@ impl<'a, 't> Walk<'a, 't> {
     fn field_write(&mut self, frame: &Frame<'a>, field: &Field<'_>, value: &Value, at: &Location<'_>, on_self: bool, gives: Gives) {
         let Some(store) = self.field_store(field) else { return };
         let d = self.store_datum(frame, &store, field.name, at);
-        if gives != Gives::OrKept {
+        let sets_up = frame.init && on_self && !field.own;
+        // The store is every object's of the class: only a write on the object an earlier write was on can end
+        // what that one left, so a new object's and another object's leave the links.
+        if gives != Gives::OrKept && on_self && !sets_up {
             self.objects.leave(d);
         }
         if gives != Gives::New {
-            let init_in = (frame.init && on_self && !field.own).then_some(frame.id.as_str());
-            self.objects.assign(d, &value.data, init_in);
+            self.objects.assign(d, &value.data, sets_up.then_some(frame.id.as_str()));
         }
         let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
         let label = self.parts.data.get(d).and_then(|x| x.name.clone());
