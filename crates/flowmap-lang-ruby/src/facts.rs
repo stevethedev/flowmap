@@ -18,6 +18,22 @@ pub(crate) struct FileFacts {
     pub(crate) methods: Vec<MethodFact>,
     /// The classes and modules it opens, by their full names.
     pub(crate) owners: BTreeSet<String>,
+    /// Fields written with a new object (`@client = Client.new`), in the order they are written.
+    pub(crate) fields: Vec<FieldNew>,
+}
+
+/// `@x = K.new` or `@x ||= K.new`, `K` a constant: the field holds an object of `K` (Rule 1.16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FieldNew {
+    /// The class or module whose field it is.
+    pub(crate) owner: String,
+    /// Whether it is the owner's own (set in `def self.x` or the class body, or a class variable), not its
+    /// instances'.
+    pub(crate) own: bool,
+    /// As written, with its `@` or `@@`.
+    pub(crate) name: String,
+    /// The class as written (`Client`, `Api::Client`), looked up from the owner like any constant.
+    pub(crate) class: String,
 }
 
 /// A `def`.
@@ -91,7 +107,7 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
     }
     let mut reader = Reader::default();
     reader.visit(&result.node());
-    Ok(FileFacts { methods: reader.methods, owners: reader.opened })
+    Ok(FileFacts { methods: reader.methods, owners: reader.opened, fields: reader.fields })
 }
 
 /// prism counts lines from 1; a line it cannot have is line 1.
@@ -148,6 +164,9 @@ struct Reader {
     owners: Vec<Scope>,
     methods: Vec<MethodFact>,
     opened: BTreeSet<String>,
+    fields: Vec<FieldNew>,
+    /// The method being read: its owner, and whether it is the owner's own.
+    def: Option<(Option<String>, bool)>,
 }
 
 struct Scope {
@@ -174,6 +193,24 @@ impl Reader {
             self.visit(&body);
         }
         self.owners.pop();
+    }
+
+    /// A write of `value` to the field `name`: a fact when `value` is `K.new(…)`. Outside a method, a class
+    /// body's fields are the class's own.
+    fn field(&mut self, name: String, value: &Node<'_>) {
+        let Some(call) = value.as_call_node() else { return };
+        let Some(receiver) = call.receiver() else { return };
+        let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
+        if !is_constant || call.name().as_slice() != b"new" || makes_a_class(&call) {
+            return;
+        }
+        let (owner, singleton) = match &self.def {
+            Some((owner, singleton)) => (owner.clone(), *singleton),
+            None => (self.owners.last().map(|s| s.name.clone()), true),
+        };
+        let Some(owner) = owner else { return };
+        let own = singleton || name.starts_with("@@");
+        self.fields.push(FieldNew { owner, own, name, class: constant(&receiver) });
     }
 }
 
@@ -218,6 +255,7 @@ impl<'pr> Visit<'pr> for Reader {
             Some(r) if r.as_self_node().is_some() => (Some(current.map_or_else(|| "main".to_owned(), |s| s.name.clone())), true),
             Some(r) => (Some(constant(&r)), true),
         };
+        let outer = self.def.replace((owner.clone(), singleton));
         self.methods.push(MethodFact {
             owner,
             singleton,
@@ -229,6 +267,27 @@ impl<'pr> Visit<'pr> for Reader {
         if let Some(body) = node.body() {
             self.visit(&body);
         }
+        self.def = outer;
+    }
+
+    fn visit_instance_variable_write_node(&mut self, node: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+        self.field(text(&node.name()), &node.value());
+        ruby_prism::visit_instance_variable_write_node(self, node);
+    }
+
+    fn visit_instance_variable_or_write_node(&mut self, node: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+        self.field(text(&node.name()), &node.value());
+        ruby_prism::visit_instance_variable_or_write_node(self, node);
+    }
+
+    fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+        self.field(text(&node.name()), &node.value());
+        ruby_prism::visit_class_variable_write_node(self, node);
+    }
+
+    fn visit_class_variable_or_write_node(&mut self, node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
+        self.field(text(&node.name()), &node.value());
+        ruby_prism::visit_class_variable_or_write_node(self, node);
     }
 }
 
@@ -378,6 +437,28 @@ mod tests {
     fn the_classes_and_modules_a_file_opens() {
         let f = read("module Admin\n  class User; end\n  class << self\n    def x; end\n  end\nend\nclass ::Top; end\n").unwrap();
         assert_eq!(f.owners.into_iter().collect::<Vec<_>>(), ["Admin", "Admin::User", "Top"]);
+    }
+
+    #[test]
+    fn fields_written_with_a_new_object() {
+        let f = read(
+            "class Service\n  @z = Z.new\n  def initialize\n    @client = Client.new(1)\n    @@pool = Pool.new\n    @w = make\n    \
+             @v = Class.new\n  end\n\n  def cache\n    @cache ||= Cache.new\n  end\n\n  def self.load\n    @y = Y::Z.new\n  end\nend\n\
+             @top = Top.new\n",
+        )
+        .unwrap();
+        let got: Vec<(&str, bool, &str, &str)> =
+            f.fields.iter().map(|w| (w.owner.as_str(), w.own, w.name.as_str(), w.class.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("Service", true, "@z", "Z"),
+                ("Service", false, "@client", "Client"),
+                ("Service", true, "@@pool", "Pool"),
+                ("Service", false, "@cache", "Cache"),
+                ("Service", true, "@y", "Y::Z"),
+            ]
+        );
     }
 
     #[test]

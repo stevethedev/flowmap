@@ -3,7 +3,9 @@
 //! the datum it came from, named by its first binding, and each box's own names for it are recorded. A hash
 //! read bound to a name (`items = order.fetch(:items)`) and a block's parameter make parts; an inline read is
 //! its parent. A call that leaves the code makes its result from what it is given (Rule 1.6) and runs the block
-//! it is given with an element of its receiver (Rule 1.17). Nothing runs: the syntax tree is read.
+//! it is given with an element of its receiver (Rule 1.17). Instance and class variables are the class's
+//! fields, one store each (Rule 3): reading one gets its datum, writing one updates it, and what `initialize`
+//! writes sets the object up (Rule 3.8). Nothing runs: the syntax tree is read.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +14,7 @@ use flowmap_model::model::{D, Datum, Exchange, Parts};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
 use crate::facts::{self, MethodFact, ParamKind, constant, line_of, text};
-use crate::resolve::{Callee, Found, Index};
+use crate::resolve::{Callee, Found, Index, Made};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
 const MAX_DEPTH: usize = 24;
@@ -94,6 +96,8 @@ struct Frame<'a> {
     this: Value,
     env: BTreeMap<String, Value>,
     returned: Value,
+    /// An `initialize`: its writes to its own fields set the new object up (Rule 3.8).
+    init: bool,
 }
 
 /// One use case's walk: what it found so far.
@@ -107,6 +111,13 @@ pub(crate) struct Walk<'a, 't> {
     /// The boxes running, outermost first.
     stack: Vec<String>,
     walks: usize,
+    /// Each store's datum: one for the use case, whatever object it is read through (Rule 3.2).
+    stores: BTreeMap<String, D>,
+    /// The class of the objects a store's walked writes give: the one class, `None` once two differ (Rule 1.16).
+    store_classes: BTreeMap<String, Option<String>>,
+    /// Store data `initialize` writes, and those written anywhere else (Rule 3.8).
+    inits: BTreeSet<(String, D)>,
+    later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
 
@@ -119,6 +130,10 @@ impl<'a, 't> Walk<'a, 't> {
             made_parts: BTreeMap::new(),
             stack: Vec::new(),
             walks: 0,
+            stores: BTreeMap::new(),
+            store_classes: BTreeMap::new(),
+            inits: BTreeSet::new(),
+            later: BTreeSet::new(),
             parts: Parts::default(),
         }
     }
@@ -134,11 +149,13 @@ impl<'a, 't> Walk<'a, 't> {
         let Some(def) = self.def(callee) else { return BTreeSet::new() };
         let mut frame = Self::frame(callee);
         frame.env = params.into_iter().map(|(name, d)| (name, Value::of(d))).collect();
-        self.body(frame, &def).data
+        let got = self.body(frame, &def).data;
+        self.parts.init_only = self.inits.difference(&self.later).cloned().collect();
+        got
     }
 
     fn frame(callee: Callee<'a>) -> Frame<'a> {
-        let MethodFact { owner, singleton, .. } = callee.fact;
+        let MethodFact { owner, singleton, name, .. } = callee.fact;
         // An instance method's `self` is an object of its class; the class's own methods run on the class.
         let this = Value { class: owner.clone().filter(|_| !singleton), ..Value::default() };
         Frame {
@@ -149,6 +166,7 @@ impl<'a, 't> Walk<'a, 't> {
             this,
             env: BTreeMap::new(),
             returned: Value::default(),
+            init: !singleton && owner.is_some() && name == "initialize",
         }
     }
 
@@ -183,6 +201,8 @@ impl<'a, 't> Walk<'a, 't> {
         } else {
             self.run(callee, this, args)
         };
+        // `new` hands back the object, whatever `initialize` ends with.
+        let got = if callee.fact.name == "initialize" && !callee.fact.singleton { Value::default() } else { got };
         self.exchange(frame, &id, given, got.data.clone(), at);
         got
     }
@@ -238,6 +258,117 @@ impl<'a, 't> Walk<'a, 't> {
     /// A datum made from `data`, or nothing when there are none.
     fn made_from(&mut self, frame: &Frame<'a>, data: BTreeSet<D>, at: &Location<'_>) -> Value {
         if data.is_empty() { Value::default() } else { Value::of(self.made(frame, data, at, None)) }
+    }
+
+    /// The store a field written `name` (`@items`, `@@count`) is in the frame's box: an instance's fields are
+    /// `Class#@x`, the class's own `Class.@x` and its class variables `Class.@@x`, in the file that first opens
+    /// the class. Code outside any class has none.
+    fn field_store(&self, frame: &Frame<'a>, name: &str) -> Option<String> {
+        let owner = frame.owner.as_deref()?;
+        let file = self.index.home(owner)?;
+        let sep = if own_field(frame, name) { '.' } else { '#' };
+        Some(format!("store:{file}#{owner}{sep}{name}"))
+    }
+
+    /// The datum `store` holds, named by its field without the `@` (Rule 3.2).
+    fn store_datum(&mut self, frame: &Frame<'a>, store: &str, name: &str, at: &Location<'_>) -> D {
+        if let Some(&d) = self.stores.get(store) {
+            return d;
+        }
+        self.parts.data.push(Datum {
+            name: Some(name.trim_start_matches('@').to_owned()),
+            store: Some(store.to_owned()),
+            at: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
+            site: Some(format!("{}:{}", frame.file, at.start())),
+            ..Datum::default()
+        });
+        let d = self.parts.data.len() - 1;
+        self.stores.insert(store.to_owned(), d);
+        d
+    }
+
+    /// The field `name` read: an exchange getting its datum back, and `reads {x}` (Rule 3.3).
+    /// It is an object of the one class the field's writes give, so its methods run.
+    fn field_read(&mut self, frame: &Frame<'a>, name: &str, at: &Location<'_>) -> Option<Value> {
+        let store = self.field_store(frame, name)?;
+        let d = self.store_datum(frame, &store, name, at);
+        self.store_read(frame, &store, d, at);
+        let class = self.field_class(frame, &store, name);
+        Some(Value { class, ..Value::of(d) })
+    }
+
+    /// The one class a field's objects are of: what every `new` written to it makes, wherever it is written
+    /// (whether the walk has been there or not), and what the walk saw written. Two classes are none.
+    fn field_class(&self, frame: &Frame<'a>, store: &str, name: &str) -> Option<String> {
+        let walked = self.store_classes.get(store).cloned();
+        let made = frame.owner.as_deref().and_then(|owner| self.index.field_class(owner, own_field(frame, name), name));
+        match (walked, made) {
+            (Some(walked), None) => walked,
+            (None, Some(Made::One(made))) => Some(made.to_owned()),
+            (Some(Some(walked)), Some(Made::One(made))) if walked == made => Some(walked),
+            _ => None,
+        }
+    }
+
+    /// `@h[:key]` and `@h.fetch(:key)`: the part `key` of the store's datum, read from the store (Rule 3.3).
+    fn field_part(&mut self, frame: &Frame<'a>, receiver: &Node<'a>, key: &str, optional: bool) -> Option<Value> {
+        let name = field_read(receiver)?;
+        let at = receiver.location();
+        let store = self.field_store(frame, &name)?;
+        let whole = self.store_datum(frame, &store, &name, &at);
+        let part = self.part(whole, key, false, optional);
+        self.store_read(frame, &store, part, &at);
+        Some(Value::of(part))
+    }
+
+    fn store_read(&mut self, frame: &Frame<'a>, store: &str, d: D, at: &Location<'_>) {
+        self.store_exchange(frame, store, BTreeSet::new(), BTreeSet::from([d]), at);
+        self.parts.reads.entry(frame.id.clone()).or_default().insert(d);
+    }
+
+    /// The field `name` written with `value`: an exchange giving it, and the store `updates {x} from {value}`
+    /// (Rule 3.4). A value with no name takes the field's (Rule 2.3).
+    fn field_write(&mut self, frame: &Frame<'a>, name: &str, value: &Value, at: &Location<'_>) {
+        let Some(store) = self.field_store(frame, name) else { return };
+        let d = self.store_datum(frame, &store, name, at);
+        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
+        let field = self.parts.data.get(d).and_then(|x| x.name.clone());
+        for &w in &written {
+            if let Some(datum) = self.parts.data.get_mut(w)
+                && datum.name.is_none()
+                && datum.literal.is_none()
+                && datum.hint.is_none()
+            {
+                datum.name.clone_from(&field);
+            }
+        }
+        self.store_exchange(frame, &store, written.clone(), BTreeSet::new(), at);
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.written = Some(d);
+        }
+        // `initialize` writing its own class's field sets the object up (Rule 3.8).
+        let own = frame.init && !name.starts_with("@@");
+        if own { &mut self.inits } else { &mut self.later }.insert((store.clone(), d));
+        if let Some(class) = &value.class {
+            self.store_classes
+                .entry(store.clone())
+                .and_modify(|held| {
+                    if held.as_ref() != Some(class) {
+                        *held = None;
+                    }
+                })
+                .or_insert_with(|| Some(class.clone()));
+        }
+        self.parts.store_updates.entry((store, d)).or_default().extend(written);
+    }
+
+    /// An exchange with a store. Only a call to a method is one line however many callers reach it (Rule 1.19):
+    /// a read and a write of one field stay two.
+    fn store_exchange(&mut self, frame: &Frame<'a>, store: &str, given: BTreeSet<D>, got: BTreeSet<D>, at: &Location<'_>) {
+        self.exchange(frame, store, given, got, at);
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.site = None;
+        }
     }
 
     /// A literal, named by its source text until something binds it (Rule 2.4).
@@ -348,8 +479,8 @@ impl<'a, 't> Walk<'a, 't> {
         if node.as_self_node().is_some() {
             return Some(frame.this.clone());
         }
-        if let Some(n) = node.as_instance_variable_read_node() {
-            return Some(frame.this.fields.get(&text(&n.name())).cloned().unwrap_or_default());
+        if let Some(name) = field_read(node) {
+            return Some(self.field_read(frame, &name, &node.location()).unwrap_or_default());
         }
         if let Some(c) = node.as_call_node() {
             return Some(self.call(frame, &c));
@@ -403,10 +534,15 @@ impl<'a, 't> Walk<'a, 't> {
             self.bind(frame, &name, all.clone(), true);
             return Some(all);
         }
-        if let Some(w) = node.as_instance_variable_write_node() {
-            let value = self.expr(frame, &w.value());
-            frame.this.fields.insert(text(&w.name()), value.clone());
-            return Some(value);
+        if let Some((name, value, reads)) = field_write(node) {
+            let at = node.location();
+            let old = if reads { self.field_read(frame, &name, &at) } else { None };
+            let value = self.bound(frame, &value);
+            self.field_write(frame, &name, &value, &at);
+            return Some(match old {
+                Some(o) => o.or(value),
+                None => value,
+            });
         }
         if let Some(m) = node.as_multi_write_node() {
             self.multi_write(frame, &m);
@@ -536,6 +672,10 @@ impl<'a, 't> Walk<'a, 't> {
             && let Some((key, optional)) = hash_read(&c)
             && let Some(receiver) = c.receiver()
         {
+            if let Some(part) = self.field_part(frame, &receiver, &key, optional) {
+                self.arguments(frame, c.arguments());
+                return part;
+            }
             let whole = self.expr(frame, &receiver);
             self.arguments(frame, c.arguments());
             return self.project(&whole, &key, optional);
@@ -589,9 +729,14 @@ impl<'a, 't> Walk<'a, 't> {
         let name = text(&c.name());
         let at = c.location();
         // An inline hash read is the hash: what a literal put under the key, else the hash itself (Rule 4.4).
-        if let Some((key, _)) = hash_read(c)
+        if let Some((key, optional)) = hash_read(c)
             && let Some(receiver) = c.receiver()
         {
+            // A store's key is a part of its datum, read from the store (Rule 3.3).
+            if let Some(part) = self.field_part(frame, &receiver, &key, optional) {
+                self.arguments(frame, c.arguments());
+                return part;
+            }
             let whole = self.expr(frame, &receiver);
             self.arguments(frame, c.arguments());
             return whole.fields.get(&key).cloned().unwrap_or(whole);
@@ -758,6 +903,36 @@ fn key_text(node: &Node<'_>) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Whether a field is its owner's own, not its instances': set where `self` is the owner, or a class variable.
+fn own_field(frame: &Frame<'_>, name: &str) -> bool {
+    frame.singleton || name.starts_with("@@")
+}
+
+/// The field an expression reads: `@x` or `@@x`.
+fn field_read(node: &Node<'_>) -> Option<String> {
+    node.as_instance_variable_read_node().map(|n| text(&n.name())).or_else(|| node.as_class_variable_read_node().map(|n| text(&n.name())))
+}
+
+/// A write to a field: its name, the value written and whether the write reads the field first (`@x += v`,
+/// `@x ||= v`).
+fn field_write<'pr>(node: &Node<'pr>) -> Option<(String, Node<'pr>, bool)> {
+    if let Some(w) = node.as_instance_variable_write_node() {
+        return Some((text(&w.name()), w.value(), false));
+    }
+    if let Some(w) = node.as_class_variable_write_node() {
+        return Some((text(&w.name()), w.value(), false));
+    }
+    let reads = node
+        .as_instance_variable_operator_write_node()
+        .map(|w| (w.name(), w.value()))
+        .or_else(|| node.as_instance_variable_or_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_instance_variable_and_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_class_variable_operator_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_class_variable_or_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_class_variable_and_write_node().map(|w| (w.name(), w.value())));
+    reads.map(|(name, value)| (text(&name), value, true))
+}
+
 /// `*x` is `x`.
 fn unsplat(node: Node<'_>) -> Node<'_> {
     node.as_splat_node().and_then(|s| s.expression()).unwrap_or(node)
@@ -811,6 +986,46 @@ impl<'a> Visit<'a> for Sweep<'_, '_, 'a, '_> {
     }
 
     fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_read_node(&mut self, node: &ruby_prism::InstanceVariableReadNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_read_node(&mut self, node: &ruby_prism::ClassVariableReadNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_write_node(&mut self, node: &ruby_prism::InstanceVariableWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_operator_write_node(&mut self, node: &ruby_prism::InstanceVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_or_write_node(&mut self, node: &ruby_prism::InstanceVariableOrWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_and_write_node(&mut self, node: &ruby_prism::InstanceVariableAndWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_operator_write_node(&mut self, node: &ruby_prism::ClassVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_or_write_node(&mut self, node: &ruby_prism::ClassVariableOrWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_and_write_node(&mut self, node: &ruby_prism::ClassVariableAndWriteNode<'a>) {
         self.walk.expr(self.frame, &node.as_node());
     }
 

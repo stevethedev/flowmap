@@ -30,14 +30,26 @@ pub(crate) enum Found<'c> {
     None,
 }
 
+/// The classes `new` makes a field's objects of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Made<'c> {
+    One(&'c str),
+    /// Two or more, or one the code doesn't define: which one a read gets depends on what ran last.
+    Several,
+}
+
 /// Every method and class of the code, for lookups.
 #[derive(Debug, Default)]
 pub(crate) struct Index<'c> {
     /// By owner (`None` at the top level), whether it is the owner's own, and name; each file's last
     /// definition, as Ruby keeps the last.
     methods: BTreeMap<(Option<&'c str>, bool, &'c str), BTreeMap<&'c str, &'c MethodFact>>,
-    /// Every class and module some file opens.
-    owners: BTreeSet<&'c str>,
+    /// Every class and module some file opens, with the first such file (in path order): its home, where its
+    /// fields' stores are.
+    owners: BTreeMap<&'c str, &'c str>,
+    /// The classes `new` makes each field's objects of, across all its writes (Rule 1.16): by owner, whether the
+    /// field is the owner's own, and name.
+    fields: BTreeMap<(&'c str, bool, &'c str), Made<'c>>,
     /// The names of instance methods, for telling a call on a value of no known class that it may reach the code.
     instance_names: BTreeSet<&'c str>,
 }
@@ -46,7 +58,9 @@ impl<'c> Index<'c> {
     pub(crate) fn new(facts: &'c BTreeMap<String, FileFacts>) -> Self {
         let mut index = Self::default();
         for (file, f) in facts {
-            index.owners.extend(f.owners.iter().map(String::as_str));
+            for owner in &f.owners {
+                index.owners.entry(owner.as_str()).or_insert(file.as_str());
+            }
             for m in &f.methods {
                 let key = (m.owner.as_deref(), m.singleton, m.name.as_str());
                 index.methods.entry(key).or_default().insert(file.as_str(), m);
@@ -55,7 +69,26 @@ impl<'c> Index<'c> {
                 }
             }
         }
+        // Classes are looked up once every file's owners are known.
+        for w in facts.values().flat_map(|f| &f.fields) {
+            // A class the code doesn't define is another class: its objects' methods are not the code's.
+            let made = index.constant(Some(&w.owner), &w.class).map_or(Made::Several, Made::One);
+            index
+                .fields
+                .entry((w.owner.as_str(), w.own, w.name.as_str()))
+                .and_modify(|held| {
+                    if *held != made {
+                        *held = Made::Several;
+                    }
+                })
+                .or_insert(made);
+        }
         index
+    }
+
+    /// The classes of the objects `new` writes to a field, if any write makes one.
+    pub(crate) fn field_class(&self, owner: &str, own: bool, name: &str) -> Option<Made<'c>> {
+        self.fields.get(&(owner, own, name)).copied()
     }
 
     /// The method `name` of `owner`: its own when `singleton`, its instances' otherwise.
@@ -67,16 +100,21 @@ impl<'c> Index<'c> {
         }
     }
 
+    /// The file a class or module is first opened in.
+    pub(crate) fn home(&self, owner: &str) -> Option<&'c str> {
+        self.owners.get(owner).copied()
+    }
+
     /// The class or module a constant written inside `nesting` names: the innermost that some file opens,
     /// as Ruby looks a constant up through the lexical scope (`Store` inside `App` is `App::Store`, else `Store`).
     pub(crate) fn constant(&self, nesting: Option<&str>, written: &str) -> Option<&'c str> {
         if let Some(top) = written.strip_prefix("::") {
-            return self.owners.get(top).copied();
+            return self.owners.get_key_value(top).map(|(name, _)| *name);
         }
         let mut scope = nesting.unwrap_or_default();
         loop {
             let full = if scope.is_empty() { written.to_owned() } else { format!("{scope}::{written}") };
-            if let Some(found) = self.owners.get(full.as_str()) {
+            if let Some((found, _)) = self.owners.get_key_value(full.as_str()) {
                 return Some(found);
             }
             if scope.is_empty() {
