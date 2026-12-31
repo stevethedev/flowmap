@@ -77,6 +77,9 @@ pub(crate) struct Index<'c> {
     instance_names: BTreeSet<String>,
     /// Each class's superclass and the modules each class or module mixes in, where the code defines them.
     links: BTreeMap<&'c str, Links<'c>>,
+    /// Each of the code's global variables, with its home: the first file (in path order) that writes it, else the
+    /// first that reads it. Its store is there.
+    globals: BTreeMap<&'c str, &'c str>,
 }
 
 /// A class's or module's links to the code's other classes and modules, each list in the order it is written.
@@ -126,6 +129,13 @@ impl<'c> Index<'c> {
                 }
             }
         }
+        for writes in [true, false] {
+            for (file, f) in facts {
+                for (name, _) in f.globals.iter().filter(|(_, w)| **w == writes) {
+                    index.globals.entry(name.as_str()).or_insert(file.as_str());
+                }
+            }
+        }
         // Classes are looked up once every file's owners are known.
         for l in facts.values().flat_map(|f| &f.links) {
             let Some(target) = index.constant(l.nesting.as_deref(), &l.written) else { continue };
@@ -147,7 +157,7 @@ impl<'c> Index<'c> {
                 index.unknown.insert(key);
                 continue;
             };
-            let made = index.constant(Some(&w.owner), class).map_or(Made::Outside, Made::One);
+            let made = index.constant(w.scope.as_deref(), class).map_or(Made::Outside, Made::One);
             index
                 .fields
                 .entry(key)
@@ -227,10 +237,10 @@ impl<'c> Index<'c> {
         made.reduce(|a, b| if a == b { a } else { Made::Several })
     }
 
-    /// The keys a field's facts are under: the owner's alone for a class variable, each ancestor's for an instance
-    /// variable.
+    /// The keys a field's facts are under: the owner's alone for a class variable (a global's owner is empty), each
+    /// ancestor's for an instance variable.
     fn field_keys<'s>(&'s self, owner: &'s str, own: bool, name: &'s str) -> Vec<(&'s str, bool, &'s str)> {
-        if name.starts_with("@@") {
+        if name.starts_with("@@") || name.starts_with('$') {
             return vec![(owner, own, name)];
         }
         self.ancestors(owner, own).into_iter().map(|(o, s)| (o, s, name)).collect()
@@ -281,6 +291,11 @@ impl<'c> Index<'c> {
                 Found::One(Callee { file, fact, on, own })
             }),
         }
+    }
+
+    /// The file a global variable's store is in, as `globals` keeps it.
+    pub(crate) fn global_home(&self, name: &str) -> Option<&'c str> {
+        self.globals.get(name).copied()
     }
 
     /// The file a class or module is first opened in.

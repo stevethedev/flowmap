@@ -1127,6 +1127,90 @@ part items of order
         assert!(!t.contains("store:cart.rb#Cart#@items"), "{t}");
     }
 
+    // Global variables are stores too (Rule 3): one per name, in the first file (in path order) that writes it, else
+    // the first that reads it. Ruby's own (`$stdout`, `$0`, `$LOAD_PATH`) are not the code's.
+
+    #[test]
+    fn a_global_one_method_writes_another_reads_in_the_file_that_writes_it() {
+        let src = [
+            ("a.rb", "class App\n  def self.go(x)\n    Setup.run(x)\n    $config\n  end\nend\n"),
+            ("b.rb", "class Setup\n  def self.run(x)\n    $config = x\n  end\nend\n"),
+        ];
+        let t = trace(&src, "a.rb#App.go");
+        assert!(t.contains("exchange b.rb#Setup.run -> store:b.rb#$config : {x} -> ∅"), "{t}");
+        assert!(t.contains("exchange a.rb#App.go -> store:b.rb#$config : ∅ -> {config}"), "{t}");
+        assert!(t.contains("annotate store:b.rb#$config : updates {config} from {x}"), "{t}");
+    }
+
+    #[test]
+    fn a_global_only_read_is_in_the_first_file_that_reads_it_and_top_level_methods_have_them_too() {
+        let src = [("a.rb", "def level\n  $level\nend\n"), ("b.rb", "class App\n  def self.go\n    [level, $level]\n  end\nend\n")];
+        let t = trace(&src, "b.rb#App.go");
+        assert!(t.contains("exchange a.rb#level -> store:a.rb#$level : ∅ -> {level}"), "{t}");
+        assert!(t.contains("exchange b.rb#App.go -> store:a.rb#$level : ∅ -> {level}"), "{t}");
+    }
+
+    #[test]
+    fn a_global_written_in_initialize_is_no_set_up() {
+        let src = [
+            ("cart.rb", "class Cart\n  def initialize(x)\n    $last = x\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.go(x)\n    Cart.new(x)\n    nil\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.go");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#$last : {x} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn operator_or_and_index_writes_to_a_global_read_it_then_write_it() {
+        let cases = [
+            ("def bump(x)\n  $count += x\nend\n", "{count, x}"),
+            ("def bump(x)\n  $count ||= x\nend\n", "{count, x}"),
+            ("def bump(x)\n  $count &&= x\nend\n", "{count, x}"),
+        ];
+        for (src, got) in cases {
+            let t = trace(&[("app.rb", src)], "app.rb#bump");
+            assert!(t.contains("exchange app.rb#bump -> store:app.rb#$count : ∅ -> {count}"), "{src}\n{t}");
+            assert!(t.contains("exchange app.rb#bump -> store:app.rb#$count : {x} -> ∅"), "{src}\n{t}");
+            assert!(t.contains(&format!("exchange actor:Host -> app.rb#bump : {{x}} -> {got}")), "{src}\n{t}");
+        }
+        let t = trace(&[("memo.rb", "def get(key, made)\n  $cache[key] ||= made\nend\n")], "memo.rb#get");
+        assert!(t.contains("exchange memo.rb#get -> store:memo.rb#$cache : ∅ -> {cache}"), "{t}");
+        assert!(t.contains("annotate store:memo.rb#$cache : updates {cache} from {key, made}"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_on_a_global_writes_its_store_and_a_part_of_it_is_read() {
+        let src =
+            [("app.rb", "$items = []\n\ndef add(item)\n  $items << item\nend\n\ndef first\n  mode = $opts.fetch(:mode)\n  mode\nend\n")];
+        let t = trace(&src, "app.rb#add");
+        assert!(t.contains("exchange app.rb#add -> store:app.rb#$items : {item} -> ∅"), "{t}");
+        assert!(!t.contains("store:app.rb#$items : ∅ -> {items}"), "{t}");
+        let t = trace(&src, "app.rb#first");
+        assert!(t.contains("exchange app.rb#first -> store:app.rb#$opts : ∅ -> {mode}"), "{t}");
+    }
+
+    #[test]
+    fn a_global_s_object_runs_its_class_s_methods() {
+        let src = [(
+            "app.rb",
+            "module App\n  class Repo\n    def save(x)\n      puts(x)\n    end\n  end\n\n  $repo = Repo.new\n\n  def self.go(x)\n    $repo.save(x)\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.go");
+        assert!(t.contains("exchange app.rb#App.go -> app.rb#App::Repo#save : {repo, x} -> {puts()}"), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn ruby_s_own_globals_are_no_stores() {
+        for global in
+            ["$stdout", "$stderr", "$stdin", "$0", "$PROGRAM_NAME", "$LOAD_PATH", "$LOADED_FEATURES", "$!", "$-w", "$VERBOSE", "$DEBUG"]
+        {
+            let src = format!("def go(x)\n  {global} = x\n  {global}\nend\n");
+            let t = trace(&[("app.rb", &src)], "app.rb#go");
+            assert!(!t.contains("store:"), "{global}\n{t}");
+        }
+    }
+
     // Rule 5, fixture mutation/through-callees in Ruby: a mutator on a local or a parameter changes it in place, and
     // the change is got back by every caller that passed it in.
 
