@@ -392,6 +392,8 @@ pub fn view(model: &Model, tree: &Tree, open: &BTreeSet<String>) -> View {
         let rest = f.split_once(' ').map_or("", |(_, r)| r);
         let (head, tail) = rest.split_once(" : ").unwrap_or((rest, ""));
         match l.kind {
+            // An actor has a line per fact (`entry`, `answers`, `receives`): it is named once.
+            Kind::Actor if v.actors.iter().any(|a| a == head) => {}
             Kind::Actor => v.actors.push(head.to_owned()),
             Kind::Exchange => {
                 let (asker, answerer) = head.split_once(" -> ").unwrap_or((head, ""));
@@ -659,6 +661,7 @@ pub fn path(v: &View, datum: &str) -> Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Parts;
 
     #[test]
     fn chains_run_from_the_system_down() {
@@ -704,6 +707,21 @@ mod tests {
         assert_eq!(open, [".".to_owned()].into());
         assert_eq!(t.nodes["."].functions, 2);
         assert_eq!(t.nodes["a/b/"].label, "b/");
+    }
+
+    #[test]
+    fn an_actor_with_several_facts_is_named_once() {
+        let model = Model::new(Parts {
+            actors: vec![
+                "actor User : entry a.ts#f".into(),
+                "actor User : handler a.ts:3".into(),
+                "actor Terminal : receives print!".into(),
+                "actor Terminal : receives println!".into(),
+            ],
+            ..Parts::default()
+        });
+        let t = Tree::from_trace(&model.trace(&|b: &str| b.to_owned()), "demo");
+        assert_eq!(view(&model, &t, &BTreeSet::new()).actors, ["Terminal", "User"]);
     }
 
     fn grouped() -> Tree {
