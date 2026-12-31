@@ -88,7 +88,7 @@ function Picked({ groups, boxOf }: { groups: GroupActions; boxOf: Map<string, Vi
       <p className="kind">
         {n} {n === 1 ? "box" : "boxes"} picked: {groups.picked.map((id) => boxOf.get(id)?.label ?? id).join(", ")}
       </p>
-      <p>
+      <div className="actions">
         <button
           className="act"
           onClick={() => {
@@ -96,11 +96,11 @@ function Picked({ groups, boxOf }: { groups: GroupActions; boxOf: Map<string, Vi
           }}
         >
           Group {n === 1 ? "it" : `these ${n}`}…
-        </button>{" "}
+        </button>
         <button className="act ghost" onClick={groups.onClearPicked}>
           Clear
         </button>
-      </p>
+      </div>
     </section>
   );
 }
@@ -120,7 +120,7 @@ function GroupButtons({ box, groups }: { box: VisibleBox; groups: GroupActions }
         Edit group…
       </button>
       {confirming ? (
-        <p>
+        <p className="confirm">
           Remove {box.label}? Its boxes stay, in {box.parent === "." ? "the system" : "their folder"}.{" "}
           <button
             className="act"
@@ -153,7 +153,7 @@ function GroupButtons({ box, groups }: { box: VisibleBox; groups: GroupActions }
         </button>
       )}
       {error && (
-        <p className="error" role="alert">
+        <p className="error confirm" role="alert">
           {error}
         </p>
       )}
@@ -292,53 +292,55 @@ export function Inspector({
   );
   return (
     <aside>
-      {pickedBlock}
       {traceBlock}
       <BoxHead box={b} path={crumbs(b.id, boxOf).slice(0, -1)} onSelect={onSelect} />
+      {pickedBlock}
       <p className="ev">{b.id}</p>
       <CodePlaces target={{ kind: "box", id: b.id }} />
       <FromCatalog target={{ kind: "box", id: b.id }} />
-      {b.children > 0 && (
-        <button
-          className="act"
-          onClick={() => {
-            ui.toggle(b.id, !b.open);
-          }}
-        >
-          {b.open ? "Close" : "Open"}
-        </button>
-      )}
-      {onStart && canStart(b) && (
-        <button
-          className="act ghost"
-          onClick={() => {
-            onStart(b.id);
-          }}
-        >
-          Start a use case here
-        </button>
-      )}
-      {groups && groupable(b, boxOf) && b.parent !== null && !groups.picked.includes(b.id) && (
-        <button
-          className="act ghost"
-          onClick={() => {
-            if (b.parent !== null) groups.onGroup(b.parent, null, [b.id]);
-          }}
-        >
-          Group with siblings…
-        </button>
-      )}
-      {groups && b.kind === "group" && <GroupButtons key={b.id} box={b} groups={groups} />}
-      {pointing && canStart(b) && (
-        <button
-          className="act"
-          onClick={() => {
-            pointing.point(b.id);
-          }}
-        >
-          Point {pointing.title} here
-        </button>
-      )}
+      <div className="actions">
+        {b.children > 0 && (
+          <button
+            className="act"
+            onClick={() => {
+              ui.toggle(b.id, !b.open);
+            }}
+          >
+            {b.open ? "Close" : "Open"}
+          </button>
+        )}
+        {onStart && canStart(b) && (
+          <button
+            className="act ghost"
+            onClick={() => {
+              onStart(b.id);
+            }}
+          >
+            Start a use case here
+          </button>
+        )}
+        {groups && groupable(b, boxOf) && b.parent !== null && !groups.picked.includes(b.id) && (
+          <button
+            className="act ghost"
+            onClick={() => {
+              if (b.parent !== null) groups.onGroup(b.parent, null, [b.id]);
+            }}
+          >
+            Group with siblings…
+          </button>
+        )}
+        {groups && b.kind === "group" && <GroupButtons key={b.id} box={b} groups={groups} />}
+        {pointing && canStart(b) && (
+          <button
+            className="act"
+            onClick={() => {
+              pointing.point(b.id);
+            }}
+          >
+            Point {pointing.title} here
+          </button>
+        )}
+      </div>
       {notes.length > 0 && <h3>Annotations</h3>}
       {notes.map((n, i) => (
         <div key={i} className="ann">

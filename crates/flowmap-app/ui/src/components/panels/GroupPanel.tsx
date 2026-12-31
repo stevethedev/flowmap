@@ -81,7 +81,7 @@ export function GroupPanel({
           <fieldset>
             <legend>Holds</legend>
             {draft.children.map((c) => (
-              <label key={c.id} className="choice">
+              <label key={c.id} className={tickable(c) ? "choice" : "choice is-held"}>
                 <input
                   type="checkbox"
                   checked={c.by_pattern !== null || shown.ticked.has(c.id)}
@@ -92,12 +92,12 @@ export function GroupPanel({
                 />
                 <span>
                   {c.label}
-                  {c.held_by !== null && <small> in {c.held_by}</small>}
+                  {c.held_by !== null && <span className="why"> in {c.held_by}</span>}
                   {c.by_pattern !== null && (
-                    <small>
+                    <span className="why">
                       {" "}
                       by <code>{c.by_pattern}</code>
-                    </small>
+                    </span>
                   )}
                 </span>
               </label>
@@ -107,7 +107,7 @@ export function GroupPanel({
             <fieldset>
               <legend>Kept as written</legend>
               {shown.kept.map((k) => (
-                <p key={k} className="choice">
+                <p key={k} className="kept">
                   <code>{k}</code>
                   <button
                     className="link"
