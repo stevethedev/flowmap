@@ -40,12 +40,12 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
                       compiles each with rustc against `fixtures/_stubs/rust/`
 crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by
                       owner, their named parameters), resolve.rs (methods by owner and kind, constants looked up
-                      lexically), walk.rs (Rules 1–5 from the entry's body: calls to the code's methods, `Class.new`
-                      and `initialize`, hash parts by key, outside calls and their blocks, instance and class
-                      variables as stores, mutators changing values in place), links.rs (which data hold one object
-                      and which are inside another, so a change reaches every store holding it); suggest finds none
-                      yet; not yet in `Languages::default`, so its fixtures are tests in lib.rs (the TS traces of
-                      exchanges/basic, identity/rename, annotations/projections, stores/class-fields,
+                      lexically), walk.rs (Rules 1–5 from the entry's body: calls to the code's methods, `Class.new` and
+                      `initialize`, hash parts by key, outside calls, blocks run where the method given them yields,
+                      instance and class variables as stores, mutators changing values in place), links.rs (which data
+                      hold one object and which are inside another, so a change reaches every store holding it); suggest
+                      finds none yet; not yet in `Languages::default`, so its fixtures are tests in lib.rs (the TS
+                      traces of exchanges/basic, identity/rename, annotations/projections, stores/class-fields,
                       mutation/through-callees)
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
@@ -119,8 +119,13 @@ npm run changeset                                # a changelog note for a change
   (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes an object of the class
   (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that class's. A name some
   class defines, called on a value of no known class, is a `dynamic-dispatch` gap; a method defined in several files is
-  `unresolved-call`, and so is `yield`. `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional
-  one; a `nil` default makes a parameter optional. Blocks share their method's frame. Instance and class variables are
+  `unresolved-call`. `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional one; a `nil` default
+  makes a parameter optional. Blocks share their method's frame. A block given to one of the code's methods (`Class.new`
+  too) runs where it yields, in the frame that wrote it (walk.rs `Lent`, `yield_to`): what `yield` passes is got back on
+  that call, what the block hands back is given; `block.call`, `block.()`, `block[]` on a `&block` parameter run it too,
+  and `&block` or a bare `&` hands it on, to the code's methods or to an outside call. An entry's block is the actor's,
+  so its `yield` is an `unresolved-call` gap, as is one handed as a value (`&:save`); a method given none yields
+  nothing, and one not walked (recursion, depth) runs its block once at the call. Instance and class variables are
   stores (Rule 3), one per class field, in the file that first opens the class: `store:<file>#Cart#@items` (an
   instance's), `Cart.@x` (the class's own, in `def self.x`), `Cart.@@x`; data are named without the `@`, `@h.fetch(:k)`
   reads part `k`, `initialize` writing its own `@x` is initialization (Rule 3.8; a class variable is not), and `new`
@@ -170,8 +175,8 @@ npm run changeset                                # a changelog note for a change
   `@shown = @items` before `@items = items.dup`), and another object's write (`a.items = x`) keeps the links. Not yet:
   links are not per branch (a field given a new object in one branch of an `if` loses its links after it) or per object
   (`a.reset` ends what `b` holds too, and so does a second `initialize` run unlinking what both linked), globals,
-  superclasses and mixins, blocks given to the code's
-  methods.
+  superclasses and mixins, `super`, procs and lambdas held in a value (`-> { }`), a block's `next` and `break`, and a
+  block's parameters taking one yielded array apart (`|k, v|`).
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

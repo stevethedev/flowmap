@@ -167,6 +167,7 @@ impl<'t> Sources<'t> {
 
 /// One method running: its box, the class it is defined in, whether `self` is that class itself, what `self`
 /// holds, its locals and what its `return`s hand back.
+#[derive(Default)]
 struct Frame<'a> {
     id: String,
     file: &'a str,
@@ -185,6 +186,38 @@ struct Frame<'a> {
     held: BTreeMap<D, bool>,
     /// Which walk of a body this is: each run of a method, so each `new`'s `initialize`, has its own.
     run: usize,
+    /// The block the method was given, which `yield` runs.
+    block: Given,
+    /// The name of its `&block` parameter, if it has one: `block.call` runs the block too.
+    block_name: Option<String>,
+}
+
+/// The block a running method was given: none, one the walk holds (`Walk::blocks`), or one it cannot see (the
+/// entry's, given by the actor, or `&:name`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Given {
+    #[default]
+    None,
+    Lent(usize),
+    Unseen,
+}
+
+/// What a call hands the method it reaches as its block.
+enum Handed<'a> {
+    None,
+    /// A block written at the call (`{ |x| … }`, `do … end`).
+    Block(BlockNode<'a>),
+    /// The caller's own block handed on (`&block`, `&`), or one the walk cannot see.
+    On(Given),
+}
+
+/// A block written at a call to one of the code's methods, and the frame that wrote it, lent while the method runs
+/// (a block runs in its method's frame): what the method yielded to it and what it handed back.
+struct Lent<'a> {
+    node: Option<BlockNode<'a>>,
+    frame: Frame<'a>,
+    yielded: BTreeSet<D>,
+    gave: BTreeSet<D>,
 }
 
 /// Data changed in place, each with what was written into it.
@@ -299,6 +332,8 @@ pub(crate) struct Walk<'a, 't> {
     /// What each `initialize` run's changes in place put inside its object's fields, by run and field, so a field
     /// given a new object in that run hands them to what still holds the old one (`Objects::hand_over`).
     held_in: BTreeMap<(usize, D), BTreeSet<D>>,
+    /// The blocks lent to the code's methods running, innermost last.
+    blocks: Vec<Lent<'a>>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -320,6 +355,7 @@ impl<'a, 't> Walk<'a, 't> {
             objects: Objects::default(),
             set_up: BTreeMap::new(),
             held_in: BTreeMap::new(),
+            blocks: Vec::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -336,6 +372,8 @@ impl<'a, 't> Walk<'a, 't> {
     pub(crate) fn enter(&mut self, callee: Callee<'a>, params: BTreeMap<String, D>) -> (BTreeSet<D>, Updated) {
         let Some(def) = self.def(callee) else { return (BTreeSet::new(), Updated::new()) };
         let mut frame = Self::frame(callee);
+        // The entry's block, if it has one, is the actor's.
+        frame.block = Given::Unseen;
         frame.inset = params.values().copied().collect();
         frame.env = params.into_iter().map(|(name, d)| (name, Value::of(d))).collect();
         let (got, updated) = self.body(frame, &def);
@@ -360,6 +398,8 @@ impl<'a, 't> Walk<'a, 't> {
             updated: Updated::new(),
             held: BTreeMap::new(),
             run: 0,
+            block: Given::None,
+            block_name: callee.fact.params.iter().find(|p| p.kind == ParamKind::Block).map(|p| p.name.clone()),
         }
     }
 
@@ -383,23 +423,57 @@ impl<'a, 't> Walk<'a, 't> {
         (frame.returned.or(tail), frame.updated)
     }
 
-    /// The call `callee`, made in `frame` on `this` with `args`: an exchange (Rule 1.1), and the callee walked
-    /// unless it is already running (Rule 1.12) or the walk is too deep.
-    fn call_method(&mut self, frame: &mut Frame<'a>, callee: Callee<'a>, this: Value, args: Args, at: &Location<'_>) -> Value {
+    /// The call `callee`, made in `frame` on `this` with `args` and `block`: an exchange (Rule 1.1), and the callee
+    /// walked unless it is already running (Rule 1.12) or the walk is too deep. A block written at the call runs
+    /// where the callee yields, in `frame`: what it yields is got back, what the block hands back is given. A
+    /// callee not walked leaves its block to run once, here.
+    fn call_method(
+        &mut self,
+        frame: &mut Frame<'a>,
+        callee: Callee<'a>,
+        this: Value,
+        args: Args,
+        at: &Location<'_>,
+        block: Handed<'a>,
+    ) -> Value {
         let id = callee.id();
-        let given: BTreeSet<D> = this.data.iter().copied().chain(args.data()).collect();
+        let mut given: BTreeSet<D> = this.data.iter().copied().chain(args.data()).collect();
         let born = self.parts.data.len();
-        let (got, updated) = if self.stack.contains(&id) {
-            (Value::default(), Updated::new())
-        } else if self.stack.len() >= MAX_DEPTH || self.walks >= MAX_WALKS {
+        let entered = !self.stack.contains(&id) && self.stack.len() < MAX_DEPTH && self.walks < MAX_WALKS;
+        if !self.stack.contains(&id) && !entered {
             self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {id} not entered")));
-            (Value::default(), Updated::new())
-        } else {
-            self.run(callee, this, args)
+        }
+        let mut yielded = BTreeSet::new();
+        let (got, updated) = match block {
+            Handed::Block(node) if !entered => {
+                let names = block_params(&node);
+                for name in names {
+                    self.bind(frame, &name, Value::default(), true);
+                }
+                node.body().map(|body| self.expr(frame, &body));
+                (Value::default(), Updated::new())
+            }
+            _ if !entered => (Value::default(), Updated::new()),
+            Handed::Block(node) => {
+                let owner = std::mem::take(frame);
+                self.blocks.push(Lent { node: Some(node), frame: owner, yielded: BTreeSet::new(), gave: BTreeSet::new() });
+                let at_block = Given::Lent(self.blocks.len() - 1);
+                let ran = self.run(callee, this, args, at_block);
+                // What the caller gave, yielded to its block, and what the callee yielded, handed back, are not new.
+                if let Some(lent) = self.blocks.pop() {
+                    *frame = lent.frame;
+                    given.extend(lent.gave.difference(&lent.yielded));
+                    yielded = lent.yielded.into_iter().filter(|d| !given.contains(d)).collect();
+                }
+                ran
+            }
+            Handed::On(on) => self.run(callee, this, args, on),
+            Handed::None => self.run(callee, this, args, Given::None),
         };
         // `new` hands back the object, whatever `initialize` ends with.
         let got = if callee.fact.name == "initialize" && !callee.fact.singleton { Value::default() } else { got };
         let mut back = got.data.clone();
+        back.extend(yielded);
         // A change is got back by every caller that passed the datum in (Rule 5.4). The caller changes only what it
         // had before the call: a datum made and changed below it is part of what the call made (Rule 5.6).
         for (d, from) in updated {
@@ -420,9 +494,10 @@ impl<'a, 't> Walk<'a, 't> {
         got
     }
 
-    fn run(&mut self, callee: Callee<'a>, this: Value, args: Args) -> (Value, Updated) {
+    fn run(&mut self, callee: Callee<'a>, this: Value, args: Args, block: Given) -> (Value, Updated) {
         let Some(def) = self.def(callee) else { return (Value::default(), Updated::new()) };
         let mut frame = Self::frame(callee);
+        frame.block = block;
         frame.inset = this.data.iter().copied().chain(args.data()).collect();
         if this.class.is_some() || !this.data.is_empty() {
             frame.this = this;
@@ -1094,7 +1169,9 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(read);
         }
         if let Some(c) = node.as_call_node() {
-            return Some(self.call(frame, &c));
+            let name = text(&c.name());
+            let ran = self.block_call(frame, &c, &name);
+            return Some(ran.unwrap_or_else(|| self.call(frame, &c)));
         }
         // A hash the box makes is one datum, made from what it holds; reading a key of it is that datum, unless
         // it is handed straight to a call (Rule 2.5).
@@ -1341,9 +1418,8 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(Value::default());
         }
         if let Some(y) = node.as_yield_node() {
-            self.arguments(frame, y.arguments());
-            self.parts.gaps.insert((frame.id.clone(), "unresolved-call yield to the block it is given".to_owned()));
-            return Some(Value::default());
+            let args = self.arguments(frame, y.arguments());
+            return Some(self.yield_to(frame, args));
         }
         None
     }
@@ -1437,7 +1513,8 @@ impl<'a, 't> Walk<'a, 't> {
             let (owner, singleton) = (frame.owner.clone(), frame.singleton);
             // `new` in a class's singleton method makes one of that class.
             if let Some(class) = owner.as_deref().filter(|_| singleton && name == "new") {
-                return self.construct(frame, class, args, &at);
+                let block = self.handed(frame, c);
+                return self.construct(frame, class, args, &at, block);
             }
             let found = self.index.method(owner.as_deref(), singleton, &name);
             if let (Found::None, Some(owner)) = (&found, owner.as_deref())
@@ -1459,7 +1536,8 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(class) = class {
             let args = self.arguments(frame, c.arguments());
             if name == "new" {
-                return self.construct(frame, class, args, &at);
+                let block = self.handed(frame, c);
+                return self.construct(frame, class, args, &at, block);
             }
             let found = self.index.method(Some(class), true, &name);
             if let (Found::None, Some(attr)) = (&found, self.index.attr(class, true, &name)) {
@@ -1546,7 +1624,7 @@ impl<'a, 't> Walk<'a, 't> {
         at: &Location<'_>,
     ) -> Value {
         let old = match self.index.method(Some(class), false, "[]") {
-            Found::One(reader) => self.call_method(frame, reader, this.clone(), keys.clone(), at),
+            Found::One(reader) => self.call_method(frame, reader, this.clone(), keys.clone(), at, Handed::None),
             // Ruby's own `[]`, on a value of one of Ruby's own classes, whoever holds it, hands back an element of it.
             _ if RUBY_CLASSES.contains(&class) => self.element(&this),
             _ => Value::default(),
@@ -1554,7 +1632,7 @@ impl<'a, 't> Walk<'a, 't> {
         let new = old.or(value);
         let mut args = keys;
         args.positional.push(new.clone());
-        self.call_method(frame, writer, this, args, at);
+        self.call_method(frame, writer, this, args, at, Handed::None);
         new
     }
 
@@ -1589,7 +1667,7 @@ impl<'a, 't> Walk<'a, 't> {
         let on_self = matches!(target, Receiver::Myself);
         let sep = if own { "." } else { "#" };
         let old = match self.index.method(owner.as_deref(), own, method) {
-            Found::One(reader) => self.call_method(frame, reader, this.clone(), Args::default(), at),
+            Found::One(reader) => self.call_method(frame, reader, this.clone(), Args::default(), at, Handed::None),
             Found::None if let Some((o, attr)) = self.attr_of(owner.as_deref(), own, method) => {
                 self.attr_call(frame, Field { owner: &o, own, name: &attr.field }, false, Args::default(), at, on_self)
             }
@@ -1599,7 +1677,7 @@ impl<'a, 't> Walk<'a, 't> {
         let writer = format!("{method}=");
         match self.index.method(owner.as_deref(), own, &writer) {
             Found::One(callee) => {
-                self.call_method(frame, callee, this, Args { positional: vec![new.clone()], keywords: None }, at);
+                self.call_method(frame, callee, this, Args { positional: vec![new.clone()], keywords: None }, at, Handed::None);
             }
             Found::None if let Some((o, attr)) = self.attr_of(owner.as_deref(), own, &writer) => {
                 self.field_write(frame, &Field { owner: &o, own, name: &attr.field }, value, at, on_self, gives);
@@ -1644,7 +1722,10 @@ impl<'a, 't> Walk<'a, 't> {
     /// The call `c` to what `found` names, or, when it names no single method, a call that leaves the code.
     fn reach(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, found: Found<'a>, this: Value, args: Args, written: &str) -> Value {
         match found {
-            Found::One(callee) => self.call_method(frame, callee, this, args, &c.location()),
+            Found::One(callee) => {
+                let block = self.handed(frame, c);
+                self.call_method(frame, callee, this, args, &c.location(), block)
+            }
             Found::Several(n) => {
                 self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {written} is defined in {n} files")));
                 self.outside(frame, c, Some(&this), &args)
@@ -1655,11 +1736,11 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// `Class.new(…)`: the box makes the object from what it is given (Rule 1.7), and the class's `initialize`
     /// runs on it.
-    fn construct(&mut self, frame: &mut Frame<'a>, class: &str, args: Args, at: &Location<'_>) -> Value {
+    fn construct(&mut self, frame: &mut Frame<'a>, class: &str, args: Args, at: &Location<'_>, block: Handed<'a>) -> Value {
         let d = self.made(frame, args.data().collect(), at, Some(format!("{class}.new()")));
         let object = Value { class: Some(class.to_owned()), ..Value::of(d) };
         if let Found::One(init) = self.index.method(Some(class), false, "initialize") {
-            self.call_method(frame, init, object.clone(), args, at);
+            self.call_method(frame, init, object.clone(), args, at, block);
         }
         object
     }
@@ -1679,6 +1760,9 @@ impl<'a, 't> Walk<'a, 't> {
     fn block(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, each: &Value) -> Value {
         let Some(block) = c.block() else { return Value::default() };
         if let Some(arg) = block.as_block_argument_node() {
+            if forwards(frame, &arg) {
+                return self.yield_to(frame, Args { positional: vec![each.clone()], keywords: None });
+            }
             return arg.expression().map(|e| self.expr(frame, &e)).unwrap_or_default();
         }
         let Some(b) = block.as_block_node() else { return Value::default() };
@@ -1687,6 +1771,77 @@ impl<'a, 't> Walk<'a, 't> {
         }
         b.body().map(|body| self.expr(frame, &body)).unwrap_or_default()
     }
+
+    /// `block.call(x)`, `block.(x)`, `block[x]` (`call`, `[]`, `yield`, `===`) on the frame's `&block` parameter:
+    /// the block runs, as for `yield`.
+    fn block_call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, name: &str) -> Option<Value> {
+        let runs = c.receiver().is_some_and(|r| is_block_param(frame, &r)) && matches!(name, "call" | "[]" | "yield" | "===");
+        if !runs {
+            return None;
+        }
+        let args = self.arguments(frame, c.arguments());
+        Some(self.yield_to(frame, args))
+    }
+
+    /// What the call `c` hands the code's method it reaches as its block. A value handed as one (`&:name`,
+    /// `&handler`) is read, and is a block the walk cannot see.
+    fn handed(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>) -> Handed<'a> {
+        let Some(block) = c.block() else { return Handed::None };
+        if let Some(arg) = block.as_block_argument_node() {
+            if forwards(frame, &arg) {
+                return Handed::On(frame.block);
+            }
+            if let Some(e) = arg.expression() {
+                self.expr(frame, &e);
+            }
+            return Handed::On(Given::Unseen);
+        }
+        block.as_block_node().map_or(Handed::None, Handed::Block)
+    }
+
+    /// `yield` with `args` in `frame`: the block it was given runs, in the frame that wrote it, its parameters
+    /// bound to `args` in order; what the block hands back. A block the walk cannot see is an `unresolved-call`
+    /// gap; with none, nothing runs.
+    fn yield_to(&mut self, frame: &Frame<'a>, args: Args) -> Value {
+        let i = match frame.block {
+            Given::None => return Value::default(),
+            Given::Unseen => {
+                self.parts.gaps.insert((frame.id.clone(), "unresolved-call yield to the block it is given".to_owned()));
+                return Value::default();
+            }
+            Given::Lent(i) => i,
+        };
+        // A block already running (a yield from inside itself) is not run again (Rule 1.12).
+        let Some(lent) = self.blocks.get_mut(i) else { return Value::default() };
+        let Some(node) = lent.node.take() else { return Value::default() };
+        let mut owner = std::mem::take(&mut lent.frame);
+        lent.yielded.extend(args.data());
+        let values = args.positional.into_iter().chain(args.keywords);
+        for (name, value) in block_params(&node).into_iter().zip(values) {
+            self.bind(&mut owner, &name, value, true);
+        }
+        let value = node.body().map(|body| self.expr(&mut owner, &body)).unwrap_or_default();
+        if let Some(lent) = self.blocks.get_mut(i) {
+            lent.node = Some(node);
+            lent.frame = owner;
+            lent.gave.extend(value.data.iter().copied());
+        }
+        value
+    }
+}
+
+/// Whether `&arg` hands on the frame's own block: `&block` for its `&block` parameter (not shadowed by a local), or
+/// a bare `&`.
+fn forwards(frame: &Frame<'_>, arg: &ruby_prism::BlockArgumentNode<'_>) -> bool {
+    arg.expression().map_or(frame.block != Given::None, |e| is_block_param(frame, &e))
+}
+
+/// Whether `node` reads the frame's `&block` parameter.
+fn is_block_param(frame: &Frame<'_>, node: &Node<'_>) -> bool {
+    node.as_local_variable_read_node().is_some_and(|l| {
+        let name = text(&l.name());
+        frame.block_name.as_deref() == Some(name.as_str()) && !frame.env.contains_key(&name)
+    })
 }
 
 /// The names a block's parameters bind: written ones, `it`, or `_1` to `_9`.
