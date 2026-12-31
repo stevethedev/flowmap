@@ -161,9 +161,9 @@ npm run changeset                                # a changelog note for a change
   holds it, one way (`inside`: `@items << tag`); a change in place through any of them (a local, a parameter, a callee,
   another field) writes every store it reaches (`shared_change`), as initialization in the `initialize` whose write
   linked it. A field given a new object (`=`, `&&=`, `+=`, also through an attr writer: `Gives`) leaves the old one's
-  links, which the others keep; `||=` may keep its object, so it keeps them. Not yet: links are not per branch (a field
-  given a new object in one branch of an `if` loses its links after it), globals, superclasses and mixins, blocks given
-  to the code's methods.
+  links, which the others keep, with what it holds and what holds it (`leave`, `holding`); `||=` may keep its object, so
+  it keeps them. Not yet: links are not per branch (a field given a new object in one branch of an `if` loses its links
+  after it), globals, superclasses and mixins, blocks given to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

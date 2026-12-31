@@ -1276,6 +1276,21 @@ part item of items
     }
 
     #[test]
+    fn the_fields_keeping_an_old_object_keep_what_it_holds_and_what_holds_it() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(tag, y, z)\n    @shown = @items\n    @items << tag\n    @list << @items\n    @items = []\n    \
+             tag << y\n    @shown << z\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@shown : {y} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@list : {y} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@list : {z} -> ∅"), "{t}");
+        assert!(!t.contains("@items : {y}"), "{t}");
+        assert!(!t.contains("@items : {z}"), "{t}");
+    }
+
+    #[test]
     fn a_field_given_a_new_object_no_longer_changes_with_the_local_it_was_written_from() {
         let src = [("cart.rb", "class Cart\n  def add(x)\n    l = []\n    @items = l\n    @items = []\n    l << x\n    l\n  end\nend\n")];
         let t = trace(&src, "cart.rb#Cart#add");

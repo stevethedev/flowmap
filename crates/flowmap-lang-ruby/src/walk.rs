@@ -297,6 +297,8 @@ pub(crate) struct Walk<'a, 't> {
     /// Elements a mutator put into a collection (`@items << item`), each with what holds it: a change to the element
     /// changes what holds it, not the other way round.
     inside: Links,
+    /// `inside` the other way: each collection with its elements.
+    holding: Links,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -317,6 +319,7 @@ impl<'a, 't> Walk<'a, 't> {
             ruby_own: BTreeMap::new(),
             same: Links::new(),
             inside: Links::new(),
+            holding: Links::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -588,37 +591,68 @@ impl<'a, 't> Walk<'a, 't> {
         self.store_change(frame, store, d, written, at, frame.init && on_self && !field.own);
     }
 
-    /// `from` holds `to`'s object, or is inside it, as `init_in`'s write set it up. A write that is not set-up
-    /// wins over one that is.
+    /// `from` holds `to`'s object, or is inside it, as `init_in`'s write set it up. Linked again, it is set up only
+    /// when every write behind it was, by the same box.
     fn link(links: &mut Links, from: D, to: D, init_in: Option<String>) {
-        links.entry(from).or_default().entry(to).and_modify(|held| *held = held.take().filter(|_| init_in.is_some())).or_insert(init_in);
+        links
+            .entry(from)
+            .or_default()
+            .entry(to)
+            .and_modify(|held| *held = held.take().filter(|h| init_in.as_ref() == Some(h)))
+            .or_insert(init_in);
     }
 
-    /// `d` is given a new object: what held the old one with it still does, with one another, and nothing is
-    /// inside the new one yet, nor is it inside what held the old one.
+    /// The element `e` is inside `c` (`inside`, `holding`).
+    fn put_inside(&mut self, e: D, c: D, init_in: Option<String>) {
+        Self::link(&mut self.inside, e, c, init_in.clone());
+        Self::link(&mut self.holding, c, e, init_in);
+    }
+
+    /// `d` is given a new object. What held the old one with it still does: those stay linked to one another,
+    /// and to what the old object holds and what holds it. Nothing is inside the new object yet, nor is it inside
+    /// anything.
     fn leave(&mut self, d: D) {
         let others: Vec<(D, Option<String>)> = self.same.remove(&d).unwrap_or_default().into_iter().collect();
+        let held: Vec<(D, Option<String>)> = self.holding.remove(&d).unwrap_or_default().into_iter().collect();
+        let holders: Vec<(D, Option<String>)> = self.inside.remove(&d).unwrap_or_default().into_iter().collect();
+        for (e, _) in &held {
+            if let Some(links) = self.inside.get_mut(e) {
+                links.remove(&d);
+            }
+        }
+        for (c, _) in &holders {
+            if let Some(links) = self.holding.get_mut(c) {
+                links.remove(&d);
+            }
+        }
         for (a, init_a) in &others {
             if let Some(links) = self.same.get_mut(a) {
                 links.remove(&d);
             }
             for (b, init_b) in &others {
                 if a != b {
-                    Self::link(&mut self.same, *a, *b, init_a.as_ref().and(init_b.as_ref()).cloned());
+                    Self::link(&mut self.same, *a, *b, Self::both(init_a.as_ref(), init_b.as_ref()));
                 }
             }
+            for (e, init_e) in &held {
+                self.put_inside(*e, *a, Self::both(init_a.as_ref(), init_e.as_ref()));
+            }
+            for (c, init_c) in &holders {
+                self.put_inside(*a, *c, Self::both(init_a.as_ref(), init_c.as_ref()));
+            }
         }
-        self.inside.remove(&d);
-        for holders in self.inside.values_mut() {
-            holders.remove(&d);
-        }
+    }
+
+    /// The box that set up both links, when one box set up both.
+    fn both(a: Option<&String>, b: Option<&String>) -> Option<String> {
+        a.filter(|&a| b == Some(a)).cloned()
     }
 
     /// `elements` were put into `d` by a change in place (Rule 5.2), set up by `init`'s write when it is one.
     fn contain(&mut self, frame: &Frame<'a>, elements: &BTreeSet<D>, d: D, init: bool) {
         let init_in = init.then(|| frame.id.clone());
         for &w in elements.iter().filter(|&&w| w != d) {
-            Self::link(&mut self.inside, w, d, init_in.clone());
+            self.put_inside(w, d, init_in.clone());
         }
     }
 
