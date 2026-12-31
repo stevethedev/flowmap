@@ -446,6 +446,9 @@ pub(crate) struct Walk<'a, 't> {
     /// The blocks lent to the code's methods running, innermost last.
     blocks: Vec<Lent<'a>>,
     later: BTreeSet<(String, D)>,
+    /// How many times a sink has delivered to the use case's actor (`render`, `redirect_to`, `head`): an action
+    /// whose body sends nothing renders its view (`implicit_render`).
+    sent: usize,
     pub(crate) parts: Parts,
 }
 
@@ -469,6 +472,7 @@ impl<'a, 't> Walk<'a, 't> {
             held_in: BTreeMap::new(),
             blocks: Vec::new(),
             later: BTreeSet::new(),
+            sent: 0,
             parts: Parts::default(),
         }
     }
@@ -479,22 +483,17 @@ impl<'a, 't> Walk<'a, 't> {
         self.parts.data.len() - 1
     }
 
-    /// Runs the entry `callee` with `params` its parameters' data, and a controller's `filters` around it (the
-    /// filters before it, then those after): the data it hands back, what it changed of data it did not make, and
-    /// what it delivered to the actor.
-    pub(crate) fn enter(
-        &mut self,
-        callee: Callee<'a>,
-        params: BTreeMap<String, D>,
-        filters: &(Vec<Hooked<'a>>, Vec<Hooked<'a>>),
-    ) -> (BTreeSet<D>, Changes) {
+    /// Runs the entry `callee` with `params` its parameters' data, as a controller's `action` when it is one (its
+    /// filters around it, and its view when it renders none itself): the data it hands back, what it changed of data
+    /// it did not make, and what it delivered to the actor.
+    pub(crate) fn enter(&mut self, callee: Callee<'a>, params: BTreeMap<String, D>, action: Option<&Action<'a>>) -> (BTreeSet<D>, Changes) {
         let Some(def) = self.def(callee) else { return (BTreeSet::new(), Changes::default()) };
         let mut frame = Self::frame(callee);
         // The entry's block, if it has one, is the actor's.
         frame.block = Given::Unseen;
         frame.inset = params.values().copied().collect();
         frame.env = params.into_iter().map(|(name, d)| (name, Value::of(d))).collect();
-        let (got, changes) = self.body_around(frame, &def, filters);
+        let (got, changes) = self.body_around(frame, &def, action);
         self.parts.init_only = self.inits.difference(&self.later).cloned().collect();
         (got.data, changes)
     }
@@ -537,27 +536,27 @@ impl<'a, 't> Walk<'a, 't> {
     /// A method's body runs; what it hands back is its last expression's value and what its `return`s give, with
     /// what it changed in place.
     fn body(&mut self, frame: Frame<'a>, def: &DefNode<'a>) -> (Value, Changes) {
-        self.body_around(frame, def, &(Vec::new(), Vec::new()))
+        self.body_around(frame, def, None)
     }
 
-    /// `body`, with a controller's filters run in its frame before it and after it, as Rails runs them around an
-    /// action: each one its box asks.
-    fn body_around(
-        &mut self,
-        mut frame: Frame<'a>,
-        def: &DefNode<'a>,
-        (before, after): &(Vec<Hooked<'a>>, Vec<Hooked<'a>>),
-    ) -> (Value, Changes) {
+    /// `body`, run as Rails runs an `action`: its filters in its frame before it and after it, each one its box asks,
+    /// and, when the body sends nothing (no `render`, `redirect_to` or `head`, here or in what it calls), its view
+    /// between the body and the after filters.
+    fn body_around(&mut self, mut frame: Frame<'a>, def: &DefNode<'a>, action: Option<&Action<'a>>) -> (Value, Changes) {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(def.location().start_line())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
         frame.run = self.walks;
         let at = def.location();
-        for h in before {
+        for h in action.iter().flat_map(|a| &a.before) {
             self.filter(&mut frame, h, &at);
         }
+        let sent = self.sent;
         let tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
-        for h in after {
+        if action.is_some() && self.sent == sent {
+            self.implicit_render(&mut frame, &at);
+        }
+        for h in action.iter().flat_map(|a| &a.after) {
             self.filter(&mut frame, h, &at);
         }
         self.stack.pop();
@@ -641,6 +640,22 @@ impl<'a, 't> Walk<'a, 't> {
         frame.inset.extend(&back);
         self.exchange(frame, &id, given, back, at);
         got
+    }
+
+    /// An action that sends nothing renders its view, which Rails hands the controller's instance variables: the
+    /// action's box reads each field of its class written so far, by it, its filters or what they called, and
+    /// delivers its datum to the actor (Rule 6.3). Views are not read, so every such field counts, shown or not.
+    fn implicit_render(&mut self, frame: &mut Frame<'a>, at: &Location<'_>) {
+        let Some(class) = frame.me.clone() else { return };
+        let Some(home) = self.index.home(&class) else { return };
+        let prefix = format!("store:{home}#{class}#@");
+        let fields: BTreeMap<String, D> =
+            self.inits.iter().chain(&self.later).filter(|(store, _)| store.starts_with(&prefix)).cloned().collect();
+        for (store, d) in fields {
+            self.store_read(frame, &store, d, at);
+            frame.delivered.insert(d);
+            self.parts.delivers.entry(frame.id.clone()).or_default().insert(d);
+        }
     }
 
     /// A controller's filter run in an action's `frame`, at `at` (the action's `def`, for the call; the exchange is
@@ -2426,6 +2441,7 @@ impl<'a, 't> Walk<'a, 't> {
             let inputs = list.iter().enumerate().filter(|(i, _)| *i != sink.payload).flat_map(|(_, a)| a.data.iter().copied());
             self.parts.sink_inputs.extend(inputs);
             frame.delivered.extend(&delivered);
+            self.sent += 1;
         }
         if !delivered.is_empty() {
             self.parts.delivers.entry(frame.id.clone()).or_default().extend(delivered);
@@ -2899,6 +2915,13 @@ impl<'pr> Visit<'pr> for FindDef<'_, 'pr> {
         }
         ruby_prism::visit_def_node(self, node);
     }
+}
+
+/// A controller's action as Rails runs it: the filters before it, then those after (`Index::filters`).
+#[derive(Debug, Default)]
+pub(crate) struct Action<'a> {
+    pub(crate) before: Vec<Hooked<'a>>,
+    pub(crate) after: Vec<Hooked<'a>>,
 }
 
 /// Finds a call again by where it starts: a callback's, for its block. The outermost call there is met first.
