@@ -318,6 +318,7 @@ aside p {
   margin-top: 8px;
 }
 .teach input.field,
+.teach textarea.field,
 .teach textarea.toml {
   display: block;
   width: 100%;

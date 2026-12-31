@@ -38,6 +38,8 @@ import { asCamera, asSelection, parseJson } from "./model/saved";
 import { searchBoxes } from "./model/search";
 import { callOf, formOf } from "./model/catalog";
 import { actorChoices, canStartOn, draftFor, type Starting } from "./model/start";
+import { pickToggle } from "./model/groups";
+import { GroupPanel } from "./components/panels/GroupPanel";
 import {
   afterRemove,
   afterRemoveSuperseded,
@@ -60,6 +62,8 @@ import type {
   BoxKind,
   CatalogRow,
   Diagnostics,
+  GroupDraft,
+  GroupEdit,
   GroupProblem,
   Health,
   Draft,
@@ -77,7 +81,23 @@ import type {
 import { UiContext, type Ui } from "./ui";
 
 /** What the side panel shows. */
-type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase" | "repair";
+type Panel = "inspector" | "suggest" | "diagnostics" | "teach" | "catalog" | "start" | "usecase" | "repair" | "group";
+
+/** Boxes picked for a group, in the use case they were picked in. */
+interface Picked {
+  readonly useCase: string;
+  readonly ids: readonly string[];
+}
+
+/** The group panel (design: Groups): for which parent, editing which group, and its draft once read. */
+interface Grouping {
+  readonly useCase: string;
+  readonly ticked: readonly string[];
+  readonly draft: GroupDraft | null;
+  readonly problem: string | null;
+}
+
+const NONE_PICKED: Picked = { useCase: "", ids: [] };
 
 /**
  * What a redraw after a saved file let go: whether a try or a preview, and the boxes open and the
@@ -121,6 +141,13 @@ function Workspace(): React.JSX.Element {
   const [placed, setPlaced] = useState<ReadonlyMap<string, Placed>>(new Map());
   const [routes, setRoutes] = useState<ReadonlyMap<string, Route>>(new Map());
   const [sel, setSel] = useState<Selection>(null);
+  const [picked, setPicked] = useState<Picked>(NONE_PICKED);
+  const [grouping, setGrouping] = useState<Grouping | null>(null);
+  // A click on the canvas's empty space lets go of the selection and of the boxes picked for a group.
+  const selectOrClear = useCallback((s: Selection): void => {
+    setSel(s);
+    if (s === null) setPicked(NONE_PICKED);
+  }, []);
   const [trace, setTrace] = useState<Trace | null>(null);
   const [diag, setDiag] = useState<Diagnostics | null>(null);
   const [stale, setStale] = useState<string | null>(null);
@@ -634,6 +661,8 @@ function Workspace(): React.JSX.Element {
   );
 
   const boxOf = useMemo(() => new Map((view?.boxes ?? []).map((b) => [b.id, b])), [view]);
+  // Picked in another use case, or no longer on screen (a box closed over them): not picked here.
+  const pickedIds = useMemo(() => (picked.useCase === useCase ? picked.ids.filter((id) => boxOf.has(id)) : []), [picked, useCase, boxOf]);
 
   // Search: the system view's boxes are all on screen, so it is searched here; a use case
   // asks Rust, which knows the boxes inside closed ones too.
@@ -690,6 +719,7 @@ function Workspace(): React.JSX.Element {
       changed,
       rename,
       selectedBox: sel?.kind === "box" ? sel.id : null,
+      pickedBoxes: new Set(pickedIds),
       selectedExchange: sel?.kind === "exchange" ? sel.id : null,
       since: teach.since ?? comparing.since,
       open,
@@ -713,6 +743,7 @@ function Workspace(): React.JSX.Element {
     teach.unknown,
     trying.tried,
     marks,
+    pickedIds,
   ]);
 
   // The view on screen, as Markdown with Mermaid, an SVG of this layout, or JSON.
@@ -840,6 +871,56 @@ function Workspace(): React.JSX.Element {
     },
     [openPanel, useCase, trying.owns],
   );
+  // Groups made in the app (design: Groups): the panel reads its draft from the analysis on screen.
+  const shownGrouping = grouping?.useCase === useCase ? grouping : null;
+  const openGroup = useCallback(
+    async (parent: string, group: string | null, ticked: readonly string[]): Promise<void> => {
+      const mine: Grouping = { useCase, ticked, draft: null, problem: null };
+      setGrouping(mine);
+      openPanel("group");
+      try {
+        const draft = await backend.groupDraft(parent, group);
+        setGrouping((g) => (g === mine ? { ...mine, draft } : g));
+      } catch (e) {
+        setGrouping((g) => (g === mine ? { ...mine, problem: String(e) } : g));
+      }
+    },
+    [openPanel, useCase],
+  );
+  const saveGroup = useCallback(
+    async (edit: GroupEdit): Promise<string | null> => {
+      try {
+        await backend.saveGroup(edit);
+      } catch (e) {
+        return String(e);
+      }
+      setPicked(NONE_PICKED);
+      setGrouping(null);
+      setPanel("inspector");
+      say(`Saved ${edit.name} to .flowmap/groups.toml`);
+      return null;
+    },
+    [say],
+  );
+  const removeGroup = useCallback(
+    async (group: string): Promise<string | null> => {
+      try {
+        await backend.removeGroup(group);
+      } catch (e) {
+        return String(e);
+      }
+      setSel(null);
+      say("Removed the group from .flowmap/groups.toml");
+      return null;
+    },
+    [say],
+  );
+  const pickBox = (id: string): void => {
+    const ids = pickToggle(pickedIds, id, boxOf);
+    if (ids === pickedIds) return;
+    setPicked({ useCase, ids });
+    say(ids.length === 0 ? "Nothing picked" : `${ids.length} picked for a group: Group them from the inspector`);
+  };
   const addStarted = useCallback(
     async (from: StartFrom, expect: Draft, title: string, actor: string): Promise<string | null> => {
       if (trying.owns()) return "A preview holds the canvas: go Back first.";
@@ -1079,7 +1160,15 @@ function Workspace(): React.JSX.Element {
           {view && mode === "outline" ? (
             <Outline view={view} sel={sel} boxOf={boxOf} onSelect={setSel} onToggle={(id, o) => void toggleBox(id, o)} />
           ) : view ? (
-            <Canvas view={view} scope={useCase} placed={placed} routes={routes} onSelect={setSel} onMoveEnd={saveSoon} />
+            <Canvas
+              view={view}
+              scope={useCase}
+              placed={placed}
+              routes={routes}
+              onSelect={selectOrClear}
+              onPick={canStartHere ? pickBox : undefined}
+              onMoveEnd={saveSoon}
+            />
           ) : (
             <EmptyState
               opened={project !== null}
@@ -1151,6 +1240,15 @@ function Workspace(): React.JSX.Element {
                   void startTeaching(c);
                 }}
                 onStart={canStartHere ? (f): void => void startHere(f) : undefined}
+                onClose={backToInspector}
+              />
+            ) : panel === "group" && shownGrouping ? (
+              <GroupPanel
+                key={`${shownGrouping.draft?.parent ?? ""} ${shownGrouping.draft?.group?.id ?? ""}`}
+                draft={shownGrouping.draft}
+                problem={shownGrouping.problem}
+                picked={shownGrouping.ticked}
+                onSave={saveGroup}
                 onClose={backToInspector}
               />
             ) : panel === "start" && shownStart ? (
@@ -1278,6 +1376,18 @@ function Workspace(): React.JSX.Element {
                           void repoint(pointing, { kind: "box", id }).then((e) => {
                             if (e !== null) setStatus({ text: e, tone: "error" });
                           });
+                        },
+                      }
+                    : undefined
+                }
+                groups={
+                  canStartHere
+                    ? {
+                        picked: pickedIds,
+                        onGroup: (parent, group, ticked): void => void openGroup(parent, group, ticked),
+                        onRemove: removeGroup,
+                        onClearPicked: (): void => {
+                          setPicked(NONE_PICKED);
                         },
                       }
                     : undefined

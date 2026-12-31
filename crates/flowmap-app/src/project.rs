@@ -337,6 +337,110 @@ pub(crate) fn append_catalog(root: &Path, entry: &str) -> Result<(), ProjectErro
     write_config(&path, CATALOG, &text)
 }
 
+/// A group as the app writes it (design: Groups): `members` are a child's own name or a pattern of one, `parent`
+/// a folder from the project's root (`Groups::project_parent`). Keys are written sorted, one per line.
+pub(crate) struct GroupText<'a> {
+    pub name: &'a str,
+    pub note: Option<&'a str>,
+    pub parent: &'a str,
+    pub members: &'a [String],
+}
+
+impl GroupText<'_> {
+    fn table(&self) -> toml_edit::Table {
+        let mut t = toml_edit::Table::new();
+        t.insert("members", toml_edit::value(self.members.iter().map(String::as_str).collect::<toml_edit::Array>()));
+        t.insert("name", toml_edit::value(self.name.trim()));
+        if let Some(note) = self.note.map(str::trim).filter(|n| !n.is_empty()) {
+            t.insert("note", toml_edit::value(note));
+        }
+        t.insert("parent", toml_edit::value(self.parent));
+        t
+    }
+}
+
+/// The group a write changes: its place among the `[[group]]` tables, and the name and parent it had there when
+/// the app read it. A write is refused when the table there says otherwise now.
+pub(crate) struct GroupAt<'a> {
+    pub index: usize,
+    pub name: &'a str,
+    pub parent: &'a str,
+}
+
+/// Adds a group after the others, making `.flowmap/` and `groups.toml` (`version = 1`) when missing.
+pub(crate) fn append_group(root: &Path, group: &GroupText<'_>) -> Result<(), ProjectError> {
+    edit_groups(root, true, |doc| {
+        groups_of_doc(doc)?.push(group.table());
+        Ok(())
+    })
+}
+
+/// Writes `group` in place of the one `at` names, keeping the comment above it.
+pub(crate) fn replace_group(root: &Path, at: &GroupAt<'_>, group: &GroupText<'_>) -> Result<(), ProjectError> {
+    edit_groups(root, false, |doc| {
+        let t = group_at(doc, at)?;
+        let decor = t.decor().clone();
+        *t = group.table();
+        *t.decor_mut() = decor;
+        Ok(())
+    })
+}
+
+/// Takes the group `at` names out of `groups.toml`, with the comment written above it.
+pub(crate) fn remove_group(root: &Path, at: &GroupAt<'_>) -> Result<(), ProjectError> {
+    edit_groups(root, false, |doc| {
+        group_at(doc, at)?;
+        let tables = groups_of_doc(doc)?;
+        tables.remove(at.index);
+        if tables.is_empty() {
+            doc.remove("group");
+        }
+        Ok(())
+    })
+}
+
+/// The `[[group]]` tables of `groups.toml`, made when there are none.
+fn groups_of_doc(doc: &mut toml_edit::DocumentMut) -> Result<&mut toml_edit::ArrayOfTables, ProjectError> {
+    let not_tables = || ProjectError::Config(format!("{GROUPS}: `group` is not a list of tables"));
+    if !as_sections(doc, "group") {
+        return Err(not_tables());
+    }
+    if doc.get("group").is_none() {
+        doc.insert("group", toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+    }
+    doc.get_mut("group").and_then(toml_edit::Item::as_array_of_tables_mut).ok_or_else(not_tables)
+}
+
+/// The table of the group `at` names, if it still has the name and parent the app read.
+fn group_at<'d>(doc: &'d mut toml_edit::DocumentMut, at: &GroupAt<'_>) -> Result<&'d mut toml_edit::Table, ProjectError> {
+    let changed = || ProjectError::Config(format!("{GROUPS}: group `{}` changed since it was read; look again", at.name));
+    let t = groups_of_doc(doc)?.get_mut(at.index).ok_or_else(changed)?;
+    let field = |k: &str| t.get(k).and_then(toml_edit::Item::as_str).map(str::to_owned);
+    let same_name = field("name").is_some_and(|n| n.trim() == at.name);
+    let same_parent = field("parent").is_some_and(|p| p.trim_end_matches('/') == at.parent.trim_end_matches('/'));
+    if same_name && same_parent { Ok(t) } else { Err(changed()) }
+}
+
+/// Changes `groups.toml` in one write; the result must read as groups (`Groups::parse`) or nothing is written.
+/// `.flowmap` may not be a link. With `create`, a missing folder and file are made.
+fn edit_groups(
+    root: &Path,
+    create: bool,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), ProjectError>,
+) -> Result<(), ProjectError> {
+    let path = settings_dir(root, create)?.join(GROUPS);
+    let text = match read_config(&path)? {
+        Some(text) => text,
+        None if create => format!("version = {FORMAT}\n"),
+        None => return Err(ProjectError::Config(format!("{GROUPS}: there are no groups; look again"))),
+    };
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ProjectError::Config(format!("{GROUPS}: {e}")))?;
+    edit(&mut doc)?;
+    let text = doc.to_string();
+    Groups::parse(&text).map_err(|e| ProjectError::Config(format!("{GROUPS}: {e}")))?;
+    write_config(&path, GROUPS, &text)
+}
+
 /// One entry of a catalog as the app lists it (design: Teaching Flowmap, the catalog panel):
 /// its table kind and place among that kind's tables, the key it matches, what Teach would
 /// make of it (handlers and mutators are not taught), and its text with its comment.
@@ -1232,6 +1336,65 @@ mod tests {
         assert!(p.same_settings(&Project::open(&dir).unwrap()));
         std::fs::write(dir.join(CATALOG), "[[ignore]]\nmodule = \"clsx\"\nfunction = \"default\"\n").unwrap();
         assert!(!p.same_settings(&Project::open(&dir).unwrap()));
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn a_group_is_added_edited_and_removed_in_groups_toml() {
+        let (dir, _) = project("");
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        let members = ["data".to_owned(), "cache".to_owned()];
+        let g = GroupText { name: " Persistence ", note: Some("Where drafts go"), parent: "src/", members: &members };
+        append_group(&dir, &g).unwrap();
+        let text = std::fs::read_to_string(dir.join(GROUPS)).unwrap();
+        assert!(text.starts_with("version = 1\n"), "{text}");
+        let keys: Vec<&str> = text.lines().filter_map(|l| l.split_once(" = ").map(|(k, _)| k)).collect();
+        assert_eq!(keys, ["version", "members", "name", "note", "parent"], "{text}");
+        // A comment above a group stays with it when it is edited, and goes with it when it is removed.
+        std::fs::write(
+            dir.join(GROUPS),
+            format!("{text}\n# Kept by hand\n[[group]]\nmembers = [\"ui\"]\nname = \"Screens\"\nparent = \"src/\"\n"),
+        )
+        .unwrap();
+        let other = ["ui".to_owned(), "app.ts".to_owned()];
+        let edited = GroupText { name: "Front", note: None, parent: "src/", members: &other };
+        replace_group(&dir, &GroupAt { index: 1, name: "Screens", parent: "src/" }, &edited).unwrap();
+        let text = std::fs::read_to_string(dir.join(GROUPS)).unwrap();
+        assert!(text.contains("# Kept by hand\n[[group]]\nmembers = [\"ui\", \"app.ts\"]\nname = \"Front\""), "{text}");
+        let g = Groups::parse(&text).unwrap();
+        assert_eq!(
+            g.list().iter().map(|g| (g.name.as_str(), g.note.as_deref())).collect::<Vec<_>>(),
+            [("Persistence", Some("Where drafts go")), ("Front", None)]
+        );
+        // Changed since it was read: nothing is written.
+        let stale = replace_group(&dir, &GroupAt { index: 1, name: "Screens", parent: "src/" }, &edited);
+        assert!(stale.unwrap_err().to_string().contains("changed since"));
+        drop(remove_group(&dir, &GroupAt { index: 5, name: "Front", parent: "src/" }).unwrap_err());
+        // A second group of the same parent with the same name does not read: nothing is written.
+        let twin = GroupText { name: "persistence", note: None, parent: "src", members: &other };
+        assert!(append_group(&dir, &twin).unwrap_err().to_string().contains("same name"));
+        assert_eq!(std::fs::read_to_string(dir.join(GROUPS)).unwrap(), text);
+        remove_group(&dir, &GroupAt { index: 1, name: "Front", parent: "src" }).unwrap();
+        let text = std::fs::read_to_string(dir.join(GROUPS)).unwrap();
+        assert!(!text.contains("Kept by hand") && !text.contains("Front"), "{text}");
+        remove_group(&dir, &GroupAt { index: 0, name: "Persistence", parent: "src/" }).unwrap();
+        assert_eq!(Groups::parse(&std::fs::read_to_string(dir.join(GROUPS)).unwrap()).unwrap(), Groups::default());
+        drop(remove_group(&dir, &GroupAt { index: 0, name: "Persistence", parent: "src/" }).unwrap_err());
+        drop(std::fs::remove_dir_all(dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_is_not_written_through_a_linked_flowmap_folder() {
+        let (dir, _) = project("");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir_all(dir.join(".flowmap")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(".flowmap")).unwrap();
+        let members = ["data".to_owned()];
+        let g = GroupText { name: "A", note: None, parent: ".", members: &members };
+        drop(append_group(&dir, &g).unwrap_err());
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
         drop(std::fs::remove_dir_all(dir));
     }
 

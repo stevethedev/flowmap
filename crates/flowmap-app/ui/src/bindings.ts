@@ -347,6 +347,42 @@ export type GroupProblem = {
  */
 group: string, problem: string, };
 
+export type GroupDraft = { parent: string, label: string, children: Array<DraftChild>, 
+/**
+ * The ids of the children the edited group holds by their own name.
+ */
+ticked: Array<string>, group: DraftGroup | null, };
+
+export type DraftChild = { id: string, label: string, kind: BoxKind, 
+/**
+ * The name of another group that holds it: it cannot be ticked.
+ */
+held_by: string | null, 
+/**
+ * The member pattern of the group being edited that holds it, when that is not its own name.
+ */
+by_pattern: string | null, };
+
+export type DraftGroup = { id: string, name: string, note: string | null, 
+/**
+ * Members that are not the own name of a box listed: patterns, and names this use case does not reach.
+ */
+kept: Array<string>, };
+
+export type GroupEdit = { parent: string, 
+/**
+ * The group edited; none for a new one.
+ */
+group: string | null, name: string, note: string | null, 
+/**
+ * Child box ids.
+ */
+members: Array<string>, 
+/**
+ * Members of the edited group kept as written.
+ */
+kept: Array<string>, };
+
 export type Broken = { file: string, line: number, message: string, };
 
 export type Unresolved = { file: string, specifier: string, };

@@ -294,6 +294,11 @@ main {
   outline: 3px solid var(--select);
   outline-offset: 2px;
 }
+/* Picked for a group: the selection's colour, dashed. */
+.box.is-picked {
+  outline: 3px dashed var(--select);
+  outline-offset: 2px;
+}
 .box.has-gap,
 .box.has-gap .box-comp,
 .box.has-gap::before,

@@ -21,6 +21,7 @@ export function fakeUi(over: Partial<Ui> = {}): Ui {
     changed: null,
     rename: vi.fn<Ui["rename"]>(() => Promise.resolve(null)),
     selectedBox: null,
+    pickedBoxes: new Set(),
     selectedExchange: null,
     since: null,
     open: [],

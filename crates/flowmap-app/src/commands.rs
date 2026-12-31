@@ -8,6 +8,7 @@
 #![expect(clippy::needless_pass_by_value, reason = "Tauri deserializes command arguments, and injects State, by value")]
 
 use crate::find;
+use crate::grouping::{self, GroupDraft, GroupEdit};
 use crate::start::{self, Draft, StartFrom};
 use crate::store::{SavedView, Store};
 use crate::teach::{self, CatalogList, Preview, Provenance, Reach};
@@ -452,6 +453,46 @@ pub(crate) fn remove_use_case(state: State<'_, App>, id: String) -> Res<Opened> 
     let root = lock(&state.project).as_ref().map(|p| p.root.clone()).ok_or("no project is open")?;
     project::remove_use_case(&root, &id).map_err(|e| e.to_string())?;
     reread(&state, &root, &Took::Removed(&id))
+}
+
+/// What the group panel lists for `parent`, a box of the use case on screen (the system or a folder), editing
+/// group box `group` when one is named (design: Groups).
+#[tauri::command]
+pub(crate) fn group_draft(state: State<'_, App>, parent: String, group: Option<String>) -> Res<GroupDraft> {
+    with_shown(&state, |tree, _| grouping::draft(tree, &parent, group.as_deref()))
+}
+
+/// Runs `f` on the tree of the use case on screen and the folder it analyzes, as the project names it.
+fn with_shown<T>(state: &App, f: impl FnOnce(&Tree, &str) -> Res<T>) -> Res<T> {
+    let guard = lock(&state.analysis);
+    let a = guard.as_ref().ok_or("nothing is analyzed")?;
+    let source = a.like.as_ref().ok_or("groups are made in a use case")?.source.as_str();
+    let out = f(&a.tree, source);
+    drop(guard);
+    out
+}
+
+/// Writes a group of the use case on screen to `.flowmap/groups.toml`: a new one after the rest, or the edited
+/// one in its place. Gives back whether an update will redraw the diagram, as `save_entry` does.
+#[tauri::command]
+pub(crate) async fn save_group(app: AppHandle, state: State<'_, App>, edit: GroupEdit) -> Res<bool> {
+    let written = with_shown(&state, |tree, source| grouping::written(tree, source, &edit))?;
+    let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    let text = written.text(&edit);
+    written
+        .at()
+        .map_or_else(|| project::append_group(&root, &text), |at| project::replace_group(&root, &at, &text))
+        .map_err(|e| e.to_string())?;
+    settings_changed(app, &state, &root).await
+}
+
+/// Takes group box `group` of the use case on screen out of `.flowmap/groups.toml`.
+#[tauri::command]
+pub(crate) async fn remove_group(app: AppHandle, state: State<'_, App>, group: String) -> Res<bool> {
+    let (index, name, parent) = with_shown(&state, |tree, source| grouping::removed(tree, source, &group))?;
+    let root = lock(&state.root).clone().ok_or("no folder is open")?;
+    project::remove_group(&root, &project::GroupAt { index, name: &name, parent: &parent }).map_err(|e| e.to_string())?;
+    settings_changed(app, &state, &root).await
 }
 
 /// Whether each use case still finds its code (design: Teaching Flowmap, Upkeep): a lookup in
@@ -918,15 +959,18 @@ pub(crate) async fn replace_entry(
     settings_changed(app, &state, &root).await
 }
 
-/// After Flowmap wrote the catalog: what was kept from the old one goes, the project is read
-/// again, and the use case on screen runs with it.
+/// After Flowmap wrote the catalog or the groups: what was kept from the old settings goes, the project is read
+/// again, and the use case on screen runs with them, or, when only the groups changed, is drawn again.
 async fn settings_changed(app: AppHandle, state: &App, root: &std::path::Path) -> Res<bool> {
     state.forget_caches();
-    if crate::reread(&app, root) == crate::AfterSettings::Nothing {
+    let after = crate::reread(&app, root);
+    if after == crate::AfterSettings::Nothing {
         return Ok(false);
     }
     let root = root.to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || crate::reanalyze(&app, &root, &FileChanges::default())).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || crate::redraw_after(&app, &root, after, &FileChanges::default()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The catalog entries behind a box or a line in the use case on screen, with the boxes in
