@@ -434,8 +434,8 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// The call `callee`, made in `frame` on `this` with `args` and `block`: an exchange (Rule 1.1), and the callee
     /// walked unless it is already running (Rule 1.12) or the walk is too deep. A block written at the call runs
-    /// where the callee yields, in `frame`: what it yields is got back, what the block hands back is given. A
-    /// callee not walked leaves its block to run once, here.
+    /// where the callee yields, in `frame`: what it yields is got back, what the block hands back is given if the
+    /// callee uses it (`used_below`). A callee not walked leaves its block to run once, here.
     fn call_method(
         &mut self,
         frame: &mut Frame<'a>,
@@ -516,9 +516,9 @@ impl<'a, 't> Walk<'a, 't> {
     /// `runs` recorded, at any depth, is the caller's work and does not count.
     fn used_below(&self, ran: &(Value, Updated), asked: usize, born: usize, runs: &[BlockRun]) -> BTreeSet<D> {
         let passed = self.parts.exchanges.iter().enumerate().skip(asked);
-        let passed = passed.filter(|(k, _)| !runs.iter().any(|r| r.asked.contains(k))).map(|(_, e)| e);
+        let passed = passed.filter(|(k, _)| !within(runs, *k, |r| &r.asked)).map(|(_, e)| e);
         let made = self.parts.data.iter().enumerate().skip(born);
-        let made = made.filter(|(k, _)| !runs.iter().any(|r| r.made.contains(k))).map(|(_, x)| x);
+        let made = made.filter(|(k, _)| !within(runs, *k, |r| &r.made)).map(|(_, x)| x);
         ran.0
             .data
             .iter()
@@ -1846,11 +1846,16 @@ impl<'a, 't> Walk<'a, 't> {
             }
             Given::Lent(i) => i,
         };
-        // A block already running (a yield from inside itself) is not run again (Rule 1.12).
-        let Some(lent) = self.blocks.get_mut(i) else { return Value::default() };
-        let Some(node) = lent.node.take() else { return Value::default() };
-        let mut owner = std::mem::take(&mut lent.frame);
-        lent.yielded.extend(args.data());
+        // A block already running (a yield from inside itself) is not run again (Rule 1.12), and says so.
+        let taken = self.blocks.get_mut(i).and_then(|lent| {
+            let node = lent.node.take()?;
+            lent.yielded.extend(args.data());
+            Some((node, std::mem::take(&mut lent.frame)))
+        });
+        let Some((node, mut owner)) = taken else {
+            self.parts.gaps.insert((frame.id.clone(), "unresolved-call yield to a block already running".to_owned()));
+            return Value::default();
+        };
         let values = args.positional.into_iter().chain(args.keywords);
         for (name, value) in block_params(&node).into_iter().zip(values) {
             self.bind(&mut owner, &name, value, true);
@@ -1866,6 +1871,13 @@ impl<'a, 't> Walk<'a, 't> {
         }
         value
     }
+}
+
+/// Whether record `k` falls in one of a block's `runs`, by the range `of` picks. Runs come in the order the block ran
+/// and never overlap (a block is not run again while it runs), so they are searched by halves.
+fn within(runs: &[BlockRun], k: usize, of: fn(&BlockRun) -> &Range<usize>) -> bool {
+    let i = runs.partition_point(|r| of(r).end <= k);
+    runs.get(i).is_some_and(|r| of(r).contains(&k))
 }
 
 /// Whether `&arg` hands on the frame's own block: `&block` for its `&block` parameter (not shadowed by a local), or
