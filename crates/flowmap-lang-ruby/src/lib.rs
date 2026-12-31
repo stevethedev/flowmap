@@ -543,6 +543,36 @@ part items of order
     }
 
     #[test]
+    fn super_runs_from_a_mixin_and_from_a_class_s_own_method_and_hands_on_keywords() {
+        let cases = [
+            // A bare `super` hands keyword parameters on by name.
+            (
+                "class Base\n  def save(doc, tag:)\n    @docs = [doc, tag]\n  end\nend\n\nclass Cart < Base\n  def save(doc, tag:)\n    super\n  end\nend\n\nclass App\n  def self.go(doc, tag)\n    Cart.new.save(doc, tag: tag)\n  end\nend\n",
+                "exchange app.rb#Cart#save -> app.rb#Base#save : {Cart.new(), doc, tag} -> ",
+            ),
+            // From an included module up to the superclass.
+            (
+                "module Loud\n  def say(x)\n    super(x)\n  end\nend\n\nclass Base\n  def say(x)\n    @said = x\n  end\nend\n\nclass Cart < Base\n  include Loud\nend\n\nclass App\n  def self.go(x)\n    Cart.new.say(x)\n  end\nend\n",
+                "exchange app.rb#Loud#say -> app.rb#Base#say : {Cart.new(), x} -> ",
+            ),
+            // From a prepended module down to the class.
+            (
+                "module Log\n  def save(x)\n    @log = x\n    super\n  end\nend\n\nclass Cart\n  prepend Log\n\n  def save(x)\n    @saved = x\n  end\nend\n\nclass App\n  def self.go(x)\n    Cart.new.save(x)\n  end\nend\n",
+                "exchange app.rb#Log#save -> app.rb#Cart#save : {Cart.new(), x} -> ",
+            ),
+            // A class's own method up to its superclass's own, on the subclass.
+            (
+                "class Base\n  def self.build(x)\n    @made = x\n  end\nend\n\nclass Cart < Base\n  def self.build(x)\n    super\n  end\nend\n\nclass App\n  def self.go(x)\n    Cart.build(x)\n  end\nend\n",
+                "exchange app.rb#Base.build -> store:app.rb#Cart.@made : {x} -> ∅",
+            ),
+        ];
+        for (src, line) in cases {
+            let t = trace(&[("app.rb", src)], "app.rb#App.go");
+            assert!(t.contains(line), "{line}\n{t}");
+        }
+    }
+
+    #[test]
     fn super_hands_on_the_method_s_block() {
         for call in ["super", "super()", "super(&block)"] {
             let params = if call.contains('&') { "(&block)" } else { "" };

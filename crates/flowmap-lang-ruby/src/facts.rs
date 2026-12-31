@@ -5,7 +5,8 @@
 //! (`Admin::User`), or the written expression when the path is not constant. `def self.x` and methods in
 //! `class << self` belong to the owner itself; `def obj.x` and `class << obj` to what is written there.
 //! Methods made at run time (`define_method`, `method_missing`, `Class.new do … end`) are not facts: nothing
-//! here runs, so they are what the walk will report as gaps.
+//! here runs, so they are what the walk will report as gaps. A class's superclass and the modules a body mixes in
+//! (`include`, `prepend`, `extend`) are facts too (`LinkFact`), for looking methods up through ancestors.
 
 use std::collections::BTreeSet;
 
