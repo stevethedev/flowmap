@@ -2281,7 +2281,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         );
         let base = (
             "app/controllers/application_controller.rb",
-            "class ApplicationController < ActionController::Base\n  include Auth\n  after_action :track\n\n  def track\n    puts(@user, params[:id])\n  end\nend\n",
+            "class ApplicationController < ActionController::Base\n  include Auth\n  after_action :track\n  before_action :require_login\n  before_action do\n    @seen = true\n  end\n\n  def track\n    puts(@user, params[:id])\n  end\n\n  def require_login\n    path = \"/login\"\n    redirect_to(path)\n    path\n  end\nend\n",
         );
         let posts = "class PostsController < ApplicationController\n  before_action :find_post, only: [:show]\n  skip_before_action :authenticate, only: :index\n  before_action do\n    @page = params[:page]\n  end\n\n  def create\n    Post.create(author: @user, page: @page)\n  end\n\n  def index\n    head 200\n  end\n\n  def show\n    render(json: @post)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\nend\n";
         let src = [
@@ -2307,6 +2307,12 @@ annotate store:app.rb#App.@a : updates {a} from {x}
                 &format!("exchange {c}#create -> store:{c}#@user : ∅ -> {{user}}"),
                 &format!("exchange {c}#create -> store:{c}#@page : {{page?}} -> ∅"),
                 &format!("exchange {c}#create -> app/controllers/application_controller.rb#ApplicationController#track : ∅ -> ∅"),
+                // What a filter returns is dropped, but what it redirects to is the Client's.
+                &format!(
+                    "exchange {c}#create -> app/controllers/application_controller.rb#ApplicationController#require_login : ∅ -> {{path}}"
+                ),
+                // A block filter written in another file is not run, and says so.
+                &format!("gap {c}#create : unresolved-call ApplicationController before_action block not run"),
             ],
         );
         assert!(!create.contains("#find_post"), "find_post runs only for show:\n{create}");
@@ -2320,10 +2326,11 @@ annotate store:app.rb#App.@a : updates {a} from {x}
     // deciding which.
     #[test]
     fn a_model_s_callbacks_run_when_it_is_saved() {
-        let story = "class Story < ApplicationRecord\n  before_validation :normalize\n  after_commit :enqueue_sync, on: :create\n  after_destroy :cleanup\n\n  def normalize\n    puts(self)\n  end\n\n  def enqueue_sync\n    SyncJob.perform_later(self)\n  end\n\n  def cleanup\n    puts(id)\n  end\n\n  def publish\n    update(published: true)\n  end\nend\n";
+        let story = "class Story < ApplicationRecord\n  before_validation :normalize\n  after_commit :enqueue_sync, on: :create\n  after_destroy :cleanup\n  after_create -> { Audit.create(story: self) }\n  after_save :touch_up\n\n  def normalize\n    puts(self)\n  end\n\n  def enqueue_sync\n    SyncJob.perform_later(self)\n  end\n\n  def cleanup\n    puts(id)\n  end\n\n  def touch_up; end\n\n  def publish\n    update(published: true)\n  end\nend\n";
         let job = ("app/jobs/sync_job.rb", "class SyncJob < ActiveJob::Base\n  def perform(story); end\nend\n");
         let svc = "class Submit\n  def self.run(title)\n    story = Story.new(title: title)\n    story.save\n    Story.create(title: title)\n  end\nend\n";
-        let src = [RECORDS[0], ("app/models/story.rb", story), job, ("app/services/submit.rb", svc)];
+        let twice = ("lib/story_ext.rb", "class Story\n  def touch_up; end\nend\n");
+        let src = [RECORDS[0], ("app/models/story.rb", story), job, ("app/services/submit.rb", svc), twice];
         let m = cataloged(&src, "app/services/submit.rb#Submit.run", "Host", "");
         let t = m.trace_at(Level::Function).to_string();
         let s = "app/models/story.rb#Story";
@@ -2335,6 +2342,13 @@ annotate store:app.rb#App.@a : updates {a} from {x}
             ],
         );
         assert!(!t.contains("#cleanup"), "no destroy, no after_destroy:\n{t}");
+        has(
+            &t,
+            &[
+                "gap app/services/submit.rb#Submit.run : unresolved-call Story after_create lambda not run",
+                "gap app/services/submit.rb#Submit.run : unresolved-call touch_up defined in 2 files",
+            ],
+        );
         let queues: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
         // Once for the save, once for the create.
         assert_eq!(queues, [Some("sync-job".to_owned()), Some("sync-job".to_owned())]);

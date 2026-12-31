@@ -155,13 +155,15 @@ npm run changeset                                # a changelog note for a change
   `ActionController::Base` or `API`: lib.rs `in_controller`) gets back only what it delivered and changed, not what it
   returns, as Rails ignores that. Callbacks (facts.rs `CallbackFact`, `HOOKS`; resolve.rs `filters`, `model_hooks`):
   an action runs its class's filters around it, in its frame (walk.rs `body_around`, `filter`): `before_action`,
-  `around_action` (as a before), `after_action`, from the class and its ancestors (a concern's `included do`), `only:`,
-  `except:`, `skip_` and `prepend_` deciding which, a block filter only when the action's own file declares it. A
-  model's `save`, `create`, `update`, `destroy` and `valid?` (on `self`, an object of the class, or `Model.create`) run
-  its callbacks in Rails' order, `on:` deciding which (walk.rs `model_callbacks`). Each callback is an exchange at its
-  name in the declaration (`hook`), getting back nothing it returns. Not yet for callbacks: `if:`/`unless:` (always
-  run), a filter that halts the action, block or class callbacks on models, a block filter declared in another file,
-  `validate :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class,
+  `around_action` (as a before), `after_action`, chained as Rails does (the superclass's, then each class body's in the
+  order written, a concern's `included do` where it is included: resolve.rs `chain_callbacks`, `LinkFact::at`),
+  `only:`, `except:`, `skip_` and `prepend_` deciding which, a block filter only when the action's own file declares
+  it. A model's `save`, `create`, `update`, `destroy` and `valid?` (on `self`, an object of the class, or
+  `Model.create`) run its callbacks in Rails' order, `on:` deciding which (walk.rs `model_callbacks`). Each callback is
+  an exchange where its name is written (`facts::Named`, `hook`), getting back nothing it returns but what it
+  delivered. A callback the walk does not run (a model's block, a lambda, a block filter declared in another file:
+  `facts::Body`) is an `unresolved-call` gap (`not_run`). Not yet for callbacks: `if:`/`unless:` (always run), a filter
+  that halts the action, callback objects, `validate :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class,
   `Database.<model>` per model, `params` given by the actor rather than asked of it, relations as objects
   (`Order.where(…).each`), Rails' logger, mailers, an action's implicit render (its view and the instance
   variables it shows), a controller's private helper as an entry (facts do not record visibility, so it is taken for

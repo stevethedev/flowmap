@@ -51,6 +51,9 @@ pub(crate) struct LinkFact {
     /// The scope it is written in: the one around the `class` for a superclass, the owner for a mixin; `None` at
     /// the top.
     pub(crate) nesting: Option<String>,
+    /// Where the `class` or the mixin's call starts, a byte offset: a concern's callbacks join the class's chain
+    /// where it is included.
+    pub(crate) at: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +80,7 @@ pub(crate) struct AttrFact {
 /// A Rails callback a class or module body declares, a concern's `included do` block too: a controller's filter
 /// (`before_action :find_story, only: [:show]`, `skip_after_action`, `prepend_before_action`, or one given a block) or
 /// a model's (`after_commit :sync, on: :create`). Rails runs its methods on the object, or its block, around an action
-/// or a save. A lambda given as the callback (`before_action -> { … }`) is no fact.
+/// or a save. One given a lambda (`after_create -> { … }`) is a fact the walk cannot run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CallbackFact {
     pub(crate) owner: String,
@@ -87,16 +90,33 @@ pub(crate) struct CallbackFact {
     pub(crate) skip: bool,
     /// `prepend_before_action`: it runs before the chain's others.
     pub(crate) prepend: bool,
-    pub(crate) methods: Vec<String>,
-    /// Whether it is given a block, which runs instead of a method.
-    pub(crate) block: bool,
+    pub(crate) methods: Vec<Named>,
+    /// What runs instead of a method, if anything: a block, or a lambda.
+    pub(crate) body: Option<Body>,
     /// `only:`, `except:` and `on:`, each a name or an array of them; empty when not given.
     pub(crate) only: Vec<String>,
     pub(crate) except: Vec<String>,
     pub(crate) on: Vec<String>,
-    /// Where the call is, counted from 1, and its name as written (`prepend_before_action`), to find it again.
+    /// Where the call starts, a byte offset: its place among the class body's callbacks and mixins, and how its
+    /// block is found again.
+    pub(crate) at: u32,
+}
+
+/// What a callback runs in place of methods: a block (`before_action do … end`) or a lambda (`after_create -> { … }`),
+/// which the walk does not run (procs held as values are not followed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Body {
+    Block,
+    Lambda,
+}
+
+/// A method a callback names, with where its name is written (a byte offset, and the line from 1): the exchange that
+/// runs it is placed there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub(crate) name: String,
+    pub(crate) at: u32,
     pub(crate) line: u32,
-    pub(crate) call: String,
 }
 
 /// The callbacks Rails runs: a controller's filters, then a model's, each with the events it runs on (a filter on
@@ -382,12 +402,11 @@ impl Reader {
             skip,
             prepend,
             methods: Vec::new(),
-            block: call.block().is_some_and(|b| b.as_block_node().is_some()),
+            body: call.block().is_some_and(|b| b.as_block_node().is_some()).then_some(Body::Block),
             only: Vec::new(),
             except: Vec::new(),
             on: Vec::new(),
-            line: line_of(call.location().start_line()),
-            call: written.clone(),
+            at: call.location().start(),
         };
         for arg in call.arguments().iter().flat_map(|a| a.arguments().iter()) {
             if let Some(hash) = arg.as_keyword_hash_node() {
@@ -401,11 +420,14 @@ impl Reader {
                         _ => {}
                     }
                 }
+            } else if arg.as_lambda_node().is_some() {
+                fact.body = Some(Body::Lambda);
             } else if let Some(n) = name(&arg) {
-                fact.methods.push(n);
+                let at = arg.location();
+                fact.methods.push(Named { name: n, at: at.start(), line: line_of(at.start_line()) });
             }
         }
-        if !fact.methods.is_empty() || fact.block {
+        if !fact.methods.is_empty() || fact.body.is_some() {
             self.callbacks.push(fact);
         }
     }
@@ -435,7 +457,7 @@ impl Reader {
             } else {
                 continue;
             };
-            self.links.push(LinkFact { owner: owner.clone(), kind, written, nesting: Some(owner.clone()) });
+            self.links.push(LinkFact { owner: owner.clone(), kind, written, nesting: Some(owner.clone()), at: call.location().start() });
         }
     }
 
@@ -580,7 +602,8 @@ impl<'pr> Visit<'pr> for Reader {
             if superclass.as_constant_read_node().is_some() || superclass.as_constant_path_node().is_some() {
                 // The superclass is looked up where the `class` is written, not inside it.
                 let nesting = self.owners.last().filter(|s| !s.singleton).map(|s| s.name.clone());
-                self.links.push(LinkFact { owner: name.clone(), kind: Link::Superclass, written: written(&superclass), nesting });
+                let at = node.location().start();
+                self.links.push(LinkFact { owner: name.clone(), kind: Link::Superclass, written: written(&superclass), nesting, at });
             }
             self.visit(&superclass);
         }
@@ -1002,8 +1025,8 @@ mod tests {
         assert!(!e.message.is_empty());
     }
 
-    // Rails callbacks in class bodies and a concern's `included` block: their methods or block and options. One in a
-    // method, on a receiver or given a lambda is no fact.
+    // Rails callbacks in class bodies and a concern's `included` block: their methods, block or lambda and options,
+    // each method with where it is named. One in a method or on a receiver is no fact.
     #[test]
     fn callbacks_in_class_bodies_and_included_blocks_are_facts() {
         let src = "module Auth\n  included do\n    before_action :login\n  end\nend\nclass PostsController < Base\n  prepend_before_action :find, only: [:show, :edit]\n  skip_after_action :cache, except: :index\n  before_action do\n    @page = 1\n  end\n  before_action -> { x }\n  def show\n    before_action :nope\n  end\nend\nclass Story < Base\n  after_commit :sync, :notify, on: [:create, :update]\n  self.after_save :not_this\nend\n";
@@ -1012,20 +1035,23 @@ mod tests {
             .callbacks
             .iter()
             .map(|c| {
+                let methods: Vec<String> = c.methods.iter().map(|m| format!("{}@{}", m.name, m.line)).collect();
+                let line = src.get(..usize::try_from(c.at).unwrap()).map_or(0, |b| b.lines().count() + usize::from(b.ends_with('\n')));
                 format!(
-                    "{}:{} {} skip={} prepend={} block={} {:?} only={:?} except={:?} on={:?} {}",
-                    c.owner, c.line, c.hook, c.skip, c.prepend, c.block, c.methods, c.only, c.except, c.on, c.call
+                    "{}:{line} {} skip={} prepend={} body={:?} {methods:?} only={:?} except={:?} on={:?}",
+                    c.owner, c.hook, c.skip, c.prepend, c.body, c.only, c.except, c.on
                 )
             })
             .collect();
         assert_eq!(
             got,
             [
-                "Auth:3 before_action skip=false prepend=false block=false [\"login\"] only=[] except=[] on=[] before_action",
-                "PostsController:7 before_action skip=false prepend=true block=false [\"find\"] only=[\"show\", \"edit\"] except=[] on=[] prepend_before_action",
-                "PostsController:8 after_action skip=true prepend=false block=false [\"cache\"] only=[] except=[\"index\"] on=[] skip_after_action",
-                "PostsController:9 before_action skip=false prepend=false block=true [] only=[] except=[] on=[] before_action",
-                "Story:18 after_commit skip=false prepend=false block=false [\"sync\", \"notify\"] only=[] except=[] on=[\"create\", \"update\"] after_commit",
+                "Auth:3 before_action skip=false prepend=false body=None [\"login@3\"] only=[] except=[] on=[]",
+                "PostsController:7 before_action skip=false prepend=true body=None [\"find@7\"] only=[\"show\", \"edit\"] except=[] on=[]",
+                "PostsController:8 after_action skip=true prepend=false body=None [\"cache@8\"] only=[] except=[\"index\"] on=[]",
+                "PostsController:9 before_action skip=false prepend=false body=Some(Block) [] only=[] except=[] on=[]",
+                "PostsController:12 before_action skip=false prepend=false body=Some(Lambda) [] only=[] except=[] on=[]",
+                "Story:18 after_commit skip=false prepend=false body=None [\"sync@18\", \"notify@18\"] only=[] except=[] on=[\"create\", \"update\"]",
             ]
         );
     }
