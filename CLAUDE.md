@@ -156,12 +156,14 @@ npm run changeset                                # a changelog note for a change
   which the code adds the method to, is a `dynamic-dispatch` gap. Every array literal, `[]` too, is a datum (written to
   a store, an empty `[]` or `{}` writes no data until something, here or in a callee, changes it: `made_empty`); a
   literal changed in place is no longer a constant; `dup` and `clone` make a shallow copy, so changing it changes no
-  original but its parts are the original's. What is written into a store stays the store's (walk.rs `stored`): changed
-  in place later, through a local, a parameter, a callee or another field holding the same object (`l = []; @items = l;
-  l << x`, `@shown = @items; @items << x`), it writes that store too, and each store written from that one
-  (`stored_change`); in the `initialize` whose write set the new object up that is initialization, and a field given a
-  new object no longer changes with the old. Not yet: globals, superclasses and mixins, blocks given to the code's
-  methods.
+  original but its parts are the original's. Data that hold one object are linked both ways (walk.rs `same`: a field and
+  what it is assigned, `l = []; @items = l`, `@shown = @items`), and an element a mutator puts in a collection to what
+  holds it, one way (`inside`: `@items << tag`); a change in place through any of them (a local, a parameter, a callee,
+  another field) writes every store it reaches (`shared_change`), as initialization in the `initialize` whose write
+  linked it. A field given a new object (`=`, `&&=`, `+=`, also through an attr writer: `Gives`) leaves the old one's
+  links, which the others keep; `||=` may keep its object, so it keeps them. Not yet: links are not per branch (a field
+  given a new object in one branch of an `if` loses its links after it), globals, superclasses and mixins, blocks given
+  to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
