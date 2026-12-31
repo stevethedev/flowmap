@@ -26,3 +26,97 @@ function = "useViewport"
 [[ignore]]
 module = "@xyflow/react"
 function = "useViewportStore"
+
+# The desktop app keeps its saved views in SQLite (`views.sqlite`, store.rs): opening it and its schema are
+# exchanges with the Database, as the built-in `Connection.execute` is.
+[[exchange]]
+module = "rusqlite"
+function = "Connection.open"
+actor = "Database"
+
+[[exchange]]
+module = "rusqlite"
+function = "Connection.execute_batch"
+actor = "Database"
+
+# Tauri's builder, its plugins and its macros wire the app together when it starts: no data the use case exchanges.
+[[ignore]]
+module = "tauri"
+function = "Builder.default"
+
+[[ignore]]
+module = "tauri"
+function = "Builder.plugin"
+
+[[ignore]]
+module = "tauri"
+function = "generate_context!"
+
+[[ignore]]
+module = "tauri"
+function = "generate_handler!"
+
+[[ignore]]
+module = "tauri_plugin_dialog"
+function = "init"
+
+[[ignore]]
+module = "tauri_plugin_updater"
+function = "Builder.new"
+
+[[ignore]]
+module = "tauri_plugin_updater"
+function = "Builder.build"
+
+# serde_json and toml turn data from one form into another: no actor. An ignored call still makes its result from
+# its arguments.
+[[ignore]]
+module = "serde_json"
+function = "to_string_pretty"
+
+[[ignore]]
+module = "serde_json"
+function = "from_str"
+
+[[ignore]]
+module = "toml"
+function = "from_str"
+
+# Comparing commits reads the repository's objects with gix (history.rs), from the `.git` folder: the file system
+# answers. Nothing in the repository runs.
+[[exchange]]
+module = "gix"
+function = "ThreadSafeRepository.discover_opts"
+actor = "FileSystem"
+
+[[exchange]]
+module = "gix"
+function = "Repository.head_commit"
+actor = "FileSystem"
+
+[[exchange]]
+module = "gix"
+function = "Repository.rev_parse_single"
+actor = "FileSystem"
+
+[[exchange]]
+module = "gix"
+function = "Repository.find_object"
+actor = "FileSystem"
+
+# gix's options, its thread-local handle and its tree recorder are made in memory.
+[[ignore]]
+module = "gix"
+function = "ThreadSafeRepository.to_thread_local"
+
+[[ignore]]
+module = "gix"
+function = "discover.upwards.Options.default"
+
+[[ignore]]
+module = "gix"
+function = "open.Options.isolated"
+
+[[ignore]]
+module = "gix"
+function = "traverse.tree.Recorder.default"

@@ -38,6 +38,13 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
                       then the path dotted, `fs.File.write_all`, `println!`); second in `Languages::default`.
                       Its fixtures are crates (`fixtures/rust/`, `Cargo.toml` beside `entry.json`); tests/compile.rs
                       compiles each with rustc against `fixtures/_stubs/rust/`
+crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by owner,
+                      their named parameters), resolve.rs (methods by owner and kind, constants looked up lexically),
+                      walk.rs (Rules 1–4 from the entry's body: calls to the code's methods, `Class.new` and
+                      `initialize`, hash parts by key, outside calls and their blocks, instance and class variables
+                      as stores); suggest finds none yet; not yet in `Languages::default`, so its fixtures are tests
+                      in lib.rs (the TS traces of exchanges/basic, identity/rename, annotations/projections,
+                      stores/class-fields)
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
@@ -101,6 +108,26 @@ npm run changeset                                # a changelog note for a change
   from `Cargo.toml` read as data (members, package names with `-` as `_`), modules from `mod` items. Calls through trait
   objects, `impl Trait` or type parameters are `dynamic-dispatch` gaps. Walks are not summarized (Rule 5.1): deep calls
   end in a `depth-limit` gap. Its catalog keys a macro by its name with `!` (`println!`).
+- Ruby frontend (design: Languages): Tier 1 only, ruby-prism (Ruby's own parser, C built by its build script), chosen
+  over lib-ruby-parser (stops at Ruby 3.1) and tree-sitter-ruby (a concrete tree, behind the language). `cargo deny`
+  bans `ruby-prism` outside `flowmap-lang-ruby`. No `ruby`, Bundler or Rake: Gemfiles are not read yet. A file with
+  any syntax error has no facts (prism recovers, but half a file would look whole). Entries name methods the Ruby way:
+  `file#Admin::User#save` (instance), `file#Admin::User.find` (the owner's own: `def self.x`, `class << self`).
+  Methods made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts.
+  The walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new`
+  makes an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class
+  is that class's. A name some class defines, called on a value of no known class, is a `dynamic-dispatch` gap; a
+  method defined in several files is `unresolved-call`, and so is `yield`. `h.fetch(:k)` bound to a name is part `k`,
+  `h[:k]` and `h.dig(:k)` an optional one; a `nil` default makes a parameter optional. Blocks share their method's
+  frame. Instance and class variables are stores (Rule 3), one per class field, in the file that first opens the class:
+  `store:<file>#Cart#@items` (an instance's), `Cart.@x` (the class's own, in `def self.x`), `Cart.@@x`; data are named
+  without the `@`, `@h.fetch(:k)` reads part `k`, `initialize` writing its own `@x` is initialization (Rule 3.8; a
+  class variable is not), and `new` gets nothing back from `initialize`. A field read is an object of the one class its
+  writes give: every `@repo = Repo.new` or `||=` in the code (facts.rs `FieldNew`, whether the walk ran it or not) and
+  what the walk saw written, so `@repo.save` runs `Repo#save` from any method, entry or not; two classes, or one the code doesn't define
+  (`Redis.new`), are none. Not yet: `attr_reader`/`attr_accessor`
+  methods, mutating calls on a field (`@items << x`, Rule 5), globals, superclasses and mixins, blocks given to the
+  code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
@@ -251,7 +278,10 @@ npm run changeset                                # a changelog note for a change
    `open_code` finds the place again, checks it with `editor::inside` (inside the source folder, no `..`, no link,
    a file) and hands one URL or path to `open` / `xdg-open` / `rundll32` as a single argument. Editors by URL
    scheme (`editor::EDITORS`: vscode, cursor, idea, webstorm, zed, default), chosen in the inspector and kept in
-   the store's `settings` table. Webview `CodePlaces` in the inspector for a box or a line.
+   the store's `settings` table. Webview `CodePlaces` in the inspector for a box or a line. Paths lose Windows'
+   verbatim prefix (`editor::plain`). On Windows nothing registers `idea://` or `webstorm://`, so those run the IDE's
+   launcher (`idea64.exe --line N <file>`, `editor::find_ide`: the installer's and Toolbox's folders, newest `.exe`,
+   no links, never a `.cmd`).
    Hedge `hedge build` (`fixtures/acceptance/hedge-build/`): **done**, Tier 1 from the repository root. Run with
    `FLOWMAP_HEDGE=/tmp/hedge` (clone hedge-lang/hedge, check out `8ebde9f`; nothing to install); it also fails over
    `FLOWMAP_HEDGE_SECONDS` (default 60, CI 180). The walk entered a function once per call path, which is
@@ -480,7 +510,7 @@ npm run changeset                                # a changelog note for a change
      It makes one draft release and builds on four runners, macOS arm64 and Intel apart
      because each packs its own native tsc. `check-release` must pass before the draft is published by hand.
      CI gates its costly jobs by the files changed (`scripts/ci-changes.mjs`, a `changes` job): `rust` when crates
-     other than the webview, `bindings.ts`, fixtures, Cargo files, the toolchain or `sidecar/` change; `acceptance`
+     other than the webview, `bindings.ts`, fixtures, `.flowmap/`, Cargo files, the toolchain or `sidecar/` change; `acceptance`
      for `flowmap-core` and acceptance fixtures; `bundle` (main only) for `flowmap-app` and `stage-tsc.mjs`. A
      change to `ci.yml` runs all; the `ui` job builds the webview on every run.
    - In-app updates (`src/updates.rs`, `tauri-plugin-updater`): the updater runs in Rust behind Flowmap's own

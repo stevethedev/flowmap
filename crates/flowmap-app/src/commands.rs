@@ -1054,7 +1054,7 @@ fn saved_places(state: &App, target: &CodeTarget, open: Vec<String>) -> Res<Vec<
 pub(crate) fn open_code(state: State<'_, App>, target: CodeTarget, open: Vec<String>, nth: usize) -> Res<()> {
     let (path, line) = code_at(&state, &target, open, nth)?;
     let chosen = state.with_store(|s| s.setting("editor")).flatten().filter(|e| editor::known(e)).unwrap_or_else(|| "vscode".into());
-    editor::open(&editor::target(&chosen, &path, line)?)
+    editor::open(editor::target(&chosen, &path, line)?)
 }
 
 /// The file and line of the `nth` place of `target`, checked to be inside the source folder: the

@@ -1,0 +1,1045 @@
+//! The walk through a use case (Rules 1, 2 and 4). From the entry method, each call that reaches a method of
+//! the code is an exchange and is entered with its parameters bound to what the caller gave. Each value keeps
+//! the datum it came from, named by its first binding, and each box's own names for it are recorded. A hash
+//! read bound to a name (`items = order.fetch(:items)`) and a block's parameter make parts; an inline read is
+//! its parent. A call that leaves the code makes its result from what it is given (Rule 1.6) and runs the block
+//! it is given with an element of its receiver (Rule 1.17). Instance and class variables are the class's
+//! fields, one store each (Rule 3): reading one gets its datum, writing one updates it, and what `initialize`
+//! writes sets the object up (Rule 3.8). Nothing runs: the syntax tree is read.
+
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use flowmap_model::model::{D, Datum, Exchange, Parts};
+use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
+
+use crate::facts::{self, MethodFact, ParamKind, constant, line_of, text};
+use crate::resolve::{Callee, Found, Index, Made};
+
+/// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
+const MAX_DEPTH: usize = 24;
+
+/// At most this many method bodies are walked for one use case: without summaries a method is walked once for
+/// each call path that reaches it.
+const MAX_WALKS: usize = 20_000;
+
+/// Methods of Ruby's core classes that hand back the value they are called on, the same datum (Rule 2.1).
+const SAME: [&str; 8] = ["clone", "dup", "each", "each_pair", "each_with_index", "freeze", "itself", "tap"];
+
+/// What an expression evaluates to: its data, the class of the object when the walk knows it, and, for a hash
+/// literal, what each key holds.
+#[derive(Clone, Debug, Default)]
+struct Value {
+    data: BTreeSet<D>,
+    class: Option<String>,
+    fields: BTreeMap<String, Self>,
+}
+
+impl Value {
+    fn of(d: D) -> Self {
+        Self { data: BTreeSet::from([d]), ..Self::default() }
+    }
+
+    /// Either this or `other`: the data of both, the class both agree on.
+    fn or(mut self, other: Self) -> Self {
+        self.data.extend(other.data);
+        if self.class != other.class {
+            self.class = self.class.or(other.class);
+        }
+        for (k, v) in other.fields {
+            let merged = match self.fields.remove(&k) {
+                Some(mine) => mine.or(v),
+                None => v,
+            };
+            self.fields.insert(k, merged);
+        }
+        self
+    }
+}
+
+/// What a call hands over: values in order, the keywords (`save(doc, tag: "x")`) and whether a block comes with it.
+#[derive(Debug, Default)]
+struct Args {
+    positional: Vec<Value>,
+    keywords: Option<Value>,
+}
+
+impl Args {
+    fn data(&self) -> impl Iterator<Item = D> + '_ {
+        self.positional.iter().chain(&self.keywords).flat_map(|v| v.data.iter().copied())
+    }
+}
+
+/// The files of a use case, each parsed the first time the walk enters it.
+pub(crate) struct Sources<'t> {
+    files: BTreeMap<&'t str, (&'t str, OnceCell<ParseResult<'t>>)>,
+}
+
+impl<'t> Sources<'t> {
+    pub(crate) fn new(files: impl Iterator<Item = (&'t str, &'t str)>) -> Self {
+        Self { files: files.map(|(rel, text)| (rel, (text, OnceCell::new()))).collect() }
+    }
+
+    fn parsed(&self, file: &str) -> Option<&ParseResult<'t>> {
+        let (text, cell) = self.files.get(file)?;
+        Some(cell.get_or_init(|| ruby_prism::parse(text.as_bytes())))
+    }
+}
+
+/// One method running: its box, the class it is defined in, whether `self` is that class itself, what `self`
+/// holds, its locals and what its `return`s hand back.
+struct Frame<'a> {
+    id: String,
+    file: &'a str,
+    owner: Option<String>,
+    singleton: bool,
+    this: Value,
+    env: BTreeMap<String, Value>,
+    returned: Value,
+    /// An `initialize`: its writes to its own fields set the new object up (Rule 3.8).
+    init: bool,
+}
+
+/// One use case's walk: what it found so far.
+pub(crate) struct Walk<'a, 't> {
+    index: &'a Index<'a>,
+    sources: &'a Sources<'t>,
+    /// A number for each file, for telling calls apart (Rule 1.19).
+    file_ids: BTreeMap<&'a str, usize>,
+    /// Each part made, by its parent and key: one datum however often it is taken apart.
+    made_parts: BTreeMap<(D, String), D>,
+    /// The boxes running, outermost first.
+    stack: Vec<String>,
+    walks: usize,
+    /// Each store's datum: one for the use case, whatever object it is read through (Rule 3.2).
+    stores: BTreeMap<String, D>,
+    /// The class of the objects a store's walked writes give: the one class, `None` once two differ (Rule 1.16).
+    store_classes: BTreeMap<String, Option<String>>,
+    /// Store data `initialize` writes, and those written anywhere else (Rule 3.8).
+    inits: BTreeSet<(String, D)>,
+    later: BTreeSet<(String, D)>,
+    pub(crate) parts: Parts,
+}
+
+impl<'a, 't> Walk<'a, 't> {
+    pub(crate) fn new(index: &'a Index<'a>, sources: &'a Sources<'t>) -> Self {
+        Self {
+            index,
+            sources,
+            file_ids: BTreeMap::new(),
+            made_parts: BTreeMap::new(),
+            stack: Vec::new(),
+            walks: 0,
+            stores: BTreeMap::new(),
+            store_classes: BTreeMap::new(),
+            inits: BTreeSet::new(),
+            later: BTreeSet::new(),
+            parts: Parts::default(),
+        }
+    }
+
+    /// A new datum: an entry's parameter, which the actor gives.
+    pub(crate) fn given(&mut self, datum: Datum) -> D {
+        self.parts.data.push(datum);
+        self.parts.data.len() - 1
+    }
+
+    /// Runs the entry `callee` with `params` its parameters' data; the data it hands back.
+    pub(crate) fn enter(&mut self, callee: Callee<'a>, params: BTreeMap<String, D>) -> BTreeSet<D> {
+        let Some(def) = self.def(callee) else { return BTreeSet::new() };
+        let mut frame = Self::frame(callee);
+        frame.env = params.into_iter().map(|(name, d)| (name, Value::of(d))).collect();
+        let got = self.body(frame, &def).data;
+        self.parts.init_only = self.inits.difference(&self.later).cloned().collect();
+        got
+    }
+
+    fn frame(callee: Callee<'a>) -> Frame<'a> {
+        let MethodFact { owner, singleton, name, .. } = callee.fact;
+        // An instance method's `self` is an object of its class; the class's own methods run on the class.
+        let this = Value { class: owner.clone().filter(|_| !singleton), ..Value::default() };
+        Frame {
+            id: callee.id(),
+            file: callee.file,
+            owner: owner.clone(),
+            singleton: *singleton,
+            this,
+            env: BTreeMap::new(),
+            returned: Value::default(),
+            init: !singleton && owner.is_some() && name == "initialize",
+        }
+    }
+
+    /// The `def` a method's facts describe, found again in its file's tree.
+    fn def(&self, callee: Callee<'a>) -> Option<DefNode<'a>> {
+        let parsed = self.sources.parsed(callee.file)?;
+        let mut find = FindDef { name: &callee.fact.name, line: callee.fact.line, found: None };
+        find.visit(&parsed.node());
+        find.found
+    }
+
+    /// A method's body runs; what it hands back is its last expression's value and what its `return`s give.
+    fn body(&mut self, mut frame: Frame<'a>, def: &DefNode<'a>) -> Value {
+        self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(def.location().start_line())));
+        self.stack.push(frame.id.clone());
+        self.walks += 1;
+        let tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
+        self.stack.pop();
+        frame.returned.or(tail)
+    }
+
+    /// The call `callee`, made in `frame` on `this` with `args`: an exchange (Rule 1.1), and the callee walked
+    /// unless it is already running (Rule 1.12) or the walk is too deep.
+    fn call_method(&mut self, frame: &Frame<'a>, callee: Callee<'a>, this: Value, args: Args, at: &Location<'_>) -> Value {
+        let id = callee.id();
+        let given: BTreeSet<D> = this.data.iter().copied().chain(args.data()).collect();
+        let got = if self.stack.contains(&id) {
+            Value::default()
+        } else if self.stack.len() >= MAX_DEPTH || self.walks >= MAX_WALKS {
+            self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {id} not entered")));
+            Value::default()
+        } else {
+            self.run(callee, this, args)
+        };
+        // `new` hands back the object, whatever `initialize` ends with.
+        let got = if callee.fact.name == "initialize" && !callee.fact.singleton { Value::default() } else { got };
+        self.exchange(frame, &id, given, got.data.clone(), at);
+        got
+    }
+
+    fn run(&mut self, callee: Callee<'a>, this: Value, args: Args) -> Value {
+        let Some(def) = self.def(callee) else { return Value::default() };
+        let mut frame = Self::frame(callee);
+        if this.class.is_some() || !this.data.is_empty() {
+            frame.this = this;
+        }
+        for (name, value) in bind_params(&callee.fact.params, args) {
+            self.bind(&mut frame, &name, value, true);
+        }
+        self.body(frame, &def)
+    }
+
+    fn exchange(&mut self, frame: &Frame<'a>, answerer: &str, given: BTreeSet<D>, got: BTreeSet<D>, at: &Location<'_>) {
+        let site = (self.file_id(frame.file), at.start());
+        self.parts.exchanges.push(Exchange {
+            asker: frame.id.clone(),
+            answerer: answerer.to_owned(),
+            given,
+            got,
+            case: 0,
+            when: None,
+            written: None,
+            site: Some(site),
+            function: None,
+            target: None,
+            at: Some(site),
+            line: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
+        });
+    }
+
+    fn file_id(&mut self, file: &'a str) -> usize {
+        let next = self.file_ids.len();
+        *self.file_ids.entry(file).or_insert(next)
+    }
+
+    /// A datum the frame's box makes at `at` from `deps`.
+    fn made(&mut self, frame: &Frame<'a>, deps: BTreeSet<D>, at: &Location<'_>, hint: Option<String>) -> D {
+        self.parts.data.push(Datum {
+            created_in: Some(frame.id.clone()),
+            deps,
+            at: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
+            site: Some(format!("{}:{}", frame.file, at.start())),
+            hint,
+            ..Datum::default()
+        });
+        self.parts.data.len() - 1
+    }
+
+    /// A datum made from `data`, or nothing when there are none.
+    fn made_from(&mut self, frame: &Frame<'a>, data: BTreeSet<D>, at: &Location<'_>) -> Value {
+        if data.is_empty() { Value::default() } else { Value::of(self.made(frame, data, at, None)) }
+    }
+
+    /// The store a field written `name` (`@items`, `@@count`) is in the frame's box: an instance's fields are
+    /// `Class#@x`, the class's own `Class.@x` and its class variables `Class.@@x`, in the file that first opens
+    /// the class. Code outside any class has none.
+    fn field_store(&self, frame: &Frame<'a>, name: &str) -> Option<String> {
+        let owner = frame.owner.as_deref()?;
+        let file = self.index.home(owner)?;
+        let sep = if own_field(frame, name) { '.' } else { '#' };
+        Some(format!("store:{file}#{owner}{sep}{name}"))
+    }
+
+    /// The datum `store` holds, named by its field without the `@` (Rule 3.2).
+    fn store_datum(&mut self, frame: &Frame<'a>, store: &str, name: &str, at: &Location<'_>) -> D {
+        if let Some(&d) = self.stores.get(store) {
+            return d;
+        }
+        self.parts.data.push(Datum {
+            name: Some(name.trim_start_matches('@').to_owned()),
+            store: Some(store.to_owned()),
+            at: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
+            site: Some(format!("{}:{}", frame.file, at.start())),
+            ..Datum::default()
+        });
+        let d = self.parts.data.len() - 1;
+        self.stores.insert(store.to_owned(), d);
+        d
+    }
+
+    /// The field `name` read: an exchange getting its datum back, and `reads {x}` (Rule 3.3).
+    /// It is an object of the one class the field's writes give, so its methods run.
+    fn field_read(&mut self, frame: &Frame<'a>, name: &str, at: &Location<'_>) -> Option<Value> {
+        let store = self.field_store(frame, name)?;
+        let d = self.store_datum(frame, &store, name, at);
+        self.store_read(frame, &store, d, at);
+        let class = self.field_class(frame, &store, name);
+        Some(Value { class, ..Value::of(d) })
+    }
+
+    /// The one class a field's objects are of: what every `new` written to it makes, wherever it is written
+    /// (whether the walk has been there or not), and what the walk saw written. Two classes are none.
+    fn field_class(&self, frame: &Frame<'a>, store: &str, name: &str) -> Option<String> {
+        let walked = self.store_classes.get(store).cloned();
+        let made = frame.owner.as_deref().and_then(|owner| self.index.field_class(owner, own_field(frame, name), name));
+        match (walked, made) {
+            (Some(walked), None) => walked,
+            (None, Some(Made::One(made))) => Some(made.to_owned()),
+            (Some(Some(walked)), Some(Made::One(made))) if walked == made => Some(walked),
+            _ => None,
+        }
+    }
+
+    /// `@h[:key]` and `@h.fetch(:key)`: the part `key` of the store's datum, read from the store (Rule 3.3).
+    fn field_part(&mut self, frame: &Frame<'a>, receiver: &Node<'a>, key: &str, optional: bool) -> Option<Value> {
+        let name = field_read(receiver)?;
+        let at = receiver.location();
+        let store = self.field_store(frame, &name)?;
+        let whole = self.store_datum(frame, &store, &name, &at);
+        let part = self.part(whole, key, false, optional);
+        self.store_read(frame, &store, part, &at);
+        Some(Value::of(part))
+    }
+
+    fn store_read(&mut self, frame: &Frame<'a>, store: &str, d: D, at: &Location<'_>) {
+        self.store_exchange(frame, store, BTreeSet::new(), BTreeSet::from([d]), at);
+        self.parts.reads.entry(frame.id.clone()).or_default().insert(d);
+    }
+
+    /// The field `name` written with `value`: an exchange giving it, and the store `updates {x} from {value}`
+    /// (Rule 3.4). A value with no name takes the field's (Rule 2.3).
+    fn field_write(&mut self, frame: &Frame<'a>, name: &str, value: &Value, at: &Location<'_>) {
+        let Some(store) = self.field_store(frame, name) else { return };
+        let d = self.store_datum(frame, &store, name, at);
+        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
+        let field = self.parts.data.get(d).and_then(|x| x.name.clone());
+        for &w in &written {
+            if let Some(datum) = self.parts.data.get_mut(w)
+                && datum.name.is_none()
+                && datum.literal.is_none()
+                && datum.hint.is_none()
+            {
+                datum.name.clone_from(&field);
+            }
+        }
+        self.store_exchange(frame, &store, written.clone(), BTreeSet::new(), at);
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.written = Some(d);
+        }
+        // `initialize` writing its own class's field sets the object up (Rule 3.8).
+        let own = frame.init && !name.starts_with("@@");
+        if own { &mut self.inits } else { &mut self.later }.insert((store.clone(), d));
+        if let Some(class) = &value.class {
+            self.store_classes
+                .entry(store.clone())
+                .and_modify(|held| {
+                    if held.as_ref() != Some(class) {
+                        *held = None;
+                    }
+                })
+                .or_insert_with(|| Some(class.clone()));
+        }
+        self.parts.store_updates.entry((store, d)).or_default().extend(written);
+    }
+
+    /// An exchange with a store. Only a call to a method is one line however many callers reach it (Rule 1.19):
+    /// a read and a write of one field stay two.
+    fn store_exchange(&mut self, frame: &Frame<'a>, store: &str, given: BTreeSet<D>, got: BTreeSet<D>, at: &Location<'_>) {
+        self.exchange(frame, store, given, got, at);
+        if let Some(x) = self.parts.exchanges.last_mut() {
+            x.site = None;
+        }
+    }
+
+    /// A literal, named by its source text until something binds it (Rule 2.4).
+    fn literal(&mut self, frame: &Frame<'a>, node: &Node<'_>) -> Value {
+        let at = node.location();
+        let source = String::from_utf8_lossy(at.as_slice()).into_owned();
+        let d = self.made(frame, BTreeSet::new(), &at, None);
+        if let Some(datum) = self.parts.data.get_mut(d) {
+            datum.literal = Some(source.clone());
+            datum.constant = Some(source);
+        }
+        Value::of(d)
+    }
+
+    /// The part `key` of `parent` (Rule 4.4): an element when `element`, else what a key holds.
+    fn part(&mut self, parent: D, key: &str, element: bool, optional: bool) -> D {
+        if let Some(&d) = self.made_parts.get(&(parent, key.to_owned())) {
+            return d;
+        }
+        let (at, site) = self.parts.data.get(parent).map(|p| (p.at.clone(), p.site.clone())).unwrap_or_default();
+        self.parts.data.push(Datum {
+            part_of: Some((parent, element)),
+            part_key: Some(key.to_owned()),
+            optional,
+            at,
+            site: site.map(|s| format!("{s}.{key}")),
+            ..Datum::default()
+        });
+        let d = self.parts.data.len() - 1;
+        self.made_parts.insert((parent, key.to_owned()), d);
+        d
+    }
+
+    /// What `key` holds in `value`, bound to a name: what a hash literal put there, else a part of each datum.
+    fn project(&mut self, value: &Value, key: &str, optional: bool) -> Value {
+        if let Some(v) = value.fields.get(key) {
+            return v.clone();
+        }
+        Value { data: value.data.iter().map(|&d| self.part(d, key, false, optional)).collect(), ..Value::default() }
+    }
+
+    /// What iterating `value` gives: an element of each of its data.
+    fn element(&mut self, value: &Value) -> Value {
+        Value { data: value.data.iter().map(|&d| self.part(d, "[]", true, false)).collect(), ..Value::default() }
+    }
+
+    /// `name` holds `value` in the frame's box: each datum's first name there (Rule 2.8), and its name when it has
+    /// none (Rule 2.2) unless `names` is false. What a hash literal's keys hold is called `name.key` there.
+    fn bind(&mut self, frame: &mut Frame<'a>, name: &str, value: Value, names: bool) {
+        for (key, v) in &value.fields {
+            for &d in &v.data {
+                self.local(frame, d, &format!("{name}.{key}"), false);
+            }
+        }
+        for &d in &value.data {
+            self.local(frame, d, name, names);
+        }
+        frame.env.insert(name.to_owned(), value);
+    }
+
+    fn local(&mut self, frame: &Frame<'a>, d: D, local: &str, names: bool) {
+        let Some(datum) = self.parts.data.get_mut(d) else { return };
+        if names && datum.name.is_none() {
+            datum.name = Some(local.to_owned());
+        }
+        if !datum.locals.iter().any(|(b, _)| *b == frame.id) {
+            datum.locals.push((frame.id.clone(), local.to_owned()));
+        }
+    }
+
+    fn expr(&mut self, frame: &mut Frame<'a>, node: &Node<'a>) -> Value {
+        if let Some(v) = self.value_expr(frame, node) {
+            return v;
+        }
+        if let Some(v) = self.write_expr(frame, node) {
+            return v;
+        }
+        if let Some(v) = self.flow_expr(frame, node) {
+            return v;
+        }
+        // Defining a method, class or lambda runs nothing; anything else is read for the calls inside it.
+        if node.as_def_node().is_none() && node.as_class_node().is_none() && node.as_module_node().is_none() {
+            Sweep { walk: self, frame }.visit(node);
+        }
+        Value::default()
+    }
+
+    /// Literals, names, collections and calls.
+    fn value_expr(&mut self, frame: &mut Frame<'a>, node: &Node<'a>) -> Option<Value> {
+        let literal = node.as_string_node().is_some()
+            || node.as_symbol_node().is_some()
+            || node.as_integer_node().is_some()
+            || node.as_float_node().is_some()
+            || node.as_rational_node().is_some()
+            || node.as_imaginary_node().is_some()
+            || node.as_regular_expression_node().is_some()
+            || node.as_true_node().is_some()
+            || node.as_false_node().is_some();
+        if literal {
+            return Some(self.literal(frame, node));
+        }
+        if let Some(n) = node.as_local_variable_read_node() {
+            return Some(frame.env.get(&text(&n.name())).cloned().unwrap_or_default());
+        }
+        if node.as_it_local_variable_read_node().is_some() {
+            return Some(frame.env.get("it").cloned().unwrap_or_default());
+        }
+        if node.as_self_node().is_some() {
+            return Some(frame.this.clone());
+        }
+        if let Some(name) = field_read(node) {
+            return Some(self.field_read(frame, &name, &node.location()).unwrap_or_default());
+        }
+        if let Some(c) = node.as_call_node() {
+            return Some(self.call(frame, &c));
+        }
+        // A hash the box makes is one datum, made from what it holds; reading a key of it is that datum, unless
+        // it is handed straight to a call (Rule 2.5).
+        if let Some(h) = node.as_hash_node() {
+            let v = self.hash(frame, &h.elements(), false);
+            let d = self.made(frame, v.data.clone(), &node.location(), None);
+            return Some(Value { data: BTreeSet::from([d]), fields: v.fields, class: None });
+        }
+        if let Some(a) = node.as_array_node() {
+            let data = a.elements().iter().flat_map(|e| self.expr(frame, &unsplat(e)).data).collect();
+            return Some(self.made_from(frame, data, &node.location()));
+        }
+        if let Some(parts) = interpolated(node) {
+            let data: BTreeSet<D> = parts.iter().flat_map(|p| self.expr(frame, p).data).collect();
+            return Some(if data.is_empty() { self.literal(frame, node) } else { self.made_from(frame, data, &node.location()) });
+        }
+        if let Some(e) = node.as_embedded_statements_node() {
+            return Some(e.statements().map(|s| self.expr(frame, &s.as_node())).unwrap_or_default());
+        }
+        if let Some(r) = node.as_range_node() {
+            let data = r.left().into_iter().chain(r.right()).flat_map(|e| self.expr(frame, &e).data).collect();
+            return Some(self.made_from(frame, data, &node.location()));
+        }
+        (node.as_nil_node().is_some() || node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some())
+            .then(Value::default)
+    }
+
+    /// Assignments to locals, `self`'s instance variables and several names at once.
+    fn write_expr(&mut self, frame: &mut Frame<'a>, node: &Node<'a>) -> Option<Value> {
+        if let Some(w) = node.as_local_variable_write_node() {
+            let value = self.bound(frame, &w.value());
+            self.bind(frame, &text(&w.name()), value.clone(), true);
+            return Some(value);
+        }
+        if let Some(w) = node.as_local_variable_operator_write_node() {
+            let value = self.expr(frame, &w.value());
+            self.accumulate(frame, &text(&w.name()), value, &node.location());
+            return Some(Value::default());
+        }
+        let either = node
+            .as_local_variable_or_write_node()
+            .map(|w| (w.name(), w.value()))
+            .or_else(|| node.as_local_variable_and_write_node().map(|w| (w.name(), w.value())));
+        if let Some((name, value)) = either {
+            let name = text(&name);
+            let value = self.expr(frame, &value);
+            let all = frame.env.get(&name).cloned().unwrap_or_default().or(value);
+            self.bind(frame, &name, all.clone(), true);
+            return Some(all);
+        }
+        if let Some((name, value, reads)) = field_write(node) {
+            let at = node.location();
+            let old = if reads { self.field_read(frame, &name, &at) } else { None };
+            let value = self.bound(frame, &value);
+            self.field_write(frame, &name, &value, &at);
+            return Some(match old {
+                Some(o) => o.or(value),
+                None => value,
+            });
+        }
+        if let Some(m) = node.as_multi_write_node() {
+            self.multi_write(frame, &m);
+            return Some(Value::default());
+        }
+        None
+    }
+
+    /// `a, b = x, y` binds each name to its value; `a, b = pair` takes `pair` apart (Rule 4.4).
+    fn multi_write(&mut self, frame: &mut Frame<'a>, m: &ruby_prism::MultiWriteNode<'a>) {
+        let names: Vec<Option<String>> = m.lefts().iter().map(|t| t.as_local_variable_target_node().map(|n| text(&n.name()))).collect();
+        let value = m.value();
+        let values: Vec<Value> = if let Some(a) = value.as_array_node() {
+            a.elements().iter().map(|e| self.expr(frame, &e)).collect()
+        } else {
+            let whole = self.expr(frame, &value);
+            (0..names.len()).map(|i| self.project(&whole, &i.to_string(), false)).collect()
+        };
+        for (name, v) in names.into_iter().zip(values) {
+            if let Some(name) = name {
+                self.bind(frame, &name, v, true);
+            }
+        }
+    }
+
+    /// `name += value`: a local the box made is one creation however often it changes (Rule 4.3), made from
+    /// `value` too; one it was given now holds a new datum made from both.
+    fn accumulate(&mut self, frame: &mut Frame<'a>, name: &str, value: Value, at: &Location<'_>) {
+        let held = frame.env.get(name).cloned().unwrap_or_default();
+        let own = !held.data.is_empty()
+            && held
+                .data
+                .iter()
+                .all(|&d| self.parts.data.get(d).is_some_and(|x| x.part_of.is_none() && x.created_in.as_deref() == Some(&frame.id)));
+        if own {
+            for &d in &held.data {
+                if let Some(datum) = self.parts.data.get_mut(d) {
+                    datum.deps.extend(value.data.iter().copied().filter(|x| *x != d));
+                }
+            }
+        } else {
+            let made = self.made_from(frame, held.data.into_iter().chain(value.data).collect(), at);
+            self.bind(frame, name, made, true);
+        }
+    }
+
+    /// Branches, early exits and blocks of statements.
+    fn flow_expr(&mut self, frame: &mut Frame<'a>, node: &Node<'a>) -> Option<Value> {
+        if let Some(s) = node.as_statements_node() {
+            return Some(s.body().iter().fold(Value::default(), |_, n| self.expr(frame, &n)));
+        }
+        if let Some(p) = node.as_parentheses_node() {
+            return Some(p.body().map(|b| self.expr(frame, &b)).unwrap_or_default());
+        }
+        if let Some(i) = node.as_if_node() {
+            self.expr(frame, &i.predicate());
+            let then = self.statements(frame, i.statements());
+            let otherwise = i.subsequent().map(|e| self.expr(frame, &e)).unwrap_or_default();
+            return Some(then.or(otherwise));
+        }
+        if let Some(u) = node.as_unless_node() {
+            self.expr(frame, &u.predicate());
+            let then = self.statements(frame, u.statements());
+            let otherwise = u.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
+            return Some(then.or(otherwise));
+        }
+        if let Some(e) = node.as_else_node() {
+            return Some(self.statements(frame, e.statements()));
+        }
+        if let Some(c) = node.as_case_node() {
+            if let Some(p) = c.predicate() {
+                self.expr(frame, &p);
+            }
+            let mut all = Value::default();
+            for when in c.conditions().iter().filter_map(|w| w.as_when_node()) {
+                for cond in &when.conditions() {
+                    self.expr(frame, &cond);
+                }
+                all = all.or(self.statements(frame, when.statements()));
+            }
+            let otherwise = c.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
+            return Some(all.or(otherwise));
+        }
+        let either = node.as_and_node().map(|a| (a.left(), a.right())).or_else(|| node.as_or_node().map(|o| (o.left(), o.right())));
+        if let Some((left, right)) = either {
+            let l = self.expr(frame, &left);
+            return Some(l.or(self.expr(frame, &right)));
+        }
+        if let Some(b) = node.as_begin_node() {
+            let body = self.statements(frame, b.statements());
+            let mut rescued = Value::default();
+            let mut clause = b.rescue_clause();
+            while let Some(r) = clause {
+                rescued = rescued.or(self.statements(frame, r.statements()));
+                clause = r.subsequent();
+            }
+            let otherwise = b.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
+            if let Some(e) = b.ensure_clause() {
+                self.statements(frame, e.statements());
+            }
+            return Some(body.or(rescued).or(otherwise));
+        }
+        if let Some(r) = node.as_rescue_modifier_node() {
+            let v = self.expr(frame, &r.expression());
+            return Some(v.or(self.expr(frame, &r.rescue_expression())));
+        }
+        if let Some(r) = node.as_return_node() {
+            let v = self.arguments(frame, r.arguments());
+            frame.returned = std::mem::take(&mut frame.returned).or(v.positional.into_iter().fold(Value::default(), Value::or));
+            return Some(Value::default());
+        }
+        if let Some(y) = node.as_yield_node() {
+            self.arguments(frame, y.arguments());
+            self.parts.gaps.insert((frame.id.clone(), "unresolved-call yield to the block it is given".to_owned()));
+            return Some(Value::default());
+        }
+        None
+    }
+
+    fn statements(&mut self, frame: &mut Frame<'a>, s: Option<ruby_prism::StatementsNode<'a>>) -> Value {
+        s.map(|s| self.expr(frame, &s.as_node())).unwrap_or_default()
+    }
+
+    /// A value about to be bound to a name: a hash read is then a projection, a part of what it reads (Rule 4.4).
+    fn bound(&mut self, frame: &mut Frame<'a>, node: &Node<'a>) -> Value {
+        if let Some(c) = node.as_call_node()
+            && let Some((key, optional)) = hash_read(&c)
+            && let Some(receiver) = c.receiver()
+        {
+            if let Some(part) = self.field_part(frame, &receiver, &key, optional) {
+                self.arguments(frame, c.arguments());
+                return part;
+            }
+            let whole = self.expr(frame, &receiver);
+            self.arguments(frame, c.arguments());
+            return self.project(&whole, &key, optional);
+        }
+        self.expr(frame, node)
+    }
+
+    /// A hash literal's keys and what they hold; `by_key` names each new value by its key (Rule 2.5).
+    fn hash(&mut self, frame: &mut Frame<'a>, elements: &ruby_prism::NodeList<'a>, by_key: bool) -> Value {
+        let mut out = Value::default();
+        for e in elements {
+            if let Some(assoc) = e.as_assoc_node() {
+                let v = self.expr(frame, &assoc.value());
+                if let Some(key) = key_text(&assoc.key()) {
+                    if by_key {
+                        for &d in &v.data {
+                            self.local(frame, d, &key, true);
+                        }
+                    }
+                    out.data.extend(v.data.iter().copied());
+                    out.fields.insert(key, v);
+                } else {
+                    out.data.extend(v.data);
+                }
+            } else if let Some(splat) = e.as_assoc_splat_node() {
+                let v = splat.value().map(|n| self.expr(frame, &n)).unwrap_or_default();
+                out.data.extend(v.data);
+            }
+        }
+        out
+    }
+
+    /// What a call is handed. A hash literal or bare keywords handed to a call are what they hold (Rule 2.5).
+    fn arguments(&mut self, frame: &mut Frame<'a>, args: Option<ArgumentsNode<'a>>) -> Args {
+        let mut out = Args::default();
+        for a in args.into_iter().flat_map(|a| a.arguments().iter()) {
+            if let Some(k) = a.as_keyword_hash_node() {
+                out.keywords = Some(self.hash(frame, &k.elements(), true));
+            } else if let Some(h) = a.as_hash_node() {
+                let v = self.hash(frame, &h.elements(), true);
+                out.positional.push(v);
+            } else {
+                let v = self.expr(frame, &unsplat(a));
+                out.positional.push(v);
+            }
+        }
+        out
+    }
+
+    fn call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>) -> Value {
+        let name = text(&c.name());
+        let at = c.location();
+        // An inline hash read is the hash: what a literal put under the key, else the hash itself (Rule 4.4).
+        if let Some((key, optional)) = hash_read(c)
+            && let Some(receiver) = c.receiver()
+        {
+            // A store's key is a part of its datum, read from the store (Rule 3.3).
+            if let Some(part) = self.field_part(frame, &receiver, &key, optional) {
+                self.arguments(frame, c.arguments());
+                return part;
+            }
+            let whole = self.expr(frame, &receiver);
+            self.arguments(frame, c.arguments());
+            return whole.fields.get(&key).cloned().unwrap_or(whole);
+        }
+        let receiver = c.receiver();
+        // A call with no receiver, or on `self`, is one of `self`'s methods, else a method defined at the top level.
+        if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
+            let args = self.arguments(frame, c.arguments());
+            let (owner, singleton) = (frame.owner.clone(), frame.singleton);
+            // `new` in a class's singleton method makes one of that class.
+            if let Some(class) = owner.as_deref().filter(|_| singleton && name == "new") {
+                return self.construct(frame, class, args, &at);
+            }
+            let found = match self.index.method(owner.as_deref(), singleton, &name) {
+                Found::None if owner.is_some() => self.index.method(None, false, &name),
+                found => found,
+            };
+            let this = frame.this.clone();
+            return self.reach(frame, c, found, this, args, &format!("{}{name}", owner.map(|o| o + ".").unwrap_or_default()));
+        }
+        let Some(receiver) = receiver else { return Value::default() };
+        let class = (receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some())
+            .then(|| self.index.constant(frame.owner.as_deref(), &constant(&receiver)))
+            .flatten();
+        if let Some(class) = class {
+            let args = self.arguments(frame, c.arguments());
+            if name == "new" {
+                return self.construct(frame, class, args, &at);
+            }
+            let found = self.index.method(Some(class), true, &name);
+            return self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"));
+        }
+        let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
+        let this = self.expr(frame, &receiver);
+        let args = self.arguments(frame, c.arguments());
+        if let Some(class) = this.class.clone() {
+            let found = self.index.method(Some(&class), false, &name);
+            if !matches!(found, Found::None) {
+                return self.reach(frame, c, found, this, args, &format!("{class}#{name}"));
+            }
+        } else if self.index.has_instance_method(&name) && !is_constant {
+            // An object of no known class may be one of the code's whose method has this name.
+            let what: String = String::from_utf8_lossy(receiver.location().as_slice()).split_whitespace().collect();
+            self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
+        }
+        if SAME.contains(&name.as_str()) {
+            let each = self.element(&this);
+            self.block(frame, c, &each);
+            return this;
+        }
+        self.outside(frame, c, Some(&this), &args)
+    }
+
+    /// The call `c` to what `found` names, or, when it names no single method, a call that leaves the code.
+    fn reach(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, found: Found<'a>, this: Value, args: Args, written: &str) -> Value {
+        match found {
+            Found::One(callee) => self.call_method(frame, callee, this, args, &c.location()),
+            Found::Several(n) => {
+                self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {written} is defined in {n} files")));
+                self.outside(frame, c, Some(&this), &args)
+            }
+            Found::None => self.outside(frame, c, Some(&this), &args),
+        }
+    }
+
+    /// `Class.new(…)`: the box makes the object from what it is given (Rule 1.7), and the class's `initialize`
+    /// runs on it.
+    fn construct(&mut self, frame: &Frame<'a>, class: &str, args: Args, at: &Location<'_>) -> Value {
+        let d = self.made(frame, args.data().collect(), at, Some(format!("{class}.new()")));
+        let object = Value { class: Some(class.to_owned()), ..Value::of(d) };
+        if let Found::One(init) = self.index.method(Some(class), false, "initialize") {
+            self.call_method(frame, init, object.clone(), args, at);
+        }
+        object
+    }
+
+    /// A call that leaves the code: the box makes its result from what it hands the call (Rule 1.6), and the
+    /// block it is given runs where it is written, with an element of the receiver (Rule 1.17).
+    fn outside(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, receiver: Option<&Value>, args: &Args) -> Value {
+        let mut deps: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
+        deps.extend(args.data());
+        let each = receiver.map(|r| self.element(r)).unwrap_or_default();
+        deps.extend(self.block(frame, c, &each).data);
+        Value::of(self.made(frame, deps, &c.location(), Some(format!("{}()", text(&c.name())))))
+    }
+
+    /// The block a call is given, run in the frame that writes it (a block sees its method's locals), its
+    /// parameters bound to `each`; what it gives. A block passed as `&name` is that value.
+    fn block(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, each: &Value) -> Value {
+        let Some(block) = c.block() else { return Value::default() };
+        if let Some(arg) = block.as_block_argument_node() {
+            return arg.expression().map(|e| self.expr(frame, &e)).unwrap_or_default();
+        }
+        let Some(b) = block.as_block_node() else { return Value::default() };
+        for name in block_params(&b) {
+            self.bind(frame, &name, each.clone(), true);
+        }
+        b.body().map(|body| self.expr(frame, &body)).unwrap_or_default()
+    }
+}
+
+/// The names a block's parameters bind: written ones, `it`, or `_1` to `_9`.
+fn block_params(b: &BlockNode<'_>) -> Vec<String> {
+    let Some(params) = b.parameters() else { return Vec::new() };
+    if let Some(p) = params.as_block_parameters_node() {
+        return p.parameters().map(|p| facts::params(&p).into_iter().map(|p| p.name).collect()).unwrap_or_default();
+    }
+    if params.as_it_parameters_node().is_some() {
+        return vec!["it".to_owned()];
+    }
+    params.as_numbered_parameters_node().map(|n| (1..=n.maximum()).map(|i| format!("_{i}")).collect()).unwrap_or_default()
+}
+
+/// Each parameter's name and what it is given. Positional values fill the required and optional parameters,
+/// those after a rest parameter from the end, and the rest parameter holds what is left. Keywords go to keyword
+/// parameters by name, or are the last positional value of a method that takes no keywords.
+fn bind_params(params: &[facts::Param], mut args: Args) -> Vec<(String, Value)> {
+    let takes_keywords = params.iter().any(|p| matches!(p.kind, ParamKind::Keyword | ParamKind::KeywordRest));
+    let keywords = if takes_keywords { args.keywords.take() } else { None };
+    args.positional.extend(args.keywords.take());
+    let rest_at = params.iter().position(|p| p.kind == ParamKind::Rest);
+    let positional = |p: &&facts::Param| matches!(p.kind, ParamKind::Required | ParamKind::Optional);
+    let before: Vec<&facts::Param> = params.iter().take(rest_at.unwrap_or(params.len())).filter(positional).collect();
+    let after: Vec<&facts::Param> = rest_at.map(|r| params.iter().skip(r + 1).filter(positional).collect()).unwrap_or_default();
+    let mut values = args.positional.into_iter();
+    let mut out: Vec<(String, Value)> = before.iter().zip(values.by_ref()).map(|(p, v)| (p.name.clone(), v)).collect();
+    let left: Vec<Value> = values.collect();
+    let split = left.len().saturating_sub(after.len());
+    let (middle, tail) = left.split_at(split);
+    if let Some(rest) = rest_at.and_then(|r| params.get(r)) {
+        out.push((rest.name.clone(), middle.iter().cloned().fold(Value::default(), Value::or)));
+    }
+    out.extend(after.iter().zip(tail).map(|(p, v)| (p.name.clone(), v.clone())));
+    if let Some(kw) = keywords {
+        for p in params {
+            match p.kind {
+                ParamKind::Keyword => out.extend(kw.fields.get(&p.name).map(|v| (p.name.clone(), v.clone()))),
+                ParamKind::KeywordRest => out.push((p.name.clone(), kw.clone())),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// A hash read by a literal key, and whether it may give nil: `h[:k]` and `h.dig(:k)` may, `h.fetch(:k)`
+/// raises instead, and `h.fetch(:k, nil)` may.
+fn hash_read(c: &CallNode<'_>) -> Option<(String, bool)> {
+    c.receiver()?;
+    let args: Vec<Node<'_>> = c.arguments().iter().flat_map(|a| a.arguments().iter()).collect();
+    let key = key_text(args.first()?)?;
+    let optional = match (text(&c.name()).as_str(), args.len()) {
+        ("[]" | "dig", 1) => true,
+        ("fetch", 1) => false,
+        ("fetch", 2) => args.get(1).is_some_and(|d| d.as_nil_node().is_some()),
+        _ => return None,
+    };
+    Some((key, optional))
+}
+
+/// A literal key's text: `:tag`, `"tag"` and `tag:` are `tag`.
+fn key_text(node: &Node<'_>) -> Option<String> {
+    let bytes = node.as_symbol_node().map(|s| s.unescaped().to_vec()).or_else(|| node.as_string_node().map(|s| s.unescaped().to_vec()))?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Whether a field is its owner's own, not its instances': set where `self` is the owner, or a class variable.
+fn own_field(frame: &Frame<'_>, name: &str) -> bool {
+    frame.singleton || name.starts_with("@@")
+}
+
+/// The field an expression reads: `@x` or `@@x`.
+fn field_read(node: &Node<'_>) -> Option<String> {
+    node.as_instance_variable_read_node().map(|n| text(&n.name())).or_else(|| node.as_class_variable_read_node().map(|n| text(&n.name())))
+}
+
+/// A write to a field: its name, the value written and whether the write reads the field first (`@x += v`,
+/// `@x ||= v`).
+fn field_write<'pr>(node: &Node<'pr>) -> Option<(String, Node<'pr>, bool)> {
+    if let Some(w) = node.as_instance_variable_write_node() {
+        return Some((text(&w.name()), w.value(), false));
+    }
+    if let Some(w) = node.as_class_variable_write_node() {
+        return Some((text(&w.name()), w.value(), false));
+    }
+    let reads = node
+        .as_instance_variable_operator_write_node()
+        .map(|w| (w.name(), w.value()))
+        .or_else(|| node.as_instance_variable_or_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_instance_variable_and_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_class_variable_operator_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_class_variable_or_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_class_variable_and_write_node().map(|w| (w.name(), w.value())));
+    reads.map(|(name, value)| (text(&name), value, true))
+}
+
+/// `*x` is `x`.
+fn unsplat(node: Node<'_>) -> Node<'_> {
+    node.as_splat_node().and_then(|s| s.expression()).unwrap_or(node)
+}
+
+/// The pieces of an interpolated string, symbol, regular expression or command.
+fn interpolated<'a>(node: &Node<'a>) -> Option<Vec<Node<'a>>> {
+    let parts = node
+        .as_interpolated_string_node()
+        .map(|n| n.parts())
+        .or_else(|| node.as_interpolated_symbol_node().map(|n| n.parts()))
+        .or_else(|| node.as_interpolated_regular_expression_node().map(|n| n.parts()))
+        .or_else(|| node.as_interpolated_x_string_node().map(|n| n.parts()))?;
+    // The text between interpolations is no datum; what is interpolated is.
+    Some(parts.iter().filter(|p| p.as_string_node().is_none()).collect())
+}
+
+/// Finds a `def` by its name and line.
+struct FindDef<'f, 'pr> {
+    name: &'f str,
+    line: u32,
+    found: Option<DefNode<'pr>>,
+}
+
+impl<'pr> Visit<'pr> for FindDef<'_, 'pr> {
+    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+        if self.found.is_some() {
+            return;
+        }
+        if line_of(node.location().start_line()) == self.line && text(&node.name()) == self.name {
+            self.found = node.as_node().as_def_node();
+            return;
+        }
+        ruby_prism::visit_def_node(self, node);
+    }
+}
+
+/// Reads a construct the walk has no rule for, for the calls and assignments inside it.
+struct Sweep<'w, 'f, 'a, 't> {
+    walk: &'w mut Walk<'a, 't>,
+    frame: &'f mut Frame<'a>,
+}
+
+impl<'a> Visit<'a> for Sweep<'_, '_, 'a, '_> {
+    fn visit_call_node(&mut self, node: &CallNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_read_node(&mut self, node: &ruby_prism::InstanceVariableReadNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_read_node(&mut self, node: &ruby_prism::ClassVariableReadNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_write_node(&mut self, node: &ruby_prism::InstanceVariableWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_operator_write_node(&mut self, node: &ruby_prism::InstanceVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_or_write_node(&mut self, node: &ruby_prism::InstanceVariableOrWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_instance_variable_and_write_node(&mut self, node: &ruby_prism::InstanceVariableAndWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_operator_write_node(&mut self, node: &ruby_prism::ClassVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_or_write_node(&mut self, node: &ruby_prism::ClassVariableOrWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_class_variable_and_write_node(&mut self, node: &ruby_prism::ClassVariableAndWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_def_node(&mut self, _: &DefNode<'a>) {}
+
+    fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'a>) {}
+
+    fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'a>) {}
+}

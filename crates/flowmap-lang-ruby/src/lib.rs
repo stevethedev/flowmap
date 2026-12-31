@@ -1,0 +1,599 @@
+//! Flowmap's Ruby frontend (design: Languages). It reads `.rb`, `.rake`, `.ru` files and `Rakefile`s with
+//! prism, Ruby's own parser, and never runs anything in them: no `ruby`, no Bundler, no Rake, no gem's code.
+//! Tier 1 only.
+//!
+//! It reads the code ([`facts`]), finds what each call reaches ([`resolve`]) and walks a use case from its
+//! entry method ([`walk`], Rules 1, 2 and 4): the actor gives the entry its named parameters and gets back
+//! what it returns.
+//!
+//! An entry names a method by file and its Ruby name: `app/models/user.rb#Admin::User#save` for an instance
+//! method, `…#Admin::User.find` for a class method, `lib/tasks.rb#helper` at the top level.
+
+mod facts;
+mod resolve;
+mod walk;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use flowmap_model::catalog::Catalog;
+use flowmap_model::diagnostics::{Broken, Diagnostics};
+use flowmap_model::health::Health;
+use flowmap_model::lang::{Done, Files, Kept, Language, Session, Settings, entry_file};
+use flowmap_model::model::{Datum, Exchange, Model, Names};
+use flowmap_model::suggestion::Suggestion;
+use flowmap_model::{AnalyzeError, Entry};
+
+use crate::facts::{FileFacts, MethodFact};
+use crate::resolve::{Callee, Index};
+use crate::walk::{Sources, Walk};
+
+/// The Ruby language: `.rb`, `.rake` and `.ru` files, and `Rakefile`s.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ruby;
+
+/// Folders never read: installed gems (`vendor/bundle`), other languages' dependencies, and what a Rails app
+/// writes while it runs.
+const SKIPPED: [&str; 5] = ["vendor", "node_modules", "tmp", "log", "coverage"];
+
+/// Files read as Ruby by name, not by extension.
+const NAMED: [&str; 1] = ["Rakefile"];
+
+const EXTENSIONS: [&str; 3] = ["rb", "rake", "ru"];
+
+fn is_ruby(name: &str) -> bool {
+    NAMED.contains(&name) || Path::new(name).extension().and_then(|x| x.to_str()).is_some_and(|x| EXTENSIONS.contains(&x))
+}
+
+/// Every file's facts, and the files that do not parse.
+#[derive(Debug, Default)]
+struct Code {
+    facts: BTreeMap<String, FileFacts>,
+    broken: Vec<Broken>,
+}
+
+impl Code {
+    fn read(files: &Files) -> Self {
+        let mut code = Self::default();
+        // A snapshot may hold other languages' files: only Ruby's are read, as `Files::load` would pick them.
+        for (rel, text) in files.as_slice().iter().filter(|(rel, _)| Ruby.keeps(rel) == Kept::Source) {
+            match facts::read(text) {
+                Ok(f) => {
+                    code.facts.insert(rel.clone(), f);
+                }
+                Err(e) => code.broken.push(Broken { file: rel.clone(), line: e.line, message: e.message }),
+            }
+        }
+        code
+    }
+
+    /// The method an entry names. A class reopened in one file may define a method twice; Ruby keeps the last.
+    fn method(&self, entry: &str) -> Option<(&str, &MethodFact)> {
+        let (file, local) = entry.split_once('#')?;
+        let (file, facts) = self.facts.get_key_value(file)?;
+        facts.methods.iter().rev().find(|m| m.local_id() == local).map(|m| (file.as_str(), m))
+    }
+
+    fn diagnostics(&self) -> Diagnostics {
+        Diagnostics {
+            files: u32::try_from(self.facts.len() + self.broken.len()).unwrap_or(u32::MAX),
+            broken: self.broken.clone(),
+            ..Diagnostics::default()
+        }
+    }
+}
+
+/// Why an entry with `site` cannot be analyzed yet: what `model` refuses it with and `check` reports.
+fn unread_site(site: &str) -> String {
+    format!("{site}: Ruby entries by site are not read yet")
+}
+
+/// The model of `entry` in `files`: the actor hands the entry method its named parameters, and the walk follows
+/// its body from there; the actor gets back what the entry returns.
+fn model(code: &Code, files: &Files, entry: &Entry, names: &Names) -> Result<Model, AnalyzeError> {
+    if let Some(site) = &entry.site {
+        return Err(AnalyzeError::SiteNotFound(unread_site(site)));
+    }
+    let (file, m) = code.method(&entry.entry).ok_or_else(|| AnalyzeError::EntryNotFound(entry.entry.clone()))?;
+    let at = format!("{file}:{}", m.line);
+    let index = Index::new(&code.facts);
+    let sources =
+        Sources::new(files.as_slice().iter().filter(|(rel, _)| code.facts.contains_key(rel)).map(|(r, t)| (r.as_str(), t.as_str())));
+    let mut walk = Walk::new(&index, &sources);
+    walk.parts.actors.push(format!("actor {} : entry {}", entry.actor, entry.entry));
+    let mut params = BTreeMap::new();
+    let mut given = BTreeSet::new();
+    for p in &m.params {
+        let d = walk.given(Datum {
+            name: Some(p.name.clone()),
+            site: Some(at.clone()),
+            at: Some(at.clone()),
+            optional: p.optional,
+            // The entry's own name for it, which names given in the app are keyed by (Rule 2.11).
+            locals: vec![(entry.entry.clone(), p.name.clone())],
+            ..Datum::default()
+        });
+        params.insert(p.name.clone(), d);
+        given.insert(d);
+    }
+    let got = walk.enter(Callee { file, fact: m }, params);
+    let mut parts = walk.parts;
+    parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
+    parts.exchanges.push(Exchange {
+        asker: format!("actor:{}", entry.actor),
+        answerer: entry.entry.clone(),
+        given,
+        got,
+        case: 0,
+        when: None,
+        written: None,
+        site: None,
+        function: None,
+        target: None,
+        at: None,
+        line: Some(at),
+    });
+    let mut model = Model::new(parts);
+    model.rename(names);
+    model.diagnostics = code.diagnostics();
+    Ok(model)
+}
+
+impl Language for Ruby {
+    fn id(&self) -> &'static str {
+        "ruby"
+    }
+
+    fn keeps(&self, rel: &str) -> Kept {
+        let name = rel.rsplit_once('/').map_or(rel, |(_, name)| name);
+        if is_ruby(name) { Kept::Source } else { Kept::No }
+    }
+
+    fn enters(&self, name: &str) -> bool {
+        !name.starts_with('.') && !SKIPPED.contains(&name)
+    }
+
+    fn watches(&self, path: &Path) -> bool {
+        path.file_name().and_then(|n| n.to_str()).is_some_and(is_ruby)
+    }
+
+    fn skipped_dir(&self, name: &str) -> bool {
+        !self.enters(name)
+    }
+
+    fn builtin_catalog(&self) -> &'static str {
+        ""
+    }
+
+    fn analyze(
+        &self,
+        src: &Path,
+        entry: &Entry,
+        settings: &Settings,
+        _session: &mut Option<Box<dyn Session>>,
+    ) -> Result<Model, AnalyzeError> {
+        self.analyze_files(src, &Files::load(src, self)?, entry, settings)
+    }
+
+    fn analyze_files(&self, _root: &Path, files: &Files, entry: &Entry, settings: &Settings) -> Result<Model, AnalyzeError> {
+        model(&Code::read(files), files, entry, &settings.names)
+    }
+
+    fn analyze_each(
+        &self,
+        src: &Path,
+        cases: &[(Entry, Names)],
+        _catalog: &Catalog,
+        stop: &AtomicBool,
+        done: &Done<'_>,
+    ) -> Result<(), AnalyzeError> {
+        let files = Files::load(src, self)?;
+        let code = Code::read(&files);
+        for (i, (entry, names)) in cases.iter().enumerate() {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            done(i, model(&code, &files, entry, names));
+        }
+        Ok(())
+    }
+
+    /// None yet: Rails routes, Rake tasks and job classes come with the walk.
+    fn suggest(&self, _src: &Path, _catalog: &Catalog) -> Result<Vec<Suggestion>, AnalyzeError> {
+        Ok(Vec::new())
+    }
+
+    fn check(&self, src: &Path, cases: &[(String, Entry)], _catalog: &Catalog) -> Result<Vec<Health>, AnalyzeError> {
+        let code = Code::read(&Files::load(src, self)?);
+        Ok(cases
+            .iter()
+            .map(|(id, e)| Health {
+                id: id.clone(),
+                entry: e.entry.clone(),
+                site: e.site.clone(),
+                problem: if code.method(&e.entry).is_none() {
+                    Some(format!("no method {} in {}", e.entry, entry_file(e)))
+                } else {
+                    e.site.as_deref().map(unread_site)
+                },
+                candidates: Vec::new(),
+                key_site: None,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flowmap_model::{Level, Tier};
+
+    use super::*;
+
+    fn files(list: &[(&str, &str)]) -> Files {
+        Files::new(list.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect())
+    }
+
+    fn settings() -> Settings {
+        Settings { tier: Tier::One, level: Level::Function, catalog: Catalog::default(), names: Names::default() }
+    }
+
+    fn entry(e: &str) -> Entry {
+        Entry { entry: e.to_owned(), actor: "User".into(), event: None, site: None, language: None }
+    }
+
+    const APP: [(&str, &str); 2] = [
+        ("app/models/todo.rb", "class Todo\n  def self.add(title, done: false, &_)\n    new(title).save\n  end\n\n  def save; end\nend\n"),
+        ("Rakefile", "task :default do\n  Todo.add(\"x\")\nend\n"),
+    ];
+
+    /// The function-level trace of `entry` in `list`, run by the Host.
+    fn trace(list: &[(&str, &str)], e: &str) -> String {
+        let mut by_host = entry(e);
+        by_host.actor = "Host".into();
+        Ruby.analyze_files(Path::new("."), &files(list), &by_host, &settings()).unwrap().trace_at(Level::Function).to_string()
+    }
+
+    // The fixtures exchanges/basic, identity/rename and annotations/projections, in Ruby: the same traces.
+
+    const BASIC: [(&str, &str); 2] = [
+        (
+            "app.rb",
+            "require_relative \"cards\"\n\nmodule App\n  def self.on_submit(name, email, phone = nil)\n    card = Cards.make_card(name, email, phone)\n    card\n  end\nend\n",
+        ),
+        (
+            "cards.rb",
+            "module Cards\n  def self.make_card(name, email, phone = nil)\n    { name: name, email: email, phone: phone }\n  end\nend\n",
+        ),
+    ];
+
+    #[test]
+    fn exchanges_basic() {
+        let expected = "\
+actor Host : entry app.rb#App.on_submit
+exchange actor:Host -> app.rb#App.on_submit : {email, name, phone?} -> {card}
+exchange app.rb#App.on_submit -> cards.rb#Cards.make_card : {email, name, phone?} -> {card}
+annotate cards.rb#Cards.make_card : creates {card} from {email, name, phone?}
+";
+        assert_eq!(trace(&BASIC, "app.rb#App.on_submit"), expected);
+    }
+
+    const RENAME: [(&str, &str); 2] = [
+        (
+            "app.rb",
+            "module App\n  def self.on_save(draft)\n    confirmation = Store.save(draft, { tag: \"note\" })\n    confirmation\n  end\nend\n",
+        ),
+        (
+            "store.rb",
+            "module Store\n  def self.save(doc, opts)\n    receipt = persist(doc, opts[:tag])\n    receipt\n  end\n\n  def self.persist(record, tag)\n    { id: record.length, tag: tag }\n  end\nend\n",
+        ),
+    ];
+
+    const RENAMED: &str = "\
+actor Host : entry app.rb#App.on_save
+exchange actor:Host -> app.rb#App.on_save : {draft} -> {receipt}
+exchange app.rb#App.on_save -> store.rb#Store.save : {draft, tag} -> {receipt}
+exchange store.rb#Store.save -> store.rb#Store.persist : {draft, tag} -> {receipt}
+annotate app.rb#App.on_save : creates {tag}
+annotate store.rb#Store.persist : creates {receipt} from {draft, tag}
+name draft : app.rb#App.on_save=draft store.rb#Store.persist=record store.rb#Store.save=doc
+name receipt : app.rb#App.on_save=confirmation store.rb#Store.save=receipt
+name tag : app.rb#App.on_save=tag store.rb#Store.persist=tag store.rb#Store.save=opts.tag
+";
+
+    #[test]
+    fn identity_rename() {
+        assert_eq!(trace(&RENAME, "app.rb#App.on_save"), RENAMED);
+    }
+
+    #[test]
+    fn a_bare_keyword_argument_is_the_hash_it_makes() {
+        let mut bare = RENAME;
+        bare[0].1 =
+            "module App\n  def self.on_save(draft)\n    confirmation = Store.save(draft, tag: \"note\")\n    confirmation\n  end\nend\n";
+        assert_eq!(trace(&bare, "app.rb#App.on_save"), RENAMED);
+    }
+
+    const PROJECTIONS: [(&str, &str); 2] = [
+        (
+            "order.rb",
+            "module Order\n  def self.summarize(order)\n    items = order.fetch(:items)\n    coupon = order[:coupon]\n    t = Sum.total(items)\n    summary = { total: t, coupon: coupon }\n    summary\n  end\nend\n",
+        ),
+        (
+            "sum.rb",
+            "module Sum\n  def self.total(items)\n    sum = 0\n    items.each { |item| sum += item.fetch(:price) }\n    sum\n  end\nend\n",
+        ),
+    ];
+
+    #[test]
+    fn annotations_projections() {
+        let expected = "\
+actor Host : entry order.rb#Order.summarize
+exchange actor:Host -> order.rb#Order.summarize : {order} -> {summary}
+exchange order.rb#Order.summarize -> sum.rb#Sum.total : {items} -> {sum}
+annotate order.rb#Order.summarize : creates {summary} from {coupon?, sum}
+annotate sum.rb#Sum.total : creates {sum} from {items}
+name sum : order.rb#Order.summarize=t sum.rb#Sum.total=sum
+part coupon of order
+part items of order
+";
+        assert_eq!(trace(&PROJECTIONS, "order.rb#Order.summarize"), expected);
+    }
+
+    #[test]
+    fn keeps_ruby_sources_and_skips_gems_and_runtime_output() {
+        assert_eq!(Ruby.keeps("app/models/todo.rb"), Kept::Source);
+        assert_eq!(Ruby.keeps("lib/tasks/db.rake"), Kept::Source);
+        assert_eq!(Ruby.keeps("config.ru"), Kept::Source);
+        assert_eq!(Ruby.keeps("Rakefile"), Kept::Source);
+        assert_eq!(Ruby.keeps("Gemfile.lock"), Kept::No);
+        assert_eq!(Ruby.keeps("app/javascript/index.ts"), Kept::No);
+        assert!(!Ruby.enters("vendor") && !Ruby.enters("tmp") && !Ruby.enters(".bundle") && Ruby.enters("app"));
+        assert!(Ruby.watches(Path::new("/p/Rakefile")) && Ruby.watches(Path::new("/p/app/a.rb")));
+        assert!(!Ruby.watches(Path::new("/p/Gemfile.lock")));
+    }
+
+    #[test]
+    fn the_actor_hands_the_entry_its_named_parameters() {
+        let m = Ruby.analyze_files(Path::new("."), &files(&APP), &entry("app/models/todo.rb#Todo.add"), &settings()).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("actor User : entry app/models/todo.rb#Todo.add"), "{trace}");
+        assert!(trace.contains("title") && trace.contains("done"), "{trace}");
+        assert_eq!(m.diagnostics.files, 2);
+    }
+
+    #[test]
+    fn instance_and_class_methods_are_told_apart() {
+        let f = files(&APP);
+        Ruby.analyze_files(Path::new("."), &f, &entry("app/models/todo.rb#Todo#save"), &settings()).unwrap();
+        let wrong = Ruby.analyze_files(Path::new("."), &f, &entry("app/models/todo.rb#Todo#add"), &settings());
+        assert!(matches!(wrong, Err(AnalyzeError::EntryNotFound(_))));
+    }
+
+    #[test]
+    fn a_missing_entry_or_a_site_is_an_error_and_a_broken_file_a_diagnostic() {
+        let missing = Ruby.analyze_files(Path::new("."), &files(&APP), &entry("app/models/todo.rb#Todo.nope"), &settings());
+        assert!(matches!(missing, Err(AnalyzeError::EntryNotFound(_))));
+        let mut sited = entry("app/models/todo.rb#Todo.add");
+        sited.site = Some("Rakefile:1".into());
+        assert!(matches!(Ruby.analyze_files(Path::new("."), &files(&APP), &sited, &settings()), Err(AnalyzeError::SiteNotFound(_))));
+        let mut broken = APP.to_vec();
+        broken.push(("lib/half.rb", "def half(\n"));
+        let m = Ruby.analyze_files(Path::new("."), &files(&broken), &entry("app/models/todo.rb#Todo.add"), &settings()).unwrap();
+        assert_eq!(m.diagnostics.broken.len(), 1);
+        assert_eq!(m.diagnostics.broken[0].file, "lib/half.rb");
+        assert_eq!(m.diagnostics.files, 3);
+    }
+
+    #[test]
+    fn other_languages_files_in_a_snapshot_are_neither_read_nor_counted() {
+        let mut mixed = APP.to_vec();
+        mixed.extend([("web/index.ts", "export const x = {"), ("Cargo.toml", "[package]\nname = \"x\"\n")]);
+        let m = Ruby.analyze_files(Path::new("."), &files(&mixed), &entry("app/models/todo.rb#Todo.add"), &settings()).unwrap();
+        assert!(m.diagnostics.broken.is_empty(), "{:?}", m.diagnostics.broken);
+        assert_eq!(m.diagnostics.files, 2);
+    }
+
+    #[test]
+    fn an_underscore_parameter_is_still_given() {
+        let f = files(&[("lib/echo.rb", "def echo(_) = _\n")]);
+        let m = Ruby.analyze_files(Path::new("."), &f, &entry("lib/echo.rb#echo"), &settings()).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains("exchange actor:User -> lib/echo.rb#echo : {_} -> {_}"), "{trace}");
+    }
+
+    #[test]
+    fn a_name_given_in_the_app_renames_a_parameter() {
+        let mut s = settings();
+        s.names.0.insert("app/models/todo.rb#Todo.add=title".into(), "heading".into());
+        let m = Ruby.analyze_files(Path::new("."), &files(&APP), &entry("app/models/todo.rb#Todo.add"), &s).unwrap();
+        let trace = m.trace_at(Level::Function).to_string();
+        assert!(trace.contains(": {_, done, heading} -> ∅"), "{trace}");
+        assert!(trace.contains("name heading : app/models/todo.rb#Todo.add=title"), "{trace}");
+        assert_eq!(m.label_of("app/models/todo.rb#Todo.add=done").as_deref(), Some("done"));
+    }
+
+    const OBJECTS: [(&str, &str); 4] = [
+        (
+            "app.rb",
+            "class App\n  def self.run(input, other)\n    cart = Cart.new(input)\n    total = cart.total\n    \
+             other.total\n    each_line { |l| l }\n    Shared.go(total)\n  end\n\n  def self.each_line\n    \
+             yield 1\n  end\nend\n",
+        ),
+        (
+            "cart.rb",
+            "class Cart\n  def initialize(items)\n    @items = items\n  end\n\n  def total\n    sum = @items.sum\n    sum\n  end\nend\n",
+        ),
+        ("a.rb", "class Shared\n  def self.go(x) = x\nend\n"),
+        ("b.rb", "class Shared\n  def self.go(x) = x\nend\n"),
+    ];
+
+    #[test]
+    fn objects_are_made_by_new_and_their_methods_run() {
+        let t = trace(&OBJECTS, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#initialize : {cart, input} -> ∅"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#total : creates {sum} from {items}"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#total : {cart} -> {sum}"), "{t}");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch other.total"), "{t}");
+        assert!(t.contains("gap app.rb#App.each_line : unresolved-call yield to the block it is given"), "{t}");
+        assert!(t.contains("gap app.rb#App.run : unresolved-call Shared.go is defined in 2 files"), "{t}");
+    }
+
+    // The fixture stores/class-fields, in Ruby: instance variables are the class's fields (Rule 3).
+    const FIELDS: [(&str, &str); 2] = [
+        (
+            "editor.rb",
+            "class Editor\n  def initialize\n    @state = { name: \"untitled\", zoom: 1 }\n    @files = []\n  end\n\n  \
+             def label\n    label = pack(@state.fetch(:name), @files)\n    label\n  end\nend\n",
+        ),
+        ("pack.rb", "def pack(name, files)\n  \"#{name} (#{files})\"\nend\n"),
+    ];
+
+    #[test]
+    fn stores_class_fields() {
+        assert_eq!(
+            trace(&FIELDS, "editor.rb#Editor#label"),
+            "actor Host : entry editor.rb#Editor#label\n\
+             exchange actor:Host -> editor.rb#Editor#label : ∅ -> {label}\n\
+             exchange editor.rb#Editor#label -> pack.rb#pack : {files, name} -> {label}\n\
+             exchange editor.rb#Editor#label -> store:editor.rb#Editor#@files : ∅ -> {files}\n\
+             exchange editor.rb#Editor#label -> store:editor.rb#Editor#@state : ∅ -> {name}\n\
+             annotate editor.rb#Editor#label : reads {files, name}\n\
+             annotate pack.rb#pack : creates {label} from {files, name}\n\
+             part name of state\n"
+        );
+    }
+
+    const COUNTER: [(&str, &str); 2] = [
+        ("app.rb", "class App\n  def self.run(input, step)\n    cart = Cart.new(input)\n    cart.bump(step)\n    cart.total\n  end\nend\n"),
+        (
+            "cart.rb",
+            "class Cart\n  def initialize(items)\n    @items = items\n    @unused = items\n    @@made ||= 0\n  end\n\n  \
+             def bump(step)\n    @count += step\n  end\n\n  def total\n    sum = @items.sum\n    sum\n  end\nend\n",
+        ),
+    ];
+
+    #[test]
+    fn what_one_method_writes_another_reads() {
+        let t = trace(&COUNTER, "app.rb#App.run");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@items : {input} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#total -> store:cart.rb#Cart#@items : ∅ -> {items}"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {input}"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#total : creates {sum} from {items}"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#initialize : {cart, input} -> ∅"), "{t}");
+        // A write outside `initialize` changes state the use case had.
+        assert!(t.contains("exchange cart.rb#Cart#bump -> store:cart.rb#Cart#@count : {step} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@count : updates {count} from {step}"), "{t}");
+        // `initialize` sets up the object: a field nothing reads is not part of the use case (Rule 3.8).
+        assert!(!t.contains("@unused"), "{t}");
+        // A class variable is the class's, shared by every object: writing it is not setting one object up.
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart.@@made : {0} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_class_method_s_instance_variables_are_the_class_s() {
+        let src = [("config.rb", "class Config\n  def self.load(path)\n    @path = path\n  end\n\n  def self.path = @path\nend\n")];
+        let t = trace(&src, "config.rb#Config.load");
+        assert!(t.contains("exchange config.rb#Config.load -> store:config.rb#Config.@path : {path} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_field_s_object_runs_its_class_s_methods() {
+        let src = [
+            ("app.rb", "class App\n  def run(x)\n    @repo = Repo.new\n    @repo.save(x)\n  end\nend\n"),
+            ("repo.rb", "class Repo\n  def save(x)\n    puts(x)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("exchange app.rb#App#run -> repo.rb#Repo#save : {repo, x} -> {puts()}"), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn what_initialize_makes_a_field_runs_in_later_methods() {
+        let src = [
+            (
+                "app.rb",
+                "class App\n  def self.start(x)\n    App.new.run(x)\n  end\n\n  def initialize\n    @repo = Repo.new\n  end\n\n  \
+                 def run(x)\n    @repo.save(x)\n  end\nend\n",
+            ),
+            ("repo.rb", "class Repo\n  def save(x)\n    puts(x)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.start");
+        assert!(t.contains("exchange app.rb#App#run -> repo.rb#Repo#save : {repo, x} -> {puts()}"), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn a_field_s_class_is_known_without_running_initialize() {
+        let src = [
+            (
+                "service.rb",
+                "class Service\n  def initialize\n    @client = Client.new\n  end\n\n  def call(x)\n    cache.put(@client.post(x))\n  end\n\n  def cache\n    @cache ||= Cache.new\n  end\nend\n",
+            ),
+            ("client.rb", "class Client\n  def post(x)\n    puts(x)\n  end\nend\n"),
+            ("cache.rb", "class Cache\n  def put(x)\n    puts(x)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "service.rb#Service#call");
+        assert!(t.contains("exchange service.rb#Service#call -> client.rb#Client#post : {client, x} -> "), "{t}");
+        assert!(t.contains("exchange service.rb#Service#call -> cache.rb#Cache#put : "), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn a_field_made_of_two_classes_is_neither_whatever_ran_first() {
+        let src = [
+            (
+                "app.rb",
+                "class App\n  def run(x)\n    @sink = Disk.new\n    @sink.put(x)\n  end\n\n  def reset\n    @sink = Net.new\n  end\nend\n",
+            ),
+            ("disk.rb", "class Disk\n  def put(x)\n    puts(x)\n  end\nend\n"),
+            ("net.rb", "class Net\n  def put(x)\n    puts(x)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("gap app.rb#App#run : dynamic-dispatch @sink.put"), "{t}");
+        assert!(!t.contains("disk.rb#Disk#put"), "{t}");
+    }
+
+    #[test]
+    fn a_field_sometimes_made_outside_the_code_is_no_one_class() {
+        let src = [
+            (
+                "app.rb",
+                "class App\n  def initialize(fast)\n    if fast\n      @store = Redis.new\n    else\n      @store = Memory.new\n    end\n  \
+                 end\n\n  def get(k)\n    @store.get(k)\n  end\nend\n",
+            ),
+            ("memory.rb", "class Memory\n  def get(k)\n    puts(k)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#get");
+        assert!(t.contains("gap app.rb#App#get : dynamic-dispatch @store.get"), "{t}");
+        assert!(!t.contains("memory.rb#Memory#get"), "{t}");
+    }
+
+    #[test]
+    fn check_reports_a_method_that_is_gone() {
+        let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
+        for (rel, text) in APP {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("vendor/bundle")).unwrap();
+        std::fs::write(dir.join("vendor/bundle/gem.rb"), "def (").unwrap();
+        let mut sited = entry("app/models/todo.rb#Todo.add");
+        sited.site = Some("Rakefile:1".into());
+        let cases = [
+            ("add".to_owned(), entry("app/models/todo.rb#Todo.add")),
+            ("gone".to_owned(), entry("app/models/todo.rb#Todo.old")),
+            ("sited".to_owned(), sited),
+        ];
+        let health = Ruby.check(&dir, &cases, &Catalog::default());
+        let loaded = Files::load(&dir, &Ruby);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let health = health.unwrap();
+        assert!(health[0].problem.is_none());
+        assert!(health[1].problem.is_some());
+        assert!(health[2].problem.as_deref().is_some_and(|p| p.contains("by site")), "{:?}", health[2]);
+        let rels: Vec<String> = loaded.unwrap().into_vec().into_iter().map(|(rel, _)| rel).collect();
+        assert_eq!(rels, ["Rakefile", "app/models/todo.rb"]);
+    }
+}
