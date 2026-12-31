@@ -1,6 +1,6 @@
 //! Finding use cases in Ruby code (Rule 6.13), read without a walk and without running anything: each Rails route
-//! (`config/routes.rb`) is the Client's, entering its controller's action, and each job's `perform`
-//! (`ActiveJob`, Sidekiq) is the Queue's. Only an action or a `perform` the code defines, in one file, is offered: only those
+//! (`config/routes.rb`) is the Client's, entering its controller's action, and each job's `perform` (`ActiveJob`,
+//! Sidekiq) is the Queue's. Only an action or a `perform` the code defines, in one file, is offered: only those
 //! analyze. Nothing under `test/` or `spec/` is offered.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -302,6 +302,8 @@ impl Routes {
         };
         let (controller, action, path) = match (target.as_deref().and_then(|t| t.split_once('#')), &self.scope.resource) {
             (Some((c, a)), _) => (format!("{}{c}", self.scope.module), a.to_owned(), join(&self.scope.path, &path)),
+            // Any other `to:` (`redirect("/new")`, a Rack app) names no action.
+            (None, _) if args.options.contains_key("to") => return,
             (None, _) if args.options.contains_key("controller") => {
                 let Some((c, a)) = args.option("controller").zip(args.option("action")) else { return };
                 (format!("{}{c}", self.scope.module), a, join(&self.scope.path, &path))
@@ -521,6 +523,19 @@ end
             ("app/controllers/twice_again.rb", &controller("TwiceController", &["show"])),
             ("app/controllers/base_controller.rb", &controller("BaseController", &["show"])),
             ("app/controllers/kid_controller.rb", "class KidController < BaseController\nend\n"),
+        ];
+        assert_eq!(found(&list), Vec::<String>::new());
+    }
+
+    // A `to:` that is not `controller#action` (a redirect, a Rack app) names no action, even in a resource.
+    #[test]
+    fn a_redirect_is_not_an_action() {
+        let list = [
+            (
+                "config/routes.rb",
+                "resources :posts, only: [] do\n  get \"old\", to: redirect(\"/new\")\n  get \"feed\", to: FeedApp\nend\n",
+            ),
+            ("app/controllers/posts_controller.rb", &controller("PostsController", &["old", "feed"])),
         ];
         assert_eq!(found(&list), Vec::<String>::new());
     }

@@ -123,7 +123,11 @@ npm run changeset                                # a changelog note for a change
   `Admin::PostsController#index` when one file defines it (regular plurals only: `resource :profile` is
   `ProfilesController`). A class whose ancestors name `ActiveJob::Base` or `ApplicationJob` as superclass, or include
   `Sidekiq::Job` or `Sidekiq::Worker`, none of them the code's, offers its `perform` to the Queue. Nothing under `test/`
-  or `spec/`. Not yet: Rake tasks (a block, so a site), `draw`, `mount`, `resources` given `path:` or `module:`. The
+  or `spec/`; a `to:` that is not `controller#action` (`redirect`, a Rack app) is no action. Not yet: Rake tasks (a
+  block, so a site), `draw`, `mount`, `resources` given `path:` or `module:`, engines (`isolate_namespace`: an engine's
+  routes look its controllers up without the engine's module), and a Ruby catalog: an action is called with nothing, so
+  until `params` is the Client's input and `render` and `redirect_to` its reply, a route's diagram shows only the code's
+  own calls and stores. The
   walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
   an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that
   class's. Methods are looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes

@@ -1,11 +1,11 @@
 class OrdersController < ApplicationController
-  def create(params)
+  def create
     order = Order.new(params.fetch(:item))
     order.save
-    order
+    render json: order
   end
 
-  def show(id)
-    Order.find(id)
+  def show
+    render json: Order.find(params[:id])
   end
 end

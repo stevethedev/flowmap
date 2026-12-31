@@ -833,11 +833,14 @@ fn rails_routes_and_jobs_are_found_and_each_analyzes() {
     );
     let opts = Options::new(Tier::One, Level::Function);
     let create = analyze_model(&src, &found[0].entry, &opts).unwrap().trace_at(Level::Function).to_string();
+    // An action is called with nothing: what it reads of `params` and hands `render` is no catalog's yet, so the
+    // Client gives nothing and gets back what `render` makes. The code's own objects and stores are followed.
     assert!(
-        create.contains("exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#create : {params} -> {order}"),
+        create.contains("exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#create : ∅ -> {render()}"),
         "{create}"
     );
-    assert!(create.contains("store:app/models/order.rb#Order#@saved"), "{create}");
+    assert!(create.contains("annotate app/controllers/orders_controller.rb#OrdersController#create : creates {item}\n"), "{create}");
+    assert!(create.contains("exchange app/models/order.rb#Order#save -> store:app/models/order.rb#Order#@saved"), "{create}");
     for s in &found[1..] {
         analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
     }
