@@ -651,6 +651,24 @@ part items of order
     }
 
     #[test]
+    fn a_compound_write_through_an_attr_reads_then_writes_the_field() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_accessor :total, :items, :note\n\n  def touch(text)\n    self.note &&= text\n  end\nend\n"),
+            (
+                "app.rb",
+                "class App\n  def self.run(step, text)\n    cart = Cart.new\n    cart.total += step\n    cart.items ||= step\n    \
+                 cart.touch(text)\n    [cart.total, cart.items, cart.note]\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@total : {step} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@total : updates {total} from {step}"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@items : {step} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#touch -> store:cart.rb#Cart#@note : {text} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#touch -> store:cart.rb#Cart#@note : ∅ -> {note}"), "{t}");
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {

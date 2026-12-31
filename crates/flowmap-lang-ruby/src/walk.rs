@@ -14,7 +14,7 @@ use flowmap_model::model::{D, Datum, Exchange, Parts};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
 use crate::facts::{self, MethodFact, ParamKind, constant, line_of, text};
-use crate::resolve::{Callee, Found, Index, Made};
+use crate::resolve::{AttrCall, Callee, Found, Index, Made};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
 const MAX_DEPTH: usize = 24;
@@ -98,6 +98,17 @@ struct Frame<'a> {
     returned: Value,
     /// An `initialize`: its writes to its own fields set the new object up (Rule 3.8).
     init: bool,
+}
+
+/// What a call is made on, as far as finding its method goes.
+#[derive(Clone, Debug)]
+enum Receiver {
+    /// `self`, or no receiver.
+    Myself,
+    /// A class named by a constant: its own methods.
+    Class(String),
+    /// An object of this class: its instance methods.
+    Object(String),
 }
 
 /// A class's field: whose it is, whether it is the owner's own (not its instances'), and its name with the `@`.
@@ -561,6 +572,17 @@ impl<'a, 't> Walk<'a, 't> {
                 None => value,
             });
         }
+        if let Some((receiver, method, value)) = call_write(node) {
+            let at = node.location();
+            let target = receiver.map_or(Some(Receiver::Myself), |r| self.receiver(frame, &r));
+            let on_self = matches!(target, Some(Receiver::Myself));
+            let value = self.bound(frame, &value);
+            let Some((owner, own, attr)) = target.and_then(|r| self.attr_target(frame, r, &method)) else { return Some(value) };
+            let field = Field { owner: &owner, own, name: &attr.field };
+            let old = self.field_read(frame, &field, &at).unwrap_or_default();
+            self.field_write(frame, &field, &value, &at, on_self);
+            return Some(old.or(value));
+        }
         if let Some(m) = node.as_multi_write_node() {
             self.multi_write(frame, &m);
             return Some(Value::default());
@@ -819,6 +841,35 @@ impl<'a, 't> Walk<'a, 't> {
         self.outside(frame, c, Some(&this), &args)
     }
 
+    /// What a call is made on, for finding the method it reaches: the frame's own object or class, a class
+    /// named by a constant, or an object of a known class. `None`: one of no known class.
+    fn receiver(&mut self, frame: &mut Frame<'a>, receiver: &Node<'a>) -> Option<Receiver> {
+        if receiver.as_self_node().is_some() {
+            return Some(Receiver::Myself);
+        }
+        if receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some() {
+            return self.index.constant(frame.owner.as_deref(), &constant(receiver)).map(|c| Receiver::Class(c.to_owned()));
+        }
+        self.expr(frame, receiver).class.map(Receiver::Object)
+    }
+
+    /// The field the `attr_*` method `method` of `receiver` reads or writes, unless a `def` of that name answers
+    /// instead: its owner, whether it is the owner's own, and the attr.
+    fn attr_target(&self, frame: &Frame<'a>, receiver: Receiver, method: &str) -> Option<(String, bool, AttrCall)> {
+        let (owner, own) = match receiver {
+            Receiver::Myself => (frame.owner.clone()?, frame.singleton),
+            Receiver::Class(class) => (class, true),
+            Receiver::Object(class) => (class, false),
+        };
+        let writer = format!("{method}=");
+        let defined = [method, writer.as_str()].iter().any(|m| !matches!(self.index.method(Some(&owner), own, m), Found::None));
+        if defined {
+            return None;
+        }
+        let attr = self.index.attr(&owner, own, &writer)?;
+        Some((owner, own, attr))
+    }
+
     /// A call an `attr_*` method answers: a read of its field, or with `writes` a write of the value it is
     /// handed, which the call gives back. No box runs: the caller reads or writes the store (Rule 3).
     fn attr_call(&mut self, frame: &Frame<'a>, field: Field<'_>, writes: bool, args: Args, at: &Location<'_>, on_self: bool) -> Value {
@@ -943,6 +994,15 @@ fn key_text(node: &Node<'_>) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// `obj.x += v`, `obj.x ||= v` and `obj.x &&= v`: the receiver, if written, the reader's name and the value.
+/// (`x += v` with no receiver is a local's.)
+fn call_write<'pr>(node: &Node<'pr>) -> Option<(Option<Node<'pr>>, String, Node<'pr>)> {
+    node.as_call_operator_write_node()
+        .map(|w| (w.receiver(), text(&w.read_name()), w.value()))
+        .or_else(|| node.as_call_or_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
+        .or_else(|| node.as_call_and_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
+}
+
 /// The field an expression reads: `@x` or `@@x`.
 fn field_read(node: &Node<'_>) -> Option<String> {
     node.as_instance_variable_read_node().map(|n| text(&n.name())).or_else(|| node.as_class_variable_read_node().map(|n| text(&n.name())))
@@ -1037,6 +1097,18 @@ impl<'a> Visit<'a> for Sweep<'_, '_, 'a, '_> {
     }
 
     fn visit_instance_variable_operator_write_node(&mut self, node: &ruby_prism::InstanceVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'a>) {
         self.walk.expr(self.frame, &node.as_node());
     }
 
