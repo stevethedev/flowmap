@@ -2333,7 +2333,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
     // helper it calls, gets only that; a filter's redirect is not the action's own.
     #[test]
     fn an_action_that_renders_nothing_renders_its_view() {
-        let base = "class ApplicationController < ActionController::Base\n  before_action :require_login\n  after_action :track\n\n  def require_login\n    redirect_to(\"/login\")\n  end\n\n  def track\n    puts(@post)\n  end\nend\n";
+        let base = "class ApplicationController < ActionController::Base\n  before_action :require_login\n  after_action :track\n\n  def require_login\n    redirect_to(\"/login\")\n  end\n\n  def track\n    puts(@post)\n    @tracked = [@post]\n  end\nend\n";
         let posts = "class PostsController < ApplicationController\n  before_action :find_post\n\n  def show\n    @comments = Comment.where(post: @post)\n  end\n\n  def destroy\n    @post.destroy\n    go_home\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def go_home\n    redirect_to(\"/\")\n  end\nend\n";
         let src = [
             RECORDS[0],
@@ -2359,6 +2359,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
             show.contains(&format!("exchange {c}#show -> app/controllers/application_controller.rb#ApplicationController#track")),
             "{show}"
         );
+        assert!(!show.contains(&format!("show -> store:{c}#@tracked")), "an after filter's field is rendered:\n{show}");
         let destroy = trace("destroy");
         has(&destroy, &[&format!("exchange actor:Client -> {c}#destroy : ∅ -> {{\"/\", \"/login\"}}")]);
         // Not an action: a job's `perform` renders nothing.
