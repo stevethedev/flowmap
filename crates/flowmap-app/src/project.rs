@@ -1212,7 +1212,11 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let p = Project::open(&root).unwrap();
         let ids: Vec<&str> = p.cases.keys().map(String::as_str).collect();
-        assert_eq!(ids, ["flowmap", "flowmap-app", "open-folder"]);
+        assert_eq!(
+            ids,
+            ["flowmap", "flowmap-app", "open-folder"],
+            "a use case was added to or removed from .flowmap/use-cases.toml: list it here"
+        );
         let mut opts = flowmap_core::Options::new(flowmap_core::Tier::One, flowmap_core::Level::Function);
         opts.catalog = p.catalog.clone();
         for (id, case) in &p.cases {
