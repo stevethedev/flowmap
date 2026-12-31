@@ -137,7 +137,8 @@ npm run changeset                                # a changelog note for a change
   `Sidekiq::Job` gives `perform_async`), then with no receiver by `Kernel` (`puts`). A constant the code gives a value
   (`LIMIT = 5`, facts.rs `values`, by its full name, looked up from where it is written) keys nothing. Ruby's own
   mutators and copies on what an outside call handed back (`JSON.parse(s)[k] = v`, `.dup`) are Ruby's, unless an entry
-  covers the call (walk.rs `keyed_on`), and listed when the value is a library's (`Subscription.retrieve(id).delete`). Built in:
+  covers the call (walk.rs `goes_to_catalog`); such a mutator, not a copy, is listed when the value is a library's
+  (`Subscription.retrieve(id).delete`). Built in:
   `params` is the Client's (an exchange), `render`, `redirect_to`, `head`, `send_data`, `send_file` deliver to the use
   case's actor through every caller (a keyword argument is the last argument), ActiveRecord's queries and writes, by
   name, ask the Database, a class's own one handing back an object of the class (`Order.find(id).pay` runs `Order#pay`),

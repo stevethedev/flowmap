@@ -2167,14 +2167,20 @@ annotate store:app.rb#App.@a : updates {a} from {x}
     }
 
     // A library method named like one of Ruby's mutators (`delete`) changes what it is called on as Ruby's would, and is
-    // still listed for a person to teach; one on what Ruby's own library handed back (`JSON.parse`) is not.
+    // still listed for a person to teach; one on what Ruby's own library handed back (`JSON.parse`) is not, nor is a
+    // copy (`dup`), which is never a library's request.
     #[test]
     fn a_library_method_named_like_a_mutator_is_still_listed() {
-        let cancel = "class Cancel\n  def self.run(id, s)\n    Stripe::Subscription.retrieve(id).delete\n    JSON.parse(s).delete(\"k\")\n  end\nend\n";
+        let cancel = "class Cancel\n  def self.run(id, s)\n    Stripe::Subscription.retrieve(id).delete\n    Stripe::Subscription.retrieve(s).dup\n    JSON.parse(s).delete(\"k\")\n  end\nend\n";
         let m = cataloged(&[("lib/cancel.rb", cancel)], "lib/cancel.rb#Cancel.run", "Host", "");
         let keys: Vec<String> =
             m.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{}.{}", k.module, k.function)).collect();
-        assert_eq!(keys, ["Stripe.Subscription.retrieve", "Stripe.Subscription.retrieve.delete"], "{:?}", m.unknown_calls());
+        assert_eq!(
+            keys,
+            ["Stripe.Subscription.retrieve", "Stripe.Subscription.retrieve.delete", "Stripe.Subscription.retrieve"],
+            "{:?}",
+            m.unknown_calls()
+        );
     }
 
     // A taught entry on a mutator's name wins over Ruby's own mutator.
