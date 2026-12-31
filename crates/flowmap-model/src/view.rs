@@ -714,7 +714,7 @@ mod tests {
         let model = Model::new(Parts {
             actors: vec![
                 "actor User : entry a.ts#f".into(),
-                "actor User : answers env.args".into(),
+                "actor User : handler a.ts:3".into(),
                 "actor Terminal : receives print!".into(),
                 "actor Terminal : receives println!".into(),
             ],
