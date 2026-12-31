@@ -1202,9 +1202,24 @@ part items of order
 
     #[test]
     fn ruby_s_own_globals_are_no_stores() {
-        for global in
-            ["$stdout", "$stderr", "$stdin", "$0", "$PROGRAM_NAME", "$LOAD_PATH", "$LOADED_FEATURES", "$!", "$-w", "$VERBOSE", "$DEBUG"]
-        {
+        for global in [
+            "$stdout",
+            "$stderr",
+            "$stdin",
+            "$0",
+            "$PROGRAM_NAME",
+            "$LOAD_PATH",
+            "$LOADED_FEATURES",
+            "$!",
+            "$-w",
+            "$VERBOSE",
+            "$DEBUG",
+            "$PROCESS_ID",
+            "$LAST_MATCH_INFO",
+            "$INPUT_RECORD_SEPARATOR",
+            "$PID",
+            "$MATCH",
+        ] {
             let src = format!("def go(x)\n  {global} = x\n  {global}\nend\n");
             let t = trace(&[("app.rb", &src)], "app.rb#go");
             assert!(!t.contains("store:"), "{global}\n{t}");

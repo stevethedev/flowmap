@@ -344,7 +344,7 @@ impl Reader {
 
 /// Ruby's own global variables, which the interpreter sets or reads: never the code's stores. Punctuation and
 /// digit ones (`$!`, `$0`, `$;`) and the `$-w` switches are Ruby's too.
-const RUBYS_GLOBALS: [&str; 14] = [
+const RUBYS_GLOBALS: [&str; 36] = [
     "$stdout",
     "$stderr",
     "$stdin",
@@ -356,9 +356,32 @@ const RUBYS_GLOBALS: [&str; 14] = [
     "$FILENAME",
     "$SAFE",
     "$KCODE",
+    // `require "English"`: long names for the punctuation ones (`$PROCESS_ID` is `$$`).
     "$ERROR_INFO",
     "$ERROR_POSITION",
+    "$FS",
+    "$FIELD_SEPARATOR",
+    "$OFS",
+    "$OUTPUT_FIELD_SEPARATOR",
+    "$RS",
+    "$INPUT_RECORD_SEPARATOR",
+    "$ORS",
+    "$OUTPUT_RECORD_SEPARATOR",
+    "$INPUT_LINE_NUMBER",
+    "$NR",
+    "$LAST_READ_LINE",
+    "$DEFAULT_OUTPUT",
+    "$DEFAULT_INPUT",
+    "$PID",
+    "$PROCESS_ID",
     "$CHILD_STATUS",
+    "$LAST_MATCH_INFO",
+    "$IGNORECASE",
+    "$ARGV",
+    "$MATCH",
+    "$PREMATCH",
+    "$POSTMATCH",
+    "$LAST_PAREN_MATCH",
 ];
 
 /// Whether the global `name` (with its `$`) is one of Ruby's own.
