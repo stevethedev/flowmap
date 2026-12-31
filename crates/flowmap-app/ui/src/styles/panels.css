@@ -318,6 +318,7 @@ aside p {
   margin-top: 8px;
 }
 .teach input.field,
+.teach textarea.field,
 .teach textarea.toml {
   display: block;
   width: 100%;
@@ -383,4 +384,54 @@ aside p {
 .suggestions .what small.reach {
   font-family: var(--sans);
   color: var(--ink);
+}
+
+/* Buttons for the selected box, in one row that wraps; a question one of them asks takes a row of its own. */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+}
+.actions .confirm {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+/* Boxes picked on the canvas for a group: framed as the canvas marks them, dashed in the selection's colour. */
+.picked {
+  border: 1.5px dashed var(--select);
+  border-radius: var(--radius-lg);
+  padding: 4px 12px;
+  margin-bottom: 16px;
+}
+.picked .actions {
+  margin: 6px 0 8px;
+}
+
+/* The group panel: words, not code, in its fields; one spacing for labels, the list and kept patterns. */
+.group-panel .field {
+  font-family: var(--sans);
+}
+.group-panel label[for] {
+  margin: 12px 0 4px;
+}
+.group-panel legend {
+  padding: 0;
+}
+.group-panel .choice {
+  margin: 6px 0;
+}
+.group-panel .choice.is-held {
+  color: var(--mute);
+}
+.group-panel .why {
+  color: var(--mute);
+}
+.group-panel .kept {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 6px 0;
 }

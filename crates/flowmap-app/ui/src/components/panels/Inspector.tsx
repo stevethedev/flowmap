@@ -7,6 +7,8 @@ import { useUi } from "../../ui";
 import { DataSet, NoteLine } from "../DataSet";
 import { Glyph } from "../Glyph";
 import { canStart } from "../../model/start";
+import { groupable, pickedParent } from "../../model/groups";
+import { useState } from "react";
 import { CodePlaces } from "./CodePlaces";
 import { FromCatalog } from "./FromCatalog";
 import { RenameDatum } from "./RenameDatum";
@@ -65,6 +67,100 @@ function BoxHead({
   );
 }
 
+/** What the Inspector offers for groups (design: Groups); absent where none can be made (the system view, a preview). */
+export interface GroupActions {
+  /** Boxes Shift- or Cmd-clicked on the canvas, siblings. */
+  readonly picked: readonly string[];
+  /** Opens the group panel for `parent`, editing `group` when named, with `ticked` ticked. */
+  readonly onGroup: (parent: string, group: string | null, ticked: readonly string[]) => void;
+  /** Takes the group out of groups.toml; null, or why not. */
+  readonly onRemove: (group: string) => Promise<string | null>;
+  readonly onClearPicked: () => void;
+}
+
+/** The boxes picked on the canvas, and Group… for them. */
+function Picked({ groups, boxOf }: { groups: GroupActions; boxOf: Map<string, VisibleBox> }): React.JSX.Element | null {
+  const parent = pickedParent(groups.picked, boxOf);
+  if (parent === null) return null;
+  const n = groups.picked.length;
+  return (
+    <section className="picked" aria-label="Picked boxes">
+      <p className="kind">
+        {n} {n === 1 ? "box" : "boxes"} picked: {groups.picked.map((id) => boxOf.get(id)?.label ?? id).join(", ")}
+      </p>
+      <div className="actions">
+        <button
+          className="act"
+          onClick={() => {
+            groups.onGroup(parent, null, groups.picked);
+          }}
+        >
+          Group {n === 1 ? "it" : `these ${n}`}…
+        </button>
+        <button className="act ghost" onClick={groups.onClearPicked}>
+          Clear
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** Edit and Remove for a group box; Remove asks once more. */
+function GroupButtons({ box, groups }: { box: VisibleBox; groups: GroupActions }): React.JSX.Element {
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <>
+      <button
+        className="act ghost"
+        onClick={() => {
+          if (box.parent !== null) groups.onGroup(box.parent, box.id, []);
+        }}
+      >
+        Edit group…
+      </button>
+      {confirming ? (
+        <p className="confirm">
+          Remove {box.label}? Its boxes stay, in {box.parent === "." ? "the system" : "their folder"}.{" "}
+          <button
+            className="act"
+            onClick={() => {
+              void groups.onRemove(box.id).then((e) => {
+                setError(e);
+                setConfirming(false);
+              });
+            }}
+          >
+            Remove
+          </button>{" "}
+          <button
+            className="act ghost"
+            onClick={() => {
+              setConfirming(false);
+            }}
+          >
+            Keep
+          </button>
+        </p>
+      ) : (
+        <button
+          className="act ghost"
+          onClick={() => {
+            setConfirming(true);
+          }}
+        >
+          Remove group
+        </button>
+      )}
+      {error && (
+        <p className="error confirm" role="alert">
+          {error}
+        </p>
+      )}
+    </>
+  );
+}
+
 export function Inspector({
   view,
   sel,
@@ -72,6 +168,7 @@ export function Inspector({
   onSelect,
   onStart,
   pointing,
+  groups,
 }: {
   view: View;
   sel: Selection;
@@ -81,6 +178,7 @@ export function Inspector({
   onStart?: (id: string) => void;
   /** A broken use case being repaired by picking its function (design: Teaching Flowmap, Upkeep). */
   pointing?: { title: string; point: (id: string) => void } | undefined;
+  groups?: GroupActions | undefined;
 }): React.JSX.Element {
   const ui = useUi();
   const label = (id: string): string => boxOf.get(id)?.label ?? id;
@@ -109,9 +207,11 @@ export function Inspector({
     </section>
   );
   const sinceBlock = ui.since && <SinceSummary since={ui.since} label={label} onSelect={onSelect} />;
+  const pickedBlock = groups && <Picked groups={groups} boxOf={boxOf} />;
   if (!sel) {
     return (
       <aside>
+        {pickedBlock}
         {traceBlock}
         {sinceBlock}
         <h2>{view.actors.length > 0 ? "Use case" : "Nothing selected"}</h2>
@@ -194,39 +294,53 @@ export function Inspector({
     <aside>
       {traceBlock}
       <BoxHead box={b} path={crumbs(b.id, boxOf).slice(0, -1)} onSelect={onSelect} />
+      {pickedBlock}
       <p className="ev">{b.id}</p>
       <CodePlaces target={{ kind: "box", id: b.id }} />
       <FromCatalog target={{ kind: "box", id: b.id }} />
-      {b.children > 0 && (
-        <button
-          className="act"
-          onClick={() => {
-            ui.toggle(b.id, !b.open);
-          }}
-        >
-          {b.open ? "Close" : "Open"}
-        </button>
-      )}
-      {onStart && canStart(b) && (
-        <button
-          className="act ghost"
-          onClick={() => {
-            onStart(b.id);
-          }}
-        >
-          Start a use case here
-        </button>
-      )}
-      {pointing && canStart(b) && (
-        <button
-          className="act"
-          onClick={() => {
-            pointing.point(b.id);
-          }}
-        >
-          Point {pointing.title} here
-        </button>
-      )}
+      <div className="actions">
+        {b.children > 0 && (
+          <button
+            className="act"
+            onClick={() => {
+              ui.toggle(b.id, !b.open);
+            }}
+          >
+            {b.open ? "Close" : "Open"}
+          </button>
+        )}
+        {onStart && canStart(b) && (
+          <button
+            className="act ghost"
+            onClick={() => {
+              onStart(b.id);
+            }}
+          >
+            Start a use case here
+          </button>
+        )}
+        {groups && groupable(b, boxOf) && b.parent !== null && !groups.picked.includes(b.id) && (
+          <button
+            className="act ghost"
+            onClick={() => {
+              if (b.parent !== null) groups.onGroup(b.parent, null, [b.id]);
+            }}
+          >
+            Group with siblings…
+          </button>
+        )}
+        {groups && b.kind === "group" && <GroupButtons key={b.id} box={b} groups={groups} />}
+        {pointing && canStart(b) && (
+          <button
+            className="act"
+            onClick={() => {
+              pointing.point(b.id);
+            }}
+          >
+            Point {pointing.title} here
+          </button>
+        )}
+      </div>
       {notes.length > 0 && <h3>Annotations</h3>}
       {notes.map((n, i) => (
         <div key={i} className="ann">

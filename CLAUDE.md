@@ -540,7 +540,10 @@ npm run changeset                                # a changelog note for a change
    App: `Project.groups`, `Job.groups` and `Job::tree`, command `group_problems` (Diagnostics lists them); a change to
    `groups.toml` alone redraws without running the use case (`Project::analyzes_alike`, `Analysis::regroup`). Dashed in
    the webview (`.box.k-group`) and the SVG export. Fixture fixtures/groups/project (`use-case.json`), tests/groups.rs.
-   Not yet: making groups in the app, groups in the system view.
+   Made in the app too (`grouping.rs`: `draft`, `written`, `removed`; `project::{append_group, replace_group, remove_group}`
+   through toml_edit; commands `group_draft`, `save_group`, `remove_group`): the Inspector's "Group with siblings…", "Edit
+   group…", "Remove group", Shift/Cmd/Ctrl-click to pick siblings (`model/groups.ts`), `GroupPanel`. Not yet: groups in the
+   system view.
 
 ## Code rules
 

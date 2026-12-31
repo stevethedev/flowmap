@@ -33,6 +33,8 @@ import type {
   UpdateProgress,
   UpdateSettings,
   GroupProblem,
+  GroupDraft,
+  GroupEdit,
 } from "./types";
 
 /** The editor code opens in, and the ones Flowmap knows, as `[id, name]`. */
@@ -71,6 +73,12 @@ export const backend = {
   saveEntry: (toml: string, site: string): Promise<boolean> => invoke<boolean>("save_entry", { toml, site }),
   /** What no longer holds of the project's groups in `.flowmap/groups.toml`; nothing is changed. */
   groupProblems: (): Promise<GroupProblem[]> => invoke<GroupProblem[]>("group_problems"),
+  /** What the group panel lists for `parent`, a box on screen (the system or a folder), editing group box `group` when named. */
+  groupDraft: (parent: string, group: string | null): Promise<GroupDraft> => invoke<GroupDraft>("group_draft", { parent, group }),
+  /** Writes the group to `.flowmap/groups.toml`; the diagram is drawn again with it. True when an update will redraw it. */
+  saveGroup: (edit: GroupEdit): Promise<boolean> => invoke<boolean>("save_group", { edit }),
+  /** Takes group box `group` out of `.flowmap/groups.toml`; as `saveGroup`, true when an update will redraw. */
+  removeGroup: (group: string): Promise<boolean> => invoke<boolean>("remove_group", { group }),
   /** The project's catalog entries and Flowmap's own, each with its use across every use case. */
   catalogEntries: (): Promise<CatalogList> => invoke<CatalogList>("catalog_entries"),
   /** Removes the project's entry `kind` number `index`, if it still reads as `expect` (its row's `text`). */

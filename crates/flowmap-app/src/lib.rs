@@ -7,6 +7,7 @@
 mod commands;
 mod editor;
 mod find;
+mod grouping;
 mod project;
 mod start;
 mod store;
@@ -540,10 +541,7 @@ fn watch(app: &AppHandle, state: &App, root: &std::path::Path) {
                 if !changes.is_empty() {
                     drop(app.emit("flowmap://sources", ()));
                 }
-                // Only the groups changed: the analysis on screen is drawn again with them, not run again.
-                if !(after == AfterSettings::Regroup && changes.is_empty() && regroup(&app, &root)) {
-                    reanalyze(&app, &root, &changes);
-                }
+                redraw_after(&app, &root, after, &changes);
             }
         }
     });
@@ -869,6 +867,16 @@ fn reread(app: &AppHandle, root: &std::path::Path) -> AfterSettings {
     after
 }
 
+/// Redraws the use case on screen after `changes` and settings read again as `after`: when only the groups
+/// changed, the analysis on screen is drawn again with them (`regroup`), else it runs again. Gives back what
+/// `reanalyze` does.
+pub(crate) fn redraw_after(app: &AppHandle, root: &std::path::Path, after: AfterSettings, changes: &FileChanges) -> bool {
+    if after == AfterSettings::Regroup && changes.is_empty() && regroup(app, root) {
+        return true;
+    }
+    reanalyze(app, root, changes)
+}
+
 /// Draws the analysis on screen again with the project's groups, which are all that changed, and tells the
 /// webview to redraw. False when the use case should run instead: no analysis of a use case is on screen, or
 /// the one on screen is a last good diagram kept over a file that does not parse (a run says so again).
@@ -1139,6 +1147,9 @@ pub fn run() -> tauri::Result<()> {
             commands::key_reach,
             commands::catalog_entries,
             commands::group_problems,
+            commands::group_draft,
+            commands::save_group,
+            commands::remove_group,
             commands::remove_entry,
             commands::replace_entry,
             commands::provenance,
@@ -1213,6 +1224,10 @@ mod bindings {
             Updated::decl(&cfg),
             Diagnostics::decl(&cfg),
             flowmap_core::groups::GroupProblem::decl(&cfg),
+            grouping::GroupDraft::decl(&cfg),
+            grouping::DraftChild::decl(&cfg),
+            grouping::DraftGroup::decl(&cfg),
+            grouping::GroupEdit::decl(&cfg),
             flowmap_core::diagnostics::Broken::decl(&cfg),
             flowmap_core::diagnostics::Unresolved::decl(&cfg),
             flowmap_core::diagnostics::Stage::decl(&cfg),

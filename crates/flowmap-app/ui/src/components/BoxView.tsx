@@ -42,6 +42,7 @@ export const BoxView = memo(function BoxView({ data, selected }: NodeProps<BoxNo
     `lvl-${shownLevel(zoomLevel, { selected: isSelected, mark })}`,
     b.open ? "is-open" : "is-closed",
     isSelected ? "is-selected" : "",
+    ui.pickedBoxes.has(b.id) ? "is-picked" : "",
     focus && !focus.boxes.has(b.id) ? "is-dimmed" : "",
     gaps.length > 0 ? "has-gap" : "",
     faded && !b.open ? "is-faded" : "",

@@ -36,13 +36,21 @@ pub struct Group {
     /// Globs matched against a child's own name: `flowmap-lang-*`, `*.ts`.
     pub members: Vec<String>,
     pub note: Option<String>,
+    /// Its place among the file's `[[group]]` tables, for writing it again (design: Groups, making them in the app).
+    pub index: usize,
 }
 
 impl Group {
     /// Whether the child named `name` (a folder's name without its `/`, or a file's) is one of this group's.
     #[must_use]
     pub fn holds(&self, name: &str) -> bool {
-        self.members.iter().any(|m| glob(m, name).is_some())
+        self.pattern_holding(name).is_some()
+    }
+
+    /// The first member, as written, that matches the child named `name`.
+    #[must_use]
+    pub fn pattern_holding(&self, name: &str) -> Option<&str> {
+        self.members.iter().map(String::as_str).find(|m| glob(m, name).is_some())
     }
 }
 
@@ -92,7 +100,8 @@ fn slug(name: &str) -> String {
 }
 
 /// A child's own name: `b` for `a/b/`, `c.ts` for `a/c.ts`.
-fn own_name(id: &str) -> &str {
+#[must_use]
+pub fn own_name(id: &str) -> &str {
     id.trim_end_matches('/').rsplit('/').next().unwrap_or(id)
 }
 
@@ -128,7 +137,7 @@ impl Groups {
             return Err(format!("more than {MAX_GROUPS} groups"));
         }
         let mut out: Vec<Group> = Vec::new();
-        for r in file.group {
+        for (index, r) in file.group.into_iter().enumerate() {
             let name = r.name.trim().to_owned();
             let bad = |why: &str| Err(format!("group `{}`: {why}", name.chars().filter(|c| !c.is_control()).collect::<String>()));
             if name.is_empty() || name.chars().count() > MAX_NAME {
@@ -158,9 +167,21 @@ impl Groups {
             if out.iter().any(|g| g.id == id) {
                 return bad("another group of the same parent has the same name");
             }
-            out.push(Group { id, name, parent, members: r.members, note: r.note });
+            out.push(Group { id, name, parent, members: r.members, note: r.note, index });
         }
         Ok(Self(out))
+    }
+
+    /// The parent a group of box `parent` (a box id of a use case analyzing `source`: `.` or a folder) is written
+    /// with in `groups.toml`, from the project's root: the inverse of `for_source`'s rebasing.
+    #[must_use]
+    pub fn project_parent(source: &str, parent: &str) -> String {
+        let src = source.trim_matches('/').trim_start_matches("./");
+        match (src, parent) {
+            ("" | ".", p) => p.to_owned(),
+            (s, ".") => format!("{s}/"),
+            (s, p) => format!("{s}/{p}"),
+        }
     }
 
     /// The groups as seen from a use case analyzing `source` (a folder of the project, `.` for its root): parents
@@ -299,6 +320,32 @@ parent = "crates"
         assert!(g.for_source("crates/flowmap-cli").is_empty());
         let top = Groups::parse("[[group]]\nname = \"A\"\nparent = \".\"\nmembers = [\"a\"]").unwrap();
         assert!(top.for_source("sub").is_empty());
+    }
+
+    #[test]
+    fn a_box_parent_is_written_from_the_projects_root() {
+        assert_eq!(Groups::project_parent(".", "."), ".");
+        assert_eq!(Groups::project_parent(".", "crates/"), "crates/");
+        assert_eq!(Groups::project_parent("src", "."), "src/");
+        assert_eq!(Groups::project_parent("./src/", "data/"), "src/data/");
+        // Rebasing what it writes gives the box back.
+        let g = Groups::parse("[[group]]\nname = \"A\"\nparent = \"src/data/\"\nmembers = [\"a\"]").unwrap();
+        assert_eq!(g.for_source("src").list().first().map(|g| g.parent.as_str()), Some("data/"));
+        assert_eq!(own_name("src/data/"), "data");
+        assert_eq!(own_name("src/app.ts"), "app.ts");
+    }
+
+    #[test]
+    fn each_group_knows_its_place_in_the_file() {
+        let g = Groups::parse(TEXT).unwrap();
+        let places: Vec<usize> = g.list().iter().map(|g| g.index).collect();
+        assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
+        // Rebasing leaves some out but keeps each one's place.
+        let two = Groups::parse(
+            "[[group]]\nname = \"A\"\nparent = \"x/\"\nmembers = [\"a\"]\n[[group]]\nname = \"B\"\nparent = \"y/\"\nmembers = [\"b\"]",
+        )
+        .unwrap();
+        assert_eq!(two.for_source("y").list().first().map(|g| g.index), Some(1));
     }
 
     #[test]

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Selection } from "../../model/selection";
 import { box, view } from "../../model/test-data";
 import { renderInUi } from "../test-ui";
-import { Inspector } from "./Inspector";
+import { Inspector, type GroupActions } from "./Inspector";
 
 afterEach(cleanup);
 
@@ -68,5 +68,60 @@ describe("pointing a broken use case at a function from the Inspector", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "Point Digest here" }));
     expect(point).toHaveBeenCalledWith("src/a.ts#pay");
+  });
+});
+
+describe("groups from the Inspector", () => {
+  const sys = box(".", { kind: "system", label: "flowmap", open: true, children: 2 });
+  const core = box("core/", { kind: "folder", label: "core/", parent: ".", children: 1 });
+  const cli = box("cli/", { kind: "folder", label: "cli/", parent: ".", children: 1 });
+  const group = box("group:.|front", { kind: "group", label: "Front", parent: ".", children: 1, note: "What people run" });
+  const all = [sys, core, cli, group];
+  const byId = new Map(all.map((b) => [b.id, b]));
+  const actions = (picked: readonly string[] = []): GroupActions => ({
+    picked,
+    onGroup: vi.fn<GroupActions["onGroup"]>(),
+    onRemove: vi.fn<GroupActions["onRemove"]>(() => Promise.resolve(null)),
+    onClearPicked: vi.fn<GroupActions["onClearPicked"]>(),
+  });
+  const show = (id: string, groups?: GroupActions): void => {
+    renderInUi(<Inspector view={view({ boxes: all })} sel={{ kind: "box", id }} boxOf={byId} onSelect={() => {}} groups={groups} />);
+  };
+
+  it("groups a folder with its siblings, and offers nothing where groups cannot be made", async () => {
+    const g = actions();
+    show("core/", g);
+    await userEvent.click(screen.getByRole("button", { name: "Group with siblings…" }));
+    expect(g.onGroup).toHaveBeenCalledWith(".", null, ["core/"]);
+    cleanup();
+    show("core/");
+    expect(screen.queryByRole("button", { name: "Group with siblings…" })).toBeNull();
+    cleanup();
+    show(".", actions());
+    expect(screen.queryByRole("button", { name: "Group with siblings…" })).toBeNull();
+  });
+
+  it("offers the boxes picked on the canvas, whatever is selected", async () => {
+    const g = actions(["core/", "cli/"]);
+    show(".", g);
+    const picked = screen.getByRole("region", { name: "Picked boxes" });
+    expect(within(picked).getByText("2 boxes picked: core/, cli/")).toBeTruthy();
+    await userEvent.click(within(picked).getByRole("button", { name: "Group these 2…" }));
+    expect(g.onGroup).toHaveBeenCalledWith(".", null, ["core/", "cli/"]);
+    await userEvent.click(within(picked).getByRole("button", { name: "Clear" }));
+    expect(g.onClearPicked).toHaveBeenCalled();
+  });
+
+  it("edits a group, and removes it only once asked again", async () => {
+    const g = actions();
+    show(group.id, g);
+    await userEvent.click(screen.getByRole("button", { name: "Edit group…" }));
+    expect(g.onGroup).toHaveBeenCalledWith(".", "group:.|front", []);
+    await userEvent.click(screen.getByRole("button", { name: "Remove group" }));
+    expect(g.onRemove).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    await userEvent.click(screen.getByRole("button", { name: "Remove group" }));
+    await userEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(g.onRemove).toHaveBeenCalledWith("group:.|front");
   });
 });

@@ -7,6 +7,7 @@ import { GLIDE_MS, motionMs, shouldGlide, type Arrow, type Shown } from "../mode
 import { showsMinimap } from "../model/zoom";
 import { FocusContext, useHoverFocus } from "../hooks/useHoverFocus";
 import { useZoomLevel } from "../hooks/useZoomLevel";
+import { isPickClick } from "../model/groups";
 import { escapeLetsGoOfLine, exchangePickedBy, type Selection } from "../model/selection";
 import type { View, VisibleBox } from "../types";
 import { BoxView, type BoxNode } from "./BoxView";
@@ -89,6 +90,7 @@ export function Canvas({
   placed,
   routes,
   onSelect,
+  onPick,
   onMoveEnd,
 }: {
   view: View;
@@ -99,6 +101,8 @@ export function Canvas({
   routes: ReadonlyMap<string, Route>;
   /** Stable across renders: the edges hold it. */
   onSelect: (s: Selection) => void;
+  /** A box Shift-, Cmd- or Ctrl-clicked, picked for a group (design: Groups); without it such a click selects. */
+  onPick?: ((id: string) => void) | undefined;
   onMoveEnd: () => void;
 }): React.JSX.Element {
   // The zoom as a CSS variable, for what Overview draws at a fixed size on screen; set on the
@@ -177,8 +181,12 @@ export function Canvas({
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable
-        onNodeClick={(_, n) => {
-          onSelect({ kind: "box", id: n.id });
+        // The app picks boxes itself: React Flow's own multi-selection would mark boxes the app does not know of.
+        multiSelectionKeyCode={null}
+        selectionKeyCode={null}
+        onNodeClick={(e, n) => {
+          if (onPick && isPickClick(e)) onPick(n.id);
+          else onSelect({ kind: "box", id: n.id });
         }}
         onEdgeClick={(_, e) => {
           // The line selects its first exchange; each row of its card selects its own.
