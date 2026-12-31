@@ -118,7 +118,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, names: &Names) -> Result<Mod
         params.insert(p.name.clone(), d);
         given.insert(d);
     }
-    let (mut got, updated) = walk.enter(Callee { file, fact: m }, params);
+    let (mut got, updated) = walk.enter(Callee::defined(file, m), params);
     let mut parts = walk.parts;
     parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
     // What the entry changed of what it was given is got back by the actor (Rule 5.4).
@@ -445,6 +445,136 @@ part items of order
         assert!(t.contains("gap app.rb#App.run : dynamic-dispatch other.total"), "{t}");
         assert!(!t.contains("gap app.rb#App.each_line"), "{t}");
         assert!(t.contains("gap app.rb#App.run : unresolved-call Shared.go is defined in 2 files"), "{t}");
+    }
+
+    // Methods are looked up through superclasses and mixins; `self`, and its instance variables, are the object's.
+
+    #[test]
+    fn an_inherited_method_runs_on_the_subclass_object_and_its_fields_are_the_subclass_s() {
+        let src = [(
+            "app.rb",
+            "class Base\n  def initialize(items)\n    @items = items\n  end\n\n  def top\n    @items.first\n  end\nend\n\nclass Cart < Base\n  def total\n    top\n  end\nend\n\nclass App\n  def self.run(items)\n    cart = Cart.new(items)\n    cart.total\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> app.rb#Base#initialize : {cart, items} -> ∅"), "{t}");
+        assert!(t.contains("exchange app.rb#Base#initialize -> store:app.rb#Cart#@items : {items} -> ∅"), "{t}");
+        assert!(t.contains("exchange app.rb#Cart#total -> app.rb#Base#top : {cart} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#Base#top -> store:app.rb#Cart#@items : ∅ -> {items#2}"), "{t}");
+        assert!(!t.contains("store:app.rb#Base#@items"), "{t}");
+    }
+
+    #[test]
+    fn a_call_on_self_reaches_the_subclass_s_method_first() {
+        let src = [(
+            "app.rb",
+            "class Base\n  def run(x)\n    step(x)\n  end\n\n  def step(x)\n    x\n  end\nend\n\nclass Cart < Base\n  def step(x)\n    @last = x\n  end\nend\n\nclass App\n  def self.go(x)\n    Cart.new.run(x)\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.go");
+        assert!(t.contains("exchange app.rb#Base#run -> app.rb#Cart#step : {"), "{t}");
+        assert!(!t.contains("-> app.rb#Base#step"), "{t}");
+    }
+
+    #[test]
+    fn modules_mixed_in_answer_in_ruby_s_order() {
+        let mixin = |how: &str| {
+            format!(
+                "module Loud\n  def say(x)\n    @loud = x\n  end\n\n  def shout(x)\n    @loud = x\n  end\nend\n\nclass Cart\n  {how} Loud\n\n  def say(x)\n    @quiet = x\n  end\nend\n\nclass App\n  def self.go(x)\n    cart = Cart.new\n    cart.say(x)\n    cart.shout(x)\n  end\nend\n"
+            )
+        };
+        let included = trace(&[("app.rb", mixin("include").as_str())], "app.rb#App.go");
+        assert!(included.contains("exchange app.rb#App.go -> app.rb#Cart#say : {"), "{included}");
+        assert!(included.contains("exchange app.rb#App.go -> app.rb#Loud#shout : {"), "{included}");
+        assert!(included.contains("exchange app.rb#Loud#shout -> store:app.rb#Cart#@loud : {x} -> ∅"), "{included}");
+        let prepended = trace(&[("app.rb", mixin("prepend").as_str())], "app.rb#App.go");
+        assert!(prepended.contains("exchange app.rb#App.go -> app.rb#Loud#say : {"), "{prepended}");
+        assert!(!prepended.contains("app.rb#Cart#say"), "{prepended}");
+    }
+
+    #[test]
+    fn a_module_extended_or_a_superclass_s_own_methods_answer_the_class() {
+        let src = [(
+            "app.rb",
+            "module Finder\n  def find(id)\n    @all.fetch(id)\n  end\nend\n\nclass Base\n  def self.build(x)\n    new(x)\n  end\n\n  def initialize(x)\n    @x = x\n  end\n\n  def x\n    @x\n  end\nend\n\nclass User < Base\n  extend Finder\nend\n\nclass App\n  def self.go(id)\n    [User.find(id), User.build(id).x]\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.go");
+        assert!(t.contains("exchange app.rb#App.go -> app.rb#Finder#find : {id} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#Finder#find -> store:app.rb#User.@all : ∅ -> "), "{t}");
+        assert!(t.contains("exchange app.rb#App.go -> app.rb#Base.build : {id} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#Base#initialize -> store:app.rb#User#@x : {id} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn an_inherited_attr_and_a_field_s_class_written_in_a_superclass_answer_the_subclass() {
+        let src = [(
+            "app.rb",
+            "class Repo\n  def save(x)\n    @rows = x\n  end\nend\n\nclass Base\n  attr_reader :items\n\n  def initialize(items)\n    @items = items\n    @repo = Repo.new\n  end\nend\n\nclass Cart < Base\n  def keep\n    @repo.save(items)\n  end\nend\n\nclass App\n  def self.go(items)\n    Cart.new(items).keep\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.go");
+        assert!(t.contains("exchange app.rb#Cart#keep -> store:app.rb#Cart#@items : ∅ -> {items#2}"), "{t}");
+        assert!(t.contains("exchange app.rb#Cart#keep -> app.rb#Repo#save : {"), "{t}");
+    }
+
+    #[test]
+    fn mixins_and_superclasses_are_constants_looked_up_lexically() {
+        let src = [(
+            "app.rb",
+            "module Shop\n  module Count\n    def count(x)\n      @n = x\n    end\n  end\n\n  class Base\n    def base(x)\n      @b = x\n    end\n  end\n\n  class Cart < Base\n    include Count\n  end\nend\n\nclass App\n  def self.go(x)\n    cart = Shop::Cart.new\n    cart.count(x)\n    cart.base(x)\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.go");
+        assert!(t.contains("exchange app.rb#App.go -> app.rb#Shop::Count#count : {"), "{t}");
+        assert!(t.contains("exchange app.rb#App.go -> app.rb#Shop::Base#base : {"), "{t}");
+    }
+
+    #[test]
+    fn super_runs_the_next_method_up_with_the_same_or_the_written_arguments() {
+        let cases = [
+            ("save(doc)", "super", "save(doc)", "{Cart.new(), doc}"),
+            ("save(doc, tag = nil)", "super(doc)", "save(doc, tag)", "{Cart.new(), doc}"),
+            ("save(doc, tag = nil)", "super(tag)", "save(doc, tag)", "{Cart.new(), tag}"),
+        ];
+        for (def, call, used, given) in cases {
+            let src = format!(
+                "class Base\n  def save(doc)\n    @docs = doc\n  end\nend\n\nclass Cart < Base\n  def {def}\n    {call}\n  end\nend\n\nclass App\n  def self.go(doc, tag)\n    Cart.new.{used}\n  end\nend\n"
+            );
+            let t = trace(&[("app.rb", src.as_str())], "app.rb#App.go");
+            assert!(t.contains(&format!("exchange app.rb#Cart#save -> app.rb#Base#save : {given} -> ")), "{call}\n{t}");
+            assert!(t.contains("exchange app.rb#Base#save -> store:app.rb#Cart#@docs : "), "{call}\n{t}");
+        }
+    }
+
+    #[test]
+    fn super_hands_on_the_method_s_block() {
+        for call in ["super", "super()", "super(&block)"] {
+            let params = if call.contains('&') { "(&block)" } else { "" };
+            let src = format!(
+                "class Base\n  def each_item\n    yield @items\n  end\nend\n\nclass Cart < Base\n  def each_item{params}\n    {call}\n  end\nend\n\nclass App\n  def self.go\n    Cart.new.each_item {{ |i| @seen = i }}\n    nil\n  end\nend\n"
+            );
+            let t = trace(&[("app.rb", src.as_str())], "app.rb#App.go");
+            assert!(t.contains("exchange app.rb#App.go -> store:app.rb#App.@seen : {items} -> ∅"), "{call}\n{t}");
+            assert!(!t.contains("unresolved-call yield"), "{call}\n{t}");
+        }
+    }
+
+    #[test]
+    fn extend_self_and_include_in_class_self_give_a_class_its_own_methods() {
+        let src = [(
+            "app.rb",
+            "module Util\n  extend self\n\n  def clean(x)\n    @last = x\n  end\nend\n\nmodule Find\n  def find(x)\n    @found = x\n  end\nend\n\nclass User\n  class << self\n    include Find\n  end\nend\n\nclass App\n  def self.go(x)\n    [Util.clean(x), User.find(x)]\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.go");
+        assert!(t.contains("exchange app.rb#App.go -> app.rb#Util#clean : {x} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#App.go -> app.rb#Find#find : {x} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#Find#find -> store:app.rb#User.@found : {x} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn super_into_a_class_the_code_does_not_define_is_a_gap() {
+        let src = [(
+            "app.rb",
+            "class User < ActiveRecord::Base\n  def save(doc)\n    @doc = doc\n    super\n  end\nend\n\nclass App\n  def self.go(doc)\n    User.new.save(doc)\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.go");
+        assert!(t.contains("gap app.rb#User#save : unresolved-call super User#save reaches no method of the code"), "{t}");
     }
 
     // Blocks given to the code's methods run where the method yields, in the frame that writes them.
