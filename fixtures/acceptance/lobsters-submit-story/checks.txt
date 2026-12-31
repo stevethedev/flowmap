@@ -9,27 +9,38 @@ line actor Client : answers Base.params
 line actor Database : answers Base.save
 line actor Database : answers Base.where
 line actor Queue : receives Base.perform_later
-# 1. The Client gets back only what the action renders or redirects to (Rails ignores what it returns): the preview's
-#    `render`, the story's page, the new user's mod mail.
-line exchange actor:Client -> app/controllers/stories_controller.rb#StoriesController#create : ∅ -> {action, action#2, layout, mod_mail_path(), story_short_id_path()}
-# 2. The story is made for the logged-in user from what the Client posted, its tags looked up in the Database.
+# 1. The Client gets back only what the action and its filters render or redirect to (Rails ignores what they return):
+#    the login page and the front page from the before filters, the preview's `render`, the story's page, the new
+#    user's mod mail.
+line exchange actor:Client -> app/controllers/stories_controller.rb#StoriesController#create : ∅ -> {"/", "/login", action, action#2, layout, mod_mail_path(), story_short_id_path()}
+# 2. Before the action, the Authenticatable concern's `before_action` finds the user by the session's token and keeps
+#    it in `@user`, which the action reads.
+line exchange app/controllers/stories_controller.rb#StoriesController#create -> app/controllers/concerns/authenticatable.rb#Authenticatable#authenticate_user : ∅ -> ∅
+line exchange app/controllers/concerns/authenticatable.rb#Authenticatable#authenticate_user -> actor:Database : {session_token} -> {user#2}
+line exchange app/controllers/concerns/authenticatable.rb#Authenticatable#authenticate_user -> store:app/controllers/stories_controller.rb#StoriesController#@user : {user#2} -> ∅
+edge app/controllers/stories_controller.rb#StoriesController#create -> app/controllers/concerns/authenticatable.rb#Authenticatable#require_logged_in_user
+# 3. The story is made for the logged-in user from what the Client posted, its tags looked up in the Database.
 line annotate app/controllers/stories_controller.rb#StoriesController#create : creates {Story.new()} from {user}
 edge app/controllers/stories_controller.rb#StoriesController#create -> app/controllers/stories_controller.rb#StoriesController#update_story_attributes
 edge app/controllers/stories_controller.rb#StoriesController#update_story_attributes -> app/controllers/stories_controller.rb#StoriesController#story_params
 line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Client : ∅ -> {params()}
 line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Database : {active, ps, tag} -> {where()}
-# 3. A story posted recently with the same URL is found in the Database.
+# 4. A story posted recently with the same URL is found in the Database.
 edge app/controllers/stories_controller.rb#StoriesController#create -> app/models/story.rb#Story#already_posted_recently?
 edge app/models/story.rb#Story#similar_stories -> app/models/story.rb#Story.find_similar_by_url
 starts exchange app/models/story.rb#Story.find_similar_by_url -> actor:Database : {
-# 4. It is saved, and both jobs are handed the story: its card and, after five minutes, its webmention.
+# 5. It is saved, and both jobs are handed the story: its card and, after five minutes, its webmention. Saving runs
+#    the model's callbacks, and its `after_commit` hands the story to the job that fetches its text.
 line exchange app/controllers/stories_controller.rb#StoriesController#create -> actor:Database : {story} -> {save()}
 line exchange app/controllers/stories_controller.rb#StoriesController#create -> actor:Queue : {story} -> ∅
+line exchange app/controllers/stories_controller.rb#StoriesController#create -> app/models/story.rb#Story#enqueue_sync_story_text : {story} -> ∅
+line exchange app/models/story.rb#Story#enqueue_sync_story_text -> actor:Queue : {story} -> ∅
 edge app/controllers/stories_controller.rb#StoriesController#create -> extras/routes.rb#Routes.title_path
 # Other actions, views and tests are not reached.
 forbid #show
 forbid app/views/
 forbid spec/
-# Calls on what a model's columns and associations hand back: Tier 1 does not know their classes, and the code
-# defines methods of those names.
-gaps-only dynamic-dispatch app/controllers/stories_controller.rb#StoriesController#create, dynamic-dispatch app/controllers/stories_controller.rb#StoriesController#preview, dynamic-dispatch app/controllers/stories_controller.rb#StoriesController#update_resubmit_comment_attributes, dynamic-dispatch app/models/story.rb#Story#already_posted_recently?, dynamic-dispatch app/models/story.rb#Story#most_recent_similar, dynamic-dispatch app/models/story.rb#Story#similar_stories, dynamic-dispatch app/models/story.rb#Story#title_as_slug, dynamic-dispatch app/models/story.rb#Story.find_similar_by_url, dynamic-dispatch extras/utils.rb#Utils.normalize
+# Calls on what a model's columns, associations, cookies and session hand back: Tier 1 does not know their classes,
+# and the code defines methods of those names. `markeddown_description`'s `super` is the column's reader, which
+# ActiveRecord makes. `log_moderation` creates a Moderation, whose `after_create` is a lambda the walk does not run.
+gaps-only dynamic-dispatch app/controllers/application_controller.rb#ApplicationController#agent_is_spider?, dynamic-dispatch app/controllers/application_controller.rb#ApplicationController#clear_session_cookie, dynamic-dispatch app/controllers/application_controller.rb#ApplicationController#clear_session_cookie?, dynamic-dispatch app/controllers/application_controller.rb#ApplicationController#refill_story_page_cache, dynamic-dispatch app/controllers/application_controller.rb#ApplicationController#remove_unknown_cookies, dynamic-dispatch app/controllers/concerns/authenticatable.rb#Authenticatable#authenticate_user, dynamic-dispatch app/controllers/stories_controller.rb#StoriesController#create, dynamic-dispatch app/controllers/stories_controller.rb#StoriesController#update_resubmit_comment_attributes, dynamic-dispatch app/models/keystore.rb#Keystore.incremented_value_for, dynamic-dispatch app/models/link.rb#Link.recreate_from_story!, dynamic-dispatch app/models/short_id.rb#ShortId::CandidateId#valid?, dynamic-dispatch app/models/story.rb#Story#already_posted_recently?, dynamic-dispatch app/models/story.rb#Story#bust_comment_redirect_cache, dynamic-dispatch app/models/story.rb#Story#fix_bogus_chars, dynamic-dispatch app/models/story.rb#Story#log_moderation, dynamic-dispatch app/models/story.rb#Story#most_recent_similar, dynamic-dispatch app/models/story.rb#Story#similar_stories, dynamic-dispatch app/models/story.rb#Story#title=, dynamic-dispatch app/models/story.rb#Story#title_as_slug, dynamic-dispatch app/models/story.rb#Story#update_cached_columns, dynamic-dispatch app/models/story.rb#Story#update_score_and_recalculate!, dynamic-dispatch app/models/story.rb#Story.find_similar_by_url, dynamic-dispatch app/models/vote.rb#Vote.on, dynamic-dispatch extras/routes.rb#Routes.title_path, dynamic-dispatch extras/routes.rb#Routes.title_url, dynamic-dispatch extras/utils.rb#Utils.normalize, unresolved-call app/models/story.rb#Story#log_moderation, unresolved-call app/models/story.rb#Story#markeddown_description

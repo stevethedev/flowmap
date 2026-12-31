@@ -120,10 +120,13 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
         params.insert(p.name.clone(), d);
         given.insert(d);
     }
-    let (mut got, changes) = walk.enter(Callee::defined(file, m), params);
+    let action = in_controller(&index, m);
+    // Rails runs a controller's filters around its action.
+    let filters = m.owner.as_deref().filter(|_| action).map(|owner| index.filters(owner, &m.name)).unwrap_or_default();
+    let (mut got, changes) = walk.enter(Callee::defined(file, m), params, &filters);
     let mut parts = walk.parts;
     // Rails sends what a controller's action renders or redirects to, not what the action returns.
-    if in_controller(&index, m) {
+    if action {
         got.clear();
     }
     parts.code.entry(entry.entry.clone()).or_insert_with(|| at.clone());
@@ -2266,6 +2269,97 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         };
         assert_eq!(got("app/controllers/posts_controller.rb#PostsController#create"), "∅ -> {\"/posts\"}");
         assert_eq!(got("app/controllers/posts_controller.rb#PostsController#show"), "∅ -> {204}");
+    }
+
+    // Rails runs a controller's filters around its action, in the action's frame: a concern's `included` filter, the
+    // class's own, a block filter, and after filters; `only:`, `except:` and `skip_` decide which run.
+    #[test]
+    fn a_controller_s_filters_run_around_its_action() {
+        let auth = (
+            "app/controllers/concerns/auth.rb",
+            "module Auth\n  extend ActiveSupport::Concern\n\n  included do\n    before_action :authenticate\n  end\n\n  def authenticate\n    @user = User.find_by(token: params[:token])\n  end\nend\n",
+        );
+        let base = (
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n  include Auth\n  after_action :track\n  before_action :require_login\n  before_action do\n    @seen = true\n  end\n\n  def track\n    puts(@user, params[:id])\n  end\n\n  def require_login\n    path = \"/login\"\n    redirect_to(path)\n    path\n  end\nend\n",
+        );
+        let posts = "class PostsController < ApplicationController\n  before_action :find_post, only: [:show]\n  after_action :echo, only: [:show]\n  skip_before_action :authenticate, only: :index\n  before_action do\n    @page = params[:page]\n  end\n\n  def create\n    Post.create(author: @user, page: @page)\n  end\n\n  def index\n    head 200\n  end\n\n  def show\n    render(json: @post)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def echo\n    @post\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/user.rb", "class User < ApplicationRecord\nend\n"),
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            auth,
+            base,
+            ("app/controllers/posts_controller.rb", posts),
+        ];
+        let trace = |action: &str| {
+            cataloged(&src, &format!("app/controllers/posts_controller.rb#PostsController#{action}"), "Client", "")
+                .trace_at(Level::Function)
+                .to_string()
+        };
+        let create = trace("create");
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        has(
+            &create,
+            &[
+                &format!("exchange {c}#create -> app/controllers/concerns/auth.rb#Auth#authenticate : ∅ -> ∅"),
+                &format!("exchange app/controllers/concerns/auth.rb#Auth#authenticate -> store:{c}#@user : {{find_by()}} -> ∅"),
+                &format!("exchange {c}#create -> store:{c}#@user : ∅ -> {{user}}"),
+                &format!("exchange {c}#create -> store:{c}#@page : {{page?}} -> ∅"),
+                &format!("exchange {c}#create -> app/controllers/application_controller.rb#ApplicationController#track : ∅ -> ∅"),
+                // What a filter returns is dropped, but what it redirects to is the Client's.
+                &format!(
+                    "exchange {c}#create -> app/controllers/application_controller.rb#ApplicationController#require_login : ∅ -> {{path}}"
+                ),
+                // A block filter written in another file is not run, and says so.
+                &format!("gap {c}#create : unresolved-call ApplicationController before_action block not run"),
+            ],
+        );
+        assert!(!create.contains("#find_post"), "find_post runs only for show:\n{create}");
+        let index = trace("index");
+        assert!(!index.contains("#authenticate"), "index skips authenticate:\n{index}");
+        assert!(index.contains("ApplicationController#track"), "{index}");
+        let show = trace("show");
+        assert!(show.contains(&format!("{c}#show -> {c}#find_post")), "show runs find_post");
+        // `echo` returns the post the action rendered: it delivered nothing itself, so it hands back nothing.
+        has(&show, &[&format!("exchange {c}#show -> {c}#echo : ∅ -> ∅")]);
+    }
+
+    // Saving, creating, updating or destroying one of a model's objects runs the callbacks Rails runs for it, `on:`
+    // deciding which.
+    #[test]
+    fn a_model_s_callbacks_run_when_it_is_saved() {
+        let story = "class Story < ApplicationRecord\n  before_validation :normalize\n  after_commit :enqueue_sync, on: :create\n  after_destroy :cleanup\n  after_create -> { Audit.create(story: self) }\n  after_save :touch_up\n\n  def normalize\n    puts(self)\n  end\n\n  def enqueue_sync\n    SyncJob.perform_later(self)\n  end\n\n  def cleanup\n    puts(id)\n  end\n\n  def touch_up; end\n\n  def publish\n    update(published: true)\n  end\nend\n";
+        let job = ("app/jobs/sync_job.rb", "class SyncJob < ActiveJob::Base\n  def perform(story); end\nend\n");
+        let svc = "class Submit\n  def self.run(title)\n    story = Story.new(title: title)\n    story.save\n    Story.create(title: title)\n  end\nend\n";
+        let twice = ("lib/story_ext.rb", "class Story\n  def touch_up; end\nend\n");
+        let src = [RECORDS[0], ("app/models/story.rb", story), job, ("app/services/submit.rb", svc), twice];
+        let m = cataloged(&src, "app/services/submit.rb#Submit.run", "Host", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let s = "app/models/story.rb#Story";
+        has(
+            &t,
+            &[
+                &format!("exchange app/services/submit.rb#Submit.run -> {s}#normalize : {{create(), story}} -> ∅"),
+                &format!("exchange {s}#enqueue_sync -> actor:Queue : {{create(), story}} -> ∅"),
+            ],
+        );
+        assert!(!t.contains("#cleanup"), "no destroy, no after_destroy:\n{t}");
+        has(
+            &t,
+            &[
+                "gap app/services/submit.rb#Submit.run : unresolved-call Story after_create lambda not run",
+                "gap app/services/submit.rb#Submit.run : unresolved-call touch_up defined in 2 files",
+            ],
+        );
+        let queues: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| t.target).collect();
+        // Once for the save, once for the create.
+        assert_eq!(queues, [Some("sync-job".to_owned()), Some("sync-job".to_owned())]);
+        // An update is no create: `on: :create` keeps the commit callback off it.
+        let publish = cataloged(&src, "app/models/story.rb#Story#publish", "Host", "").trace_at(Level::Function).to_string();
+        // `normalize` puts the entry's own object, which is no datum: its `puts` is what shows it ran.
+        assert!(publish.contains("actor Terminal : receives puts"), "{publish}");
+        assert!(!publish.contains("#enqueue_sync"), "{publish}");
     }
 
     // A taught entry on a mutator's name wins over Ruby's own mutator.

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::facts::{FileFacts, Link, MethodFact, is_rubys_global};
+use crate::facts::{CallbackFact, FileFacts, HOOKS, Link, MethodFact, Named, is_rubys_global};
 
 /// A method a call reaches: its box id, its file and its facts, and what `self` is in it: the class the call
 /// was looked up on (`on`, an inherited method runs on the subclass's objects) and whether `self` is that class
@@ -32,6 +32,25 @@ impl Callee<'_> {
     pub(crate) fn id(&self) -> String {
         format!("{}#{}", self.file, self.fact.local_id())
     }
+}
+
+/// A callback on a chain: the file that declares it, the callback, and the method it runs, `None` for its block or
+/// lambda.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hooked<'c> {
+    pub(crate) file: &'c str,
+    pub(crate) fact: &'c CallbackFact,
+    pub(crate) method: Option<&'c Named>,
+}
+
+/// Where something is written, for ordering a class body's callbacks and mixins: its file's place in path order, then
+/// its byte offset.
+type Place = (usize, u32);
+
+/// What a class body writes that puts callbacks on its chain: a callback, with its file, or a module it mixes in.
+enum Written<'c> {
+    Callback(&'c str, &'c CallbackFact),
+    Mixin(&'c str),
 }
 
 /// What a call's name finds.
@@ -84,6 +103,8 @@ pub(crate) struct Index<'c> {
     /// Each of the code's global variables, with its home: the first file (in path order) that writes it, else the
     /// first that reads it. Its store is there. An alias's reads and writes are its global's.
     globals: BTreeMap<&'c str, &'c str>,
+    /// The Rails callbacks each class or module declares, in the order written, with their files and places.
+    callbacks: BTreeMap<&'c str, Vec<(Place, &'c str, &'c CallbackFact)>>,
     /// `alias $new $old`: the global each new name is, by its new name. A name aliased again is the last alias's (in
     /// path order, then the order written), as Ruby points it there from then on.
     global_aliases: BTreeMap<&'c str, &'c str>,
@@ -96,6 +117,8 @@ struct Links<'c> {
     includes: Vec<&'c str>,
     prepends: Vec<&'c str>,
     extends: Vec<&'c str>,
+    /// The modules it includes or prepends, with where each is written: their callbacks join its chain there.
+    mixed: Vec<(Place, &'c str)>,
 }
 
 /// What `attr_*` methods there are for a field.
@@ -115,7 +138,7 @@ pub(crate) struct AttrCall {
 impl<'c> Index<'c> {
     pub(crate) fn new(facts: &'c BTreeMap<String, FileFacts>) -> Self {
         let mut index = Self::default();
-        for (file, f) in facts {
+        for (rank, (file, f)) in facts.iter().enumerate() {
             for owner in &f.owners {
                 index.owners.entry(owner.as_str()).or_insert(file.as_str());
             }
@@ -126,6 +149,9 @@ impl<'c> Index<'c> {
                 if !m.singleton && m.owner.is_some() {
                     index.instance_names.insert(m.name.clone());
                 }
+            }
+            for c in &f.callbacks {
+                index.callbacks.entry(c.owner.as_str()).or_default().push(((rank, c.at), file.as_str(), c));
             }
             for a in &f.attrs {
                 let access = index.attrs.entry((a.owner.as_str(), a.singleton, a.name.as_str())).or_default();
@@ -151,7 +177,7 @@ impl<'c> Index<'c> {
             }
         }
         // Classes are looked up once every file's owners are known.
-        for l in facts.values().flat_map(|f| &f.links) {
+        for (rank, l) in facts.values().enumerate().flat_map(|(rank, f)| f.links.iter().map(move |l| (rank, l))) {
             let Some((&owner, _)) = index.owners.get_key_value(l.owner.as_str()) else { continue };
             let (target, links) = match index.constant(l.nesting.as_deref(), &l.written) {
                 Some(target) => (target, index.links.entry(owner).or_default()),
@@ -162,8 +188,14 @@ impl<'c> Index<'c> {
                 Link::Superclass => {
                     links.superclass.get_or_insert(target);
                 }
-                Link::Include => links.includes.push(target),
-                Link::Prepend => links.prepends.push(target),
+                Link::Include => {
+                    links.includes.push(target);
+                    links.mixed.push(((rank, l.at), target));
+                }
+                Link::Prepend => {
+                    links.prepends.push(target);
+                    links.mixed.push(((rank, l.at), target));
+                }
                 Link::Extend => links.extends.push(target),
             }
         }
@@ -221,6 +253,97 @@ impl<'c> Index<'c> {
         }
         chain.extend(above);
         chain
+    }
+
+    /// The callbacks Rails runs on `class`'s objects, in the order it chains them: the superclass's, then the class
+    /// body's in the order written, a module's (a concern's `included` block) where it is included or prepended. A
+    /// module already on the chain is not added again, as Ruby mixes it in once.
+    fn callback_chain(&self, class: &str) -> Vec<(&'c str, &'c CallbackFact)> {
+        let mut chain = Vec::new();
+        self.chain_callbacks(class, &mut chain, &mut BTreeSet::new());
+        chain
+    }
+
+    /// `callback_chain`, adding to `chain`; `seen` holds the classes and modules already on it, so a module the
+    /// superclass mixed in is not chained again, and a class that is its own superclass stops.
+    fn chain_callbacks(&self, class: &str, chain: &mut Vec<(&'c str, &'c CallbackFact)>, seen: &mut BTreeSet<&'c str>) {
+        let Some((&class, _)) = self.owners.get_key_value(class) else { return };
+        if !seen.insert(class) {
+            return;
+        }
+        let links = self.links.get(class);
+        if let Some(above) = links.and_then(|l| l.superclass) {
+            self.chain_callbacks(above, chain, seen);
+        }
+        // What the body writes, in order: its callbacks and the modules it mixes in. A sort keeps `include A, B`'s
+        // facts in their order, `B` first, as Ruby includes it first.
+        let mut body: Vec<(Place, Written<'c>)> = Vec::new();
+        body.extend(self.callbacks.get(class).into_iter().flatten().map(|&(at, file, fact)| (at, Written::Callback(file, fact))));
+        body.extend(links.into_iter().flat_map(|l| &l.mixed).map(|&(at, module)| (at, Written::Mixin(module))));
+        body.sort_by_key(|(at, _)| *at);
+        for (_, written) in body {
+            match written {
+                Written::Callback(file, fact) => chain.push((file, fact)),
+                Written::Mixin(module) => self.chain_callbacks(module, chain, seen),
+            }
+        }
+    }
+
+    /// The filters a controller `class` runs around its `action`: those before it (`before_action`, `around_action`)
+    /// and those after it, in order. A `prepend_` one goes before all others so far, and a `skip_` one takes the earlier ones of its
+    /// methods off, both for the actions their `only:` and `except:` name.
+    pub(crate) fn filters(&self, class: &str, action: &str) -> (Vec<Hooked<'c>>, Vec<Hooked<'c>>) {
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for (file, fact) in self.callback_chain(class) {
+            let applies = (fact.only.is_empty() || fact.only.iter().any(|a| a == action)) && !fact.except.iter().any(|a| a == action);
+            let list = match fact.hook.as_str() {
+                "before_action" | "around_action" => &mut before,
+                "after_action" => &mut after,
+                _ => continue,
+            };
+            if !applies {
+                continue;
+            }
+            if fact.skip {
+                let skipped = |h: &Hooked<'c>| h.method.is_some_and(|m| fact.methods.iter().any(|s| s.name == m.name));
+                list.retain(|h: &Hooked<'c>| h.fact.hook != fact.hook || !skipped(h));
+                continue;
+            }
+            let hooked = Self::hooked(file, fact);
+            if fact.prepend {
+                list.splice(0..0, hooked);
+            } else {
+                list.extend(hooked);
+            }
+        }
+        (before, after)
+    }
+
+    /// A callback's methods, or its block or lambda.
+    fn hooked(file: &'c str, fact: &'c CallbackFact) -> Vec<Hooked<'c>> {
+        if fact.body.is_some() {
+            vec![Hooked { file, fact, method: None }]
+        } else {
+            fact.methods.iter().map(|m| Hooked { file, fact, method: Some(m) }).collect()
+        }
+    }
+
+    /// The callbacks a model `class` runs on a call that may do any of `events` (`create`, `update`, `destroy`,
+    /// `validate`), in the order Rails runs them on one: validations, saves, then commits. A callback's `on:` narrows
+    /// its events. A block or lambda is among them, though the walk does not run it.
+    pub(crate) fn model_hooks(&self, class: &str, events: &[&str]) -> Vec<Hooked<'c>> {
+        let mut out: Vec<(usize, Hooked<'c>)> = Vec::new();
+        for (file, fact) in self.callback_chain(class) {
+            let Some(order) = HOOKS.iter().position(|(h, _)| *h == fact.hook) else { continue };
+            let Some((_, runs_on)) = HOOKS.get(order) else { continue };
+            let runs = |e: &&str| runs_on.contains(e) && (fact.on.is_empty() || fact.on.iter().any(|o| o == e));
+            if fact.skip || !events.iter().any(runs) {
+                continue;
+            }
+            out.extend(Self::hooked(file, fact).into_iter().map(|h| (order, h)));
+        }
+        out.sort_by_key(|(order, _)| *order);
+        out.into_iter().map(|(_, h)| h).collect()
     }
 
     /// The outside classes and modules `owner`'s methods (its own when `own`) may come from, nearest first, as
@@ -472,6 +595,36 @@ mod tests {
         let chain: Vec<&str> = index.ancestors("C", false).into_iter().map(|(o, _)| o).collect();
         assert_eq!(chain, ["C", "B", "A"]);
         assert_eq!(index.ancestors("D", false), [("D", false)]);
+    }
+
+    // Rails chains a controller's filters from the superclass down, each class body's in the order written, a
+    // concern's where it is included and a `prepend_` one first; `skip_` and `except:` take some off for an action.
+    // A model's run in Rails' order whatever order they are written in, blocks and lambdas among them.
+    #[test]
+    fn callbacks_chain_in_the_order_rails_runs_them() {
+        let code = read(&[
+            ("app/controllers/concerns/auth.rb", "module Auth\n  included do\n    before_action :auth\n  end\nend\n"),
+            (
+                "app/controllers/base.rb",
+                "class Base\n  before_action :first\n  include Auth\n  before_action :last\n  prepend_before_action :boot\n  after_action :track, except: [:index]\nend\n",
+            ),
+            ("app/controllers/posts.rb", "class Posts < Base\n  skip_before_action :first, only: :index\n  before_action :mine\nend\n"),
+            (
+                "app/models/story.rb",
+                "class Story\n  after_commit :sync\n  before_validation :clean\n  after_create -> { x }\n  after_save do\n  end\nend\n",
+            ),
+        ]);
+        let index = Index::new(&code);
+        let names =
+            |hs: Vec<Hooked<'_>>| hs.iter().map(|h| h.method.map_or_else(|| h.fact.hook.clone(), |m| m.name.clone())).collect::<Vec<_>>();
+        let (before, after) = index.filters("Posts", "show");
+        assert_eq!(names(before), ["boot", "first", "auth", "last", "mine"]);
+        assert_eq!(names(after), ["track"]);
+        let (before, after) = index.filters("Posts", "index");
+        assert_eq!(names(before), ["boot", "auth", "last", "mine"]);
+        assert!(after.is_empty());
+        assert_eq!(names(index.model_hooks("Story", &["create"])), ["clean", "after_create", "after_save", "sync"]);
+        assert_eq!(names(index.model_hooks("Story", &["validate"])), ["clean"]);
     }
 
     #[test]

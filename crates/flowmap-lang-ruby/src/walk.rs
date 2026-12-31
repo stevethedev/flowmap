@@ -20,9 +20,9 @@ use flowmap_model::system::kebab_name;
 use flowmap_model::unknown::{UnknownCall, one_line, widen};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
-use crate::facts::{self, MethodFact, ParamKind, constant, line_of, text};
+use crate::facts::{self, MethodFact, Named, ParamKind, constant, line_of, text};
 use crate::links::Objects;
-use crate::resolve::{AttrCall, Callee, Found, Index, Made};
+use crate::resolve::{AttrCall, Callee, Found, Hooked, Index, Made};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
 const MAX_DEPTH: usize = 24;
@@ -479,16 +479,22 @@ impl<'a, 't> Walk<'a, 't> {
         self.parts.data.len() - 1
     }
 
-    /// Runs the entry `callee` with `params` its parameters' data: the data it hands back, what it changed of data
-    /// it did not make, and what it delivered to the actor.
-    pub(crate) fn enter(&mut self, callee: Callee<'a>, params: BTreeMap<String, D>) -> (BTreeSet<D>, Changes) {
+    /// Runs the entry `callee` with `params` its parameters' data, and a controller's `filters` around it (the
+    /// filters before it, then those after): the data it hands back, what it changed of data it did not make, and
+    /// what it delivered to the actor.
+    pub(crate) fn enter(
+        &mut self,
+        callee: Callee<'a>,
+        params: BTreeMap<String, D>,
+        filters: &(Vec<Hooked<'a>>, Vec<Hooked<'a>>),
+    ) -> (BTreeSet<D>, Changes) {
         let Some(def) = self.def(callee) else { return (BTreeSet::new(), Changes::default()) };
         let mut frame = Self::frame(callee);
         // The entry's block, if it has one, is the actor's.
         frame.block = Given::Unseen;
         frame.inset = params.values().copied().collect();
         frame.env = params.into_iter().map(|(name, d)| (name, Value::of(d))).collect();
-        let (got, changes) = self.body(frame, &def);
+        let (got, changes) = self.body_around(frame, &def, filters);
         self.parts.init_only = self.inits.difference(&self.later).cloned().collect();
         (got.data, changes)
     }
@@ -530,12 +536,30 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// A method's body runs; what it hands back is its last expression's value and what its `return`s give, with
     /// what it changed in place.
-    fn body(&mut self, mut frame: Frame<'a>, def: &DefNode<'a>) -> (Value, Changes) {
+    fn body(&mut self, frame: Frame<'a>, def: &DefNode<'a>) -> (Value, Changes) {
+        self.body_around(frame, def, &(Vec::new(), Vec::new()))
+    }
+
+    /// `body`, with a controller's filters run in its frame before it and after it, as Rails runs them around an
+    /// action: each one its box asks.
+    fn body_around(
+        &mut self,
+        mut frame: Frame<'a>,
+        def: &DefNode<'a>,
+        (before, after): &(Vec<Hooked<'a>>, Vec<Hooked<'a>>),
+    ) -> (Value, Changes) {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(def.location().start_line())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
         frame.run = self.walks;
+        let at = def.location();
+        for h in before {
+            self.filter(&mut frame, h, &at);
+        }
         let tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
+        for h in after {
+            self.filter(&mut frame, h, &at);
+        }
         self.stack.pop();
         (frame.returned.or(tail), Changes { updated: frame.updated, delivered: frame.delivered })
     }
@@ -617,6 +641,86 @@ impl<'a, 't> Walk<'a, 't> {
         frame.inset.extend(&back);
         self.exchange(frame, &id, given, back, at);
         got
+    }
+
+    /// A controller's filter run in an action's `frame`, at `at` (the action's `def`, for the call; the exchange is
+    /// placed at the callback): its method on `self`, or its block, which runs only when the action's own file
+    /// declares it (its places are that file's). One the walk cannot run is a gap.
+    fn filter(&mut self, frame: &mut Frame<'a>, h: &Hooked<'a>, at: &Location<'_>) {
+        let Some(named) = h.method else {
+            if h.fact.body == Some(facts::Body::Lambda) || h.file != frame.file {
+                self.not_run(frame, h);
+                return;
+            }
+            let Some(parsed) = self.sources.parsed(h.file) else { return };
+            let mut find = FindCall { at: h.fact.at, found: None };
+            find.visit(&parsed.node());
+            if let Some(block) = find.found.and_then(|c| c.block()).and_then(|b| b.as_block_node()) {
+                self.bind_block(frame, &block, Args::default());
+                block.body().map(|b| self.expr(frame, &b));
+            }
+            return;
+        };
+        let this = frame.this.clone();
+        let me = frame.me.clone();
+        self.hook(frame, me.as_deref(), this, h, named, at);
+    }
+
+    /// A callback whose block or lambda the walk does not run: an `unresolved-call` gap on the box it runs for, so
+    /// what it does is not silently missing.
+    fn not_run(&mut self, frame: &Frame<'a>, h: &Hooked<'a>) {
+        let what = if h.fact.body == Some(facts::Body::Lambda) { "lambda" } else { "block" };
+        self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {} {} {what} not run", h.fact.owner, h.fact.hook)));
+    }
+
+    /// The callback method `named` of `h` run on `this`, an object of `class`: a call `frame`'s box makes (`at` is the
+    /// call's place in the frame), as an exchange placed where the callback names it (`:authenticate` in
+    /// `before_action :authenticate`), so each callback is its own exchange. It gets back nothing the method returns
+    /// (Rails ignores that), only what it delivered or changed. An `unresolved-call` gap when several files define
+    /// it, nothing when the code defines none.
+    fn hook(&mut self, frame: &mut Frame<'a>, class: Option<&str>, this: Value, h: &Hooked<'a>, named: &Named, at: &Location<'_>) {
+        let name = named.name.as_str();
+        let callee = match self.index.method(class, false, name) {
+            Found::One(callee) => callee,
+            Found::Several(n) => {
+                self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {name} defined in {n} files")));
+                return;
+            }
+            Found::None => return,
+        };
+        let asked = self.parts.exchanges.len();
+        let had = frame.delivered.clone();
+        let returned = self.call_method(frame, callee, this, Args::default(), at, Handed::None);
+        let site = (self.file_id(h.file), named.at);
+        let id = callee.id();
+        if let Some(x) = self.parts.exchanges.get_mut(asked..).and_then(|xs| xs.iter_mut().rev().find(|x| x.answerer == id)) {
+            // What it returned is dropped, unless the callback itself delivered it to the actor.
+            x.got.retain(|d| !returned.data.contains(d) || (frame.delivered.contains(d) && !had.contains(d)));
+            x.site = Some(site);
+            x.at = Some(site);
+            x.line = Some(format!("{}:{}", h.file, named.line));
+        }
+    }
+
+    /// The callbacks a model of `class` runs when `this`, one of its objects, is saved, created, updated, destroyed or
+    /// validated by the call `name` at `at` (Rails' persistence methods; `update_column` and its kind skip them). No
+    /// class, no callbacks; a block or lambda callback is a gap.
+    fn model_callbacks(&mut self, frame: &mut Frame<'a>, class: Option<&str>, this: &Value, name: &str, at: &Location<'_>) {
+        let Some(class) = class else { return };
+        let events: &[&str] = match name {
+            "save" | "save!" => &["create", "update"],
+            "create" | "create!" => &["create"],
+            "update" | "update!" | "update_attribute" => &["update"],
+            "destroy" | "destroy!" => &["destroy"],
+            "valid?" | "validate" | "validate!" | "invalid?" => &["validate"],
+            _ => return,
+        };
+        for h in self.index.model_hooks(class, events) {
+            match h.method {
+                Some(named) => self.hook(frame, Some(class), this.clone(), &h, named, at),
+                None => self.not_run(frame, &h),
+            }
+        }
     }
 
     /// What a call used of what its caller's block handed back: what it returned, gave the exchanges it asked below
@@ -1843,8 +1947,12 @@ impl<'a, 't> Walk<'a, 't> {
             let this = frame.this.clone();
             // Its keys are only needed for a call that leaves the code.
             let keyed = if matches!(found, Found::None) { self.self_keyed(owner.as_deref(), singleton) } else { Keyed::default() };
+            // A model saving itself (`save`, `update(paid: true)`) runs its callbacks.
+            let model = owner.clone().filter(|_| !singleton && matches!(found, Found::None));
             let written = format!("{}{name}", owner.map(|o| o + ".").unwrap_or_default());
-            return self.reach(frame, c, found, this, args, &written, &keyed);
+            let got = self.reach(frame, c, found, this.clone(), args, &written, &keyed);
+            self.model_callbacks(frame, model.as_deref(), &this, &name, &c.location());
+            return got;
         }
         let Some(receiver) = receiver else { return Value::default() };
         let class = (receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some())
@@ -1901,7 +2009,10 @@ impl<'a, 't> Walk<'a, 't> {
             return this;
         }
         let keyed = this.class.as_deref().map_or_else(Keyed::default, |class| self.class_keyed(class, false));
-        self.outside(frame, c, Some(&this), &args, &keyed)
+        let got = self.outside(frame, c, Some(&this), &args, &keyed);
+        // Saving one of a model's objects (`@story.save`) runs the model's callbacks on it.
+        self.model_callbacks(frame, this.class.as_deref(), &this, &name, &c.location());
+        got
     }
 
     /// A call on `class`, one of the code's: `new` makes one of its objects, else its own method, attribute or, when it
@@ -1917,8 +2028,14 @@ impl<'a, 't> Walk<'a, 't> {
         if let (Found::None, Some(attr)) = (&found, self.index.attr(class, true, &name)) {
             return self.attr_call(frame, Field { owner: class, own: true, name: &attr.field }, attr.writes, args, &at, false);
         }
-        let keyed = if matches!(found, Found::None) { self.class_keyed(class, true) } else { Keyed::default() };
-        self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"), &keyed)
+        let none = matches!(found, Found::None);
+        let keyed = if none { self.class_keyed(class, true) } else { Keyed::default() };
+        let got = self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"), &keyed);
+        // `Story.create(…)` saves the object it makes, which runs its callbacks.
+        if none && matches!(name.as_str(), "create" | "create!") {
+            self.model_callbacks(frame, Some(class), &got, &name, &c.location());
+        }
+        got
     }
 
     /// A call of `name` on `receiver`, an object of no known class: it may be one of the code's whose method has this
@@ -2781,6 +2898,25 @@ impl<'pr> Visit<'pr> for FindDef<'_, 'pr> {
             return;
         }
         ruby_prism::visit_def_node(self, node);
+    }
+}
+
+/// Finds a call again by where it starts: a callback's, for its block. The outermost call there is met first.
+struct FindCall<'pr> {
+    at: u32,
+    found: Option<CallNode<'pr>>,
+}
+
+impl<'pr> Visit<'pr> for FindCall<'pr> {
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        if self.found.is_some() {
+            return;
+        }
+        if node.location().start() == self.at {
+            self.found = node.as_node().as_call_node();
+            return;
+        }
+        ruby_prism::visit_call_node(self, node);
     }
 }
 
