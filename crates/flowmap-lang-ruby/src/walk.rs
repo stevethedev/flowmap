@@ -113,6 +113,8 @@ pub(crate) struct Walk<'a, 't> {
     walks: usize,
     /// Each store's datum: one for the use case, whatever object it is read through (Rule 3.2).
     stores: BTreeMap<String, D>,
+    /// The class of the objects a store holds: the one class its writes give, `None` once two differ (Rule 1.16).
+    store_classes: BTreeMap<String, Option<String>>,
     /// Store data `initialize` writes, and those written anywhere else (Rule 3.8).
     inits: BTreeSet<(String, D)>,
     later: BTreeSet<(String, D)>,
@@ -129,6 +131,7 @@ impl<'a, 't> Walk<'a, 't> {
             stack: Vec::new(),
             walks: 0,
             stores: BTreeMap::new(),
+            store_classes: BTreeMap::new(),
             inits: BTreeSet::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
@@ -285,11 +288,13 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// The field `name` read: an exchange getting its datum back, and `reads {x}` (Rule 3.3).
-    fn field_read(&mut self, frame: &Frame<'a>, name: &str, at: &Location<'_>) -> Option<D> {
+    /// It is an object of the class the store's writes give, so its methods run.
+    fn field_read(&mut self, frame: &Frame<'a>, name: &str, at: &Location<'_>) -> Option<Value> {
         let store = self.field_store(frame, name)?;
         let d = self.store_datum(frame, &store, name, at);
         self.store_read(frame, &store, d, at);
-        Some(d)
+        let class = self.store_classes.get(&store).cloned().flatten();
+        Some(Value { class, ..Value::of(d) })
     }
 
     /// `@h[:key]` and `@h.fetch(:key)`: the part `key` of the store's datum, read from the store (Rule 3.3).
@@ -329,8 +334,18 @@ impl<'a, 't> Walk<'a, 't> {
             x.written = Some(d);
         }
         // `initialize` writing its own class's field sets the object up (Rule 3.8).
-        let own = frame.init && store.contains('#') && !name.starts_with("@@");
+        let own = frame.init && !name.starts_with("@@");
         if own { &mut self.inits } else { &mut self.later }.insert((store.clone(), d));
+        if let Some(class) = &value.class {
+            self.store_classes
+                .entry(store.clone())
+                .and_modify(|held| {
+                    if held.as_ref() != Some(class) {
+                        *held = None;
+                    }
+                })
+                .or_insert_with(|| Some(class.clone()));
+        }
         self.parts.store_updates.entry((store, d)).or_default().extend(written);
     }
 
@@ -452,7 +467,7 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(frame.this.clone());
         }
         if let Some(name) = field_read(node) {
-            return Some(self.field_read(frame, &name, &node.location()).map(Value::of).unwrap_or_default());
+            return Some(self.field_read(frame, &name, &node.location()).unwrap_or_default());
         }
         if let Some(c) = node.as_call_node() {
             return Some(self.call(frame, &c));
@@ -512,7 +527,7 @@ impl<'a, 't> Walk<'a, 't> {
             let value = self.bound(frame, &value);
             self.field_write(frame, &name, &value, &at);
             return Some(match old {
-                Some(o) => Value::of(o).or(value),
+                Some(o) => o.or(value),
                 None => value,
             });
         }

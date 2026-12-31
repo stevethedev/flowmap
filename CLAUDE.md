@@ -122,7 +122,8 @@ npm run changeset                                # a changelog note for a change
   frame. Instance and class variables are stores (Rule 3), one per class field, in the file that first opens the class:
   `store:<file>#Cart#@items` (an instance's), `Cart.@x` (the class's own, in `def self.x`), `Cart.@@x`; data are named
   without the `@`, `@h.fetch(:k)` reads part `k`, `initialize` writing its own `@x` is initialization (Rule 3.8; a
-  class variable is not), and `new` gets nothing back from `initialize`. Not yet: `attr_reader`/`attr_accessor`
+  class variable is not), and `new` gets nothing back from `initialize`. A field read is an object of the one class its
+  writes give (`@repo = Repo.new`), so `@repo.save` runs `Repo#save` in any method; two classes are none. Not yet: `attr_reader`/`attr_accessor`
   methods, mutating calls on a field (`@items << x`, Rule 5), globals, superclasses and mixins, blocks given to the
   code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.

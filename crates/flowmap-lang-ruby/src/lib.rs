@@ -498,6 +498,32 @@ part items of order
     }
 
     #[test]
+    fn a_field_s_object_runs_its_class_s_methods() {
+        let src = [
+            ("app.rb", "class App\n  def run(x)\n    @repo = Repo.new\n    @repo.save(x)\n  end\nend\n"),
+            ("repo.rb", "class Repo\n  def save(x)\n    puts(x)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("exchange app.rb#App#run -> repo.rb#Repo#save : {repo, x} -> {puts()}"), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn what_initialize_makes_a_field_runs_in_later_methods() {
+        let src = [
+            (
+                "app.rb",
+                "class App\n  def self.start(x)\n    App.new.run(x)\n  end\n\n  def initialize\n    @repo = Repo.new\n  end\n\n  \
+                 def run(x)\n    @repo.save(x)\n  end\nend\n",
+            ),
+            ("repo.rb", "class Repo\n  def save(x)\n    puts(x)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.start");
+        assert!(t.contains("exchange app.rb#App#run -> repo.rb#Repo#save : {repo, x} -> {puts()}"), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {
