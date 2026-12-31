@@ -2163,10 +2163,18 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let svc = "class Svc\n  def self.run(body, x, y)\n    data = JSON.parse(body)\n    data[\"seen\"] = x\n    list = Redis.new.lrange(\"k\", 0, -1).dup\n    list << y\n    [data, list]\n  end\nend\n";
         let src = [("lib/svc.rb", svc)];
         let t = cataloged(&src, "lib/svc.rb#Svc.run", "Host", "").trace_at(Level::Function).to_string();
-        let made = t.lines().find(|l| l.starts_with("annotate lib/svc.rb#Svc.run : creates")).unwrap_or_default();
-        for d in ["body", "x", "y"] {
-            assert!(made.contains(d), "`{d}` missing from `{made}` in\n{t}");
-        }
+        has(&t, &["annotate lib/svc.rb#Svc.run : creates {_} from {body, x, y}"]);
+    }
+
+    // A library method named like one of Ruby's mutators (`delete`) changes what it is called on as Ruby's would, and is
+    // still listed for a person to teach; one on what Ruby's own library handed back (`JSON.parse`) is not.
+    #[test]
+    fn a_library_method_named_like_a_mutator_is_still_listed() {
+        let cancel = "class Cancel\n  def self.run(id, s)\n    Stripe::Subscription.retrieve(id).delete\n    JSON.parse(s).delete(\"k\")\n  end\nend\n";
+        let m = cataloged(&[("lib/cancel.rb", cancel)], "lib/cancel.rb#Cancel.run", "Host", "");
+        let keys: Vec<String> =
+            m.unknown_calls().iter().filter_map(|u| u.keys.first()).map(|k| format!("{}.{}", k.module, k.function)).collect();
+        assert_eq!(keys, ["Stripe.Subscription.retrieve", "Stripe.Subscription.retrieve.delete"], "{:?}", m.unknown_calls());
     }
 
     // A taught entry on a mutator's name wins over Ruby's own mutator.

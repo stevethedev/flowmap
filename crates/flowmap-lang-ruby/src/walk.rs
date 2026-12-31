@@ -1878,7 +1878,7 @@ impl<'a, 't> Walk<'a, 't> {
                 let on_self = holds_self(frame, &receiver);
                 return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, on_self);
             }
-        } else if let Some(path) = this.path.clone().filter(|p| is_constant || self.keyed_on(p, &name)) {
+        } else if let Some(path) = this.path.clone().filter(|p| is_constant || self.keyed_on(frame, c, p, &name)) {
             return self.on_outside(frame, c, &receiver, &this, &args, path);
         } else if self.index.has_instance_method(&name) && !is_constant && !own {
             self.may_be_the_codes(frame, &receiver, &name);
@@ -1967,10 +1967,22 @@ impl<'a, 't> Walk<'a, 't> {
         Some(written.split("::").map(str::to_owned).collect())
     }
 
-    /// Whether `name` called on what an outside call handed back, keyed `path`, is the catalog's: Ruby's own mutators
-    /// and copies are Ruby's (Rule 5.2), unless an entry covers the call.
-    fn keyed_on(&self, path: &[String], name: &str) -> bool {
-        !(mutates(name) || COPIES.contains(&name)) || self.covered(path, name)
+    /// Whether `c`, a call of `name` on what an outside call handed back keyed `path`, is the catalog's: Ruby's own
+    /// mutators and copies are Ruby's (Rule 5.2), unless an entry covers the call. One that is Ruby's is still listed
+    /// for a person to teach when the value is a library's, not Ruby's own (`Subscription.retrieve(id).delete`).
+    fn keyed_on(&mut self, frame: &Frame<'a>, c: &CallNode<'a>, path: &[String], name: &str) -> bool {
+        if !(mutates(name) || COPIES.contains(&name)) || self.covered(path, name) {
+            return true;
+        }
+        if let Some((module, rest)) = path.split_first()
+            && !STANDARD.contains(&module.as_str())
+        {
+            let function = rest.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join(".");
+            if !self.leads_on(module, &function) {
+                self.unknown(frame, c, module, &function);
+            }
+        }
+        false
     }
 
     /// Whether some catalog entry covers `name` called on what `path` keys.
