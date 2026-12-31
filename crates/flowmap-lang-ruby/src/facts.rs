@@ -31,8 +31,8 @@ pub(crate) struct FileFacts {
     pub(crate) globals: BTreeMap<String, bool>,
     /// `alias $new $old`, as `($new, $old)`, in the order they are written: the new name is the old global.
     pub(crate) global_aliases: Vec<(String, String)>,
-    /// The last names of the constants it gives a value (`LIMIT = 5`, `Config::LIMIT ||= 5`): no class the
-    /// catalog keys calls by.
+    /// The constants it gives a value, by their full names (`LIMIT = 5` in `module App` is `App::LIMIT`,
+    /// `Config::LIMIT ||= 5` there `App::Config::LIMIT`): no class the catalog keys calls by.
     pub(crate) values: BTreeSet<String>,
 }
 
@@ -245,6 +245,15 @@ struct Scope {
 }
 
 impl Reader {
+    /// The full name of a constant `name` written in the current scope: its class's or module's, none in a `class <<
+    /// x` or at the top.
+    fn in_scope(&self, name: &str) -> String {
+        match self.owners.last() {
+            Some(outer) if !outer.singleton => format!("{}::{name}", outer.name),
+            _ => name.to_owned(),
+        }
+    }
+
     /// The owner a nested `class`/`module` written as `path` gets: `::X` and paths inside a `class << x` start again.
     fn nested(&self, path: &Node<'_>) -> String {
         let name = constant(path);
@@ -560,22 +569,22 @@ impl<'pr> Visit<'pr> for Reader {
     }
 
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        self.values.insert(text(&node.name()));
+        self.values.insert(self.in_scope(&text(&node.name())));
         ruby_prism::visit_constant_write_node(self, node);
     }
 
     fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        self.values.insert(text(&node.name()));
+        self.values.insert(self.in_scope(&text(&node.name())));
         ruby_prism::visit_constant_or_write_node(self, node);
     }
 
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        self.values.extend(node.target().name().map(|n| text(&n)));
+        self.values.insert(self.nested(&node.target().as_node()));
         ruby_prism::visit_constant_path_write_node(self, node);
     }
 
     fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
-        self.values.extend(node.target().name().map(|n| text(&n)));
+        self.values.insert(self.nested(&node.target().as_node()));
         ruby_prism::visit_constant_path_or_write_node(self, node);
     }
 

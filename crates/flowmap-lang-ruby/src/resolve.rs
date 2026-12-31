@@ -79,7 +79,7 @@ pub(crate) struct Index<'c> {
     links: BTreeMap<&'c str, Links<'c>>,
     /// The same, where the code does not define them (`ActiveRecord::Base`, `Sidekiq::Job`), as written.
     outside: BTreeMap<&'c str, Links<'c>>,
-    /// The last names of the constants the code gives a value (`LIMIT = 5`).
+    /// The constants the code gives a value, by their full names (`App::LIMIT = 5`).
     values: BTreeSet<&'c str>,
     /// Each of the code's global variables, with its home: the first file (in path order) that writes it, else the
     /// first that reads it. Its store is there. An alias's reads and writes are its global's.
@@ -247,11 +247,6 @@ impl<'c> Index<'c> {
         out
     }
 
-    /// Whether the code gives a constant of this last name a value: it is then no class (`LIMIT = 5`).
-    pub(crate) fn is_value(&self, name: &str) -> bool {
-        self.values.contains(name)
-    }
-
     /// A module mixed in: the modules it prepends, itself, the modules it includes. One already `seen` is not met
     /// again, so a module that mixes itself in stops there.
     fn mixin<'s>(&'s self, module: &'s str, chain: &mut Vec<(&'s str, bool)>, seen: &mut BTreeSet<&'s str>) {
@@ -366,20 +361,13 @@ impl<'c> Index<'c> {
     /// The class or module a constant written inside `nesting` names: the innermost that some file opens,
     /// as Ruby looks a constant up through the lexical scope (`Store` inside `App` is `App::Store`, else `Store`).
     pub(crate) fn constant(&self, nesting: Option<&str>, written: &str) -> Option<&'c str> {
-        if let Some(top) = written.strip_prefix("::") {
-            return self.owners.get_key_value(top).map(|(name, _)| *name);
-        }
-        let mut scope = nesting.unwrap_or_default();
-        loop {
-            let full = if scope.is_empty() { written.to_owned() } else { format!("{scope}::{written}") };
-            if let Some((found, _)) = self.owners.get_key_value(full.as_str()) {
-                return Some(found);
-            }
-            if scope.is_empty() {
-                return None;
-            }
-            scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
-        }
+        lexical(nesting, written).into_iter().find_map(|full| self.owners.get_key_value(full.as_str()).map(|(name, _)| *name))
+    }
+
+    /// Whether the constant written inside `nesting` is one the code gives a value (`LIMIT = 5`), looked up as Ruby
+    /// looks a constant up: it is then no class.
+    pub(crate) fn is_value(&self, nesting: Option<&str>, written: &str) -> bool {
+        lexical(nesting, written).iter().any(|full| self.values.contains(full.as_str()))
     }
 
     /// The field the `attr_*` method `name` of `owner` reads or, named `x=`, writes: its own when `singleton`.
@@ -403,6 +391,23 @@ impl<'c> Index<'c> {
     /// Whether some class of the code has an instance method called `name`.
     pub(crate) fn has_instance_method(&self, name: &str) -> bool {
         self.instance_names.contains(name)
+    }
+}
+
+/// The full names a constant written inside `nesting` may have, innermost first, as Ruby looks it up through the
+/// lexical scope (`Store` inside `App` is `App::Store`, else `Store`); `::X` is written from the top.
+fn lexical(nesting: Option<&str>, written: &str) -> Vec<String> {
+    if let Some(top) = written.strip_prefix("::") {
+        return vec![top.to_owned()];
+    }
+    let mut names = Vec::new();
+    let mut scope = nesting.unwrap_or_default();
+    loop {
+        names.push(if scope.is_empty() { written.to_owned() } else { format!("{scope}::{written}") });
+        if scope.is_empty() {
+            return names;
+        }
+        scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
     }
 }
 

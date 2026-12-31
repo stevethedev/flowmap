@@ -4,8 +4,8 @@
 //!
 //! It reads the code ([`facts`]), finds what each call reaches ([`resolve`]) and walks a use case from its
 //! entry method ([`walk`], Rules 1, 2 and 4): the actor gives the entry its named parameters and gets back
-//! what it returns, and what it delivers. Its built-in catalog (`catalog.toml`) names Rails', ActiveRecord's,
-//! ActiveJob's, Sidekiq's, HTTP clients' and Ruby's own outside calls.
+//! what it returns, and what it delivers. Its built-in catalog (`catalog.toml`) names Rails', Active Record's,
+//! Active Job's, Sidekiq's, HTTP clients' and Ruby's own outside calls.
 //!
 //! An entry names a method by file and its Ruby name: `app/models/user.rb#Admin::User#save` for an instance
 //! method, `…#Admin::User.find` for a class method, `lib/tasks.rb#helper` at the top level.
@@ -2138,6 +2138,64 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let t = m.trace_at(Level::Function).to_string();
         has(&t, &["actor Log : receives logger.info", "exchange lib/charge.rb#Charge.run -> actor:Log : {amount} -> ∅"]);
         assert!(m.catalog_hits().iter().any(|h| h.kind == "ignore" && h.module == "Statsd"), "{:?}", m.catalog_hits());
+    }
+
+    // Rule 6.12: a fluent entry hands back its receiver with what it was given, still keyed, so the call after it
+    // reaches the catalog. `tap` hands back the receiver itself.
+    #[test]
+    fn a_fluent_call_keeps_its_receiver_keyed() {
+        let src = [(
+            "lib/fetch.rb",
+            "class Fetch\n  def self.run(uri, token)\n    conn = Faraday.new(url: uri)\n    conn.authorize(token).tap { |c| c }.get(\"/x\")\n  end\nend\n",
+        )];
+        let taught = "[[fluent]]\nmodule = \"Faraday\"\nfunction = \"authorize\"\n";
+        let m = cataloged(&src, "lib/fetch.rb#Fetch.run", "Host", taught);
+        let t = m.trace_at(Level::Function).to_string();
+        has(&t, &["exchange lib/fetch.rb#Fetch.run -> actor:Server : {\"/x\", conn, token} -> {get()}"]);
+        assert!(m.catalog_hits().iter().any(|h| h.kind == "fluent" && h.function == "authorize"), "{:?}", m.catalog_hits());
+        assert!(m.unknown_calls().is_empty(), "{:?}", m.unknown_calls());
+    }
+
+    // Rule 6.7: a block given to a call an actor answers runs, with an element of the answer.
+    #[test]
+    fn a_block_given_to_an_answered_call_runs_on_its_answer() {
+        let sweep = "class Sweep\n  def self.run\n    Order.find_each { |o| puts(o) }\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/services/sweep.rb", sweep)];
+        let t = cataloged(&src, "app/services/sweep.rb#Sweep.run", "Host", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                "exchange app/services/sweep.rb#Sweep.run -> actor:Database : ∅ -> {find_each()}",
+                "exchange app/services/sweep.rb#Sweep.run -> actor:Terminal : {o} -> ∅",
+                "part o of find_each()",
+            ],
+        );
+    }
+
+    // A constant the code gives a value is no class, where it is written: `Client = Struct.new` in one module leaves
+    // `Aws::S3::Client` an outside class elsewhere.
+    #[test]
+    fn a_value_constant_hides_only_its_own_name() {
+        let src = [
+            ("lib/app.rb", "module App\n  Client = Struct.new(:id)\nend\n"),
+            ("lib/upload.rb", "class Upload\n  def self.run(body)\n    Aws::S3::Client.new.put_object(body: body)\n  end\nend\n"),
+        ];
+        let m = cataloged(&src, "lib/upload.rb#Upload.run", "Host", "");
+        let keys: Vec<String> = m.unknown_calls().iter().map(|u| format!("{}.{}", u.keys[0].module, u.keys[0].function)).collect();
+        assert_eq!(keys, ["Aws.S3.Client.put_object"]);
+    }
+
+    // A call no entry covers hands back what the next call is keyed by: each is listed, so `Rails.logger.info` can be
+    // taught from the list, and once it is, `Rails.logger` leads on to it and is no longer listed.
+    #[test]
+    fn each_call_of_an_unknown_chain_is_listed() {
+        let src = [("lib/log.rb", "class Log\n  def self.run(x)\n    Rails.logger.info(x)\n  end\nend\n")];
+        let keys = |m: &Model| -> Vec<String> {
+            m.unknown_calls().iter().map(|u| format!("{}.{}", u.keys[0].module, u.keys[0].function)).collect()
+        };
+        assert_eq!(keys(&cataloged(&src, "lib/log.rb#Log.run", "Host", "")), ["Rails.logger", "Rails.logger.info"]);
+        let taught = "[[sink]]\nmodule = \"Rails\"\nfunction = \"logger.info\"\npayload = 0\nactor = \"Log\"\n";
+        assert!(keys(&cataloged(&src, "lib/log.rb#Log.run", "Host", taught)).is_empty());
     }
 
     #[test]

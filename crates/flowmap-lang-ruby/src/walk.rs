@@ -1834,7 +1834,8 @@ impl<'a, 't> Walk<'a, 't> {
                 found => found,
             };
             let this = frame.this.clone();
-            let keyed = self.self_keyed(owner.as_deref(), singleton);
+            // Its keys are only needed for a call that leaves the code.
+            let keyed = if matches!(found, Found::None) { self.self_keyed(owner.as_deref(), singleton) } else { Keyed::default() };
             let written = format!("{}{name}", owner.map(|o| o + ".").unwrap_or_default());
             return self.reach(frame, c, found, this, args, &written, &keyed);
         }
@@ -1852,7 +1853,7 @@ impl<'a, 't> Walk<'a, 't> {
             if let (Found::None, Some(attr)) = (&found, self.index.attr(class, true, &name)) {
                 return self.attr_call(frame, Field { owner: class, own: true, name: &attr.field }, attr.writes, args, &at, false);
             }
-            let keyed = self.class_keyed(class, true);
+            let keyed = if matches!(found, Found::None) { self.class_keyed(class, true) } else { Keyed::default() };
             return self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"), &keyed);
         }
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
@@ -1928,7 +1929,14 @@ impl<'a, 't> Walk<'a, 't> {
         path: Vec<String>,
     ) -> Value {
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
-        if !(is_constant && text(&c.name()) == "new") {
+        let name = text(&c.name());
+        // `tap` and its kind hand back the object itself, still keyed.
+        if SAME.contains(&name.as_str()) {
+            let yielded = self.yields(&name, Some(this), args);
+            self.block(frame, c, yielded);
+            return this.clone();
+        }
+        if !(is_constant && name == "new") {
             return self.outside(frame, c, Some(this), args, &Keyed { under: vec![path], listed: true, class: None });
         }
         let mut made = self.outside(frame, c, Some(this), args, &Keyed::default());
@@ -1948,12 +1956,12 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// The path the catalog keys calls on the constant `node` by, when the code does not define it: its names
-    /// (`Net::HTTP` is `["Net", "HTTP"]`). None for one the code defines, and for one of a name the code gives a
-    /// value (`LIMIT = 5`), which is no class.
+    /// (`Net::HTTP` is `["Net", "HTTP"]`). None for one the code defines, and for one it gives a value (`LIMIT =
+    /// 5`), which is no class, each looked up from where it is written.
     fn outside_path(&self, frame: &Frame<'a>, node: &Node<'_>) -> Option<Vec<String>> {
         let written = constant(node);
-        let last = written.rsplit("::").next().unwrap_or(&written);
-        if self.index.constant(frame.owner.as_deref(), &written).is_some() || self.index.is_value(last) {
+        let nesting = frame.owner.as_deref();
+        if self.index.constant(nesting, &written).is_some() || self.index.is_value(nesting, &written) {
             return None;
         }
         Some(written.split("::").map(str::to_owned).collect())
@@ -2125,9 +2133,10 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// A call that leaves the code. The catalog says what it means under the first of its `keyed` names an entry
     /// covers (Rules 6.3, 6.7, 6.8, 6.12). Else the box makes its result from what it hands the call (Rule 1.6), and
-    /// the block it is given runs where it is written, with an element of the receiver (Rule 1.17); a call on an
-    /// outside constant no entry covers or dismisses is listed for a person to teach, unless one goes on from it
-    /// (`Rails.logger` before `logger.info`): what it hands back is then keyed by it.
+    /// the block it is given runs where it is written, with an element of the receiver (Rule 1.17). A call on an
+    /// outside constant, or on what one handed back, that no entry covers or dismisses hands back what the next call
+    /// is keyed by (`Rails.logger`, then `logger.info`), and is listed for a person to teach unless an entry goes on
+    /// from it.
     fn outside(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, receiver: Option<&Value>, args: &Args, keyed: &Keyed) -> Value {
         let name = text(&c.name());
         let keys: Vec<(&str, String)> = keyed
@@ -2156,11 +2165,10 @@ impl<'a, 't> Walk<'a, 't> {
             && keyed.listed
             && !ignored
         {
-            if self.leads_on(module, function) {
-                made.path = Some(path.iter().cloned().chain([name]).collect());
-            } else if !STANDARD.contains(module) {
+            if !self.leads_on(module, function) && !STANDARD.contains(module) {
                 self.unknown(frame, c, module, function);
             }
+            made.path = Some(path.iter().cloned().chain([name]).collect());
         }
         made
     }

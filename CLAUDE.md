@@ -135,13 +135,15 @@ npm run changeset                                # a changelog note for a change
   outside class or module its class comes from (resolve.rs `outside_ancestors`: `Order < ApplicationRecord <
   ActiveRecord::Base` makes `order.save` `ActiveRecord` / `Base.save`; an outside include counts for the class's own, as
   `Sidekiq::Job` gives `perform_async`), then with no receiver by `Kernel` (`puts`). A constant the code gives a value
-  (`LIMIT = 5`, facts.rs `values`) keys nothing. Built in: `params` is the Client's (an exchange), `render`,
-  `redirect_to`, `head`, `send_data`, `send_file` deliver to the use case's actor through every caller (a keyword
-  argument is the last argument), ActiveRecord's queries and writes, by name, ask the Database, a class's own one
-  handing back an object of the class (`Order.find(id).pay` runs `Order#pay`), `perform_later` and Sidekiq's
-  `perform_async` hand the Queue the job, `Net::HTTP` and Faraday ask the Server, `File` the FileSystem, `puts` and `p`
-  the Terminal. Only a call on an outside constant, or on what one handed back, that no entry covers or dismisses is
-  listed as unknown (a model's column readers are not), and none of Ruby's own (`STANDARD`). Not yet: the Queue's target
+  (`LIMIT = 5`, facts.rs `values`, by its full name, looked up from where it is written) keys nothing. Built in:
+  `params` is the Client's (an exchange), `render`, `redirect_to`, `head`, `send_data`, `send_file` deliver to the use
+  case's actor through every caller (a keyword argument is the last argument), ActiveRecord's queries and writes, by
+  name, ask the Database, a class's own one handing back an object of the class (`Order.find(id).pay` runs `Order#pay`),
+  `perform_later` and Sidekiq's `perform_async` hand the Queue the job, `Net::HTTP` and Faraday ask the Server, `File`
+  the FileSystem, `puts` and `p` the Terminal. Only a call on an outside constant, or on what one handed back, that no
+  entry covers, dismisses or goes on from is listed as unknown (a model's column readers are not), and none of Ruby's
+  own (`STANDARD`); each call of a chain no entry covers is listed (`Rails.logger`, `Rails.logger.info`), so its last
+  call can be taught. Not yet: the Queue's target
   (joining `perform_later` to the job's `perform` in the system view), `Database.<model>` per model, `params` given by
   the actor rather than asked of it, relations as objects (`Order.where(…).each`), `ReceiptJob.set(…)`, Rails' logger,
   mailers. The
