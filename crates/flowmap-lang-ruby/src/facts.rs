@@ -528,14 +528,14 @@ impl<'pr> Visit<'pr> for Reader {
         ruby_prism::visit_class_variable_or_write_node(self, node);
     }
 
-    /// `@a, $b = x, y` writes each field as `@a = x` would; one of `@a, @b = pair`, or in parentheses, is given a
-    /// part of no class the facts can tell, and a `*@rest` an array.
+    /// `@a, $b = x, y` writes each field as `@a = x` would, and one past the values `nil`; one of `@a, @b = pair`, or
+    /// in parentheses, is given a part of no class the facts can tell, and a `*@rest` an array.
     fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
         let value = node.value();
         let values: Option<Vec<Node<'_>>> = value.as_array_node().map(|a| a.elements().iter().collect());
         let spread = values.as_ref().is_some_and(|v| v.iter().any(|e| e.as_splat_node().is_some()));
         let class = |i: Option<usize>| match (&values, i) {
-            (Some(values), Some(i)) if !spread => values.get(i).map_or(Held::Object(None), held),
+            (Some(values), Some(i)) if !spread => values.get(i).map_or(Held::Nothing, held),
             _ => Held::Object(None),
         };
         let lefts: Vec<Node<'_>> = node.lefts().iter().collect();

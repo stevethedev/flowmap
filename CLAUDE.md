@@ -198,7 +198,8 @@ npm run changeset                                # a changelog note for a change
   `English`'s `$PROCESS_ID`: `facts::is_rubys_global`) are none. Not yet: links are not per branch (a field given a
   new object in one branch of an `if` loses its links after it) or per object (`a.reset` ends what `b` holds too, and
   so does a second `initialize` run unlinking what both linked), attr and index targets of a destructuring
-  (`self.x, h[k] = a, b`), `method_missing`, `module_function`, `included` hooks, procs and lambdas held in a value
+  (`self.x, h[k] = a, b`), a method's `*args` as a new array (it holds the arguments, so `args << x` updates them),
+  `method_missing`, `module_function`, `included` hooks, procs and lambdas held in a value
   (`-> { }`), and a block's `next` and `break`.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at

@@ -1184,6 +1184,13 @@ annotate app.rb#App.go : creates {rest} from {list}
         assert!(trace(&[("app.rb", last)], "app.rb#App.go").contains("part last of list\n"));
         let splat = "class App\n  def self.go(pair)\n    a, b = *pair\n    b\n  end\nend\n";
         assert!(trace(&[("app.rb", splat)], "app.rb#App.go").contains("part b of pair\n"));
+        // A rest of several values is a new array too: changing it changes none of them.
+        let several = "class App\n  def self.go(x, y)\n    a, *rest = x, y\n    rest << 1\n    rest\n  end\nend\n";
+        let t = trace(&[("app.rb", several)], "app.rb#App.go");
+        assert!(t.contains("annotate app.rb#App.go : creates {rest} from {y}\n") && !t.contains("updates"), "{t}");
+        let yielded = "class App\n  def self.go(x, y)\n    two(x, y) { |*r| r << 1 }\n    nil\n  end\n\n  def self.two(x, y)\n    yield x, y\n  end\nend\n";
+        let t = trace(&[("app.rb", yielded)], "app.rb#App.go");
+        assert!(!t.contains("updates"), "{t}");
         // `a, b = [pair]` gives `a` the whole of `pair`.
         let listed = "class App\n  def self.go(pair)\n    a, b = [pair]\n    a\n  end\nend\n";
         assert!(trace(&[("app.rb", listed)], "app.rb#App.go").contains("exchange actor:Host -> app.rb#App.go : {pair} -> {pair}\n"));
@@ -1210,9 +1217,12 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         ] {
             assert!(t.contains(line), "{line}{t}");
         }
-        let f = facts::read("class App\n  def go(pair)\n    @a, *@rest = pair\n    $g, @c = 1, Repo.new\n  end\nend\n").unwrap();
+        let f = facts::read(
+            "class App\n  def go(pair)\n    @a, *@rest = pair\n    $g, @c = 1, Repo.new\n    @d, @e = [Repo.new]\n  end\nend\n",
+        )
+        .unwrap();
         let fields: Vec<(&str, Option<&str>)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_deref())).collect();
-        assert_eq!(fields, [("@a", None), ("@rest", Some("Array")), ("@c", Some("Repo"))]);
+        assert_eq!(fields, [("@a", None), ("@rest", Some("Array")), ("@c", Some("Repo")), ("@d", Some("Repo"))]);
         assert_eq!(f.globals.get("$g"), Some(&true));
     }
 

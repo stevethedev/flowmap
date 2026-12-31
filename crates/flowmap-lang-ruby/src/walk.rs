@@ -1428,8 +1428,8 @@ impl<'a, 't> Walk<'a, 't> {
         self.spread(frame, &targets, given.positional, &at);
     }
 
-    /// `targets` take `values` in order: those before the rest first, then those after it, and the rest what is
-    /// left. A target given nothing still binds its name, to nothing.
+    /// `targets` take `values` in order: those before the rest first, then those after it, and the rest a new array
+    /// made from what is left. A target given nothing still binds its name, to nothing.
     fn spread(&mut self, frame: &mut Frame<'a>, targets: &Spread, values: Vec<Value>, at: &Location<'_>) {
         let mut values = values.into_iter();
         for t in &targets.before {
@@ -1439,7 +1439,8 @@ impl<'a, 't> Walk<'a, 't> {
         let left: Vec<Value> = values.collect();
         let (middle, tail) = left.split_at(left.len().saturating_sub(targets.after.len()));
         if let Some(rest) = &targets.rest {
-            let v = middle.iter().cloned().fold(Value::default(), Value::or);
+            let data = middle.iter().flat_map(|v| v.data.iter().copied()).collect();
+            let v = self.new_array(frame, data, at);
             self.assign(frame, rest, v, at);
         }
         let mut tail = tail.iter().cloned();
@@ -1472,10 +1473,16 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some(rest) = &targets.rest {
             let source = path.map_or_else(|| whole.clone(), |p| self.piece(whole, p));
-            let v = self.made_from(frame, source.data, at);
-            self.ruby_own.extend(v.data.iter().map(|&d| (d, "Array".to_owned())));
+            let v = self.new_array(frame, source.data, at);
             self.assign(frame, rest, v, at);
         }
+    }
+
+    /// A `*rest`: a new array the box makes from `data`, so changing it changes none of them.
+    fn new_array(&mut self, frame: &Frame<'a>, data: BTreeSet<D>, at: &Location<'_>) -> Value {
+        let v = self.made_from(frame, data, at);
+        self.ruby_own.extend(v.data.iter().map(|&d| (d, "Array".to_owned())));
+        v
     }
 
     /// What place `key` of `whole` holds. A piece of an element is an element of its collection too (the key and the
