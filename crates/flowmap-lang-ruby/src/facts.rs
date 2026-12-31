@@ -267,7 +267,7 @@ const fn holds_no_object(value: &Node<'_>) -> bool {
 }
 
 /// The class of the object `value` makes: `K` for `K.new(…)`, Ruby's own for a literal array, hash or string.
-fn made_class(value: &Node<'_>) -> Option<String> {
+pub(crate) fn made_class(value: &Node<'_>) -> Option<String> {
     if value.as_array_node().is_some() {
         return Some("Array".to_owned());
     }

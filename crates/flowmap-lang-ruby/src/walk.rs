@@ -1833,3 +1833,31 @@ impl<'a> Visit<'a> for Sweep<'_, '_, 'a, '_> {
 
     fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'a>) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_class_a_literal_is_of_is_one_of_rubys_own() {
+        let literals =
+            ["\"s\"", "\"#{x}\"", "`#{x}`", ":s", ":\"#{x}\"", "1", "1.0", "1r", "1i", "/r/", "/#{x}/", "true", "false", "[]", "{}"];
+        for src in literals {
+            let parsed = ruby_prism::parse(src.as_bytes());
+            let program = parsed.node();
+            let node = program.as_program_node().and_then(|p| p.statements().body().iter().next()).expect(src);
+            let walked = if node.as_array_node().is_some() {
+                "Array"
+            } else if node.as_hash_node().is_some() {
+                "Hash"
+            } else {
+                core_class(&node)
+            };
+            assert!(RUBY_CLASSES.contains(&walked), "{src}: the walk's {walked}");
+            if let Some(fact) = facts::made_class(&node) {
+                assert!(RUBY_CLASSES.contains(&fact.as_str()), "{src}: the facts' {fact}");
+                assert_eq!(fact, walked, "{src}");
+            }
+        }
+    }
+}
