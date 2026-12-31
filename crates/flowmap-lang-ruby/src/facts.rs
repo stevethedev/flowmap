@@ -8,7 +8,7 @@
 //! here runs, so they are what the walk will report as gaps. A class's superclass and the modules a body mixes in
 //! (`include`, `prepend`, `extend`) are facts too (`LinkFact`), for looking methods up through ancestors.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruby_prism::{ConstantId, FullName, Node, ParametersNode, Visit};
 
@@ -26,6 +26,11 @@ pub(crate) struct FileFacts {
     pub(crate) attrs: Vec<AttrFact>,
     /// Superclasses and modules mixed in, in the order they are written.
     pub(crate) links: Vec<LinkFact>,
+    /// The code's global variables it reads or writes (not Ruby's own: `is_rubys_global`), with their `$`, and
+    /// whether it writes them.
+    pub(crate) globals: BTreeMap<String, bool>,
+    /// `alias $new $old`, as `($new, $old)`, in the order they are written: the new name is the old global.
+    pub(crate) global_aliases: Vec<(String, String)>,
 }
 
 /// A class's superclass (`class Cart < Base`), or a module a class or module body mixes in: `include M` and
@@ -69,16 +74,19 @@ pub(crate) struct AttrFact {
 /// call returns) is a write of no class; `nil` and literal numbers and symbols are no fact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FieldNew {
-    /// The class or module whose field it is.
+    /// The class or module whose field it is; empty for a global variable.
     pub(crate) owner: String,
     /// Whether it is the owner's own (set in `def self.x` or the class body, or a class variable), not its
-    /// instances'.
+    /// instances'. A global is everyone's: its own.
     pub(crate) own: bool,
-    /// As written, with its `@` or `@@`.
+    /// As written, with its `@`, `@@` or `$`.
     pub(crate) name: String,
-    /// The class as written (`Client`, `Api::Client`), looked up from the owner like any constant; `None` when
-    /// the facts cannot tell it.
+    /// The class as written (`Client`, `Api::Client`), looked up from `scope` like any constant; `None` when the
+    /// facts cannot tell it.
     pub(crate) class: Option<String>,
+    /// Where the class is looked up from: the owner for a field, the class or module the write is in for a
+    /// global (`None` at the top).
+    pub(crate) scope: Option<String>,
 }
 
 /// A `def`.
@@ -152,7 +160,15 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
     }
     let mut reader = Reader::default();
     reader.visit(&result.node());
-    Ok(FileFacts { methods: reader.methods, owners: reader.opened, fields: reader.fields, attrs: reader.attrs, links: reader.links })
+    Ok(FileFacts {
+        methods: reader.methods,
+        owners: reader.opened,
+        fields: reader.fields,
+        attrs: reader.attrs,
+        links: reader.links,
+        globals: reader.globals,
+        global_aliases: reader.global_aliases,
+    })
 }
 
 /// prism counts lines from 1; a line it cannot have is line 1.
@@ -212,6 +228,8 @@ struct Reader {
     fields: Vec<FieldNew>,
     attrs: Vec<AttrFact>,
     links: Vec<LinkFact>,
+    globals: BTreeMap<String, bool>,
+    global_aliases: Vec<(String, String)>,
     /// The method being read: its owner, and whether it is the owner's own.
     def: Option<(Option<String>, bool)>,
 }
@@ -306,8 +324,74 @@ impl Reader {
         };
         let Some(owner) = owner else { return };
         let own = singleton || name.starts_with("@@");
-        self.fields.push(FieldNew { owner, own, name, class });
+        let scope = Some(owner.clone());
+        self.fields.push(FieldNew { owner, own, name, class, scope });
     }
+
+    /// The global `name` read, or written: with the `value` it is given, as a field's (`$x = v`, `$x ||= v`), or
+    /// none (`$x += v`, `$x &&= v`).
+    fn global(&mut self, name: String, writes: bool, value: Option<&Node<'_>>) {
+        if is_rubys_global(&name) {
+            return;
+        }
+        *self.globals.entry(name.clone()).or_default() |= writes;
+        let Some(value) = value else { return };
+        let class = made_class(value);
+        if class.is_none() && holds_no_object(value) {
+            return;
+        }
+        // A constant is looked up lexically: from the class or module the write is in.
+        let scope = self.owners.iter().rev().find(|s| !s.singleton).map(|s| s.name.clone());
+        self.fields.push(FieldNew { owner: String::new(), own: true, name, class, scope });
+    }
+}
+
+/// Ruby's own global variables, which the interpreter sets or reads: never the code's stores. Punctuation and
+/// digit ones (`$!`, `$0`, `$;`) and the `$-w` switches are Ruby's too.
+const RUBYS_GLOBALS: [&str; 36] = [
+    "$stdout",
+    "$stderr",
+    "$stdin",
+    "$PROGRAM_NAME",
+    "$LOAD_PATH",
+    "$LOADED_FEATURES",
+    "$VERBOSE",
+    "$DEBUG",
+    "$FILENAME",
+    "$SAFE",
+    "$KCODE",
+    // `require "English"`: long names for the punctuation ones (`$PROCESS_ID` is `$$`).
+    "$ERROR_INFO",
+    "$ERROR_POSITION",
+    "$FS",
+    "$FIELD_SEPARATOR",
+    "$OFS",
+    "$OUTPUT_FIELD_SEPARATOR",
+    "$RS",
+    "$INPUT_RECORD_SEPARATOR",
+    "$ORS",
+    "$OUTPUT_RECORD_SEPARATOR",
+    "$INPUT_LINE_NUMBER",
+    "$NR",
+    "$LAST_READ_LINE",
+    "$DEFAULT_OUTPUT",
+    "$DEFAULT_INPUT",
+    "$PID",
+    "$PROCESS_ID",
+    "$CHILD_STATUS",
+    "$LAST_MATCH_INFO",
+    "$IGNORECASE",
+    "$ARGV",
+    "$MATCH",
+    "$PREMATCH",
+    "$POSTMATCH",
+    "$LAST_PAREN_MATCH",
+];
+
+/// Whether the global `name` (with its `$`) is one of Ruby's own.
+pub(crate) fn is_rubys_global(name: &str) -> bool {
+    let first = name.strip_prefix('$').and_then(|n| n.chars().next());
+    !first.is_some_and(|c| c.is_alphabetic() || c == '_') || RUBYS_GLOBALS.contains(&name)
 }
 
 /// Whether `value` is `nil` or a literal no method of the code's classes is called on.
@@ -420,6 +504,38 @@ impl<'pr> Visit<'pr> for Reader {
     fn visit_class_variable_or_write_node(&mut self, node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
         self.field(text(&node.name()), &node.value());
         ruby_prism::visit_class_variable_or_write_node(self, node);
+    }
+
+    fn visit_global_variable_read_node(&mut self, node: &ruby_prism::GlobalVariableReadNode<'pr>) {
+        self.global(text(&node.name()), false, None);
+    }
+
+    fn visit_alias_global_variable_node(&mut self, node: &ruby_prism::AliasGlobalVariableNode<'pr>) {
+        // `alias $new $&` names a match, not a variable: no store either way.
+        let name = |n: Node<'_>| n.as_global_variable_read_node().map(|g| text(&g.name()));
+        if let (Some(new), Some(old)) = (name(node.new_name()), name(node.old_name())) {
+            self.global_aliases.push((new, old));
+        }
+    }
+
+    fn visit_global_variable_write_node(&mut self, node: &ruby_prism::GlobalVariableWriteNode<'pr>) {
+        self.global(text(&node.name()), true, Some(&node.value()));
+        ruby_prism::visit_global_variable_write_node(self, node);
+    }
+
+    fn visit_global_variable_or_write_node(&mut self, node: &ruby_prism::GlobalVariableOrWriteNode<'pr>) {
+        self.global(text(&node.name()), true, Some(&node.value()));
+        ruby_prism::visit_global_variable_or_write_node(self, node);
+    }
+
+    fn visit_global_variable_and_write_node(&mut self, node: &ruby_prism::GlobalVariableAndWriteNode<'pr>) {
+        self.global(text(&node.name()), true, None);
+        ruby_prism::visit_global_variable_and_write_node(self, node);
+    }
+
+    fn visit_global_variable_operator_write_node(&mut self, node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>) {
+        self.global(text(&node.name()), true, None);
+        ruby_prism::visit_global_variable_operator_write_node(self, node);
     }
 }
 
@@ -591,6 +707,28 @@ mod tests {
                 ("Service", true, "@y", "Y::Z"),
             ]
         );
+    }
+
+    #[test]
+    fn the_code_s_globals_and_whether_a_file_writes_them() {
+        let f = read(
+            "module App\n  $repo = Repo.new\n  def self.go\n    $count += 1\n    $seen &&= 1\n    [$level, $stdout, $0, $-w, $!]\n  end\nend\n",
+        )
+        .unwrap();
+        let globals: Vec<(&str, bool)> = f.globals.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+        assert_eq!(globals, [("$count", true), ("$level", false), ("$repo", true), ("$seen", true)]);
+        let [w] = f.fields.as_slice() else { panic!("{:?}", f.fields) };
+        assert_eq!((w.owner.as_str(), w.own, w.name.as_str()), ("", true, "$repo"));
+        assert_eq!((w.class.as_deref(), w.scope.as_deref()), (Some("Repo"), Some("App")));
+    }
+
+    #[test]
+    fn a_global_given_a_parameter_is_a_write_of_no_class_and_an_alias_names_its_global() {
+        let f = read("alias $new $old\nalias $out $stdout\n\ndef set(repo)\n  $repo = repo\nend\n").unwrap();
+        let got: Vec<(&str, Option<&str>)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_deref())).collect();
+        assert_eq!(got, [("$repo", None)]);
+        let aliases: Vec<(&str, &str)> = f.global_aliases.iter().map(|(n, o)| (n.as_str(), o.as_str())).collect();
+        assert_eq!(aliases, [("$new", "$old"), ("$out", "$stdout")]);
     }
 
     #[test]

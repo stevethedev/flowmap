@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::facts::{FileFacts, Link, MethodFact};
+use crate::facts::{FileFacts, Link, MethodFact, is_rubys_global};
 
 /// A method a call reaches: its box id, its file and its facts, and what `self` is in it: the class the call
 /// was looked up on (`on`, an inherited method runs on the subclass's objects) and whether `self` is that class
@@ -77,6 +77,12 @@ pub(crate) struct Index<'c> {
     instance_names: BTreeSet<String>,
     /// Each class's superclass and the modules each class or module mixes in, where the code defines them.
     links: BTreeMap<&'c str, Links<'c>>,
+    /// Each of the code's global variables, with its home: the first file (in path order) that writes it, else the
+    /// first that reads it. Its store is there. An alias's reads and writes are its global's.
+    globals: BTreeMap<&'c str, &'c str>,
+    /// `alias $new $old`: the global each new name is, by its new name. A name aliased again is the last alias's (in
+    /// path order, then the order written), as Ruby points it there from then on.
+    global_aliases: BTreeMap<&'c str, &'c str>,
 }
 
 /// A class's or module's links to the code's other classes and modules, each list in the order it is written.
@@ -126,6 +132,19 @@ impl<'c> Index<'c> {
                 }
             }
         }
+        for (new, old) in facts.values().flat_map(|f| &f.global_aliases) {
+            index.global_aliases.insert(new.as_str(), old.as_str());
+        }
+        for writes in [true, false] {
+            for (file, f) in facts {
+                for (name, _) in f.globals.iter().filter(|(_, w)| **w == writes) {
+                    let global = aliased(&index.global_aliases, name);
+                    if !is_rubys_global(global) {
+                        index.globals.entry(global).or_insert(file.as_str());
+                    }
+                }
+            }
+        }
         // Classes are looked up once every file's owners are known.
         for l in facts.values().flat_map(|f| &f.links) {
             let Some(target) = index.constant(l.nesting.as_deref(), &l.written) else { continue };
@@ -142,12 +161,12 @@ impl<'c> Index<'c> {
             }
         }
         for w in facts.values().flat_map(|f| &f.fields) {
-            let key = (w.owner.as_str(), w.own, w.name.as_str());
+            let key = (w.owner.as_str(), w.own, aliased(&index.global_aliases, &w.name));
             let Some(class) = &w.class else {
                 index.unknown.insert(key);
                 continue;
             };
-            let made = index.constant(Some(&w.owner), class).map_or(Made::Outside, Made::One);
+            let made = index.constant(w.scope.as_deref(), class).map_or(Made::Outside, Made::One);
             index
                 .fields
                 .entry(key)
@@ -227,9 +246,12 @@ impl<'c> Index<'c> {
         made.reduce(|a, b| if a == b { a } else { Made::Several })
     }
 
-    /// The keys a field's facts are under: the owner's alone for a class variable, each ancestor's for an instance
-    /// variable.
+    /// The keys a field's facts are under: the owner's alone for a class variable (a global's owner is empty), each
+    /// ancestor's for an instance variable.
     fn field_keys<'s>(&'s self, owner: &'s str, own: bool, name: &'s str) -> Vec<(&'s str, bool, &'s str)> {
+        if name.starts_with('$') {
+            return vec![(owner, own, self.global_name(name))];
+        }
         if name.starts_with("@@") {
             return vec![(owner, own, name)];
         }
@@ -283,6 +305,17 @@ impl<'c> Index<'c> {
         }
     }
 
+    /// The global variable `name` is, through aliases (`alias $new $old` makes `$new` `$old`), with the file its store
+    /// is in; none for one of Ruby's own, or an alias of one.
+    pub(crate) fn global(&self, name: &str) -> Option<(&'c str, &'c str)> {
+        self.globals.get_key_value(self.global_name(name)).map(|(global, home)| (*global, *home))
+    }
+
+    /// The name a global goes by through aliases (`aliased`).
+    pub(crate) fn global_name<'s>(&'s self, name: &'s str) -> &'s str {
+        aliased(&self.global_aliases, name)
+    }
+
     /// The file a class or module is first opened in.
     pub(crate) fn home(&self, owner: &str) -> Option<&'c str> {
         self.owners.get(owner).copied()
@@ -331,9 +364,30 @@ impl<'c> Index<'c> {
     }
 }
 
+/// The name a global goes by through `aliases`: the one the last alias names. Aliases that name one another end where
+/// one is met again.
+fn aliased<'a>(aliases: &BTreeMap<&'a str, &'a str>, name: &'a str) -> &'a str {
+    let mut seen = BTreeSet::new();
+    let mut at = name;
+    while seen.insert(at)
+        && let Some(&old) = aliases.get(at)
+    {
+        at = old;
+    }
+    at
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_global_goes_by_the_name_its_last_alias_names_and_aliases_of_one_another_end() {
+        let aliases = BTreeMap::from([("$newer", "$new"), ("$new", "$old"), ("$a", "$b"), ("$b", "$a")]);
+        assert_eq!(aliased(&aliases, "$newer"), "$old");
+        assert_eq!(aliased(&aliases, "$old"), "$old");
+        assert_eq!(aliased(&aliases, "$a"), "$a");
+    }
     use crate::facts;
 
     fn read(list: &[(&str, &str)]) -> BTreeMap<String, FileFacts> {

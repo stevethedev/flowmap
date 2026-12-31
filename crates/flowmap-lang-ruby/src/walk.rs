@@ -250,6 +250,7 @@ enum Receiver {
 }
 
 /// A class's field: whose it is, whether it is the owner's own (not its instances'), and its name with the `@`.
+/// A global variable is a field of no owner, everyone's own, named with its `$`.
 #[derive(Clone, Copy)]
 struct Field<'f> {
     owner: &'f str,
@@ -260,8 +261,11 @@ struct Field<'f> {
 impl<'f> Field<'f> {
     /// The field written `name` in the frame's own code: an instance variable is `self`'s (its class's, an
     /// inherited method's included), a class variable the class's it is written in. Code outside any class has
-    /// none.
+    /// none. A global is the same field everywhere; Ruby's own (`$stdout`) are none.
     fn of(frame: &'f Frame<'_>, name: &'f str) -> Option<Self> {
+        if name.starts_with('$') {
+            return (!facts::is_rubys_global(name)).then_some(Self { owner: "", own: true, name });
+        }
         if name.starts_with("@@") {
             return Some(Self { owner: frame.owner.as_deref()?, own: true, name });
         }
@@ -307,11 +311,13 @@ impl Gives {
     const fn of(node: &Node<'_>) -> Self {
         if node.as_instance_variable_or_write_node().is_some()
             || node.as_class_variable_or_write_node().is_some()
+            || node.as_global_variable_or_write_node().is_some()
             || node.as_call_or_write_node().is_some()
         {
             Self::OrKept
         } else if node.as_instance_variable_operator_write_node().is_some()
             || node.as_class_variable_operator_write_node().is_some()
+            || node.as_global_variable_operator_write_node().is_some()
             || node.as_call_operator_write_node().is_some()
         {
             Self::New
@@ -600,20 +606,26 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// The store a field is: an instance's fields are `Class#@x`, the class's own `Class.@x` and its class
-    /// variables `Class.@@x`, in the file that first opens the class.
+    /// variables `Class.@@x`, in the file that first opens the class. A global is `$x`, in its home file.
     fn field_store(&self, field: &Field<'_>) -> Option<String> {
+        if field.name.starts_with('$') {
+            let (global, home) = self.index.global(field.name)?;
+            return Some(format!("store:{home}#{global}"));
+        }
         let file = self.index.home(field.owner)?;
         let sep = if field.own { '.' } else { '#' };
         Some(format!("store:{file}#{}{sep}{}", field.owner, field.name))
     }
 
-    /// The datum `store` holds, named by its field without the `@` (Rule 3.2).
+    /// The datum `store` holds, named by its field without the `@` or `$` (Rule 3.2); an aliased global by the global
+    /// it is.
     fn store_datum(&mut self, frame: &Frame<'a>, store: &str, name: &str, at: &Location<'_>) -> D {
         if let Some(&d) = self.stores.get(store) {
             return d;
         }
+        let name = self.index.global_name(name);
         self.parts.data.push(Datum {
-            name: Some(name.trim_start_matches('@').to_owned()),
+            name: Some(name.trim_start_matches(['@', '$']).to_owned()),
             store: Some(store.to_owned()),
             at: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
             site: Some(format!("{}:{}", frame.file, at.start())),
@@ -2070,9 +2082,12 @@ fn index_write<'pr>(node: &Node<'pr>) -> Option<(Option<Node<'pr>>, Option<Argum
         .or_else(|| node.as_index_and_write_node().map(|w| (w.receiver(), w.arguments(), w.value())))
 }
 
-/// The field an expression reads: `@x` or `@@x`.
+/// The field an expression reads: `@x`, `@@x` or `$x`.
 fn field_read(node: &Node<'_>) -> Option<String> {
-    node.as_instance_variable_read_node().map(|n| text(&n.name())).or_else(|| node.as_class_variable_read_node().map(|n| text(&n.name())))
+    node.as_instance_variable_read_node()
+        .map(|n| text(&n.name()))
+        .or_else(|| node.as_class_variable_read_node().map(|n| text(&n.name())))
+        .or_else(|| node.as_global_variable_read_node().map(|n| text(&n.name())))
 }
 
 /// A write to a field: its name, the value written and whether the write reads the field first (`@x += v`,
@@ -2084,6 +2099,9 @@ fn field_write<'pr>(node: &Node<'pr>) -> Option<(String, Node<'pr>, bool)> {
     if let Some(w) = node.as_class_variable_write_node() {
         return Some((text(&w.name()), w.value(), false));
     }
+    if let Some(w) = node.as_global_variable_write_node() {
+        return Some((text(&w.name()), w.value(), false));
+    }
     let reads = node
         .as_instance_variable_operator_write_node()
         .map(|w| (w.name(), w.value()))
@@ -2091,7 +2109,10 @@ fn field_write<'pr>(node: &Node<'pr>) -> Option<(String, Node<'pr>, bool)> {
         .or_else(|| node.as_instance_variable_and_write_node().map(|w| (w.name(), w.value())))
         .or_else(|| node.as_class_variable_operator_write_node().map(|w| (w.name(), w.value())))
         .or_else(|| node.as_class_variable_or_write_node().map(|w| (w.name(), w.value())))
-        .or_else(|| node.as_class_variable_and_write_node().map(|w| (w.name(), w.value())));
+        .or_else(|| node.as_class_variable_and_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_global_variable_operator_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_global_variable_or_write_node().map(|w| (w.name(), w.value())))
+        .or_else(|| node.as_global_variable_and_write_node().map(|w| (w.name(), w.value())));
     reads.map(|(name, value)| (text(&name), value, true))
 }
 
@@ -2245,6 +2266,26 @@ impl<'a> Visit<'a> for Sweep<'_, '_, 'a, '_> {
     }
 
     fn visit_class_variable_and_write_node(&mut self, node: &ruby_prism::ClassVariableAndWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_global_variable_read_node(&mut self, node: &ruby_prism::GlobalVariableReadNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_global_variable_write_node(&mut self, node: &ruby_prism::GlobalVariableWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_global_variable_operator_write_node(&mut self, node: &ruby_prism::GlobalVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_global_variable_or_write_node(&mut self, node: &ruby_prism::GlobalVariableOrWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_global_variable_and_write_node(&mut self, node: &ruby_prism::GlobalVariableAndWriteNode<'a>) {
         self.walk.expr(self.frame, &node.as_node());
     }
 

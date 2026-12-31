@@ -42,12 +42,11 @@ crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing run
                       owner, their named parameters), resolve.rs (methods by owner and kind through superclasses and
                       mixins, constants looked up lexically), walk.rs (Rules 1–5 from the entry's body: calls to the
                       code's methods, `Class.new` and `initialize`, hash parts by key, outside calls, blocks run where
-                      the method given them yields,
-                      instance and class variables as stores, mutators changing values in place), links.rs (which data
-                      hold one object and which are inside another, so a change reaches every store holding it); suggest
-                      finds none yet; not yet in `Languages::default`, so its fixtures are tests in lib.rs (the TS
-                      traces of exchanges/basic, identity/rename, annotations/projections, stores/class-fields,
-                      mutation/through-callees)
+                      the method given them yields, instance, class and global variables as stores, mutators
+                      changing values in place), links.rs (which data hold one object and which are inside
+                      another, so a change reaches every store holding it); suggest finds none yet; not yet in
+                      `Languages::default`, so its fixtures are tests in lib.rs (the TS traces of exchanges/basic,
+                      identity/rename, annotations/projections, stores/class-fields, mutation/through-callees)
 crates/flowmap-lang-toy test-only language (`.toy` files, publish = false) that proves the interface: tests/languages.rs
 crates/flowmap-core   the facade, the one place that names languages: `Languages` picks each use case's language and
                       dispatches analysis, suggest, check, loading and the watcher's filters; re-exports the other crates
@@ -182,9 +181,15 @@ npm run changeset                                # a changelog note for a change
   `||=` may keep its object, so it keeps them. A store is every object's of its class, so only a write on `self` leaves:
   in `initialize` it ends just what that run's own writes linked, which stay linked to one another and hold what the run
   put in it (`Frame::run`, `set_up`, `unlink`, `held_in`, `hand_over`: `@opts = opts; @opts = DEFAULTS.merge(@opts)`,
-  `@shown = @items` before `@items = items.dup`), and another object's write (`a.items = x`) keeps the links. Not yet:
-  links are not per branch (a field given a new object in one branch of an `if` loses its links after it) or per object
-  (`a.reset` ends what `b` holds too, and so does a second `initialize` run unlinking what both linked), globals,
+  `@shown = @items` before `@items = items.dup`), and another object's write (`a.items = x`) keeps the links. A global
+  variable is a field of no owner, everyone's own (walk.rs `Field::of`): `store:<file>#$config`, in the first file (in
+  path order) that writes it, else the first that reads it (`Index::global`, facts.rs `FileFacts::globals`; `alias $new
+  $old` makes `$new` the store of `$old`); it is read, written, changed in place and runs its one class's methods
+  (`$repo = Repo.new`, the class looked up from the class or module the write is in: `FieldNew::scope`) as a class
+  variable does, and writing it in `initialize` sets nothing up. Ruby's own (`$stdout`, `$0`, `$LOAD_PATH`, `$-w`,
+  `English`'s `$PROCESS_ID`: `facts::is_rubys_global`) are none. Not yet: links are not per branch (a field given a
+  new object in one branch of an `if` loses its links after it) or per object (`a.reset` ends what `b` holds too, and
+  so does a second `initialize` run unlinking what both linked), assigning several fields at once (`@a, $b = x, y`),
   `method_missing`, `module_function`, `included` hooks, procs and lambdas held in a value (`-> { }`), a block's `next`
   and `break`, and a block's parameters taking one yielded array apart (`|k, v|`).
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
