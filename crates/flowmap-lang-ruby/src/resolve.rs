@@ -1,17 +1,31 @@
 //! Finding the method a call reaches, by what the code says statically: a constant's class methods
 //! (`Store.save`), `self`'s methods for a call with no receiver, and an object's methods when the walk knows its
-//! class (`Mailer.new(…).deliver`). Nothing about Ruby's run-time lookup is guessed: superclasses, modules
-//! mixed in and `method_missing` are not followed yet, so such calls leave the code (Rule 1.6).
+//! class (`Mailer.new(…).deliver`). A method is looked up through the owner's ancestors as Ruby does: modules
+//! it prepends, itself, modules it includes (the last first), then its superclass's; a class's own methods
+//! through the modules it extends and its superclass's own. Only what the facts say is followed: a superclass or
+//! module the code does not define ends the chain, and `method_missing` is not followed, so such calls leave the
+//! code (Rule 1.6).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::facts::{FileFacts, MethodFact};
+use crate::facts::{FileFacts, Link, MethodFact};
 
-/// A method a call reaches: its box id, its file and its facts.
+/// A method a call reaches: its box id, its file and its facts, and what `self` is in it: the class the call
+/// was looked up on (`on`, an inherited method runs on the subclass's objects) and whether `self` is that class
+/// itself (`own`), not one of its objects.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Callee<'c> {
     pub(crate) file: &'c str,
     pub(crate) fact: &'c MethodFact,
+    pub(crate) on: Option<&'c str>,
+    pub(crate) own: bool,
+}
+
+impl<'c> Callee<'c> {
+    /// A method run on its own owner, as an entry's is.
+    pub(crate) fn defined(file: &'c str, fact: &'c MethodFact) -> Self {
+        Self { file, fact, on: fact.owner.as_deref(), own: fact.singleton }
+    }
 }
 
 impl Callee<'_> {
@@ -61,6 +75,17 @@ pub(crate) struct Index<'c> {
     /// The names of instance methods, `attr_*` ones included (`items`, `items=`), for telling a call on a value
     /// of no known class that it may reach the code.
     instance_names: BTreeSet<String>,
+    /// Each class's superclass and the modules each class or module mixes in, where the code defines them.
+    links: BTreeMap<&'c str, Links<'c>>,
+}
+
+/// A class's or module's links to the code's other classes and modules, each list in the order it is written.
+#[derive(Debug, Default)]
+struct Links<'c> {
+    superclass: Option<&'c str>,
+    includes: Vec<&'c str>,
+    prepends: Vec<&'c str>,
+    extends: Vec<&'c str>,
 }
 
 /// What `attr_*` methods there are for a field.
@@ -102,6 +127,20 @@ impl<'c> Index<'c> {
             }
         }
         // Classes are looked up once every file's owners are known.
+        for l in facts.values().flat_map(|f| &f.links) {
+            let Some(target) = index.constant(l.nesting.as_deref(), &l.written) else { continue };
+            let Some((owner, _)) = index.owners.get_key_value(l.owner.as_str()) else { continue };
+            let links = index.links.entry(owner).or_default();
+            match l.kind {
+                // A class has one superclass; Ruby refuses a second, so the first written is it.
+                Link::Superclass => {
+                    links.superclass.get_or_insert(target);
+                }
+                Link::Include => links.includes.push(target),
+                Link::Prepend => links.prepends.push(target),
+                Link::Extend => links.extends.push(target),
+            }
+        }
         for w in facts.values().flat_map(|f| &f.fields) {
             let key = (w.owner.as_str(), w.own, w.name.as_str());
             let Some(class) = &w.class else {
@@ -122,22 +161,125 @@ impl<'c> Index<'c> {
         index
     }
 
-    /// Whether some write gives the field a value of no class the facts can tell.
+    /// Where `owner`'s methods are looked up, in order: for its instances (`own` false) the modules it prepends,
+    /// itself, the modules it includes (the last first), then its superclass's; for itself, its own methods, the
+    /// modules it extends (theirs are instance methods, so `false`), then its superclass's own. A module already
+    /// in the superclass's chain is not mixed in again, as Ruby skips it, nor is one met twice.
+    pub(crate) fn ancestors<'s>(&'s self, owner: &'s str, own: bool) -> Vec<(&'s str, bool)> {
+        self.chain(owner, own, &mut BTreeSet::new())
+    }
+
+    /// `ancestors`, with the classes whose chains are being made, so a class that is its own superclass in the
+    /// facts stops.
+    fn chain<'s>(&'s self, class: &'s str, own: bool, classes: &mut BTreeSet<&'s str>) -> Vec<(&'s str, bool)> {
+        if !classes.insert(class) {
+            return Vec::new();
+        }
+        let links = self.links.get(class);
+        let above = links.and_then(|l| l.superclass).map(|s| self.chain(s, own, classes)).unwrap_or_default();
+        let mut seen: BTreeSet<&str> = above.iter().filter(|(_, s)| !s).map(|(m, _)| *m).collect();
+        let mut chain = Vec::new();
+        if own {
+            chain.push((class, true));
+            for m in links.iter().flat_map(|l| l.extends.iter().rev()) {
+                self.mixin(m, &mut chain, &mut seen);
+            }
+        } else {
+            for m in links.iter().flat_map(|l| l.prepends.iter().rev()) {
+                self.mixin(m, &mut chain, &mut seen);
+            }
+            chain.push((class, false));
+            for m in links.iter().flat_map(|l| l.includes.iter().rev()) {
+                self.mixin(m, &mut chain, &mut seen);
+            }
+        }
+        chain.extend(above);
+        chain
+    }
+
+    /// A module mixed in: the modules it prepends, itself, the modules it includes. One already `seen` is not met
+    /// again, so a module that mixes itself in stops there.
+    fn mixin<'s>(&'s self, module: &'s str, chain: &mut Vec<(&'s str, bool)>, seen: &mut BTreeSet<&'s str>) {
+        if !seen.insert(module) {
+            return;
+        }
+        let links = self.links.get(module);
+        for m in links.iter().flat_map(|l| l.prepends.iter().rev()) {
+            self.mixin(m, chain, seen);
+        }
+        chain.push((module, false));
+        for m in links.iter().flat_map(|l| l.includes.iter().rev()) {
+            self.mixin(m, chain, seen);
+        }
+    }
+
+    /// Whether some write gives the field a value of no class the facts can tell. An instance variable is the
+    /// object's, so a write in any of its class's ancestors counts; a class variable is the class's it is written
+    /// in.
     pub(crate) fn field_unknown(&self, owner: &str, own: bool, name: &str) -> bool {
-        self.unknown.contains(&(owner, own, name))
+        self.field_keys(owner, own, name).iter().any(|key| self.unknown.contains(key))
     }
 
-    /// The classes of the objects `new` writes to a field, if any write makes one.
+    /// The classes of the objects `new` writes to a field, if any write makes one: across its class's ancestors,
+    /// as `field_unknown`.
     pub(crate) fn field_class(&self, owner: &str, own: bool, name: &str) -> Option<Made<'c>> {
-        self.fields.get(&(owner, own, name)).copied()
+        let made = self.field_keys(owner, own, name).into_iter().filter_map(|key| self.fields.get(&key).copied());
+        made.reduce(|a, b| if a == b { a } else { Made::Several })
     }
 
-    /// The method `name` of `owner`: its own when `singleton`, its instances' otherwise.
+    /// The keys a field's facts are under: the owner's alone for a class variable, each ancestor's for an instance
+    /// variable.
+    fn field_keys<'s>(&'s self, owner: &'s str, own: bool, name: &'s str) -> Vec<(&'s str, bool, &'s str)> {
+        if name.starts_with("@@") {
+            return vec![(owner, own, name)];
+        }
+        self.ancestors(owner, own).into_iter().map(|(o, s)| (o, s, name)).collect()
+    }
+
+    /// The method `name` of `owner`: its own when `singleton`, its instances' otherwise, looked up through its
+    /// ancestors. An `attr_*` method met first in the chain answers instead: none then.
     pub(crate) fn method(&self, owner: Option<&str>, singleton: bool, name: &str) -> Found<'c> {
+        let Some(owner) = owner else { return self.defined(None, false, name, None, false) };
+        let on = self.on(owner);
+        self.ancestors(owner, singleton)
+            .into_iter()
+            .find_map(|(o, s)| self.answers(o, s, name).then(|| self.defined(Some(o), s, name, on, singleton)))
+            .unwrap_or(Found::None)
+    }
+
+    /// The method `super` reaches from the method `name` of `defined_on` (and whether it is its owner's own),
+    /// running on `owner` (its own when `singleton`): the next in `owner`'s chain after it.
+    pub(crate) fn above(&self, owner: &str, singleton: bool, defined_on: (&str, bool), name: &str) -> Found<'c> {
+        let chain = self.ancestors(owner, singleton);
+        let Some(at) = chain.iter().position(|link| *link == defined_on) else { return Found::None };
+        let on = self.on(owner);
+        chain
+            .iter()
+            .skip(at + 1)
+            .find_map(|&(o, s)| self.answers(o, s, name).then(|| self.defined(Some(o), s, name, on, singleton)))
+            .unwrap_or(Found::None)
+    }
+
+    /// The class `owner` names, as the facts keep it; `None` for one no file opens.
+    fn on(&self, owner: &str) -> Option<&'c str> {
+        self.owners.get_key_value(owner).map(|(name, _)| *name)
+    }
+
+    /// Whether `owner` (its own when `singleton`) has a method `name` itself: a `def`, or an `attr_*` one.
+    fn answers(&self, owner: &str, singleton: bool, name: &str) -> bool {
+        self.methods.contains_key(&(Some(owner), singleton, name)) || self.own_attr(owner, singleton, name).is_some()
+    }
+
+    /// The `def`s of `name` on `owner` itself, as a call running on `on` reaches them.
+    fn defined(&self, owner: Option<&str>, singleton: bool, name: &str, on: Option<&'c str>, own: bool) -> Found<'c> {
         match self.methods.get(&(owner, singleton, name)) {
             None => Found::None,
             Some(defs) if defs.len() > 1 => Found::Several(defs.len()),
-            Some(defs) => defs.iter().next().map_or(Found::None, |(file, fact)| Found::One(Callee { file, fact })),
+            Some(defs) => defs.iter().next().map_or(Found::None, |(file, fact)| {
+                // A class no file opens has only methods written on it, so their owner names it.
+                let on = on.or(fact.owner.as_deref());
+                Found::One(Callee { file, fact, on, own })
+            }),
         }
     }
 
@@ -166,7 +308,18 @@ impl<'c> Index<'c> {
     }
 
     /// The field the `attr_*` method `name` of `owner` reads or, named `x=`, writes: its own when `singleton`.
+    /// Looked up through the ancestors: a `def` met first answers instead, and so does one of the same name beside
+    /// the `attr_*` in one class.
     pub(crate) fn attr(&self, owner: &str, singleton: bool, name: &str) -> Option<AttrCall> {
+        let (o, s) = self.ancestors(owner, singleton).into_iter().find(|&(o, s)| self.answers(o, s, name))?;
+        if self.methods.contains_key(&(Some(o), s, name)) {
+            return None;
+        }
+        self.own_attr(o, s, name)
+    }
+
+    /// The field `owner`'s own `attr_*` method `name` reads or writes.
+    fn own_attr(&self, owner: &str, singleton: bool, name: &str) -> Option<AttrCall> {
         let (field, writes) = name.strip_suffix('=').map_or((name, false), |field| (field, true));
         let access = self.attrs.get(&(owner, singleton, field))?;
         (if writes { access.writes } else { access.reads }).then(|| AttrCall { field: format!("@{field}"), writes })
@@ -195,6 +348,29 @@ mod tests {
         assert_eq!(index.constant(Some("App::Deep"), "Other"), Some("Other"));
         assert_eq!(index.constant(Some("App"), "::Store"), Some("Store"));
         assert_eq!(index.constant(None, "Missing"), None);
+    }
+
+    #[test]
+    fn ancestors_are_prepends_the_class_includes_last_first_then_the_superclass_s() {
+        let code = read(&[(
+            "a.rb",
+            "module A; end\nmodule B; include A; end\nmodule P; end\nmodule E; end\nclass Base; include A; end\nclass C < Base\n  include A, B\n  prepend P\n  extend E\n  include Comparable\nend\n",
+        )]);
+        let index = Index::new(&code);
+        let names =
+            |chain: Vec<(&str, bool)>| chain.into_iter().map(|(o, s)| format!("{o}{}", if s { "." } else { "" })).collect::<Vec<_>>();
+        assert_eq!(names(index.ancestors("C", false)), ["P", "C", "B", "Base", "A"]);
+        assert_eq!(names(index.ancestors("C", true)), ["C.", "E", "Base."]);
+    }
+
+    #[test]
+    fn modules_that_mix_each_other_in_are_met_once() {
+        let code =
+            read(&[("a.rb", "module A; include B; prepend B; end\nmodule B; include A; end\nclass C; include A; end\nclass D < D; end\n")]);
+        let index = Index::new(&code);
+        let chain: Vec<&str> = index.ancestors("C", false).into_iter().map(|(o, _)| o).collect();
+        assert_eq!(chain, ["C", "B", "A"]);
+        assert_eq!(index.ancestors("D", false), [("D", false)]);
     }
 
     #[test]

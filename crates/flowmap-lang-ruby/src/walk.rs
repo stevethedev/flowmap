@@ -166,14 +166,20 @@ impl<'t> Sources<'t> {
     }
 }
 
-/// One method running: its box, the class it is defined in, whether `self` is that class itself, what `self`
-/// holds, its locals and what its `return`s hand back.
+/// One method running: its box, the class it is defined in (where constants and class variables are looked up),
+/// the class `self` is or is an object of (`me`: a subclass's, for an inherited method), whether `self` is that
+/// class itself, what `self` holds, its locals and what its `return`s hand back.
 #[derive(Default)]
 struct Frame<'a> {
     id: String,
     file: &'a str,
     owner: Option<String>,
+    me: Option<String>,
     singleton: bool,
+    /// Its name and whether it is defined on its owner itself (`def self.x`), for finding what `super` reaches.
+    def: (String, bool),
+    /// Its named parameters, which a bare `super` hands on as they now are.
+    params: &'a [facts::Param],
     this: Value,
     env: BTreeMap<String, Value>,
     returned: Value,
@@ -252,9 +258,14 @@ struct Field<'f> {
 }
 
 impl<'f> Field<'f> {
-    /// The field written `name` in the frame's own code: the frame's class's. Code outside any class has none.
+    /// The field written `name` in the frame's own code: an instance variable is `self`'s (its class's, an
+    /// inherited method's included), a class variable the class's it is written in. Code outside any class has
+    /// none.
     fn of(frame: &'f Frame<'_>, name: &'f str) -> Option<Self> {
-        Some(Self { owner: frame.owner.as_deref()?, own: frame.singleton || name.starts_with("@@"), name })
+        if name.starts_with("@@") {
+            return Some(Self { owner: frame.owner.as_deref()?, own: true, name });
+        }
+        Some(Self { owner: frame.me.as_deref()?, own: frame.singleton, name })
     }
 }
 
@@ -392,13 +403,17 @@ impl<'a, 't> Walk<'a, 't> {
 
     fn frame(callee: Callee<'a>) -> Frame<'a> {
         let MethodFact { owner, singleton, name, .. } = callee.fact;
-        // An instance method's `self` is an object of its class; the class's own methods run on the class.
-        let this = Value { class: owner.clone().filter(|_| !singleton), ..Value::default() };
+        let me = callee.on.map(str::to_owned);
+        // An instance method's `self` is an object of the class it runs on; the class's own methods run on the class.
+        let this = Value { class: me.clone().filter(|_| !callee.own), ..Value::default() };
         Frame {
             id: callee.id(),
             file: callee.file,
             owner: owner.clone(),
-            singleton: *singleton,
+            me,
+            singleton: callee.own,
+            def: (name.clone(), *singleton),
+            params: &callee.fact.params,
             this,
             env: BTreeMap::new(),
             returned: Value::default(),
@@ -762,8 +777,8 @@ impl<'a, 't> Walk<'a, 't> {
         let c = receiver.as_call_node().filter(|c| c.arguments().is_none() && c.block().is_none())?;
         let reader = text(&c.name());
         let (owner, own, on_self) = match c.receiver() {
-            None => (frame.owner.clone()?, frame.singleton, true),
-            Some(r) if r.as_self_node().is_some() => (frame.owner.clone()?, frame.singleton, true),
+            None => (frame.me.clone()?, frame.singleton, true),
+            Some(r) if r.as_self_node().is_some() => (frame.me.clone()?, frame.singleton, true),
             Some(r) if r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some() => {
                 (self.index.constant(frame.owner.as_deref(), &constant(&r))?.to_owned(), true, false)
             }
@@ -1456,7 +1471,44 @@ impl<'a, 't> Walk<'a, 't> {
             let args = self.arguments(frame, y.arguments());
             return Some(self.yield_to(frame, args));
         }
+        if let Some(sup) = node.as_super_node() {
+            let args = self.arguments(frame, sup.arguments());
+            let block = self.handed_with(frame, sup.block());
+            return Some(self.call_super(frame, args, block, &sup.location()));
+        }
+        if let Some(sup) = node.as_forwarding_super_node() {
+            let args = forwarded(frame);
+            let block = sup.block().map_or_else(|| self.handed_with(frame, None), Handed::Block);
+            return Some(self.call_super(frame, args, block, &sup.location()));
+        }
         None
+    }
+
+    /// `super`: the method the frame's own one overrides, in the chain of the class `self` runs on, runs on
+    /// `self` (Rule 1.12). One the code does not define (the superclass is a library's) is an `unresolved-call` gap,
+    /// and the box makes its result from what it hands it (Rule 1.6).
+    fn call_super(&mut self, frame: &mut Frame<'a>, args: Args, block: Handed<'a>, at: &Location<'_>) -> Value {
+        let (name, defined) = frame.def.clone();
+        let sep = if defined { "." } else { "#" };
+        let written = format!("super {}{sep}{name}", frame.owner.as_deref().unwrap_or_default());
+        let found = match (frame.me.as_deref(), frame.owner.as_deref()) {
+            (Some(me), Some(owner)) => self.index.above(me, frame.singleton, (owner, defined), &name),
+            _ => Found::None,
+        };
+        match found {
+            Found::One(callee) => {
+                let this = frame.this.clone();
+                return self.call_method(frame, callee, this, args, at, block);
+            }
+            Found::Several(n) => {
+                self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {written} is defined in {n} files")));
+            }
+            Found::None => {
+                self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {written} reaches no method of the code")));
+            }
+        }
+        let deps = frame.this.data.iter().copied().chain(args.data()).collect();
+        Value::of(self.made(frame, deps, at, Some("super()".to_owned())))
     }
 
     fn statements(&mut self, frame: &mut Frame<'a>, s: Option<ruby_prism::StatementsNode<'a>>) -> Value {
@@ -1545,7 +1597,7 @@ impl<'a, 't> Walk<'a, 't> {
         // A call with no receiver, or on `self`, is one of `self`'s methods, else a method defined at the top level.
         if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
             let args = self.arguments(frame, c.arguments());
-            let (owner, singleton) = (frame.owner.clone(), frame.singleton);
+            let (owner, singleton) = (frame.me.clone(), frame.singleton);
             // `new` in a class's singleton method makes one of that class.
             if let Some(class) = owner.as_deref().filter(|_| singleton && name == "new") {
                 let block = self.handed(frame, c);
@@ -1695,7 +1747,7 @@ impl<'a, 't> Walk<'a, 't> {
         gives: Gives,
     ) -> Value {
         let (owner, own, this) = match target {
-            Receiver::Myself => (frame.owner.clone(), frame.singleton, frame.this.clone()),
+            Receiver::Myself => (frame.me.clone(), frame.singleton, frame.this.clone()),
             Receiver::Class(class) => (Some(class.clone()), true, Value::default()),
             Receiver::Object(class, this) => (Some(class.clone()), false, this.clone()),
         };
@@ -1822,6 +1874,19 @@ impl<'a, 't> Walk<'a, 't> {
     /// `&handler`) is read, and is a block the walk cannot see.
     fn handed(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>) -> Handed<'a> {
         let Some(block) = c.block() else { return Handed::None };
+        self.handed_block(frame, &block)
+    }
+
+    /// What `super` hands on as its block: the one written with it, else the method's own, as Ruby passes it.
+    fn handed_with(&mut self, frame: &mut Frame<'a>, block: Option<Node<'a>>) -> Handed<'a> {
+        match block {
+            Some(block) => self.handed_block(frame, &block),
+            None if frame.block == Given::None => Handed::None,
+            None => Handed::On(frame.block),
+        }
+    }
+
+    fn handed_block(&mut self, frame: &mut Frame<'a>, block: &Node<'a>) -> Handed<'a> {
         if let Some(arg) = block.as_block_argument_node() {
             if forwards(frame, &arg) {
                 return Handed::On(frame.block);
@@ -1878,6 +1943,28 @@ impl<'a, 't> Walk<'a, 't> {
 fn within(runs: &[BlockRun], k: usize, of: fn(&BlockRun) -> &Range<usize>) -> bool {
     let i = runs.partition_point(|r| of(r).end <= k);
     runs.get(i).is_some_and(|r| of(r).contains(&k))
+}
+
+/// What a bare `super` hands on: the method's own parameters as they now are, positional ones in order and
+/// keywords by name.
+fn forwarded(frame: &Frame<'_>) -> Args {
+    let mut args = Args::default();
+    let mut keywords: Option<Value> = None;
+    for p in frame.params {
+        let value = frame.env.get(&p.name).cloned().unwrap_or_default();
+        match p.kind {
+            ParamKind::Required | ParamKind::Optional | ParamKind::Rest => args.positional.push(value),
+            ParamKind::Keyword => {
+                let kw = keywords.get_or_insert_with(Value::default);
+                kw.data.extend(value.data.iter().copied());
+                kw.fields.insert(p.name.clone(), value);
+            }
+            ParamKind::KeywordRest => keywords = Some(keywords.unwrap_or_default().or(value)),
+            ParamKind::Block => {}
+        }
+    }
+    args.keywords = keywords;
+    args
 }
 
 /// Whether `&arg` hands on the frame's own block: `&block` for its `&block` parameter (not shadowed by a local), or

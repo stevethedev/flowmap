@@ -39,9 +39,10 @@ crates/flowmap-lang-rust the Rust frontend, Tier 1 only (syn; nothing runs, macr
                       Its fixtures are crates (`fixtures/rust/`, `Cargo.toml` beside `entry.json`); tests/compile.rs
                       compiles each with rustc against `fixtures/_stubs/rust/`
 crates/flowmap-lang-ruby the Ruby frontend, Tier 1 only (ruby-prism; nothing runs): facts.rs (one file's methods by
-                      owner, their named parameters), resolve.rs (methods by owner and kind, constants looked up
-                      lexically), walk.rs (Rules 1–5 from the entry's body: calls to the code's methods, `Class.new` and
-                      `initialize`, hash parts by key, outside calls, blocks run where the method given them yields,
+                      owner, their named parameters), resolve.rs (methods by owner and kind through superclasses and
+                      mixins, constants looked up lexically), walk.rs (Rules 1–5 from the entry's body: calls to the
+                      code's methods, `Class.new` and `initialize`, hash parts by key, outside calls, blocks run where
+                      the method given them yields,
                       instance and class variables as stores, mutators changing values in place), links.rs (which data
                       hold one object and which are inside another, so a change reaches every store holding it); suggest
                       finds none yet; not yet in `Languages::default`, so its fixtures are tests in lib.rs (the TS
@@ -117,9 +118,17 @@ npm run changeset                                # a changelog note for a change
   `file#Admin::User#save` (instance), `file#Admin::User.find` (the owner's own: `def self.x`, `class << self`). Methods
   made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts. The walk: a call with no receiver
   (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes an object of the class
-  (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that class's. A name some
-  class defines, called on a value of no known class, is a `dynamic-dispatch` gap; a method defined in several files is
-  `unresolved-call`. `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional one; a `nil` default
+  (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that class's. Methods are
+  looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes the last first, then
+  the superclass's; a class's own through what it extends, then the superclass's own; a module already in the
+  superclass's chain is not mixed in again), only through classes and modules the code defines. `self`, and its instance
+  variables' stores, are the class the call was looked up on (`Callee::on`, walk.rs `Frame::me`): `Base#initialize` run
+  by `Cart.new` writes `Cart#@items`, and a call on `self` in it reaches `Cart`'s methods first; constants and class
+  variables stay with the class the code is written in. A field's classes and `attr_*` methods come from any ancestor.
+  `super` (bare: the method's parameters as they are now, and its block) runs the next method up `self`'s chain
+  (`Index::above`); one the code does not define is an `unresolved-call` gap. A name some class defines, called on a
+  value of no known class, is a `dynamic-dispatch` gap; a method defined in several files is `unresolved-call`.
+  `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional one; a `nil` default
   makes a parameter optional. Blocks share their method's frame. A block given to one of the code's methods (`Class.new`
   too) runs where it yields, in the frame that wrote it (walk.rs `Lent`, `yield_to`): what `yield` passes is got back on
   that call, what the block hands back is given if the method uses it (returns it, passes it on, makes or changes data
@@ -176,8 +185,8 @@ npm run changeset                                # a changelog note for a change
   `@shown = @items` before `@items = items.dup`), and another object's write (`a.items = x`) keeps the links. Not yet:
   links are not per branch (a field given a new object in one branch of an `if` loses its links after it) or per object
   (`a.reset` ends what `b` holds too, and so does a second `initialize` run unlinking what both linked), globals,
-  superclasses and mixins, `super`, procs and lambdas held in a value (`-> { }`), a block's `next` and `break`, and a
-  block's parameters taking one yielded array apart (`|k, v|`).
+  `method_missing`, `module_function`, `included` hooks, procs and lambdas held in a value (`-> { }`), a block's `next`
+  and `break`, and a block's parameters taking one yielded array apart (`|k, v|`).
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

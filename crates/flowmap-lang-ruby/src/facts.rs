@@ -5,7 +5,8 @@
 //! (`Admin::User`), or the written expression when the path is not constant. `def self.x` and methods in
 //! `class << self` belong to the owner itself; `def obj.x` and `class << obj` to what is written there.
 //! Methods made at run time (`define_method`, `method_missing`, `Class.new do … end`) are not facts: nothing
-//! here runs, so they are what the walk will report as gaps.
+//! here runs, so they are what the walk will report as gaps. A class's superclass and the modules a body mixes in
+//! (`include`, `prepend`, `extend`) are facts too (`LinkFact`), for looking methods up through ancestors.
 
 use std::collections::BTreeSet;
 
@@ -23,6 +24,31 @@ pub(crate) struct FileFacts {
     /// Fields `attr_reader`, `attr_writer`, `attr_accessor` and `attr` make methods for, in the order they are
     /// written.
     pub(crate) attrs: Vec<AttrFact>,
+    /// Superclasses and modules mixed in, in the order they are written.
+    pub(crate) links: Vec<LinkFact>,
+}
+
+/// A class's superclass (`class Cart < Base`), or a module a class or module body mixes in: `include M` and
+/// `prepend M` for its instances' methods, `extend M` for its own (`include M` in `class << self` too). Only
+/// constants are facts (and `extend self`); `include Comparable` is one, though the code does not define it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkFact {
+    /// The class or module whose ancestors it adds to.
+    pub(crate) owner: String,
+    pub(crate) kind: Link,
+    /// The constant as written (`Base`, `Api::Base`), looked up from `nesting`.
+    pub(crate) written: String,
+    /// The scope it is written in: the one around the `class` for a superclass, the owner for a mixin; `None` at
+    /// the top.
+    pub(crate) nesting: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    Superclass,
+    Include,
+    Prepend,
+    Extend,
 }
 
 /// A field an `attr_*` call in a class body names: `attr_reader :items` reads `@items` as `items`,
@@ -126,7 +152,7 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
     }
     let mut reader = Reader::default();
     reader.visit(&result.node());
-    Ok(FileFacts { methods: reader.methods, owners: reader.opened, fields: reader.fields, attrs: reader.attrs })
+    Ok(FileFacts { methods: reader.methods, owners: reader.opened, fields: reader.fields, attrs: reader.attrs, links: reader.links })
 }
 
 /// prism counts lines from 1; a line it cannot have is line 1.
@@ -185,6 +211,7 @@ struct Reader {
     opened: BTreeSet<String>,
     fields: Vec<FieldNew>,
     attrs: Vec<AttrFact>,
+    links: Vec<LinkFact>,
     /// The method being read: its owner, and whether it is the owner's own.
     def: Option<(Option<String>, bool)>,
 }
@@ -237,6 +264,35 @@ impl Reader {
         }
     }
 
+    /// `include A, B`, `prepend A`, `extend A` (or `extend self`) in a class or module body. `include A, B` puts `A`
+    /// first, as including `B` and then `A` would, so the facts list `B` first.
+    fn mixin(&mut self, call: &ruby_prism::CallNode<'_>) {
+        if call.receiver().is_some_and(|r| r.as_self_node().is_none()) || self.def.is_some() {
+            return;
+        }
+        let Some(scope) = self.owners.last() else { return };
+        let kind = match (call.name().as_slice(), scope.singleton) {
+            (b"include", false) => Link::Include,
+            (b"prepend", false) => Link::Prepend,
+            (b"extend", false) | (b"include", true) => Link::Extend,
+            _ => return,
+        };
+        let owner = scope.name.clone();
+        let Some(args) = call.arguments() else { return };
+        let args: Vec<_> = args.arguments().iter().collect();
+        for arg in args.iter().rev() {
+            let written = if arg.as_self_node().is_some() && !scope.singleton {
+                // `extend self`: the module's own methods are its instances'.
+                format!("::{owner}")
+            } else if arg.as_constant_read_node().is_some() || arg.as_constant_path_node().is_some() {
+                written(arg)
+            } else {
+                continue;
+            };
+            self.links.push(LinkFact { owner: owner.clone(), kind, written, nesting: Some(owner.clone()) });
+        }
+    }
+
     /// A write of `value` to the field `name`: a fact when `value` is `K.new(…)`. Outside a method, a class
     /// body's fields are the class's own.
     fn field(&mut self, name: String, value: &Node<'_>) {
@@ -285,10 +341,15 @@ pub(crate) fn made_class(value: &Node<'_>) -> Option<String> {
 
 impl<'pr> Visit<'pr> for Reader {
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        let name = self.nested(&node.constant_path());
         if let Some(superclass) = node.superclass() {
+            if superclass.as_constant_read_node().is_some() || superclass.as_constant_path_node().is_some() {
+                // The superclass is looked up where the `class` is written, not inside it.
+                let nesting = self.owners.last().filter(|s| !s.singleton).map(|s| s.name.clone());
+                self.links.push(LinkFact { owner: name.clone(), kind: Link::Superclass, written: written(&superclass), nesting });
+            }
             self.visit(&superclass);
         }
-        let name = self.nested(&node.constant_path());
         self.within(Scope { name, singleton: false }, node.body());
     }
 
@@ -309,6 +370,7 @@ impl<'pr> Visit<'pr> for Reader {
 
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         self.attr(node);
+        self.mixin(node);
         if !makes_a_class(node) {
             ruby_prism::visit_call_node(self, node);
         } else if let Some(args) = node.arguments() {
