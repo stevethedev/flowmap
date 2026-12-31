@@ -570,6 +570,161 @@ part items of order
     }
 
     #[test]
+    fn an_attr_reader_reads_the_field_from_its_store() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_reader :items\n\n  def initialize(items)\n    @items = items\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(input)\n    cart = Cart.new(input)\n    cart.items\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@items : ∅ -> {items}"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@items : {input} -> ∅"), "{t}");
+        assert!(t.contains("annotate app.rb#App.run : reads {items}"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {input}"), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn an_attr_writer_writes_the_field_and_an_accessor_does_both() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_writer :note\n  attr_accessor :total\n\n  def note_text = @note\nend\n"),
+            (
+                "app.rb",
+                "class App\n  def self.run(sum, text)\n    cart = Cart.new\n    cart.note = text\n    cart.total = sum\n    \
+                 [cart.total, cart.note_text]\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@total : {sum} -> ∅"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@total : ∅ -> {total}"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@total : updates {total} from {sum}"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@note : {text} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#note_text -> store:cart.rb#Cart#@note : ∅ -> {note}"), "{t}");
+    }
+
+    #[test]
+    fn a_class_s_own_method_reads_its_attr_without_a_receiver() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  attr_reader :items\n\n  def initialize(items)\n    @items = items\n  end\n\n  def total\n    \
+             items.sum\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#total");
+        assert!(t.contains("exchange cart.rb#Cart#total -> store:cart.rb#Cart#@items : ∅ -> {items}"), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn an_attr_written_on_self_in_initialize_is_initialization() {
+        let src = [
+            (
+                "cart.rb",
+                "class Cart\n  attr_accessor :items, :unused\n\n  def initialize(items)\n    self.items = items\n    \
+                 self.unused = items\n  end\nend\n",
+            ),
+            ("app.rb", "class App\n  def self.run(input)\n    Cart.new(input).items\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@items : {input} -> ∅"), "{t}");
+        assert!(!t.contains("@unused"), "{t}");
+    }
+
+    #[test]
+    fn a_class_level_attr_is_the_class_s_own_field() {
+        let src = [
+            ("config.rb", "class Config\n  class << self\n    attr_accessor :path\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(dir)\n    Config.path = dir\n    Config.path\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:config.rb#Config.@path : {dir} -> ∅"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> store:config.rb#Config.@path : ∅ -> {path}"), "{t}");
+    }
+
+    #[test]
+    fn a_method_defined_with_the_attr_s_name_is_the_method() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_reader :items\n\n  def items\n    @items.dup\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(cart)\n    Cart.new.items\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#items : "), "{t}");
+        assert!(!t.contains("exchange app.rb#App.run -> store:"), "{t}");
+    }
+
+    #[test]
+    fn a_compound_write_through_an_attr_reads_then_writes_the_field() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_accessor :total, :items, :note\n\n  def touch(text)\n    self.note &&= text\n  end\nend\n"),
+            (
+                "app.rb",
+                "class App\n  def self.run(step, text)\n    cart = Cart.new\n    cart.total += step\n    cart.items ||= step\n    \
+                 cart.touch(text)\n    [cart.total, cart.items, cart.note]\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@total : {step} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@total : updates {total} from {step}"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@items : {step} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#touch -> store:cart.rb#Cart#@note : {text} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#touch -> store:cart.rb#Cart#@note : ∅ -> {note}"), "{t}");
+    }
+
+    #[test]
+    fn a_compound_write_without_an_attr_calls_the_methods_or_is_a_gap() {
+        let src = [
+            (
+                "cart.rb",
+                "class Cart\n  attr_accessor :total\n\n  def count = @count\n\n  def count=(value)\n    @count = value\n  end\nend\n",
+            ),
+            (
+                "app.rb",
+                "class App\n  def self.run(cart, step)\n    cart.total += step\n    c = Cart.new\n    c.count += step\n    [cart, c]\n  \
+                 end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch cart.total="), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#count= : "), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#count= -> store:cart.rb#Cart#@count : "), "{t}");
+        let updates = t.lines().find(|l| l.starts_with("annotate store:cart.rb#Cart#@count : updates")).unwrap_or_default();
+        assert!(updates.contains("step"), "{t}");
+    }
+
+    #[test]
+    fn a_compound_write_through_a_writer_defined_twice_is_a_gap() {
+        let src = [
+            ("a.rb", "class Cart\n  def count = @count\n\n  def count=(value)\n    @count = value\n  end\nend\n"),
+            ("b.rb", "class Cart\n  def count=(value)\n    @other = value\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(step)\n    c = Cart.new\n    c.count += step\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : unresolved-call Cart#count= is defined in 2 files"), "{t}");
+    }
+
+    #[test]
+    fn a_compound_write_through_an_attr_reader_and_a_def_writer_reads_the_field() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_reader :count\n\n  def count=(value)\n    @count = value\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(step)\n    c = Cart.new\n    c.count += step\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@count : ∅ -> {count}"), "{t}");
+        let given = t.lines().find(|l| l.starts_with("exchange app.rb#App.run -> cart.rb#Cart#count= : ")).unwrap_or_default();
+        assert!(given.contains("count") && given.contains("step"), "{t}");
+    }
+
+    #[test]
+    fn a_compound_write_through_a_def_reader_and_an_attr_writer_writes_the_field() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_writer :count\n\n  def count = @count\nend\n"),
+            ("app.rb", "class App\n  def self.run(step)\n    c = Cart.new\n    c.count += step\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#count : "), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@count : {step} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@count : updates {count} from {step}"), "{t}");
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {

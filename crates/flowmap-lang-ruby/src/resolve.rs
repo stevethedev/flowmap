@@ -50,8 +50,26 @@ pub(crate) struct Index<'c> {
     /// The classes `new` makes each field's objects of, across all its writes (Rule 1.16): by owner, whether the
     /// field is the owner's own, and name.
     fields: BTreeMap<(&'c str, bool, &'c str), Made<'c>>,
-    /// The names of instance methods, for telling a call on a value of no known class that it may reach the code.
-    instance_names: BTreeSet<&'c str>,
+    /// The fields `attr_*` make methods for: by owner, whether they are its own (`class << self`), and name
+    /// without the `@`; whether they are read and written.
+    attrs: BTreeMap<(&'c str, bool, &'c str), Access>,
+    /// The names of instance methods, `attr_*` ones included (`items`, `items=`), for telling a call on a value
+    /// of no known class that it may reach the code.
+    instance_names: BTreeSet<String>,
+}
+
+/// What `attr_*` methods there are for a field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Access {
+    reads: bool,
+    writes: bool,
+}
+
+/// A call an `attr_*` method answers: the field, as written with its `@`, and whether the call writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttrCall {
+    pub(crate) field: String,
+    pub(crate) writes: bool,
 }
 
 impl<'c> Index<'c> {
@@ -65,7 +83,16 @@ impl<'c> Index<'c> {
                 let key = (m.owner.as_deref(), m.singleton, m.name.as_str());
                 index.methods.entry(key).or_default().insert(file.as_str(), m);
                 if !m.singleton && m.owner.is_some() {
-                    index.instance_names.insert(m.name.as_str());
+                    index.instance_names.insert(m.name.clone());
+                }
+            }
+            for a in &f.attrs {
+                let access = index.attrs.entry((a.owner.as_str(), a.singleton, a.name.as_str())).or_default();
+                access.reads |= a.reads;
+                access.writes |= a.writes;
+                if !a.singleton {
+                    index.instance_names.extend(a.reads.then(|| a.name.clone()));
+                    index.instance_names.extend(a.writes.then(|| format!("{}=", a.name)));
                 }
             }
         }
@@ -122,6 +149,13 @@ impl<'c> Index<'c> {
             }
             scope = scope.rsplit_once("::").map_or("", |(outer, _)| outer);
         }
+    }
+
+    /// The field the `attr_*` method `name` of `owner` reads or, named `x=`, writes: its own when `singleton`.
+    pub(crate) fn attr(&self, owner: &str, singleton: bool, name: &str) -> Option<AttrCall> {
+        let (field, writes) = name.strip_suffix('=').map_or((name, false), |field| (field, true));
+        let access = self.attrs.get(&(owner, singleton, field))?;
+        (if writes { access.writes } else { access.reads }).then(|| AttrCall { field: format!("@{field}"), writes })
     }
 
     /// Whether some class of the code has an instance method called `name`.

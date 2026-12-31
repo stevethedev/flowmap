@@ -124,10 +124,14 @@ npm run changeset                                # a changelog note for a change
   without the `@`, `@h.fetch(:k)` reads part `k`, `initialize` writing its own `@x` is initialization (Rule 3.8; a
   class variable is not), and `new` gets nothing back from `initialize`. A field read is an object of the one class its
   writes give: every `@repo = Repo.new` or `||=` in the code (facts.rs `FieldNew`, whether the walk ran it or not) and
-  what the walk saw written, so `@repo.save` runs `Repo#save` from any method, entry or not; two classes, or one the code doesn't define
-  (`Redis.new`), are none. Not yet: `attr_reader`/`attr_accessor`
-  methods, mutating calls on a field (`@items << x`, Rule 5), globals, superclasses and mixins, blocks given to the
-  code's methods.
+  what the walk saw written, so `@repo.save` runs `Repo#save` from any method, entry or not; two classes, or one the
+  code doesn't define (`Redis.new`), are none. `attr_reader`, `attr_writer`, `attr_accessor` and `attr` in a class body
+  (facts.rs `AttrFact`; `class << self` for the class's own) answer `cart.items`, `cart.items = x` and `cart.total += x`
+  (also `||=`, `&&=`) as reads and writes of `@items` by the calling box, no box of their own; a `def` of the same name
+  wins, for the reader and the writer apart (`c.count += x` runs `def count` or reads `@count`, then runs `def count=`
+  or writes it; on an object of no known class it is a `dynamic-dispatch` gap), and `self.x =` in `initialize` is
+  initialization. Not yet: mutating calls on a field (`@items << x`, Rule 5), globals,
+  superclasses and mixins, blocks given to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

@@ -14,7 +14,7 @@ use flowmap_model::model::{D, Datum, Exchange, Parts};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
 use crate::facts::{self, MethodFact, ParamKind, constant, line_of, text};
-use crate::resolve::{Callee, Found, Index, Made};
+use crate::resolve::{AttrCall, Callee, Found, Index, Made};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
 const MAX_DEPTH: usize = 24;
@@ -98,6 +98,32 @@ struct Frame<'a> {
     returned: Value,
     /// An `initialize`: its writes to its own fields set the new object up (Rule 3.8).
     init: bool,
+}
+
+/// What a call is made on, as far as finding its method goes.
+#[derive(Clone, Debug)]
+enum Receiver {
+    /// `self`, or no receiver.
+    Myself,
+    /// A class named by a constant: its own methods.
+    Class(String),
+    /// An object of this class (the value it is): its instance methods.
+    Object(String, Value),
+}
+
+/// A class's field: whose it is, whether it is the owner's own (not its instances'), and its name with the `@`.
+#[derive(Clone, Copy)]
+struct Field<'f> {
+    owner: &'f str,
+    own: bool,
+    name: &'f str,
+}
+
+impl<'f> Field<'f> {
+    /// The field written `name` in the frame's own code: the frame's class's. Code outside any class has none.
+    fn of(frame: &'f Frame<'_>, name: &'f str) -> Option<Self> {
+        Some(Self { owner: frame.owner.as_deref()?, own: frame.singleton || name.starts_with("@@"), name })
+    }
 }
 
 /// One use case's walk: what it found so far.
@@ -260,14 +286,12 @@ impl<'a, 't> Walk<'a, 't> {
         if data.is_empty() { Value::default() } else { Value::of(self.made(frame, data, at, None)) }
     }
 
-    /// The store a field written `name` (`@items`, `@@count`) is in the frame's box: an instance's fields are
-    /// `Class#@x`, the class's own `Class.@x` and its class variables `Class.@@x`, in the file that first opens
-    /// the class. Code outside any class has none.
-    fn field_store(&self, frame: &Frame<'a>, name: &str) -> Option<String> {
-        let owner = frame.owner.as_deref()?;
-        let file = self.index.home(owner)?;
-        let sep = if own_field(frame, name) { '.' } else { '#' };
-        Some(format!("store:{file}#{owner}{sep}{name}"))
+    /// The store a field is: an instance's fields are `Class#@x`, the class's own `Class.@x` and its class
+    /// variables `Class.@@x`, in the file that first opens the class.
+    fn field_store(&self, field: &Field<'_>) -> Option<String> {
+        let file = self.index.home(field.owner)?;
+        let sep = if field.own { '.' } else { '#' };
+        Some(format!("store:{file}#{}{sep}{}", field.owner, field.name))
     }
 
     /// The datum `store` holds, named by its field without the `@` (Rule 3.2).
@@ -289,19 +313,19 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// The field `name` read: an exchange getting its datum back, and `reads {x}` (Rule 3.3).
     /// It is an object of the one class the field's writes give, so its methods run.
-    fn field_read(&mut self, frame: &Frame<'a>, name: &str, at: &Location<'_>) -> Option<Value> {
-        let store = self.field_store(frame, name)?;
-        let d = self.store_datum(frame, &store, name, at);
+    fn field_read(&mut self, frame: &Frame<'a>, field: &Field<'_>, at: &Location<'_>) -> Option<Value> {
+        let store = self.field_store(field)?;
+        let d = self.store_datum(frame, &store, field.name, at);
         self.store_read(frame, &store, d, at);
-        let class = self.field_class(frame, &store, name);
+        let class = self.field_class(&store, field);
         Some(Value { class, ..Value::of(d) })
     }
 
     /// The one class a field's objects are of: what every `new` written to it makes, wherever it is written
     /// (whether the walk has been there or not), and what the walk saw written. Two classes are none.
-    fn field_class(&self, frame: &Frame<'a>, store: &str, name: &str) -> Option<String> {
+    fn field_class(&self, store: &str, field: &Field<'_>) -> Option<String> {
         let walked = self.store_classes.get(store).cloned();
-        let made = frame.owner.as_deref().and_then(|owner| self.index.field_class(owner, own_field(frame, name), name));
+        let made = self.index.field_class(field.owner, field.own, field.name);
         match (walked, made) {
             (Some(walked), None) => walked,
             (None, Some(Made::One(made))) => Some(made.to_owned()),
@@ -314,7 +338,7 @@ impl<'a, 't> Walk<'a, 't> {
     fn field_part(&mut self, frame: &Frame<'a>, receiver: &Node<'a>, key: &str, optional: bool) -> Option<Value> {
         let name = field_read(receiver)?;
         let at = receiver.location();
-        let store = self.field_store(frame, &name)?;
+        let store = self.field_store(&Field::of(frame, &name)?)?;
         let whole = self.store_datum(frame, &store, &name, &at);
         let part = self.part(whole, key, false, optional);
         self.store_read(frame, &store, part, &at);
@@ -326,29 +350,30 @@ impl<'a, 't> Walk<'a, 't> {
         self.parts.reads.entry(frame.id.clone()).or_default().insert(d);
     }
 
-    /// The field `name` written with `value`: an exchange giving it, and the store `updates {x} from {value}`
-    /// (Rule 3.4). A value with no name takes the field's (Rule 2.3).
-    fn field_write(&mut self, frame: &Frame<'a>, name: &str, value: &Value, at: &Location<'_>) {
-        let Some(store) = self.field_store(frame, name) else { return };
-        let d = self.store_datum(frame, &store, name, at);
+    /// The field written with `value`: an exchange giving it, and the store `updates {x} from {value}`
+    /// (Rule 3.4). A value with no name takes the field's (Rule 2.3). `on_self`: the frame's own object's field,
+    /// not another object's.
+    fn field_write(&mut self, frame: &Frame<'a>, field: &Field<'_>, value: &Value, at: &Location<'_>, on_self: bool) {
+        let Some(store) = self.field_store(field) else { return };
+        let d = self.store_datum(frame, &store, field.name, at);
         let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
-        let field = self.parts.data.get(d).and_then(|x| x.name.clone());
+        let label = self.parts.data.get(d).and_then(|x| x.name.clone());
         for &w in &written {
             if let Some(datum) = self.parts.data.get_mut(w)
                 && datum.name.is_none()
                 && datum.literal.is_none()
                 && datum.hint.is_none()
             {
-                datum.name.clone_from(&field);
+                datum.name.clone_from(&label);
             }
         }
         self.store_exchange(frame, &store, written.clone(), BTreeSet::new(), at);
         if let Some(x) = self.parts.exchanges.last_mut() {
             x.written = Some(d);
         }
-        // `initialize` writing its own class's field sets the object up (Rule 3.8).
-        let own = frame.init && !name.starts_with("@@");
-        if own { &mut self.inits } else { &mut self.later }.insert((store.clone(), d));
+        // `initialize` writing its own object's field sets the object up (Rule 3.8).
+        let init = frame.init && on_self && !field.own;
+        if init { &mut self.inits } else { &mut self.later }.insert((store.clone(), d));
         if let Some(class) = &value.class {
             self.store_classes
                 .entry(store.clone())
@@ -480,7 +505,8 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(frame.this.clone());
         }
         if let Some(name) = field_read(node) {
-            return Some(self.field_read(frame, &name, &node.location()).unwrap_or_default());
+            let Some(field) = Field::of(frame, &name) else { return Some(Value::default()) };
+            return Some(self.field_read(frame, &field, &node.location()).unwrap_or_default());
         }
         if let Some(c) = node.as_call_node() {
             return Some(self.call(frame, &c));
@@ -536,13 +562,35 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some((name, value, reads)) = field_write(node) {
             let at = node.location();
-            let old = if reads { self.field_read(frame, &name, &at) } else { None };
+            let old = if reads { Field::of(frame, &name).and_then(|f| self.field_read(frame, &f, &at)) } else { None };
             let value = self.bound(frame, &value);
-            self.field_write(frame, &name, &value, &at);
+            if let Some(field) = Field::of(frame, &name) {
+                self.field_write(frame, &field, &value, &at, true);
+            }
             return Some(match old {
                 Some(o) => o.or(value),
                 None => value,
             });
+        }
+        if let Some((receiver, method, value)) = call_write(node) {
+            let at = node.location();
+            let written: Option<(String, bool)> = receiver.as_ref().map(|r| {
+                let what = String::from_utf8_lossy(r.location().as_slice()).split_whitespace().collect();
+                (what, r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some())
+            });
+            let target = receiver.map_or(Some(Receiver::Myself), |r| self.receiver(frame, &r));
+            let value = self.bound(frame, &value);
+            let Some(target) = target else {
+                // An object of no known class may be one of the code's whose writer has this name.
+                let writer = format!("{method}=");
+                if let Some((what, false)) = written
+                    && self.index.has_instance_method(&writer)
+                {
+                    self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{writer}")));
+                }
+                return Some(value);
+            };
+            return Some(self.compound_write(frame, &target, &method, value, &at));
         }
         if let Some(m) = node.as_multi_write_node() {
             self.multi_write(frame, &m);
@@ -750,7 +798,13 @@ impl<'a, 't> Walk<'a, 't> {
             if let Some(class) = owner.as_deref().filter(|_| singleton && name == "new") {
                 return self.construct(frame, class, args, &at);
             }
-            let found = match self.index.method(owner.as_deref(), singleton, &name) {
+            let found = self.index.method(owner.as_deref(), singleton, &name);
+            if let (Found::None, Some(owner)) = (&found, owner.as_deref())
+                && let Some(attr) = self.index.attr(owner, singleton, &name)
+            {
+                return self.attr_call(frame, Field { owner, own: singleton, name: &attr.field }, attr.writes, args, &at, true);
+            }
+            let found = match found {
                 Found::None if owner.is_some() => self.index.method(None, false, &name),
                 found => found,
             };
@@ -767,6 +821,9 @@ impl<'a, 't> Walk<'a, 't> {
                 return self.construct(frame, class, args, &at);
             }
             let found = self.index.method(Some(class), true, &name);
+            if let (Found::None, Some(attr)) = (&found, self.index.attr(class, true, &name)) {
+                return self.attr_call(frame, Field { owner: class, own: true, name: &attr.field }, attr.writes, args, &at, false);
+            }
             return self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"));
         }
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
@@ -776,6 +833,9 @@ impl<'a, 't> Walk<'a, 't> {
             let found = self.index.method(Some(&class), false, &name);
             if !matches!(found, Found::None) {
                 return self.reach(frame, c, found, this, args, &format!("{class}#{name}"));
+            }
+            if let Some(attr) = self.index.attr(&class, false, &name) {
+                return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, false);
             }
         } else if self.index.has_instance_method(&name) && !is_constant {
             // An object of no known class may be one of the code's whose method has this name.
@@ -788,6 +848,80 @@ impl<'a, 't> Walk<'a, 't> {
             return this;
         }
         self.outside(frame, c, Some(&this), &args)
+    }
+
+    /// What a call is made on, for finding the method it reaches: the frame's own object or class, a class
+    /// named by a constant, or an object of a known class. `None`: one of no known class.
+    fn receiver(&mut self, frame: &mut Frame<'a>, receiver: &Node<'a>) -> Option<Receiver> {
+        if receiver.as_self_node().is_some() {
+            return Some(Receiver::Myself);
+        }
+        if receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some() {
+            return self.index.constant(frame.owner.as_deref(), &constant(receiver)).map(|c| Receiver::Class(c.to_owned()));
+        }
+        let this = self.expr(frame, receiver);
+        this.class.clone().map(|class| Receiver::Object(class, this))
+    }
+
+    /// `x op= v` on `target`'s `x`: the reader runs, then the writer is handed what `op` makes from what it gave
+    /// and `value`. Each is a `def`, else an attr, whose field is read or written (Rule 3); an attr's write is
+    /// from `value` alone, as for a field's own `@x += v`. What the write gives back.
+    fn compound_write(&mut self, frame: &Frame<'a>, target: &Receiver, method: &str, value: Value, at: &Location<'_>) -> Value {
+        let (owner, own, this) = match target {
+            Receiver::Myself => (frame.owner.clone(), frame.singleton, frame.this.clone()),
+            Receiver::Class(class) => (Some(class.clone()), true, Value::default()),
+            Receiver::Object(class, this) => (Some(class.clone()), false, this.clone()),
+        };
+        let on_self = matches!(target, Receiver::Myself);
+        let sep = if own { "." } else { "#" };
+        let old = match self.index.method(owner.as_deref(), own, method) {
+            Found::One(reader) => self.call_method(frame, reader, this.clone(), Args::default(), at),
+            Found::None if let Some((o, attr)) = self.attr_of(owner.as_deref(), own, method) => {
+                self.attr_call(frame, Field { owner: &o, own, name: &attr.field }, false, Args::default(), at, on_self)
+            }
+            found => self.unresolved(frame, found, owner.as_deref(), sep, method),
+        };
+        let new = old.or(value.clone());
+        let writer = format!("{method}=");
+        match self.index.method(owner.as_deref(), own, &writer) {
+            Found::One(callee) => {
+                self.call_method(frame, callee, this, Args { positional: vec![new.clone()], keywords: None }, at);
+            }
+            Found::None if let Some((o, attr)) = self.attr_of(owner.as_deref(), own, &writer) => {
+                let args = Args { positional: vec![value], keywords: None };
+                self.attr_call(frame, Field { owner: &o, own, name: &attr.field }, true, args, at, on_self);
+            }
+            found => {
+                self.unresolved(frame, found, owner.as_deref(), sep, &writer);
+            }
+        }
+        new
+    }
+
+    /// A method `found` names more than one of: a gap, as for a call (`reach`). Nothing comes back.
+    fn unresolved(&mut self, frame: &Frame<'a>, found: Found<'a>, owner: Option<&str>, sep: &str, method: &str) -> Value {
+        if let Found::Several(n) = found {
+            let written = owner.map_or_else(|| method.to_owned(), |o| format!("{o}{sep}{method}"));
+            self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {written} is defined in {n} files")));
+        }
+        Value::default()
+    }
+
+    /// The `attr_*` method `name` of `owner` (its own when `own`), with the owner.
+    fn attr_of(&self, owner: Option<&str>, own: bool, name: &str) -> Option<(String, AttrCall)> {
+        let owner = owner?;
+        Some((owner.to_owned(), self.index.attr(owner, own, name)?))
+    }
+
+    /// A call an `attr_*` method answers: a read of its field, or with `writes` a write of the value it is
+    /// handed, which the call gives back. No box runs: the caller reads or writes the store (Rule 3).
+    fn attr_call(&mut self, frame: &Frame<'a>, field: Field<'_>, writes: bool, args: Args, at: &Location<'_>, on_self: bool) -> Value {
+        if !writes {
+            return self.field_read(frame, &field, at).unwrap_or_default();
+        }
+        let value = args.positional.into_iter().next().unwrap_or_default();
+        self.field_write(frame, &field, &value, at, on_self);
+        value
     }
 
     /// The call `c` to what `found` names, or, when it names no single method, a call that leaves the code.
@@ -903,9 +1037,13 @@ fn key_text(node: &Node<'_>) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Whether a field is its owner's own, not its instances': set where `self` is the owner, or a class variable.
-fn own_field(frame: &Frame<'_>, name: &str) -> bool {
-    frame.singleton || name.starts_with("@@")
+/// `obj.x += v`, `obj.x ||= v` and `obj.x &&= v`: the receiver, if written, the reader's name and the value.
+/// (`x += v` with no receiver is a local's.)
+fn call_write<'pr>(node: &Node<'pr>) -> Option<(Option<Node<'pr>>, String, Node<'pr>)> {
+    node.as_call_operator_write_node()
+        .map(|w| (w.receiver(), text(&w.read_name()), w.value()))
+        .or_else(|| node.as_call_or_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
+        .or_else(|| node.as_call_and_write_node().map(|w| (w.receiver(), text(&w.read_name()), w.value())))
 }
 
 /// The field an expression reads: `@x` or `@@x`.
@@ -1002,6 +1140,18 @@ impl<'a> Visit<'a> for Sweep<'_, '_, 'a, '_> {
     }
 
     fn visit_instance_variable_operator_write_node(&mut self, node: &ruby_prism::InstanceVariableOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'a>) {
+        self.walk.expr(self.frame, &node.as_node());
+    }
+
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'a>) {
         self.walk.expr(self.frame, &node.as_node());
     }
 
