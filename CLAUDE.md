@@ -135,8 +135,10 @@ npm run changeset                                # a changelog note for a change
   what their block decided with; one that hands back what it held (`shift`, `pop`) or takes a block reads it too.
   `@cache[k] ||= v` (and `op=`, `&&=`) reads the field, or its part `k`, then writes it. A key is written from only
   when it is data. Chains that hand the field back (`@items << a << b`) all write it. A field of a class that defines
-  the method runs it. Not yet: mutation of locals and parameters (Rule 5.2), through attrs (`cart.items << x`) and
-  through callees (Rule 5.4), globals, superclasses and mixins, blocks given to the code's methods.
+  the method runs it; one only ever written a class the code doesn't define (`Set.new`, or a literal `[]`, `{}`, `""`,
+  facts too) is Ruby's own, though the code has a method of that name. Not yet: mutation of locals and parameters (Rule
+  5.2), through attrs (`cart.items << x`) and through callees (Rule 5.4), globals, superclasses and mixins, blocks given
+  to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames

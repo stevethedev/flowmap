@@ -787,6 +787,31 @@ part items of order
     }
 
     #[test]
+    fn a_mutator_on_a_field_of_an_outside_class_writes_it_though_the_code_has_a_method_of_that_name() {
+        let src = [
+            ("cart.rb", "class Cart\n  def add(item)\n    @x = item\n  end\n\n  def <<(item)\n    @x = item\n  end\nend\n"),
+            (
+                "tags.rb",
+                "class Tags\n  def initialize\n    @seen = Set.new\n    @all = []\n  end\n\n  def tag(tag)\n    @seen.add(tag)\n    @all << tag\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "tags.rb#Tags#tag");
+        assert!(t.contains("annotate store:tags.rb#Tags#@seen : updates {seen} from {tag}"), "{t}");
+        assert!(t.contains("annotate store:tags.rb#Tags#@all : updates {all} from {tag}"), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_on_a_field_sometimes_of_the_code_s_class_is_a_gap() {
+        let src = [
+            ("log.rb", "class Log\n  def <<(line)\n    @x = line\n  end\nend\n"),
+            ("app.rb", "class App\n  def a = @out = []\n\n  def b = @out = Log.new\n\n  def run(line)\n    @out << line\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("gap app.rb#App#run : dynamic-dispatch @out.<<"), "{t}");
+    }
+
+    #[test]
     fn an_index_or_write_on_a_field_reads_then_writes_it() {
         let src = [("memo.rb", "class Memo\n  def get(key, made)\n    @cache[key] ||= made\n  end\nend\n")];
         let t = trace(&src, "memo.rb#Memo#get");

@@ -18,7 +18,7 @@ pub(crate) struct FileFacts {
     pub(crate) methods: Vec<MethodFact>,
     /// The classes and modules it opens, by their full names.
     pub(crate) owners: BTreeSet<String>,
-    /// Fields written with a new object (`@client = Client.new`), in the order they are written.
+    /// Fields written with a new object (`@client = Client.new`, `@items = []`), in the order they are written.
     pub(crate) fields: Vec<FieldNew>,
     /// Fields `attr_reader`, `attr_writer`, `attr_accessor` and `attr` make methods for, in the order they are
     /// written.
@@ -38,7 +38,8 @@ pub(crate) struct AttrFact {
     pub(crate) writes: bool,
 }
 
-/// `@x = K.new` or `@x ||= K.new`, `K` a constant: the field holds an object of `K` (Rule 1.16).
+/// `@x = K.new` or `@x ||= K.new`, `K` a constant: the field holds an object of `K` (Rule 1.16). A literal array,
+/// hash or string is an `Array`, `Hash` or `String`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FieldNew {
     /// The class or module whose field it is.
@@ -237,20 +238,32 @@ impl Reader {
     /// A write of `value` to the field `name`: a fact when `value` is `K.new(…)`. Outside a method, a class
     /// body's fields are the class's own.
     fn field(&mut self, name: String, value: &Node<'_>) {
-        let Some(call) = value.as_call_node() else { return };
-        let Some(receiver) = call.receiver() else { return };
-        let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
-        if !is_constant || call.name().as_slice() != b"new" || makes_a_class(&call) {
-            return;
-        }
+        let Some(class) = made_class(value) else { return };
         let (owner, singleton) = match &self.def {
             Some((owner, singleton)) => (owner.clone(), *singleton),
             None => (self.owners.last().map(|s| s.name.clone()), true),
         };
         let Some(owner) = owner else { return };
         let own = singleton || name.starts_with("@@");
-        self.fields.push(FieldNew { owner, own, name, class: constant(&receiver) });
+        self.fields.push(FieldNew { owner, own, name, class });
     }
+}
+
+/// The class of the object `value` makes: `K` for `K.new(…)`, Ruby's own for a literal array, hash or string.
+fn made_class(value: &Node<'_>) -> Option<String> {
+    if value.as_array_node().is_some() {
+        return Some("Array".to_owned());
+    }
+    if value.as_hash_node().is_some() {
+        return Some("Hash".to_owned());
+    }
+    if value.as_string_node().is_some() || value.as_interpolated_string_node().is_some() {
+        return Some("String".to_owned());
+    }
+    let call = value.as_call_node()?;
+    let receiver = call.receiver()?;
+    let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
+    (is_constant && call.name().as_slice() == b"new" && !makes_a_class(&call)).then(|| constant(&receiver))
 }
 
 impl<'pr> Visit<'pr> for Reader {
@@ -499,6 +512,13 @@ mod tests {
                 ("Service", true, "@y", "Y::Z"),
             ]
         );
+    }
+
+    #[test]
+    fn fields_written_with_a_literal_collection_hold_ruby_s_own_class() {
+        let f = read("class Cart\n  def initialize\n    @items = []\n    @index = {}\n    @note = \"\"\n    @n = 1\n  end\nend\n").unwrap();
+        let got: Vec<(&str, &str)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_str())).collect();
+        assert_eq!(got, [("@items", "Array"), ("@index", "Hash"), ("@note", "String")]);
     }
 
     #[test]

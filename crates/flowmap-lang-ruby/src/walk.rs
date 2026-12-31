@@ -486,10 +486,14 @@ impl<'a, 't> Walk<'a, 't> {
         };
         let field = Field::of(frame, &name)?;
         let store = self.field_store(&field)?;
-        let runs = self.field_class(&store, &field).map_or_else(
-            || self.index.has_instance_method(method),
-            |class| !matches!(self.index.method(Some(&class), false, method), Found::None),
-        );
+        // What the walk saw written may be the code's objects (a parameter's), which the facts do not know of.
+        let outside = !self.store_classes.contains_key(&store)
+            && matches!(self.index.field_class(field.owner, field.own, field.name), Some(Made::Outside));
+        let runs = !outside
+            && self.field_class(&store, &field).map_or_else(
+                || self.index.has_instance_method(method),
+                |class| !matches!(self.index.method(Some(&class), false, method), Found::None),
+            );
         (!runs).then_some(name)
     }
 
