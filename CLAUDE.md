@@ -510,7 +510,7 @@ npm run changeset                                # a changelog note for a change
      It makes one draft release and builds on four runners, macOS arm64 and Intel apart
      because each packs its own native tsc. `check-release` must pass before the draft is published by hand.
      CI gates its costly jobs by the files changed (`scripts/ci-changes.mjs`, a `changes` job): `rust` when crates
-     other than the webview, `bindings.ts`, fixtures, `.flowmap/`, Cargo files, the toolchain or `sidecar/` change; `acceptance`
+     other than the webview, the webview's `src/`, fixtures, `.flowmap/`, Cargo files, the toolchain or `sidecar/` change; `acceptance`
      for `flowmap-core` and acceptance fixtures; `bundle` (main only) for `flowmap-app` and `stage-tsc.mjs`. A
      change to `ci.yml` runs all; the `ui` job builds the webview on every run.
    - In-app updates (`src/updates.rs`, `tauri-plugin-updater`): the updater runs in Rust behind Flowmap's own

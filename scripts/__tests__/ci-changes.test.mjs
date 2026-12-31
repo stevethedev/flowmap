@@ -26,9 +26,12 @@ describe("jobsFor", () => {
     assert.deepEqual(jobsFor(["crates/flowmap-app/tauri.conf.json"]), { rust: true, acceptance: false, bundle: true });
   });
 
-  it("builds the installers but not Rust for the webview, except its generated bindings, which a Rust test checks", () => {
-    assert.deepEqual(jobsFor(["crates/flowmap-app/ui/src/App.tsx"]), { rust: false, acceptance: false, bundle: true });
+  it("runs Rust for the webview's code, which an app test reads as a use case, but not for the rest of the webview", () => {
+    assert.deepEqual(jobsFor(["crates/flowmap-app/ui/src/App.tsx"]), { rust: true, acceptance: false, bundle: true });
     assert.deepEqual(jobsFor(["crates/flowmap-app/ui/src/bindings.ts"]), { rust: true, acceptance: false, bundle: true });
+    for (const file of ["crates/flowmap-app/ui/package.json", "crates/flowmap-app/ui/vite.config.ts", "crates/flowmap-app/ui/index.html"]) {
+      assert.deepEqual(jobsFor([file]), { rust: false, acceptance: false, bundle: true }, file);
+    }
   });
 
   it("runs Rust for Flowmap's own .flowmap/, which a Rust test reads", () => {
