@@ -863,30 +863,33 @@ impl<'a, 't> Walk<'a, 't> {
         this.class.clone().map(|class| Receiver::Object(class, this))
     }
 
-    /// `x op= v` on `target`'s `x`: an attr's field is read then written (Rule 3), else the reader `def` runs
-    /// and the writer `def` is handed what `op` makes from what it gave and `value`. What the write gives back.
+    /// `x op= v` on `target`'s `x`: the reader runs, then the writer is handed what `op` makes from what it gave
+    /// and `value`. Each is a `def`, else an attr, whose field is read or written (Rule 3); an attr's write is
+    /// from `value` alone, as for a field's own `@x += v`. What the write gives back.
     fn compound_write(&mut self, frame: &Frame<'a>, target: &Receiver, method: &str, value: Value, at: &Location<'_>) -> Value {
-        if let Some((owner, own, attr)) = self.attr_target(frame, target, method) {
-            let field = Field { owner: &owner, own, name: &attr.field };
-            let old = self.field_read(frame, &field, at).unwrap_or_default();
-            self.field_write(frame, &field, &value, at, matches!(target, Receiver::Myself));
-            return old.or(value);
-        }
         let (owner, own, this) = match target {
             Receiver::Myself => (frame.owner.clone(), frame.singleton, frame.this.clone()),
             Receiver::Class(class) => (Some(class.clone()), true, Value::default()),
             Receiver::Object(class, this) => (Some(class.clone()), false, this.clone()),
         };
+        let on_self = matches!(target, Receiver::Myself);
         let sep = if own { "." } else { "#" };
         let old = match self.index.method(owner.as_deref(), own, method) {
             Found::One(reader) => self.call_method(frame, reader, this.clone(), Args::default(), at),
+            Found::None if let Some((o, attr)) = self.attr_of(owner.as_deref(), own, method) => {
+                self.attr_call(frame, Field { owner: &o, own, name: &attr.field }, false, Args::default(), at, on_self)
+            }
             found => self.unresolved(frame, found, owner.as_deref(), sep, method),
         };
-        let new = old.or(value);
+        let new = old.or(value.clone());
         let writer = format!("{method}=");
         match self.index.method(owner.as_deref(), own, &writer) {
             Found::One(callee) => {
                 self.call_method(frame, callee, this, Args { positional: vec![new.clone()], keywords: None }, at);
+            }
+            Found::None if let Some((o, attr)) = self.attr_of(owner.as_deref(), own, &writer) => {
+                let args = Args { positional: vec![value], keywords: None };
+                self.attr_call(frame, Field { owner: &o, own, name: &attr.field }, true, args, at, on_self);
             }
             found => {
                 self.unresolved(frame, found, owner.as_deref(), sep, &writer);
@@ -904,21 +907,10 @@ impl<'a, 't> Walk<'a, 't> {
         Value::default()
     }
 
-    /// The field the `attr_*` method `method` of `receiver` reads or writes, unless a `def` of that name answers
-    /// instead: its owner, whether it is the owner's own, and the attr.
-    fn attr_target(&self, frame: &Frame<'a>, receiver: &Receiver, method: &str) -> Option<(String, bool, AttrCall)> {
-        let (owner, own) = match receiver {
-            Receiver::Myself => (frame.owner.clone()?, frame.singleton),
-            Receiver::Class(class) => (class.clone(), true),
-            Receiver::Object(class, _) => (class.clone(), false),
-        };
-        let writer = format!("{method}=");
-        let defined = [method, writer.as_str()].iter().any(|m| !matches!(self.index.method(Some(&owner), own, m), Found::None));
-        if defined {
-            return None;
-        }
-        let attr = self.index.attr(&owner, own, &writer)?;
-        Some((owner, own, attr))
+    /// The `attr_*` method `name` of `owner` (its own when `own`), with the owner.
+    fn attr_of(&self, owner: Option<&str>, own: bool, name: &str) -> Option<(String, AttrCall)> {
+        let owner = owner?;
+        Some((owner.to_owned(), self.index.attr(owner, own, name)?))
     }
 
     /// A call an `attr_*` method answers: a read of its field, or with `writes` a write of the value it is

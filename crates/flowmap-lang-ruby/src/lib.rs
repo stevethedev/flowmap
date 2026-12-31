@@ -701,6 +701,30 @@ part items of order
     }
 
     #[test]
+    fn a_compound_write_through_an_attr_reader_and_a_def_writer_reads_the_field() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_reader :count\n\n  def count=(value)\n    @count = value\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(step)\n    c = Cart.new\n    c.count += step\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@count : ∅ -> {count}"), "{t}");
+        let given = t.lines().find(|l| l.starts_with("exchange app.rb#App.run -> cart.rb#Cart#count= : ")).unwrap_or_default();
+        assert!(given.contains("count") && given.contains("step"), "{t}");
+    }
+
+    #[test]
+    fn a_compound_write_through_a_def_reader_and_an_attr_writer_writes_the_field() {
+        let src = [
+            ("cart.rb", "class Cart\n  attr_writer :count\n\n  def count = @count\nend\n"),
+            ("app.rb", "class App\n  def self.run(step)\n    c = Cart.new\n    c.count += step\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> cart.rb#Cart#count : "), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> store:cart.rb#Cart#@count : {step} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@count : updates {count} from {step}"), "{t}");
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {

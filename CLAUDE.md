@@ -128,8 +128,9 @@ npm run changeset                                # a changelog note for a change
   code doesn't define (`Redis.new`), are none. `attr_reader`, `attr_writer`, `attr_accessor` and `attr` in a class body
   (facts.rs `AttrFact`; `class << self` for the class's own) answer `cart.items`, `cart.items = x` and `cart.total += x`
   (also `||=`, `&&=`) as reads and writes of `@items` by the calling box, no box of their own; a `def` of the same name
-  wins (`c.count += x` runs `count`, then `count=`; on an object of no known class it is a `dynamic-dispatch` gap), and
-  `self.x =` in `initialize` is initialization. Not yet: mutating calls on a field (`@items << x`, Rule 5), globals,
+  wins, for the reader and the writer apart (`c.count += x` runs `def count` or reads `@count`, then runs `def count=`
+  or writes it; on an object of no known class it is a `dynamic-dispatch` gap), and `self.x =` in `initialize` is
+  initialization. Not yet: mutating calls on a field (`@items << x`, Rule 5), globals,
   superclasses and mixins, blocks given to the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
