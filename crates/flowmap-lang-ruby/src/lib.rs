@@ -1335,6 +1335,21 @@ part item of items
     }
 
     #[test]
+    fn what_initialize_put_in_a_field_stays_in_the_old_object_when_the_field_is_given_a_new_one() {
+        let cart = |init: &str| {
+            format!(
+                "class Cart\n  def initialize(items, tag)\n    {init}\n  end\nend\n\nclass App\n  def self.run(x, t, y)\n    a = Cart.new(x, t)\n    t << y\n    nil\n  end\nend\n"
+            )
+        };
+        let t = trace(&[("cart.rb", cart("@items = []\n    @items << tag\n    @items = []").as_str())], "cart.rb#App.run");
+        assert!(!t.contains("store:cart.rb#Cart#@items : {y}"), "{t}");
+        let src = cart("@items = []\n    @items << tag\n    @shown = @items\n    @items = []");
+        let t = trace(&[("cart.rb", src.as_str())], "cart.rb#App.run");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@shown : {y} -> ∅"), "{t}");
+        assert!(!t.contains("store:cart.rb#Cart#@items : {y}"), "{t}");
+    }
+
+    #[test]
     fn a_second_objects_initialize_giving_its_field_a_new_object_does_not_end_what_the_first_holds() {
         let src = "class Cart\n  def initialize(items)\n    @items = []\n    @items = items\n  end\nend\n\nclass App\n  def self.run(x, y, z)\n    a = Cart.new(x)\n    b = Cart.new(z)\n    x << y\n    nil\n  end\nend\n";
         let t = trace(&[("cart.rb", src)], "cart.rb#App.run");

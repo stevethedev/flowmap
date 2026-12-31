@@ -89,6 +89,22 @@ impl Objects {
         }
     }
 
+    /// `elements` are no longer inside `d`, given a new object, but inside the old one, which `partners` still hold,
+    /// as `init_in`'s write set it up.
+    pub(crate) fn hand_over(&mut self, d: D, elements: &BTreeSet<D>, partners: &BTreeSet<D>, init_in: Option<&str>) {
+        for &e in elements {
+            if let Some(links) = self.inside.get_mut(&e) {
+                links.remove(&d);
+            }
+            if let Some(links) = self.holding.get_mut(&d) {
+                links.remove(&e);
+            }
+            for &p in partners.iter().filter(|&&p| p != e) {
+                self.put_inside(e, p, init_in.map(str::to_owned));
+            }
+        }
+    }
+
     /// What a change in place to `chain` (a datum, then the wholes it is part of) reaches, `chain` left out: what
     /// holds the same object as one of them, or holds what one of them is inside, and so on. Each is `true` when
     /// every link that reaches it was set up by `box_id` (the `initialize` running, or none).
@@ -175,6 +191,16 @@ mod tests {
         assert_eq!(reached(&o, 0), vec![4]);
         assert_eq!(reached(&o, 1), vec![2]);
         assert_eq!(reached(&o, 3), vec![1, 2]);
+    }
+
+    #[test]
+    fn handing_over_moves_elements_to_what_still_holds_the_old_object() {
+        let mut o = Objects::default();
+        o.contain(&set(&[2]), 1, None);
+        o.contain(&set(&[3]), 1, None);
+        o.hand_over(1, &set(&[2]), &set(&[0]), None);
+        assert_eq!(reached(&o, 2), vec![0]);
+        assert_eq!(reached(&o, 3), vec![1]);
     }
 
     #[test]

@@ -296,6 +296,9 @@ pub(crate) struct Walk<'a, 't> {
     /// What each `initialize` run's writes gave its object's fields, by run and field, so a later write in the
     /// same run ends just those links (`Objects::unlink`).
     set_up: BTreeMap<(usize, D), BTreeSet<D>>,
+    /// What each `initialize` run's changes in place put inside its object's fields, by run and field, so a field
+    /// given a new object in that run hands them to what still holds the old one (`Objects::hand_over`).
+    held_in: BTreeMap<(usize, D), BTreeSet<D>>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -316,6 +319,7 @@ impl<'a, 't> Walk<'a, 't> {
             ruby_own: BTreeMap::new(),
             objects: Objects::default(),
             set_up: BTreeMap::new(),
+            held_in: BTreeMap::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -600,20 +604,31 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// `d` is given a new object by this `initialize` run: it leaves what the run linked it to, which still hold
-    /// the old object together, so the run has linked them to one another (`Objects::unlink`).
+    /// the old object together, so the run has linked them to one another (`Objects::unlink`), and what the run put
+    /// inside it is inside them instead (`Objects::hand_over`).
     fn unset_up(&mut self, frame: &Frame<'a>, d: D) {
-        let Some(partners) = self.set_up.remove(&(frame.run, d)) else { return };
-        self.objects.unlink(d, &partners, Some(frame.id.as_str()));
+        let init_in = Some(frame.id.as_str());
+        let partners = self.set_up.remove(&(frame.run, d)).unwrap_or_default();
+        self.objects.unlink(d, &partners, init_in);
         for &p in &partners {
             let linked = self.set_up.entry((frame.run, p)).or_default();
             linked.remove(&d);
             linked.extend(partners.iter().copied().filter(|&q| q != p));
+        }
+        if let Some(elements) = self.held_in.remove(&(frame.run, d)) {
+            self.objects.hand_over(d, &elements, &partners, init_in);
+            for &p in &partners {
+                self.held_in.entry((frame.run, p)).or_default().extend(elements.iter().copied());
+            }
         }
     }
 
     /// `elements` were put into `d` by a change in place (Rule 5.2), set up by `init`'s write when it is one.
     fn contain(&mut self, frame: &Frame<'a>, elements: &BTreeSet<D>, d: D, init: bool) {
         self.objects.contain(elements, d, init.then_some(frame.id.as_str()));
+        if init {
+            self.held_in.entry((frame.run, d)).or_default().extend(elements.iter().copied().filter(|&e| e != d));
+        }
     }
 
     /// The store's datum `d` changed from `written`; `init` when that sets a new object up (Rule 3.8).
