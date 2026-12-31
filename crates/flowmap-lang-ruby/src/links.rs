@@ -72,13 +72,19 @@ impl Objects {
         }
     }
 
-    /// `d` no longer holds the object `values` hold: one run gave it another. Its other links stay.
-    pub(crate) fn unlink(&mut self, d: D, values: &BTreeSet<D>) {
-        for w in values {
-            for (from, to) in [(d, *w), (*w, d)] {
+    /// `d` no longer holds the object `partners` hold, as `init_in`'s write set it up: they still hold it together.
+    /// Its other links stay.
+    pub(crate) fn unlink(&mut self, d: D, partners: &BTreeSet<D>, init_in: Option<&str>) {
+        for &p in partners {
+            for (from, to) in [(d, p), (p, d)] {
                 if let Some(links) = self.same.get_mut(&from) {
                     links.remove(&to);
                 }
+            }
+        }
+        for &a in partners {
+            for &b in partners.iter().filter(|&&b| b != a) {
+                link(&mut self.same, a, b, init_in.map(str::to_owned));
             }
         }
     }
@@ -161,12 +167,12 @@ mod tests {
     }
 
     #[test]
-    fn unlinking_ends_only_the_links_named() {
+    fn unlinking_ends_only_the_links_named_and_keeps_them_together() {
         let mut o = Objects::default();
-        o.assign(1, &set(&[0, 2]), None);
+        o.assign(1, &set(&[0, 2, 4]), None);
         o.contain(&set(&[3]), 1, None);
-        o.unlink(1, &set(&[0]));
-        assert_eq!(reached(&o, 0), Vec::<D>::new());
+        o.unlink(1, &set(&[0, 4]), None);
+        assert_eq!(reached(&o, 0), vec![4]);
         assert_eq!(reached(&o, 1), vec![2]);
         assert_eq!(reached(&o, 3), vec![1, 2]);
     }

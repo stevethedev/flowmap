@@ -552,16 +552,19 @@ impl<'a, 't> Walk<'a, 't> {
         // `initialize` that is only what this run's own writes left, since every earlier object keeps its field.
         // Another object's write ends nothing: which object it is, is not known.
         if gives != Gives::OrKept && on_self {
-            if !sets_up {
+            if sets_up {
+                self.unset_up(frame, d);
+            } else {
                 self.objects.leave(d);
-            } else if let Some(old) = self.set_up.remove(&(frame.run, d)) {
-                self.objects.unlink(d, &old);
             }
         }
         if gives != Gives::New {
             self.objects.assign(d, &value.data, sets_up.then_some(frame.id.as_str()));
             if sets_up {
-                self.set_up.entry((frame.run, d)).or_default().extend(value.data.iter().copied().filter(|&w| w != d));
+                for &w in value.data.iter().filter(|&&w| w != d) {
+                    self.set_up.entry((frame.run, d)).or_default().insert(w);
+                    self.set_up.entry((frame.run, w)).or_default().insert(d);
+                }
             }
         }
         let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
@@ -594,6 +597,18 @@ impl<'a, 't> Walk<'a, 't> {
         let Slot { field, store, d } = slot;
         // `initialize` writing its own object's field sets the object up (Rule 3.8).
         self.store_change(frame, store, d, written, at, frame.init && on_self && !field.own);
+    }
+
+    /// `d` is given a new object by this `initialize` run: it leaves what the run linked it to, which still hold
+    /// the old object together, so the run has linked them to one another (`Objects::unlink`).
+    fn unset_up(&mut self, frame: &Frame<'a>, d: D) {
+        let Some(partners) = self.set_up.remove(&(frame.run, d)) else { return };
+        self.objects.unlink(d, &partners, Some(frame.id.as_str()));
+        for &p in &partners {
+            let linked = self.set_up.entry((frame.run, p)).or_default();
+            linked.remove(&d);
+            linked.extend(partners.iter().copied().filter(|&q| q != p));
+        }
     }
 
     /// `elements` were put into `d` by a change in place (Rule 5.2), set up by `init`'s write when it is one.
