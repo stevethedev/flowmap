@@ -14,6 +14,7 @@ use flowmap_model::model::{D, Datum, Exchange, Parts};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
 use crate::facts::{self, MethodFact, ParamKind, constant, line_of, text};
+use crate::links::Objects;
 use crate::resolve::{AttrCall, Callee, Found, Index, Made};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
@@ -182,6 +183,8 @@ struct Frame<'a> {
     updated: Updated,
     /// The instance fields' data the box read, each with whether every read was of its own object's field.
     held: BTreeMap<D, bool>,
+    /// Which walk of a body this is: each run of a method, so each `new`'s `initialize`, has its own.
+    run: usize,
 }
 
 /// Data changed in place, each with what was written into it.
@@ -237,6 +240,34 @@ struct Slot<'s> {
     d: D,
 }
 
+/// What an assignment gives a field: the value's object (`@x = v`, `@x &&= v`), that or the object the field
+/// already holds (`@x ||= v`), or a new object made from what it held (`@x += v`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gives {
+    Value,
+    OrKept,
+    New,
+}
+
+impl Gives {
+    /// What the assignment `node` gives: an or-write may keep the object, an operator write makes a new one.
+    const fn of(node: &Node<'_>) -> Self {
+        if node.as_instance_variable_or_write_node().is_some()
+            || node.as_class_variable_or_write_node().is_some()
+            || node.as_call_or_write_node().is_some()
+        {
+            Self::OrKept
+        } else if node.as_instance_variable_operator_write_node().is_some()
+            || node.as_class_variable_operator_write_node().is_some()
+            || node.as_call_operator_write_node().is_some()
+        {
+            Self::New
+        } else {
+            Self::Value
+        }
+    }
+}
+
 /// One use case's walk: what it found so far.
 pub(crate) struct Walk<'a, 't> {
     index: &'a Index<'a>,
@@ -259,6 +290,15 @@ pub(crate) struct Walk<'a, 't> {
     /// Values of Ruby's own classes, with the class: literals, copies of them, and `X.new` for a class the code
     /// does not define.
     ruby_own: BTreeMap<D, String>,
+    /// Which data hold one object and which are inside another, so a change in place reaches every store that
+    /// holds it (Rule 5.2).
+    objects: Objects,
+    /// What each `initialize` run's writes gave its object's fields, by run and field, so a later write in the
+    /// same run ends just those links (`Objects::unlink`).
+    set_up: BTreeMap<(usize, D), BTreeSet<D>>,
+    /// What each `initialize` run's changes in place put inside its object's fields, by run and field, so a field
+    /// given a new object in that run hands them to what still holds the old one (`Objects::hand_over`).
+    held_in: BTreeMap<(usize, D), BTreeSet<D>>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -277,6 +317,9 @@ impl<'a, 't> Walk<'a, 't> {
             inits: BTreeSet::new(),
             empties: BTreeSet::new(),
             ruby_own: BTreeMap::new(),
+            objects: Objects::default(),
+            set_up: BTreeMap::new(),
+            held_in: BTreeMap::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -316,6 +359,7 @@ impl<'a, 't> Walk<'a, 't> {
             inset: BTreeSet::new(),
             updated: Updated::new(),
             held: BTreeMap::new(),
+            run: 0,
         }
     }
 
@@ -333,6 +377,7 @@ impl<'a, 't> Walk<'a, 't> {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(def.location().start_line())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
+        frame.run = self.walks;
         let tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
         self.stack.pop();
         (frame.returned.or(tail), frame.updated)
@@ -502,13 +547,33 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// The field written with `value`: an exchange giving it, and the store `updates {x} from {value}`
     /// (Rule 3.4). A value with no name takes the field's (Rule 2.3). `on_self`: the frame's own object's field,
-    /// not another object's.
-    fn field_write(&mut self, frame: &Frame<'a>, field: &Field<'_>, value: &Value, at: &Location<'_>, on_self: bool) {
+    /// not another object's. What it `gives` decides which data then hold its object (`Objects`).
+    fn field_write(&mut self, frame: &Frame<'a>, field: &Field<'_>, value: &Value, at: &Location<'_>, on_self: bool, gives: Gives) {
         let Some(store) = self.field_store(field) else { return };
         let d = self.store_datum(frame, &store, field.name, at);
-        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d && !self.made_empty(w)).collect();
+        let sets_up = frame.init && on_self && !field.own;
+        // The store is every object's of the class. A write on `self` ends what an earlier write on it left; in
+        // `initialize` that is only what this run's own writes left, since every earlier object keeps its field.
+        // Another object's write ends nothing: which object it is, is not known.
+        if gives != Gives::OrKept && on_self {
+            if sets_up {
+                self.unset_up(frame, d);
+            } else {
+                self.objects.leave(d);
+            }
+        }
+        if gives != Gives::New {
+            self.objects.assign(d, &value.data, sets_up.then_some(frame.id.as_str()));
+            if sets_up {
+                for &w in value.data.iter().filter(|&&w| w != d) {
+                    self.set_up.entry((frame.run, d)).or_default().insert(w);
+                    self.set_up.entry((frame.run, w)).or_default().insert(d);
+                }
+            }
+        }
+        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
         let label = self.parts.data.get(d).and_then(|x| x.name.clone());
-        for &w in &written {
+        for &w in written.iter().filter(|&&w| !self.empties.contains(&w)) {
             if let Some(datum) = self.parts.data.get_mut(w)
                 && datum.name.is_none()
                 && datum.literal.is_none()
@@ -536,6 +601,34 @@ impl<'a, 't> Walk<'a, 't> {
         let Slot { field, store, d } = slot;
         // `initialize` writing its own object's field sets the object up (Rule 3.8).
         self.store_change(frame, store, d, written, at, frame.init && on_self && !field.own);
+    }
+
+    /// `d` is given a new object by this `initialize` run: it leaves what the run linked it to, which still hold
+    /// the old object together, so the run has linked them to one another (`Objects::unlink`), and what the run put
+    /// inside it is inside them instead (`Objects::hand_over`).
+    fn unset_up(&mut self, frame: &Frame<'a>, d: D) {
+        let init_in = Some(frame.id.as_str());
+        let partners = self.set_up.remove(&(frame.run, d)).unwrap_or_default();
+        self.objects.unlink(d, &partners, init_in);
+        for &p in &partners {
+            let linked = self.set_up.entry((frame.run, p)).or_default();
+            linked.remove(&d);
+            linked.extend(partners.iter().copied().filter(|&q| q != p));
+        }
+        if let Some(elements) = self.held_in.remove(&(frame.run, d)) {
+            self.objects.hand_over(d, &elements, &partners, init_in);
+            for &p in &partners {
+                self.held_in.entry((frame.run, p)).or_default().extend(elements.iter().copied());
+            }
+        }
+    }
+
+    /// `elements` were put into `d` by a change in place (Rule 5.2), set up by `init`'s write when it is one.
+    fn contain(&mut self, frame: &Frame<'a>, elements: &BTreeSet<D>, d: D, init: bool) {
+        self.objects.contain(elements, d, init.then_some(frame.id.as_str()));
+        if init {
+            self.held_in.entry((frame.run, d)).or_default().extend(elements.iter().copied().filter(|&e| e != d));
+        }
     }
 
     /// The store's datum `d` changed from `written`; `init` when that sets a new object up (Rule 3.8).
@@ -657,6 +750,8 @@ impl<'a, 't> Walk<'a, 't> {
             written.extend(v.data.iter().copied().filter(|&x| i >= keys || !self.is_constant(x)));
         }
         written.extend(self.roots(&decided.data, &BTreeSet::from([d])));
+        self.shared_change(frame, &[d], &written, &at);
+        self.contain(frame, &written, d, frame.init && changed.on_self && !field.own);
         self.store_write(frame, Slot { field, store: &store, d }, written, &at, changed.on_self);
         // A taker hands back an element; a mutator given a block, the field (or `nil`).
         if TAKERS.contains(&method.as_str()) {
@@ -691,6 +786,8 @@ impl<'a, 't> Walk<'a, 't> {
         self.store_read(frame, &store, old, at);
         let mut written: BTreeSet<D> = given.data().filter(|&x| !self.is_constant(x)).collect();
         written.extend(value.data.iter().copied());
+        self.shared_change(frame, &[whole], &written, at);
+        self.contain(frame, &written, whole, frame.init && changed.on_self && !field.own);
         self.store_write(frame, Slot { field, store: &store, d: whole }, written, at, changed.on_self);
         Value::of(old).or(value)
     }
@@ -727,19 +824,23 @@ impl<'a, 't> Walk<'a, 't> {
                 part.constant = None;
             }
             let mut d = start;
+            let mut chain = vec![start];
             while let Some(x) = self.parts.data.get(d)
                 && x.store.is_none()
                 && let Some((whole, _)) = x.part_of
             {
                 d = whole;
+                chain.push(d);
             }
+            self.shared_change(frame, &chain, from, at);
+            // A local holding the new object's own field, changed in `initialize`, sets the object up (Rule 3.8).
+            let init = frame.init && frame.held.get(&d) == Some(&true);
+            self.contain(frame, from, d, init);
             // Whoever changes it, a literal changed in place holds something and is no longer its source text.
             self.empties.remove(&d);
             let Some(datum) = self.parts.data.get_mut(d) else { continue };
             if let Some(store) = datum.store.clone() {
                 let written = from.iter().copied().filter(|&x| x != d).collect();
-                // A local holding the new object's own field, changed in `initialize`, sets the object up (Rule 3.8).
-                let init = frame.init && frame.held.get(&d) == Some(&true);
                 self.store_change(frame, &store, d, written, at, init);
                 continue;
             }
@@ -750,6 +851,17 @@ impl<'a, 't> Walk<'a, 't> {
                 let from = self.resolve_in(frame, from);
                 frame.updated.entry(d).or_default().extend(from);
             }
+        }
+    }
+
+    /// `chain` (a datum, then the wholes it is part of) changed in place from `from`: so does every store that
+    /// holds the same object as one of them, or holds what one of them is inside, and so on (`Objects::reached`).
+    /// In the `initialize` whose write linked a store that way, that sets the new object up.
+    fn shared_change(&mut self, frame: &Frame<'a>, chain: &[D], from: &BTreeSet<D>, at: &Location<'_>) {
+        for (d, init) in self.objects.reached(chain, frame.init.then_some(frame.id.as_str())) {
+            let Some(store) = self.parts.data.get(d).and_then(|x| x.store.clone()) else { continue };
+            let written = from.iter().copied().filter(|&x| x != d && !chain.contains(&x)).collect();
+            self.store_change(frame, &store, d, written, at, init);
         }
     }
 
@@ -1058,7 +1170,7 @@ impl<'a, 't> Walk<'a, 't> {
             let old = old.map(|(_, read)| read);
             let value = self.bound(frame, &value);
             if let Some(field) = Field::of(frame, &name) {
-                self.field_write(frame, &field, &value, &at, true);
+                self.field_write(frame, &field, &value, &at, true, Gives::of(node));
             }
             return Some(match old {
                 Some(o) => o.or(value),
@@ -1083,7 +1195,7 @@ impl<'a, 't> Walk<'a, 't> {
                 }
                 return Some(value);
             };
-            return Some(self.compound_write(frame, &target, &method, value, &at));
+            return Some(self.compound_write(frame, &target, &method, &value, &at, Gives::of(node)));
         }
         if let Some((receiver, args, value)) = index_write(node) {
             // A field whose class the code gives `[]=` is read, and its writer runs, as for a local.
@@ -1458,8 +1570,17 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// `x op= v` on `target`'s `x`: the reader runs, then the writer is handed what `op` makes from what it gave
     /// and `value`. Each is a `def`, else an attr, whose field is read or written (Rule 3); an attr's write is
-    /// from `value` alone, as for a field's own `@x += v`. What the write gives back.
-    fn compound_write(&mut self, frame: &mut Frame<'a>, target: &Receiver, method: &str, value: Value, at: &Location<'_>) -> Value {
+    /// from `value` alone, as for a field's own `@x += v`, and `gives` the field what the assignment does
+    /// (`field_write`). What the write gives back.
+    fn compound_write(
+        &mut self,
+        frame: &mut Frame<'a>,
+        target: &Receiver,
+        method: &str,
+        value: &Value,
+        at: &Location<'_>,
+        gives: Gives,
+    ) -> Value {
         let (owner, own, this) = match target {
             Receiver::Myself => (frame.owner.clone(), frame.singleton, frame.this.clone()),
             Receiver::Class(class) => (Some(class.clone()), true, Value::default()),
@@ -1481,8 +1602,7 @@ impl<'a, 't> Walk<'a, 't> {
                 self.call_method(frame, callee, this, Args { positional: vec![new.clone()], keywords: None }, at);
             }
             Found::None if let Some((o, attr)) = self.attr_of(owner.as_deref(), own, &writer) => {
-                let args = Args { positional: vec![value], keywords: None };
-                self.attr_call(frame, Field { owner: &o, own, name: &attr.field }, true, args, at, on_self);
+                self.field_write(frame, &Field { owner: &o, own, name: &attr.field }, value, at, on_self, gives);
             }
             found => {
                 self.unresolved(frame, found, owner.as_deref(), sep, &writer);
@@ -1517,7 +1637,7 @@ impl<'a, 't> Walk<'a, 't> {
             return read;
         }
         let value = args.positional.into_iter().next().unwrap_or_default();
-        self.field_write(frame, &field, &value, at, on_self);
+        self.field_write(frame, &field, &value, at, on_self, Gives::Value);
         value
     }
 

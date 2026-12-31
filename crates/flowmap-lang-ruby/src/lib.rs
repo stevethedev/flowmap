@@ -10,6 +10,7 @@
 //! method, `…#Admin::User.find` for a class method, `lib/tasks.rb#helper` at the top level.
 
 mod facts;
+mod links;
 mod resolve;
 mod walk;
 
@@ -1176,6 +1177,201 @@ part item of items
         let t = trace(&src, "cart.rb#Cart.make");
         assert!(!t.contains("-> store:cart.rb#Cart#@tags : {item}"), "{t}");
         assert!(!t.contains("@tags"), "{t}");
+    }
+
+    #[test]
+    fn a_local_changed_after_it_is_stored_in_a_field_writes_the_field() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item, key, v)\n    list = []\n    @items = list\n    list << item\n    h = {}\n    @cache = h\n    h[key] = v\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {item} -> ∅"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {item}"), "{t}");
+        assert!(t.contains("annotate store:cart.rb#Cart#@cache : updates {cache} from {key, v}"), "{t}");
+        assert!(!t.contains("reads"), "{t}");
+    }
+
+    #[test]
+    fn a_local_a_callee_changes_after_it_is_stored_writes_the_field_from_the_callee() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item)\n    list = []\n    @items = list\n    Cart.fill(list, item)\n    nil\n  end\n\n  \
+             def self.fill(l, x)\n    l << x\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart.fill -> store:cart.rb#Cart#@items : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_parameter_changed_after_it_is_stored_writes_the_field() {
+        let src = [("cart.rb", "class Cart\n  def keep(list, item)\n    @items = list\n    list.push(item)\n    nil\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#keep");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {item, list}"), "{t}");
+    }
+
+    #[test]
+    fn a_local_changed_in_initialize_after_it_sets_up_the_new_object_is_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def initialize(item)\n    tags = []\n    @tags = tags\n    tags << item\n  end\n\n  \
+             def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(!t.contains("@tags"), "{t}");
+    }
+
+    #[test]
+    fn a_field_written_from_another_field_changes_with_it() {
+        let src = [("cart.rb", "class Cart\n  def add(item)\n    @shown = @items\n    @items << item\n    nil\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from {item}"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@shown : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_change_through_either_field_holding_one_object_writes_both() {
+        let src = [("cart.rb", "class Cart\n  def add(x)\n    @shown = @items\n    @shown << x\n    nil\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@shown : {x} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {x} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_change_to_an_element_writes_what_holds_it_but_not_the_other_way_round() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(tag, x, y)\n    @items << tag\n    @first = tag\n    tag << x\n    @items << y\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {x} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@first : {x} -> ∅"), "{t}");
+        assert!(!t.contains("@first : {y}"), "{t}");
+    }
+
+    #[test]
+    fn a_change_reaches_every_field_down_a_chain_of_shared_objects_and_ends_on_a_cycle() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item)\n    @a = @items\n    @b = @a\n    @a = @b\n    @items << item\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@a : {item} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@b : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_field_given_a_new_object_does_not_change_with_the_fields_sharing_its_old_one() {
+        for body in [
+            "@shown = @items\n    @items = [item]\n    @items << x",
+            "@shown = @items\n    @shown = []\n    @items << x",
+            "@shown = @items\n    @items += [item]\n    @items << x",
+            "@shown = @items\n    self.items = []\n    @items << x",
+            "@shown = @items\n    self.items += []\n    @items << x",
+        ] {
+            let src = format!("class Cart\n  attr_accessor :items\n\n  def add(item, x)\n    {body}\n    nil\n  end\nend\n");
+            let t = trace(&[("cart.rb", src.as_str())], "cart.rb#Cart#add");
+            assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {x} -> ∅"), "{body}\n{t}");
+            assert!(!t.contains("@shown : {x}"), "{body}\n{t}");
+        }
+    }
+
+    #[test]
+    fn the_fields_keeping_an_old_object_keep_what_it_holds_and_what_holds_it() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(tag, y, z)\n    @shown = @items\n    @items << tag\n    @list << @items\n    @items = []\n    \
+             tag << y\n    @shown << z\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@shown : {y} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@list : {y} -> ∅"), "{t}");
+        assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@list : {z} -> ∅"), "{t}");
+        assert!(!t.contains("@items : {y}"), "{t}");
+        assert!(!t.contains("@items : {z}"), "{t}");
+    }
+
+    #[test]
+    fn a_field_given_a_new_object_no_longer_changes_with_the_local_it_was_written_from() {
+        let src = [("cart.rb", "class Cart\n  def add(x)\n    l = []\n    @items = l\n    @items = []\n    l << x\n    l\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(!t.contains("@items : {x}"), "{t}");
+    }
+
+    #[test]
+    fn a_field_or_written_keeps_sharing_the_object_it_holds() {
+        for body in ["@shown = @items\n    @items ||= []\n    @items << x", "@shown = @items\n    self.items ||= []\n    @items << x"] {
+            let src = format!("class Cart\n  attr_accessor :items\n\n  def add(x)\n    {body}\n    nil\n  end\nend\n");
+            let t = trace(&[("cart.rb", src.as_str())], "cart.rb#Cart#add");
+            assert!(t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@shown : {x} -> ∅"), "{body}\n{t}");
+        }
+    }
+
+    #[test]
+    fn a_new_object_of_the_class_does_not_end_what_an_earlier_one_holds() {
+        let src = "class Cart\n  def initialize(items)\n    @items = items\n  end\nend\n\nclass App\n  def self.run(x, y, z)\n    a = Cart.new(x)\n    b = Cart.new(z)\n    x << y\n    nil\n  end\nend\n";
+        let t = trace(&[("cart.rb", src)], "cart.rb#App.run");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@items : {y} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_field_given_a_new_object_later_in_the_same_initialize_no_longer_changes_with_the_first() {
+        for second in ["@items = items.dup", "@items = []", "self.items = items.dup"] {
+            let src = format!(
+                "class Cart\n  attr_accessor :items\n\n  def initialize(items)\n    @items = items\n    {second}\n  end\nend\n\nclass App\n  def self.run(x, y)\n    a = Cart.new(x)\n    x << y\n    nil\n  end\nend\n"
+            );
+            let t = trace(&[("cart.rb", src.as_str())], "cart.rb#App.run");
+            assert!(!t.contains("store:cart.rb#Cart#@items : {y}"), "{second}\n{t}");
+        }
+    }
+
+    #[test]
+    fn a_field_sharing_an_object_with_one_given_a_new_object_in_initialize_keeps_the_old_object() {
+        let src = "class Cart\n  def initialize(items)\n    @items = items\n    @shown = @items\n    @items = items.dup\n  end\n\n  def add(z)\n    @items << z\n    nil\n  end\nend\n\nclass App\n  def self.run(x, y, z)\n    a = Cart.new(x)\n    a.add(z)\n    x << y\n    nil\n  end\nend\n";
+        let t = trace(&[("cart.rb", src)], "cart.rb#App.run");
+        assert!(!t.contains("store:cart.rb#Cart#@shown : {z}"), "{t}");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@shown : {y} -> ∅"), "{t}");
+        assert!(!t.contains("store:cart.rb#Cart#@items : {y}"), "{t}");
+    }
+
+    #[test]
+    fn what_initialize_put_in_a_field_stays_in_the_old_object_when_the_field_is_given_a_new_one() {
+        let cart = |init: &str| {
+            format!(
+                "class Cart\n  def initialize(items, tag)\n    {init}\n  end\nend\n\nclass App\n  def self.run(x, t, y)\n    a = Cart.new(x, t)\n    t << y\n    nil\n  end\nend\n"
+            )
+        };
+        let t = trace(&[("cart.rb", cart("@items = []\n    @items << tag\n    @items = []").as_str())], "cart.rb#App.run");
+        assert!(!t.contains("store:cart.rb#Cart#@items : {y}"), "{t}");
+        let src = cart("@items = []\n    @items << tag\n    @shown = @items\n    @items = []");
+        let t = trace(&[("cart.rb", src.as_str())], "cart.rb#App.run");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@shown : {y} -> ∅"), "{t}");
+        assert!(!t.contains("store:cart.rb#Cart#@items : {y}"), "{t}");
+    }
+
+    #[test]
+    fn a_second_objects_initialize_giving_its_field_a_new_object_does_not_end_what_the_first_holds() {
+        let src = "class Cart\n  def initialize(items)\n    @items = []\n    @items = items\n  end\nend\n\nclass App\n  def self.run(x, y, z)\n    a = Cart.new(x)\n    b = Cart.new(z)\n    x << y\n    nil\n  end\nend\n";
+        let t = trace(&[("cart.rb", src)], "cart.rb#App.run");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@items : {y} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_write_to_another_objects_field_does_not_end_what_the_others_hold() {
+        let src = "class Cart\n  attr_accessor :items\n\n  def initialize(items)\n    @items = items\n  end\nend\n\nclass App\n  def self.run(x, y, list)\n    a = Cart.new(list)\n    b = Cart.new(list)\n    a.items = x\n    list << y\n    nil\n  end\nend\n";
+        let t = trace(&[("cart.rb", src)], "cart.rb#App.run");
+        assert!(t.contains("exchange cart.rb#App.run -> store:cart.rb#Cart#@items : {y} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_local_changed_after_it_is_replaced_does_not_write_the_field() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def add(item)\n    list = []\n    @items = list\n    list = []\n    list << item\n    list\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#add");
+        assert!(!t.contains("@items : {item}"), "{t}");
+        assert!(!t.contains("updates {items} from {item}"), "{t}");
     }
 
     #[test]
