@@ -944,6 +944,39 @@ part item of items
     }
 
     #[test]
+    fn an_index_write_on_a_parameter_of_no_known_class_when_the_code_defines_its_writer_is_a_gap() {
+        let src = [
+            ("conf.rb", "class Conf\n  def []=(key, value)\n    value\n  end\nend\n"),
+            ("app.rb", "class App\n  def self.run(opts, key, made)\n    opts[key] ||= made\n    nil\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch opts.[]="), "{t}");
+        assert!(!t.contains("updates"), "{t}");
+    }
+
+    #[test]
+    fn a_field_set_up_with_an_empty_literal_writes_no_data() {
+        for empty in ["[]", "{}"] {
+            let body = format!(
+                "class Cart\n  def initialize\n    @items = {empty}\n  end\n\n  def items\n    @items\n  end\n\n  def self.make\n    \
+                 Cart.new.items\n  end\nend\n"
+            );
+            let t = trace(&[("cart.rb", body.as_str())], "cart.rb#Cart.make");
+            assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from ∅"), "{empty}: {t}");
+            assert!(!t.contains("items#2"), "{empty}: {t}");
+            assert!(!t.contains("annotate cart.rb#Cart#initialize : creates"), "{empty}: {t}");
+        }
+    }
+
+    #[test]
+    fn a_field_written_from_a_literal_filled_in_writes_what_filled_it() {
+        let src = [("cart.rb", "class Cart\n  def fill(item)\n    list = []\n    list << item\n    @items = list\n    nil\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart#fill");
+        assert!(t.contains("exchange cart.rb#Cart#fill -> store:cart.rb#Cart#@items : {list} -> ∅"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#fill : creates {list} from {item}"), "{t}");
+    }
+
+    #[test]
     fn a_mutator_the_code_also_defines_on_a_parameter_of_no_known_class_is_a_gap() {
         let src = [
             ("stack.rb", "class Stack\n  def push(x)\n    x\n  end\nend\n"),

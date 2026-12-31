@@ -482,7 +482,7 @@ impl<'a, 't> Walk<'a, 't> {
     fn field_write(&mut self, frame: &Frame<'a>, field: &Field<'_>, value: &Value, at: &Location<'_>, on_self: bool) {
         let Some(store) = self.field_store(field) else { return };
         let d = self.store_datum(frame, &store, field.name, at);
-        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d).collect();
+        let written: BTreeSet<D> = value.data.iter().copied().filter(|&w| w != d && !self.made_empty(w)).collect();
         let label = self.parts.data.get(d).and_then(|x| x.name.clone());
         for &w in &written {
             if let Some(datum) = self.parts.data.get_mut(w)
@@ -737,6 +737,15 @@ impl<'a, 't> Walk<'a, 't> {
         out
     }
 
+    /// A collection literal the box made from nothing (`[]`, `{}`): written to a field, it writes no data in
+    /// (Rule 3.4).
+    fn made_empty(&self, d: D) -> bool {
+        self.parts
+            .data
+            .get(d)
+            .is_some_and(|x| x.created_in.is_some() && x.deps.is_empty() && x.literal.is_none() && x.hint.is_none() && x.part_of.is_none())
+    }
+
     fn is_constant(&self, d: D) -> bool {
         self.parts.data.get(d).is_some_and(|x| x.constant.is_some())
     }
@@ -985,13 +994,21 @@ impl<'a, 't> Walk<'a, 't> {
             {
                 return Some(self.index_write(frame, r, &changed, args, &value, &node.location()));
             }
+            let what: Option<String> =
+                receiver.as_ref().map(|r| String::from_utf8_lossy(r.location().as_slice()).split_whitespace().collect());
             let whole = receiver.map(|r| self.expr(frame, &r)).unwrap_or_default();
             let keys = self.arguments(frame, args);
             let value = self.expr(frame, &value);
-            if whole.class.is_none() {
-                let mut from: BTreeSet<D> = keys.data().filter(|&x| !self.is_constant(x)).collect();
-                from.extend(value.data.iter().copied());
-                self.mutate(frame, &whole.data, &from, &node.location());
+            if whole.class.is_none() && !whole.data.is_empty() {
+                if self.index.has_instance_method("[]=") {
+                    // An object of no known class may be one of the code's whose writer runs here.
+                    let what = what.unwrap_or_default();
+                    self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.[]=")));
+                } else {
+                    let mut from: BTreeSet<D> = keys.data().filter(|&x| !self.is_constant(x)).collect();
+                    from.extend(value.data.iter().copied());
+                    self.mutate(frame, &whole.data, &from, &node.location());
+                }
             }
             return Some(whole.or(value));
         }

@@ -146,9 +146,10 @@ npm run changeset                                # a changelog note for a change
   name, changes it in place (walk.rs `changes`, `mutate`, as the Rust walk does): a part changes its whole, a local
   holding a field's datum writes its store, what the box made gains deps (`creates {x} from {y}`), and anything else is
   `updates {x} from {y}`, got back by every caller that passed it in (Rule 5.4) but by none above where it was made
-  (Rule 5.6); `h[k] = v` and `h[k] ||= v` change `h`. Every array literal, `[]` too, is a datum, and `dup` and `clone`
-  make a copy, so changing one changes no original. Not yet: globals, superclasses and mixins, blocks given to the
-  code's methods.
+  (Rule 5.6); `h[k] = v` and `h[k] ||= v` change `h` (a `dynamic-dispatch` gap when the code defines `[]=`). Every array
+  literal, `[]` too, is a datum (written to a field, an empty `[]` or `{}` writes no data, `made_empty`), and `dup` and
+  `clone` make a copy, so changing one changes no original. Not yet: globals, superclasses and mixins, blocks given to
+  the code's methods.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
