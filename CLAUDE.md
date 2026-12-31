@@ -119,23 +119,23 @@ npm run changeset                                # a changelog note for a change
   made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts. Suggest (suggest.rs, Rule 6.13)
   reads `config/routes.rb` and `config/routes/*.rb` without running them: verbs with `to:`, `=>` or `controller:` and
   `action:`, `root`, `resources` and `resource` (`only:`, `except:`, `controller:`, nested, `member`, `collection`),
-  `namespace` and `scope`; a `concern` draws nothing. Each route is the Client's, entering `Admin::PostsController#index`
-  when one file defines it (regular plurals only: `resource :profile` is `ProfilesController`). A class whose ancestors
-  name `ActiveJob::Base` or `ApplicationJob` as superclass, or include `Sidekiq::Job` or `Sidekiq::Worker`, none of them
-  the code's, offers its `perform` to the Queue. Nothing under `test/` or `spec/`. Not yet: Rake tasks (a block, so a
-  site), `draw`, `mount`, `resources` given `path:` or `module:`. The walk: a call with no receiver
-  (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes an object of the class
-  (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that class's. Methods are
-  looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes the last first, then
-  the superclass's; a class's own through what it extends, then the superclass's own; a module already in the
-  superclass's chain is not mixed in again), only through classes and modules the code defines. `self`, and its instance
-  variables' stores, are the class the call was looked up on (`Callee::on`, walk.rs `Frame::me`): `Base#initialize` run
-  by `Cart.new` writes `Cart#@items`, and a call on `self` in it reaches `Cart`'s methods first; constants and class
-  variables stay with the class the code is written in. A field's classes and `attr_*` methods come from any ancestor.
-  `super` (bare: the method's parameters as they are now, and its block) runs the next method up `self`'s chain
-  (`Index::above`); one the code does not define is an `unresolved-call` gap. A name some class defines, called on a
-  value of no known class, is a `dynamic-dispatch` gap; a method defined in several files is `unresolved-call`.
-  `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional one; a `nil` default
+  `namespace` and `scope`; a `concern` draws nothing. Each route is the Client's, entering
+  `Admin::PostsController#index` when one file defines it (regular plurals only: `resource :profile` is
+  `ProfilesController`). A class whose ancestors name `ActiveJob::Base` or `ApplicationJob` as superclass, or include
+  `Sidekiq::Job` or `Sidekiq::Worker`, none of them the code's, offers its `perform` to the Queue. Nothing under `test/`
+  or `spec/`. Not yet: Rake tasks (a block, so a site), `draw`, `mount`, `resources` given `path:` or `module:`. The
+  walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
+  an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that
+  class's. Methods are looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes
+  the last first, then the superclass's; a class's own through what it extends, then the superclass's own; a module
+  already in the superclass's chain is not mixed in again), only through classes and modules the code defines. `self`,
+  and its instance variables' stores, are the class the call was looked up on (`Callee::on`, walk.rs `Frame::me`):
+  `Base#initialize` run by `Cart.new` writes `Cart#@items`, and a call on `self` in it reaches `Cart`'s methods first;
+  constants and class variables stay with the class the code is written in. A field's classes and `attr_*` methods come
+  from any ancestor. `super` (bare: the method's parameters as they are now, and its block) runs the next method up
+  `self`'s chain (`Index::above`); one the code does not define is an `unresolved-call` gap. A name some class defines,
+  called on a value of no known class, is a `dynamic-dispatch` gap; a method defined in several files is
+  `unresolved-call`. `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional one; a `nil` default
   makes a parameter optional. Taking a value apart (walk.rs `Spread`, `take_apart`): `a, (b, c), *d = list` and a block
   with several parameters given one value (`h.each { |k, v| }`, `|a, *rest|`, `|a, |`, `_2`; not `|a|` or `|*all|`) give
   each name a part by its place (`0` on, `-1` on from the end; `b` of `(a, b), c = list` is `list`'s `0.1`), and the
@@ -149,14 +149,13 @@ npm run changeset                                # a changelog note for a change
   it on, makes or changes data from it: `used_below`); `block.call`, `block.()`, `block[]` on a `&block` parameter run
   it too, and `&block` or a bare `&` hands it on, to the code's methods or to an outside call. An entry's block is the
   actor's, so its `yield` is an `unresolved-call` gap, as is one handed as a value (`&:save`); a method given none
-  yields
-  nothing, and one not walked (recursion, depth) runs its block once at the call. Instance and class variables are
-  stores (Rule 3), one per class field, in the file that first opens the class: `store:<file>#Cart#@items` (an
+  yields nothing, and one not walked (recursion, depth) runs its block once at the call. Instance and class variables
+  are stores (Rule 3), one per class field, in the file that first opens the class: `store:<file>#Cart#@items` (an
   instance's), `Cart.@x` (the class's own, in `def self.x`), `Cart.@@x`; data are named without the `@`, `@h.fetch(:k)`
   reads part `k`, `initialize` writing its own `@x` is initialization (Rule 3.8; a class variable is not), and `new`
-  gets nothing back from `initialize`. A field read is an object of the one class its writes give: every `@repo =
-  Repo.new` or `||=` in the code (facts.rs `FieldNew`, whether the walk ran it or not) and what the walk saw written, so
-  `@repo.save` runs `Repo#save` from any method, entry or not; two classes, or one the code doesn't define
+  gets nothing back from `initialize`. A field read is an object of the one class its writes give: every
+  `@repo = Repo.new` or `||=` in the code (facts.rs `FieldNew`, whether the walk ran it or not) and what the walk saw
+  written, so `@repo.save` runs `Repo#save` from any method, entry or not; two classes, or one the code doesn't define
   (`Redis.new`), are none. `attr_reader`, `attr_writer`, `attr_accessor` and `attr` in a class body (facts.rs
   `AttrFact`; `class << self` for the class's own) answer `cart.items`, `cart.items = x` and `cart.total += x` (also
   `||=`, `&&=`) as reads and writes of `@items` by the calling box, no box of their own; a `def` of the same name wins,
@@ -164,13 +163,13 @@ npm run changeset                                # a changelog note for a change
   writes it; on an object of no known class it is a `dynamic-dispatch` gap), and `self.x =` in `initialize` is
   initialization. Ruby's own mutators on a field (walk.rs `MUTATORS`: `@items << x`, `push`, `@h[k] = v`, `merge!`; not
   `save!` or `update`, a model's) write its store from their arguments without reading it (Rule 5.2), and from what
-  their block decided with; one that hands back what it held (`shift`, `pop`) or takes a block reads it too. `@cache[k]
-  ||= v` (and `op=`, `&&=`) reads the field, or its part `k`, then writes it. A key is written from only when it is
-  data. Chains that hand the field back (`@items << a << b`) all write it. A field of a class that defines the method
-  runs it; one only ever written a class the code doesn't define (`Set.new`, or a literal `[]`, `{}`, `""`, facts too)
-  is Ruby's own, though the code has a method of that name, unless some write gives it a value of no class the facts can
-  tell (a parameter: facts.rs `FieldNew` with no class, `Index::field_unknown`). A mutator given a block hands back the
-  field, a taker an element. An attr reader reaches its field the same way (`items << x`, `self.tags.push(t)`,
+  their block decided with; one that hands back what it held (`shift`, `pop`) or takes a block reads it too.
+  `@cache[k] ||= v` (and `op=`, `&&=`) reads the field, or its part `k`, then writes it. A key is written from only when
+  it is data. Chains that hand the field back (`@items << a << b`) all write it. A field of a class that defines the
+  method runs it; one only ever written a class the code doesn't define (`Set.new`, or a literal `[]`, `{}`, `""`, facts
+  too) is Ruby's own, though the code has a method of that name, unless some write gives it a value of no class the
+  facts can tell (a parameter: facts.rs `FieldNew` with no class, `Index::field_unknown`). A mutator given a block hands
+  back the field, a taker an element. An attr reader reaches its field the same way (`items << x`, `self.tags.push(t)`,
   `cart.items << x` and `@cart.items << x` for an object of known class, `Registry.names << n`, `self.cache[k] ||= v`;
   walk.rs `changed_field`), unless a `def` of that name answers; the object it is called on is read, the field is not. A
   local holding `self` (`me = self`) is on `self`, so in `initialize` it sets the object up (`holds_self`). A mutator on
@@ -199,13 +198,13 @@ npm run changeset                                # a changelog note for a change
   put in it (`Frame::run`, `set_up`, `unlink`, `held_in`, `hand_over`: `@opts = opts; @opts = DEFAULTS.merge(@opts)`,
   `@shown = @items` before `@items = items.dup`), and another object's write (`a.items = x`) keeps the links. A global
   variable is a field of no owner, everyone's own (walk.rs `Field::of`): `store:<file>#$config`, in the first file (in
-  path order) that writes it, else the first that reads it (`Index::global`, facts.rs `FileFacts::globals`; `alias $new
-  $old` makes `$new` the store of `$old`); it is read, written, changed in place and runs its one class's methods
-  (`$repo = Repo.new`, the class looked up from the class or module the write is in: `FieldNew::scope`) as a class
-  variable does, and writing it in `initialize` sets nothing up. Ruby's own (`$stdout`, `$0`, `$LOAD_PATH`, `$-w`,
-  `English`'s `$PROCESS_ID`: `facts::is_rubys_global`) are none. Not yet: links are not per branch (a field given a
-  new object in one branch of an `if` loses its links after it) or per object (`a.reset` ends what `b` holds too, and
-  so does a second `initialize` run unlinking what both linked), attr and index targets of a destructuring
+  path order) that writes it, else the first that reads it (`Index::global`, facts.rs `FileFacts::globals`;
+  `alias $new $old` makes `$new` the store of `$old`); it is read, written, changed in place and runs its one class's
+  methods (`$repo = Repo.new`, the class looked up from the class or module the write is in: `FieldNew::scope`) as a
+  class variable does, and writing it in `initialize` sets nothing up. Ruby's own (`$stdout`, `$0`, `$LOAD_PATH`, `$-w`,
+  `English`'s `$PROCESS_ID`: `facts::is_rubys_global`) are none. Not yet: links are not per branch (a field given a new
+  object in one branch of an `if` loses its links after it) or per object (`a.reset` ends what `b` holds too, and so
+  does a second `initialize` run unlinking what both linked), attr and index targets of a destructuring
   (`self.x, h[k] = a, b`), a method's `*args` as a new array (it holds the arguments, so `args << x` updates them; a new
   array needs `run(*args)` and `super` to hand on its elements, not the array), `method_missing`, `module_function`,
   `included` hooks, procs and lambdas held in a value (`-> { }`), and a block's `next` and `break`.
