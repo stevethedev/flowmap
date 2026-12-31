@@ -126,7 +126,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
     // A job's `perform` runs from the queue named for its class, where enqueuing the class puts it (design: System
     // view).
     if entry.actor == "Queue" && m.name == "perform" && !m.singleton {
-        parts.consumes = m.owner.as_deref().map(walk::queue_name);
+        parts.consumes = m.owner.as_deref().map(flowmap_model::system::kebab_name);
     }
     // What the entry delivered is got back by the actor (Rule 6.3), and so is what it changed of what it was given
     // (Rule 5.4).
@@ -2204,10 +2204,20 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert_eq!(queues("app/workers/mail_worker.rb#Mail::Worker#perform", "Queue"), [(true, Some("mail-worker".to_owned()))]);
     }
 
+    // A job whose `perform` it inherits goes to the queue of the class that defines it: that `perform` is what runs it,
+    // and the use case suggest offers for it.
     #[test]
-    fn a_queue_name_is_the_class_s_full_name_in_kebab_case() {
-        assert_eq!(walk::queue_name("ReceiptJob"), "receipt-job");
-        assert_eq!(walk::queue_name("Jobs::Legacy"), "jobs-legacy");
+    fn a_job_that_inherits_its_perform_goes_to_the_queue_its_perform_runs_from() {
+        let base = ("app/jobs/base_job.rb", "class BaseJob < ActiveJob::Base\n  def perform(id); end\nend\n");
+        let receipt = ("app/jobs/receipt_job.rb", "class ReceiptJob < BaseJob\nend\n");
+        let order = ("app/models/order.rb", "class Order\n  def self.place(id)\n    ReceiptJob.perform_later(id)\n  end\nend\n");
+        let src = [base, receipt, order];
+        let queues = |e: &str, actor: &str| -> Vec<(bool, Option<String>)> {
+            let m = cataloged(&src, e, actor, "");
+            m.touches().into_iter().filter(|t| t.actor == "Queue").map(|t| (t.from_actor, t.target)).collect()
+        };
+        assert_eq!(queues("app/models/order.rb#Order.place", "Host"), [(false, Some("base-job".to_owned()))]);
+        assert_eq!(queues("app/jobs/base_job.rb#BaseJob#perform", "Queue"), [(true, Some("base-job".to_owned()))]);
     }
 
     // A taught entry on a mutator's name wins over Ruby's own mutator.

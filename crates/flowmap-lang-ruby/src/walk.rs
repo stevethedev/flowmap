@@ -16,6 +16,7 @@ use std::ops::Range;
 
 use flowmap_model::catalog::{Catalog, Hit, Sink, module_is};
 use flowmap_model::model::{D, Datum, Exchange, Parts};
+use flowmap_model::system::kebab_name;
 use flowmap_model::unknown::{UnknownCall, one_line, widen};
 use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, ParseResult, Visit};
 
@@ -145,28 +146,6 @@ const STANDARD: [&str; 30] = [
     "Struct",
     "Time",
 ];
-
-/// The queue a job of `class` goes to and its `perform` runs from, as the system view names queues: its full name in
-/// kebab case (`Jobs::ReceiptJob` is `jobs-receipt-job`).
-pub(crate) fn queue_name(class: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for c in class.chars() {
-        if c.is_ascii_alphanumeric() {
-            if c.is_ascii_uppercase() && prev_lower {
-                out.push('-');
-            }
-            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-            out.push(c.to_ascii_lowercase());
-        } else {
-            prev_lower = false;
-            if !out.is_empty() && !out.ends_with('-') {
-                out.push('-');
-            }
-        }
-    }
-    out.trim_matches('-').to_owned()
-}
 
 /// What an expression evaluates to: its data, the class of the object when the walk knows it, for a hash
 /// literal what each key holds, and, for an outside constant or what a call on one handed back, the path the
@@ -2265,11 +2244,19 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(sink) = catalog.sink(module, function) {
             self.hit(frame, "sink", module, &sink.function, &at);
             self.sink_call(frame, sink, function, args, &at);
-            // A job enqueued by its class goes to the queue named for the class (`ReceiptJob.perform_later`).
+            // A job enqueued by its class goes to the queue named for the class whose `perform` runs it
+            // (`ReceiptJob.perform_later`, design: System view).
             if sink.actor.as_deref() == Some("Queue")
-                && let (Some(class), Some(x)) = (class, self.parts.exchanges.last_mut())
+                && let Some(class) = class
             {
-                x.target = Some(queue_name(class));
+                let runs = match self.index.method(Some(class), false, "perform") {
+                    Found::One(callee) => callee.fact.owner.as_deref().unwrap_or(class),
+                    _ => class,
+                };
+                let queue = kebab_name(runs);
+                if let Some(x) = self.parts.exchanges.last_mut() {
+                    x.target = Some(queue);
+                }
             }
             let yielded = self.yields(&text(&c.name()), receiver, args);
             self.block(frame, c, yielded);

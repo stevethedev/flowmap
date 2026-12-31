@@ -25,6 +25,35 @@ pub fn case_box(id: &str) -> String {
     format!("case:{id}")
 }
 
+/// A queue's name as the system view joins it: `orderCrmSync`, `OrderCrmSync` or `Order::CrmSync` as `order-crm-sync`,
+/// without trailing `queue`s (`emailUnsubscribeQueue` is `email-unsubscribe`).
+#[must_use]
+pub fn kebab_name(s: &str) -> String {
+    let s = s.trim_start_matches('#');
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            if c.is_ascii_uppercase() && prev_lower {
+                out.push('-');
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            out.push(c.to_ascii_lowercase());
+        } else {
+            prev_lower = false;
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    // Every trailing `queue`, so a name normalised twice is normalised once.
+    let mut out = out.trim_matches('-');
+    while let Some(s) = out.strip_suffix("-queue") {
+        out = s;
+    }
+    out.to_owned()
+}
+
 /// The actor a touch reaches: a Prisma model is its own, `Database.orderReview`, and a
 /// named queue its own, `Queue.order-crm-sync`, joined to the stage that runs
 /// from it (`queues` maps a producer's name to the stage's).

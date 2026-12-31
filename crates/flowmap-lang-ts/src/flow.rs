@@ -134,34 +134,8 @@ pub(crate) fn queue_name(ws: &Workspace<'_>, path: &str) -> String {
     kebab_name(path.rsplit('.').next().unwrap_or(path))
 }
 
-/// `orderCrmSync` or `OrderCrmSync` as `order-crm-sync`,
-/// without trailing `queue`s (`emailUnsubscribeQueue` is `email-unsubscribe`).
-#[must_use]
-pub fn kebab_name(s: &str) -> String {
-    let s = s.trim_start_matches('#');
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            if c.is_ascii_uppercase() && prev_lower {
-                out.push('-');
-            }
-            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-            out.push(c.to_ascii_lowercase());
-        } else {
-            prev_lower = false;
-            if !out.is_empty() && !out.ends_with('-') {
-                out.push('-');
-            }
-        }
-    }
-    // Every trailing `queue`, so a name normalised twice is normalised once.
-    let mut out = out.trim_matches('-');
-    while let Some(s) = out.strip_suffix("-queue") {
-        out = s;
-    }
-    out.to_owned()
-}
+/// A queue as the system view names it (`flowmap_model::system::kebab_name`).
+pub use flowmap_model::system::kebab_name;
 
 /// A property key's name, for other stages.
 pub(crate) fn key_text(k: &PropertyKey<'_>) -> Option<String> {

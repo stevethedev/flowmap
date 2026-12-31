@@ -147,8 +147,9 @@ npm run changeset                                # a changelog note for a change
   entry covers, dismisses or goes on from is listed as unknown (a model's column readers are not), and none of Ruby's
   own (`STANDARD`); each call of a chain no entry covers is listed (`Rails.logger`, `Rails.logger.info`), so its last
   call can be taught. A job enqueued by its class (`ReceiptJob.perform_later`, `Mail::Worker.perform_async`) goes to the
-  queue named for the class in kebab case (walk.rs `queue_name`: `receipt-job`, `mail-worker`), which a Queue use case
-  entering the class's `perform` consumes, so the system view joins them (tests/system.rs). Not yet: a job enqueued on
+  queue named in kebab case (`system::kebab_name`, shared with TypeScript: `receipt-job`, `mail-worker`) for the class
+  whose `perform` runs it (`ReceiptJob < BaseJob` goes to `base-job`), which a Queue use case entering that `perform`
+  consumes, so the system view joins them (tests/system.rs). Not yet: a job enqueued on
   a value of no known class, `Database.<model>` per model, `params` given by the actor rather than asked of it, relations as objects (`Order.where(…).each`), `ReceiptJob.set(…)`, Rails' logger,
   mailers. The
   walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
