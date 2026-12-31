@@ -247,6 +247,8 @@ pub(crate) struct Walk<'a, 't> {
     store_classes: BTreeMap<String, Option<String>>,
     /// Store data `initialize` writes, and those written anywhere else (Rule 3.8).
     inits: BTreeSet<(String, D)>,
+    /// Collection literals made with nothing in them (`[]`, `{}`).
+    empties: BTreeSet<D>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -263,6 +265,7 @@ impl<'a, 't> Walk<'a, 't> {
             stores: BTreeMap::new(),
             store_classes: BTreeMap::new(),
             inits: BTreeSet::new(),
+            empties: BTreeSet::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -516,6 +519,7 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// The store's datum `d` changed from `written`; `init` when that sets a new object up (Rule 3.8).
     fn store_change(&mut self, frame: &Frame<'a>, store: &str, d: D, written: BTreeSet<D>, at: &Location<'_>, init: bool) {
+        let written: BTreeSet<D> = written.into_iter().filter(|&w| !self.made_empty(w)).collect();
         self.store_exchange(frame, store, written.clone(), BTreeSet::new(), at);
         if let Some(x) = self.parts.exchanges.last_mut() {
             x.written = Some(d);
@@ -737,13 +741,10 @@ impl<'a, 't> Walk<'a, 't> {
         out
     }
 
-    /// A collection literal the box made from nothing (`[]`, `{}`): written to a field, it writes no data in
-    /// (Rule 3.4).
+    /// A collection literal made with nothing in it (`[]`, `{}`) and still holding nothing: written to a store, it
+    /// writes no data in (Rule 3.4).
     fn made_empty(&self, d: D) -> bool {
-        self.parts
-            .data
-            .get(d)
-            .is_some_and(|x| x.created_in.is_some() && x.deps.is_empty() && x.literal.is_none() && x.hint.is_none() && x.part_of.is_none())
+        self.empties.contains(&d) && self.parts.data.get(d).is_some_and(|x| x.deps.is_empty())
     }
 
     fn is_constant(&self, d: D) -> bool {
@@ -911,12 +912,20 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(h) = node.as_hash_node() {
             let v = self.hash(frame, &h.elements(), false);
             let d = self.made(frame, v.data.clone(), &node.location(), None);
+            if v.data.is_empty() {
+                self.empties.insert(d);
+            }
             return Some(Value { data: BTreeSet::from([d]), fields: v.fields, class: None });
         }
         // An array the box makes is one datum, empty or not, so what changes it in place has something to change.
         if let Some(a) = node.as_array_node() {
-            let data = a.elements().iter().flat_map(|e| self.expr(frame, &unsplat(e)).data).collect();
-            return Some(Value::of(self.made(frame, data, &node.location(), None)));
+            let data: BTreeSet<D> = a.elements().iter().flat_map(|e| self.expr(frame, &unsplat(e)).data).collect();
+            let empty = data.is_empty();
+            let d = self.made(frame, data, &node.location(), None);
+            if empty {
+                self.empties.insert(d);
+            }
+            return Some(Value::of(d));
         }
         if let Some(parts) = interpolated(node) {
             let data: BTreeSet<D> = parts.iter().flat_map(|p| self.expr(frame, p).data).collect();

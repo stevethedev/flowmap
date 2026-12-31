@@ -969,6 +969,17 @@ part item of items
     }
 
     #[test]
+    fn an_empty_literal_a_mutator_puts_in_a_field_writes_no_data() {
+        for (change, empty) in [("@items << ", "[]"), ("@items[:k] = ", "{}"), ("items = @items\n    items << ", "[]")] {
+            let body = format!("class Cart\n  def add\n    {change}{empty}\n    nil\n  end\nend\n");
+            let t = trace(&[("cart.rb", body.as_str())], "cart.rb#Cart#add");
+            // The write carries nothing, so it draws no line (as `@items = []` does).
+            assert!(!t.contains("exchange cart.rb#Cart#add -> store:cart.rb#Cart#@items : {"), "{change}{empty}: {t}");
+            assert!(t.contains("annotate store:cart.rb#Cart#@items : updates {items} from ∅"), "{change}{empty}: {t}");
+        }
+    }
+
+    #[test]
     fn a_field_written_from_a_literal_filled_in_writes_what_filled_it() {
         let src = [("cart.rb", "class Cart\n  def fill(item)\n    list = []\n    list << item\n    @items = list\n    nil\n  end\nend\n")];
         let t = trace(&src, "cart.rb#Cart#fill");
