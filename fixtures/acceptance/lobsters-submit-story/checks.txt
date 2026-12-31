@@ -1,0 +1,35 @@
+# Acceptance checks for Lobsters' story submission, read by the Ruby frontend (spec: Acceptance: Lobsters submit story).
+# Corpus: lobsters/lobsters at commit 063b69dc, from the repository root. Tier 1 (Ruby has no Tier 2); nothing to
+# install, nothing runs. Check kinds as in ../excalidraw-export-png/checks.txt. The test also fails when the analysis
+# takes longer than FLOWMAP_LOBSTERS_SECONDS (default 2).
+
+[tier1]
+line actor Client : entry app/controllers/stories_controller.rb#StoriesController#create
+line actor Client : answers Base.params
+line actor Database : answers Base.save
+line actor Database : answers Base.where
+line actor Queue : receives Base.perform_later
+# 1. The Client gets back only what the action renders or redirects to (Rails ignores what it returns): the preview's
+#    `render`, the story's page, the new user's mod mail.
+line exchange actor:Client -> app/controllers/stories_controller.rb#StoriesController#create : ∅ -> {action, action#2, layout, mod_mail_path(), story_short_id_path()}
+# 2. The story is made for the logged-in user from what the Client posted, its tags looked up in the Database.
+line annotate app/controllers/stories_controller.rb#StoriesController#create : creates {Story.new()} from {user}
+edge app/controllers/stories_controller.rb#StoriesController#create -> app/controllers/stories_controller.rb#StoriesController#update_story_attributes
+edge app/controllers/stories_controller.rb#StoriesController#update_story_attributes -> app/controllers/stories_controller.rb#StoriesController#story_params
+line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Client : ∅ -> {params()}
+line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Database : {active, ps, tag} -> {where()}
+# 3. A story posted recently with the same URL is found in the Database.
+edge app/controllers/stories_controller.rb#StoriesController#create -> app/models/story.rb#Story#already_posted_recently?
+edge app/models/story.rb#Story#similar_stories -> app/models/story.rb#Story.find_similar_by_url
+starts exchange app/models/story.rb#Story.find_similar_by_url -> actor:Database : {
+# 4. It is saved, and both jobs are handed the story: its card and, after five minutes, its webmention.
+line exchange app/controllers/stories_controller.rb#StoriesController#create -> actor:Database : {story} -> {save()}
+line exchange app/controllers/stories_controller.rb#StoriesController#create -> actor:Queue : {story} -> ∅
+edge app/controllers/stories_controller.rb#StoriesController#create -> extras/routes.rb#Routes.title_path
+# Other actions, views and tests are not reached.
+forbid #show
+forbid app/views/
+forbid spec/
+# Calls on what a model's columns and associations hand back: Tier 1 does not know their classes, and the code
+# defines methods of those names.
+gaps-only dynamic-dispatch app/controllers/stories_controller.rb#StoriesController#create, dynamic-dispatch app/controllers/stories_controller.rb#StoriesController#preview, dynamic-dispatch app/controllers/stories_controller.rb#StoriesController#update_resubmit_comment_attributes, dynamic-dispatch app/models/story.rb#Story#already_posted_recently?, dynamic-dispatch app/models/story.rb#Story#most_recent_similar, dynamic-dispatch app/models/story.rb#Story#similar_stories, dynamic-dispatch app/models/story.rb#Story#title_as_slug, dynamic-dispatch app/models/story.rb#Story.find_similar_by_url, dynamic-dispatch extras/utils.rb#Utils.normalize

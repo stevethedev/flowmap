@@ -149,9 +149,14 @@ npm run changeset                                # a changelog note for a change
   call can be taught. A job enqueued by its class (`ReceiptJob.perform_later`, `Mail::Worker.perform_async`) goes to the
   queue named in kebab case (`system::kebab_name`, shared with TypeScript: `receipt-job`, `mail-worker`) for the class
   whose `perform` runs it (`ReceiptJob < BaseJob` goes to `base-job`), which a Queue use case entering that `perform`
-  consumes, so the system view joins them (tests/system.rs). Not yet: a job enqueued on
-  a value of no known class, `Database.<model>` per model, `params` given by the actor rather than asked of it, relations as objects (`Order.where(…).each`), `ReceiptJob.set(…)`, Rails' logger,
-  mailers. The
+  consumes, so the system view joins them (tests/system.rs). A fluent entry on a class's own method hands back the class
+  itself (walk.rs `Value::itself`, `class_call`): `ReceiptJob.set(wait: 5.minutes).perform_later` goes to `receipt-job`
+  (built in: ActiveJob's `Base.set`, Sidekiq's `Job.set`). An entry on an action (an instance method of a class from
+  `ActionController::Base` or `API`: lib.rs `is_action`) gets back only what it delivered and changed, not what it
+  returns, as Rails ignores that. Not yet: a job enqueued on a value of no known class, `Database.<model>` per model,
+  `params` given by the actor rather than asked of it, relations as objects (`Order.where(…).each`), Rails' logger,
+  mailers, callbacks (`before_action`, `after_commit`), and an action's implicit render (its view and the instance
+  variables it shows). The
   walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
   an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that
   class's. Methods are looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes
@@ -251,7 +256,8 @@ npm run changeset                                # a changelog note for a change
 - Test corpus: excalidraw @ `4372494d` (acceptance: Export as PNG), hono 5.0.0 @ `f2d1868` (acceptance: app.fetch),
   express 5.3.0 @ `43fca52` (acceptance: res.json), cal.com @ `ae027bb` (acceptance: reserveSlot),
   hedge @ `8ebde9f` (acceptance: hedge build; also a time bound), Flowmap itself @ `d3ab621` (acceptance: flowmap analyze,
-  Rust, `FLOWMAP_SELF`), vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
+  Rust, `FLOWMAP_SELF`), Lobsters @ `063b69dc` (acceptance: submit story, Ruby, `FLOWMAP_LOBSTERS`; also every suggestion
+  analyzes and the story's jobs join in the system view), vscode @ `2f1e4418` (scale only: `tests/scale.rs`).
 
 ## Security rules (the analyzed repo is untrusted)
 

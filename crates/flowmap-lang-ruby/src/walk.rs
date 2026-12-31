@@ -156,6 +156,9 @@ struct Value {
     class: Option<String>,
     fields: BTreeMap<String, Self>,
     path: Option<Vec<String>>,
+    /// The code's class itself, which a fluent call of the class's own hands back (`ReceiptJob.set(wait: 5)`), so a
+    /// call on it is the class's own too.
+    itself: Option<String>,
 }
 
 impl Value {
@@ -171,6 +174,9 @@ impl Value {
         }
         if self.path != other.path {
             self.path = self.path.or(other.path);
+        }
+        if self.itself != other.itself {
+            self.itself = None;
         }
         for (k, v) in other.fields {
             let merged = match self.fields.remove(&k) {
@@ -1846,20 +1852,14 @@ impl<'a, 't> Walk<'a, 't> {
             .flatten();
         if let Some(class) = class {
             let args = self.arguments(frame, c.arguments());
-            if name == "new" {
-                let block = self.handed(frame, c);
-                return self.construct(frame, class, args, &at, block);
-            }
-            let found = self.index.method(Some(class), true, &name);
-            if let (Found::None, Some(attr)) = (&found, self.index.attr(class, true, &name)) {
-                return self.attr_call(frame, Field { owner: class, own: true, name: &attr.field }, attr.writes, args, &at, false);
-            }
-            let keyed = if matches!(found, Found::None) { self.class_keyed(class, true) } else { Keyed::default() };
-            return self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"), &keyed);
+            return self.class_call(frame, c, class, args);
         }
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
         let this = self.expr(frame, &receiver);
         let args = self.arguments(frame, c.arguments());
+        if let Some(class) = this.itself.clone() {
+            return self.class_call(frame, c, &class, args);
+        }
         let classes = self.own_classes(&this);
         // A value of one of Ruby's own classes that the code adds this method to runs it, as a field's does.
         if let Some(class) = Self::only(classes.as_ref()).filter(|_| this.class.is_none()) {
@@ -1902,6 +1902,23 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let keyed = this.class.as_deref().map_or_else(Keyed::default, |class| self.class_keyed(class, false));
         self.outside(frame, c, Some(&this), &args, &keyed)
+    }
+
+    /// A call on `class`, one of the code's: `new` makes one of its objects, else its own method, attribute or, when it
+    /// defines neither, a call its outside ancestors key.
+    fn class_call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, args: Args) -> Value {
+        let name = text(&c.name());
+        let at = c.location();
+        if name == "new" {
+            let block = self.handed(frame, c);
+            return self.construct(frame, class, args, &at, block);
+        }
+        let found = self.index.method(Some(class), true, &name);
+        if let (Found::None, Some(attr)) = (&found, self.index.attr(class, true, &name)) {
+            return self.attr_call(frame, Field { owner: class, own: true, name: &attr.field }, attr.writes, args, &at, false);
+        }
+        let keyed = if matches!(found, Found::None) { self.class_keyed(class, true) } else { Keyed::default() };
+        self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"), &keyed)
     }
 
     /// A call of `name` on `receiver`, an object of no known class: it may be one of the code's whose method has this
@@ -2269,7 +2286,7 @@ impl<'a, 't> Walk<'a, 't> {
             let yielded = self.yields(&text(&c.name()), receiver, args);
             self.block(frame, c, yielded);
             let receiver = receiver.cloned().unwrap_or_default();
-            return Applied::Value(Value { data: given, ..receiver });
+            return Applied::Value(Value { data: given, itself: class.map(str::to_owned), ..receiver });
         }
         if let Some(i) = catalog.ignore_entry(module, function) {
             self.hit(frame, "ignore", module, &i.function, &at);

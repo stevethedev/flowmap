@@ -888,6 +888,32 @@ Corpus: Flowmap at commit `d3ab621`, the repository root, nothing built.
 - Found while building the frontend: a site handler’s setup credited only the entry box with what it was given, so a setup helper’s reply from an actor (a file read in `load()` that the handler captures) showed a false `unbalanced` gap. The setup’s inputs are now kept per box, in both frontends (fixture actors/setup-helper-reply).
 - A closure parameter with no written type in a `fold` took no type from the fold’s first argument, so a method called on the accumulator was a false `dynamic-dispatch` gap, and a derived `Type::default()` had no type at all. A fold’s closure now takes its first argument as the accumulator, and a derived `Default` is made by the box (Rule 1.7). This use case’s trace is unchanged: the gap was elsewhere in Flowmap.
 
+## Acceptance: Lobsters submit story
+
+The first Ruby corpus: [Lobsters](https://github.com/lobsters/lobsters), a Rails app, read by the Ruby frontend. Status, 2026-12-31: met at Tier 1 (Ruby has no Tier 2), in about 35 ms. The checks run in tests/acceptance.rs when FLOWMAP\_LOBSTERS points at a checkout, and the test fails when the run takes over FLOWMAP\_LOBSTERS\_SECONDS (default 2; CI 10). Nothing is installed: no `ruby`, no Bundler.
+
+Corpus: lobsters/lobsters at commit `063b69dc`, the repository root.
+
+`entry.json`: `{ "entry": "app/controllers/stories_controller.rb#StoriesController#create", "actor": "Client" }`
+
+### Hand trace
+
+1. The Client posts the story (`params`); with `preview` set the action renders the preview instead.
+2. `create` makes a `Story` for the logged-in user and sets its attributes from `story_params`, which looks the posted tags up in the Database (`Tag.where`).
+3. It asks whether a story with the same URL was posted recently (`already_posted_recently?`, `similar_stories`, `Story.find_similar_by_url`: the Database).
+4. In a transaction it saves the story (the Database), redirects the Client to the story’s page (`Routes.title_path`), and enqueues two jobs with the story: `CreateStoryCardJob` and, after five minutes, `SendWebmentionJob` (`set(wait:).perform_later`).
+5. A new user who may not post yet is redirected to mod mail; an invalid story renders the form again.
+
+### Checks
+
+`fixtures/acceptance/lobsters-submit-story/checks.txt` holds the actors, the Client’s exchange (only what the action renders or redirects to), the story made from the user, the tag lookup, the similar-story query, the save and the jobs. It forbids other actions (`#show`), views and specs, and allows only `dynamic-dispatch` gaps: calls on what a model’s columns and associations hand back, of names the code defines (`similar_stories.first`, `title.parameterize…`), whose classes Tier 1 does not know. A second test, `lobsters_every_suggestion`, analyzes every use case `suggest` finds (187: routes and jobs) and checks that the system view joins both of the story’s jobs to the use cases that run them.
+
+### What the run found
+
+- The Client got back what the action returned (`Story.transaction`’s result, `@title = "…"`). Rails sends what an action renders or redirects to and ignores its return, so an entry on an instance method of a class that comes from `ActionController::Base` or `ActionController::API` gets back only what it delivers and what it changed of what it was given.
+- `SendWebmentionJob.set(wait: 5.minutes).perform_later(@story)` reached no queue: `set` handed back nothing the walk knew was the job’s class. A fluent catalog entry on a class’s own method (ActiveJob’s `Base.set`, Sidekiq’s `Job.set`) now hands back the class itself, so the call on it is the class’s own.
+- Not yet: an action that does not call `render` renders its template with its instance variables, and views are not read, so such an action delivers nothing. Callbacks do not run: `@user` is read but never written (a `before_action` in the `Authenticatable` concern sets it), and the job a model enqueues from a callback (`after_commit :enqueue_sync_story_text`, `SyncStoryTextJob`) is not reached.
+
 ## Trial: a private monorepo, a queue stage
 
 The first run on a codebase Flowmap was not built against: a private pnpm monorepo, its names left out here. The use case is a queue stage’s `handle`, a job that asks OpenAI for four results about a record and saves them to the database. Tier 1, with a project catalog naming the workspace’s Prisma client `PrismaClient.*.*` and `PrismaClient.$executeRaw` (Database) and `openai` `OpenAI.*.*` (OpenAI). 3,240 files, about 0.5 s.
