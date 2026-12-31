@@ -481,6 +481,16 @@ part items of order
     }
 
     #[test]
+    fn what_a_block_hands_back_is_not_given_to_a_method_that_drops_it() {
+        let src = [(
+            "app.rb",
+            "class Cart\n  def initialize(items)\n    @items = items\n  end\n\n  def each_item\n    @items.each { |i| yield i }\n    nil\n  end\nend\n\nclass App\n  def self.run(items)\n    cart = Cart.new(items)\n    cart.each_item { |i| @total = i.price }\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> app.rb#Cart#each_item : {cart} -> {i}"), "{t}");
+    }
+
+    #[test]
     fn a_block_parameter_called_or_handed_on_runs_the_block() {
         for body in ["blk.call(x)", "blk.(x)", "blk[x]", "yield(x)", "@list.each(&blk)", "Pick.two(x, &blk)", "Pick.two(x, &)"] {
             let params = if body.ends_with("&)") { "x, &" } else { "x, &blk" };

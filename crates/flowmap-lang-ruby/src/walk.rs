@@ -458,11 +458,13 @@ impl<'a, 't> Walk<'a, 't> {
                 let owner = std::mem::take(frame);
                 self.blocks.push(Lent { node: Some(node), frame: owner, yielded: BTreeSet::new(), gave: BTreeSet::new() });
                 let at_block = Given::Lent(self.blocks.len() - 1);
+                let asked = self.parts.exchanges.len();
                 let ran = self.run(callee, this, args, at_block);
                 // What the caller gave, yielded to its block, and what the callee yielded, handed back, are not new.
                 if let Some(lent) = self.blocks.pop() {
                     *frame = lent.frame;
-                    given.extend(lent.gave.difference(&lent.yielded));
+                    let used = self.used_below(frame, &ran, asked, born);
+                    given.extend(lent.gave.difference(&lent.yielded).filter(|d| used.contains(d)));
                     yielded = lent.yielded.into_iter().filter(|d| !given.contains(d)).collect();
                 }
                 ran
@@ -492,6 +494,22 @@ impl<'a, 't> Walk<'a, 't> {
         frame.inset.extend(&back);
         self.exchange(frame, &id, given, back, at);
         got
+    }
+
+    /// What a call used of what its caller's block handed back: what it returned, gave the exchanges it asked below
+    /// it (from exchange `asked` on; the block's own run in `owner`'s frame does not count), made data from (from
+    /// datum `born` on), or changed data from.
+    fn used_below(&self, owner: &Frame<'a>, ran: &(Value, Updated), asked: usize, born: usize) -> BTreeSet<D> {
+        let passed = self.parts.exchanges.get(asked..).unwrap_or_default().iter().filter(|e| e.asker != owner.id);
+        let made = self.parts.data.iter().skip(born);
+        ran.0
+            .data
+            .iter()
+            .copied()
+            .chain(passed.flat_map(|e| e.given.iter().copied()))
+            .chain(made.flat_map(|x| x.deps.iter().copied()))
+            .chain(ran.1.values().flatten().copied())
+            .collect()
     }
 
     fn run(&mut self, callee: Callee<'a>, this: Value, args: Args, block: Given) -> (Value, Updated) {

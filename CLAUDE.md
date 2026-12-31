@@ -122,8 +122,9 @@ npm run changeset                                # a changelog note for a change
   `unresolved-call`. `h.fetch(:k)` bound to a name is part `k`, `h[:k]` and `h.dig(:k)` an optional one; a `nil` default
   makes a parameter optional. Blocks share their method's frame. A block given to one of the code's methods (`Class.new`
   too) runs where it yields, in the frame that wrote it (walk.rs `Lent`, `yield_to`): what `yield` passes is got back on
-  that call, what the block hands back is given; `block.call`, `block.()`, `block[]` on a `&block` parameter run it too,
-  and `&block` or a bare `&` hands it on, to the code's methods or to an outside call. An entry's block is the actor's,
+  that call, what the block hands back is given if the method uses it (returns it, passes it on, makes or changes data
+  from it: `used_below`); `block.call`, `block.()`, `block[]` on a `&block` parameter run it too, and `&block` or a bare
+  `&` hands it on, to the code's methods or to an outside call. An entry's block is the actor's,
   so its `yield` is an `unresolved-call` gap, as is one handed as a value (`&:save`); a method given none yields
   nothing, and one not walked (recursion, depth) runs its block once at the call. Instance and class variables are
   stores (Rule 3), one per class field, in the file that first opens the class: `store:<file>#Cart#@items` (an
