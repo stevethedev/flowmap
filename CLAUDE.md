@@ -153,9 +153,17 @@ npm run changeset                                # a changelog note for a change
   itself (walk.rs `Value::itself`, `class_call`): `ReceiptJob.set(wait: 5.minutes).perform_later` goes to `receipt-job`
   (built in: ActiveJob's `Base.set`, Sidekiq's `Job.set`). An entry on an action (an instance method of a class from
   `ActionController::Base` or `API`: lib.rs `in_controller`) gets back only what it delivered and changed, not what it
-  returns, as Rails ignores that. Not yet: a job enqueued on a value of no known class, `Database.<model>` per model,
-  `params` given by the actor rather than asked of it, relations as objects (`Order.where(…).each`), Rails' logger,
-  mailers, callbacks (`before_action`, `after_commit`), an action's implicit render (its view and the instance
+  returns, as Rails ignores that. Callbacks (facts.rs `CallbackFact`, `HOOKS`; resolve.rs `filters`, `model_hooks`):
+  an action runs its class's filters around it, in its frame (walk.rs `body_around`, `filter`): `before_action`,
+  `around_action` (as a before), `after_action`, from the class and its ancestors (a concern's `included do`), `only:`,
+  `except:`, `skip_` and `prepend_` deciding which, a block filter only when the action's own file declares it. A
+  model's `save`, `create`, `update`, `destroy` and `valid?` (on `self`, an object of the class, or `Model.create`) run
+  its callbacks in Rails' order, `on:` deciding which (walk.rs `model_callbacks`). Each callback is an exchange at its
+  name in the declaration (`hook`), getting back nothing it returns. Not yet for callbacks: `if:`/`unless:` (always
+  run), a filter that halts the action, block or class callbacks on models, a block filter declared in another file,
+  `validate :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class,
+  `Database.<model>` per model, `params` given by the actor rather than asked of it, relations as objects
+  (`Order.where(…).each`), Rails' logger, mailers, an action's implicit render (its view and the instance
   variables it shows), a controller's private helper as an entry (facts do not record visibility, so it is taken for
   an action and its return is dropped), and what `set` is given reaching the Queue (`wait:`). The
   walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes

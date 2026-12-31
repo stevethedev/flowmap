@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::facts::{FileFacts, Link, MethodFact, is_rubys_global};
+use crate::facts::{CallbackFact, FileFacts, HOOKS, Link, MethodFact, is_rubys_global};
 
 /// A method a call reaches: its box id, its file and its facts, and what `self` is in it: the class the call
 /// was looked up on (`on`, an inherited method runs on the subclass's objects) and whether `self` is that class
@@ -32,6 +32,14 @@ impl Callee<'_> {
     pub(crate) fn id(&self) -> String {
         format!("{}#{}", self.file, self.fact.local_id())
     }
+}
+
+/// A callback on a chain: the file that declares it, the callback, and the method it runs, `None` for its block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hooked<'c> {
+    pub(crate) file: &'c str,
+    pub(crate) fact: &'c CallbackFact,
+    pub(crate) method: Option<&'c str>,
 }
 
 /// What a call's name finds.
@@ -84,6 +92,8 @@ pub(crate) struct Index<'c> {
     /// Each of the code's global variables, with its home: the first file (in path order) that writes it, else the
     /// first that reads it. Its store is there. An alias's reads and writes are its global's.
     globals: BTreeMap<&'c str, &'c str>,
+    /// The Rails callbacks each class or module declares, in the order written, with their files.
+    callbacks: BTreeMap<&'c str, Vec<(&'c str, &'c CallbackFact)>>,
     /// `alias $new $old`: the global each new name is, by its new name. A name aliased again is the last alias's (in
     /// path order, then the order written), as Ruby points it there from then on.
     global_aliases: BTreeMap<&'c str, &'c str>,
@@ -126,6 +136,9 @@ impl<'c> Index<'c> {
                 if !m.singleton && m.owner.is_some() {
                     index.instance_names.insert(m.name.clone());
                 }
+            }
+            for c in &f.callbacks {
+                index.callbacks.entry(c.owner.as_str()).or_default().push((file.as_str(), c));
             }
             for a in &f.attrs {
                 let access = index.attrs.entry((a.owner.as_str(), a.singleton, a.name.as_str())).or_default();
@@ -221,6 +234,65 @@ impl<'c> Index<'c> {
         }
         chain.extend(above);
         chain
+    }
+
+    /// The callbacks Rails runs on `class`'s objects, through its ancestors, the farthest first as Rails chains them:
+    /// a superclass's before the class's, a mixed-in module's (a concern's `included` block) before the class's own.
+    fn callback_chain(&self, class: &str) -> Vec<(&'c str, &'c CallbackFact)> {
+        let ancestors = self.ancestors(class, false);
+        let own = ancestors.iter().rev().filter(|(_, own)| !own).filter_map(|(o, _)| self.callbacks.get(o));
+        own.flatten().copied().collect()
+    }
+
+    /// The filters a controller `class` runs around its `action`: those before it (`before_action`, `around_action`)
+    /// and those after it, in order. A `prepend_` one goes before all others so far, and a `skip_` one takes the earlier ones of its
+    /// methods off, both for the actions their `only:` and `except:` name.
+    pub(crate) fn filters(&self, class: &str, action: &str) -> (Vec<Hooked<'c>>, Vec<Hooked<'c>>) {
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for (file, fact) in self.callback_chain(class) {
+            let applies = (fact.only.is_empty() || fact.only.iter().any(|a| a == action)) && !fact.except.iter().any(|a| a == action);
+            let list = match fact.hook.as_str() {
+                "before_action" | "around_action" => &mut before,
+                "after_action" => &mut after,
+                _ => continue,
+            };
+            if !applies {
+                continue;
+            }
+            if fact.skip {
+                list.retain(|h: &Hooked<'c>| h.fact.hook != fact.hook || !h.method.is_some_and(|m| fact.methods.iter().any(|s| s == m)));
+                continue;
+            }
+            let hooked: Vec<Hooked<'c>> = if fact.block {
+                vec![Hooked { file, fact, method: None }]
+            } else {
+                fact.methods.iter().map(|m| Hooked { file, fact, method: Some(m.as_str()) }).collect()
+            };
+            if fact.prepend {
+                list.splice(0..0, hooked);
+            } else {
+                list.extend(hooked);
+            }
+        }
+        (before, after)
+    }
+
+    /// The callbacks a model `class` runs on a call that may do any of `events` (`create`, `update`, `destroy`,
+    /// `validate`), in the order Rails runs them on one: validations, saves, then commits. A callback's `on:` narrows
+    /// its events. A block is not run: it runs on the model, which the caller's frame is not.
+    pub(crate) fn model_hooks(&self, class: &str, events: &[&str]) -> Vec<Hooked<'c>> {
+        let mut out: Vec<(usize, Hooked<'c>)> = Vec::new();
+        for (file, fact) in self.callback_chain(class) {
+            let Some(order) = HOOKS.iter().position(|(h, _)| *h == fact.hook) else { continue };
+            let Some((_, runs_on)) = HOOKS.get(order) else { continue };
+            let runs = |e: &&str| runs_on.contains(e) && (fact.on.is_empty() || fact.on.iter().any(|o| o == e));
+            if fact.skip || !events.iter().any(runs) {
+                continue;
+            }
+            out.extend(fact.methods.iter().map(|m| (order, Hooked { file, fact, method: Some(m.as_str()) })));
+        }
+        out.sort_by_key(|(order, _)| *order);
+        out.into_iter().map(|(_, h)| h).collect()
     }
 
     /// The outside classes and modules `owner`'s methods (its own when `own`) may come from, nearest first, as

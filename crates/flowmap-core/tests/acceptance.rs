@@ -341,6 +341,9 @@ fn lobsters_every_suggestion() {
         "case:post-stories -> actor:Queue.send-webmention-job",
         "actor:Queue.create-story-card-job -> case:create-story-card-job",
         "actor:Queue.send-webmention-job -> case:send-webmention-job",
+        // Saving the story runs its `after_commit`, which enqueues the job that fetches its text.
+        "case:post-stories -> actor:Queue.sync-story-text-job",
+        "actor:Queue.sync-story-text-job -> case:sync-story-text-job",
     ] {
         assert!(lines.iter().any(|l| l == want), "missing `{want}` in {lines:#?}");
     }

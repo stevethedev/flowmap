@@ -26,6 +26,8 @@ pub(crate) struct FileFacts {
     pub(crate) attrs: Vec<AttrFact>,
     /// Superclasses and modules mixed in, in the order they are written.
     pub(crate) links: Vec<LinkFact>,
+    /// Rails callbacks class and module bodies declare, in the order they are written.
+    pub(crate) callbacks: Vec<CallbackFact>,
     /// The code's global variables it reads or writes (not Ruby's own: `is_rubys_global`), with their `$`, and
     /// whether it writes them.
     pub(crate) globals: BTreeMap<String, bool>,
@@ -71,6 +73,58 @@ pub(crate) struct AttrFact {
     pub(crate) reads: bool,
     pub(crate) writes: bool,
 }
+
+/// A Rails callback a class or module body declares, a concern's `included do` block too: a controller's filter
+/// (`before_action :find_story, only: [:show]`, `skip_after_action`, `prepend_before_action`, or one given a block) or
+/// a model's (`after_commit :sync, on: :create`). Rails runs its methods on the object, or its block, around an action
+/// or a save. A lambda given as the callback (`before_action -> { … }`) is no fact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CallbackFact {
+    pub(crate) owner: String,
+    /// The callback as Rails names it, without `skip_`, `prepend_` or `append_`: `before_action`, `after_save`.
+    pub(crate) hook: String,
+    /// `skip_before_action`: it takes earlier callbacks of its methods off the chain.
+    pub(crate) skip: bool,
+    /// `prepend_before_action`: it runs before the chain's others.
+    pub(crate) prepend: bool,
+    pub(crate) methods: Vec<String>,
+    /// Whether it is given a block, which runs instead of a method.
+    pub(crate) block: bool,
+    /// `only:`, `except:` and `on:`, each a name or an array of them; empty when not given.
+    pub(crate) only: Vec<String>,
+    pub(crate) except: Vec<String>,
+    pub(crate) on: Vec<String>,
+    /// Where the call is, counted from 1, and its name as written (`prepend_before_action`), to find it again.
+    pub(crate) line: u32,
+    pub(crate) call: String,
+}
+
+/// The callbacks Rails runs: a controller's filters, then a model's, each with the events it runs on (a filter on
+/// none). A model's are in the order Rails runs them on a save.
+pub(crate) const HOOKS: &[(&str, &[&str])] = &[
+    ("before_action", &[]),
+    ("around_action", &[]),
+    ("after_action", &[]),
+    ("before_validation", &["create", "update", "validate"]),
+    ("after_validation", &["create", "update", "validate"]),
+    ("before_save", &["create", "update"]),
+    ("around_save", &["create", "update"]),
+    ("before_create", &["create"]),
+    ("around_create", &["create"]),
+    ("before_update", &["update"]),
+    ("around_update", &["update"]),
+    ("after_create", &["create"]),
+    ("after_update", &["update"]),
+    ("after_save", &["create", "update"]),
+    ("before_destroy", &["destroy"]),
+    ("around_destroy", &["destroy"]),
+    ("after_destroy", &["destroy"]),
+    ("after_commit", &["create", "update", "destroy"]),
+    ("after_create_commit", &["create"]),
+    ("after_update_commit", &["update"]),
+    ("after_save_commit", &["create", "update"]),
+    ("after_destroy_commit", &["destroy"]),
+];
 
 /// `@x = K.new` or `@x ||= K.new`, `K` a constant: the field holds an object of `K` (Rule 1.16). A literal array,
 /// hash or string is an `Array`, `Hash` or `String`. A value whose class the facts cannot tell (a parameter, what a
@@ -169,10 +223,22 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
         fields: reader.fields,
         attrs: reader.attrs,
         links: reader.links,
+        callbacks: reader.callbacks,
         globals: reader.globals,
         global_aliases: reader.global_aliases,
         values: reader.values,
     })
+}
+
+/// A symbol's or string's text (`:show`, `"show"`).
+fn name(node: &Node<'_>) -> Option<String> {
+    let bytes = node.as_symbol_node().map(|s| s.unescaped().to_vec()).or_else(|| node.as_string_node().map(|s| s.unescaped().to_vec()))?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A name, or an array of them (`only: [:show, :edit]`).
+fn names(node: &Node<'_>) -> Vec<String> {
+    node.as_array_node().map_or_else(|| name(node).into_iter().collect(), |a| a.elements().iter().filter_map(|e| name(&e)).collect())
 }
 
 /// prism counts lines from 1; a line it cannot have is line 1.
@@ -232,6 +298,7 @@ struct Reader {
     fields: Vec<FieldNew>,
     attrs: Vec<AttrFact>,
     links: Vec<LinkFact>,
+    callbacks: Vec<CallbackFact>,
     globals: BTreeMap<String, bool>,
     global_aliases: Vec<(String, String)>,
     values: BTreeSet<String>,
@@ -293,6 +360,53 @@ impl Reader {
                 let name = String::from_utf8_lossy(&name).into_owned();
                 self.attrs.push(AttrFact { owner: owner.clone(), singleton, name, reads, writes });
             }
+        }
+    }
+
+    /// A Rails callback written in a class or module body, or in a block there (a concern's `included do`), not in a
+    /// method: one fact, with its methods, its block and its options.
+    fn callback(&mut self, call: &ruby_prism::CallNode<'_>) {
+        let Some(scope) = self.owners.last().filter(|s| !s.singleton && call.receiver().is_none() && self.def.is_none()) else {
+            return;
+        };
+        let written = text(&call.name());
+        let (skip, rest) = written.strip_prefix("skip_").map_or((false, written.as_str()), |r| (true, r));
+        let (prepend, hook) =
+            rest.strip_prefix("prepend_").map_or_else(|| (false, rest.strip_prefix("append_").unwrap_or(rest)), |h| (true, h));
+        if !HOOKS.iter().any(|(h, _)| *h == hook) {
+            return;
+        }
+        let mut fact = CallbackFact {
+            owner: scope.name.clone(),
+            hook: hook.to_owned(),
+            skip,
+            prepend,
+            methods: Vec::new(),
+            block: call.block().is_some_and(|b| b.as_block_node().is_some()),
+            only: Vec::new(),
+            except: Vec::new(),
+            on: Vec::new(),
+            line: line_of(call.location().start_line()),
+            call: written.clone(),
+        };
+        for arg in call.arguments().iter().flat_map(|a| a.arguments().iter()) {
+            if let Some(hash) = arg.as_keyword_hash_node() {
+                for e in &hash.elements() {
+                    let Some(assoc) = e.as_assoc_node() else { continue };
+                    let names = names(&assoc.value());
+                    match name(&assoc.key()).as_deref() {
+                        Some("only") => fact.only = names,
+                        Some("except") => fact.except = names,
+                        Some("on") => fact.on = names,
+                        _ => {}
+                    }
+                }
+            } else if let Some(n) = name(&arg) {
+                fact.methods.push(n);
+            }
+        }
+        if !fact.methods.is_empty() || fact.block {
+            self.callbacks.push(fact);
         }
     }
 
@@ -491,6 +605,7 @@ impl<'pr> Visit<'pr> for Reader {
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         self.attr(node);
         self.mixin(node);
+        self.callback(node);
         if !makes_a_class(node) {
             ruby_prism::visit_call_node(self, node);
         } else if let Some(args) = node.arguments() {
@@ -885,5 +1000,33 @@ mod tests {
         let e = read("class A\n  def ok; end\n  def broken(\nend\n").unwrap_err();
         assert!(e.line >= 3, "{e:?}");
         assert!(!e.message.is_empty());
+    }
+
+    // Rails callbacks in class bodies and a concern's `included` block: their methods or block and options. One in a
+    // method, on a receiver or given a lambda is no fact.
+    #[test]
+    fn callbacks_in_class_bodies_and_included_blocks_are_facts() {
+        let src = "module Auth\n  included do\n    before_action :login\n  end\nend\nclass PostsController < Base\n  prepend_before_action :find, only: [:show, :edit]\n  skip_after_action :cache, except: :index\n  before_action do\n    @page = 1\n  end\n  before_action -> { x }\n  def show\n    before_action :nope\n  end\nend\nclass Story < Base\n  after_commit :sync, :notify, on: [:create, :update]\n  self.after_save :not_this\nend\n";
+        let f = read(src).unwrap();
+        let got: Vec<String> = f
+            .callbacks
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}:{} {} skip={} prepend={} block={} {:?} only={:?} except={:?} on={:?} {}",
+                    c.owner, c.line, c.hook, c.skip, c.prepend, c.block, c.methods, c.only, c.except, c.on, c.call
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "Auth:3 before_action skip=false prepend=false block=false [\"login\"] only=[] except=[] on=[] before_action",
+                "PostsController:7 before_action skip=false prepend=true block=false [\"find\"] only=[\"show\", \"edit\"] except=[] on=[] prepend_before_action",
+                "PostsController:8 after_action skip=true prepend=false block=false [\"cache\"] only=[] except=[\"index\"] on=[] skip_after_action",
+                "PostsController:9 before_action skip=false prepend=false block=true [] only=[] except=[] on=[] before_action",
+                "Story:18 after_commit skip=false prepend=false block=false [\"sync\", \"notify\"] only=[] except=[] on=[\"create\", \"update\"] after_commit",
+            ]
+        );
     }
 }

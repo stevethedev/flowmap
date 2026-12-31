@@ -899,20 +899,22 @@ Corpus: lobsters/lobsters at commit `063b69dc`, the repository root.
 ### Hand trace
 
 1. The Client posts the story (`params`); with `preview` set the action renders the preview instead.
-2. `create` makes a `Story` for the logged-in user and sets its attributes from `story_params`, which looks the posted tags up in the Database (`Tag.where`).
-3. It asks whether a story with the same URL was posted recently (`already_posted_recently?`, `similar_stories`, `Story.find_similar_by_url`: the Database).
-4. In a transaction it saves the story (the Database), redirects the Client to the story’s page (`Routes.title_path`), and enqueues two jobs with the story: `CreateStoryCardJob` and, after five minutes, `SendWebmentionJob` (`set(wait:).perform_later`).
-5. A new user who may not post yet is redirected to mod mail; an invalid story renders the form again.
+2. Before the action, the `Authenticatable` concern’s filters find the user by the session’s token (`authenticate_user`, the Database) and keep it in `@user`; `require_logged_in_user` and `verify_user_can_submit_stories` redirect a visitor who may not post.
+3. `create` makes a `Story` for the logged-in user and sets its attributes from `story_params`, which looks the posted tags up in the Database (`Tag.where`).
+4. It asks whether a story with the same URL was posted recently (`already_posted_recently?`, `similar_stories`, `Story.find_similar_by_url`: the Database).
+5. In a transaction it saves the story (the Database), which runs the model’s callbacks: its `after_commit` enqueues `SyncStoryTextJob` with the story. It redirects the Client to the story’s page (`Routes.title_path`), and enqueues two jobs with the story: `CreateStoryCardJob` and, after five minutes, `SendWebmentionJob` (`set(wait:).perform_later`).
+6. A new user who may not post yet is redirected to mod mail; an invalid story renders the form again.
 
 ### Checks
 
-`fixtures/acceptance/lobsters-submit-story/checks.txt` holds the actors, the Client’s exchange (only what the action renders or redirects to), the story made from the user, the tag lookup, the similar-story query, the save and the jobs. It forbids other actions (`#show`), views and specs, and allows only `dynamic-dispatch` gaps: calls on what a model’s columns and associations hand back, of names the code defines (`similar_stories.first`, `title.parameterize…`), whose classes Tier 1 does not know. A second test, `lobsters_every_suggestion`, analyzes every use case `suggest` finds (187: routes and jobs) and checks that the system view joins both of the story’s jobs to the use cases that run them.
+`fixtures/acceptance/lobsters-submit-story/checks.txt` holds the actors, the Client’s exchange (only what the action and its filters render or redirect to), the user found by the concern’s filter, the story made from the user, the tag lookup, the similar-story query, the save, the jobs and the callback’s job. It forbids other actions (`#show`), views and specs, and allows only `dynamic-dispatch` gaps: calls on what a model’s columns, associations, cookies and session hand back, of names the code defines (`similar_stories.first`, `title.parameterize…`), whose classes Tier 1 does not know. A second test, `lobsters_every_suggestion`, analyzes every use case `suggest` finds (187: routes and jobs) and checks that the system view joins the story’s three jobs to the use cases that run them.
 
 ### What the run found
 
 - The Client got back what the action returned (`Story.transaction`’s result, `@title = "…"`). Rails sends what an action renders or redirects to and ignores its return, so an entry on an instance method of a class that comes from `ActionController::Base` or `ActionController::API` gets back only what it delivers and what it changed of what it was given.
 - `SendWebmentionJob.set(wait: 5.minutes).perform_later(@story)` reached no queue: `set` handed back nothing the walk knew was the job’s class. A fluent catalog entry on a class’s own method (ActiveJob’s `Base.set`, Sidekiq’s `Job.set`) now hands back the class itself, so the call on it is the class’s own.
-- Not yet: an action that does not call `render` renders its template with its instance variables, and views are not read, so such an action delivers nothing. Callbacks do not run: `@user` is read but never written (a `before_action` in the `Authenticatable` concern sets it), and the job a model enqueues from a callback (`after_commit :enqueue_sync_story_text`, `SyncStoryTextJob`) is not reached.
+- Callbacks did not run: `@user` was read but never written (a `before_action` in the `Authenticatable` concern sets it), and the job a model enqueues from a callback (`after_commit :enqueue_sync_story_text`, `SyncStoryTextJob`) was not reached. An action now runs its class’s filters around it, in its own frame (`before_action`, `around_action` as a before, `after_action`, from the class and its ancestors, with `only:`, `except:`, `skip_` and `prepend_`), and saving, creating, updating, destroying or validating a model’s object runs its callbacks in Rails’ order, `on:` deciding which. Each callback is an exchange at its name in the declaration and gets back nothing it returns. The filters added the redirects to the login and front pages to what the Client gets back. Not yet: `if:` and `unless:` (the callback always runs), a filter that halts the action, block and class callbacks on models.
+- Not yet: an action that does not call `render` renders its template with its instance variables, and views are not read, so such an action delivers nothing.
 
 ## Trial: a private monorepo, a queue stage
 
