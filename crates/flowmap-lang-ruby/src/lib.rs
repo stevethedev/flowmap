@@ -1046,6 +1046,59 @@ part item of items
     }
 
     #[test]
+    fn a_method_the_code_adds_to_a_core_class_runs_on_a_literal_of_it() {
+        let src = [
+            ("ext.rb", "class Array\n  def keep_in(store)\n    @kept = store\n  end\n\n  def <<(x)\n    @last = x\n  end\nend\n"),
+            (
+                "app.rb",
+                "class App\n  def self.run(item, store)\n    list = [item]\n    list.keep_in(store)\n    list << item\n    \
+                 copy = list.dup\n    copy << store\n    nil\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> ext.rb#Array#keep_in : {list, store} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> ext.rb#Array#<< : {item, list} -> "), "{t}");
+        assert!(t.contains("exchange app.rb#App.run -> ext.rb#Array#<< : {copy, store} -> "), "{t}");
+        assert!(!t.contains("creates {list} from"), "{t}");
+    }
+
+    #[test]
+    fn a_method_the_code_adds_to_one_of_a_locals_core_classes_is_a_gap() {
+        let src = [
+            ("ext.rb", "class String\n  def <<(x)\n    @last = x\n  end\nend\n"),
+            (
+                "app.rb",
+                "class App\n  def self.run(item, flag)\n    bag = flag ? [] : \"\"\n    bag << item\n    @all = bag\n    nil\n  end\nend\n",
+            ),
+        ];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("gap app.rb#App.run : dynamic-dispatch bag.<<"), "{t}");
+    }
+
+    #[test]
+    fn a_change_in_initialize_through_a_local_holding_another_objects_field_is_no_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  attr_reader :tags\n\n  def initialize(item)\n    @tags = []\n    other = Cart.new(nil)\n    \
+             tags = other.tags\n    tags << item\n  end\n\n  def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(t.contains("exchange cart.rb#Cart#initialize -> store:cart.rb#Cart#@tags : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_change_in_initialize_through_a_local_holding_selfs_attr_is_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  attr_reader :tags\n\n  def initialize(item)\n    @tags = []\n    me = self\n    \
+             tags = me.tags\n    tags << item\n  end\n\n  def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(!t.contains("-> store:cart.rb#Cart#@tags : {item}"), "{t}");
+    }
+
+    #[test]
     fn a_change_through_a_local_holding_its_own_field_in_initialize_is_initialization() {
         let src = [(
             "cart.rb",
