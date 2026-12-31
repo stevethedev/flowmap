@@ -491,6 +491,16 @@ part items of order
     }
 
     #[test]
+    fn what_the_block_makes_from_its_own_value_is_not_the_methods_use_of_it() {
+        let src = [(
+            "app.rb",
+            "class Pick\n  def self.twice(x)\n    @seen = x\n    yield x\n    yield x\n    nil\n  end\nend\n\nclass App\n  def self.run(item, input)\n    Pick.twice(item) { |v| @n = input.strip; input }\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "app.rb#App.run");
+        assert!(t.contains("exchange app.rb#App.run -> app.rb#Pick.twice : {item} -> ∅"), "{t}");
+    }
+
+    #[test]
     fn a_block_parameter_called_or_handed_on_runs_the_block() {
         for body in ["blk.call(x)", "blk.(x)", "blk[x]", "yield(x)", "@list.each(&blk)", "Pick.two(x, &blk)", "Pick.two(x, &)"] {
             let params = if body.ends_with("&)") { "x, &" } else { "x, &blk" };

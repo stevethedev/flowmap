@@ -497,11 +497,11 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// What a call used of what its caller's block handed back: what it returned, gave the exchanges it asked below
-    /// it (from exchange `asked` on; the block's own run in `owner`'s frame does not count), made data from (from
-    /// datum `born` on), or changed data from.
+    /// it (from exchange `asked` on), made data from (from datum `born` on), or changed data from. What the block's
+    /// own run in `owner`'s frame asks or makes does not count.
     fn used_below(&self, owner: &Frame<'a>, ran: &(Value, Updated), asked: usize, born: usize) -> BTreeSet<D> {
         let passed = self.parts.exchanges.get(asked..).unwrap_or_default().iter().filter(|e| e.asker != owner.id);
-        let made = self.parts.data.iter().skip(born);
+        let made = self.parts.data.iter().skip(born).filter(|x| x.created_in.as_deref() != Some(owner.id.as_str()));
         ran.0
             .data
             .iter()
