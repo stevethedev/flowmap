@@ -30,6 +30,14 @@ pub(crate) enum Found<'c> {
     None,
 }
 
+/// The classes `new` makes a field's objects of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Made<'c> {
+    One(&'c str),
+    /// Two or more: which one a read gets depends on what ran last.
+    Several,
+}
+
 /// Every method and class of the code, for lookups.
 #[derive(Debug, Default)]
 pub(crate) struct Index<'c> {
@@ -39,6 +47,9 @@ pub(crate) struct Index<'c> {
     /// Every class and module some file opens, with the first such file (in path order): its home, where its
     /// fields' stores are.
     owners: BTreeMap<&'c str, &'c str>,
+    /// The classes `new` makes each field's objects of, across all its writes (Rule 1.16): by owner, whether the
+    /// field is the owner's own, and name.
+    fields: BTreeMap<(&'c str, bool, &'c str), Made<'c>>,
     /// The names of instance methods, for telling a call on a value of no known class that it may reach the code.
     instance_names: BTreeSet<&'c str>,
 }
@@ -58,7 +69,25 @@ impl<'c> Index<'c> {
                 }
             }
         }
+        // Classes are looked up once every file's owners are known.
+        for w in facts.values().flat_map(|f| &f.fields) {
+            let Some(class) = index.constant(Some(&w.owner), &w.class) else { continue };
+            index
+                .fields
+                .entry((w.owner.as_str(), w.own, w.name.as_str()))
+                .and_modify(|held| {
+                    if *held != Made::One(class) {
+                        *held = Made::Several;
+                    }
+                })
+                .or_insert(Made::One(class));
+        }
         index
+    }
+
+    /// The classes of the objects `new` writes to a field, if any write makes one.
+    pub(crate) fn field_class(&self, owner: &str, own: bool, name: &str) -> Option<Made<'c>> {
+        self.fields.get(&(owner, own, name)).copied()
     }
 
     /// The method `name` of `owner`: its own when `singleton`, its instances' otherwise.

@@ -524,6 +524,37 @@ part items of order
     }
 
     #[test]
+    fn a_field_s_class_is_known_without_running_initialize() {
+        let src = [
+            (
+                "service.rb",
+                "class Service\n  def initialize\n    @client = Client.new\n  end\n\n  def call(x)\n    cache.put(@client.post(x))\n  end\n\n  def cache\n    @cache ||= Cache.new\n  end\nend\n",
+            ),
+            ("client.rb", "class Client\n  def post(x)\n    puts(x)\n  end\nend\n"),
+            ("cache.rb", "class Cache\n  def put(x)\n    puts(x)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "service.rb#Service#call");
+        assert!(t.contains("exchange service.rb#Service#call -> client.rb#Client#post : {client, x} -> "), "{t}");
+        assert!(t.contains("exchange service.rb#Service#call -> cache.rb#Cache#put : "), "{t}");
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+    }
+
+    #[test]
+    fn a_field_made_of_two_classes_is_neither_whatever_ran_first() {
+        let src = [
+            (
+                "app.rb",
+                "class App\n  def run(x)\n    @sink = Disk.new\n    @sink.put(x)\n  end\n\n  def reset\n    @sink = Net.new\n  end\nend\n",
+            ),
+            ("disk.rb", "class Disk\n  def put(x)\n    puts(x)\n  end\nend\n"),
+            ("net.rb", "class Net\n  def put(x)\n    puts(x)\n  end\nend\n"),
+        ];
+        let t = trace(&src, "app.rb#App#run");
+        assert!(t.contains("gap app.rb#App#run : dynamic-dispatch @sink.put"), "{t}");
+        assert!(!t.contains("disk.rb#Disk#put"), "{t}");
+    }
+
+    #[test]
     fn check_reports_a_method_that_is_gone() {
         let dir = std::env::temp_dir().join(format!("flowmap-ruby-check-{}", std::process::id()));
         for (rel, text) in APP {
