@@ -1000,6 +1000,64 @@ part item of items
     }
 
     #[test]
+    fn a_field_written_from_a_literal_the_callee_filled_in_itself_writes_it() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def fill(item)\n    keep([], item)\n    nil\n  end\n\n  \
+             def keep(list, item)\n    list << item\n    @items = list\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart#fill");
+        assert!(t.contains("exchange cart.rb#Cart#keep -> store:cart.rb#Cart#@items : {list} -> ∅"), "{t}");
+        assert!(t.contains("annotate cart.rb#Cart#keep : updates {list} from {item}"), "{t}");
+    }
+
+    #[test]
+    fn a_string_literal_changed_in_place_is_no_longer_a_constant() {
+        let src =
+            [("memo.rb", "class Memo\n  def put(name, made)\n    key = \"id:\"\n    key << name\n    @cache[key] = made\n  end\nend\n")];
+        let t = trace(&src, "memo.rb#Memo#put");
+        assert!(t.contains("exchange memo.rb#Memo#put -> store:memo.rb#Memo#@cache : {key, made} -> ∅"), "{t}");
+    }
+
+    #[test]
+    fn a_method_that_returns_an_empty_literal_makes_it() {
+        let src = [("cart.rb", "class Cart\n  def self.blank\n    return []\n  end\nend\n")];
+        let t = trace(&src, "cart.rb#Cart.blank");
+        assert!(t.contains("annotate cart.rb#Cart.blank : creates {"), "{t}");
+    }
+
+    #[test]
+    fn a_mutator_on_a_local_holding_a_ruby_collection_is_rubys_own_though_the_code_defines_it() {
+        let stack = ("stack.rb", "class Stack\n  def <<(x)\n    x\n  end\n\n  def []=(k, v)\n    v\n  end\nend\n");
+        for (made, change, from) in [
+            ("Set.new", "bag << item", "{item}"),
+            ("[]", "bag << item", "{item}"),
+            ("\"\"", "bag << item", "{item}"),
+            ("{}", "bag[key] = item", "{item, key}"),
+            ("{}", "bag[key] ||= item", "{item, key}"),
+            ("[].dup", "bag << item", "{item}"),
+        ] {
+            let app =
+                format!("class App\n  def self.run(item, key)\n    bag = {made}\n    {change}\n    @all = bag\n    nil\n  end\nend\n");
+            let t = trace(&[stack, ("app.rb", &app)], "app.rb#App.run");
+            assert!(!t.contains("dynamic-dispatch"), "{made}: {t}");
+            assert!(t.contains(&format!("annotate app.rb#App.run : creates {{bag}} from {from}")), "{made}: {t}");
+        }
+    }
+
+    #[test]
+    fn a_change_through_a_local_holding_its_own_field_in_initialize_is_initialization() {
+        let src = [(
+            "cart.rb",
+            "class Cart\n  def initialize(item)\n    @tags = []\n    tags = @tags\n    tags << item\n  end\n\n  \
+             def self.make(item)\n    Cart.new(item)\n    nil\n  end\nend\n",
+        )];
+        let t = trace(&src, "cart.rb#Cart.make");
+        assert!(!t.contains("-> store:cart.rb#Cart#@tags : {item}"), "{t}");
+        assert!(!t.contains("@tags"), "{t}");
+    }
+
+    #[test]
     fn a_mutator_the_code_also_defines_on_a_parameter_of_no_known_class_is_a_gap() {
         let src = [
             ("stack.rb", "class Stack\n  def push(x)\n    x\n  end\nend\n"),

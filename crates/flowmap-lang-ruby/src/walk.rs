@@ -249,6 +249,8 @@ pub(crate) struct Walk<'a, 't> {
     inits: BTreeSet<(String, D)>,
     /// Collection literals made with nothing in them (`[]`, `{}`) and not changed since.
     empties: BTreeSet<D>,
+    /// Values of Ruby's own classes: literals, copies of them, and `X.new` for a class the code does not define.
+    ruby_own: BTreeSet<D>,
     later: BTreeSet<(String, D)>,
     pub(crate) parts: Parts,
 }
@@ -266,6 +268,7 @@ impl<'a, 't> Walk<'a, 't> {
             store_classes: BTreeMap::new(),
             inits: BTreeSet::new(),
             empties: BTreeSet::new(),
+            ruby_own: BTreeSet::new(),
             later: BTreeSet::new(),
             parts: Parts::default(),
         }
@@ -704,20 +707,38 @@ impl<'a, 't> Walk<'a, 't> {
             {
                 d = whole;
             }
-            let Some(datum) = self.parts.data.get(d) else { continue };
+            // Whoever changes it, a literal changed in place holds something and is no longer its source text.
+            self.empties.remove(&d);
+            let Some(datum) = self.parts.data.get_mut(d) else { continue };
             if let Some(store) = datum.store.clone() {
                 let written = from.iter().copied().filter(|&x| x != d).collect();
-                self.store_change(frame, &store, d, written, at, false);
-            } else if datum.created_in.as_deref() == Some(frame.id.as_str()) {
-                self.empties.remove(&d);
-                if let Some(datum) = self.parts.data.get_mut(d) {
-                    datum.deps.extend(from.iter().copied().filter(|&x| x != d));
-                }
+                let init = frame.init && self.own_instance_store(frame, &store);
+                self.store_change(frame, &store, d, written, at, init);
+                continue;
+            }
+            datum.constant = None;
+            if datum.created_in.as_deref() == Some(frame.id.as_str()) {
+                datum.deps.extend(from.iter().copied().filter(|&x| x != d));
             } else {
                 let from = self.resolve_in(frame, from);
                 frame.updated.entry(d).or_default().extend(from);
             }
         }
+    }
+
+    /// `store` is one of the fields of an instance of the frame's own class: a local holding it in `initialize`
+    /// sets the new object up (Rule 3.8). The store is per class, so another object of the class held this way
+    /// counts as this one.
+    fn own_instance_store(&self, frame: &Frame<'a>, store: &str) -> bool {
+        let Some(owner) = frame.owner.as_deref() else { return false };
+        let Some(home) = self.index.home(owner) else { return false };
+        store.strip_prefix(&format!("store:{home}#{owner}#")).is_some_and(|f| f.starts_with('@') && !f.starts_with("@@"))
+    }
+
+    /// Every datum of `v` is a value of Ruby's own classes, so a mutator on it is Ruby's own, whatever methods the
+    /// code defines.
+    fn rubys_own(&self, v: &Value) -> bool {
+        !v.data.is_empty() && v.data.iter().all(|d| self.ruby_own.contains(d))
     }
 
     /// `ys` traced back to what the frame's box has as itself: what it was given or got back (Rule 4.1). A part is
@@ -804,6 +825,7 @@ impl<'a, 't> Walk<'a, 't> {
             datum.literal = Some(source.clone());
             datum.constant = Some(source);
         }
+        self.ruby_own.insert(d);
         Value::of(d)
     }
 
@@ -918,6 +940,7 @@ impl<'a, 't> Walk<'a, 't> {
             if v.data.is_empty() {
                 self.empties.insert(d);
             }
+            self.ruby_own.insert(d);
             return Some(Value { data: BTreeSet::from([d]), fields: v.fields, class: None });
         }
         // An array the box makes is one datum, empty or not, so what changes it in place has something to change.
@@ -928,11 +951,17 @@ impl<'a, 't> Walk<'a, 't> {
             if empty {
                 self.empties.insert(d);
             }
+            self.ruby_own.insert(d);
             return Some(Value::of(d));
         }
         if let Some(parts) = interpolated(node) {
             let data: BTreeSet<D> = parts.iter().flat_map(|p| self.expr(frame, p).data).collect();
-            return Some(if data.is_empty() { self.literal(frame, node) } else { self.made_from(frame, data, &node.location()) });
+            if data.is_empty() {
+                return Some(self.literal(frame, node));
+            }
+            let d = self.made(frame, data, &node.location(), None);
+            self.ruby_own.insert(d);
+            return Some(Value::of(d));
         }
         if let Some(e) = node.as_embedded_statements_node() {
             return Some(e.statements().map(|s| self.expr(frame, &s.as_node())).unwrap_or_default());
@@ -1012,7 +1041,7 @@ impl<'a, 't> Walk<'a, 't> {
             let keys = self.arguments(frame, args);
             let value = self.expr(frame, &value);
             if whole.class.is_none() && !whole.data.is_empty() {
-                if self.index.has_instance_method("[]=") {
+                if self.index.has_instance_method("[]=") && !self.rubys_own(&whole) {
                     // An object of no known class may be one of the code's whose writer runs here.
                     let what = what.unwrap_or_default();
                     self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.[]=")));
@@ -1264,6 +1293,7 @@ impl<'a, 't> Walk<'a, 't> {
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
         let this = self.expr(frame, &receiver);
         let args = self.arguments(frame, c.arguments());
+        let own = self.rubys_own(&this);
         if let Some(class) = this.class.clone() {
             let found = self.index.method(Some(&class), false, &name);
             if !matches!(found, Found::None) {
@@ -1272,17 +1302,32 @@ impl<'a, 't> Walk<'a, 't> {
             if let Some(attr) = self.index.attr(&class, false, &name) {
                 return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, false);
             }
-        } else if self.index.has_instance_method(&name) && !is_constant {
+        } else if self.index.has_instance_method(&name) && !is_constant && !own {
             // An object of no known class may be one of the code's whose method has this name.
             let what: String = String::from_utf8_lossy(receiver.location().as_slice()).split_whitespace().collect();
             self.parts.gaps.insert((frame.id.clone(), format!("dynamic-dispatch {what}.{name}")));
         }
-        if this.class.is_none() && !is_constant && !this.data.is_empty() && mutates(&name) && !self.index.has_instance_method(&name) {
+        if this.class.is_none()
+            && !is_constant
+            && !this.data.is_empty()
+            && mutates(&name)
+            && (own || !self.index.has_instance_method(&name))
+        {
             return self.changes(frame, c, &this, &args);
         }
+        // A shallow copy: what it holds are the original's, so its parts are the original's parts.
         if COPIES.contains(&name.as_str()) && !is_constant {
             let copy = self.made(frame, this.data.clone(), &at, Some(format!("{name}()")));
+            if own {
+                self.ruby_own.insert(copy);
+            }
             return Value { data: BTreeSet::from([copy]), ..this };
+        }
+        // `X.new` for a class the code does not define (`Set.new`) is one of Ruby's own, or a library's.
+        if is_constant && name == "new" {
+            let made = self.outside(frame, c, Some(&this), &args);
+            self.ruby_own.extend(made.data.iter().copied());
+            return made;
         }
         if SAME.contains(&name.as_str()) {
             let each = self.element(&this);
