@@ -80,7 +80,8 @@ pub(crate) struct Index<'c> {
     /// Each of the code's global variables, with its home: the first file (in path order) that writes it, else the
     /// first that reads it. Its store is there. An alias's reads and writes are its global's.
     globals: BTreeMap<&'c str, &'c str>,
-    /// `alias $new $old`: the global each new name is, by its new name. The first alias of a name wins.
+    /// `alias $new $old`: the global each new name is, by its new name. A name aliased again is the last alias's (in
+    /// path order, then the order written), as Ruby points it there from then on.
     global_aliases: BTreeMap<&'c str, &'c str>,
 }
 
@@ -132,7 +133,7 @@ impl<'c> Index<'c> {
             }
         }
         for (new, old) in facts.values().flat_map(|f| &f.global_aliases) {
-            index.global_aliases.entry(new.as_str()).or_insert(old.as_str());
+            index.global_aliases.insert(new.as_str(), old.as_str());
         }
         for writes in [true, false] {
             for (file, f) in facts {

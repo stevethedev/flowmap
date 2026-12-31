@@ -1212,6 +1212,9 @@ part items of order
         assert!(t.contains("exchange b.rb#reset -> store:b.rb#$old : {y} -> ∅"), "{t}");
         assert!(t.contains("exchange a.rb#show -> store:b.rb#$old : ∅ -> {old}"), "{t}");
         assert!(!t.contains("$new"), "{t}");
+        // A name aliased again is the global the last alias names, as Ruby points it there from then on.
+        let t = trace(&[("app.rb", "alias $a $x\nalias $a $y\n\ndef go(v)\n  $a = v\nend\n")], "app.rb#go");
+        assert!(t.contains("exchange app.rb#go -> store:app.rb#$y : {v} -> ∅"), "{t}");
         // An alias of one of Ruby's own is Ruby's own.
         let t = trace(&[("app.rb", "alias $out $stdout\n\ndef go(x)\n  $out = x\n  $out\nend\n")], "app.rb#go");
         assert!(!t.contains("store:"), "{t}");
