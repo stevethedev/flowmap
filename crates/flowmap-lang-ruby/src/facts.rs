@@ -31,6 +31,9 @@ pub(crate) struct FileFacts {
     pub(crate) globals: BTreeMap<String, bool>,
     /// `alias $new $old`, as `($new, $old)`, in the order they are written: the new name is the old global.
     pub(crate) global_aliases: Vec<(String, String)>,
+    /// The last names of the constants it gives a value (`LIMIT = 5`, `Config::LIMIT ||= 5`): no class the
+    /// catalog keys calls by.
+    pub(crate) values: BTreeSet<String>,
 }
 
 /// A class's superclass (`class Cart < Base`), or a module a class or module body mixes in: `include M` and
@@ -168,6 +171,7 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
         links: reader.links,
         globals: reader.globals,
         global_aliases: reader.global_aliases,
+        values: reader.values,
     })
 }
 
@@ -230,6 +234,7 @@ struct Reader {
     links: Vec<LinkFact>,
     globals: BTreeMap<String, bool>,
     global_aliases: Vec<(String, String)>,
+    values: BTreeSet<String>,
     /// The method being read: its owner, and whether it is the owner's own.
     def: Option<(Option<String>, bool)>,
 }
@@ -552,6 +557,26 @@ impl<'pr> Visit<'pr> for Reader {
             self.target(t, class(values.is_some().then_some(from + j)));
         }
         ruby_prism::visit_multi_write_node(self, node);
+    }
+
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        self.values.insert(text(&node.name()));
+        ruby_prism::visit_constant_write_node(self, node);
+    }
+
+    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+        self.values.insert(text(&node.name()));
+        ruby_prism::visit_constant_or_write_node(self, node);
+    }
+
+    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+        self.values.extend(node.target().name().map(|n| text(&n)));
+        ruby_prism::visit_constant_path_write_node(self, node);
+    }
+
+    fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+        self.values.extend(node.target().name().map(|n| text(&n)));
+        ruby_prism::visit_constant_path_or_write_node(self, node);
     }
 
     fn visit_global_variable_read_node(&mut self, node: &ruby_prism::GlobalVariableReadNode<'pr>) {

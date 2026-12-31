@@ -77,6 +77,10 @@ pub(crate) struct Index<'c> {
     instance_names: BTreeSet<String>,
     /// Each class's superclass and the modules each class or module mixes in, where the code defines them.
     links: BTreeMap<&'c str, Links<'c>>,
+    /// The same, where the code does not define them (`ActiveRecord::Base`, `Sidekiq::Job`), as written.
+    outside: BTreeMap<&'c str, Links<'c>>,
+    /// The last names of the constants the code gives a value (`LIMIT = 5`).
+    values: BTreeSet<&'c str>,
     /// Each of the code's global variables, with its home: the first file (in path order) that writes it, else the
     /// first that reads it. Its store is there. An alias's reads and writes are its global's.
     globals: BTreeMap<&'c str, &'c str>,
@@ -115,6 +119,7 @@ impl<'c> Index<'c> {
             for owner in &f.owners {
                 index.owners.entry(owner.as_str()).or_insert(file.as_str());
             }
+            index.values.extend(f.values.iter().map(String::as_str));
             for m in &f.methods {
                 let key = (m.owner.as_deref(), m.singleton, m.name.as_str());
                 index.methods.entry(key).or_default().insert(file.as_str(), m);
@@ -147,9 +152,11 @@ impl<'c> Index<'c> {
         }
         // Classes are looked up once every file's owners are known.
         for l in facts.values().flat_map(|f| &f.links) {
-            let Some(target) = index.constant(l.nesting.as_deref(), &l.written) else { continue };
-            let Some((owner, _)) = index.owners.get_key_value(l.owner.as_str()) else { continue };
-            let links = index.links.entry(owner).or_default();
+            let Some((&owner, _)) = index.owners.get_key_value(l.owner.as_str()) else { continue };
+            let (target, links) = match index.constant(l.nesting.as_deref(), &l.written) {
+                Some(target) => (target, index.links.entry(owner).or_default()),
+                None => (l.written.strip_prefix("::").unwrap_or(&l.written), index.outside.entry(owner).or_default()),
+            };
             match l.kind {
                 // A class has one superclass; Ruby refuses a second, so the first written is it.
                 Link::Superclass => {
@@ -214,6 +221,35 @@ impl<'c> Index<'c> {
         }
         chain.extend(above);
         chain
+    }
+
+    /// The outside classes and modules `owner`'s methods (its own when `own`) may come from, nearest first, as
+    /// written: for each of its ancestors, what it extends (for its own) or prepends and includes, the last first,
+    /// then its outside superclass. `class Order < ApplicationRecord` with `ApplicationRecord < ActiveRecord::Base`
+    /// is `ActiveRecord::Base`'s.
+    pub(crate) fn outside_ancestors(&self, owner: &str, own: bool) -> Vec<&'c str> {
+        let mut out: Vec<&'c str> = Vec::new();
+        for (o, s) in self.ancestors(owner, own) {
+            let Some(links) = self.outside.get(o) else { continue };
+            // A module an outside one includes may give the class its own methods too, by a hook Ruby runs then
+            // (`include Sidekiq::Job` gives `perform_async`).
+            let mixed: Vec<&'c str> = if s {
+                links.extends.iter().rev().chain(links.includes.iter().rev()).copied().collect()
+            } else {
+                links.prepends.iter().rev().chain(links.includes.iter().rev()).copied().collect()
+            };
+            for x in mixed.into_iter().chain(links.superclass) {
+                if !out.contains(&x) {
+                    out.push(x);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the code gives a constant of this last name a value: it is then no class (`LIMIT = 5`).
+    pub(crate) fn is_value(&self, name: &str) -> bool {
+        self.values.contains(name)
     }
 
     /// A module mixed in: the modules it prepends, itself, the modules it includes. One already `seen` is not met

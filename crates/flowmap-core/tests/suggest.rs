@@ -833,14 +833,17 @@ fn rails_routes_and_jobs_are_found_and_each_analyzes() {
     );
     let opts = Options::new(Tier::One, Level::Function);
     let create = analyze_model(&src, &found[0].entry, &opts).unwrap().trace_at(Level::Function).to_string();
-    // An action is called with nothing: what it reads of `params` and hands `render` is no catalog's yet, so the
-    // Client gives nothing and gets back what `render` makes. The code's own objects and stores are followed.
-    assert!(
-        create.contains("exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#create : ∅ -> {render()}"),
-        "{create}"
-    );
-    assert!(create.contains("annotate app/controllers/orders_controller.rb#OrdersController#create : creates {item}\n"), "{create}");
-    assert!(create.contains("exchange app/models/order.rb#Order#save -> store:app/models/order.rb#Order#@saved"), "{create}");
+    // The built-in catalog: `params` is what the Client gives, what `render` is handed goes back to it, and the
+    // model asks the Database and hands the Queue its job, keyed by the outside classes the code's own come from.
+    for line in [
+        "exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#create : ∅ -> {order, status}",
+        "exchange app/controllers/orders_controller.rb#OrdersController#create -> actor:Client : ∅ -> {item}",
+        "exchange app/models/order.rb#Order.place -> actor:Database : {item} -> {order}",
+        "exchange app/models/order.rb#Order.place -> actor:Queue : {id()} -> ∅",
+        "annotate app/controllers/orders_controller.rb#OrdersController#create : delivers {order, status}",
+    ] {
+        assert!(create.lines().any(|l| l == line), "missing `{line}` in\n{create}");
+    }
     for s in &found[1..] {
         analyze_model(&src, &s.entry, &opts).unwrap_or_else(|e| panic!("{}: {e}", s.id));
     }
