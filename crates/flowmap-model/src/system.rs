@@ -4,7 +4,7 @@
 //! cases meet.
 //!
 //! Each use case is analyzed on its own; the view joins what each exchanged with actors.
-//! A Prisma model is its own actor, `Database: orderReview`, so the tables show which
+//! A Prisma model is its own actor, `Database: orderReview`, as is a Rails model, `Database.Order`, so the tables show which
 //! use cases they connect. Labels are each use case's own.
 
 use crate::model::Touch;
@@ -54,14 +54,15 @@ pub fn kebab_name(s: &str) -> String {
     out.to_owned()
 }
 
-/// The actor a touch reaches: a Prisma model is its own, `Database.orderReview`, and a
-/// named queue its own, `Queue.order-crm-sync`, joined to the stage that runs
-/// from it (`queues` maps a producer's name to the stage's).
+/// The actor a touch reaches: a Prisma model is its own, `Database.orderReview`, and so is what the code names the
+/// actor's side (a Rails model, `Database.Order`), a named queue its own, `Queue.order-crm-sync`, joined to the stage
+/// that runs from it (`queues` maps a producer's name to the stage's).
 fn resource(t: &Touch, queues: &BTreeMap<String, String>) -> String {
-    if t.actor == "Queue"
-        && let Some(q) = &t.target
-    {
-        return format!("Queue.{}", queues.get(q).unwrap_or(q));
+    if let Some(target) = &t.target {
+        return match t.actor.as_str() {
+            "Queue" => format!("Queue.{}", queues.get(target).unwrap_or(target)),
+            actor => format!("{actor}.{target}"),
+        };
     }
     if let Some(f) = &t.function
         && let Some(rest) = f.strip_prefix("PrismaClient.")

@@ -327,12 +327,14 @@ pub(crate) struct Changes {
 /// covers is listed for a person to teach. A call on an outside constant, or on what such a call handed back, is; a
 /// method the code's class does not define is not, as most are a model's column readers and writers. A call of the
 /// class's own (`Order.find`) names the class: what an actor answers it with is one of its objects, as a model's
-/// queries hand back.
+/// queries hand back. `on` is the code's class the call is made on, its own or one of its objects', which a model's
+/// call to the Database names (`Database.Order`, design: System view).
 #[derive(Default)]
 struct Keyed {
     under: Vec<Vec<String>>,
     listed: bool,
     class: Option<String>,
+    on: Option<String>,
 }
 
 /// What the catalog made of a call that leaves the code.
@@ -2192,7 +2194,7 @@ impl<'a, 't> Walk<'a, 't> {
     /// The keys of a call `class` does not define, on the class itself when `own`, else on one of its objects: its
     /// outside ancestors'.
     fn class_keyed(&self, class: &str, own: bool) -> Keyed {
-        Keyed { under: self.outside_under(class, own), listed: false, class: own.then(|| class.to_owned()) }
+        Keyed { under: self.outside_under(class, own), listed: false, class: own.then(|| class.to_owned()), on: Some(class.to_owned()) }
     }
 
     /// A call on `this`, an outside constant or what a call on one handed back, keyed by its `path`. `X.new` for a
@@ -2216,7 +2218,7 @@ impl<'a, 't> Walk<'a, 't> {
             return this.clone();
         }
         if !(is_constant && name == "new") {
-            return self.outside(frame, c, Some(this), args, &Keyed { under: vec![path], listed: true, class: None });
+            return self.outside(frame, c, Some(this), args, &Keyed { under: vec![path], listed: true, ..Keyed::default() });
         }
         let mut made = self.outside(frame, c, Some(this), args, &Keyed::default());
         let class = constant(receiver);
@@ -2231,7 +2233,7 @@ impl<'a, 't> Walk<'a, 't> {
     fn self_keyed(&self, owner: Option<&str>, singleton: bool) -> Keyed {
         let mut under = owner.map(|o| self.outside_under(o, singleton)).unwrap_or_default();
         under.push(vec!["Kernel".to_owned()]);
-        Keyed { under, listed: false, class: owner.filter(|_| singleton).map(str::to_owned) }
+        Keyed { under, listed: false, class: owner.filter(|_| singleton).map(str::to_owned), on: owner.map(str::to_owned) }
     }
 
     /// The path the catalog keys calls on the constant `node` by, when the code does not define it: its names
@@ -2457,7 +2459,7 @@ impl<'a, 't> Walk<'a, 't> {
             .collect();
         let mut ignored = false;
         for (module, function) in &keys {
-            match self.catalog_call(frame, c, (module, function), receiver, args, keyed.class.as_deref()) {
+            match self.catalog_call(frame, c, (module, function), receiver, args, keyed) {
                 Applied::Value(v) => return v,
                 Applied::Ignored => {
                     ignored = true;
@@ -2494,8 +2496,9 @@ impl<'a, 't> Walk<'a, 't> {
         (module, function): (&str, &str),
         receiver: Option<&Value>,
         args: &Args,
-        class: Option<&str>,
+        keyed: &Keyed,
     ) -> Applied {
+        let class = keyed.class.as_deref();
         let at = c.location();
         let catalog = self.catalog;
         let mut given: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
@@ -2513,6 +2516,12 @@ impl<'a, 't> Walk<'a, 't> {
             self.actor_line(format!("actor {} : answers {function}", x.actor));
             self.exchange(frame, &format!("actor:{}", x.actor), given, BTreeSet::from([d]), &at);
             self.with_function(function);
+            // A model's call names the model it is made on, the table it reads or writes.
+            if module == "ActiveRecord"
+                && let (Some(model), Some(x)) = (&keyed.on, self.parts.exchanges.last_mut())
+            {
+                x.target = Some(model.clone());
+            }
             frame.inset.insert(d);
             let answer = Value { class: class.map(str::to_owned), ..Value::of(d) };
             let each = self.element(&answer);

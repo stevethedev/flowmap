@@ -142,6 +142,7 @@ npm run changeset                                # a changelog note for a change
   `params` is the Client's (an exchange), `render`, `redirect_to`, `head`, `send_data`, `send_file` deliver to the use
   case's actor through every caller (a keyword argument is the last argument), ActiveRecord's queries and writes, by
   name, ask the Database, a class's own one handing back an object of the class (`Order.find(id).pay` runs `Order#pay`),
+  each naming the model it is made on (walk.rs `Keyed::on`, the exchange's `target`: `Database.Order` in the system view),
   `perform_later` and Sidekiq's `perform_async` hand the Queue the job, `Net::HTTP` and Faraday ask the Server, `File`
   the FileSystem, `puts` and `p` the Terminal. Only a call on an outside constant, or on what one handed back, that no
   entry covers, dismisses or goes on from is listed as unknown (a model's column readers are not), and none of Ruby's
@@ -179,8 +180,7 @@ npm run changeset                                # a changelog note for a change
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
   written so far, by it, its filters or their callees, and delivers it (`implicit_render`, `Action`). Views are not
   read, so a field counts whether its template shows it or not. Not yet for callbacks: callback objects, `validate
-  :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class,
-  `Database.<model>` per model, relations as objects
+  :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, relations as objects
   (`Order.where(…).each`), Rails' logger, mailers, a block the code hands an outside method that runs it once
   (`transaction do`: its sends are taken as maybe), `respond_to`'s formats, a controller's private helper as an entry (facts do not record visibility, so it is taken for
   an action and its return is dropped), and what `set` is given reaching the Queue (`wait:`). The

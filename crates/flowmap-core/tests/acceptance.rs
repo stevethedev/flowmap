@@ -358,4 +358,13 @@ fn lobsters_every_suggestion() {
     ] {
         assert!(lines.iter().any(|l| l == want), "missing `{want}` in {lines:#?}");
     }
+    // Each model is its own table: the story, the tags `story_params` looks up, the text the job stores.
+    for want in [
+        "case:post-stories -> actor:Database.Story",
+        "case:post-stories -> actor:Database.Tag",
+        "case:sync-story-text-job -> actor:Database.StoryText",
+    ] {
+        assert!(lines.iter().any(|l| l == want), "missing `{want}` in {lines:#?}");
+    }
+    assert!(!lines.iter().any(|l| l.ends_with("-> actor:Database")), "a Database call names no model: {lines:#?}");
 }
