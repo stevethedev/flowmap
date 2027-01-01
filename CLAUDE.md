@@ -120,8 +120,10 @@ npm run changeset                                # a changelog note for a change
   `file#Admin::User#save` (instance), `file#Admin::User.find` (the owner's own: `def self.x`, `class << self`). Methods
   made at run time (`define_method`, `method_missing`, `Class.new do`) are not facts. Suggest (suggest.rs, Rule 6.13)
   reads `config/routes.rb` and `config/routes/*.rb` without running them: verbs with `to:`, `=>` or `controller:` and
-  `action:`, `root`, `resources` and `resource` (`only:`, `except:`, `controller:`, nested, `member`, `collection`),
-  `namespace` and `scope`; a `concern` draws nothing. Each route is the Client's, entering
+  `action:`, or a path that names them (`post "stories/preview"` is `stories#preview`, as Rails' `using_match_shorthand?`:
+  suggest.rs `shorthand`), `match` for each method its `via:` names (`:all` is `ANY`; none, no route), `root`,
+  `resources` and `resource` (`only:`, `except:`, `controller:`, nested, `member`, `collection`), `namespace` and
+  `scope`; a `concern` draws nothing. Each route is the Client's, entering
   `Admin::PostsController#index` when one file defines it (regular plurals only: `resource :profile` is
   `ProfilesController`). A class whose ancestors name `ActiveJob::Base` or `ApplicationJob` as superclass, or include
   `Sidekiq::Job` or `Sidekiq::Worker`, none of them the code's, offers its `perform` to the Queue. Nothing under `test/`
