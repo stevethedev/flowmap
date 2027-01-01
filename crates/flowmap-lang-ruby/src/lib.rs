@@ -2514,6 +2514,62 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(!t.contains("permit!()"), "`permit!` made a copy:\n{t}");
     }
 
+    // A model's attribute writers change its object in place (Rule 5.2): `attributes =`, `assign_attributes` and a
+    // column's writer the code does not define (`post.title = x`). So what a model saves carries what was written to
+    // it, and a field holding the object is written.
+    #[test]
+    fn a_model_s_attribute_writes_change_its_object() {
+        let posts = "class PostsController < ActionController::Base\n  before_action :find_post, only: :update\n\n  def create\n    draft = Post.new\n    draft.attributes = params.require(:post).permit(:body)\n    draft.assign_attributes(slug: params[:slug])\n    draft.title = params[:title]\n    draft.save\n    head(:ok)\n  end\n\n  def update\n    @post.attributes = params.require(:post).permit(:body)\n    @post.save\n    head(:ok)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\nend\n";
+        let src =
+            [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), ("app/controllers/posts_controller.rb", posts)];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let trace = |action: &str| cataloged(&src, &format!("{c}#{action}"), "Client", "").trace_at(Level::Function).to_string();
+        let t = trace("create");
+        has(
+            &t,
+            &[
+                &format!("annotate {c}#create : creates {{draft}} from {{post, slug?, title?}}"),
+                &format!("exchange {c}#create -> actor:Database : {{draft}} -> {{save()}}"),
+            ],
+        );
+        assert!(
+            !t.contains("attributes=()") && !t.contains("title=()") && !t.contains("assign_attributes()"),
+            "a writer made a datum:\n{t}"
+        );
+        let t = trace("update");
+        has(&t, &[&format!("exchange {c}#update -> store:{c}#@post : {{permit()}} -> ∅")]);
+        // In the model's own method, a writer with no receiver, or on `self`, changes the object it runs on.
+        let post = "class Post < ApplicationRecord\n  def publish(at)\n    self.published_at = at\n    save\n  end\nend\n";
+        let posts = "class PostsController < ActionController::Base\n  def create\n    post = Post.new\n    post.publish(params[:at])\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/post.rb", post), ("app/controllers/posts_controller.rb", posts)];
+        let t = cataloged(&src, &format!("{c}#create"), "Client", "").trace_at(Level::Function).to_string();
+        let model = "app/models/post.rb#Post";
+        has(
+            &t,
+            &[
+                &format!("exchange {c}#create -> {model}#publish : {{at?, post}} -> {{post, save()}}"),
+                &format!("annotate {model}#publish : updates {{post}} from {{at?}}"),
+            ],
+        );
+        // `post[:k] = v` and `write_attribute` write too; a writer the code defines runs as its own method (its bare
+        // `write_attribute` changes the object it runs on); a class that is not a model is not changed.
+        let post = "class Post < ApplicationRecord\n  def slug=(s)\n    write_attribute(:slug, s.downcase)\n  end\nend\nclass Form\nend\n";
+        let posts = "class PostsController < ActionController::Base\n  def create\n    a = Post.new\n    a[:title] = params[:title]\n    a.write_attribute(:body, params[:body])\n    a.slug = params[:slug]\n    a.save\n    f = Form.new\n    f.name = params[:name]\n    render(json: f)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/post.rb", post), ("app/controllers/posts_controller.rb", posts)];
+        let t = cataloged(&src, &format!("{c}#create"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                &format!("annotate {c}#create : creates {{a}} from {{body?, title?}}"),
+                &format!("exchange {c}#create -> {model}#slug= : {{a, slug?}} -> {{a}}"),
+                &format!("annotate {model}#slug= : updates {{a}} from {{slug?}}"),
+                &format!("exchange {c}#create -> actor:Database : {{a}} -> {{save()}}"),
+                &format!("annotate {c}#create : creates {{f}}"),
+            ],
+        );
+        assert!(!t.contains("creates {f} from"), "a class that is not a model was changed:\n{t}");
+    }
+
     // Outside an action, a controller's own method (`def self.x`) asks the Client for `params` (the catalog's
     // `*.params`), and code of another class an action reaches (a mailer's `params` are its own) is not given the
     // request's.

@@ -179,7 +179,11 @@ npm run changeset                                # a changelog note for a change
   `permit` makes a copy, as Rails does, whose keys are still the request's parts but whose changes change no request
   (`Walk::permitted`; `permit!` hands back the request's own). Only code running on a controller reads it (a
   mailer's `params` are its own); outside an action (a controller's own
-  `def self.x`) `params` is still asked of the Client (the catalog's `*.params`). An action
+  `def self.x`) `params` is still asked of the Client (the catalog's `*.params`). A model's attribute writers (a class from
+  `ActiveRecord`: resolve.rs `Index::record`; walk.rs `writes_attributes`: `title=`, `attributes=`, `assign_attributes`,
+  `write_attribute`, `[]=`) change its object in place (`changes`), on an object of the model or on `self` in its own
+  methods (`self_call`), unless the code defines the method: what `save` sends carries them, and a field holding the
+  object is written (`@story.attributes = story_params`). An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
   written so far, by it, its filters or their callees, and delivers it (`implicit_render`, `Action`). Views are not
@@ -187,7 +191,8 @@ npm run changeset                                # a changelog note for a change
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, one table for a
   model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), relations as objects
   (`Order.where(…).each`), Rails' logger, mailers, a block the code hands an outside method that runs it once
-  (`transaction do`: its sends are taken as maybe), `respond_to`'s formats, a controller's private helper as an entry
+  (`transaction do`: its sends are taken as maybe), association writers on a saved record (`story.tags = …` saves at
+  once), `respond_to`'s formats, a controller's private helper as an entry
   (facts do not record visibility, so it is taken for an action and its return is dropped), and what `set` is given
   reaching the Queue (`wait:`). The walk: a call with no receiver (or on `self`) is the owner's method of the same kind,
   then a top-level one (run on the caller's `self`: its `params` and instance variables are the caller's, and its calls

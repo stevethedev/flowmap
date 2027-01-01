@@ -27,6 +27,9 @@ edge app/controllers/stories_controller.rb#StoriesController#create -> app/contr
 edge app/controllers/stories_controller.rb#StoriesController#update_story_attributes -> app/controllers/stories_controller.rb#StoriesController#story_params
 line exchange app/controllers/stories_controller.rb#StoriesController#update_story_attributes -> app/controllers/stories_controller.rb#StoriesController#story_params : {params} -> {ps}
 no-line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Client : ∅ -> {params()}
+#    What the Client posted is written to the story (`@story.attributes = story_params`), which `create` saves.
+line exchange app/controllers/stories_controller.rb#StoriesController#update_story_attributes -> store:app/controllers/stories_controller.rb#StoriesController#@story : {except(), ps} -> ∅
+line exchange app/controllers/stories_controller.rb#StoriesController#create -> actor:Database : {story} -> {save()}
 #    The tags looked up are the ones the Client posted, `params[:story][:tags]` through strong parameters.
 line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Database : {active, tag, tags?} -> {where()}
 # 4. A story posted recently with the same URL is found in the Database.
