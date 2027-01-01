@@ -618,16 +618,17 @@ end
 
     // A path of a controller and an action, with nothing to route it to, is that action (Rails' `using_match_shorthand?`):
     // `stories/fetch_url_attributes` is `stories#fetch_url_attributes`, in its namespace's module, a dash an underscore.
-    // One with no `/`, or with a segment that is not a word (`:id`), names none.
+    // One with no `/`, or with a segment that is not a word (`:id`), names none, and so does one with a `to:` of its own,
+    // even a `to:` that names no action (`redirect`).
     #[test]
     fn a_path_of_a_controller_and_an_action_is_that_action() {
         let list = [
             (
                 "config/routes.rb",
                 "post \"/stories/fetch_url_attributes\", format: \"json\"\nnamespace :admin do\n  get \"reports/weekly-summary\"\nend\n\
-                 get \"about\"\nget \"/stories/:id/card\"\n",
+                 get \"about\"\nget \"/stories/:id/card\"\nget \"/stories/old\", to: redirect(\"/s\")\n",
             ),
-            ("app/controllers/stories_controller.rb", &controller("StoriesController", &["fetch_url_attributes", "card", "about"])),
+            ("app/controllers/stories_controller.rb", &controller("StoriesController", &["fetch_url_attributes", "card", "about", "old"])),
             ("app/controllers/admin/reports_controller.rb", &controller("Admin::ReportsController", &["weekly_summary"])),
         ];
         let c = "app/controllers";
