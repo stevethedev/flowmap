@@ -490,6 +490,9 @@ pub(crate) struct Walk<'a, 't> {
     /// How many blocks of a transaction (`IN_TRANSACTION`) are running, in any frame: a rollback raised in one of them,
     /// or in a method one of them calls, ends the transaction, and anywhere else it ends the action as any `raise` does.
     transactions: usize,
+    /// The rescue clauses running that caught a rollback their body raised, innermost last, each with the name it
+    /// binds the rollback to (`rescue ActiveRecord::Rollback => e`): a bare `raise` there, or `raise e`, raises it again.
+    rollbacks: Vec<Option<Vec<u8>>>,
     later: BTreeSet<(String, D)>,
     /// The `params` the use case's actor gives a controller's action: what `params` reads in the action, its filters
     /// and what they call, in place of asking the actor for them.
@@ -520,6 +523,7 @@ impl<'a, 't> Walk<'a, 't> {
             held_in: BTreeMap::new(),
             blocks: Vec::new(),
             transactions: 0,
+            rollbacks: Vec::new(),
             later: BTreeSet::new(),
             params: None,
             permitted: BTreeMap::new(),
@@ -1497,7 +1501,7 @@ impl<'a, 't> Walk<'a, 't> {
         let call = node.as_call_node();
         let raises = call.as_ref().is_some_and(|c| c.receiver().is_none() && matches!(c.name().as_slice(), b"raise" | b"fail"));
         let maybe = call.as_ref().is_some_and(CallNode::is_safe_navigation);
-        if raises && self.transactions > 0 && call.as_ref().is_some_and(rolls_back) {
+        if raises && self.transactions > 0 && call.as_ref().is_some_and(|c| rolls_back(c) || self.rethrows(c)) {
             frame.sent.rolled |= !frame.sent.now;
         }
         let before = frame.sent.now;
@@ -2789,6 +2793,7 @@ impl<'a, 't> Walk<'a, 't> {
         // A rescue may start from anywhere in the body, so from what was sent before it.
         let entry = frame.sent;
         let body = self.statements(frame, b.statements());
+        let raised = frame.sent.rolled && !entry.rolled;
         // A rollback the body raised that a rescue catches stays inside it.
         if std::iter::successors(b.rescue_clause(), ruby_prism::RescueNode::subsequent).any(|r| catches_rollback(&r)) {
             frame.sent.rolled = entry.rolled;
@@ -2798,7 +2803,14 @@ impl<'a, 't> Walk<'a, 't> {
         let mut clause = b.rescue_clause();
         while let Some(r) = clause {
             frame.sent.now = entry.now;
+            let again = raised && catches_rollback(&r);
+            if again {
+                self.rollbacks.push(r.reference().and_then(|n| n.as_local_variable_target_node()).map(|t| t.name().as_slice().to_vec()));
+            }
             rescued = rescued.or(self.statements(frame, r.statements()));
+            if again {
+                self.rollbacks.pop();
+            }
             sent &= frame.sent.now;
             clause = r.subsequent();
         }
@@ -2933,6 +2945,18 @@ impl<'a, 't> Walk<'a, 't> {
             lent.gave.extend(value.data.iter().copied());
         }
         value
+    }
+}
+
+impl Walk<'_, '_> {
+    /// Whether the `raise` call `c` raises again the rollback the innermost running rescue caught: it names nothing, or
+    /// the name the rescue bound it to.
+    fn rethrows(&self, c: &CallNode<'_>) -> bool {
+        let Some(caught) = self.rollbacks.last() else { return false };
+        let first = c.arguments().and_then(|a| a.arguments().iter().next());
+        first.is_none_or(|n| {
+            caught.as_deref().is_some_and(|name| n.as_local_variable_read_node().is_some_and(|v| v.name().as_slice() == name))
+        })
     }
 }
 
