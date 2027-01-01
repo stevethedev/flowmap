@@ -100,6 +100,36 @@ fn mutates(name: &str) -> bool {
     MUTATORS.contains(&name)
 }
 
+/// Active Record's queries of a model's own that hand back a relation, the model's records to come, not a record: a
+/// call on one is the class's own (a scope, another query), and a block run over it is yielded the model's records.
+const RELATIONS: [&str; 2] = ["all", "where"];
+
+/// Ruby's own methods that run their block over a relation's records (`Order.where(…).each { |o| … }`), and what
+/// they hand back: an Array of what the block gave (`map`), one record (`find`), an Array of the records kept
+/// (`select`), or the relation (`each`).
+const OVER: [(&str, Over); 11] = [
+    ("collect", Over::Block),
+    ("detect", Over::Record),
+    ("each", Over::Relation),
+    ("each_with_index", Over::Relation),
+    ("filter", Over::Kept),
+    ("filter_map", Over::Block),
+    ("find", Over::Record),
+    ("flat_map", Over::Block),
+    ("map", Over::Block),
+    ("reject", Over::Kept),
+    ("select", Over::Kept),
+];
+
+/// What a method run over a relation's records hands back.
+#[derive(Clone, Copy)]
+enum Over {
+    Block,
+    Kept,
+    Record,
+    Relation,
+}
+
 /// Ruby's own methods that hand back their receiver: what they give is the same datum (Rule 2).
 const SAME: [&str; 6] = ["each", "each_pair", "each_with_index", "freeze", "itself", "tap"];
 
@@ -166,17 +196,22 @@ impl Value {
         Self { data: BTreeSet::from([d]), ..Self::default() }
     }
 
-    /// Either this or `other`: the data of both, the class both agree on.
+    /// Either this or `other`: the data of both, the class both agree on, and the class itself both are, or the one
+    /// an empty side leaves to the other (what a method returns starts empty).
     fn or(mut self, other: Self) -> Self {
+        let empty = |v: &Self| v.data.is_empty() && v.itself.is_none();
+        self.itself = match (self.itself.take(), other.itself.clone()) {
+            (a, b) if a == b => a,
+            (Some(a), None) if empty(&other) => Some(a),
+            (None, Some(b)) if empty(&self) => Some(b),
+            _ => None,
+        };
         self.data.extend(other.data);
         if self.class != other.class {
             self.class = self.class.or(other.class);
         }
         if self.path != other.path {
             self.path = self.path.or(other.path);
-        }
-        if self.itself != other.itself {
-            self.itself = None;
         }
         for (k, v) in other.fields {
             let merged = match self.fields.remove(&k) {
@@ -476,6 +511,12 @@ pub(crate) struct Walk<'a, 't> {
     stores: BTreeMap<String, D>,
     /// The class of the objects a store's walked writes give: the one class, `None` once two differ (Rule 1.16).
     store_classes: BTreeMap<String, Option<String>>,
+    /// The model a store's walked writes give a relation of (`@orders = Order.where(…)`): the one, `None` once two
+    /// differ.
+    store_relations: BTreeMap<String, Option<String>>,
+    /// The class of Ruby's own a store's walked writes give (`@items = rel.map { … }`): the one, `None` once another
+    /// value is written. A read of the field is a value of it (`ruby_own`), as a local holding one is.
+    store_own: BTreeMap<String, Option<String>>,
     /// Store data `initialize` writes, and those written anywhere else (Rule 3.8).
     inits: BTreeSet<(String, D)>,
     /// Collection literals made with nothing in them (`[]`, `{}`) and not changed since.
@@ -522,6 +563,8 @@ impl<'a, 't> Walk<'a, 't> {
             walks: 0,
             stores: BTreeMap::new(),
             store_classes: BTreeMap::new(),
+            store_relations: BTreeMap::new(),
+            store_own: BTreeMap::new(),
             inits: BTreeSet::new(),
             empties: BTreeSet::new(),
             ruby_own: BTreeMap::new(),
@@ -963,7 +1006,17 @@ impl<'a, 't> Walk<'a, 't> {
         let d = self.store_datum(frame, &store, field.name, at);
         self.store_read(frame, &store, d, at);
         let class = self.field_class(&store, field);
-        Some(Value { class, ..Value::of(d) })
+        // A field only ever given a relation is one still.
+        let itself = if class.is_none() && !self.store_classes.contains_key(&store) {
+            self.store_relations.get(&store).cloned().flatten()
+        } else {
+            None
+        };
+        match self.store_own.get(&store).cloned().flatten() {
+            Some(own) => self.ruby_own.insert(d, own),
+            None => self.ruby_own.remove(&d),
+        };
+        Some(Value { class, itself, ..Value::of(d) })
     }
 
     /// What reading an instance field gave the frame (`read`), with `on_self` when it is its own object's field.
@@ -1040,15 +1093,20 @@ impl<'a, 't> Walk<'a, 't> {
             }
         }
         self.store_write(frame, Slot { field: *field, store: &store, d }, written, at, on_self);
+        match self.own_class(value) {
+            Some(own) => one_of(&mut self.store_own, store.clone(), &own),
+            None if !value.data.is_empty() => {
+                self.store_own.insert(store.clone(), None);
+            }
+            None => {}
+        }
         if let Some(class) = &value.class {
-            self.store_classes
-                .entry(store)
-                .and_modify(|held| {
-                    if held.as_ref() != Some(class) {
-                        *held = None;
-                    }
-                })
-                .or_insert_with(|| Some(class.clone()));
+            one_of(&mut self.store_classes, store, class);
+        } else if let Some(model) = value.itself.as_ref().filter(|m| self.index.record(m)) {
+            one_of(&mut self.store_relations, store, model);
+        } else if !value.data.is_empty() {
+            // Something else written (`params[:items]`): the field may hold it, not only a relation.
+            self.store_relations.insert(store, None);
         }
     }
 
@@ -2220,7 +2278,7 @@ impl<'a, 't> Walk<'a, 't> {
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
         if let Some(class) = is_constant.then(|| self.index.constant(frame.owner.as_deref(), &constant(&receiver))).flatten() {
             let args = self.arguments(frame, c.arguments());
-            return self.class_call(frame, c, class, args);
+            return self.class_call(frame, c, class, Value::default(), args);
         }
         let this = self.expr(frame, &receiver);
         let args = self.arguments(frame, c.arguments());
@@ -2228,7 +2286,15 @@ impl<'a, 't> Walk<'a, 't> {
             return v;
         }
         if let Some(class) = this.itself.clone() {
-            return self.class_call(frame, c, &class, args);
+            if let Some(v) = self.over_records(frame, c, &class, &this, &name) {
+                return v;
+            }
+            if let Some(v) = self.on_relation(frame, c, &class, &this, &name, &at) {
+                return v;
+            }
+            // A relation's own call is its model's (`Order.where(…).first`), made on what the relation holds.
+            let relation = Value { data: this.data, ..Value::default() };
+            return self.class_call(frame, c, &class, relation, args);
         }
         let classes = self.own_classes(&this);
         // A value of one of Ruby's own classes that the code adds this method to runs it, as a field's does.
@@ -2280,9 +2346,93 @@ impl<'a, 't> Walk<'a, 't> {
         got
     }
 
-    /// A call on `class`, one of the code's: `new` makes one of its objects, else its own method, attribute or, when it
-    /// defines neither, a call its outside ancestors key.
-    fn class_call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, args: Args) -> Value {
+    /// A block Ruby's own method runs over the records of `this`, a relation of the model `class` (`OVER`): it is
+    /// yielded each of them, one of the model's objects. `None`: no such method, no block, or no model.
+    fn over_records(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, this: &Value, name: &str) -> Option<Value> {
+        let (_, hands) = OVER.iter().find(|(n, _)| *n == name)?;
+        if c.block().is_none() || !self.index.record(class) {
+            return None;
+        }
+        let record = Value { class: Some(class.to_owned()), ..self.element(this) };
+        let value = if let Some(method) = symbol_block(c) {
+            // `each(&:pay)` is `{ |o| o.pay }`, which may run on no record: what it sends is not sent on every path.
+            let sent = frame.sent.now;
+            let value = self.on_record(frame, c, class, &record, &method);
+            frame.sent.now = sent;
+            value
+        } else {
+            let yielded = if name == "each_with_index" { vec![record.clone(), Value::default()] } else { vec![record.clone()] };
+            self.block(frame, c, yielded)
+        };
+        // An Array is a datum of its own, one of Ruby's, not a relation, and its elements' class is not kept (Not yet).
+        let array = |walk: &mut Self, from: BTreeSet<D>| {
+            let d = walk.made(frame, from, &c.location(), Some(format!("{name}()")));
+            walk.ruby_own.insert(d, "Array".to_owned());
+            Value::of(d)
+        };
+        Some(match hands {
+            Over::Block => array(self, value.data),
+            // The records kept, as the block decided.
+            Over::Kept => array(self, this.data.iter().chain(&value.data).copied().collect()),
+            Over::Record => record,
+            Over::Relation => this.clone(),
+        })
+    }
+
+    /// The method `name` called on `record`, one of `class`'s objects, at `c` whose block names it (`each(&:save)`), as
+    /// `record.name` is: the class's method, its attribute reader, else the catalog's call with the model's callbacks.
+    fn on_record(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, record: &Value, name: &str) -> Value {
+        let at = c.location();
+        match self.index.method(Some(class), false, name) {
+            // `&:pay` is the block `each` is given: `pay` is given none.
+            Found::One(callee) => return self.call_method(frame, callee, record.clone(), Args::default(), &at, Handed::None),
+            Found::Several(n) => {
+                self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {class}#{name} is defined in {n} files")));
+                return self.outside_named(frame, c, name, Some(record), &Args::default(), &Keyed::default());
+            }
+            Found::None => {}
+        }
+        if let Some(attr) = self.index.attr(class, false, name).filter(|a| !a.writes) {
+            return self.attr_call(frame, Field { owner: class, own: false, name: &attr.field }, false, Args::default(), &at, false);
+        }
+        let keyed = self.class_keyed(class, false);
+        let got = self.outside_named(frame, c, name, Some(record), &Args::default(), &keyed);
+        self.model_callbacks(frame, Some(class), record, name, &at);
+        got
+    }
+
+    /// Ruby's own method that hands back the relation `this` of `class` (`tap`), or a copy of it (`dup`), when the class
+    /// defines no method of its own of that name. `None`: any other call.
+    fn on_relation(
+        &mut self,
+        frame: &mut Frame<'a>,
+        c: &CallNode<'a>,
+        class: &str,
+        this: &Value,
+        name: &str,
+        at: &Location<'_>,
+    ) -> Option<Value> {
+        if !matches!(self.index.method(Some(class), true, name), Found::None) {
+            return None;
+        }
+        match name {
+            "freeze" | "itself" | "tap" => {
+                self.block(frame, c, vec![this.clone()]);
+                Some(this.clone())
+            }
+            "then" | "yield_self" => Some(self.block(frame, c, vec![this.clone()])),
+            _ if COPIES.contains(&name) => {
+                let copy = self.copy(frame, Value { data: this.data.clone(), ..Value::default() }, None, name, at);
+                Some(Value { itself: Some(class.to_owned()), ..copy })
+            }
+            _ => None,
+        }
+    }
+
+    /// A call on `class`, one of the code's, made on `this` (what a relation holds, when it is one of the class's
+    /// relations): `new` makes one of its objects, else its own method, attribute or, when it defines neither, a call
+    /// its outside ancestors key.
+    fn class_call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, this: Value, args: Args) -> Value {
         let name = text(&c.name());
         let at = c.location();
         if name == "new" {
@@ -2295,7 +2445,7 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let none = matches!(found, Found::None);
         let keyed = if none { self.class_keyed(class, true) } else { Keyed::default() };
-        let got = self.reach(frame, c, found, Value::default(), args, &format!("{class}.{name}"), &keyed);
+        let got = self.reach(frame, c, found, this, args, &format!("{class}.{name}"), &keyed);
         // `Story.create(…)` saves the object it makes, which runs its callbacks.
         if none && matches!(name.as_str(), "create" | "create!") {
             self.model_callbacks(frame, Some(class), &got, &name, &c.location());
@@ -2569,16 +2719,28 @@ impl<'a, 't> Walk<'a, 't> {
     /// is keyed by (`Rails.logger`, then `logger.info`), and is listed for a person to teach unless an entry goes on
     /// from it.
     fn outside(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, receiver: Option<&Value>, args: &Args, keyed: &Keyed) -> Value {
-        let name = text(&c.name());
+        self.outside_named(frame, c, &text(&c.name()), receiver, args, keyed)
+    }
+
+    /// `outside` for the method `name` made at `c`: `c`'s own, or one its block names (`each(&:save)`: `save`).
+    fn outside_named(
+        &mut self,
+        frame: &mut Frame<'a>,
+        c: &CallNode<'a>,
+        name: &str,
+        receiver: Option<&Value>,
+        args: &Args,
+        keyed: &Keyed,
+    ) -> Value {
         let keys: Vec<(&str, String)> = keyed
             .under
             .iter()
             .filter_map(|path| path.split_first())
-            .map(|(module, rest)| (module.as_str(), rest.iter().map(String::as_str).chain([name.as_str()]).collect::<Vec<_>>().join(".")))
+            .map(|(module, rest)| (module.as_str(), rest.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join(".")))
             .collect();
         let mut ignored = false;
         for (module, function) in &keys {
-            match self.catalog_call(frame, c, (module, function), receiver, args, keyed) {
+            match self.catalog_call(frame, c, (name, module, function), receiver, args, keyed) {
                 Applied::Value(v) => return v,
                 Applied::Ignored => {
                     ignored = true;
@@ -2589,7 +2751,7 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let mut deps: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
         deps.extend(args.data());
-        let yielded = self.yields(&name, receiver, args);
+        let yielded = self.yields(name, receiver, args);
         deps.extend(self.block(frame, c, yielded).data);
         let mut made = Value::of(self.made(frame, deps, &c.location(), Some(format!("{name}()"))));
         if let (Some((module, function)), Some(path)) = (keys.first(), keyed.under.first())
@@ -2599,20 +2761,20 @@ impl<'a, 't> Walk<'a, 't> {
             if !self.leads_on(module, function) && !STANDARD.contains(module) {
                 self.unknown(frame, c, module, function);
             }
-            made.path = Some(path.iter().cloned().chain([name]).collect());
+            made.path = Some(path.iter().cloned().chain([name.to_owned()]).collect());
         }
         made
     }
 
-    /// What the catalog makes of the call `c`, keyed `module` / `function`: an actor answers it (Rule 6.7), with an
-    /// object of `class` when it is a class's own call, a sink takes its payload (Rules 6.3 and 6.8), a fluent method
-    /// hands back its receiver with what it was given (Rule 6.12), or an entry dismisses it. A keyword argument counts
-    /// as the last argument. The block it is given runs, with an element of an actor's answer.
+    /// What the catalog makes of the method `name` made at `c`, keyed `module` / `function`: an actor answers it (Rule
+    /// 6.7), with an object of `class` when it is a class's own call, a sink takes its payload (Rules 6.3 and 6.8), a
+    /// fluent method hands back its receiver with what it was given (Rule 6.12), or an entry dismisses it. A keyword
+    /// argument counts as the last argument. The block it is given runs, with an element of an actor's answer.
     fn catalog_call(
         &mut self,
         frame: &mut Frame<'a>,
         c: &CallNode<'a>,
-        (module, function): (&str, &str),
+        (name, module, function): (&str, &str, &str),
         receiver: Option<&Value>,
         args: &Args,
         keyed: &Keyed,
@@ -2622,23 +2784,47 @@ impl<'a, 't> Walk<'a, 't> {
         let catalog = self.catalog;
         let mut given: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
         given.extend(args.data());
-        if let Some(x) = catalog.exchange_entry(module, function) {
-            self.hit(frame, "exchange", module, &x.function, &at);
+        let model = class.filter(|m| self.index.record(m));
+        let fluent = catalog.fluent_entry(module, function);
+        // A query that starts a relation of a model (`Order.order(:id)`, not one chained on a relation) asks for its
+        // records whoever the model's `all` is asked of.
+        let starts = model.is_some() && fluent.is_some() && receiver.is_none_or(|r| r.data.is_empty());
+        let asked = match (catalog.exchange_entry(module, function), fluent) {
+            (Some(x), _) => Some(("exchange", &x.function, &x.actor)),
+            (None, Some(f)) if starts => catalog.exchange_entry(module, "Base.all").map(|all| ("fluent", &f.function, &all.actor)),
+            _ => None,
+        };
+        if let Some((kind, entry, actor)) = asked {
+            self.hit(frame, kind, module, entry, &at);
             self.parts.data.push(Datum {
                 deps: given.clone(),
                 at: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
                 site: Some(format!("{}:{}", frame.file, at.start())),
-                hint: Some(format!("{}()", text(&c.name()))),
+                hint: Some(format!("{name}()")),
                 ..Datum::default()
             });
             let d = self.parts.data.len() - 1;
-            self.actor_line(format!("actor {} : answers {function}", x.actor));
-            self.exchange(frame, &format!("actor:{}", x.actor), given, BTreeSet::from([d]), &at);
+            self.actor_line(format!("actor {actor} : answers {function}"));
+            self.exchange(frame, &format!("actor:{actor}"), given, BTreeSet::from([d]), &at);
             self.with_function(function);
-            self.name_model(module, Some(&x.actor), keyed);
+            self.name_model(module, Some(actor), keyed);
             frame.inset.insert(d);
-            let answer = Value { class: class.map(str::to_owned), ..Value::of(d) };
-            let each = self.element(&answer);
+            // A class's own query answers with one of its objects, or a model's with a relation of them (`RELATIONS`,
+            // or a query that starts one), and yields its block the class's objects (`Order.find_each { |o| … }`).
+            let relation = model.is_some() && (starts || function.rsplit('.').next().is_some_and(|m| RELATIONS.contains(&m)));
+            let answer = if relation {
+                Value { itself: class.map(str::to_owned), ..Value::of(d) }
+            } else {
+                Value { class: class.map(str::to_owned), ..Value::of(d) }
+            };
+            // A block Ruby's own method runs over the records (`Order.select { … }`) asks for them all: `c`'s own call
+            // only, not a method its symbol block names (`each(&:select)`).
+            if let Some(model) = model.filter(|_| relation && text(&c.name()) == name)
+                && let Some(v) = self.over_records(frame, c, model, &answer, name)
+            {
+                return Applied::Value(v);
+            }
+            let each = Value { class: class.map(str::to_owned), ..self.element(&answer) };
             self.block(frame, c, vec![each]);
             return Applied::Value(answer);
         }
@@ -2660,7 +2846,7 @@ impl<'a, 't> Walk<'a, 't> {
                     x.target = Some(queue);
                 }
             }
-            let yielded = self.yields(&text(&c.name()), receiver, args);
+            let yielded = self.yields(name, receiver, args);
             self.block(frame, c, yielded);
             // What a sink hands back is not what it delivers, and an action's last `render` is what it returns: the
             // actor gets nothing back from it (Rule 6.12).
@@ -2668,8 +2854,13 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some(f) = catalog.fluent_entry(module, function) {
             self.hit(frame, "fluent", module, &f.function, &at);
-            let yielded = self.yields(&text(&c.name()), receiver, args);
+            let yielded = self.yields(name, receiver, args);
             self.block(frame, c, yielded);
+            // A query built on a model (`Order.where(…).limit(5)`) is a new relation of it, made from what it is given.
+            if let Some(model) = model {
+                let d = self.made(frame, given, &at, Some(format!("{name}()")));
+                return Applied::Value(Value { itself: Some(model.to_owned()), ..Value::of(d) });
+            }
             let receiver = receiver.cloned().unwrap_or_default();
             return Applied::Value(Value { data: given, itself: class.map(str::to_owned), ..receiver });
         }
@@ -2968,6 +3159,24 @@ impl Walk<'_, '_> {
             caught.as_deref().is_some_and(|name| n.as_local_variable_read_node().is_some_and(|v| v.name().as_slice() == name))
         })
     }
+}
+
+/// The method a call's block names as a symbol (`each(&:pay)`: `pay`).
+fn symbol_block(c: &CallNode<'_>) -> Option<String> {
+    let arg = c.block()?.as_block_argument_node()?;
+    let symbol = arg.expression()?.as_symbol_node()?;
+    Some(String::from_utf8_lossy(symbol.unescaped()).into_owned())
+}
+
+/// `store`'s one class in `held`, `class`, or `None` once another was seen.
+fn one_of(held: &mut BTreeMap<String, Option<String>>, store: String, class: &str) {
+    held.entry(store)
+        .and_modify(|one| {
+            if one.as_deref() != Some(class) {
+                *one = None;
+            }
+        })
+        .or_insert_with(|| Some(class.to_owned()));
 }
 
 /// Whether the rescue clause `r` catches `ActiveRecord::Rollback`: it names none (`StandardError`), or a class above it.
