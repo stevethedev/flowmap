@@ -169,12 +169,17 @@ npm run changeset                                # a changelog note for a change
   join it, blocks, safe-navigation calls and anything the walk does not follow path by path (loops, `case … in`, lambdas) may not send, and a
   `return` before a send escapes). A `skip_` with `if:` or `unless:` leaves its filter on the chain, after the skip's
   conditions, as one that may not run (resolve.rs `Hooked::skips`). A before filter that always sends halts the chain: the
-  later filters, the action and its after filters do not run. An action that may send nothing renders its view, which
+  later filters, the action and its after filters do not run. The request's `params` are one datum the Client gives an
+  action (lib.rs `request`, walk.rs `Walk::params`): `params` with no receiver reads it in the action, its filters and
+  what they call, a box that reads it (`Frame::request`) is handed it by the box calling it, and the Client gives it only
+  when something read it; a key read inline is its part, named by the key (`params[:id]` is `id?`, walk.rs
+  `key_read`). Outside an action, `params` is still asked of the Client (the catalog's `*.params`). An action
+  that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
   written so far, by it, its filters or their callees, and delivers it (`implicit_render`, `Action`). Views are not
   read, so a field counts whether its template shows it or not. Not yet for callbacks: callback objects, `validate
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class,
-  `Database.<model>` per model, `params` given by the actor rather than asked of it, relations as objects
+  `Database.<model>` per model, relations as objects
   (`Order.where(…).each`), Rails' logger, mailers, a block the code hands an outside method that runs it once
   (`transaction do`: its sends are taken as maybe), `respond_to`'s formats, a controller's private helper as an entry (facts do not record visibility, so it is taken for
   an action and its return is dropped), and what `set` is given reaching the Queue (`wait:`). The
