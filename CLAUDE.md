@@ -166,7 +166,7 @@ npm run changeset                                # a changelog note for a change
   `tests`) run as exchanges its box asks, before it; one that is not a method name is a gap (`unseen_test`), and either
   way the callback may not run. Each frame knows whether every path so far sent the use case's actor a response (walk.rs
   `Sent`: a sink with no actor of its own, a callee that always sends, or `raise`; branches, `and`/`or` and rescues
-  join it, blocks and anything the walk does not follow path by path (loops, `case … in`, lambdas) may not send, and a
+  join it, blocks, safe-navigation calls and anything the walk does not follow path by path (loops, `case … in`, lambdas) may not send, and a
   `return` before a send escapes). A `skip_` with `if:` or `unless:` leaves its filter on the chain, after the skip's
   conditions, as one that may not run (resolve.rs `Hooked::skips`). A before filter that always sends halts the chain: the
   later filters, the action and its after filters do not run. An action that may send nothing renders its view, which

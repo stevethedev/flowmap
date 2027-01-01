@@ -1446,10 +1446,14 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     fn expr(&mut self, frame: &mut Frame<'a>, node: &Node<'a>) -> Value {
-        // After `raise`, no path goes on: the action sends no view.
-        let raises = node.as_call_node().is_some_and(|c| c.receiver().is_none() && matches!(c.name().as_slice(), b"raise" | b"fail"));
+        // After `raise`, no path goes on: the action sends no view. A safe-navigation call (`x&.y(…)`) runs only when
+        // its receiver is not nil, so what it sends may not be sent.
+        let call = node.as_call_node();
+        let raises = call.as_ref().is_some_and(|c| c.receiver().is_none() && matches!(c.name().as_slice(), b"raise" | b"fail"));
+        let maybe = call.as_ref().is_some_and(CallNode::is_safe_navigation);
+        let before = frame.sent.now;
         if let Some(v) = self.value_expr(frame, node) {
-            frame.sent.now |= raises;
+            frame.sent.now = if maybe { before } else { frame.sent.now | raises };
             return v;
         }
         if let Some(v) = self.write_expr(frame, node) {
@@ -1460,7 +1464,7 @@ impl<'a, 't> Walk<'a, 't> {
         }
         // Defining a method, class or lambda runs nothing; anything else is read for the calls inside it.
         if node.as_def_node().is_none() && node.as_class_node().is_none() && node.as_module_node().is_none() {
-            // What the walk does not follow path by path (loops, `case … in`, lambdas, `x&.y(…)`) may not send.
+            // What the walk does not follow path by path (loops, `case … in`, lambdas) may not send.
             let before = frame.sent.now;
             Sweep { walk: self, frame }.visit(node);
             frame.sent.now = before;
