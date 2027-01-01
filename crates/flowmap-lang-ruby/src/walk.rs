@@ -2885,10 +2885,15 @@ impl<'a, 't> Walk<'a, 't> {
     }
 }
 
-/// Whether the `raise` call `c` raises `ActiveRecord::Rollback`, which a transaction swallows.
+/// Whether the `raise` call `c` raises `ActiveRecord::Rollback` (or `::ActiveRecord::Rollback`, or a `new` one), which
+/// a transaction swallows.
 fn rolls_back(c: &CallNode<'_>) -> bool {
-    let first = c.arguments().and_then(|a| a.arguments().iter().next());
-    first.and_then(|n| n.as_constant_path_node()).is_some_and(|p| p.location().as_slice() == b"ActiveRecord::Rollback")
+    let Some(first) = c.arguments().and_then(|a| a.arguments().iter().next()) else { return false };
+    let made = first.as_call_node().filter(|n| n.name().as_slice() == b"new").and_then(|n| n.receiver());
+    made.unwrap_or(first).as_constant_path_node().is_some_and(|p| {
+        let path = p.location().as_slice();
+        path.strip_prefix(b"::").unwrap_or(path) == b"ActiveRecord::Rollback"
+    })
 }
 
 /// Whether record `k` falls in one of a block's `runs`, by the range `of` picks. Runs come in the order the block ran
