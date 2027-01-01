@@ -2231,6 +2231,32 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(kept.contains("paid"), "{t}");
     }
 
+    // An Array a block over a relation hands back keeps its class through a field: the method the code adds to
+    // Array runs on it, as it does on an Array literal in a field.
+    #[test]
+    fn a_relation_s_array_in_a_field_runs_what_the_code_adds_to_array() {
+        let ext = "class Array\n  def keep_in(store)\n    @kept = store\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    @items = Order.all.map { |o| o }\n    @items.keep_in(params[:store])\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("lib/array_ext.rb", ext), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> lib/array_ext.rb#Array#keep_in : "), "{t}");
+        assert!(!t.contains("dynamic-dispatch @items.keep_in"), "{t}");
+    }
+
+    // A copy of a value of Ruby's own class the code does not reopen (`"none".dup`) gives a field no class: the one
+    // class of the code's its other writes give still answers its methods.
+    #[test]
+    fn a_field_s_ruby_value_leaves_its_one_class() {
+        let money = "class Money\n  def initialize(cents)\n    @cents = cents\n  end\n\n  def format\n    @cents\n  end\nend\n";
+        let cart =
+            "class Cart\n  def set(cents)\n    @price = \"none\".dup\n    @price = Money.new(cents)\n    @price.format\n  end\nend\n";
+        let src = [("lib/money.rb", money), ("lib/cart.rb", cart)];
+        let m = cataloged(&src, "lib/cart.rb#Cart#set", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> lib/money.rb#Money#format : "), "{t}");
+    }
+
     // A field once given something other than a relation (`params[:items]`) may hold that instead: its elements are of
     // no known class.
     #[test]

@@ -1085,8 +1085,10 @@ impl<'a, 't> Walk<'a, 't> {
             }
         }
         self.store_write(frame, Slot { field: *field, store: &store, d }, written, at, on_self);
-        if let Some(class) = &value.class {
-            one_of(&mut self.store_classes, store, class);
+        // A value of Ruby's own class the code reopens (`class Array`) keeps it in the field, as a literal's facts do.
+        let reopened = || self.own_class(value).filter(|c| self.index.constant(None, c).is_some());
+        if let Some(class) = value.class.clone().or_else(reopened) {
+            one_of(&mut self.store_classes, store, &class);
         } else if let Some(model) = value.itself.as_ref().filter(|m| self.index.record(m)) {
             one_of(&mut self.store_relations, store, model);
         } else if !value.data.is_empty() {
