@@ -2117,6 +2117,22 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         );
     }
 
+    // A method named as a block (`each(&:pay)`) runs on each of a relation's records, as `{ |o| o.pay }` does; one the
+    // model does not define (a column's reader, `map(&:total)`) is a part of the record.
+    #[test]
+    fn a_symbol_block_over_a_relation_runs_the_model_s_method() {
+        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.where(open: true).each(&:pay)\n    totals = Order.where(day: 1).map(&:total)\n    render(json: totals)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("gap "), "{t}");
+        assert!(
+            t.contains("exchange app/controllers/orders_controller.rb#OrdersController#index -> app/models/order.rb#Order#pay : "),
+            "{t}"
+        );
+        has(&t, &["exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#index : ∅ -> {totals}"]);
+    }
+
     // A field once given something other than a relation (`params[:items]`) may hold that instead: its elements are of
     // no known class.
     #[test]

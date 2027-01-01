@@ -2339,8 +2339,18 @@ impl<'a, 't> Walk<'a, 't> {
             return None;
         }
         let record = Value { class: Some(class.to_owned()), ..self.element(this) };
-        let yielded = if name == "each_with_index" { vec![record.clone(), Value::default()] } else { vec![record.clone()] };
-        let value = self.block(frame, c, yielded);
+        let value = if let Some(method) = symbol_block(c) {
+            // `each(&:pay)`: the model's method on one record, else a part of it (a column's reader, `map(&:total)`).
+            let found = self.index.method(Some(class), false, &method);
+            if matches!(found, Found::None) {
+                Value { data: record.data.iter().map(|&d| self.part(d, &method, false, false)).collect(), ..Value::default() }
+            } else {
+                self.reach(frame, c, found, record.clone(), Args::default(), &format!("{class}#{method}"), &Keyed::default())
+            }
+        } else {
+            let yielded = if name == "each_with_index" { vec![record.clone(), Value::default()] } else { vec![record.clone()] };
+            self.block(frame, c, yielded)
+        };
         // An Array is not a relation, and its elements' class is not kept (Not yet).
         Some(match hands {
             Over::Block => Value { data: value.data, ..Value::default() },
@@ -3089,6 +3099,13 @@ impl Walk<'_, '_> {
             caught.as_deref().is_some_and(|name| n.as_local_variable_read_node().is_some_and(|v| v.name().as_slice() == name))
         })
     }
+}
+
+/// The method a call's block names as a symbol (`each(&:pay)`: `pay`).
+fn symbol_block(c: &CallNode<'_>) -> Option<String> {
+    let arg = c.block()?.as_block_argument_node()?;
+    let symbol = arg.expression()?.as_symbol_node()?;
+    Some(String::from_utf8_lossy(symbol.unescaped()).into_owned())
 }
 
 /// `store`'s one class in `held`, `class`, or `None` once another was seen.

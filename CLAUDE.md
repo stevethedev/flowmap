@@ -195,9 +195,9 @@ npm run changeset                                # a changelog note for a change
   `includes` and the rest, each a new datum made from what it is given, which asks the Database, as `Base.all` is asked,
   only when it starts the relation (`Order.order(:id)`); a scope the code defines) is the model itself
   (`Value::itself`): a call on it is the class's own (`Order.where(…).first` asks the Database with the relation,
-  `.open` runs the scope; `tap`, `then`, `dup` keep the relation, `on_relation`, unless the class defines them), and
+  `.open` runs the scope; `tap` and `dup` keep the relation and `then` gives its block it, `on_relation`, unless the class defines them), and
   a block Ruby's own method runs over it (`OVER`) is yielded one of the model's objects (`each_with_index` an index
-  beside it), then `find`/`detect` hands back that object, `each` the relation, `select`/`reject`/`filter` and
+  beside it; `each(&:pay)` runs the model's `pay` on one, `map(&:total)` a method it lacks is a part of it: `symbol_block`), then `find`/`detect` hands back that object, `each` the relation, `select`/`reject`/`filter` and
   `map`/`flat_map`/`filter_map` an Array of no class (the records kept, or what the block made). `Value::or` keeps a
   relation against an empty side (a scope that may be `nil`), and a field holding one keeps it while nothing else is
   written to it (`Walk::store_relations`).
@@ -209,7 +209,7 @@ npm run changeset                                # a changelog note for a change
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, one table for a
   model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), associations as relations
   (`story.comments.each`), `scope :x, -> { }` (made at run time), an Array's elements' class (`select { … }.each` is a
-  `dynamic-dispatch` gap), a relation's value answers (`count`, `pluck`: still
+  `dynamic-dispatch` gap), a field's relation decided by every write, not those walked so far, a relation's value answers (`count`, `pluck`: still
   of the model's class), Rails' logger, mailers, a rollback raised in a method a transaction's block calls (it does not end the
   block, so a later send counts), a `next` or `return` in an `ensure` that swallows a raised exception (a `raise`
   counts as a send), association writers on a saved record (`story.tags = …` saves at
