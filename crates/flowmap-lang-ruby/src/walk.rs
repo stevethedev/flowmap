@@ -278,7 +278,7 @@ impl Sent {
 const ONCE: [&str; 6] = ["synchronize", "tap", "then", "transaction", "with_lock", "yield_self"];
 
 /// Those of `ONCE` that run their block in a transaction, which swallows `ActiveRecord::Rollback`.
-const BOUNDS: [&str; 2] = ["transaction", "with_lock"];
+const IN_TRANSACTION: [&str; 2] = ["transaction", "with_lock"];
 
 /// The exception classes a `rescue` names that catch `ActiveRecord::Rollback` (a bare `rescue` is `StandardError`).
 const CATCH_ROLLBACK: [&str; 4] = ["ActiveRecord::ActiveRecordError", "ActiveRecord::Rollback", "Exception", "StandardError"];
@@ -481,8 +481,8 @@ pub(crate) struct Walk<'a, 't> {
     held_in: BTreeMap<(usize, D), BTreeSet<D>>,
     /// The blocks lent to the code's methods running, innermost last.
     blocks: Vec<Lent<'a>>,
-    /// How many blocks of a transaction (`BOUNDS`) are running, in any frame: a rollback raised in one of them, or in a
-    /// method one of them calls, ends the transaction, and anywhere else it ends the action as any `raise` does.
+    /// How many blocks of a transaction (`IN_TRANSACTION`) are running, in any frame: a rollback raised in one of them,
+    /// or in a method one of them calls, ends the transaction, and anywhere else it ends the action as any `raise` does.
     transactions: usize,
     later: BTreeSet<(String, D)>,
     /// The `params` the use case's actor gives a controller's action: what `params` reads in the action, its filters
@@ -2805,11 +2805,11 @@ impl<'a, 't> Walk<'a, 't> {
         self.bind_block(frame, &b, Args { positional: yielded, keywords: None });
         let sent = frame.sent;
         let name = text(&c.name());
-        let bounds = BOUNDS.contains(&name.as_str());
-        self.transactions += usize::from(bounds);
+        let in_transaction = IN_TRANSACTION.contains(&name.as_str());
+        self.transactions += usize::from(in_transaction);
         let value = b.body().map(|body| self.expr(frame, &body)).unwrap_or_default();
-        self.transactions -= usize::from(bounds);
-        if bounds {
+        self.transactions -= usize::from(in_transaction);
+        if in_transaction {
             // A rollback ends the block, and the transaction, having sent nothing.
             frame.sent.now &= !frame.sent.rolled;
             frame.sent.rolled = sent.rolled;
@@ -2902,12 +2902,13 @@ impl<'a, 't> Walk<'a, 't> {
 /// Whether the rescue clause `r` catches `ActiveRecord::Rollback`: it names none (`StandardError`), or a class above it.
 fn catches_rollback(r: &ruby_prism::RescueNode<'_>) -> bool {
     let names = r.exceptions();
-    names.iter().next().is_none()
-        || names.iter().any(|n| {
-            let path = n.location().as_slice();
-            let path = path.strip_prefix(b"::").unwrap_or(path);
-            CATCH_ROLLBACK.iter().any(|c| c.as_bytes() == path)
-        })
+    names.iter().next().is_none() || names.iter().any(|n| CATCH_ROLLBACK.iter().any(|c| c.as_bytes() == unrooted(&n)))
+}
+
+/// A constant's text, without the `::` that roots it (`::ActiveRecord::Rollback`).
+fn unrooted<'n>(n: &Node<'n>) -> &'n [u8] {
+    let path = n.location().as_slice();
+    path.strip_prefix(b"::").unwrap_or(path)
 }
 
 /// Whether the `raise` call `c` raises `ActiveRecord::Rollback` (or `::ActiveRecord::Rollback`, or a `new` one), which
@@ -2915,10 +2916,8 @@ fn catches_rollback(r: &ruby_prism::RescueNode<'_>) -> bool {
 fn rolls_back(c: &CallNode<'_>) -> bool {
     let Some(first) = c.arguments().and_then(|a| a.arguments().iter().next()) else { return false };
     let made = first.as_call_node().filter(|n| n.name().as_slice() == b"new").and_then(|n| n.receiver());
-    made.unwrap_or(first).as_constant_path_node().is_some_and(|p| {
-        let path = p.location().as_slice();
-        path.strip_prefix(b"::").unwrap_or(path) == b"ActiveRecord::Rollback"
-    })
+    let target = made.unwrap_or(first);
+    target.as_constant_path_node().is_some() && unrooted(&target) == b"ActiveRecord::Rollback"
 }
 
 /// Whether record `k` falls in one of a block's `runs`, by the range `of` picks. Runs come in the order the block ran
