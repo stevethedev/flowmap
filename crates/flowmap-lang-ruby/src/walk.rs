@@ -258,19 +258,24 @@ struct Frame<'a> {
 }
 
 /// Whether every path through a body so far sends a response (`now`: true too where no path reaches, after a
-/// `return` or `raise`), and whether some `return` left before one was sent (`escaped`).
+/// `return` or `raise`), whether some `return` left before one was sent (`escaped`), and whether some `raise
+/// ActiveRecord::Rollback` did (`rolled`: the transaction it leaves swallows it, so that path sends nothing).
 #[derive(Clone, Copy, Default)]
 struct Sent {
     now: bool,
     escaped: bool,
+    rolled: bool,
 }
 
 impl Sent {
     /// Whether the body sends on every path out of it.
     const fn always(self) -> bool {
-        self.now && !self.escaped
+        self.now && !self.escaped && !self.rolled
     }
 }
+
+/// Outside methods that always run their block once, where it is written: what it sends is sent on that path.
+const ONCE: [&str; 6] = ["synchronize", "tap", "then", "transaction", "with_lock", "yield_self"];
 
 /// The block a running method was given: none, one the walk holds (`Walk::blocks`), or one it cannot see (the
 /// entry's, given by the actor, or `&:name`).
@@ -1472,6 +1477,9 @@ impl<'a, 't> Walk<'a, 't> {
         let call = node.as_call_node();
         let raises = call.as_ref().is_some_and(|c| c.receiver().is_none() && matches!(c.name().as_slice(), b"raise" | b"fail"));
         let maybe = call.as_ref().is_some_and(CallNode::is_safe_navigation);
+        if raises && call.as_ref().is_some_and(rolls_back) {
+            frame.sent.rolled |= !frame.sent.now;
+        }
         let before = frame.sent.now;
         if let Some(v) = self.value_expr(frame, node) {
             frame.sent.now = if maybe { before } else { frame.sent.now | raises };
@@ -2781,10 +2789,21 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let Some(b) = block.as_block_node() else { return Value::default() };
         self.bind_block(frame, &b, Args { positional: yielded, keywords: None });
-        // A block may run any number of times, none included.
-        let sent = frame.sent.now;
+        let sent = frame.sent;
+        let name = text(&c.name());
+        if name == "transaction" {
+            frame.sent.rolled = false;
+        }
         let value = b.body().map(|body| self.expr(frame, &body)).unwrap_or_default();
-        frame.sent.now = sent;
+        if name == "transaction" {
+            // A rollback ends the block, and the transaction, having sent nothing.
+            frame.sent.now &= !frame.sent.rolled;
+            frame.sent.rolled = sent.rolled;
+        }
+        // Any other block may run any number of times, none included.
+        if !ONCE.contains(&name.as_str()) {
+            frame.sent.now = sent.now;
+        }
         value
     }
 
@@ -2864,6 +2883,12 @@ impl<'a, 't> Walk<'a, 't> {
         }
         value
     }
+}
+
+/// Whether the `raise` call `c` raises `ActiveRecord::Rollback`, which a transaction swallows.
+fn rolls_back(c: &CallNode<'_>) -> bool {
+    let first = c.arguments().and_then(|a| a.arguments().iter().next());
+    first.and_then(|n| n.as_constant_path_node()).is_some_and(|p| p.location().as_slice() == b"ActiveRecord::Rollback")
 }
 
 /// Whether record `k` falls in one of a block's `runs`, by the range `of` picks. Runs come in the order the block ran

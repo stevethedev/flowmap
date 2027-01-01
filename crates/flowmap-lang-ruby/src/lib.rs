@@ -2668,6 +2668,31 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(!archive.contains(&format!("{c}#archive -> store:{c}#@post")), "{archive}");
     }
 
+    // A block Ruby or Rails always runs once (`transaction`, `with_lock`, `tap`) sends what it sends on every path, so
+    // the action renders no view; `raise ActiveRecord::Rollback` leaves a transaction sending nothing, and a block
+    // that may run any number of times (`each`) may send nothing.
+    #[test]
+    fn a_block_an_outside_method_runs_once_sends_on_every_path() {
+        let posts = "class PostsController < ActionController::Base\n  def create\n    @title = Title.first\n    Post.transaction do\n      redirect_to(\"/posts\")\n    end\n  end\n\n  def publish\n    @title = Title.first\n    Post.transaction do\n      if Post.first.save\n        redirect_to(\"/p\")\n      else\n        raise(ActiveRecord::Rollback)\n      end\n    end\n  end\n\n  def lock\n    @title = Title.first\n    Post.first.with_lock { redirect_to(\"/l\") }\n  end\n\n  def tapped\n    @title = Title.first\n    \"/t\".tap { |p| redirect_to(p) }\n  end\n\n  def each\n    @title = Title.first\n    [1].each { redirect_to(\"/e\") }\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            ("app/models/title.rb", "class Title < ApplicationRecord\nend\n"),
+            ("app/controllers/posts_controller.rb", posts),
+        ];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let got = |action: &str| -> String {
+            let t = cataloged(&src, &format!("{c}#{action}"), "Client", "").trace_at(Level::Function).to_string();
+            let entry = format!("exchange actor:Client -> {c}#{action} : ");
+            t.lines().find_map(|l| l.strip_prefix(entry.as_str())).unwrap_or_else(|| panic!("no entry line in\n{t}")).to_owned()
+        };
+        assert_eq!(got("create"), "∅ -> {\"/posts\"}");
+        assert_eq!(got("lock"), "∅ -> {\"/l\"}");
+        assert_eq!(got("tapped"), "∅ -> {p}");
+        assert_eq!(got("publish"), "∅ -> {\"/p\", title}");
+        assert_eq!(got("each"), "∅ -> {\"/e\", title}");
+    }
+
     // A `skip_` with `if:` or `unless:` skips the filter only when its condition says so: the filter stays on the chain,
     // as one that may not run, after the skip's condition. One with no condition takes it off.
     #[test]
