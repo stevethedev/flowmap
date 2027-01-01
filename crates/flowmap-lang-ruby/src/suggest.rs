@@ -308,8 +308,8 @@ impl Routes {
             (path.clone(), Some(target.clone()))
         } else {
             let path = args.words.first().cloned().unwrap_or_default();
-            // Rails skips the shorthand only for `to:` or `action:`; a bare `controller:` is taken as routing it too, as
-            // the path then names a controller it overrides.
+            // Rails skips the shorthand only for `to:` or `action:`; here a bare `controller:` skips it too, so such a
+            // route (rare) is not offered.
             let routed = args.options.contains_key("to") || args.options.contains_key("controller");
             let target = args.option("to").or_else(|| if routed { None } else { shorthand(&path) });
             (path, target)
