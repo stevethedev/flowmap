@@ -97,9 +97,20 @@ pub(crate) struct CallbackFact {
     pub(crate) only: Vec<String>,
     pub(crate) except: Vec<String>,
     pub(crate) on: Vec<String>,
+    /// What `if:` and `unless:` name: the methods Rails calls to decide whether the callback runs, and whether one
+    /// is something else (a lambda, a string), which the walk does not run.
+    pub(crate) tests: Vec<Named>,
+    pub(crate) unseen_test: bool,
     /// Where the call starts, a byte offset: its place among the class body's callbacks and mixins, and how its
     /// block is found again.
     pub(crate) at: u32,
+}
+
+impl CallbackFact {
+    /// Whether an `if:` or `unless:` may keep it from running.
+    pub(crate) const fn conditional(&self) -> bool {
+        !self.tests.is_empty() || self.unseen_test
+    }
 }
 
 /// What a callback runs in place of methods: a block (`before_action do … end`) or a lambda (`after_create -> { … }`),
@@ -406,6 +417,8 @@ impl Reader {
             only: Vec::new(),
             except: Vec::new(),
             on: Vec::new(),
+            tests: Vec::new(),
+            unseen_test: false,
             at: call.location().start(),
         };
         for arg in call.arguments().iter().flat_map(|a| a.arguments().iter()) {
@@ -417,6 +430,20 @@ impl Reader {
                         Some("only") => fact.only = names,
                         Some("except") => fact.except = names,
                         Some("on") => fact.on = names,
+                        Some("if" | "unless") => {
+                            let value = assoc.value();
+                            let list: Vec<Node<'_>> = value.as_array_node().map_or_else(|| vec![value], |a| a.elements().iter().collect());
+                            for test in &list {
+                                if test.as_symbol_node().is_some()
+                                    && let Some(n) = name(test)
+                                {
+                                    let at = test.location();
+                                    fact.tests.push(Named { name: n, at: at.start(), line: line_of(at.start_line()) });
+                                } else {
+                                    fact.unseen_test = true;
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }

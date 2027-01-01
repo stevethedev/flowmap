@@ -2284,7 +2284,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         );
         let base = (
             "app/controllers/application_controller.rb",
-            "class ApplicationController < ActionController::Base\n  include Auth\n  after_action :track\n  before_action :require_login\n  before_action do\n    @seen = true\n  end\n\n  def track\n    puts(@user, params[:id])\n  end\n\n  def require_login\n    path = \"/login\"\n    redirect_to(path)\n    path\n  end\nend\n",
+            "class ApplicationController < ActionController::Base\n  include Auth\n  after_action :track\n  before_action :require_login\n  before_action do\n    @seen = true\n  end\n\n  def track\n    puts(@user, params[:id])\n  end\n\n  def require_login\n    path = \"/login\"\n    redirect_to(path) unless @user\n    path\n  end\nend\n",
         );
         let posts = "class PostsController < ApplicationController\n  before_action :find_post, only: [:show]\n  after_action :echo, only: [:show]\n  skip_before_action :authenticate, only: :index\n  before_action do\n    @page = params[:page]\n  end\n\n  def create\n    Post.create(author: @user, page: @page)\n  end\n\n  def index\n    head 200\n  end\n\n  def show\n    render(json: @post)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def echo\n    @post\n  end\nend\n";
         let src = [
@@ -2333,7 +2333,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
     // helper it calls, gets only that; a filter's redirect is not the action's own.
     #[test]
     fn an_action_that_renders_nothing_renders_its_view() {
-        let base = "class ApplicationController < ActionController::Base\n  before_action :require_login\n  after_action :track\n\n  def require_login\n    redirect_to(\"/login\")\n  end\n\n  def track\n    puts(@post)\n    @tracked = [@post]\n  end\nend\n";
+        let base = "class ApplicationController < ActionController::Base\n  before_action :require_login\n  after_action :track\n\n  def require_login\n    redirect_to(\"/login\") unless @user\n  end\n\n  def track\n    puts(@post)\n    @tracked = [@post]\n  end\nend\n";
         let posts = "class PostsController < ApplicationController\n  before_action :find_post\n\n  def show\n    @comments = Comment.where(post: @post)\n  end\n\n  def destroy\n    @post.destroy\n    go_home\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def go_home\n    redirect_to(\"/\")\n  end\nend\n";
         let src = [
             RECORDS[0],
@@ -2367,6 +2367,103 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let src = [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), job];
         let t = cataloged(&src, "app/jobs/sync_job.rb#SyncJob#perform", "Queue", "").trace_at(Level::Function).to_string();
         has(&t, &["exchange actor:Queue -> app/jobs/sync_job.rb#SyncJob#perform : {id} -> {find()}"]);
+    }
+
+    // A before filter that sends a response on every path (`render`, `redirect_to`, `head`, here or in a helper, or
+    // `raise`) halts the chain: the later filters, the action and its after filters do not run. One that sends on some
+    // paths only, or whose `if:` or `unless:` may skip it, halts nothing.
+    #[test]
+    fn a_before_filter_that_always_sends_halts_the_action() {
+        let posts = "class PostsController < ActionController::Base\n  before_action :must_login, only: :show\n  before_action :gate, only: :index\n  before_action :find_post\n  before_action :check, only: :edit\n  before_action :early, only: :new\n  before_action :pick, only: :feed\n  before_action :maybe, only: :ping\n  after_action :track\n\n  def show\n    @comments = Comment.where(post: @post)\n  end\n\n  def index\n    @posts = Post.all\n  end\n\n  def edit\n  end\n\n  def new\n  end\n\n  def feed\n  end\n\n  def pick\n    case @kind\n    in :admin then redirect_to(\"/admin\")\n    in _ then nil\n    end\n    @later = -> { redirect_to(\"/l\") }\n  end\n\n  def ping\n  end\n\n  def maybe\n    @user&.touch(redirect_to(\"/x\"))\n  end\n\n  def archive\n    raise(ActiveRecord::RecordNotFound)\n  end\n\n  def update\n    redirect_to(\"/p\") if @post\n  end\n\n  def destroy\n    if @post\n      redirect_to(\"/d\")\n    else\n      head(:gone)\n    end\n  end\n\n  def must_login\n    redirect_to(\"/login\")\n  end\n\n  def gate\n    if @admin\n      deny\n    else\n      redirect_to(\"/a\") and return\n    end\n  end\n\n  def deny\n    head(:forbidden)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def check\n    redirect_to(\"/denied\") unless @post\n  end\n\n  def early\n    return if @post\n    raise(ActiveRecord::RecordNotFound)\n  end\n\n  def track\n    puts(@post)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            ("app/models/comment.rb", "class Comment < ApplicationRecord\nend\n"),
+            ("app/controllers/posts_controller.rb", posts),
+        ];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let trace = |action: &str| cataloged(&src, &format!("{c}#{action}"), "Client", "").trace_at(Level::Function).to_string();
+        let show = trace("show");
+        has(&show, &[&format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\"}}")]);
+        for gone in ["#find_post", "#track", "Comment", "@comments"] {
+            assert!(!show.contains(gone), "`{gone}` runs after a halting filter:\n{show}");
+        }
+        let index = trace("index");
+        has(&index, &[&format!("exchange actor:Client -> {c}#index : ∅ -> {{\"/a\", :forbidden}}")]);
+        assert!(!index.contains("#find_post") && !index.contains("@posts"), "{index}");
+        // Sends on one path only: the action runs and renders its view.
+        let edit = trace("edit");
+        has(&edit, &[&format!("exchange actor:Client -> {c}#edit : ∅ -> {{\"/denied\", post}}")]);
+        assert!(edit.contains(&format!("{c}#track")), "{edit}");
+        // Returns early on one path: the action runs.
+        let new = trace("new");
+        has(&new, &[&format!("exchange actor:Client -> {c}#new : ∅ -> {{post}}")]);
+        // An action that sends on one branch renders its view on the other; one that sends on both renders none.
+        let update = trace("update");
+        has(&update, &[&format!("exchange actor:Client -> {c}#update : ∅ -> {{\"/p\", post}}")]);
+        let destroy = trace("destroy");
+        has(&destroy, &[&format!("exchange actor:Client -> {c}#destroy : ∅ -> {{\"/d\", :gone}}")]);
+        // A send the walk does not place on a path (a `case … in` branch, a lambda held) may not happen.
+        let feed = trace("feed");
+        has(&feed, &[&format!("exchange actor:Client -> {c}#feed : ∅ -> {{\"/admin\", \"/l\", later, post}}")]);
+        // The arguments of a safe-navigation call run only when its receiver is not nil.
+        let ping = trace("ping");
+        has(&ping, &[&format!("exchange actor:Client -> {c}#ping : ∅ -> {{\"/x\", post}}")]);
+        // One that raises on every path renders no view.
+        let archive = trace("archive");
+        assert!(!archive.contains(&format!("{c}#archive -> store:{c}#@post")), "{archive}");
+    }
+
+    // A `skip_` with `if:` or `unless:` skips the filter only when its condition says so: the filter stays on the chain,
+    // as one that may not run, after the skip's condition. One with no condition takes it off.
+    #[test]
+    fn a_conditional_skip_keeps_the_filter() {
+        let base = "class ApplicationController < ActionController::Base\n  before_action :authenticate\n\n  def authenticate\n    redirect_to(\"/login\")\n  end\nend\n";
+        let api = "class ApiController < ApplicationController\n  skip_before_action :authenticate, if: :api?\n\n  def show\n    @token = Token.first\n  end\n\n  def api?\n    @key = Key.first\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/token.rb", "class Token < ApplicationRecord\nend\n"),
+            ("app/models/key.rb", "class Key < ApplicationRecord\nend\n"),
+            ("app/controllers/application_controller.rb", base),
+            ("app/controllers/api_controller.rb", api),
+        ];
+        let c = "app/controllers/api_controller.rb#ApiController";
+        let show = cataloged(&src, &format!("{c}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &show,
+            &[
+                &format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\", key, token}}"),
+                &format!("exchange {c}#show -> {c}#api? : ∅ -> ∅"),
+                &format!(
+                    "exchange {c}#show -> app/controllers/application_controller.rb#ApplicationController#authenticate : ∅ -> {{\"/login\"}}"
+                ),
+            ],
+        );
+    }
+
+    // `if:` and `unless:` name methods Rails calls to decide whether a callback runs: each is an exchange the box
+    // asks, and the callback may not run, so it halts nothing. One that is not a method name is a gap.
+    #[test]
+    fn a_callbacks_conditions_run_and_make_it_conditional() {
+        let posts = "class PostsController < ActionController::Base\n  before_action :must_login, unless: :open?\n  before_action :audit, if: [:admin?]\n  before_action :trace_it, if: -> { @debug }\n\n  def show\n    @post = Post.find(params[:id])\n  end\n\n  def must_login\n    redirect_to(\"/login\")\n  end\n\n  def open?\n    @site = Site.first\n  end\n\n  def admin?\n    puts(\"admin\")\n  end\n\n  def audit\n    puts(@site)\n  end\n\n  def trace_it\n    puts(@post)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            ("app/models/site.rb", "class Site < ApplicationRecord\nend\n"),
+            ("app/controllers/posts_controller.rb", posts),
+        ];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let show = cataloged(&src, &format!("{c}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &show,
+            &[
+                &format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\", post, site}}"),
+                &format!("exchange {c}#show -> {c}#open? : ∅ -> ∅"),
+                &format!("exchange {c}#show -> {c}#admin? : ∅ -> ∅"),
+                &format!("exchange {c}#show -> {c}#audit : ∅ -> ∅"),
+                &format!("gap {c}#show : unresolved-call PostsController before_action condition not run"),
+            ],
+        );
     }
 
     // Saving, creating, updating or destroying one of a model's objects runs the callbacks Rails runs for it, `on:`
