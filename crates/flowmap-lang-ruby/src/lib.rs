@@ -2461,6 +2461,11 @@ annotate store:app.rb#App.@a : updates {a} from {x}
             ],
         );
         assert!(t.lines().any(|l| l.starts_with(&format!("exchange actor:Client -> {p}#show : {{params}} -> "))), "{t}");
+        // Called from the class's own method, it runs on the class: its instance variables are the class's own.
+        let c = "class PostsController < ActionController::Base\n  def self.find_current\n    current_id\n  end\nend\n";
+        let src = [RECORDS[0], ("lib/helpers.rb", h), ("app/controllers/posts_controller.rb", c)];
+        let t = cataloged(&src, &format!("{p}.find_current"), "Client", "").trace_at(Level::Function).to_string();
+        has(&t, &[&format!("exchange lib/helpers.rb#current_id -> store:{p}.@seen : {{true}} -> ∅")]);
     }
 
     // A before filter that sends a response on every path (`render`, `redirect_to`, `head`, here or in a helper, or
