@@ -769,7 +769,11 @@ impl<'a, 't> Walk<'a, 't> {
             find.visit(&parsed.node());
             if let Some(block) = find.found.and_then(|c| c.block()).and_then(|b| b.as_block_node()) {
                 self.bind_block(frame, &block, Args::default());
+                let left = frame.sent.left;
                 block.body().map(|b| self.expr(frame, &b));
+                // A `next` before a send ends the filter having sent nothing.
+                frame.sent.now &= !frame.sent.left;
+                frame.sent.left = left;
             }
             return;
         };

@@ -2720,6 +2720,17 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert_eq!(got("uncaught"), "∅ -> {\"/u\", \"/u2\", title}");
     }
 
+    // A block filter that may `next` before it sends does not always send, so it halts nothing.
+    #[test]
+    fn a_block_filter_that_may_leave_halts_nothing() {
+        let posts = "class PostsController < ActionController::Base\n  before_action do\n    next if Post.first\n    redirect_to(\"/login\")\n  end\n\n  def show\n    @post = Post.first\n  end\nend\n";
+        let src =
+            [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), ("app/controllers/posts_controller.rb", posts)];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let t = cataloged(&src, &format!("{c}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(&t, &[&format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\", post}}")]);
+    }
+
     // A `skip_` with `if:` or `unless:` skips the filter only when its condition says so: the filter stays on the chain,
     // as one that may not run, after the skip's condition. One with no condition takes it off.
     #[test]
