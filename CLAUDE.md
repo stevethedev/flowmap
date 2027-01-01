@@ -162,16 +162,19 @@ npm run changeset                                # a changelog note for a change
   `Model.create`) run its callbacks in Rails' order, `on:` deciding which (walk.rs `model_callbacks`). Each callback is
   an exchange where its name is written (`facts::Named`, `hook`), getting back nothing it returns but what it
   delivered. A callback the walk does not run (a model's block, a lambda, a block filter declared in another file:
-  `facts::Body`) is an `unresolved-call` gap (`not_run`). Not yet for callbacks: `if:`/`unless:` (always run), a filter
-  that halts the action, callback objects, `validate :method`, `after_initialize` and `after_find`. An action whose
-  body sends nothing (no `render`, `redirect_to`, `head` or other sink to the use case's actor, there or in what it
-  calls: walk.rs `sent`) renders its view, which Rails hands the controller's instance variables: before the after
-  filters, its box reads every field of its class written so far, by it, its filters or their callees, and delivers it
-  (`implicit_render`, `Action`). Views are not read, so a field counts whether its template shows it or not, and a
-  filter's redirect does not stand in for the action's. Not yet: a job enqueued on a value of no known class,
+  `facts::Body`) is an `unresolved-call` gap (`not_run`). A callback's `if:` and `unless:` methods (facts.rs
+  `tests`) run as exchanges its box asks, before it; one that is not a method name is a gap (`unseen_test`), and either
+  way the callback may not run. Each frame knows whether every path so far sent the use case's actor a response (walk.rs
+  `Sent`: a sink with no actor of its own, a callee that always sends, or `raise`; branches, `and`/`or`, rescues, loops
+  and blocks join it, and a `return` before a send escapes). A before filter that always sends halts the chain: the
+  later filters, the action and its after filters do not run. An action that may send nothing renders its view, which
+  Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
+  written so far, by it, its filters or their callees, and delivers it (`implicit_render`, `Action`). Views are not
+  read, so a field counts whether its template shows it or not. Not yet for callbacks: callback objects, `validate
+  :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class,
   `Database.<model>` per model, `params` given by the actor rather than asked of it, relations as objects
-  (`Order.where(…).each`), Rails' logger, mailers, an action that renders on one branch and not another (it is taken
-  to render on every one), `respond_to`'s formats, a controller's private helper as an entry (facts do not record visibility, so it is taken for
+  (`Order.where(…).each`), Rails' logger, mailers, a block the code hands an outside method that runs it once
+  (`transaction do`: its sends are taken as maybe), `respond_to`'s formats, a controller's private helper as an entry (facts do not record visibility, so it is taken for
   an action and its return is dropped), and what `set` is given reaching the Queue (`wait:`). The
   walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
   an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that

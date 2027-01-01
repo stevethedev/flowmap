@@ -251,6 +251,23 @@ struct Frame<'a> {
     block: Given,
     /// The name of its `&block` parameter, if it has one: `block.call` runs the block too.
     block_name: Option<String>,
+    /// Whether it has sent the use case's actor a response on every path (`render`, `redirect_to`, `head`, `raise`).
+    sent: Sent,
+}
+
+/// Whether every path through a body so far sends a response (`now`: true too where no path reaches, after a
+/// `return` or `raise`), and whether some `return` left before one was sent (`escaped`).
+#[derive(Clone, Copy, Default)]
+struct Sent {
+    now: bool,
+    escaped: bool,
+}
+
+impl Sent {
+    /// Whether the body sends on every path out of it.
+    const fn always(self) -> bool {
+        self.now && !self.escaped
+    }
 }
 
 /// The block a running method was given: none, one the walk holds (`Walk::blocks`), or one it cannot see (the
@@ -298,6 +315,8 @@ type Updated = BTreeMap<D, BTreeSet<D>>;
 pub(crate) struct Changes {
     pub(crate) updated: Updated,
     pub(crate) delivered: BTreeSet<D>,
+    /// Whether it sent the use case's actor a response on every path.
+    pub(crate) sends: bool,
 }
 
 /// The outside names a call that leaves the code is keyed by in the catalog, nearest first, and whether one no entry
@@ -446,9 +465,6 @@ pub(crate) struct Walk<'a, 't> {
     /// The blocks lent to the code's methods running, innermost last.
     blocks: Vec<Lent<'a>>,
     later: BTreeSet<(String, D)>,
-    /// How many times a sink has delivered to the use case's actor (`render`, `redirect_to`, `head`): an action
-    /// whose body sends nothing renders its view (`implicit_render`).
-    sent: usize,
     pub(crate) parts: Parts,
 }
 
@@ -472,7 +488,6 @@ impl<'a, 't> Walk<'a, 't> {
             held_in: BTreeMap::new(),
             blocks: Vec::new(),
             later: BTreeSet::new(),
-            sent: 0,
             parts: Parts::default(),
         }
     }
@@ -522,6 +537,7 @@ impl<'a, 't> Walk<'a, 't> {
             run: 0,
             block: Given::None,
             block_name: callee.fact.params.iter().find(|p| p.kind == ParamKind::Block).map(|p| p.name.clone()),
+            sent: Sent::default(),
         }
     }
 
@@ -540,27 +556,36 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// `body`, run as Rails runs an `action`: its filters in its frame before it and after it, each one its box asks,
-    /// and, when the body sends nothing (no `render`, `redirect_to` or `head`, here or in what it calls), its view
-    /// between the body and the after filters.
+    /// and, when the body may send nothing (no `render`, `redirect_to` or `head` on some path, here or in what it
+    /// calls), its view between the body and the after filters. A before filter that sends on every path halts the
+    /// chain: nothing after it runs.
     fn body_around(&mut self, mut frame: Frame<'a>, def: &DefNode<'a>, action: Option<&Action<'a>>) -> (Value, Changes) {
         self.parts.code.entry(frame.id.clone()).or_insert_with(|| format!("{}:{}", frame.file, line_of(def.location().start_line())));
         self.stack.push(frame.id.clone());
         self.walks += 1;
         frame.run = self.walks;
         let at = def.location();
+        let mut halted = false;
         for h in action.iter().flat_map(|a| &a.before) {
             self.filter(&mut frame, h, &at);
+            if frame.sent.now {
+                halted = true;
+                break;
+            }
         }
-        let sent = self.sent;
-        let tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
-        if action.is_some() && self.sent == sent {
-            self.implicit_render(&mut frame, &at);
-        }
-        for h in action.iter().flat_map(|a| &a.after) {
-            self.filter(&mut frame, h, &at);
+        let mut tail = Value::default();
+        if !halted {
+            tail = def.body().map(|b| self.expr(&mut frame, &b)).unwrap_or_default();
+            if action.is_some() && !frame.sent.always() {
+                self.implicit_render(&mut frame, &at);
+            }
+            for h in action.iter().flat_map(|a| &a.after) {
+                self.filter(&mut frame, h, &at);
+            }
         }
         self.stack.pop();
-        (frame.returned.or(tail), Changes { updated: frame.updated, delivered: frame.delivered })
+        let sends = frame.sent.always();
+        (frame.returned.or(tail), Changes { updated: frame.updated, delivered: frame.delivered, sends })
     }
 
     /// The call `callee`, made in `frame` on `this` with `args` and `block`: an exchange (Rule 1.1), and the callee
@@ -584,10 +609,12 @@ impl<'a, 't> Walk<'a, 't> {
             self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {id} not entered")));
         }
         let mut yielded = BTreeSet::new();
-        let (got, Changes { updated, delivered }) = match block {
+        let (got, Changes { updated, delivered, sends }) = match block {
             Handed::Block(node) if !entered => {
                 self.bind_block(frame, &node, Args::default());
+                let sent = frame.sent.now;
                 node.body().map(|body| self.expr(frame, &body));
+                frame.sent.now = sent;
                 (Value::default(), Changes::default())
             }
             _ if !entered => (Value::default(), Changes::default()),
@@ -622,6 +649,7 @@ impl<'a, 't> Walk<'a, 't> {
         // What the callee delivered to the use case's actor goes back through each caller (Rule 6.3).
         back.extend(&delivered);
         frame.delivered.extend(delivered);
+        frame.sent.now |= sends;
         // A change is got back by every caller that passed the datum in (Rule 5.4). The caller changes only what it
         // had before the call: a datum made and changed below it is part of what the call made (Rule 5.6).
         for (d, from) in updated {
@@ -642,7 +670,7 @@ impl<'a, 't> Walk<'a, 't> {
         got
     }
 
-    /// An action that sends nothing renders its view, which Rails hands the controller's instance variables: the
+    /// An action that may send nothing renders its view, which Rails hands the controller's instance variables: the
     /// action's box reads each field of its class written so far, by it, its filters or what they called, and
     /// delivers its datum to the actor (Rule 6.3). Views are not read, so every such field counts, shown or not.
     fn implicit_render(&mut self, frame: &mut Frame<'a>, at: &Location<'_>) {
@@ -662,6 +690,32 @@ impl<'a, 't> Walk<'a, 't> {
     /// placed at the callback): its method on `self`, or its block, which runs only when the action's own file
     /// declares it (its places are that file's). One the walk cannot run is a gap.
     fn filter(&mut self, frame: &mut Frame<'a>, h: &Hooked<'a>, at: &Location<'_>) {
+        let this = frame.this.clone();
+        let me = frame.me.clone();
+        if !self.tests(frame, me.as_deref(), &this, h, at) {
+            self.filter_run(frame, h, at);
+            return;
+        }
+        // It may not run, so what it sends is not sent on every path.
+        let sent = frame.sent;
+        self.filter_run(frame, h, at);
+        frame.sent.now = sent.now;
+    }
+
+    /// The methods an `if:` or `unless:` of `h` names, each run on `this`, an object of `class`, as a callback is (a
+    /// gap for one that is not a method name); whether there are any.
+    fn tests(&mut self, frame: &mut Frame<'a>, class: Option<&str>, this: &Value, h: &Hooked<'a>, at: &Location<'_>) -> bool {
+        for named in &h.fact.tests {
+            self.hook(frame, class, this.clone(), h, named, at);
+        }
+        if h.fact.unseen_test {
+            self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {} {} condition not run", h.fact.owner, h.fact.hook)));
+        }
+        h.fact.conditional()
+    }
+
+    /// `filter`, past its conditions.
+    fn filter_run(&mut self, frame: &mut Frame<'a>, h: &Hooked<'a>, at: &Location<'_>) {
         let Some(named) = h.method else {
             if h.fact.body == Some(facts::Body::Lambda) || h.file != frame.file {
                 self.not_run(frame, h);
@@ -731,6 +785,7 @@ impl<'a, 't> Walk<'a, 't> {
             _ => return,
         };
         for h in self.index.model_hooks(class, events) {
+            self.tests(frame, Some(class), this, &h, at);
             match h.method {
                 Some(named) => self.hook(frame, Some(class), this.clone(), &h, named, at),
                 None => self.not_run(frame, &h),
@@ -1389,7 +1444,10 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     fn expr(&mut self, frame: &mut Frame<'a>, node: &Node<'a>) -> Value {
+        // After `raise`, no path goes on: the action sends no view.
+        let raises = node.as_call_node().is_some_and(|c| c.receiver().is_none() && matches!(c.name().as_slice(), b"raise" | b"fail"));
         if let Some(v) = self.value_expr(frame, node) {
+            frame.sent.now |= raises;
             return v;
         }
         if let Some(v) = self.write_expr(frame, node) {
@@ -1400,7 +1458,13 @@ impl<'a, 't> Walk<'a, 't> {
         }
         // Defining a method, class or lambda runs nothing; anything else is read for the calls inside it.
         if node.as_def_node().is_none() && node.as_class_node().is_none() && node.as_module_node().is_none() {
+            // A loop's body may not run.
+            let looped = node.as_while_node().is_some() || node.as_until_node().is_some() || node.as_for_node().is_some();
+            let before = frame.sent.now;
             Sweep { walk: self, frame }.visit(node);
+            if looped {
+                frame.sent.now = before;
+            }
         }
         Value::default()
     }
@@ -1758,14 +1822,20 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some(i) = node.as_if_node() {
             self.expr(frame, &i.predicate());
+            let before = frame.sent.now;
             let then = self.statements(frame, i.statements());
+            let sent = std::mem::replace(&mut frame.sent.now, before);
             let otherwise = i.subsequent().map(|e| self.expr(frame, &e)).unwrap_or_default();
+            frame.sent.now &= sent;
             return Some(then.or(otherwise));
         }
         if let Some(u) = node.as_unless_node() {
             self.expr(frame, &u.predicate());
+            let before = frame.sent.now;
             let then = self.statements(frame, u.statements());
+            let sent = std::mem::replace(&mut frame.sent.now, before);
             let otherwise = u.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
+            frame.sent.now &= sent;
             return Some(then.or(otherwise));
         }
         if let Some(e) = node.as_else_node() {
@@ -1776,41 +1846,45 @@ impl<'a, 't> Walk<'a, 't> {
                 self.expr(frame, &p);
             }
             let mut all = Value::default();
+            let (before, mut sent) = (frame.sent.now, true);
             for when in c.conditions().iter().filter_map(|w| w.as_when_node()) {
                 for cond in &when.conditions() {
                     self.expr(frame, &cond);
                 }
+                frame.sent.now = before;
                 all = all.or(self.statements(frame, when.statements()));
+                sent &= frame.sent.now;
             }
+            frame.sent.now = before;
             let otherwise = c.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
+            frame.sent.now &= sent;
             return Some(all.or(otherwise));
         }
         let either = node.as_and_node().map(|a| (a.left(), a.right())).or_else(|| node.as_or_node().map(|o| (o.left(), o.right())));
         if let Some((left, right)) = either {
             let l = self.expr(frame, &left);
-            return Some(l.or(self.expr(frame, &right)));
+            // The right side may not run.
+            let before = frame.sent.now;
+            let r = self.expr(frame, &right);
+            frame.sent.now = before;
+            return Some(l.or(r));
         }
         if let Some(b) = node.as_begin_node() {
-            let body = self.statements(frame, b.statements());
-            let mut rescued = Value::default();
-            let mut clause = b.rescue_clause();
-            while let Some(r) = clause {
-                rescued = rescued.or(self.statements(frame, r.statements()));
-                clause = r.subsequent();
-            }
-            let otherwise = b.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
-            if let Some(e) = b.ensure_clause() {
-                self.statements(frame, e.statements());
-            }
-            return Some(body.or(rescued).or(otherwise));
+            return Some(self.begin_expr(frame, &b));
         }
         if let Some(r) = node.as_rescue_modifier_node() {
+            let before = frame.sent.now;
             let v = self.expr(frame, &r.expression());
-            return Some(v.or(self.expr(frame, &r.rescue_expression())));
+            let sent = std::mem::replace(&mut frame.sent.now, before);
+            let v = v.or(self.expr(frame, &r.rescue_expression()));
+            frame.sent.now &= sent;
+            return Some(v);
         }
         if let Some(r) = node.as_return_node() {
             let v = self.arguments(frame, r.arguments());
             frame.returned = std::mem::take(&mut frame.returned).or(v.positional.into_iter().fold(Value::default(), Value::or));
+            frame.sent.escaped |= !frame.sent.now;
+            frame.sent.now = true;
             return Some(Value::default());
         }
         if let Some(y) = node.as_yield_node() {
@@ -2441,7 +2515,7 @@ impl<'a, 't> Walk<'a, 't> {
             let inputs = list.iter().enumerate().filter(|(i, _)| *i != sink.payload).flat_map(|(_, a)| a.data.iter().copied());
             self.parts.sink_inputs.extend(inputs);
             frame.delivered.extend(&delivered);
-            self.sent += 1;
+            frame.sent.now = true;
         }
         if !delivered.is_empty() {
             self.parts.delivers.entry(frame.id.clone()).or_default().extend(delivered);
@@ -2534,6 +2608,29 @@ impl<'a, 't> Walk<'a, 't> {
         }
     }
 
+    /// `begin` with its `rescue`, `else` and `ensure` clauses: what the body or a rescue hands back.
+    fn begin_expr(&mut self, frame: &mut Frame<'a>, b: &ruby_prism::BeginNode<'a>) -> Value {
+        // A rescue may start from anywhere in the body, so from what was sent before it.
+        let before = frame.sent.now;
+        let body = self.statements(frame, b.statements());
+        let (after, mut sent) = (frame.sent.now, true);
+        let mut rescued = Value::default();
+        let mut clause = b.rescue_clause();
+        while let Some(r) = clause {
+            frame.sent.now = before;
+            rescued = rescued.or(self.statements(frame, r.statements()));
+            sent &= frame.sent.now;
+            clause = r.subsequent();
+        }
+        frame.sent.now = after;
+        let otherwise = b.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
+        frame.sent.now &= sent;
+        if let Some(e) = b.ensure_clause() {
+            self.statements(frame, e.statements());
+        }
+        body.or(rescued).or(otherwise)
+    }
+
     /// The block a call is given, run in the frame that writes it (a block sees its method's locals), its
     /// parameters bound to what is `yielded`; what it gives. A block passed as `&name` is that value.
     fn block(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, yielded: Vec<Value>) -> Value {
@@ -2546,7 +2643,11 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let Some(b) = block.as_block_node() else { return Value::default() };
         self.bind_block(frame, &b, Args { positional: yielded, keywords: None });
-        b.body().map(|body| self.expr(frame, &body)).unwrap_or_default()
+        // A block may run any number of times, none included.
+        let sent = frame.sent.now;
+        let value = b.body().map(|body| self.expr(frame, &body)).unwrap_or_default();
+        frame.sent.now = sent;
+        value
     }
 
     /// `block.call(x)`, `block.(x)`, `block[x]` (`call`, `[]`, `yield`, `===`) on the frame's `&block` parameter:
@@ -2613,7 +2714,9 @@ impl<'a, 't> Walk<'a, 't> {
         };
         self.bind_block(&mut owner, &node, args);
         let (asked, born) = (self.parts.exchanges.len(), self.parts.data.len());
+        let sent = owner.sent.now;
         let value = node.body().map(|body| self.expr(&mut owner, &body)).unwrap_or_default();
+        owner.sent.now = sent;
         let run = BlockRun { asked: asked..self.parts.exchanges.len(), made: born..self.parts.data.len() };
         if let Some(lent) = self.blocks.get_mut(i) {
             lent.runs.push(run);

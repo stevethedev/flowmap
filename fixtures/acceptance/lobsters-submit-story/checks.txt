@@ -11,8 +11,9 @@ line actor Database : answers Base.where
 line actor Queue : receives Base.perform_later
 # 1. The Client gets back only what the action and its filters render or redirect to (Rails ignores what they return):
 #    the login page and the front page from the before filters, the preview's `render`, the story's page, the new
-#    user's mod mail.
-line exchange actor:Client -> app/controllers/stories_controller.rb#StoriesController#create : ∅ -> {"/", "/login", action, action#2, layout, mod_mail_path(), story_short_id_path()}
+#    user's mod mail, and the view the action renders when `ActiveRecord::Rollback` ends the transaction without the
+#    redirect inside it: the controller's instance variables.
+line exchange actor:Client -> app/controllers/stories_controller.rb#StoriesController#create : ∅ -> {"/", "/login", action, action#2, comment, layout, merged_stories#2, mod_mail_path(), story, story_short_id_path(), title, traffic_bg_color, traffic_intensity, traffic_logo, user}
 # 2. Before the action, the Authenticatable concern's `before_action` finds the user by the session's token and keeps
 #    it in `@user`, which the action reads.
 line exchange app/controllers/stories_controller.rb#StoriesController#create -> app/controllers/concerns/authenticatable.rb#Authenticatable#authenticate_user : ∅ -> ∅
