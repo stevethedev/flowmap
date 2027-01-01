@@ -2787,17 +2787,17 @@ impl<'a, 't> Walk<'a, 't> {
     /// `begin` with its `rescue`, `else` and `ensure` clauses: what the body or a rescue hands back.
     fn begin_expr(&mut self, frame: &mut Frame<'a>, b: &ruby_prism::BeginNode<'a>) -> Value {
         // A rescue may start from anywhere in the body, so from what was sent before it.
-        let (before, rolled) = (frame.sent.now, frame.sent.rolled);
+        let entry = frame.sent;
         let body = self.statements(frame, b.statements());
         // A rollback the body raised that a rescue catches stays inside it.
         if std::iter::successors(b.rescue_clause(), ruby_prism::RescueNode::subsequent).any(|r| catches_rollback(&r)) {
-            frame.sent.rolled = rolled;
+            frame.sent.rolled = entry.rolled;
         }
         let (after, mut sent) = (frame.sent.now, true);
         let mut rescued = Value::default();
         let mut clause = b.rescue_clause();
         while let Some(r) = clause {
-            frame.sent.now = before;
+            frame.sent.now = entry.now;
             rescued = rescued.or(self.statements(frame, r.statements()));
             sent &= frame.sent.now;
             clause = r.subsequent();
@@ -2806,18 +2806,19 @@ impl<'a, 't> Walk<'a, 't> {
         let otherwise = b.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
         frame.sent.now &= sent;
         if let Some(e) = b.ensure_clause() {
-            // It runs on every path out, an exit's too: one that sends with no exit of its own before sends on each of
-            // them, and its own exits count only where nothing was sent before it.
-            let before = std::mem::replace(&mut frame.sent, Sent::default());
+            // It runs on every path out of the `begin`, an exit's too: one that sends with no exit of its own before
+            // sends on each of them, and its own exits count only where nothing was sent before it. An exit made before
+            // the `begin` never ran it, so it stays.
+            let inside = std::mem::take(&mut frame.sent);
             self.statements(frame, e.statements());
             let ensure = frame.sent;
             let sends = ensure.always() && !ensure.left;
-            let exit = |was: bool, own: bool| (was && !sends) || (own && !before.now);
+            let exit = |entered: bool, was: bool, own: bool| entered || (was && !sends) || (own && !inside.now);
             frame.sent = Sent {
-                now: before.now || sends,
-                escaped: exit(before.escaped, ensure.escaped),
-                rolled: exit(before.rolled, ensure.rolled),
-                left: exit(before.left, ensure.left),
+                now: inside.now || sends,
+                escaped: exit(entry.escaped, inside.escaped, ensure.escaped),
+                rolled: exit(entry.rolled, inside.rolled, ensure.rolled),
+                left: exit(entry.left, inside.left, ensure.left),
             };
         }
         body.or(rescued).or(otherwise)
