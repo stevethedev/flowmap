@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::facts::{CallbackFact, FileFacts, HOOKS, Link, MethodFact, Named, is_rubys_global};
+use crate::facts::{AssocFact, CallbackFact, FileFacts, HOOKS, Link, MethodFact, Named, is_rubys_global};
 
 /// A method a call reaches: its box id, its file and its facts, and what `self` is in it: the class the call
 /// was looked up on (`on`, an inherited method runs on the subclass's objects) and whether `self` is that class
@@ -92,6 +92,8 @@ pub(crate) struct Index<'c> {
     /// The fields `attr_*` make methods for: by owner, whether they are its own (`class << self`), and name
     /// without the `@`; whether they are read and written.
     attrs: BTreeMap<(&'c str, bool, &'c str), Access>,
+    /// The Active Record associations a class declares, by owner and name: the last of a name, as Rails keeps it.
+    associations: BTreeMap<(&'c str, &'c str), &'c AssocFact>,
     /// The names of instance methods, `attr_*` ones included (`items`, `items=`), for telling a call on a value
     /// of no known class that it may reach the code.
     instance_names: BTreeSet<String>,
@@ -136,6 +138,14 @@ pub(crate) struct AttrCall {
     pub(crate) writes: bool,
 }
 
+/// A call an association answers: its model, when the code defines the class it names, and whether it is a relation
+/// of the model's records (`has_many`) or one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Association<'c> {
+    pub(crate) model: Option<&'c str>,
+    pub(crate) many: bool,
+}
+
 impl<'c> Index<'c> {
     pub(crate) fn new(facts: &'c BTreeMap<String, FileFacts>) -> Self {
         let mut index = Self::default();
@@ -153,6 +163,10 @@ impl<'c> Index<'c> {
             }
             for c in &f.callbacks {
                 index.callbacks.entry(c.owner.as_str()).or_default().push(((rank, c.at), file.as_str(), c));
+            }
+            for a in &f.associations {
+                index.associations.insert((a.owner.as_str(), a.name.as_str()), a);
+                index.instance_names.insert(a.name.clone());
             }
             for a in &f.attrs {
                 let access = index.attrs.entry((a.owner.as_str(), a.singleton, a.name.as_str())).or_default();
@@ -469,6 +483,14 @@ impl<'c> Index<'c> {
     /// Whether `owner` (its own when `singleton`) has a method `name` itself: a `def`, or an `attr_*` one.
     fn answers(&self, owner: &str, singleton: bool, name: &str) -> bool {
         self.methods.contains_key(&(Some(owner), singleton, name)) || self.own_attr(owner, singleton, name).is_some()
+    }
+
+    /// The association `name` of `owner`'s objects: the nearest of its ancestors' that declares one. A `def` or
+    /// `attr_*` of that name answers first (the walk looks for them before it).
+    pub(crate) fn association(&self, owner: &str, name: &str) -> Option<Association<'c>> {
+        let (o, fact) = self.ancestors(owner, false).into_iter().find_map(|(o, _)| self.associations.get(&(o, name)).map(|f| (o, *f)))?;
+        let model = fact.class.as_deref().and_then(|class| self.constant(Some(o), class));
+        Some(Association { model, many: fact.many })
     }
 
     /// The `def`s of `name` on `owner` itself, as a call running on `on` reaches them.

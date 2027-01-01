@@ -24,6 +24,8 @@ pub(crate) struct FileFacts {
     /// Fields `attr_reader`, `attr_writer`, `attr_accessor` and `attr` make methods for, in the order they are
     /// written.
     pub(crate) attrs: Vec<AttrFact>,
+    /// Active Record associations class bodies declare (`has_many :comments`), in the order they are written.
+    pub(crate) associations: Vec<AssocFact>,
     /// Superclasses and modules mixed in, in the order they are written.
     pub(crate) links: Vec<LinkFact>,
     /// Rails callbacks class and module bodies declare, in the order they are written.
@@ -75,6 +77,19 @@ pub(crate) struct AttrFact {
     pub(crate) name: String,
     pub(crate) reads: bool,
     pub(crate) writes: bool,
+}
+
+/// An Active Record association a class body declares: `has_many :comments` reads the records of `Comment` that
+/// belong to one of the owner's, `belongs_to :user` and `has_one :cover` one record. The model is named by
+/// `class_name:`, else by Rails' rule from the name (`comments` is `Comment`); a polymorphic `belongs_to` names none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AssocFact {
+    pub(crate) owner: String,
+    pub(crate) name: String,
+    /// As written, looked up from the owner.
+    pub(crate) class: Option<String>,
+    /// `has_many` and `has_and_belongs_to_many`: a relation of the model, not one of its objects.
+    pub(crate) many: bool,
 }
 
 /// A Rails callback a class or module body declares, a concern's `included do` block too: a controller's filter
@@ -253,6 +268,7 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
         owners: reader.opened,
         fields: reader.fields,
         attrs: reader.attrs,
+        associations: reader.associations,
         links: reader.links,
         callbacks: reader.callbacks,
         globals: reader.globals,
@@ -265,6 +281,31 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
 fn name(node: &Node<'_>) -> Option<String> {
     let bytes = node.as_symbol_node().map(|s| s.unescaped().to_vec()).or_else(|| node.as_string_node().map(|s| s.unescaped().to_vec()))?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The model Rails names an association `name` for: singular when `many` (`comments`, `categories`, `boxes`), then
+/// camel-cased, a `/` a `::` (`author_profile` is `AuthorProfile`). Irregular plurals (`people`) are not known.
+fn model_named(name: &str, many: bool) -> String {
+    let singular = if !many {
+        name.to_owned()
+    } else if let Some(stem) = name.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if ["sses", "shes", "ches", "xes", "zes"].iter().any(|e| name.ends_with(e)) {
+        name.strip_suffix("es").unwrap_or(name).to_owned()
+    } else if name.ends_with("ss") {
+        name.to_owned()
+    } else {
+        name.strip_suffix('s').unwrap_or(name).to_owned()
+    };
+    let camel = |part: &str| -> String {
+        part.split('_')
+            .map(|w| {
+                let mut cs = w.chars();
+                cs.next().map(|f| f.to_uppercase().chain(cs).collect::<String>()).unwrap_or_default()
+            })
+            .collect()
+    };
+    singular.split('/').map(camel).collect::<Vec<_>>().join("::")
 }
 
 /// A name, or an array of them (`only: [:show, :edit]`).
@@ -328,6 +369,7 @@ struct Reader {
     opened: BTreeSet<String>,
     fields: Vec<FieldNew>,
     attrs: Vec<AttrFact>,
+    associations: Vec<AssocFact>,
     links: Vec<LinkFact>,
     callbacks: Vec<CallbackFact>,
     globals: BTreeMap<String, bool>,
@@ -392,6 +434,33 @@ impl Reader {
                 self.attrs.push(AttrFact { owner: owner.clone(), singleton, name, reads, writes });
             }
         }
+    }
+
+    /// An association written in a class body (`has_many :comments, class_name: "Note"`), not in a method: one fact.
+    fn association(&mut self, call: &ruby_prism::CallNode<'_>) {
+        let many = match call.name().as_slice() {
+            b"has_many" | b"has_and_belongs_to_many" => true,
+            b"belongs_to" | b"has_one" => false,
+            _ => return,
+        };
+        let Some(scope) = self.owners.last().filter(|s| !s.singleton && call.receiver().is_none() && self.def.is_none()) else {
+            return;
+        };
+        let mut args = call.arguments().into_iter().flat_map(|a| a.arguments().iter());
+        let Some(name) = args.next().and_then(|a| a.as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())) else {
+            return;
+        };
+        let mut class = Some(model_named(&name, many));
+        for hash in args.filter_map(|a| a.as_keyword_hash_node()) {
+            for assoc in hash.elements().iter().filter_map(|e| e.as_assoc_node()) {
+                match self::name(&assoc.key()).as_deref() {
+                    Some("class_name") => class = self::name(&assoc.value()),
+                    Some("polymorphic") if assoc.value().as_true_node().is_some() => class = None,
+                    _ => {}
+                }
+            }
+        }
+        self.associations.push(AssocFact { owner: scope.name.clone(), name, class, many });
     }
 
     /// A Rails callback written in a class or module body, or in a block there (a concern's `included do`), not in a
@@ -654,6 +723,7 @@ impl<'pr> Visit<'pr> for Reader {
 
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         self.attr(node);
+        self.association(node);
         self.mixin(node);
         self.callback(node);
         if !makes_a_class(node) {
@@ -1013,6 +1083,32 @@ mod tests {
         .unwrap();
         let got: Vec<(&str, Option<&str>)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_deref())).collect();
         assert_eq!(got, [("@out", None), ("@made", None)]);
+    }
+
+    #[test]
+    fn associations_name_their_models() {
+        let f = read(
+            "class Story < ApplicationRecord\n  has_many :comments\n  has_many :replies, class_name: \"Admin::Comment\"\n  \
+             has_many :categories, through: :taggings\n  has_and_belongs_to_many :boxes\n  belongs_to :user\n  \
+             belongs_to :author_profile, optional: true\n  has_one :cover\n  belongs_to :target, polymorphic: true\n\n  \
+             def build\n    has_many :not_a_fact\n  end\nend\n",
+        )
+        .unwrap();
+        let got: Vec<(&str, &str, Option<&str>, bool)> =
+            f.associations.iter().map(|a| (a.owner.as_str(), a.name.as_str(), a.class.as_deref(), a.many)).collect();
+        assert_eq!(
+            got,
+            [
+                ("Story", "comments", Some("Comment"), true),
+                ("Story", "replies", Some("Admin::Comment"), true),
+                ("Story", "categories", Some("Category"), true),
+                ("Story", "boxes", Some("Box"), true),
+                ("Story", "user", Some("User"), false),
+                ("Story", "author_profile", Some("AuthorProfile"), false),
+                ("Story", "cover", Some("Cover"), false),
+                ("Story", "target", None, false),
+            ]
+        );
     }
 
     #[test]

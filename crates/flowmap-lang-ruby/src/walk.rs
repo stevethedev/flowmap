@@ -2232,6 +2232,12 @@ impl<'a, 't> Walk<'a, 't> {
         {
             return self.attr_call(frame, Field { owner, own: singleton, name: &attr.field }, attr.writes, args, &at, true);
         }
+        if let (Found::None, Some(owner), false) = (&found, owner.as_deref(), singleton) {
+            let this = frame.this.clone();
+            if let Some(v) = self.association(frame, c, owner, name, &this, &args) {
+                return v;
+            }
+        }
         let found = match found {
             // One defined at the top level runs on the `self` that called it.
             Found::None if owner.is_some() => match self.index.method(None, false, name) {
@@ -2315,6 +2321,9 @@ impl<'a, 't> Walk<'a, 't> {
                 let on_self = holds_self(frame, &receiver);
                 return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, on_self);
             }
+            if let Some(v) = self.association(frame, c, &class, &name, &this, &args) {
+                return v;
+            }
             if self.index.record(&class) && writes_attributes(&name) {
                 return self.changes(frame, c, &this, &args);
             }
@@ -2395,10 +2404,43 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(attr) = self.index.attr(class, false, name).filter(|a| !a.writes) {
             return self.attr_call(frame, Field { owner: class, own: false, name: &attr.field }, false, Args::default(), &at, false);
         }
+        if let Some(v) = self.association(frame, c, class, name, record, &Args::default()) {
+            return v;
+        }
         let keyed = self.class_keyed(class, false);
         let got = self.outside_named(frame, c, name, Some(record), &Args::default(), &keyed);
         self.model_callbacks(frame, Some(class), record, name, &at);
         got
+    }
+
+    /// The association `name` read on `this`, one of `class`'s objects (`story.comments`, `comment.user`): its model's
+    /// records are asked of whoever `Base.all` is asked of, given the record, and the answer is a relation of the
+    /// model (`has_many`) or one of its objects. `None`: no association of that name, or one naming no model of the
+    /// code's (polymorphic, or a class it does not define), or no catalog entry for the model's `all`.
+    fn association(
+        &mut self,
+        frame: &mut Frame<'a>,
+        c: &CallNode<'a>,
+        class: &str,
+        name: &str,
+        this: &Value,
+        args: &Args,
+    ) -> Option<Value> {
+        let assoc = self.index.association(class, name)?;
+        let model = assoc.model?;
+        let keyed = self.class_keyed(model, true);
+        let keys: Vec<(String, String)> = keyed
+            .under
+            .iter()
+            .filter_map(|path| path.split_first())
+            .map(|(module, rest)| (module.clone(), rest.iter().map(String::as_str).chain(["all"]).collect::<Vec<_>>().join(".")))
+            .collect();
+        for (module, function) in &keys {
+            if let Applied::Value(v) = self.catalog_call(frame, c, (name, module, function), Some(this), args, &keyed) {
+                return Some(if assoc.many { v } else { Value { class: Some(model.to_owned()), itself: None, ..v } });
+            }
+        }
+        None
     }
 
     /// Ruby's own method that hands back the relation `this` of `class` (`tap`), or a copy of it (`dup`), when the class

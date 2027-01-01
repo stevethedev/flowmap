@@ -2056,6 +2056,67 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         ("app/models/order.rb", "class Order < ApplicationRecord\n  def pay\n    update(paid: true)\n  end\nend\n"),
     ];
 
+    const STORIES: [(&str, &str); 3] = [
+        (
+            "app/models/story.rb",
+            "class Story < ApplicationRecord\n  has_many :comments\n  has_many :notes, class_name: \"Comment\"\n  belongs_to :user\n\n  \
+             def flag_notes\n    notes.each { |n| n.flag }\n  end\nend\n",
+        ),
+        (
+            "app/models/comment.rb",
+            "class Comment < ApplicationRecord\n  belongs_to :story\n\n  def flag\n    update(flagged: true)\n  end\nend\n",
+        ),
+        ("app/models/user.rb", "class User < ApplicationRecord\n  def notify\n    update(notified: true)\n  end\nend\n"),
+    ];
+
+    // An association is asked of the Database, given the record it is read on: `has_many` hands back a relation of its
+    // model, so a block over it is yielded one of its records, and `belongs_to` one of its model's objects.
+    #[test]
+    fn an_association_hands_on_its_model_s_records() {
+        let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
+                 story.comments.each { |c| c.flag }\n    story.user.notify\n    story.flag_notes\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], STORIES[0], STORIES[1], STORIES[2], ("app/controllers/stories_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+        let show = "exchange app/controllers/stories_controller.rb#StoriesController#show -> ";
+        assert!(t.contains(&format!("{show}app/models/comment.rb#Comment#flag : ")), "{t}");
+        assert!(t.contains(&format!("{show}app/models/user.rb#User#notify : ")), "{t}");
+        // `notes` in the model's own method, named `class_name: "Comment"`.
+        assert!(t.contains("exchange app/models/story.rb#Story#flag_notes -> app/models/comment.rb#Comment#flag : "), "{t}");
+        let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert!(models.contains(&Some("Comment".to_owned())) && models.contains(&Some("User".to_owned())), "{models:?}\n{t}");
+        // What the Database is given for the association is the story it is read on.
+        let asked = t.lines().find(|l| l.starts_with(&format!("{show}actor:Database : {{story}} -> {{comments()}}")));
+        assert!(asked.is_some(), "{t}");
+    }
+
+    // A symbol block naming an association (`map(&:user)`) reads it on each record.
+    #[test]
+    fn a_symbol_block_naming_an_association_reads_it() {
+        let c = "class StoriesController < ActionController::Base\n  def index\n    render(json: Story.where(open: true).map(&:user))\n  end\nend\n";
+        let src = [RECORDS[0], STORIES[0], STORIES[1], STORIES[2], ("app/controllers/stories_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert!(models.contains(&Some("User".to_owned())), "{models:?}\n{t}");
+    }
+
+    // A method of the model's own of the association's name answers instead, and a polymorphic `belongs_to` names no
+    // model, so a call on what it hands back is of no known class.
+    #[test]
+    fn an_association_gives_way_to_a_method_and_names_no_polymorphic_model() {
+        let story = "class Story < ApplicationRecord\n  has_many :comments\n  belongs_to :target, polymorphic: true\n\n  \
+                     def comments(limit)\n    [limit]\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
+                 story.target.flag\n    render(json: story.comments(params[:n]))\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/story.rb", story), STORIES[1], ("app/controllers/stories_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> app/models/story.rb#Story#comments : "), "{t}");
+        assert!(t.contains("dynamic-dispatch story.target.flag"), "{t}");
+    }
+
     // A relation written to a field is one still where the field is read (`@orders.each` in another method).
     #[test]
     fn a_relation_in_a_field_hands_on_its_records() {
