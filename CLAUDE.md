@@ -191,12 +191,16 @@ npm run changeset                                # a changelog note for a change
   `write_attribute`, `[]=`) change its object in place (`changes`), on an object of the model or on `self` in its own
   methods (`self_call`), unless the code defines the method: what `save` sends carries them, and a field holding the
   object is written (`@story.attributes = story_params`). A model's query that hands back a relation (walk.rs
-  `RELATIONS`: `where`, `all`; the catalog's `[[fluent]]` `Base.order`, `limit`, `includes` and the rest, each a new datum
-  made from what it is given; a scope the code defines) is the model itself (`Value::itself`): a call on it is the class's
-  own (`Order.where(…).first` asks the Database with the relation, `.open` runs the scope), and a block Ruby's own method
-  runs over it (`OVER`) is yielded one of the model's objects, then `find`/`detect` hands back that object,
-  `select`/`reject`/`each` the relation, `map`/`flat_map`/`filter_map` what the block made. `Value::or` keeps a
-  relation against an empty side (a scope that may be `nil`), and a field holding one keeps it (`Walk::store_relations`).
+  `RELATIONS`: `where`, `all`, of a class from `ActiveRecord` only; the catalog's `[[fluent]]` `Base.order`, `limit`,
+  `includes` and the rest, each a new datum made from what it is given, which asks the Database, as `Base.all` is asked,
+  only when it starts the relation (`Order.order(:id)`); a scope the code defines) is the model itself
+  (`Value::itself`): a call on it is the class's own (`Order.where(…).first` asks the Database with the relation,
+  `.open` runs the scope; `tap`, `then`, `dup` keep the relation, `on_relation`, unless the class defines them), and
+  a block Ruby's own method runs over it (`OVER`) is yielded one of the model's objects (`each_with_index` an index
+  beside it), then `find`/`detect` hands back that object, `each` the relation, `select`/`reject`/`filter` and
+  `map`/`flat_map`/`filter_map` an Array of no class (the records kept, or what the block made). `Value::or` keeps a
+  relation against an empty side (a scope that may be `nil`), and a field holding one keeps it while nothing else is
+  written to it (`Walk::store_relations`).
   An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
@@ -204,7 +208,8 @@ npm run changeset                                # a changelog note for a change
   read, so a field counts whether its template shows it or not. Not yet for callbacks: callback objects, `validate
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, one table for a
   model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), associations as relations
-  (`story.comments.each`), `scope :x, -> { }` (made at run time), a relation's value answers (`count`, `pluck`: still
+  (`story.comments.each`), `scope :x, -> { }` (made at run time), an Array's elements' class (`select { … }.each` is a
+  `dynamic-dispatch` gap), a relation's value answers (`count`, `pluck`: still
   of the model's class), Rails' logger, mailers, a rollback raised in a method a transaction's block calls (it does not end the
   block, so a later send counts), a `next` or `return` in an `ensure` that swallows a raised exception (a `raise`
   counts as a send), association writers on a saved record (`story.tags = …` saves at

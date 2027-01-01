@@ -241,8 +241,9 @@ function = "Job.perform_in"
 payload = 1
 actor = "Queue"
 
-# What builds a model's query (`Order.where(open: true).order(:id).limit(5)`) asks the Database nothing yet: it hands
-# back the relation, the model's own, whose next query is asked (Rule 6.12).
+# What builds a model's query (`Order.where(open: true).order(:id).limit(5)`) hands back the relation, the model's own
+# (Rule 6.12): chained on a relation it asks nothing new; one that starts a relation (`Order.order(:id)`) asks for the
+# records whoever `Base.all` is asked of.
 [[fluent]]
 module = "ActiveRecord"
 function = "Base.distinct"

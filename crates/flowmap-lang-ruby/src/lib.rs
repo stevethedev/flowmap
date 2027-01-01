@@ -2094,13 +2094,13 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert_eq!(functions, BTreeSet::from(["Base.first", "Base.update", "Base.where"]), "{t}");
     }
 
-    // What Ruby's own method over a relation hands back (`OVER`): `find` one of its records, `select` the relation, `map`
-    // what the block made; a relation's next query is asked with the relation, and a scope that may hand back `nil`
+    // What Ruby's own method over a relation hands back (`OVER`): `find` one of its records, `each` the relation (and
+    // `each_with_index` yields the index beside the record), `map` what the block made; a relation's next query is asked with the relation, and a scope that may hand back `nil`
     // still hands back its relation.
     #[test]
     fn a_block_over_a_relation_hands_back_what_its_method_does() {
         let order = "class Order < ApplicationRecord\n  def pay\n    update(paid: true)\n  end\n\n  def self.pick(flag)\n    if flag\n      where(open: true)\n    end\n  end\nend\n";
-        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.where(open: true).find { |o| o.paid }.pay\n    Order.where(open: true).select { |o| o.paid }.each { |o| o.pay }\n    totals = Order.where(open: params[:open]).map { |o| o.total }\n    days = Order.where(day: params[:day])\n    days.first\n    Order.pick(params[:flag]).each { |o| o.pay }\n    render(json: totals)\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.where(open: true).find { |o| o.paid }.pay\n    Order.where(open: true).each_with_index { |o, i| o.pay }\n    totals = Order.where(open: params[:open]).map { |o| o.total }\n    days = Order.where(day: params[:day])\n    days.first\n    Order.pick(params[:flag]).each { |o| o.pay }\n    render(json: totals)\n  end\nend\n";
         let src = [RECORDS[0], ("app/models/order.rb", order), ("app/controllers/orders_controller.rb", c)];
         let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
         let t = m.trace_at(Level::Function).to_string();
@@ -2115,6 +2115,82 @@ annotate store:app.rb#App.@a : updates {a} from {x}
                 &format!("{index}actor:Database : {{days}} -> {{first()}}"),
             ],
         );
+    }
+
+    // A field once given something other than a relation (`params[:items]`) may hold that instead: its elements are of
+    // no known class.
+    #[test]
+    fn a_field_given_other_data_is_no_longer_only_a_relation() {
+        let c = "class OrdersController < ActionController::Base\n  def index\n    @orders = Order.where(open: true)\n    @orders = params[:items]\n    settle\n    head(:ok)\n  end\n\n  def settle\n    @orders.each { |o| o.pay }\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("app/models/order.rb#Order#pay"), "{t}");
+        assert!(t.contains("dynamic-dispatch o.pay"), "{t}");
+    }
+
+    // Only an Active Record model's `where` and `all` hand back a relation: a class another catalog entry answers for
+    // is answered with one of its objects, whose methods run.
+    #[test]
+    fn a_non_model_s_where_answers_one_of_its_objects() {
+        let remote = "class Remote < Api::Base\n  def fetch\n    42\n  end\nend\n";
+        let job = "class SyncJob\n  def perform\n    Remote.where(id: 1).fetch\n  end\nend\n";
+        let src = [("app/models/remote.rb", remote), ("app/jobs/sync_job.rb", job)];
+        let entries = "[[exchange]]\nmodule = \"Api\"\nfunction = \"Base.where\"\nactor = \"Server\"\n";
+        let m = cataloged(&src, "app/jobs/sync_job.rb#SyncJob#perform", "Queue", entries);
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("exchange app/jobs/sync_job.rb#SyncJob#perform -> app/models/remote.rb#Remote#fetch : "), "{t}");
+    }
+
+    // `tap` hands its block the relation and hands it back, and `dup` copies it: the copy is the model's relation too.
+    #[test]
+    fn tap_and_dup_keep_a_relation() {
+        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.where(open: true).tap { |r| r.each { |o| o.pay } }\n    Order.where(open: true).dup.each { |o| o.pay }\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("gap "), "{t}");
+        let index = "exchange app/controllers/orders_controller.rb#OrdersController#index -> app/models/order.rb#Order#pay : ";
+        assert_eq!(t.lines().filter(|l| l.starts_with(index)).count(), 2, "{t}");
+    }
+
+    // A scope named as Ruby's own method is (`def self.freeze`) is the one a relation runs.
+    #[test]
+    fn a_model_s_own_method_wins_over_ruby_s_on_a_relation() {
+        let order = "class Order < ApplicationRecord\n  def self.freeze\n    where(frozen: true)\n  end\nend\n";
+        let c =
+            "class OrdersController < ActionController::Base\n  def index\n    Order.where(open: true).freeze\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/order.rb", order), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(
+            t.contains("exchange app/controllers/orders_controller.rb#OrdersController#index -> app/models/order.rb#Order.freeze : "),
+            "{t}"
+        );
+    }
+
+    // A query that starts a relation on the model (`Order.order(…)`) asks the Database for its records, as `where` does;
+    // one chained on a relation asks nothing new.
+    #[test]
+    fn a_fluent_query_on_the_model_asks_the_database() {
+        let c = "class OrdersController < ActionController::Base\n  def index\n    ids = Order.order(params[:sort]).map { |o| o.id }\n    render(json: ids)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let asks: Vec<(Option<String>, Option<String>)> =
+            m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| (t.function, t.model)).collect();
+        assert_eq!(asks, vec![(Some("Base.order".to_owned()), Some("Order".to_owned()))], "{t}");
+    }
+
+    // With a block, `select` and `map` hand back an Array, not a relation: its `first` is Ruby's own, asked of no one.
+    #[test]
+    fn a_block_s_array_over_a_relation_is_not_a_relation() {
+        let c = "class OrdersController < ActionController::Base\n  def index\n    @a = Order.where(open: true).select { |o| o.paid }.first\n    @b = Order.where(open: true).map { |o| o }.first\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let functions: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.function).collect();
+        assert_eq!(functions, BTreeSet::from([Some("Base.where".to_owned())]), "{t}");
     }
 
     // Rule 6.7: a model's query and its saves are asked of the Database, keyed by the outside class its class comes
