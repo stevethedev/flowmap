@@ -836,8 +836,7 @@ fn rails_routes_and_jobs_are_found_and_each_analyzes() {
     // The built-in catalog: `params` is what the Client gives, what `render` is handed goes back to it, and the
     // model asks the Database and hands the Queue its job, keyed by the outside classes the code's own come from.
     for line in [
-        "exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#create : ∅ -> {order, status}",
-        "exchange app/controllers/orders_controller.rb#OrdersController#create -> actor:Client : ∅ -> {item}",
+        "exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#create : {params} -> {order, status}",
         "exchange app/models/order.rb#Order.place -> actor:Database : {item} -> {order}",
         "exchange app/models/order.rb#Order.place -> actor:Queue : {id()} -> ∅",
         "annotate app/controllers/orders_controller.rb#OrdersController#create : delivers {order, status}",

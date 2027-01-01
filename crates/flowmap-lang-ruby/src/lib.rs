@@ -121,12 +121,26 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
         given.insert(d);
     }
     let action = in_controller(&index, m);
+    // The request's `params`, which the Client gives an action (Rule 6.10).
+    let request = action.then(|| {
+        walk.given(Datum {
+            name: Some("params".to_owned()),
+            site: Some(at.clone()),
+            at: Some(at.clone()),
+            locals: vec![(entry.entry.clone(), "params".to_owned())],
+            ..Datum::default()
+        })
+    });
+    walk.params = request;
     // Rails runs a controller's filters around its action, and renders its view when it renders nothing itself.
     let run = action.then(|| {
         let (before, after) = m.owner.as_deref().map(|owner| index.filters(owner, &m.name)).unwrap_or_default();
         Action { before, after }
     });
     let (mut got, changes) = walk.enter(Callee::defined(file, m), params, run.as_ref());
+    if let Some(d) = request.filter(|_| changes.params) {
+        given.insert(d);
+    }
     let mut parts = walk.parts;
     // Rails sends what a controller's action renders or redirects to, not what the action returns.
     if action {
@@ -171,8 +185,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
 /// `ActionController::API`). Facts do not record visibility, so a private helper (`story_params`) counts too: an entry
 /// on one gets back only what it delivered and changed.
 fn in_controller(index: &Index<'_>, m: &MethodFact) -> bool {
-    let Some(owner) = m.owner.as_deref().filter(|_| !m.singleton) else { return false };
-    index.outside_ancestors(owner, false).iter().any(|a| a.starts_with("ActionController::"))
+    m.owner.as_deref().filter(|_| !m.singleton).is_some_and(|o| index.controller(o))
 }
 
 /// What `suggest` finds, each with an id of its own: a base taken twice is `-2` the second time, or the next number
@@ -2085,14 +2098,13 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         has(
             &t,
             &[
-                "actor Client : answers Base.params",
-                "exchange app/controllers/orders_controller.rb#OrdersController#show -> actor:Client : ∅ -> {params()}",
-                "exchange app/controllers/orders_controller.rb#OrdersController#show -> actor:Database : {params()} -> {order}",
+                "exchange app/controllers/orders_controller.rb#OrdersController#show -> actor:Database : {id?} -> {order}",
                 "annotate app/controllers/application_controller.rb#ApplicationController#show_json : delivers {order}",
                 "exchange app/controllers/orders_controller.rb#OrdersController#show -> app/controllers/application_controller.rb#ApplicationController#show_json : {order} -> {order}",
-                "exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#show : ∅ -> {order}",
+                "exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#show : {params} -> {order}",
             ],
         );
+        assert!(!t.contains("answers Base.params"), "the action asks the Client for its params:\n{t}");
     }
 
     // Rule 6.8: a job enqueued is handed to the Queue, by ActiveJob or Sidekiq.
@@ -2271,7 +2283,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
             t.lines().find_map(|l| l.strip_prefix(entry.as_str())).unwrap_or_else(|| panic!("no entry line in\n{t}")).to_owned()
         };
         assert_eq!(got("app/controllers/posts_controller.rb#PostsController#create"), "∅ -> {\"/posts\"}");
-        assert_eq!(got("app/controllers/posts_controller.rb#PostsController#show"), "∅ -> {204}");
+        assert_eq!(got("app/controllers/posts_controller.rb#PostsController#show"), "{params} -> {204}");
     }
 
     // Rails runs a controller's filters around its action, in the action's frame: a concern's `included` filter, the
@@ -2305,11 +2317,11 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         has(
             &create,
             &[
-                &format!("exchange {c}#create -> app/controllers/concerns/auth.rb#Auth#authenticate : ∅ -> ∅"),
+                &format!("exchange {c}#create -> app/controllers/concerns/auth.rb#Auth#authenticate : {{params}} -> ∅"),
                 &format!("exchange app/controllers/concerns/auth.rb#Auth#authenticate -> store:{c}#@user : {{find_by()}} -> ∅"),
                 &format!("exchange {c}#create -> store:{c}#@user : ∅ -> {{user}}"),
                 &format!("exchange {c}#create -> store:{c}#@page : {{page?}} -> ∅"),
-                &format!("exchange {c}#create -> app/controllers/application_controller.rb#ApplicationController#track : ∅ -> ∅"),
+                &format!("exchange {c}#create -> app/controllers/application_controller.rb#ApplicationController#track : {{params}} -> ∅"),
                 // What a filter returns is dropped, but what it redirects to is the Client's.
                 &format!(
                     "exchange {c}#create -> app/controllers/application_controller.rb#ApplicationController#require_login : ∅ -> {{path}}"
@@ -2348,7 +2360,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         has(
             &show,
             &[
-                &format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\", comments, post}}"),
+                &format!("exchange actor:Client -> {c}#show : {{params}} -> {{\"/login\", comments, post}}"),
                 &format!("exchange {c}#show -> store:{c}#@comments : ∅ -> {{comments}}"),
                 &format!("exchange {c}#show -> store:{c}#@post : ∅ -> {{post}}"),
                 &format!("annotate {c}#show : delivers {{comments, post}}"),
@@ -2361,12 +2373,99 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         );
         assert!(!show.contains(&format!("show -> store:{c}#@tracked")), "an after filter's field is rendered:\n{show}");
         let destroy = trace("destroy");
-        has(&destroy, &[&format!("exchange actor:Client -> {c}#destroy : ∅ -> {{\"/\", \"/login\"}}")]);
+        has(&destroy, &[&format!("exchange actor:Client -> {c}#destroy : {{params}} -> {{\"/\", \"/login\"}}")]);
         // Not an action: a job's `perform` renders nothing.
         let job = ("app/jobs/sync_job.rb", "class SyncJob < ActiveJob::Base\n  def perform(id)\n    @post = Post.find(id)\n  end\nend\n");
         let src = [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), job];
         let t = cataloged(&src, "app/jobs/sync_job.rb#SyncJob#perform", "Queue", "").trace_at(Level::Function).to_string();
         has(&t, &["exchange actor:Queue -> app/jobs/sync_job.rb#SyncJob#perform : {id} -> {find()}"]);
+    }
+
+    // A request's `params` are what the Client gives the action: one datum, read by the action, its filters and its
+    // helpers, each handed it by the box that calls it, not asked of the Client. A key read from it is that key's part.
+    // An action that reads none is given none.
+    #[test]
+    fn the_client_gives_an_action_its_params() {
+        let posts = "class PostsController < ActionController::Base\n  before_action :find_post, only: :show\n\n  def show\n    page = params.fetch(:page)\n    render(json: [@post, page])\n  end\n\n  def index\n    render(json: Post.all)\n  end\n\n  def find_post\n    @post = Post.find(post_id)\n  end\n\n  def post_id\n    params[:id]\n  end\nend\n";
+        let src =
+            [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), ("app/controllers/posts_controller.rb", posts)];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let trace = |action: &str| cataloged(&src, &format!("{c}#{action}"), "Client", "").trace_at(Level::Function).to_string();
+        let show = trace("show");
+        // A key bound from it is its part too: what the action renders is made from it.
+        has(
+            &show,
+            &[
+                &format!("exchange actor:Client -> {c}#show : {{params}} -> {{json}}"),
+                &format!("annotate {c}#show : creates {{json}} from {{page, post}}"),
+                "part page of params",
+            ],
+        );
+        has(
+            &show,
+            &[
+                &format!("exchange {c}#show -> {c}#find_post : {{params}} -> ∅"),
+                &format!("exchange {c}#find_post -> {c}#post_id : {{params}} -> {{id?}}"),
+                // A key read from `params`, bound or not, is that key's part.
+                &format!("exchange {c}#find_post -> actor:Database : {{id?}} -> {{find()}}"),
+            ],
+        );
+        assert!(!show.contains("-> actor:Client :"), "the action asks the Client:\n{show}");
+        let index = trace("index");
+        assert!(index.lines().any(|l| l.starts_with(&format!("exchange actor:Client -> {c}#index : ∅ -> "))), "{index}");
+    }
+
+    // Outside an action, a controller's own method (`def self.x`) asks the Client for `params` (the catalog's
+    // `*.params`), and code of another class an action reaches (a mailer's `params` are its own) is not given the
+    // request's.
+    #[test]
+    fn params_outside_an_action_are_not_the_requests() {
+        let c = "class PostsController < ActionController::Base\n  def self.token\n    params[:token]\n  end\nend\n";
+        let src = [RECORDS[0], ("app/controllers/posts_controller.rb", c)];
+        let p = "app/controllers/posts_controller.rb#PostsController";
+        let t = cataloged(&src, &format!("{p}.token"), "Client", "").trace_at(Level::Function).to_string();
+        has(&t, &["actor Client : answers Base.params", &format!("exchange {p}.token -> actor:Client : ∅ -> {{params()}}")]);
+        let m = "class NoticeMailer < ActionMailer::Base\n  def notice\n    @who = params[:who]\n  end\nend\n";
+        let c = "class PostsController < ActionController::Base\n  def show\n    NoticeMailer.new.notice\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/mailers/notice_mailer.rb", m), ("app/controllers/posts_controller.rb", c)];
+        let t = cataloged(&src, &format!("{p}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                &format!("exchange actor:Client -> {p}#show : ∅ -> {{:ok}}"),
+                &format!("exchange {p}#show -> app/mailers/notice_mailer.rb#NoticeMailer#notice : {{NoticeMailer.new()}} -> {{who?}}"),
+            ],
+        );
+    }
+
+    // A method defined at the top level runs on the `self` that called it: called from an action, its `params` are
+    // the request's, and its instance variables are the controller's.
+    #[test]
+    fn a_top_level_method_runs_on_its_callers_self() {
+        let h = "def current_id\n  @seen = true\n  params[:id]\nend\n";
+        let c = "class PostsController < ActionController::Base\n  def show\n    @post = Post.find(current_id)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            ("lib/helpers.rb", h),
+            ("app/controllers/posts_controller.rb", c),
+        ];
+        let p = "app/controllers/posts_controller.rb#PostsController";
+        let t = cataloged(&src, &format!("{p}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                &format!("exchange {p}#show -> lib/helpers.rb#current_id : {{params}} -> {{id?}}"),
+                &format!("exchange {p}#show -> actor:Database : {{id?}} -> {{find()}}"),
+                &format!("exchange lib/helpers.rb#current_id -> store:{p}#@seen : {{true}} -> ∅"),
+            ],
+        );
+        assert!(t.lines().any(|l| l.starts_with(&format!("exchange actor:Client -> {p}#show : {{params}} -> "))), "{t}");
+        // Called from the class's own method, it runs on the class: its instance variables are the class's own.
+        let c = "class PostsController < ActionController::Base\n  def self.find_current\n    current_id\n  end\nend\n";
+        let src = [RECORDS[0], ("lib/helpers.rb", h), ("app/controllers/posts_controller.rb", c)];
+        let t = cataloged(&src, &format!("{p}.find_current"), "Client", "").trace_at(Level::Function).to_string();
+        has(&t, &[&format!("exchange lib/helpers.rb#current_id -> store:{p}.@seen : {{true}} -> ∅")]);
     }
 
     // A before filter that sends a response on every path (`render`, `redirect_to`, `head`, here or in a helper, or
@@ -2393,22 +2492,22 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(!index.contains("#find_post") && !index.contains("@posts"), "{index}");
         // Sends on one path only: the action runs and renders its view.
         let edit = trace("edit");
-        has(&edit, &[&format!("exchange actor:Client -> {c}#edit : ∅ -> {{\"/denied\", post}}")]);
+        has(&edit, &[&format!("exchange actor:Client -> {c}#edit : {{params}} -> {{\"/denied\", post}}")]);
         assert!(edit.contains(&format!("{c}#track")), "{edit}");
         // Returns early on one path: the action runs.
         let new = trace("new");
-        has(&new, &[&format!("exchange actor:Client -> {c}#new : ∅ -> {{post}}")]);
+        has(&new, &[&format!("exchange actor:Client -> {c}#new : {{params}} -> {{post}}")]);
         // An action that sends on one branch renders its view on the other; one that sends on both renders none.
         let update = trace("update");
-        has(&update, &[&format!("exchange actor:Client -> {c}#update : ∅ -> {{\"/p\", post}}")]);
+        has(&update, &[&format!("exchange actor:Client -> {c}#update : {{params}} -> {{\"/p\", post}}")]);
         let destroy = trace("destroy");
-        has(&destroy, &[&format!("exchange actor:Client -> {c}#destroy : ∅ -> {{\"/d\", :gone}}")]);
+        has(&destroy, &[&format!("exchange actor:Client -> {c}#destroy : {{params}} -> {{\"/d\", :gone}}")]);
         // A send the walk does not place on a path (a `case … in` branch, a lambda held) may not happen.
         let feed = trace("feed");
-        has(&feed, &[&format!("exchange actor:Client -> {c}#feed : ∅ -> {{\"/admin\", \"/l\", later, post}}")]);
+        has(&feed, &[&format!("exchange actor:Client -> {c}#feed : {{params}} -> {{\"/admin\", \"/l\", later, post}}")]);
         // The arguments of a safe-navigation call run only when its receiver is not nil.
         let ping = trace("ping");
-        has(&ping, &[&format!("exchange actor:Client -> {c}#ping : ∅ -> {{\"/x\", post}}")]);
+        has(&ping, &[&format!("exchange actor:Client -> {c}#ping : {{params}} -> {{\"/x\", post}}")]);
         // One that raises on every path renders no view.
         let archive = trace("archive");
         assert!(!archive.contains(&format!("{c}#archive -> store:{c}#@post")), "{archive}");
@@ -2457,7 +2556,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         has(
             &show,
             &[
-                &format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\", post, site}}"),
+                &format!("exchange actor:Client -> {c}#show : {{params}} -> {{\"/login\", post, site}}"),
                 &format!("exchange {c}#show -> {c}#open? : ∅ -> ∅"),
                 &format!("exchange {c}#show -> {c}#admin? : ∅ -> ∅"),
                 &format!("exchange {c}#show -> {c}#audit : ∅ -> ∅"),

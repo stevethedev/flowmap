@@ -253,6 +253,8 @@ struct Frame<'a> {
     block_name: Option<String>,
     /// Whether it has sent the use case's actor a response on every path (`render`, `redirect_to`, `head`, `raise`).
     sent: Sent,
+    /// Whether it, or a call below it, read the request's `params`: the box that calls it hands them to it.
+    request: bool,
 }
 
 /// Whether every path through a body so far sends a response (`now`: true too where no path reaches, after a
@@ -317,6 +319,8 @@ pub(crate) struct Changes {
     pub(crate) delivered: BTreeSet<D>,
     /// Whether it sent the use case's actor a response on every path.
     pub(crate) sends: bool,
+    /// Whether it, or a call below it, read the request's `params`.
+    pub(crate) params: bool,
 }
 
 /// The outside names a call that leaves the code is keyed by in the catalog, nearest first, and whether one no entry
@@ -465,6 +469,9 @@ pub(crate) struct Walk<'a, 't> {
     /// The blocks lent to the code's methods running, innermost last.
     blocks: Vec<Lent<'a>>,
     later: BTreeSet<(String, D)>,
+    /// The `params` the use case's actor gives a controller's action: what `params` reads in the action, its filters
+    /// and what they call, in place of asking the actor for them.
+    pub(crate) params: Option<D>,
     pub(crate) parts: Parts,
 }
 
@@ -488,6 +495,7 @@ impl<'a, 't> Walk<'a, 't> {
             held_in: BTreeMap::new(),
             blocks: Vec::new(),
             later: BTreeSet::new(),
+            params: None,
             parts: Parts::default(),
         }
     }
@@ -538,6 +546,7 @@ impl<'a, 't> Walk<'a, 't> {
             block: Given::None,
             block_name: callee.fact.params.iter().find(|p| p.kind == ParamKind::Block).map(|p| p.name.clone()),
             sent: Sent::default(),
+            request: false,
         }
     }
 
@@ -585,7 +594,7 @@ impl<'a, 't> Walk<'a, 't> {
         }
         self.stack.pop();
         let sends = frame.sent.always();
-        (frame.returned.or(tail), Changes { updated: frame.updated, delivered: frame.delivered, sends })
+        (frame.returned.or(tail), Changes { updated: frame.updated, delivered: frame.delivered, sends, params: frame.request })
     }
 
     /// The call `callee`, made in `frame` on `this` with `args` and `block`: an exchange (Rule 1.1), and the callee
@@ -609,7 +618,7 @@ impl<'a, 't> Walk<'a, 't> {
             self.parts.gaps.insert((frame.id.clone(), format!("depth-limit {id} not entered")));
         }
         let mut yielded = BTreeSet::new();
-        let (got, Changes { updated, delivered, sends }) = match block {
+        let (got, Changes { updated, delivered, sends, params }) = match block {
             Handed::Block(node) if !entered => {
                 self.bind_block(frame, &node, Args::default());
                 let sent = frame.sent.now;
@@ -650,6 +659,11 @@ impl<'a, 't> Walk<'a, 't> {
         back.extend(&delivered);
         frame.delivered.extend(delivered);
         frame.sent.now |= sends;
+        // A callee that read the request's `params` was handed them, and so was this box.
+        if let Some(d) = self.params.filter(|_| params) {
+            given.insert(d);
+            frame.request = true;
+        }
         // A change is got back by every caller that passed the datum in (Rule 5.4). The caller changes only what it
         // had before the call: a datum made and changed below it is part of what the call made (Rule 5.6).
         for (d, from) in updated {
@@ -1997,21 +2011,49 @@ impl<'a, 't> Walk<'a, 't> {
         out
     }
 
+    /// An inline hash read (`h[:k]`, `h.fetch(:k)`, `h.dig(:k)`) is the hash: what a literal put under the key, else
+    /// the hash itself (Rule 4.4). A store's key is a part of its datum, read from the store (Rule 3.3), and a key of
+    /// the request's `params` is its part, bound or not: what the Client sent under it. `None` for any other call.
+    fn key_read(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>) -> Option<Value> {
+        let (key, optional) = hash_read(c)?;
+        let receiver = c.receiver()?;
+        if let Some(part) = self.field_part(frame, &receiver, &key, optional) {
+            self.arguments(frame, c.arguments());
+            return Some(part);
+        }
+        let whole = self.expr(frame, &receiver);
+        self.arguments(frame, c.arguments());
+        if let Some(d) = self.params.filter(|d| whole.data.len() == 1 && whole.data.contains(d)) {
+            let part = self.part(d, &key, false, optional);
+            if let Some(x) = self.parts.data.get_mut(part) {
+                x.name.get_or_insert(key);
+            }
+            return Some(Value::of(part));
+        }
+        Some(whole.fields.get(&key).cloned().unwrap_or(whole))
+    }
+
+    /// The request's `params`, which the use case's actor gave an action, for `params` with no receiver that the code
+    /// does not define, read while `self` is a controller (a mailer's `params` are its own): the box reads them, so
+    /// the box calling it hands them to it.
+    fn request_params(&self, frame: &mut Frame<'a>, c: &CallNode<'a>, name: &str, found: &Found<'_>) -> Option<D> {
+        let d = self.params.filter(|_| {
+            !frame.singleton
+                && c.arguments().is_none()
+                && name == "params"
+                && matches!(found, Found::None)
+                && frame.me.as_deref().is_some_and(|o| self.index.controller(o))
+        })?;
+        frame.request = true;
+        frame.inset.insert(d);
+        Some(d)
+    }
+
     fn call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>) -> Value {
         let name = text(&c.name());
         let at = c.location();
-        // An inline hash read is the hash: what a literal put under the key, else the hash itself (Rule 4.4).
-        if let Some((key, optional)) = hash_read(c)
-            && let Some(receiver) = c.receiver()
-        {
-            // A store's key is a part of its datum, read from the store (Rule 3.3).
-            if let Some(part) = self.field_part(frame, &receiver, &key, optional) {
-                self.arguments(frame, c.arguments());
-                return part;
-            }
-            let whole = self.expr(frame, &receiver);
-            self.arguments(frame, c.arguments());
-            return whole.fields.get(&key).cloned().unwrap_or(whole);
+        if let Some(v) = self.key_read(frame, c) {
+            return v;
         }
         let receiver = c.receiver();
         if let Some(changed) = receiver.as_ref().and_then(|r| self.mutated(frame, r, &name)) {
@@ -2033,9 +2075,19 @@ impl<'a, 't> Walk<'a, 't> {
                 return self.attr_call(frame, Field { owner, own: singleton, name: &attr.field }, attr.writes, args, &at, true);
             }
             let found = match found {
-                Found::None if owner.is_some() => self.index.method(None, false, &name),
+                // One defined at the top level runs on the `self` that called it.
+                Found::None if owner.is_some() => match self.index.method(None, false, &name) {
+                    Found::One(callee) => {
+                        let on = owner.as_deref().and_then(|o| self.index.constant(None, o));
+                        Found::One(Callee { on, own: singleton && on.is_some(), ..callee })
+                    }
+                    found => found,
+                },
                 found => found,
             };
+            if let Some(d) = self.request_params(frame, c, &name, &found) {
+                return Value::of(d);
+            }
             let this = frame.this.clone();
             // Its keys are only needed for a call that leaves the code.
             let keyed = if matches!(found, Found::None) { self.self_keyed(owner.as_deref(), singleton) } else { Keyed::default() };

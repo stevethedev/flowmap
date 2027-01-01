@@ -11,7 +11,9 @@
 # `ActiveRecord` / `Base.save`), then, with no receiver, by `Kernel` (`puts` is `Kernel` / `puts`).
 # A keyword argument counts as the last argument (`render json: order` hands `render` its payload 0).
 
-# What a request sent: an action reads it from the Client that sent it (Rule 6.7).
+# What a request sent, read outside an action (a controller's own `def self.x`): asked of the Client that sent it
+# (Rule 6.7). An action is given its request's `params` by the Client instead, as one datum its filters and
+# helpers are handed in turn.
 [[exchange]]
 module = "ActionController"
 function = "*.params"
