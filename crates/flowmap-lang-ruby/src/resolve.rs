@@ -360,6 +360,11 @@ impl<'c> Index<'c> {
         self.outside_ancestors(owner, false).iter().any(|a| a.starts_with("ActionController::"))
     }
 
+    /// Whether `owner` is an Active Record model: one of its outside ancestors is `ActiveRecord`'s.
+    pub(crate) fn record(&self, owner: &str) -> bool {
+        self.outside_ancestors(owner, false).iter().any(|a| a.starts_with("ActiveRecord::"))
+    }
+
     /// The outside classes and modules `owner`'s methods (its own when `own`) may come from, nearest first, as
     /// written: for each of its ancestors, what it extends (for its own) or prepends and includes, the last first,
     /// then its outside superclass. `class Order < ApplicationRecord` with `ApplicationRecord < ActiveRecord::Base`

@@ -179,7 +179,11 @@ npm run changeset                                # a changelog note for a change
   `permit` makes a copy, as Rails does, whose keys are still the request's parts but whose changes change no request
   (`Walk::permitted`; `permit!` hands back the request's own). Only code running on a controller reads it (a
   mailer's `params` are its own); outside an action (a controller's own
-  `def self.x`) `params` is still asked of the Client (the catalog's `*.params`). An action
+  `def self.x`) `params` is still asked of the Client (the catalog's `*.params`). A model's attribute writers (a class from
+  `ActiveRecord`: resolve.rs `Index::record`; walk.rs `writes_attributes`: `title=`, `attributes=`, `assign_attributes`,
+  `write_attribute`, `[]=`) change its object in place (`changes`), on an object of the model or on `self` in its own
+  methods (`self_call`), unless the code defines the method: what `save` sends carries them, and a field holding the
+  object is written (`@story.attributes = story_params`). An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
   written so far, by it, its filters or their callees, and delivers it (`implicit_render`, `Action`). Views are not

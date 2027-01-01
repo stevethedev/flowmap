@@ -2106,6 +2106,50 @@ impl<'a, 't> Walk<'a, 't> {
         Some(d)
     }
 
+    /// A call with no receiver, or on `self`: one of `self`'s methods, else a method defined at the top level.
+    fn self_call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, name: &str) -> Value {
+        let at = c.location();
+        let args = self.arguments(frame, c.arguments());
+        let (owner, singleton) = (frame.me.clone(), frame.singleton);
+        // `new` in a class's singleton method makes one of that class.
+        if let Some(class) = owner.as_deref().filter(|_| singleton && name == "new") {
+            let block = self.handed(frame, c);
+            return self.construct(frame, class, args, &at, block);
+        }
+        let found = self.index.method(owner.as_deref(), singleton, name);
+        if let (Found::None, Some(owner)) = (&found, owner.as_deref())
+            && let Some(attr) = self.index.attr(owner, singleton, name)
+        {
+            return self.attr_call(frame, Field { owner, own: singleton, name: &attr.field }, attr.writes, args, &at, true);
+        }
+        let found = match found {
+            // One defined at the top level runs on the `self` that called it.
+            Found::None if owner.is_some() => match self.index.method(None, false, name) {
+                Found::One(callee) => {
+                    let on = owner.as_deref().and_then(|o| self.index.constant(None, o));
+                    Found::One(Callee { on, own: singleton && on.is_some(), ..callee })
+                }
+                found => found,
+            },
+            found => found,
+        };
+        if let Some(d) = self.request_params(frame, c, name, &found) {
+            return Value::of(d);
+        }
+        let this = frame.this.clone();
+        if !singleton && matches!(found, Found::None) && owner.as_deref().is_some_and(|o| self.index.record(o)) && writes_attributes(name) {
+            return self.changes(frame, c, &this, &args);
+        }
+        // Its keys are only needed for a call that leaves the code.
+        let keyed = if matches!(found, Found::None) { self.self_keyed(owner.as_deref(), singleton) } else { Keyed::default() };
+        // A model saving itself (`save`, `update(paid: true)`) runs its callbacks.
+        let model = owner.clone().filter(|_| !singleton && matches!(found, Found::None));
+        let written = format!("{}{name}", owner.map(|o| o + ".").unwrap_or_default());
+        let got = self.reach(frame, c, found, this.clone(), args, &written, &keyed);
+        self.model_callbacks(frame, model.as_deref(), &this, name, &c.location());
+        got
+    }
+
     fn call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>) -> Value {
         let name = text(&c.name());
         let at = c.location();
@@ -2118,42 +2162,7 @@ impl<'a, 't> Walk<'a, 't> {
         }
         // A call with no receiver, or on `self`, is one of `self`'s methods, else a method defined at the top level.
         if receiver.as_ref().is_none_or(|r| r.as_self_node().is_some()) {
-            let args = self.arguments(frame, c.arguments());
-            let (owner, singleton) = (frame.me.clone(), frame.singleton);
-            // `new` in a class's singleton method makes one of that class.
-            if let Some(class) = owner.as_deref().filter(|_| singleton && name == "new") {
-                let block = self.handed(frame, c);
-                return self.construct(frame, class, args, &at, block);
-            }
-            let found = self.index.method(owner.as_deref(), singleton, &name);
-            if let (Found::None, Some(owner)) = (&found, owner.as_deref())
-                && let Some(attr) = self.index.attr(owner, singleton, &name)
-            {
-                return self.attr_call(frame, Field { owner, own: singleton, name: &attr.field }, attr.writes, args, &at, true);
-            }
-            let found = match found {
-                // One defined at the top level runs on the `self` that called it.
-                Found::None if owner.is_some() => match self.index.method(None, false, &name) {
-                    Found::One(callee) => {
-                        let on = owner.as_deref().and_then(|o| self.index.constant(None, o));
-                        Found::One(Callee { on, own: singleton && on.is_some(), ..callee })
-                    }
-                    found => found,
-                },
-                found => found,
-            };
-            if let Some(d) = self.request_params(frame, c, &name, &found) {
-                return Value::of(d);
-            }
-            let this = frame.this.clone();
-            // Its keys are only needed for a call that leaves the code.
-            let keyed = if matches!(found, Found::None) { self.self_keyed(owner.as_deref(), singleton) } else { Keyed::default() };
-            // A model saving itself (`save`, `update(paid: true)`) runs its callbacks.
-            let model = owner.clone().filter(|_| !singleton && matches!(found, Found::None));
-            let written = format!("{}{name}", owner.map(|o| o + ".").unwrap_or_default());
-            let got = self.reach(frame, c, found, this.clone(), args, &written, &keyed);
-            self.model_callbacks(frame, model.as_deref(), &this, &name, &c.location());
-            return got;
+            return self.self_call(frame, c, &name);
         }
         let Some(receiver) = receiver else { return Value::default() };
         let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
@@ -2187,6 +2196,9 @@ impl<'a, 't> Walk<'a, 't> {
             if let Some(attr) = self.index.attr(&class, false, &name) {
                 let on_self = holds_self(frame, &receiver);
                 return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, on_self);
+            }
+            if self.index.record(&class) && writes_attributes(&name) {
+                return self.changes(frame, c, &this, &args);
             }
         } else if let Some(path) = this.path.clone().filter(|p| is_constant || self.goes_to_catalog(frame, c, p, &name)) {
             return self.on_outside(frame, c, &receiver, &this, &args, path);
@@ -3010,6 +3022,13 @@ fn hash_read(c: &CallNode<'_>) -> Option<(String, bool)> {
         _ => return None,
     };
     Some((key, optional))
+}
+
+/// Whether `name` is an Active Record writer of a model's attributes, which changes its object in place:
+/// `attributes=`, `assign_attributes`, `write_attribute`, `post[:title] = x` and a column's writer (`title=`).
+fn writes_attributes(name: &str) -> bool {
+    matches!(name, "assign_attributes" | "write_attribute" | "[]=")
+        || name.strip_suffix('=').is_some_and(|n| !n.is_empty() && n.chars().all(|ch| ch == '_' || ch.is_alphanumeric()))
 }
 
 /// A literal key's text: `:tag`, `"tag"` and `tag:` are `tag`.
