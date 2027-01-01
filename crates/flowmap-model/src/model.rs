@@ -79,6 +79,9 @@ pub struct Exchange {
     /// What the actor's side is called, when the code says: the queue a job is added to,
     /// `order-crm-sync` (design: System view).
     pub target: Option<String>,
+    /// For a call to the Database: the table it reads or writes, when the code names it (a Rails model, `Order`;
+    /// design: System view).
+    pub model: Option<String>,
     /// The call it was made in, while the run goes on: the frontend's own place, which the model does not read.
     pub at: Option<(usize, u32)>,
     /// The call it was made in, `rel:line` (design: Jumping to the code).
@@ -237,6 +240,8 @@ pub struct Touch {
     /// What the actor's side is called: the queue a job goes to, or the queue a stage runs
     /// from.
     pub target: Option<String>,
+    /// The table a Database call reads or writes, when the code names it.
+    pub model: Option<String>,
     pub given: BTreeSet<String>,
     pub got: BTreeSet<String>,
 }
@@ -344,6 +349,7 @@ impl Model {
                 function: x.function.clone(),
                 from_actor,
                 target,
+                model: x.model.clone(),
                 given: labels(&x.given),
                 got: labels(&x.got),
             });

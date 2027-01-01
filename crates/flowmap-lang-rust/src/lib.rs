@@ -210,6 +210,7 @@ fn model(ws: &Workspace, files: &Files, entry: &Entry, catalog: &Catalog, names:
         site: None,
         function: None,
         target: None,
+        model: None,
         at: None,
         line: Some(at),
     });
@@ -281,6 +282,7 @@ fn handled(
         site: None,
         function: None,
         target: None,
+        model: None,
         at: None,
         line: Some(site.to_owned()),
     });

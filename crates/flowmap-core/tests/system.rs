@@ -39,6 +39,10 @@ fn a_ruby_job_one_use_case_enqueues_reaches_its_perform() {
     assert!(lines.contains(&"case:post-orders -> actor:Queue.receipt-job".to_owned()), "{lines:#?}");
     assert!(lines.contains(&"actor:Queue.receipt-job -> case:receipt-job".to_owned()), "{lines:#?}");
     assert!(!lines.iter().any(|l| l.contains("actor:Queue ") || l.ends_with("actor:Queue")), "{lines:#?}");
+    // They meet at the table too: the action creates an `Order` that the job finds.
+    assert!(lines.contains(&"case:post-orders -> actor:Database.Order".to_owned()), "{lines:#?}");
+    assert!(lines.contains(&"case:receipt-job -> actor:Database.Order".to_owned()), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.ends_with("actor:Database")), "{lines:#?}");
 }
 
 #[test]

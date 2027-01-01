@@ -740,6 +740,7 @@ impl<'w> Walk<'w> {
             site: Some(site),
             function: None,
             target: None,
+            model: None,
             at: Some(site),
             line: Some(format!("{}:{}", frame.file, line_of(span))),
         });

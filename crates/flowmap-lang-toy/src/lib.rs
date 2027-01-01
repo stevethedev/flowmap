@@ -127,6 +127,7 @@ impl Walk<'_> {
             site: None,
             function: None,
             target: None,
+            model: None,
             at: None,
             line: Some(line),
         }

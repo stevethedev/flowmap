@@ -172,6 +172,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
         site: None,
         function: None,
         target: None,
+        model: None,
         at: None,
         line: Some(at),
     });
@@ -2105,6 +2106,50 @@ annotate store:app.rb#App.@a : updates {a} from {x}
             ],
         );
         assert!(!t.contains("answers Base.params"), "the action asks the Client for its params:\n{t}");
+    }
+
+    // A model's call to the Database names the model (design: System view): its class's own (`Order.find`), one of
+    // its objects' (`order.save`), or one with no receiver in the model's own methods (`update` in `Order#pay`).
+    #[test]
+    fn a_database_call_names_its_model() {
+        let c = "class OrdersController < ActionController::Base\n  def create\n    order = Order.find(params[:id])\n    order.pay\n    order.save\n    Admin::Audit.create(what: :paid)\n    head(:ok)\n  end\nend\n";
+        let audit = ("app/models/admin/audit.rb", "module Admin\n  class Audit < ApplicationRecord\n  end\nend\n");
+        let src = [RECORDS[0], RECORDS[1], audit, ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", "");
+        let models: Vec<(Option<String>, Option<String>)> =
+            m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| (t.function, t.model)).collect();
+        let named = |f: &str, t: &str| (Some(f.to_owned()), Some(t.to_owned()));
+        assert_eq!(
+            models,
+            [named("Base.find", "Order"), named("Base.update", "Order"), named("Base.save", "Order"), named("Base.create", "Admin::Audit")],
+            "{}",
+            m.trace_at(Level::Function)
+        );
+        // A sink a project's catalog adds for a model (`Order.import(rows)`) names it too.
+        let c =
+            "class OrdersController < ActionController::Base\n  def create\n    Order.import(params[:rows])\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let sink = "[[sink]]\nmodule = \"ActiveRecord\"\nfunction = \"Base.import\"\npayload = 0\nactor = \"Database\"\n";
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", sink);
+        let models: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert_eq!(models, [Some("Order".to_owned())], "{}", m.trace_at(Level::Function));
+        // A concern's call runs on the model that includes it: `Payable#settle` saving an `Order` writes orders.
+        let payable = ("app/models/concerns/payable.rb", "module Payable\n  def settle\n    update(settled: true)\n  end\nend\n");
+        let order = ("app/models/order.rb", "class Order < ApplicationRecord\n  include Payable\nend\n");
+        let c = "class OrdersController < ActionController::Base\n  def create\n    Order.new.settle\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], payable, order, ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", "");
+        let models: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert_eq!(models, [Some("Order".to_owned())], "{}", m.trace_at(Level::Function));
+        // Only the Database has tables: an ActiveRecord call a project sends to another actor names no model.
+        let c = "class OrdersController < ActionController::Base\n  def create\n    Order.reindex(params[:id])\n    Order.broadcast(params[:id])\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let entries = "[[exchange]]\nmodule = \"ActiveRecord\"\nfunction = \"Base.reindex\"\nactor = \"Search\"\n\n\
+                       [[sink]]\nmodule = \"ActiveRecord\"\nfunction = \"Base.broadcast\"\npayload = 0\nactor = \"Cable\"\n";
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", entries);
+        let models: Vec<(String, Option<String>)> =
+            m.touches().into_iter().filter(|t| t.actor != "Client").map(|t| (t.actor, t.model)).collect();
+        assert_eq!(models, [("Search".to_owned(), None), ("Cable".to_owned(), None)], "{}", m.trace_at(Level::Function));
     }
 
     // Rule 6.8: a job enqueued is handed to the Queue, by ActiveJob or Sidekiq.

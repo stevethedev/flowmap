@@ -4,8 +4,8 @@
 //! cases meet.
 //!
 //! Each use case is analyzed on its own; the view joins what each exchanged with actors.
-//! A Prisma model is its own actor, `Database: orderReview`, so the tables show which
-//! use cases they connect. Labels are each use case's own.
+//! A Prisma model is its own actor, `Database.orderReview`, as is a Rails model,
+//! `Database.Order`, so the tables show which use cases they connect. Labels are each use case's own.
 
 use crate::model::Touch;
 use crate::view::{BoxKind, Exchange, View, VisibleBox};
@@ -54,8 +54,8 @@ pub fn kebab_name(s: &str) -> String {
     out.to_owned()
 }
 
-/// The actor a touch reaches: a Prisma model is its own, `Database.orderReview`, and a
-/// named queue its own, `Queue.order-crm-sync`, joined to the stage that runs
+/// The actor a touch reaches: a Prisma model is its own, `Database.orderReview`, as is a model the code names (a
+/// Rails model, `Database.Order`), and a named queue its own, `Queue.order-crm-sync`, joined to the stage that runs
 /// from it (`queues` maps a producer's name to the stage's).
 fn resource(t: &Touch, queues: &BTreeMap<String, String>) -> String {
     if t.actor == "Queue"
@@ -68,6 +68,9 @@ fn resource(t: &Touch, queues: &BTreeMap<String, String>) -> String {
         && let Some((model, _)) = rest.split_once('.')
         && !model.starts_with('$')
     {
+        return format!("{}.{model}", t.actor);
+    }
+    if let Some(model) = &t.model {
         return format!("{}.{model}", t.actor);
     }
     t.actor.clone()
@@ -170,9 +173,25 @@ mod tests {
                 ("Queue", false) => Some("crm-sync".into()),
                 _ => None,
             },
+            model: None,
             given: given.iter().map(ToString::to_string).collect(),
             got: got.iter().map(ToString::to_string).collect(),
         }
+    }
+
+    // Only a queue's name and a Database call's model name a box of their own: a name the walk found for another
+    // actor's receiver (a client passed in as `clients.crm`) is still that one actor. A model goes after a Prisma one.
+    #[test]
+    fn only_queues_and_models_split_an_actor() {
+        let crm = Touch { target: Some("clients".into()), ..touch("CRM", None, false, &["job"], &[]) };
+        let order = Touch { model: Some("Order".into()), ..touch("Database", Some("Base.find"), false, &["id"], &["order"]) };
+        let prisma = Touch { target: Some("prisma".into()), ..touch("Database", Some("PrismaClient.orderReview.create"), false, &[], &[]) };
+        let v = system(&[Case { id: "c".into(), title: "c".into(), touches: vec![crm, order, prisma] }]);
+        let lines: BTreeSet<String> = v.exchanges.iter().map(|x| format!("{} -> {}", x.asker, x.answerer)).collect();
+        assert_eq!(
+            lines,
+            ["case:c -> actor:CRM", "case:c -> actor:Database.Order", "case:c -> actor:Database.orderReview"].map(str::to_owned).into(),
+        );
     }
 
     #[test]
