@@ -2499,6 +2499,19 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let t = cataloged(&src, &format!("{c}#create"), "Client", "").trace_at(Level::Function).to_string();
         has(&t, &[&format!("annotate {c}#post_params : creates {{ps}} from {{post, title?}}"), "part title of post"]);
         assert!(!t.contains("updates {params}"), "a change to the copy updates the request:\n{t}");
+        // `permit!` marks the request's own parameters and hands them back: a change through it is the request's.
+        let posts = posts.replace(".permit(:title)", ".permit!");
+        let src =
+            [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), ("app/controllers/posts_controller.rb", &posts)];
+        let t = cataloged(&src, &format!("{c}#create"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                &format!("exchange {c}#create -> {c}#post_params : {{params}} -> {{params, post}}"),
+                &format!("annotate {c}#post_params : updates {{params}} from {{params}}"),
+            ],
+        );
+        assert!(!t.contains("permit!()"), "`permit!` made a copy:\n{t}");
     }
 
     // Outside an action, a controller's own method (`def self.x`) asks the Client for `params` (the catalog's

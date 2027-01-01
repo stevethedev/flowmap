@@ -2060,8 +2060,8 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// Strong parameters and `dig` on the request's `params` or a part of it (`this`): `require(:post)`, `expect(:id)`
-    /// and `expect(post: [...])` are that key's part, `permit` makes a copy of it, and `dig(:post, :title)` is a part
-    /// of a part, optional.
+    /// and `expect(post: [...])` are that key's part, `permit` makes a copy of it (`permit!` marks it and hands it
+    /// back), and `dig(:post, :title)` is a part of a part, optional.
     fn params_call(&mut self, frame: &Frame<'a>, c: &CallNode<'a>, this: &Value) -> Option<Value> {
         let d = self.request_part(this)?;
         let args: Vec<Node<'_>> = c.arguments().iter().flat_map(|a| a.arguments().iter()).collect();
@@ -2075,11 +2075,12 @@ impl<'a, 't> Walk<'a, 't> {
             })
         };
         match text(&c.name()).as_str() {
-            name @ ("permit" | "permit!") => {
-                let copy = self.copy(frame, this.clone(), None, name, &c.location());
+            "permit" => {
+                let copy = self.copy(frame, this.clone(), None, "permit", &c.location());
                 self.permitted.extend(copy.data.iter().map(|&made| (made, d)));
                 Some(copy)
             }
+            "permit!" => Some(this.clone()),
             "require" | "expect" => Some(Value::of(self.param(d, &first()?, false))),
             "dig" if args.len() > 1 => {
                 let keys = args.iter().map(key_text).collect::<Option<Vec<_>>>()?;
