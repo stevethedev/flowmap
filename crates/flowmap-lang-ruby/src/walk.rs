@@ -258,18 +258,42 @@ struct Frame<'a> {
 }
 
 /// Whether every path through a body so far sends a response (`now`: true too where no path reaches, after a
-/// `return` or `raise`), and whether some `return` left before one was sent (`escaped`).
+/// `return` or `raise`), whether some `return` left before one was sent (`escaped`), whether some `raise
+/// ActiveRecord::Rollback` did (`rolled`: the transaction it leaves swallows it, so that path sends nothing), and
+/// whether some `next` or `break` left the running block before one was (`left`).
 #[derive(Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a path fact of its own scope: the body, the method, a transaction, a block"
+)]
 struct Sent {
     now: bool,
     escaped: bool,
+    rolled: bool,
+    left: bool,
 }
 
 impl Sent {
     /// Whether the body sends on every path out of it.
     const fn always(self) -> bool {
-        self.now && !self.escaped
+        self.now && !self.escaped && !self.rolled
     }
+}
+
+/// Outside methods that always run their block once, where it is written: what it sends is sent on that path.
+const ONCE: [&str; 6] = ["synchronize", "tap", "then", "transaction", "with_lock", "yield_self"];
+
+/// Those of `ONCE` that run their block in a transaction, which swallows `ActiveRecord::Rollback`.
+const IN_TRANSACTION: [&str; 2] = ["transaction", "with_lock"];
+
+/// The exception classes a `rescue` names that catch `ActiveRecord::Rollback` (a bare `rescue` is `StandardError`).
+const CATCH_ROLLBACK: [&str; 4] = ["ActiveRecord::ActiveRecordError", "ActiveRecord::Rollback", "Exception", "StandardError"];
+
+/// What a running rescue caught: a rollback its body raised, with the name it binds it to (`=> e`), or something
+/// else.
+enum Caught {
+    Rollback(Option<Vec<u8>>),
+    Other,
 }
 
 /// The block a running method was given: none, one the walk holds (`Walk::blocks`), or one it cannot see (the
@@ -470,6 +494,12 @@ pub(crate) struct Walk<'a, 't> {
     held_in: BTreeMap<(usize, D), BTreeSet<D>>,
     /// The blocks lent to the code's methods running, innermost last.
     blocks: Vec<Lent<'a>>,
+    /// How many blocks of a transaction (`IN_TRANSACTION`) are running, in any frame: a rollback raised in one of them,
+    /// or in a method one of them calls, ends the transaction, and anywhere else it ends the action as any `raise` does.
+    transactions: usize,
+    /// The rescue clauses running (modifier ones too), innermost last, and what each caught: a bare `raise` in the
+    /// innermost, or `raise e`, raises it again.
+    rescues: Vec<Caught>,
     later: BTreeSet<(String, D)>,
     /// The `params` the use case's actor gives a controller's action: what `params` reads in the action, its filters
     /// and what they call, in place of asking the actor for them.
@@ -499,6 +529,8 @@ impl<'a, 't> Walk<'a, 't> {
             set_up: BTreeMap::new(),
             held_in: BTreeMap::new(),
             blocks: Vec::new(),
+            transactions: 0,
+            rescues: Vec::new(),
             later: BTreeSet::new(),
             params: None,
             permitted: BTreeMap::new(),
@@ -748,7 +780,11 @@ impl<'a, 't> Walk<'a, 't> {
             find.visit(&parsed.node());
             if let Some(block) = find.found.and_then(|c| c.block()).and_then(|b| b.as_block_node()) {
                 self.bind_block(frame, &block, Args::default());
+                let left = frame.sent.left;
                 block.body().map(|b| self.expr(frame, &b));
+                // A `next` before a send ends the filter having sent nothing.
+                frame.sent.now &= !frame.sent.left;
+                frame.sent.left = left;
             }
             return;
         };
@@ -1472,6 +1508,9 @@ impl<'a, 't> Walk<'a, 't> {
         let call = node.as_call_node();
         let raises = call.as_ref().is_some_and(|c| c.receiver().is_none() && matches!(c.name().as_slice(), b"raise" | b"fail"));
         let maybe = call.as_ref().is_some_and(CallNode::is_safe_navigation);
+        if raises && self.transactions > 0 && call.as_ref().is_some_and(|c| rolls_back(c) || self.rethrows(c)) {
+            frame.sent.rolled |= !frame.sent.now;
+        }
         let before = frame.sent.now;
         if let Some(v) = self.value_expr(frame, node) {
             frame.sent.now = if maybe { before } else { frame.sent.now | raises };
@@ -1897,12 +1936,25 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(self.begin_expr(frame, &b));
         }
         if let Some(r) = node.as_rescue_modifier_node() {
-            let before = frame.sent.now;
+            let (before, rolled) = (frame.sent.now, frame.sent.rolled);
             let v = self.expr(frame, &r.expression());
+            let caught = if frame.sent.rolled && !rolled { Caught::Rollback(None) } else { Caught::Other };
+            // It rescues `StandardError`, a rollback too.
+            frame.sent.rolled = rolled;
             let sent = std::mem::replace(&mut frame.sent.now, before);
+            self.rescues.push(caught);
             let v = v.or(self.expr(frame, &r.rescue_expression()));
+            self.rescues.pop();
             frame.sent.now &= sent;
             return Some(v);
+        }
+        // `next` and `break` leave the block they are in, as `return` leaves the method.
+        let leaves = node.as_next_node().map(|n| n.arguments()).or_else(|| node.as_break_node().map(|b| b.arguments()));
+        if let Some(arguments) = leaves {
+            self.arguments(frame, arguments);
+            frame.sent.left |= !frame.sent.now;
+            frame.sent.now = true;
+            return Some(Value::default());
         }
         if let Some(r) = node.as_return_node() {
             let v = self.arguments(frame, r.arguments());
@@ -2749,14 +2801,26 @@ impl<'a, 't> Walk<'a, 't> {
     /// `begin` with its `rescue`, `else` and `ensure` clauses: what the body or a rescue hands back.
     fn begin_expr(&mut self, frame: &mut Frame<'a>, b: &ruby_prism::BeginNode<'a>) -> Value {
         // A rescue may start from anywhere in the body, so from what was sent before it.
-        let before = frame.sent.now;
+        let entry = frame.sent;
         let body = self.statements(frame, b.statements());
+        let raised = frame.sent.rolled && !entry.rolled;
+        // A rollback the body raised that a rescue catches stays inside it.
+        if std::iter::successors(b.rescue_clause(), ruby_prism::RescueNode::subsequent).any(|r| catches_rollback(&r)) {
+            frame.sent.rolled = entry.rolled;
+        }
         let (after, mut sent) = (frame.sent.now, true);
         let mut rescued = Value::default();
         let mut clause = b.rescue_clause();
         while let Some(r) = clause {
-            frame.sent.now = before;
+            frame.sent.now = entry.now;
+            let caught = if raised && catches_rollback(&r) {
+                Caught::Rollback(r.reference().and_then(|n| n.as_local_variable_target_node()).map(|t| t.name().as_slice().to_vec()))
+            } else {
+                Caught::Other
+            };
+            self.rescues.push(caught);
             rescued = rescued.or(self.statements(frame, r.statements()));
+            self.rescues.pop();
             sent &= frame.sent.now;
             clause = r.subsequent();
         }
@@ -2764,7 +2828,20 @@ impl<'a, 't> Walk<'a, 't> {
         let otherwise = b.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
         frame.sent.now &= sent;
         if let Some(e) = b.ensure_clause() {
+            // It runs on every path out of the `begin`, an exit's too: one that sends with no exit of its own before
+            // sends on each of them, and its own exits count only where nothing was sent before it. An exit made before
+            // the `begin` never ran it, so it stays.
+            let inside = std::mem::take(&mut frame.sent);
             self.statements(frame, e.statements());
+            let ensure = frame.sent;
+            let sends = ensure.always() && !ensure.left;
+            let exit = |entered: bool, was: bool, own: bool| entered || (was && !sends) || (own && !inside.now);
+            frame.sent = Sent {
+                now: inside.now || sends,
+                escaped: exit(entry.escaped, inside.escaped, ensure.escaped),
+                rolled: exit(entry.rolled, inside.rolled, ensure.rolled),
+                left: exit(entry.left, inside.left, ensure.left),
+            };
         }
         body.or(rescued).or(otherwise)
     }
@@ -2781,10 +2858,24 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let Some(b) = block.as_block_node() else { return Value::default() };
         self.bind_block(frame, &b, Args { positional: yielded, keywords: None });
-        // A block may run any number of times, none included.
-        let sent = frame.sent.now;
+        let sent = frame.sent;
+        let name = text(&c.name());
+        let in_transaction = IN_TRANSACTION.contains(&name.as_str());
+        self.transactions += usize::from(in_transaction);
         let value = b.body().map(|body| self.expr(frame, &body)).unwrap_or_default();
-        frame.sent.now = sent;
+        self.transactions -= usize::from(in_transaction);
+        if in_transaction {
+            // A rollback ends the block, and the transaction, having sent nothing.
+            frame.sent.now &= !frame.sent.rolled;
+            frame.sent.rolled = sent.rolled;
+        }
+        // A `next` or `break` before a send ends the block having sent nothing.
+        frame.sent.now &= !frame.sent.left;
+        frame.sent.left = sent.left;
+        // Any other block may run any number of times, none included.
+        if !ONCE.contains(&name.as_str()) {
+            frame.sent.now = sent.now;
+        }
         value
     }
 
@@ -2852,9 +2943,10 @@ impl<'a, 't> Walk<'a, 't> {
         };
         self.bind_block(&mut owner, &node, args);
         let (asked, born) = (self.parts.exchanges.len(), self.parts.data.len());
-        let sent = owner.sent.now;
+        let sent = owner.sent;
         let value = node.body().map(|body| self.expr(&mut owner, &body)).unwrap_or_default();
-        owner.sent.now = sent;
+        owner.sent.now = sent.now;
+        owner.sent.left = sent.left;
         let run = BlockRun { asked: asked..self.parts.exchanges.len(), made: born..self.parts.data.len() };
         if let Some(lent) = self.blocks.get_mut(i) {
             lent.runs.push(run);
@@ -2864,6 +2956,39 @@ impl<'a, 't> Walk<'a, 't> {
         }
         value
     }
+}
+
+impl Walk<'_, '_> {
+    /// Whether the `raise` call `c` raises again the rollback the innermost running rescue caught: it names nothing, or
+    /// the name the rescue bound it to.
+    fn rethrows(&self, c: &CallNode<'_>) -> bool {
+        let Some(Caught::Rollback(caught)) = self.rescues.last() else { return false };
+        let first = c.arguments().and_then(|a| a.arguments().iter().next());
+        first.is_none_or(|n| {
+            caught.as_deref().is_some_and(|name| n.as_local_variable_read_node().is_some_and(|v| v.name().as_slice() == name))
+        })
+    }
+}
+
+/// Whether the rescue clause `r` catches `ActiveRecord::Rollback`: it names none (`StandardError`), or a class above it.
+fn catches_rollback(r: &ruby_prism::RescueNode<'_>) -> bool {
+    let names = r.exceptions();
+    names.iter().next().is_none() || names.iter().any(|n| CATCH_ROLLBACK.iter().any(|c| c.as_bytes() == unrooted(&n)))
+}
+
+/// A constant's text, without the `::` that roots it (`::ActiveRecord::Rollback`).
+fn unrooted<'n>(n: &Node<'n>) -> &'n [u8] {
+    let path = n.location().as_slice();
+    path.strip_prefix(b"::").unwrap_or(path)
+}
+
+/// Whether the `raise` call `c` raises `ActiveRecord::Rollback` (or `::ActiveRecord::Rollback`, or a `new` one), which
+/// a transaction swallows.
+fn rolls_back(c: &CallNode<'_>) -> bool {
+    let Some(first) = c.arguments().and_then(|a| a.arguments().iter().next()) else { return false };
+    let made = first.as_call_node().filter(|n| n.name().as_slice() == b"new").and_then(|n| n.receiver());
+    let target = made.unwrap_or(first);
+    target.as_constant_path_node().is_some() && unrooted(&target) == b"ActiveRecord::Rollback"
 }
 
 /// Whether record `k` falls in one of a block's `runs`, by the range `of` picks. Runs come in the order the block ran

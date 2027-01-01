@@ -2668,6 +2668,87 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(!archive.contains(&format!("{c}#archive -> store:{c}#@post")), "{archive}");
     }
 
+    // A block Ruby or Rails always runs once (`transaction`, `with_lock`, `tap`) sends what it sends on every path, so
+    // the action renders no view; `raise ActiveRecord::Rollback` leaves a transaction sending nothing, and a block
+    // that may run any number of times (`each`) may send nothing.
+    #[test]
+    fn a_block_an_outside_method_runs_once_sends_on_every_path() {
+        let posts = "class PostsController < ActionController::Base\n  def create\n    @title = Title.first\n    Post.transaction do\n      redirect_to(\"/posts\")\n    end\n  end\n\n  def publish\n    @title = Title.first\n    Post.transaction do\n      if Post.first.save\n        redirect_to(\"/p\")\n      else\n        raise(ActiveRecord::Rollback)\n      end\n    end\n  end\n\n  def lock\n    @title = Title.first\n    Post.first.with_lock { redirect_to(\"/l\") }\n  end\n\n  def tapped\n    @title = Title.first\n    \"/t\".tap { |p| redirect_to(p) }\n  end\n\n  def each\n    @title = Title.first\n    [1].each { redirect_to(\"/e\") }\n  end\n\n  def rooted\n    @title = Title.first\n    Post.transaction do\n      raise(::ActiveRecord::Rollback) unless Post.first.save\n      redirect_to(\"/r\")\n    end\n  end\n\n  def made\n    @title = Title.first\n    Post.transaction do\n      raise(ActiveRecord::Rollback.new) unless Post.first.save\n      redirect_to(\"/m\")\n    end\n  end\n\n  def thened\n    @title = Title.first\n    \"/n\".then { |n| redirect_to(n) }\n  end\n\n  def selfed\n    @title = Title.first\n    \"/y\".yield_self { |y| redirect_to(y) }\n  end\n\n  def synced\n    @title = Title.first\n    Mutex.new.synchronize { redirect_to(\"/s\") }\n  end\n\n  def after\n    @title = Title.first\n    Post.transaction do\n      raise(ActiveRecord::Rollback) unless Post.first.save\n    end\n    redirect_to(\"/a\")\n  end\n\n  def finish\n    @title = Title.first\n    Post.transaction { save_or_roll_back }\n  end\n\n  def save_or_roll_back\n    raise(ActiveRecord::Rollback) unless Post.first.save\n    redirect_to(\"/h\")\n  end\n\n  def said\n    @title = Title.first\n    Post.transaction do\n      if Post.first.save\n        redirect_to(\"/said\")\n      else\n        raise(ActiveRecord::Rollback, \"no\")\n      end\n    end\n  end\n\n  def nested\n    @title = Title.first\n    Post.transaction do\n      Post.transaction do\n        raise(ActiveRecord::Rollback) unless Post.first.save\n      end\n      redirect_to(\"/in\")\n    end\n  end\n\n  def modified\n    @title = Title.first\n    Post.transaction do\n      raise(ActiveRecord::Rollback) rescue redirect_to(\"/rm\")\n    end\n  end\n\n  def ensured\n    @title = Title.first\n    Post.transaction do\n      begin\n        raise(ActiveRecord::Rollback) unless Post.first.save\n      ensure\n        redirect_to(\"/en\")\n      end\n    end\n  end\n\n  def skipped\n    @title = Title.first\n    Post.transaction do\n      next if Post.first.save\n      redirect_to(\"/sk\")\n    end\n  end\n\n  def broke\n    @title = Title.first\n    Post.first.with_lock do\n      break unless Post.first.save\n      redirect_to(\"/br\")\n    end\n  end\n\n  def leak\n    @title = Title.first\n    [1].each { next }\n    Post.transaction { redirect_to(\"/lk\") }\n  end\n\n  def yielded\n    @title = Title.first\n    each_post { next }\n    Post.transaction { redirect_to(\"/y\") }\n  end\n\n  def each_post\n    yield\n  end\n\n  def stray\n    @title = Title.first\n    raise(ActiveRecord::Rollback)\n  end\n\n  def locked\n    @title = Title.first\n    Post.first.with_lock do\n      if Post.first.save\n        redirect_to(\"/k\")\n      else\n        raise(ActiveRecord::Rollback)\n      end\n    end\n  end\n\n  def bare\n    @title = Title.first\n    Post.transaction do\n      begin\n        raise(ActiveRecord::Rollback) unless Post.first.save\n        redirect_to(\"/b\")\n      rescue\n        redirect_to(\"/b2\")\n      end\n    end\n  end\n\n  def caught\n    @title = Title.first\n    Post.transaction do\n      begin\n        raise(ActiveRecord::Rollback) unless Post.first.save\n        redirect_to(\"/c\")\n      rescue ActiveRecord::Rollback\n        redirect_to(\"/c2\")\n      end\n    end\n  end\n\n  def uncaught\n    @title = Title.first\n    Post.transaction do\n      begin\n        raise(ActiveRecord::Rollback) unless Post.first.save\n        redirect_to(\"/u\")\n      rescue ActiveRecord::RecordInvalid\n        redirect_to(\"/u2\")\n      end\n    end\n  end\n\n  def ens_rolled\n    @title = Title.first\n    Post.transaction do\n      begin\n        Post.first\n      ensure\n        raise(ActiveRecord::Rollback)\n      end\n      redirect_to(\"/ea\")\n    end\n  end\n\n  def ens_return\n    @title = Title.first\n    begin\n      redirect_to(\"/er\")\n    ensure\n      return\n    end\n  end\n\n  def ens_next\n    @title = Title.first\n    Post.transaction do\n      begin\n        next if Post.first.save\n      ensure\n        redirect_to(\"/eb\")\n      end\n    end\n  end\n\n  def ens_both\n    @title = Title.first\n    begin\n      return if Post.first.save\n      redirect_to(\"/eo\")\n    ensure\n      return\n    end\n  end\n\n  def ens_early\n    @title = Title.first\n    return if Post.first.save\n    begin\n      Post.first\n    ensure\n      redirect_to(\"/ee\")\n    end\n  end\n\n  def reraised\n    @title = Title.first\n    Post.transaction do\n      begin\n        raise(ActiveRecord::Rollback) unless Post.first.save\n        redirect_to(\"/rr\")\n      rescue ActiveRecord::Rollback => e\n        raise(e)\n      end\n    end\n  end\n\n  def rebare\n    @title = Title.first\n    Post.transaction do\n      begin\n        raise(ActiveRecord::Rollback) unless Post.first.save\n        redirect_to(\"/rb\")\n      rescue ActiveRecord::Rollback\n        raise\n      end\n    end\n  end\n\n  def reother\n    @title = Title.first\n    Post.transaction do\n      begin\n        Post.first.save!\n        redirect_to(\"/ro\")\n      rescue StandardError\n        raise\n      end\n    end\n  end\n\n  def renested\n    @title = Title.first\n    Post.transaction do\n      begin\n        raise(ActiveRecord::Rollback) unless Post.first.save\n        redirect_to(\"/rn\")\n      rescue ActiveRecord::Rollback\n        begin\n          Post.first.save!\n        rescue StandardError\n          raise\n        end\n        redirect_to(\"/rn2\")\n      end\n    end\n  end\n\n  def remodified\n    @title = Title.first\n    Post.transaction do\n      begin\n        raise(ActiveRecord::Rollback) unless Post.first.save\n        redirect_to(\"/rq\")\n      rescue ActiveRecord::Rollback\n        Post.first.save! rescue raise\n        redirect_to(\"/rq2\")\n      end\n    end\n  end\n\n  def remodagain\n    @title = Title.first\n    Post.transaction do\n      raise(ActiveRecord::Rollback) rescue raise\n    end\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            ("app/models/title.rb", "class Title < ApplicationRecord\nend\n"),
+            ("app/controllers/posts_controller.rb", posts),
+        ];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let got = |action: &str| -> String {
+            let t = cataloged(&src, &format!("{c}#{action}"), "Client", "").trace_at(Level::Function).to_string();
+            let entry = format!("exchange actor:Client -> {c}#{action} : ");
+            t.lines().find_map(|l| l.strip_prefix(entry.as_str())).unwrap_or_else(|| panic!("no entry line in\n{t}")).to_owned()
+        };
+        assert_eq!(got("create"), "∅ -> {\"/posts\"}");
+        assert_eq!(got("lock"), "∅ -> {\"/l\"}");
+        assert_eq!(got("tapped"), "∅ -> {p}");
+        assert_eq!(got("publish"), "∅ -> {\"/p\", title}");
+        assert_eq!(got("each"), "∅ -> {\"/e\", title}");
+        assert_eq!(got("rooted"), "∅ -> {\"/r\", title}");
+        assert_eq!(got("made"), "∅ -> {\"/m\", title}");
+        assert_eq!(got("thened"), "∅ -> {n}");
+        assert_eq!(got("selfed"), "∅ -> {y}");
+        assert_eq!(got("synced"), "∅ -> {\"/s\"}");
+        // A rollback ends its transaction: what follows it sends on every path.
+        assert_eq!(got("after"), "∅ -> {\"/a\"}");
+        // A helper that may roll back does not always send.
+        assert_eq!(got("finish"), "∅ -> {\"/h\", title}");
+        // A rollback no transaction swallows ends the action, as any `raise` does; `with_lock` is a transaction too.
+        assert_eq!(got("stray"), "∅ -> ∅");
+        // A modifier rescue catches the rollback, and an `ensure` that sends sends on its path too.
+        assert_eq!(got("modified"), "∅ -> {\"/rm\"}");
+        assert_eq!(got("ensured"), "∅ -> {\"/en\"}");
+        // `next` and `break` leave a block before what follows sends; one in another block leaves only that one.
+        assert_eq!(got("skipped"), "∅ -> {\"/sk\", title}");
+        assert_eq!(got("broke"), "∅ -> {\"/br\", title}");
+        assert_eq!(got("leak"), "∅ -> {\"/lk\"}");
+        assert_eq!(got("yielded"), "∅ -> {\"/y\"}");
+        // A rollback with a message rolls back too, and an inner transaction keeps its own.
+        assert_eq!(got("said"), "∅ -> {\"/said\", title}");
+        assert_eq!(got("nested"), "∅ -> {\"/in\"}");
+        assert_eq!(got("locked"), "∅ -> {\"/k\", title}");
+        // A rescue that catches the rollback keeps it inside the transaction; one that catches something else does not.
+        assert_eq!(got("caught"), "∅ -> {\"/c\", \"/c2\"}");
+        assert_eq!(got("bare"), "∅ -> {\"/b\", \"/b2\"}");
+        assert_eq!(got("uncaught"), "∅ -> {\"/u\", \"/u2\", title}");
+        // An `ensure` sends on every path only when it sends with no exit of its own before; its own exits count only
+        // where nothing was sent before it.
+        assert_eq!(got("ens_rolled"), "∅ -> {\"/ea\", title}");
+        assert_eq!(got("ens_return"), "∅ -> {\"/er\"}");
+        assert_eq!(got("ens_next"), "∅ -> {\"/eb\"}");
+        assert_eq!(got("ens_both"), "∅ -> {\"/eo\", title}");
+        // It clears only the exits its own `begin` made: one before it never ran the `ensure`.
+        assert_eq!(got("ens_early"), "∅ -> {\"/ee\", title}");
+        // A rescue that raises the rollback it caught again (`raise e`, a bare `raise`) leaves the transaction sending
+        // nothing on that path.
+        assert_eq!(got("reraised"), "∅ -> {\"/rr\", title}");
+        assert_eq!(got("rebare"), "∅ -> {\"/rb\", title}");
+        // One whose body raised no rollback raises something else, which ends the action.
+        assert_eq!(got("reother"), "∅ -> {\"/ro\"}");
+        // A rescue inside the rollback's, a modifier one too, raises what it caught itself, not the rollback.
+        assert_eq!(got("renested"), "∅ -> {\"/rn\", \"/rn2\"}");
+        assert_eq!(got("remodified"), "∅ -> {\"/rq\", \"/rq2\"}");
+        assert_eq!(got("remodagain"), "∅ -> {title}");
+    }
+
+    // A block filter that may `next` before it sends does not always send, so it halts nothing.
+    #[test]
+    fn a_block_filter_that_may_leave_halts_nothing() {
+        let posts = "class PostsController < ActionController::Base\n  before_action do\n    next if Post.first\n    redirect_to(\"/login\")\n  end\n\n  def show\n    @post = Post.first\n  end\nend\n";
+        let src =
+            [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), ("app/controllers/posts_controller.rb", posts)];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let t = cataloged(&src, &format!("{c}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(&t, &[&format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\", post}}")]);
+    }
+
     // A `skip_` with `if:` or `unless:` skips the filter only when its condition says so: the filter stays on the chain,
     // as one that may not run, after the skip's condition. One with no condition takes it off.
     #[test]

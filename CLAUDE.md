@@ -169,7 +169,12 @@ npm run changeset                                # a changelog note for a change
   `tests`) run as exchanges its box asks, before it; one that is not a method name is a gap (`unseen_test`), and either
   way the callback may not run. Each frame knows whether every path so far sent the use case's actor a response (walk.rs
   `Sent`: a sink with no actor of its own, a callee that always sends, or `raise`; branches, `and`/`or` and rescues
-  join it, blocks, safe-navigation calls and anything the walk does not follow path by path (loops, `case … in`, lambdas) may not send, and a
+  join it, blocks (but those an outside method always runs once: walk.rs `ONCE`, `transaction`, `with_lock`, `tap`; a
+  `raise ActiveRecord::Rollback` in a transaction's block (`IN_TRANSACTION`: `transaction`, `with_lock`), or in what it calls,
+  leaves it having sent nothing, unless a `rescue` there (a modifier one too) catches it and does not raise it again (`Walk::rescues`) or an `ensure` sends:
+  `Sent::rolled`, `Walk::transactions`; anywhere else it is a `raise`; a `next` or `break` before a send leaves the
+  block, a block filter too, having sent nothing: `Sent::left`), safe-navigation calls and
+  anything the walk does not follow path by path (loops, `case … in`, lambdas) may not send, and a
   `return` before a send escapes). A `skip_` with `if:` or `unless:` leaves its filter on the chain, after the skip's
   conditions, as one that may not run (resolve.rs `Hooked::skips`). A before filter that always sends halts the chain: the
   later filters, the action and its after filters do not run. The request's `params` are one datum the Client gives an
@@ -192,8 +197,9 @@ npm run changeset                                # a changelog note for a change
   read, so a field counts whether its template shows it or not. Not yet for callbacks: callback objects, `validate
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, one table for a
   model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), relations as objects
-  (`Order.where(…).each`), Rails' logger, mailers, a block the code hands an outside method that runs it once
-  (`transaction do`: its sends are taken as maybe), association writers on a saved record (`story.tags = …` saves at
+  (`Order.where(…).each`), Rails' logger, mailers, a rollback raised in a method a transaction's block calls (it does not end the
+  block, so a later send counts), a `next` or `return` in an `ensure` that swallows a raised exception (a `raise`
+  counts as a send), association writers on a saved record (`story.tags = …` saves at
   once), `respond_to`'s formats, a controller's private helper as an entry
   (facts do not record visibility, so it is taken for an action and its return is dropped), and what `set` is given
   reaching the Queue (`wait:`). The walk: a call with no receiver (or on `self`) is the owner's method of the same kind,
