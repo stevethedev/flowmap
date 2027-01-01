@@ -241,6 +241,104 @@ function = "Job.perform_in"
 payload = 1
 actor = "Queue"
 
+# What builds a model's query (`Order.where(open: true).order(:id).limit(5)`) asks the Database nothing yet: it hands
+# back the relation, the model's own, whose next query is asked (Rule 6.12).
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.distinct"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.eager_load"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.extending"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.group"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.having"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.in_order_of"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.includes"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.joins"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.left_joins"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.left_outer_joins"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.limit"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.lock"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.merge"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.not"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.offset"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.or"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.order"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.preload"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.readonly"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.references"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.reorder"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.rewhere"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.select"
+
+[[fluent]]
+module = "ActiveRecord"
+function = "Base.unscope"
+
 # A job configured before it is enqueued (`ReceiptJob.set(wait: 5.minutes).perform_later(id)`) is
 # still the job's class (Rule 6.12).
 [[fluent]]

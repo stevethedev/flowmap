@@ -2056,6 +2056,67 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         ("app/models/order.rb", "class Order < ApplicationRecord\n  def pay\n    update(paid: true)\n  end\nend\n"),
     ];
 
+    // A relation written to a field is one still where the field is read (`@orders.each` in another method).
+    #[test]
+    fn a_relation_in_a_field_hands_on_its_records() {
+        let c = "class OrdersController < ActionController::Base\n  def index\n    @orders = Order.where(open: true)\n    settle\n    head(:ok)\n  end\n\n  def settle\n    @orders.each { |o| o.pay }\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("gap "), "{t}");
+        let settle = "exchange app/controllers/orders_controller.rb#OrdersController#settle -> app/models/order.rb#Order#pay : ";
+        assert!(t.lines().any(|l| l.starts_with(settle)), "{t}");
+    }
+
+    // A model's query that hands back a relation (`where`, `all`, a scope, `order`, `limit`) hands back the model's
+    // records to come: a call on it is the class's own (a scope, a query asked of the Database, which names the model),
+    // what it answers one record with (`first`, `find_by`) is one of the model's objects, and a block that runs over it
+    // (`each`, `map`) is yielded them, so what is called on them is the model's.
+    #[test]
+    fn a_relation_hands_on_its_records() {
+        let order = "class Order < ApplicationRecord\n  def pay\n    update(paid: true)\n  end\n\n  def self.open\n    where(open: true)\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.where(open: true).each { |o| o.pay }\n    @first = Order.where(open: true).order(:id).first\n    @first.pay\n    Order.open.limit(5).map { |o| o.pay }\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/order.rb", order), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("gap "), "{t}");
+        assert!(m.unknown_calls().is_empty(), "{:?}\n{t}", m.unknown_calls());
+        let index = "exchange app/controllers/orders_controller.rb#OrdersController#index -> ";
+        let pays: Vec<&str> = t.lines().filter(|l| l.starts_with(&format!("{index}app/models/order.rb#Order#pay : "))).collect();
+        assert_eq!(pays.len(), 3, "{t}");
+        // A query built on a relation (`limit(5)`) is one relation, made from what it is given: one record at a time.
+        assert!(pays.iter().all(|l| !l.contains(", ")), "{t}");
+        assert!(t.lines().any(|l| l.starts_with(&format!("{index}app/models/order.rb#Order.open : "))), "{t}");
+        let models: Vec<(Option<String>, Option<String>)> =
+            m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| (t.function, t.model)).collect();
+        assert!(models.iter().all(|(_, model)| model.as_deref() == Some("Order")), "{models:?}\n{t}");
+        let functions: BTreeSet<&str> = models.iter().filter_map(|(f, _)| f.as_deref()).collect();
+        assert_eq!(functions, BTreeSet::from(["Base.first", "Base.update", "Base.where"]), "{t}");
+    }
+
+    // What Ruby's own method over a relation hands back (`OVER`): `find` one of its records, `select` the relation, `map`
+    // what the block made; a relation's next query is asked with the relation, and a scope that may hand back `nil`
+    // still hands back its relation.
+    #[test]
+    fn a_block_over_a_relation_hands_back_what_its_method_does() {
+        let order = "class Order < ApplicationRecord\n  def pay\n    update(paid: true)\n  end\n\n  def self.pick(flag)\n    if flag\n      where(open: true)\n    end\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.where(open: true).find { |o| o.paid }.pay\n    Order.where(open: true).select { |o| o.paid }.each { |o| o.pay }\n    totals = Order.where(open: params[:open]).map { |o| o.total }\n    days = Order.where(day: params[:day])\n    days.first\n    Order.pick(params[:flag]).each { |o| o.pay }\n    render(json: totals)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/order.rb", order), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("gap "), "{t}");
+        let index = "exchange app/controllers/orders_controller.rb#OrdersController#index -> ";
+        let pays = t.lines().filter(|l| l.starts_with(&format!("{index}app/models/order.rb#Order#pay : "))).count();
+        assert_eq!(pays, 3, "{t}");
+        has(
+            &t,
+            &[
+                "exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#index : {params} -> {totals}",
+                &format!("{index}actor:Database : {{days}} -> {{first()}}"),
+            ],
+        );
+    }
+
     // Rule 6.7: a model's query and its saves are asked of the Database, keyed by the outside class its class comes
     // from (`ActiveRecord` / `Base.find`), through the code's own superclass, on the class, an object and `self`.
     #[test]

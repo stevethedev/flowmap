@@ -190,14 +190,22 @@ npm run changeset                                # a changelog note for a change
   `ActiveRecord`: resolve.rs `Index::record`; walk.rs `writes_attributes`: `title=`, `attributes=`, `assign_attributes`,
   `write_attribute`, `[]=`) change its object in place (`changes`), on an object of the model or on `self` in its own
   methods (`self_call`), unless the code defines the method: what `save` sends carries them, and a field holding the
-  object is written (`@story.attributes = story_params`). An action
+  object is written (`@story.attributes = story_params`). A model's query that hands back a relation (walk.rs
+  `RELATIONS`: `where`, `all`; the catalog's `[[fluent]]` `Base.order`, `limit`, `includes` and the rest, each a new datum
+  made from what it is given; a scope the code defines) is the model itself (`Value::itself`): a call on it is the class's
+  own (`Order.where(…).first` asks the Database with the relation, `.open` runs the scope), and a block Ruby's own method
+  runs over it (`OVER`) is yielded one of the model's objects, then `find`/`detect` hands back that object,
+  `select`/`reject`/`each` the relation, `map`/`flat_map`/`filter_map` what the block made. `Value::or` keeps a
+  relation against an empty side (a scope that may be `nil`), and a field holding one keeps it (`Walk::store_relations`).
+  An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
   written so far, by it, its filters or their callees, and delivers it (`implicit_render`, `Action`). Views are not
   read, so a field counts whether its template shows it or not. Not yet for callbacks: callback objects, `validate
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, one table for a
-  model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), relations as objects
-  (`Order.where(…).each`), Rails' logger, mailers, a rollback raised in a method a transaction's block calls (it does not end the
+  model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), associations as relations
+  (`story.comments.each`), `scope :x, -> { }` (made at run time), a relation's value answers (`count`, `pluck`: still
+  of the model's class), Rails' logger, mailers, a rollback raised in a method a transaction's block calls (it does not end the
   block, so a later send counts), a `next` or `return` in an `ensure` that swallows a raised exception (a `raise`
   counts as a send), association writers on a saved record (`story.tags = …` saves at
   once), `respond_to`'s formats, a controller's private helper as an entry
