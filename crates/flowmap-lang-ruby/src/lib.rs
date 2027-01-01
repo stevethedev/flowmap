@@ -2133,6 +2133,23 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", sink);
         let models: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
         assert_eq!(models, [Some("Order".to_owned())], "{}", m.trace_at(Level::Function));
+        // A concern's call runs on the model that includes it: `Payable#settle` saving an `Order` writes orders.
+        let payable = ("app/models/concerns/payable.rb", "module Payable\n  def settle\n    update(settled: true)\n  end\nend\n");
+        let order = ("app/models/order.rb", "class Order < ApplicationRecord\n  include Payable\nend\n");
+        let c = "class OrdersController < ActionController::Base\n  def create\n    Order.new.settle\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], payable, order, ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", "");
+        let models: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert_eq!(models, [Some("Order".to_owned())], "{}", m.trace_at(Level::Function));
+        // Only the Database has tables: an ActiveRecord call a project sends to another actor names no model.
+        let c = "class OrdersController < ActionController::Base\n  def create\n    Order.reindex(params[:id])\n    Order.broadcast(params[:id])\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let entries = "[[exchange]]\nmodule = \"ActiveRecord\"\nfunction = \"Base.reindex\"\nactor = \"Search\"\n\n\
+                       [[sink]]\nmodule = \"ActiveRecord\"\nfunction = \"Base.broadcast\"\npayload = 0\nactor = \"Cable\"\n";
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", entries);
+        let models: Vec<(String, Option<String>)> =
+            m.touches().into_iter().filter(|t| t.actor != "Client").map(|t| (t.actor, t.model)).collect();
+        assert_eq!(models, [("Search".to_owned(), None), ("Cable".to_owned(), None)], "{}", m.trace_at(Level::Function));
     }
 
     // Rule 6.8: a job enqueued is handed to the Queue, by ActiveJob or Sidekiq.

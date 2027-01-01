@@ -2517,7 +2517,7 @@ impl<'a, 't> Walk<'a, 't> {
             self.actor_line(format!("actor {} : answers {function}", x.actor));
             self.exchange(frame, &format!("actor:{}", x.actor), given, BTreeSet::from([d]), &at);
             self.with_function(function);
-            self.name_model(module, keyed);
+            self.name_model(module, Some(&x.actor), keyed);
             frame.inset.insert(d);
             let answer = Value { class: class.map(str::to_owned), ..Value::of(d) };
             let each = self.element(&answer);
@@ -2527,10 +2527,8 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(sink) = catalog.sink(module, function) {
             self.hit(frame, "sink", module, &sink.function, &at);
             self.sink_call(frame, sink, function, args, &at);
-            // Only a sink to an actor of its own is an exchange: one to the use case's actor is a delivery.
-            if sink.actor.is_some() {
-                self.name_model(module, keyed);
-            }
+            // A sink to the use case's actor (none named) is a delivery, not an exchange.
+            self.name_model(module, sink.actor.as_deref(), keyed);
             // A job enqueued by its class goes to the queue named for the class whose `perform` runs it
             // (`ReceiptJob.perform_later`, design: System view).
             if sink.actor.as_deref() == Some("Queue")
@@ -2650,10 +2648,11 @@ impl<'a, 't> Walk<'a, 't> {
         }
     }
 
-    /// The last exchange, a model's call answered through `ActiveRecord`, names the model it is made on: the table it
-    /// reads or writes (`Database.Order`, design: System view).
-    fn name_model(&mut self, module: &str, keyed: &Keyed) {
+    /// The last exchange, a model's call to the Database through `ActiveRecord`, names the model it is made on: the
+    /// table it reads or writes (`Database.Order`, design: System view). Another actor has no tables.
+    fn name_model(&mut self, module: &str, actor: Option<&str>, keyed: &Keyed) {
         if module == "ActiveRecord"
+            && actor == Some("Database")
             && let (Some(model), Some(x)) = (&keyed.on, self.parts.exchanges.last_mut())
         {
             x.model = Some(model.clone());
