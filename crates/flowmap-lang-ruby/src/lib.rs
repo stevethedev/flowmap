@@ -172,6 +172,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
         site: None,
         function: None,
         target: None,
+        model: None,
         at: None,
         line: Some(at),
     });
@@ -2116,7 +2117,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let src = [RECORDS[0], RECORDS[1], audit, ("app/controllers/orders_controller.rb", c)];
         let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", "");
         let models: Vec<(Option<String>, Option<String>)> =
-            m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| (t.function, t.target)).collect();
+            m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| (t.function, t.model)).collect();
         let named = |f: &str, t: &str| (Some(f.to_owned()), Some(t.to_owned()));
         assert_eq!(
             models,

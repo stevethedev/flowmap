@@ -856,6 +856,7 @@ impl<'a, 't> Walk<'a, 't> {
             site: Some(site),
             function: None,
             target: None,
+            model: None,
             at: Some(site),
             line: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
         });
@@ -2520,7 +2521,7 @@ impl<'a, 't> Walk<'a, 't> {
             if module == "ActiveRecord"
                 && let (Some(model), Some(x)) = (&keyed.on, self.parts.exchanges.last_mut())
             {
-                x.target = Some(model.clone());
+                x.model = Some(model.clone());
             }
             frame.inset.insert(d);
             let answer = Value { class: class.map(str::to_owned), ..Value::of(d) };

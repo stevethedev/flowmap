@@ -1161,6 +1161,7 @@ fn setup<'w, 'a>(
             site: None,
             function: None,
             target: None,
+            model: None,
             at: None,
             line: None,
         });
@@ -1236,6 +1237,7 @@ fn keep_schedules(r: &mut Run<'_, '_>, entry: &Entry, site: &str) -> bool {
         site: None,
         function: None,
         target: None,
+        model: None,
         at: None,
         line: None,
     });
@@ -1747,6 +1749,7 @@ impl<'a> Run<'_, 'a> {
             site: None,
             function: None,
             target: None,
+            model: None,
             at: self.cur,
             line: None,
         });
