@@ -2133,6 +2133,66 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         has(&t, &["exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#index : ∅ -> {totals}"]);
     }
 
+    // A symbol block the model does not define (`each(&:save)`) is what `o.save` is: the catalog's query, and the
+    // model's callbacks around it.
+    #[test]
+    fn a_symbol_block_the_model_inherits_asks_the_database() {
+        let order = "class Order < ApplicationRecord\n  before_save :stamp\n\n  def stamp\n    @stamped = true\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.all.each(&:save)\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/order.rb", order), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let functions: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.function).collect();
+        assert!(functions.contains(&Some("Base.save".to_owned())), "{functions:?}\n{t}");
+        assert!(t.contains("app/models/order.rb#Order#stamp"), "{t}");
+    }
+
+    // A symbol block naming a model's attribute reader (`map(&:note)`) reads the field, as `o.note` does.
+    #[test]
+    fn a_symbol_block_naming_an_attribute_reads_its_field() {
+        let order = "class Order < ApplicationRecord\n  attr_reader :note\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    notes = Order.all.map(&:note)\n    render(json: notes)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/order.rb", order), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> store:app/models/order.rb#Order#@note : "), "{t}");
+    }
+
+    // A symbol block may run on no record at all: what its method sends is not sent on every path, so an action whose
+    // relation's records each raise still renders its view.
+    #[test]
+    fn a_symbol_block_may_run_on_no_record() {
+        let order = "class Order < ApplicationRecord\n  def check!\n    raise \"bad\"\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    @orders = Order.all\n    @orders.each(&:check!)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/order.rb", order), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        has(&t, &["exchange actor:Client -> app/controllers/orders_controller.rb#OrdersController#index : ∅ -> {orders}"]);
+    }
+
+    // The Array `select` or `map` hands back is a datum of its own: a change to it is not a change to the relation's
+    // field.
+    #[test]
+    fn a_relation_s_selected_array_is_its_own() {
+        let c = "class OrdersController < ActionController::Base\n  def index\n    @orders = Order.where(open: true)\n    selected = @orders.select { |o| o.paid }\n    selected << params[:extra]\n    shown = @orders.map { |o| o }\n    shown << params[:more]\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.lines().any(|l| l.contains("#@orders : {extra?}") || l.contains("#@orders : {more?}")), "{t}");
+    }
+
+    // A block Ruby's own method runs over a model's records, on the class (`Order.select { … }`), asks for every record
+    // and hands back an Array: its `first` asks no one.
+    #[test]
+    fn a_block_over_the_model_s_records_hands_back_an_array() {
+        let c = "class OrdersController < ActionController::Base\n  def index\n    @first = Order.select { |o| o.paid }.first\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let functions: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.function).collect();
+        assert_eq!(functions, vec![Some("Base.select".to_owned())], "{t}");
+    }
+
     // A field once given something other than a relation (`params[:items]`) may hold that instead: its elements are of
     // no known class.
     #[test]

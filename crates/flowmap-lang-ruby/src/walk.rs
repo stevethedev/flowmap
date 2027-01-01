@@ -2340,24 +2340,40 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let record = Value { class: Some(class.to_owned()), ..self.element(this) };
         let value = if let Some(method) = symbol_block(c) {
-            // `each(&:pay)`: the model's method on one record, else a part of it (a column's reader, `map(&:total)`).
-            let found = self.index.method(Some(class), false, &method);
-            if matches!(found, Found::None) {
-                Value { data: record.data.iter().map(|&d| self.part(d, &method, false, false)).collect(), ..Value::default() }
-            } else {
-                self.reach(frame, c, found, record.clone(), Args::default(), &format!("{class}#{method}"), &Keyed::default())
-            }
+            // `each(&:pay)` is `{ |o| o.pay }`, which may run on no record: what it sends is not sent on every path.
+            let sent = frame.sent.now;
+            let value = self.on_record(frame, c, class, &record, &method);
+            frame.sent.now = sent;
+            value
         } else {
             let yielded = if name == "each_with_index" { vec![record.clone(), Value::default()] } else { vec![record.clone()] };
             self.block(frame, c, yielded)
         };
-        // An Array is not a relation, and its elements' class is not kept (Not yet).
+        // An Array is a datum of its own, not a relation, and its elements' class is not kept (Not yet).
+        let array = |walk: &mut Self, from: BTreeSet<D>| Value::of(walk.made(frame, from, &c.location(), Some(format!("{name}()"))));
         Some(match hands {
-            Over::Block => Value { data: value.data, ..Value::default() },
-            Over::Kept => Value { data: this.data.clone(), ..Value::default() },
+            Over::Block => array(self, value.data),
+            Over::Kept => array(self, this.data.clone()),
             Over::Record => record,
             Over::Relation => this.clone(),
         })
+    }
+
+    /// The method `name` called on `record`, one of `class`'s objects, at `c` whose block names it (`each(&:save)`), as
+    /// `record.name` is: the class's method, its attribute reader, else the catalog's call with the model's callbacks.
+    fn on_record(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, record: &Value, name: &str) -> Value {
+        let at = c.location();
+        let found = self.index.method(Some(class), false, name);
+        if !matches!(found, Found::None) {
+            return self.reach(frame, c, found, record.clone(), Args::default(), &format!("{class}#{name}"), &Keyed::default());
+        }
+        if let Some(attr) = self.index.attr(class, false, name).filter(|a| !a.writes) {
+            return self.attr_call(frame, Field { owner: class, own: false, name: &attr.field }, false, Args::default(), &at, false);
+        }
+        let keyed = self.class_keyed(class, false);
+        let got = self.outside_named(frame, c, name, Some(record), &Args::default(), &keyed);
+        self.model_callbacks(frame, Some(class), record, name, &at);
+        got
     }
 
     /// Ruby's own method that hands back the relation `this` of `class` (`tap`), or a copy of it (`dup`), when the class
@@ -2678,16 +2694,28 @@ impl<'a, 't> Walk<'a, 't> {
     /// is keyed by (`Rails.logger`, then `logger.info`), and is listed for a person to teach unless an entry goes on
     /// from it.
     fn outside(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, receiver: Option<&Value>, args: &Args, keyed: &Keyed) -> Value {
-        let name = text(&c.name());
+        self.outside_named(frame, c, &text(&c.name()), receiver, args, keyed)
+    }
+
+    /// `outside` for the method `name` made at `c`: `c`'s own, or one its block names (`each(&:save)`: `save`).
+    fn outside_named(
+        &mut self,
+        frame: &mut Frame<'a>,
+        c: &CallNode<'a>,
+        name: &str,
+        receiver: Option<&Value>,
+        args: &Args,
+        keyed: &Keyed,
+    ) -> Value {
         let keys: Vec<(&str, String)> = keyed
             .under
             .iter()
             .filter_map(|path| path.split_first())
-            .map(|(module, rest)| (module.as_str(), rest.iter().map(String::as_str).chain([name.as_str()]).collect::<Vec<_>>().join(".")))
+            .map(|(module, rest)| (module.as_str(), rest.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join(".")))
             .collect();
         let mut ignored = false;
         for (module, function) in &keys {
-            match self.catalog_call(frame, c, (module, function), receiver, args, keyed) {
+            match self.catalog_call(frame, c, (name, module, function), receiver, args, keyed) {
                 Applied::Value(v) => return v,
                 Applied::Ignored => {
                     ignored = true;
@@ -2698,7 +2726,7 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let mut deps: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
         deps.extend(args.data());
-        let yielded = self.yields(&name, receiver, args);
+        let yielded = self.yields(name, receiver, args);
         deps.extend(self.block(frame, c, yielded).data);
         let mut made = Value::of(self.made(frame, deps, &c.location(), Some(format!("{name}()"))));
         if let (Some((module, function)), Some(path)) = (keys.first(), keyed.under.first())
@@ -2708,12 +2736,12 @@ impl<'a, 't> Walk<'a, 't> {
             if !self.leads_on(module, function) && !STANDARD.contains(module) {
                 self.unknown(frame, c, module, function);
             }
-            made.path = Some(path.iter().cloned().chain([name]).collect());
+            made.path = Some(path.iter().cloned().chain([name.to_owned()]).collect());
         }
         made
     }
 
-    /// What the catalog makes of the call `c`, keyed `module` / `function`: an actor answers it (Rule 6.7), with an
+    /// What the catalog makes of the method `name` made at `c`, keyed `module` / `function`: an actor answers it (Rule 6.7), with an
     /// object of `class` when it is a class's own call, a sink takes its payload (Rules 6.3 and 6.8), a fluent method
     /// hands back its receiver with what it was given (Rule 6.12), or an entry dismisses it. A keyword argument counts
     /// as the last argument. The block it is given runs, with an element of an actor's answer.
@@ -2721,7 +2749,7 @@ impl<'a, 't> Walk<'a, 't> {
         &mut self,
         frame: &mut Frame<'a>,
         c: &CallNode<'a>,
-        (module, function): (&str, &str),
+        (name, module, function): (&str, &str, &str),
         receiver: Option<&Value>,
         args: &Args,
         keyed: &Keyed,
@@ -2747,7 +2775,7 @@ impl<'a, 't> Walk<'a, 't> {
                 deps: given.clone(),
                 at: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
                 site: Some(format!("{}:{}", frame.file, at.start())),
-                hint: Some(format!("{}()", text(&c.name()))),
+                hint: Some(format!("{name}()")),
                 ..Datum::default()
             });
             let d = self.parts.data.len() - 1;
@@ -2764,6 +2792,12 @@ impl<'a, 't> Walk<'a, 't> {
             } else {
                 Value { class: class.map(str::to_owned), ..Value::of(d) }
             };
+            // A block Ruby's own method runs over the records (`Order.select { … }`) asks for them all.
+            if let Some(model) = model.filter(|_| relation && text(&c.name()) == name)
+                && let Some(v) = self.over_records(frame, c, model, &answer, name)
+            {
+                return Applied::Value(v);
+            }
             let each = Value { class: class.map(str::to_owned), ..self.element(&answer) };
             self.block(frame, c, vec![each]);
             return Applied::Value(answer);
@@ -2786,7 +2820,7 @@ impl<'a, 't> Walk<'a, 't> {
                     x.target = Some(queue);
                 }
             }
-            let yielded = self.yields(&text(&c.name()), receiver, args);
+            let yielded = self.yields(name, receiver, args);
             self.block(frame, c, yielded);
             // What a sink hands back is not what it delivers, and an action's last `render` is what it returns: the
             // actor gets nothing back from it (Rule 6.12).
@@ -2794,11 +2828,11 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some(f) = catalog.fluent_entry(module, function) {
             self.hit(frame, "fluent", module, &f.function, &at);
-            let yielded = self.yields(&text(&c.name()), receiver, args);
+            let yielded = self.yields(name, receiver, args);
             self.block(frame, c, yielded);
             // A query built on a model (`Order.where(…).limit(5)`) is a new relation of it, made from what it is given.
             if let Some(model) = model {
-                let d = self.made(frame, given, &at, Some(format!("{}()", text(&c.name()))));
+                let d = self.made(frame, given, &at, Some(format!("{name}()")));
                 return Applied::Value(Value { itself: Some(model.to_owned()), ..Value::of(d) });
             }
             let receiver = receiver.cloned().unwrap_or_default();
