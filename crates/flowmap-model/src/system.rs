@@ -4,8 +4,8 @@
 //! cases meet.
 //!
 //! Each use case is analyzed on its own; the view joins what each exchanged with actors.
-//! A Prisma model is its own actor, `Database: orderReview`, as is a Rails model, `Database.Order`, so the tables show which
-//! use cases they connect. Labels are each use case's own.
+//! A Prisma model is its own actor, `Database.orderReview`, as is a Rails model,
+//! `Database.Order`, so the tables show which use cases they connect. Labels are each use case's own.
 
 use crate::model::Touch;
 use crate::view::{BoxKind, Exchange, View, VisibleBox};

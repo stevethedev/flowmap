@@ -2125,6 +2125,14 @@ annotate store:app.rb#App.@a : updates {a} from {x}
             "{}",
             m.trace_at(Level::Function)
         );
+        // A sink a project's catalog adds for a model (`Order.import(rows)`) names it too.
+        let c =
+            "class OrdersController < ActionController::Base\n  def create\n    Order.import(params[:rows])\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("app/controllers/orders_controller.rb", c)];
+        let sink = "[[sink]]\nmodule = \"ActiveRecord\"\nfunction = \"Base.import\"\npayload = 0\nactor = \"Database\"\n";
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#create", "Client", sink);
+        let models: Vec<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert_eq!(models, [Some("Order".to_owned())], "{}", m.trace_at(Level::Function));
     }
 
     // Rule 6.8: a job enqueued is handed to the Queue, by ActiveJob or Sidekiq.
