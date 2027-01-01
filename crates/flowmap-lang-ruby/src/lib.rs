@@ -185,8 +185,7 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
 /// `ActionController::API`). Facts do not record visibility, so a private helper (`story_params`) counts too: an entry
 /// on one gets back only what it delivered and changed.
 fn in_controller(index: &Index<'_>, m: &MethodFact) -> bool {
-    let Some(owner) = m.owner.as_deref().filter(|_| !m.singleton) else { return false };
-    index.outside_ancestors(owner, false).iter().any(|a| a.starts_with("ActionController::"))
+    m.owner.as_deref().filter(|_| !m.singleton).is_some_and(|o| index.controller(o))
 }
 
 /// What `suggest` finds, each with an id of its own: a base taken twice is `-2` the second time, or the next number
@@ -2437,6 +2436,31 @@ annotate store:app.rb#App.@a : updates {a} from {x}
                 &format!("exchange {p}#show -> app/mailers/notice_mailer.rb#NoticeMailer#notice : {{NoticeMailer.new()}} -> {{who?}}"),
             ],
         );
+    }
+
+    // A method defined at the top level runs on the `self` that called it: called from an action, its `params` are
+    // the request's, and its instance variables are the controller's.
+    #[test]
+    fn a_top_level_method_runs_on_its_callers_self() {
+        let h = "def current_id\n  @seen = true\n  params[:id]\nend\n";
+        let c = "class PostsController < ActionController::Base\n  def show\n    @post = Post.find(current_id)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            ("lib/helpers.rb", h),
+            ("app/controllers/posts_controller.rb", c),
+        ];
+        let p = "app/controllers/posts_controller.rb#PostsController";
+        let t = cataloged(&src, &format!("{p}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                &format!("exchange {p}#show -> lib/helpers.rb#current_id : {{params}} -> {{id?}}"),
+                &format!("exchange {p}#show -> actor:Database : {{id?}} -> {{find()}}"),
+                &format!("exchange lib/helpers.rb#current_id -> store:{p}#@seen : {{true}} -> ∅"),
+            ],
+        );
+        assert!(t.lines().any(|l| l.starts_with(&format!("exchange actor:Client -> {p}#show : {{params}} -> "))), "{t}");
     }
 
     // A before filter that sends a response on every path (`render`, `redirect_to`, `head`, here or in a helper, or

@@ -184,7 +184,8 @@ npm run changeset                                # a changelog note for a change
   (`Order.where(…).each`), Rails' logger, mailers, a block the code hands an outside method that runs it once
   (`transaction do`: its sends are taken as maybe), `respond_to`'s formats, a controller's private helper as an entry (facts do not record visibility, so it is taken for
   an action and its return is dropped), and what `set` is given reaching the Queue (`wait:`). The
-  walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one; `new` makes
+  walk: a call with no receiver (or on `self`) is the owner's method of the same kind, then a top-level one (run on the caller's `self`: its
+  `params` and instance variables are the caller's); `new` makes
   an object of the class (lexical constant lookup) and runs its `initialize`; a method on a value of known class is that
   class's. Methods are looked up through ancestors as Ruby does (resolve.rs `ancestors`: prepends, the class, includes
   the last first, then the superclass's; a class's own through what it extends, then the superclass's own; a module

@@ -354,6 +354,12 @@ impl<'c> Index<'c> {
         out.into_iter().map(|(_, h)| h).collect()
     }
 
+    /// Whether `owner` is a Rails controller: one of its ancestors the code doesn't define is `ActionController`'s
+    /// (`ActionController::Base`, `ActionController::API`).
+    pub(crate) fn controller(&self, owner: &str) -> bool {
+        self.outside_ancestors(owner, false).iter().any(|a| a.starts_with("ActionController::"))
+    }
+
     /// The outside classes and modules `owner`'s methods (its own when `own`) may come from, nearest first, as
     /// written: for each of its ancestors, what it extends (for its own) or prepends and includes, the last first,
     /// then its outside superclass. `class Order < ApplicationRecord` with `ApplicationRecord < ActiveRecord::Base`
