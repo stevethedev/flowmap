@@ -2806,13 +2806,19 @@ impl<'a, 't> Walk<'a, 't> {
         let otherwise = b.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
         frame.sent.now &= sent;
         if let Some(e) = b.ensure_clause() {
-            // It runs on every path out, a rollback's too: one that always sends sends on each of them.
-            let now = std::mem::replace(&mut frame.sent.now, false);
+            // It runs on every path out, an exit's too: one that sends with no exit of its own before sends on each of
+            // them, and its own exits count only where nothing was sent before it.
+            let before = std::mem::replace(&mut frame.sent, Sent::default());
             self.statements(frame, e.statements());
-            if frame.sent.now {
-                frame.sent.rolled = rolled;
-            }
-            frame.sent.now |= now;
+            let ensure = frame.sent;
+            let sends = ensure.always() && !ensure.left;
+            let exit = |was: bool, own: bool| (was && !sends) || (own && !before.now);
+            frame.sent = Sent {
+                now: before.now || sends,
+                escaped: exit(before.escaped, ensure.escaped),
+                rolled: exit(before.rolled, ensure.rolled),
+                left: exit(before.left, ensure.left),
+            };
         }
         body.or(rescued).or(otherwise)
     }
