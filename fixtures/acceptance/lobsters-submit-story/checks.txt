@@ -26,9 +26,10 @@ line annotate app/controllers/stories_controller.rb#StoriesController#create : c
 edge app/controllers/stories_controller.rb#StoriesController#create -> app/controllers/stories_controller.rb#StoriesController#update_story_attributes
 edge app/controllers/stories_controller.rb#StoriesController#update_story_attributes -> app/controllers/stories_controller.rb#StoriesController#story_params
 line exchange app/controllers/stories_controller.rb#StoriesController#update_story_attributes -> app/controllers/stories_controller.rb#StoriesController#story_params : {params} -> {ps}
-line annotate app/controllers/stories_controller.rb#StoriesController#story_params : creates {ps} from {params, where()}
 no-line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Client : ∅ -> {params()}
-line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Database : {active, ps, tag} -> {where()}
+#    The tags looked up are the ones the Client posted, `params[:story][:tags]` through strong parameters.
+line exchange app/controllers/stories_controller.rb#StoriesController#story_params -> actor:Database : {active, tag, tags?} -> {where()}
+line part tags of story#2
 # 4. A story posted recently with the same URL is found in the Database.
 edge app/controllers/stories_controller.rb#StoriesController#create -> app/models/story.rb#Story#already_posted_recently?
 edge app/models/story.rb#Story#similar_stories -> app/models/story.rb#Story.find_similar_by_url

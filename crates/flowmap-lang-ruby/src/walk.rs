@@ -474,6 +474,9 @@ pub(crate) struct Walk<'a, 't> {
     /// The `params` the use case's actor gives a controller's action: what `params` reads in the action, its filters
     /// and what they call, in place of asking the actor for them.
     pub(crate) params: Option<D>,
+    /// What strong parameters' `permit` made, a copy (Rails hands back a new object), with the part of `params` it
+    /// copies: changing the copy changes no request, but its keys are the request's parts.
+    permitted: BTreeMap<D, D>,
     pub(crate) parts: Parts,
 }
 
@@ -498,6 +501,7 @@ impl<'a, 't> Walk<'a, 't> {
             blocks: Vec::new(),
             later: BTreeSet::new(),
             params: None,
+            permitted: BTreeMap::new(),
             parts: Parts::default(),
         }
     }
@@ -2026,14 +2030,63 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let whole = self.expr(frame, &receiver);
         self.arguments(frame, c.arguments());
-        if let Some(d) = self.params.filter(|d| whole.data.len() == 1 && whole.data.contains(d)) {
-            let part = self.part(d, &key, false, optional);
-            if let Some(x) = self.parts.data.get_mut(part) {
-                x.name.get_or_insert(key);
-            }
-            return Some(Value::of(part));
+        if let Some(d) = self.request_part(&whole) {
+            return Some(Value::of(self.param(d, &key, optional)));
         }
         Some(whole.fields.get(&key).cloned().unwrap_or(whole))
+    }
+
+    /// The one datum of `v` when it is the request's `params` or a part of it, however deep (`params[:post]`): for
+    /// a copy `permit` made, what it copies.
+    fn request_part(&self, v: &Value) -> Option<D> {
+        let params = self.params?;
+        let d = *v.data.first().filter(|_| v.data.len() == 1)?;
+        let d = self.permitted.get(&d).copied().unwrap_or(d);
+        let mut at = d;
+        while at != params {
+            let (parent, false) = self.parts.data.get(at)?.part_of? else { return None };
+            at = parent;
+        }
+        Some(d)
+    }
+
+    /// Part `key` of `d`, the request's `params` or a part of it, named for its key.
+    fn param(&mut self, d: D, key: &str, optional: bool) -> D {
+        let part = self.part(d, key, false, optional);
+        if let Some(x) = self.parts.data.get_mut(part) {
+            x.name.get_or_insert_with(|| key.to_owned());
+        }
+        part
+    }
+
+    /// Strong parameters and `dig` on the request's `params` or a part of it (`this`): `require(:post)`, `expect(:id)`
+    /// and `expect(post: [...])` are that key's part, `permit` makes a copy of it, and `dig(:post, :title)` is a part
+    /// of a part, optional.
+    fn params_call(&mut self, frame: &Frame<'a>, c: &CallNode<'a>, this: &Value) -> Option<Value> {
+        let d = self.request_part(this)?;
+        let args: Vec<Node<'_>> = c.arguments().iter().flat_map(|a| a.arguments().iter()).collect();
+        let first = || -> Option<String> {
+            let arg = args.first().filter(|_| args.len() == 1)?;
+            key_text(arg).or_else(|| {
+                let hash = arg.as_keyword_hash_node()?;
+                let pairs: Vec<Node<'_>> = hash.elements().iter().collect();
+                let [pair] = pairs.as_slice() else { return None };
+                key_text(&pair.as_assoc_node()?.key())
+            })
+        };
+        match text(&c.name()).as_str() {
+            name @ ("permit" | "permit!") => {
+                let copy = self.copy(frame, this.clone(), None, name, &c.location());
+                self.permitted.extend(copy.data.iter().map(|&made| (made, d)));
+                Some(copy)
+            }
+            "require" | "expect" => Some(Value::of(self.param(d, &first()?, false))),
+            "dig" if args.len() > 1 => {
+                let keys = args.iter().map(key_text).collect::<Option<Vec<_>>>()?;
+                Some(Value::of(keys.iter().fold(d, |at, key| self.param(at, key, true))))
+            }
+            _ => None,
+        }
     }
 
     /// The request's `params`, which the use case's actor gave an action, for `params` with no receiver that the code
@@ -2102,16 +2155,16 @@ impl<'a, 't> Walk<'a, 't> {
             return got;
         }
         let Some(receiver) = receiver else { return Value::default() };
-        let class = (receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some())
-            .then(|| self.index.constant(frame.owner.as_deref(), &constant(&receiver)))
-            .flatten();
-        if let Some(class) = class {
+        let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
+        if let Some(class) = is_constant.then(|| self.index.constant(frame.owner.as_deref(), &constant(&receiver))).flatten() {
             let args = self.arguments(frame, c.arguments());
             return self.class_call(frame, c, class, args);
         }
-        let is_constant = receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some();
         let this = self.expr(frame, &receiver);
         let args = self.arguments(frame, c.arguments());
+        if let Some(v) = self.params_call(frame, c, &this) {
+            return v;
+        }
         if let Some(class) = this.itself.clone() {
             return self.class_call(frame, c, &class, args);
         }

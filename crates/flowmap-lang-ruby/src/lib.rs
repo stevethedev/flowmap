@@ -2460,6 +2460,47 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(index.lines().any(|l| l.starts_with(&format!("exchange actor:Client -> {c}#index : ∅ -> "))), "{index}");
     }
 
+    // A key of a key of `params` is a part of that part (`params[:post][:title]`, `params.dig(:post, :title)`).
+    // Strong parameters name the same parts: `require(:post)` and `expect(post: [...])` are part `post`, and what
+    // `permit` makes is a copy, whose keys are still the request's parts (`post_params.fetch(:body)`) but whose changes
+    // change no request.
+    #[test]
+    fn a_key_of_a_key_of_params_is_its_part() {
+        let posts = "class PostsController < ActionController::Base\n  def create\n    Post.create(post_params)\n    Tag.find_by(name: params[:post][:tag])\n    Post.where(title: params.dig(:post, :title))\n    Post.where(body: post_params.fetch(:body))\n    Post.where(kind: params.expect(kind: [:name])[:name])\n    head(:ok)\n  end\n\n  def post_params\n    params.require(:post).permit(:title, :body)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            ("app/models/tag.rb", "class Tag < ApplicationRecord\nend\n"),
+            ("app/controllers/posts_controller.rb", posts),
+        ];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let t = cataloged(&src, &format!("{c}#create"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                "part post of params",
+                "part tag of post",
+                "part title of post",
+                "part body of post",
+                "part name of kind",
+                &format!("exchange {c}#create -> {c}#post_params : {{params}} -> {{permit()}}"),
+                &format!("exchange {c}#create -> actor:Database : {{permit()}} -> {{create()}}"),
+                &format!("exchange {c}#create -> actor:Database : {{tag?}} -> {{find_by()}}"),
+                &format!("exchange {c}#create -> actor:Database : {{title?}} -> {{where()}}"),
+                &format!("exchange {c}#create -> actor:Database : {{body}} -> {{where()}}"),
+                &format!("exchange {c}#create -> actor:Database : {{name?}} -> {{where()}}"),
+            ],
+        );
+        assert!(!t.contains("gap "), "strong parameters leave no gap:\n{t}");
+        // Changing the copy changes the copy: the Client gets no `params` back.
+        let posts = "class PostsController < ActionController::Base\n  def create\n    Post.create(post_params)\n    head(:ok)\n  end\n\n  def post_params\n    ps = params.require(:post).permit(:title)\n    ps[:slug] = ps[:title]\n    ps\n  end\nend\n";
+        let src =
+            [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), ("app/controllers/posts_controller.rb", posts)];
+        let t = cataloged(&src, &format!("{c}#create"), "Client", "").trace_at(Level::Function).to_string();
+        has(&t, &[&format!("annotate {c}#post_params : creates {{ps}} from {{post, title?}}"), "part title of post"]);
+        assert!(!t.contains("updates {params}"), "a change to the copy updates the request:\n{t}");
+    }
+
     // Outside an action, a controller's own method (`def self.x`) asks the Client for `params` (the catalog's
     // `*.params`), and code of another class an action reaches (a mailer's `params` are its own) is not given the
     // request's.
