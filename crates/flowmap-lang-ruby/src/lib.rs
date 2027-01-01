@@ -2554,7 +2554,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         // `post[:k] = v` and `write_attribute` write too; a writer the code defines runs as its own method (its bare
         // `write_attribute` changes the object it runs on); a class that is not a model is not changed.
         let post = "class Post < ApplicationRecord\n  def slug=(s)\n    write_attribute(:slug, s.downcase)\n  end\nend\nclass Form\nend\n";
-        let posts = "class PostsController < ActionController::Base\n  def create\n    a = Post.new\n    a[:title] = params[:title]\n    a.write_attribute(:body, params[:body])\n    a.slug = params[:slug]\n    a.save\n    f = Form.new\n    f.name = params[:name]\n    head(:ok)\n  end\nend\n";
+        let posts = "class PostsController < ActionController::Base\n  def create\n    a = Post.new\n    a[:title] = params[:title]\n    a.write_attribute(:body, params[:body])\n    a.slug = params[:slug]\n    a.save\n    f = Form.new\n    f.name = params[:name]\n    render(json: f)\n  end\nend\n";
         let src = [RECORDS[0], ("app/models/post.rb", post), ("app/controllers/posts_controller.rb", posts)];
         let t = cataloged(&src, &format!("{c}#create"), "Client", "").trace_at(Level::Function).to_string();
         has(
@@ -2566,7 +2566,8 @@ annotate store:app.rb#App.@a : updates {a} from {x}
                 &format!("exchange {c}#create -> actor:Database : {{a}} -> {{save()}}"),
             ],
         );
-        assert!(!t.contains("name?") && !t.contains("{f}"), "a class that is not a model was changed:\n{t}");
+        has(&t, &[&format!("annotate {c}#create : creates {{f}}")]);
+        assert!(!t.contains("creates {f} from"), "a class that is not a model was changed:\n{t}");
     }
 
     // Outside an action, a controller's own method (`def self.x`) asks the Client for `params` (the catalog's
