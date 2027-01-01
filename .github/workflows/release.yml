@@ -150,7 +150,7 @@ jobs:
       # `npm run bundle` needs no signing key, and only once the signing secret exists. The app looks at the
       # latest *published* release, so an update reaches users when this draft is published.
       - name: Build and upload release assets
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
