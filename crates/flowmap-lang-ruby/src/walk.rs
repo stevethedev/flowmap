@@ -2791,9 +2791,6 @@ impl<'a, 't> Walk<'a, 't> {
         self.bind_block(frame, &b, Args { positional: yielded, keywords: None });
         let sent = frame.sent;
         let name = text(&c.name());
-        if name == "transaction" {
-            frame.sent.rolled = false;
-        }
         let value = b.body().map(|body| self.expr(frame, &body)).unwrap_or_default();
         if name == "transaction" {
             // A rollback ends the block, and the transaction, having sent nothing.
