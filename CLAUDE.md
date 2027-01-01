@@ -171,8 +171,9 @@ npm run changeset                                # a changelog note for a change
   `Sent`: a sink with no actor of its own, a callee that always sends, or `raise`; branches, `and`/`or` and rescues
   join it, blocks (but those an outside method always runs once: walk.rs `ONCE`, `transaction`, `with_lock`, `tap`; a
   `raise ActiveRecord::Rollback` in a transaction's block (`IN_TRANSACTION`: `transaction`, `with_lock`), or in what it calls,
-  leaves it having sent nothing, unless a `rescue` there catches it: `Sent::rolled`, `Walk::transactions`;
-  anywhere else it is a `raise`), safe-navigation calls and
+  leaves it having sent nothing, unless a `rescue` there (a modifier one too) catches it or an `ensure` sends:
+  `Sent::rolled`, `Walk::transactions`; anywhere else it is a `raise`; a `next` or `break` before a send leaves the
+  block having sent nothing: `Sent::left`), safe-navigation calls and
   anything the walk does not follow path by path (loops, `case … in`, lambdas) may not send, and a
   `return` before a send escapes). A `skip_` with `if:` or `unless:` leaves its filter on the chain, after the skip's
   conditions, as one that may not run (resolve.rs `Hooked::skips`). A before filter that always sends halts the chain: the

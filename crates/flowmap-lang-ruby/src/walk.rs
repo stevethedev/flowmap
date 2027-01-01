@@ -258,13 +258,19 @@ struct Frame<'a> {
 }
 
 /// Whether every path through a body so far sends a response (`now`: true too where no path reaches, after a
-/// `return` or `raise`), whether some `return` left before one was sent (`escaped`), and whether some `raise
-/// ActiveRecord::Rollback` did (`rolled`: the transaction it leaves swallows it, so that path sends nothing).
+/// `return` or `raise`), whether some `return` left before one was sent (`escaped`), whether some `raise
+/// ActiveRecord::Rollback` did (`rolled`: the transaction it leaves swallows it, so that path sends nothing), and
+/// whether some `next` or `break` left the running block before one was (`left`).
 #[derive(Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a path fact of its own scope: the body, the method, a transaction, a block"
+)]
 struct Sent {
     now: bool,
     escaped: bool,
     rolled: bool,
+    left: bool,
 }
 
 impl Sent {
@@ -1915,12 +1921,22 @@ impl<'a, 't> Walk<'a, 't> {
             return Some(self.begin_expr(frame, &b));
         }
         if let Some(r) = node.as_rescue_modifier_node() {
-            let before = frame.sent.now;
+            let (before, rolled) = (frame.sent.now, frame.sent.rolled);
             let v = self.expr(frame, &r.expression());
+            // It rescues `StandardError`, a rollback too.
+            frame.sent.rolled = rolled;
             let sent = std::mem::replace(&mut frame.sent.now, before);
             let v = v.or(self.expr(frame, &r.rescue_expression()));
             frame.sent.now &= sent;
             return Some(v);
+        }
+        // `next` and `break` leave the block they are in, as `return` leaves the method.
+        let leaves = node.as_next_node().map(|n| n.arguments()).or_else(|| node.as_break_node().map(|b| b.arguments()));
+        if let Some(arguments) = leaves {
+            self.arguments(frame, arguments);
+            frame.sent.left |= !frame.sent.now;
+            frame.sent.now = true;
+            return Some(Value::default());
         }
         if let Some(r) = node.as_return_node() {
             let v = self.arguments(frame, r.arguments());
@@ -2786,7 +2802,13 @@ impl<'a, 't> Walk<'a, 't> {
         let otherwise = b.else_clause().map(|e| self.statements(frame, e.statements())).unwrap_or_default();
         frame.sent.now &= sent;
         if let Some(e) = b.ensure_clause() {
+            // It runs on every path out, a rollback's too: one that always sends sends on each of them.
+            let now = std::mem::replace(&mut frame.sent.now, false);
             self.statements(frame, e.statements());
+            if frame.sent.now {
+                frame.sent.rolled = rolled;
+            }
+            frame.sent.now |= now;
         }
         body.or(rescued).or(otherwise)
     }
@@ -2814,6 +2836,9 @@ impl<'a, 't> Walk<'a, 't> {
             frame.sent.now &= !frame.sent.rolled;
             frame.sent.rolled = sent.rolled;
         }
+        // A `next` or `break` before a send ends the block having sent nothing.
+        frame.sent.now &= !frame.sent.left;
+        frame.sent.left = sent.left;
         // Any other block may run any number of times, none included.
         if !ONCE.contains(&name.as_str()) {
             frame.sent.now = sent.now;
@@ -2885,9 +2910,10 @@ impl<'a, 't> Walk<'a, 't> {
         };
         self.bind_block(&mut owner, &node, args);
         let (asked, born) = (self.parts.exchanges.len(), self.parts.data.len());
-        let sent = owner.sent.now;
+        let sent = owner.sent;
         let value = node.body().map(|body| self.expr(&mut owner, &body)).unwrap_or_default();
-        owner.sent.now = sent;
+        owner.sent.now = sent.now;
+        owner.sent.left = sent.left;
         let run = BlockRun { asked: asked..self.parts.exchanges.len(), made: born..self.parts.data.len() };
         if let Some(lent) = self.blocks.get_mut(i) {
             lent.runs.push(run);
