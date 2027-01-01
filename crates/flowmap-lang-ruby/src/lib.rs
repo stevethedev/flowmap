@@ -30,7 +30,7 @@ use flowmap_model::{AnalyzeError, Entry};
 
 use crate::facts::{FileFacts, MethodFact};
 use crate::resolve::{Callee, Index};
-use crate::walk::{Sources, Walk};
+use crate::walk::{Action, Sources, Walk};
 
 /// The Ruby language: `.rb`, `.rake` and `.ru` files, and `Rakefile`s.
 #[derive(Clone, Copy, Debug, Default)]
@@ -121,9 +121,12 @@ fn model(code: &Code, files: &Files, entry: &Entry, catalog: &Catalog, names: &N
         given.insert(d);
     }
     let action = in_controller(&index, m);
-    // Rails runs a controller's filters around its action.
-    let filters = m.owner.as_deref().filter(|_| action).map(|owner| index.filters(owner, &m.name)).unwrap_or_default();
-    let (mut got, changes) = walk.enter(Callee::defined(file, m), params, &filters);
+    // Rails runs a controller's filters around its action, and renders its view when it renders nothing itself.
+    let run = action.then(|| {
+        let (before, after) = m.owner.as_deref().map(|owner| index.filters(owner, &m.name)).unwrap_or_default();
+        Action { before, after }
+    });
+    let (mut got, changes) = walk.enter(Callee::defined(file, m), params, run.as_ref());
     let mut parts = walk.parts;
     // Rails sends what a controller's action renders or redirects to, not what the action returns.
     if action {
@@ -2323,6 +2326,47 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(show.contains(&format!("{c}#show -> {c}#find_post")), "show runs find_post");
         // `echo` returns the post the action rendered: it delivered nothing itself, so it hands back nothing.
         has(&show, &[&format!("exchange {c}#show -> {c}#echo : ∅ -> ∅")]);
+    }
+
+    // An action that renders nothing itself renders its view, which Rails hands the controller's instance variables:
+    // the Client gets each one the action and its filters wrote. One that renders, redirects or sends, here or in a
+    // helper it calls, gets only that; a filter's redirect is not the action's own.
+    #[test]
+    fn an_action_that_renders_nothing_renders_its_view() {
+        let base = "class ApplicationController < ActionController::Base\n  before_action :require_login\n  after_action :track\n\n  def require_login\n    redirect_to(\"/login\")\n  end\n\n  def track\n    puts(@post)\n    @tracked = [@post]\n  end\nend\n";
+        let posts = "class PostsController < ApplicationController\n  before_action :find_post\n\n  def show\n    @comments = Comment.where(post: @post)\n  end\n\n  def destroy\n    @post.destroy\n    go_home\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def go_home\n    redirect_to(\"/\")\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+            ("app/models/comment.rb", "class Comment < ApplicationRecord\nend\n"),
+            ("app/controllers/application_controller.rb", base),
+            ("app/controllers/posts_controller.rb", posts),
+        ];
+        let c = "app/controllers/posts_controller.rb#PostsController";
+        let trace = |action: &str| cataloged(&src, &format!("{c}#{action}"), "Client", "").trace_at(Level::Function).to_string();
+        let show = trace("show");
+        has(
+            &show,
+            &[
+                &format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\", comments, post}}"),
+                &format!("exchange {c}#show -> store:{c}#@comments : ∅ -> {{comments}}"),
+                &format!("exchange {c}#show -> store:{c}#@post : ∅ -> {{post}}"),
+                &format!("annotate {c}#show : delivers {{comments, post}}"),
+            ],
+        );
+        // The view renders before the after filters run.
+        assert!(
+            show.contains(&format!("exchange {c}#show -> app/controllers/application_controller.rb#ApplicationController#track")),
+            "{show}"
+        );
+        assert!(!show.contains(&format!("show -> store:{c}#@tracked")), "an after filter's field is rendered:\n{show}");
+        let destroy = trace("destroy");
+        has(&destroy, &[&format!("exchange actor:Client -> {c}#destroy : ∅ -> {{\"/\", \"/login\"}}")]);
+        // Not an action: a job's `perform` renders nothing.
+        let job = ("app/jobs/sync_job.rb", "class SyncJob < ActiveJob::Base\n  def perform(id)\n    @post = Post.find(id)\n  end\nend\n");
+        let src = [RECORDS[0], ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"), job];
+        let t = cataloged(&src, "app/jobs/sync_job.rb#SyncJob#perform", "Queue", "").trace_at(Level::Function).to_string();
+        has(&t, &["exchange actor:Queue -> app/jobs/sync_job.rb#SyncJob#perform : {id} -> {find()}"]);
     }
 
     // Saving, creating, updating or destroying one of a model's objects runs the callbacks Rails runs for it, `on:`

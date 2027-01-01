@@ -327,13 +327,24 @@ fn lobsters_every_suggestion() {
     let models = flowmap_core::analyze_many(&corpus, &cases, &flowmap_core::builtin_catalog()).unwrap();
     let mut fails = Vec::new();
     let mut joined = Vec::new();
+    let mut hats = None;
     for (s, m) in found.iter().zip(models) {
         match m {
-            Ok(m) => joined.push(Case { id: s.id.clone(), title: s.title.clone(), touches: m.touches() }),
+            Ok(m) => {
+                if s.entry.entry == "app/controllers/hats_controller.rb#HatsController#index" {
+                    hats = Some(m.trace_at(Level::Function).to_string());
+                }
+                joined.push(Case { id: s.id.clone(), title: s.title.clone(), touches: m.touches() });
+            }
             Err(e) => fails.push(format!("{}: {e}", s.id)),
         }
     }
     assert!(fails.is_empty(), "use cases that do not analyze:\n{}", fails.join("\n"));
+    // `HatsController#index` renders nothing itself, so Rails renders its view with the controller's instance
+    // variables: the Client gets each one the action and its filters wrote.
+    let hats = hats.expect("suggest finds the hats index");
+    let want = "exchange actor:Client -> app/controllers/hats_controller.rb#HatsController#index : ∅ -> {hat_groups, title, title_h1, traffic_bg_color, traffic_intensity, traffic_logo, user}";
+    assert!(hats.lines().any(|l| l == want), "missing `{want}` in\n{hats}");
     let v = system(&joined);
     let lines: Vec<String> = v.exchanges.iter().map(|x| format!("{} -> {}", x.asker, x.answerer)).collect();
     for want in [
