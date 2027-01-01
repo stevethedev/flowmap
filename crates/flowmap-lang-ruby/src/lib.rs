@@ -2564,9 +2564,9 @@ annotate store:app.rb#App.@a : updates {a} from {x}
                 &format!("exchange {c}#create -> {model}#slug= : {{a, slug?}} -> {{a}}"),
                 &format!("annotate {model}#slug= : updates {{a}} from {{slug?}}"),
                 &format!("exchange {c}#create -> actor:Database : {{a}} -> {{save()}}"),
+                &format!("annotate {c}#create : creates {{f}}"),
             ],
         );
-        has(&t, &[&format!("annotate {c}#create : creates {{f}}")]);
         assert!(!t.contains("creates {f} from"), "a class that is not a model was changed:\n{t}");
     }
 
