@@ -289,6 +289,13 @@ const IN_TRANSACTION: [&str; 2] = ["transaction", "with_lock"];
 /// The exception classes a `rescue` names that catch `ActiveRecord::Rollback` (a bare `rescue` is `StandardError`).
 const CATCH_ROLLBACK: [&str; 4] = ["ActiveRecord::ActiveRecordError", "ActiveRecord::Rollback", "Exception", "StandardError"];
 
+/// What a running rescue caught: a rollback its body raised, with the name it binds it to (`=> e`), or something
+/// else.
+enum Caught {
+    Rollback(Option<Vec<u8>>),
+    Other,
+}
+
 /// The block a running method was given: none, one the walk holds (`Walk::blocks`), or one it cannot see (the
 /// entry's, given by the actor, or `&:name`).
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -490,9 +497,9 @@ pub(crate) struct Walk<'a, 't> {
     /// How many blocks of a transaction (`IN_TRANSACTION`) are running, in any frame: a rollback raised in one of them,
     /// or in a method one of them calls, ends the transaction, and anywhere else it ends the action as any `raise` does.
     transactions: usize,
-    /// The rescue clauses running that caught a rollback their body raised, innermost last, each with the name it
-    /// binds the rollback to (`rescue ActiveRecord::Rollback => e`): a bare `raise` there, or `raise e`, raises it again.
-    rollbacks: Vec<Option<Vec<u8>>>,
+    /// The rescue clauses running (modifier ones too), innermost last, and what each caught: a bare `raise` in the
+    /// innermost, or `raise e`, raises it again.
+    rescues: Vec<Caught>,
     later: BTreeSet<(String, D)>,
     /// The `params` the use case's actor gives a controller's action: what `params` reads in the action, its filters
     /// and what they call, in place of asking the actor for them.
@@ -523,7 +530,7 @@ impl<'a, 't> Walk<'a, 't> {
             held_in: BTreeMap::new(),
             blocks: Vec::new(),
             transactions: 0,
-            rollbacks: Vec::new(),
+            rescues: Vec::new(),
             later: BTreeSet::new(),
             params: None,
             permitted: BTreeMap::new(),
@@ -1931,10 +1938,13 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(r) = node.as_rescue_modifier_node() {
             let (before, rolled) = (frame.sent.now, frame.sent.rolled);
             let v = self.expr(frame, &r.expression());
+            let caught = if frame.sent.rolled && !rolled { Caught::Rollback(None) } else { Caught::Other };
             // It rescues `StandardError`, a rollback too.
             frame.sent.rolled = rolled;
             let sent = std::mem::replace(&mut frame.sent.now, before);
+            self.rescues.push(caught);
             let v = v.or(self.expr(frame, &r.rescue_expression()));
+            self.rescues.pop();
             frame.sent.now &= sent;
             return Some(v);
         }
@@ -2803,14 +2813,14 @@ impl<'a, 't> Walk<'a, 't> {
         let mut clause = b.rescue_clause();
         while let Some(r) = clause {
             frame.sent.now = entry.now;
-            let again = raised && catches_rollback(&r);
-            if again {
-                self.rollbacks.push(r.reference().and_then(|n| n.as_local_variable_target_node()).map(|t| t.name().as_slice().to_vec()));
-            }
+            let caught = if raised && catches_rollback(&r) {
+                Caught::Rollback(r.reference().and_then(|n| n.as_local_variable_target_node()).map(|t| t.name().as_slice().to_vec()))
+            } else {
+                Caught::Other
+            };
+            self.rescues.push(caught);
             rescued = rescued.or(self.statements(frame, r.statements()));
-            if again {
-                self.rollbacks.pop();
-            }
+            self.rescues.pop();
             sent &= frame.sent.now;
             clause = r.subsequent();
         }
@@ -2952,7 +2962,7 @@ impl Walk<'_, '_> {
     /// Whether the `raise` call `c` raises again the rollback the innermost running rescue caught: it names nothing, or
     /// the name the rescue bound it to.
     fn rethrows(&self, c: &CallNode<'_>) -> bool {
-        let Some(caught) = self.rollbacks.last() else { return false };
+        let Some(Caught::Rollback(caught)) = self.rescues.last() else { return false };
         let first = c.arguments().and_then(|a| a.arguments().iter().next());
         first.is_none_or(|n| {
             caught.as_deref().is_some_and(|name| n.as_local_variable_read_node().is_some_and(|v| v.name().as_slice() == name))
