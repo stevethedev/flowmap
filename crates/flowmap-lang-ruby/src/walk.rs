@@ -277,6 +277,12 @@ impl Sent {
 /// Outside methods that always run their block once, where it is written: what it sends is sent on that path.
 const ONCE: [&str; 6] = ["synchronize", "tap", "then", "transaction", "with_lock", "yield_self"];
 
+/// Those of `ONCE` that run their block in a transaction, which swallows `ActiveRecord::Rollback`.
+const BOUNDS: [&str; 2] = ["transaction", "with_lock"];
+
+/// The exception classes a `rescue` names that catch `ActiveRecord::Rollback` (a bare `rescue` is `StandardError`).
+const CATCH_ROLLBACK: [&str; 4] = ["ActiveRecord::ActiveRecordError", "ActiveRecord::Rollback", "Exception", "StandardError"];
+
 /// The block a running method was given: none, one the walk holds (`Walk::blocks`), or one it cannot see (the
 /// entry's, given by the actor, or `&:name`).
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -475,6 +481,9 @@ pub(crate) struct Walk<'a, 't> {
     held_in: BTreeMap<(usize, D), BTreeSet<D>>,
     /// The blocks lent to the code's methods running, innermost last.
     blocks: Vec<Lent<'a>>,
+    /// How many blocks of a transaction (`BOUNDS`) are running, in any frame: a rollback raised in one of them, or in a
+    /// method one of them calls, ends the transaction, and anywhere else it ends the action as any `raise` does.
+    transactions: usize,
     later: BTreeSet<(String, D)>,
     /// The `params` the use case's actor gives a controller's action: what `params` reads in the action, its filters
     /// and what they call, in place of asking the actor for them.
@@ -504,6 +513,7 @@ impl<'a, 't> Walk<'a, 't> {
             set_up: BTreeMap::new(),
             held_in: BTreeMap::new(),
             blocks: Vec::new(),
+            transactions: 0,
             later: BTreeSet::new(),
             params: None,
             permitted: BTreeMap::new(),
@@ -1477,7 +1487,7 @@ impl<'a, 't> Walk<'a, 't> {
         let call = node.as_call_node();
         let raises = call.as_ref().is_some_and(|c| c.receiver().is_none() && matches!(c.name().as_slice(), b"raise" | b"fail"));
         let maybe = call.as_ref().is_some_and(CallNode::is_safe_navigation);
-        if raises && call.as_ref().is_some_and(rolls_back) {
+        if raises && self.transactions > 0 && call.as_ref().is_some_and(rolls_back) {
             frame.sent.rolled |= !frame.sent.now;
         }
         let before = frame.sent.now;
@@ -2757,8 +2767,12 @@ impl<'a, 't> Walk<'a, 't> {
     /// `begin` with its `rescue`, `else` and `ensure` clauses: what the body or a rescue hands back.
     fn begin_expr(&mut self, frame: &mut Frame<'a>, b: &ruby_prism::BeginNode<'a>) -> Value {
         // A rescue may start from anywhere in the body, so from what was sent before it.
-        let before = frame.sent.now;
+        let (before, rolled) = (frame.sent.now, frame.sent.rolled);
         let body = self.statements(frame, b.statements());
+        // A rollback the body raised that a rescue catches stays inside it.
+        if std::iter::successors(b.rescue_clause(), ruby_prism::RescueNode::subsequent).any(|r| catches_rollback(&r)) {
+            frame.sent.rolled = rolled;
+        }
         let (after, mut sent) = (frame.sent.now, true);
         let mut rescued = Value::default();
         let mut clause = b.rescue_clause();
@@ -2791,8 +2805,11 @@ impl<'a, 't> Walk<'a, 't> {
         self.bind_block(frame, &b, Args { positional: yielded, keywords: None });
         let sent = frame.sent;
         let name = text(&c.name());
+        let bounds = BOUNDS.contains(&name.as_str());
+        self.transactions += usize::from(bounds);
         let value = b.body().map(|body| self.expr(frame, &body)).unwrap_or_default();
-        if name == "transaction" {
+        self.transactions -= usize::from(bounds);
+        if bounds {
             // A rollback ends the block, and the transaction, having sent nothing.
             frame.sent.now &= !frame.sent.rolled;
             frame.sent.rolled = sent.rolled;
@@ -2880,6 +2897,17 @@ impl<'a, 't> Walk<'a, 't> {
         }
         value
     }
+}
+
+/// Whether the rescue clause `r` catches `ActiveRecord::Rollback`: it names none (`StandardError`), or a class above it.
+fn catches_rollback(r: &ruby_prism::RescueNode<'_>) -> bool {
+    let names = r.exceptions();
+    names.iter().next().is_none()
+        || names.iter().any(|n| {
+            let path = n.location().as_slice();
+            let path = path.strip_prefix(b"::").unwrap_or(path);
+            CATCH_ROLLBACK.iter().any(|c| c.as_bytes() == path)
+        })
 }
 
 /// Whether the `raise` call `c` raises `ActiveRecord::Rollback` (or `::ActiveRecord::Rollback`, or a `new` one), which

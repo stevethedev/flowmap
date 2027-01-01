@@ -170,7 +170,9 @@ npm run changeset                                # a changelog note for a change
   way the callback may not run. Each frame knows whether every path so far sent the use case's actor a response (walk.rs
   `Sent`: a sink with no actor of its own, a callee that always sends, or `raise`; branches, `and`/`or` and rescues
   join it, blocks (but those an outside method always runs once: walk.rs `ONCE`, `transaction`, `with_lock`, `tap`; a
-  `raise ActiveRecord::Rollback` leaves a transaction having sent nothing: `Sent::rolled`), safe-navigation calls and
+  `raise ActiveRecord::Rollback` in a transaction's block (`BOUNDS`: `transaction`, `with_lock`), or in what it calls,
+  leaves it having sent nothing, unless a `rescue` there catches it: `Sent::rolled`, `Walk::transactions`;
+  anywhere else it is a `raise`), safe-navigation calls and
   anything the walk does not follow path by path (loops, `case … in`, lambdas) may not send, and a
   `return` before a send escapes). A `skip_` with `if:` or `unless:` leaves its filter on the chain, after the skip's
   conditions, as one that may not run (resolve.rs `Hooked::skips`). A before filter that always sends halts the chain: the
