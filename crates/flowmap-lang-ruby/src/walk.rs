@@ -702,16 +702,18 @@ impl<'a, 't> Walk<'a, 't> {
         frame.sent.now = sent.now;
     }
 
-    /// The methods an `if:` or `unless:` of `h` names, each run on `this`, an object of `class`, as a callback is (a
-    /// gap for one that is not a method name); whether there are any.
+    /// The methods an `if:` or `unless:` of `h`, or of a conditional `skip_` of it, names, each run on `this`, an object
+    /// of `class`, as a callback is (a gap for one that is not a method name); whether it may not run.
     fn tests(&mut self, frame: &mut Frame<'a>, class: Option<&str>, this: &Value, h: &Hooked<'a>, at: &Location<'_>) -> bool {
-        for named in &h.fact.tests {
-            self.hook(frame, class, this.clone(), h, named, at);
+        for c in h.skips.iter().chain(std::iter::once(h)) {
+            for named in &c.fact.tests {
+                self.hook(frame, class, this.clone(), c, named, at);
+            }
+            if c.fact.unseen_test {
+                self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {} {} condition not run", c.fact.owner, c.fact.hook)));
+            }
         }
-        if h.fact.unseen_test {
-            self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {} {} condition not run", h.fact.owner, h.fact.hook)));
-        }
-        h.fact.conditional()
+        h.fact.conditional() || !h.skips.is_empty()
     }
 
     /// `filter`, past its conditions.
@@ -1458,13 +1460,10 @@ impl<'a, 't> Walk<'a, 't> {
         }
         // Defining a method, class or lambda runs nothing; anything else is read for the calls inside it.
         if node.as_def_node().is_none() && node.as_class_node().is_none() && node.as_module_node().is_none() {
-            // A loop's body may not run.
-            let looped = node.as_while_node().is_some() || node.as_until_node().is_some() || node.as_for_node().is_some();
+            // What the walk does not follow path by path (loops, `case … in`, lambdas, `x&.y(…)`) may not send.
             let before = frame.sent.now;
             Sweep { walk: self, frame }.visit(node);
-            if looped {
-                frame.sent.now = before;
-            }
+            frame.sent.now = before;
         }
         Value::default()
     }

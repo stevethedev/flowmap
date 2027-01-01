@@ -34,13 +34,14 @@ impl Callee<'_> {
     }
 }
 
-/// A callback on a chain: the file that declares it, the callback, and the method it runs, `None` for its block or
-/// lambda.
-#[derive(Clone, Copy, Debug)]
+/// A callback on a chain: the file that declares it, the callback, the method it runs (`None` for its block or
+/// lambda), and the `skip_`s of it with `if:` or `unless:`, which skip it only when their conditions say so.
+#[derive(Clone, Debug)]
 pub(crate) struct Hooked<'c> {
     pub(crate) file: &'c str,
     pub(crate) fact: &'c CallbackFact,
     pub(crate) method: Option<&'c Named>,
+    pub(crate) skips: Vec<Self>,
 }
 
 /// Where something is written, for ordering a class body's callbacks and mixins: its file's place in path order, then
@@ -291,7 +292,8 @@ impl<'c> Index<'c> {
 
     /// The filters a controller `class` runs around its `action`: those before it (`before_action`, `around_action`)
     /// and those after it, in order. A `prepend_` one goes before all others so far, and a `skip_` one takes the earlier ones of its
-    /// methods off, both for the actions their `only:` and `except:` name.
+    /// methods off, both for the actions their `only:` and `except:` name; a `skip_` with `if:` or `unless:` leaves them
+    /// on, as filters that may not run.
     pub(crate) fn filters(&self, class: &str, action: &str) -> (Vec<Hooked<'c>>, Vec<Hooked<'c>>) {
         let (mut before, mut after) = (Vec::new(), Vec::new());
         for (file, fact) in self.callback_chain(class) {
@@ -305,8 +307,14 @@ impl<'c> Index<'c> {
                 continue;
             }
             if fact.skip {
-                let skipped = |h: &Hooked<'c>| h.method.is_some_and(|m| fact.methods.iter().any(|s| s.name == m.name));
-                list.retain(|h: &Hooked<'c>| h.fact.hook != fact.hook || !skipped(h));
+                let skipped =
+                    |h: &Hooked<'c>| h.fact.hook == fact.hook && h.method.is_some_and(|m| fact.methods.iter().any(|s| s.name == m.name));
+                if fact.conditional() {
+                    let skip = Hooked { file, fact, method: None, skips: Vec::new() };
+                    list.iter_mut().filter(|h| skipped(h)).for_each(|h| h.skips.push(skip.clone()));
+                } else {
+                    list.retain(|h| !skipped(h));
+                }
                 continue;
             }
             let hooked = Self::hooked(file, fact);
@@ -322,9 +330,9 @@ impl<'c> Index<'c> {
     /// A callback's methods, or its block or lambda.
     fn hooked(file: &'c str, fact: &'c CallbackFact) -> Vec<Hooked<'c>> {
         if fact.body.is_some() {
-            vec![Hooked { file, fact, method: None }]
+            vec![Hooked { file, fact, method: None, skips: Vec::new() }]
         } else {
-            fact.methods.iter().map(|m| Hooked { file, fact, method: Some(m) }).collect()
+            fact.methods.iter().map(|m| Hooked { file, fact, method: Some(m), skips: Vec::new() }).collect()
         }
     }
 

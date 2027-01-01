@@ -2374,7 +2374,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
     // paths only, or whose `if:` or `unless:` may skip it, halts nothing.
     #[test]
     fn a_before_filter_that_always_sends_halts_the_action() {
-        let posts = "class PostsController < ActionController::Base\n  before_action :must_login, only: :show\n  before_action :gate, only: :index\n  before_action :find_post\n  before_action :check, only: :edit\n  before_action :early, only: :new\n  after_action :track\n\n  def show\n    @comments = Comment.where(post: @post)\n  end\n\n  def index\n    @posts = Post.all\n  end\n\n  def edit\n  end\n\n  def new\n  end\n\n  def archive\n    raise(ActiveRecord::RecordNotFound)\n  end\n\n  def update\n    redirect_to(\"/p\") if @post\n  end\n\n  def destroy\n    if @post\n      redirect_to(\"/d\")\n    else\n      head(:gone)\n    end\n  end\n\n  def must_login\n    redirect_to(\"/login\")\n  end\n\n  def gate\n    if @admin\n      deny\n    else\n      redirect_to(\"/a\") and return\n    end\n  end\n\n  def deny\n    head(:forbidden)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def check\n    redirect_to(\"/denied\") unless @post\n  end\n\n  def early\n    return if @post\n    raise(ActiveRecord::RecordNotFound)\n  end\n\n  def track\n    puts(@post)\n  end\nend\n";
+        let posts = "class PostsController < ActionController::Base\n  before_action :must_login, only: :show\n  before_action :gate, only: :index\n  before_action :find_post\n  before_action :check, only: :edit\n  before_action :early, only: :new\n  before_action :pick, only: :feed\n  after_action :track\n\n  def show\n    @comments = Comment.where(post: @post)\n  end\n\n  def index\n    @posts = Post.all\n  end\n\n  def edit\n  end\n\n  def new\n  end\n\n  def feed\n  end\n\n  def pick\n    case @kind\n    in :admin then redirect_to(\"/admin\")\n    in _ then nil\n    end\n    @later = -> { redirect_to(\"/l\") }\n  end\n\n  def archive\n    raise(ActiveRecord::RecordNotFound)\n  end\n\n  def update\n    redirect_to(\"/p\") if @post\n  end\n\n  def destroy\n    if @post\n      redirect_to(\"/d\")\n    else\n      head(:gone)\n    end\n  end\n\n  def must_login\n    redirect_to(\"/login\")\n  end\n\n  def gate\n    if @admin\n      deny\n    else\n      redirect_to(\"/a\") and return\n    end\n  end\n\n  def deny\n    head(:forbidden)\n  end\n\n  def find_post\n    @post = Post.find(params[:id])\n  end\n\n  def check\n    redirect_to(\"/denied\") unless @post\n  end\n\n  def early\n    return if @post\n    raise(ActiveRecord::RecordNotFound)\n  end\n\n  def track\n    puts(@post)\n  end\nend\n";
         let src = [
             RECORDS[0],
             ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
@@ -2403,9 +2403,39 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         has(&update, &[&format!("exchange actor:Client -> {c}#update : ∅ -> {{\"/p\", post}}")]);
         let destroy = trace("destroy");
         has(&destroy, &[&format!("exchange actor:Client -> {c}#destroy : ∅ -> {{\"/d\", :gone}}")]);
+        // A send the walk does not place on a path (a `case … in` branch, a lambda held) may not happen.
+        let feed = trace("feed");
+        has(&feed, &[&format!("exchange actor:Client -> {c}#feed : ∅ -> {{\"/admin\", \"/l\", later, post}}")]);
         // One that raises on every path renders no view.
         let archive = trace("archive");
         assert!(!archive.contains(&format!("{c}#archive -> store:{c}#@post")), "{archive}");
+    }
+
+    // A `skip_` with `if:` or `unless:` skips the filter only when its condition says so: the filter stays on the chain,
+    // as one that may not run, after the skip's condition. One with no condition takes it off.
+    #[test]
+    fn a_conditional_skip_keeps_the_filter() {
+        let base = "class ApplicationController < ActionController::Base\n  before_action :authenticate\n\n  def authenticate\n    redirect_to(\"/login\")\n  end\nend\n";
+        let api = "class ApiController < ApplicationController\n  skip_before_action :authenticate, if: :api?\n\n  def show\n    @token = Token.first\n  end\n\n  def api?\n    @key = Key.first\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            ("app/models/token.rb", "class Token < ApplicationRecord\nend\n"),
+            ("app/models/key.rb", "class Key < ApplicationRecord\nend\n"),
+            ("app/controllers/application_controller.rb", base),
+            ("app/controllers/api_controller.rb", api),
+        ];
+        let c = "app/controllers/api_controller.rb#ApiController";
+        let show = cataloged(&src, &format!("{c}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &show,
+            &[
+                &format!("exchange actor:Client -> {c}#show : ∅ -> {{\"/login\", key, token}}"),
+                &format!("exchange {c}#show -> {c}#api? : ∅ -> ∅"),
+                &format!(
+                    "exchange {c}#show -> app/controllers/application_controller.rb#ApplicationController#authenticate : ∅ -> {{\"/login\"}}"
+                ),
+            ],
+        );
     }
 
     // `if:` and `unless:` name methods Rails calls to decide whether a callback runs: each is an exchange the box
