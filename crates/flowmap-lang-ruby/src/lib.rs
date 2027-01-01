@@ -2257,6 +2257,38 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(t.contains("-> lib/money.rb#Money#format : "), "{t}");
     }
 
+    // A local holding a field's Array of Ruby's own changes it in place, the code reopening `Array` or not.
+    #[test]
+    fn a_local_holding_a_field_s_array_changes_it() {
+        let ext = "class Array\n  def keep_in(store)\n    @kept = store\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    @items = Order.all.map { |o| o }\n    items = @items\n    items << params[:extra]\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("lib/array_ext.rb", ext), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> store:app/controllers/orders_controller.rb#OrdersController#@items : {extra?} -> ∅"), "{t}");
+    }
+
+    // A field only ever written an Array of Ruby's own is one when read: Ruby's `first` answers, whatever class of the
+    // code defines one, until something else is written to it.
+    #[test]
+    fn a_field_s_array_of_ruby_s_own_is_one_when_read() {
+        let deck = "class Deck\n  def first\n    1\n  end\nend\n";
+        let body = |then: &str| {
+            format!(
+                "class OrdersController < ActionController::Base\n  def index\n    @items = Order.all.map {{ |o| o }}\n{then}    @items.first\n    head(:ok)\n  end\nend\n"
+            )
+        };
+        let trace = |c: &str| {
+            let src = [RECORDS[0], RECORDS[1], ("lib/deck.rb", deck), ("app/controllers/orders_controller.rb", c)];
+            let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+            m.trace_at(Level::Function).to_string()
+        };
+        let only = trace(&body(""));
+        assert!(!only.contains("dynamic-dispatch @items.first"), "{only}");
+        let other = trace(&body("    @items.first\n    @items = params[:items]\n"));
+        assert!(other.contains("dynamic-dispatch @items.first"), "{other}");
+    }
+
     // A field once given something other than a relation (`params[:items]`) may hold that instead: its elements are of
     // no known class.
     #[test]

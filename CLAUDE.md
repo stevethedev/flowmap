@@ -201,8 +201,8 @@ npm run changeset                                # a changelog note for a change
   catalog's call with the model's callbacks; `symbol_block`, and what it sends may not be sent), then `find`/`detect` hands back
   that object, `each` the relation, `select`/`reject`/`filter` and `map`/`flat_map`/`filter_map` a new Array datum, Ruby's
   own `Array` (`ruby_own`) and of no model, made from the records kept and what the block decided with, or from what
-  the block made; a field written one keeps `Array` as its class when the code reopens it, as a literal's facts do
-  (`field_write`). On the class itself (`Order.select { … }`) such a
+  the block made; a field only ever written values of one such class is a value of it when read (`Walk::store_own`), so
+  what the code adds to `Array` runs on it and a local holding it changes it in place. On the class itself (`Order.select { … }`) such a
   method asks for every record first. `Value::or` keeps a
   relation against an empty side (a scope that may be `nil`), and a field holding one keeps it while nothing else is
   written to it (`Walk::store_relations`).

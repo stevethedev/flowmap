@@ -514,6 +514,9 @@ pub(crate) struct Walk<'a, 't> {
     /// The model a store's walked writes give a relation of (`@orders = Order.where(…)`): the one, `None` once two
     /// differ.
     store_relations: BTreeMap<String, Option<String>>,
+    /// The class of Ruby's own a store's walked writes give (`@items = rel.map { … }`): the one, `None` once another
+    /// value is written. A read of the field is a value of it (`ruby_own`), as a local holding one is.
+    store_own: BTreeMap<String, Option<String>>,
     /// Store data `initialize` writes, and those written anywhere else (Rule 3.8).
     inits: BTreeSet<(String, D)>,
     /// Collection literals made with nothing in them (`[]`, `{}`) and not changed since.
@@ -561,6 +564,7 @@ impl<'a, 't> Walk<'a, 't> {
             stores: BTreeMap::new(),
             store_classes: BTreeMap::new(),
             store_relations: BTreeMap::new(),
+            store_own: BTreeMap::new(),
             inits: BTreeSet::new(),
             empties: BTreeSet::new(),
             ruby_own: BTreeMap::new(),
@@ -1008,6 +1012,10 @@ impl<'a, 't> Walk<'a, 't> {
         } else {
             None
         };
+        match self.store_own.get(&store).cloned().flatten() {
+            Some(own) => self.ruby_own.insert(d, own),
+            None => self.ruby_own.remove(&d),
+        };
         Some(Value { class, itself, ..Value::of(d) })
     }
 
@@ -1085,10 +1093,15 @@ impl<'a, 't> Walk<'a, 't> {
             }
         }
         self.store_write(frame, Slot { field: *field, store: &store, d }, written, at, on_self);
-        // A value of Ruby's own class the code reopens (`class Array`) keeps it in the field, as a literal's facts do.
-        let reopened = || self.own_class(value).filter(|c| self.index.constant(None, c).is_some());
-        if let Some(class) = value.class.clone().or_else(reopened) {
-            one_of(&mut self.store_classes, store, &class);
+        match self.own_class(value) {
+            Some(own) => one_of(&mut self.store_own, store.clone(), &own),
+            None if !value.data.is_empty() => {
+                self.store_own.insert(store.clone(), None);
+            }
+            None => {}
+        }
+        if let Some(class) = &value.class {
+            one_of(&mut self.store_classes, store, class);
         } else if let Some(model) = value.itself.as_ref().filter(|m| self.index.record(m)) {
             one_of(&mut self.store_relations, store, model);
         } else if !value.data.is_empty() {
