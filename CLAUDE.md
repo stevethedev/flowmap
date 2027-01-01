@@ -174,7 +174,11 @@ npm run changeset                                # a changelog note for a change
   action (lib.rs `request`, walk.rs `Walk::params`): `params` with no receiver reads it in the action, its filters and
   what they call, a box that reads it (`Frame::request`) is handed it by the box calling it, and the Client gives it only
   when something read it; a key read inline is its part, named by the key (`params[:id]` is `id?`, walk.rs
-  `key_read`). Only code running on a controller reads it (a mailer's `params` are its own); outside an action (a controller's own
+  `key_read`), and a key of a part is that part's (`params[:post][:title]`, `params.dig(:post, :title)`:
+  `request_part`). Strong parameters (`params_call`): `require(:post)` and `expect(post: [...])` are part `post`, and
+  `permit` makes a copy, as Rails does, whose keys are still the request's parts but whose changes change no request
+  (`Walk::permitted`; `permit!` hands back the request's own). Only code running on a controller reads it (a
+  mailer's `params` are its own); outside an action (a controller's own
   `def self.x`) `params` is still asked of the Client (the catalog's `*.params`). An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
@@ -270,8 +274,9 @@ npm run changeset                                # a changelog note for a change
   does a second `initialize` run unlinking what both linked), attr and index targets of a destructuring
   (`self.x, h[k] = a, b`), a method's `*args` as a new array (it holds the arguments, so `args << x` updates them; a new
   array needs `run(*args)` and `super` to hand on its elements, not the array), `method_missing`, `module_function`,
-  `included` hooks, procs and lambdas held in a value (`-> { }`), a key of a key of
-  `params` (`params[:post][:title]` is part `post`), and a block's `next` and `break`.
+  `included` hooks, procs and lambdas held in a value (`-> { }`), a key of `params` optional or not by how it is
+  read (the first read decides: `params[:post]` before `require(:post)` makes both `post?`), and a block's `next`
+  and `break`.
 - Tier 1: oxc (`oxc_parser`, `oxc_semantic`, `oxc_resolver`), per-file facts.
 - Tier 2: TypeScript 7.1's native `tsc --api`, driven from Rust (`crates/flowmap-lang-ts/src/tsgo.rs`). No Node at
   runtime: the Tauri app packs the pinned compiler folder as a resource (`npm run bundle`). Protocol: MessagePack frames
