@@ -2527,7 +2527,6 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(sink) = catalog.sink(module, function) {
             self.hit(frame, "sink", module, &sink.function, &at);
             self.sink_call(frame, sink, function, args, &at);
-            // A sink to the use case's actor (none named) is a delivery, not an exchange.
             self.name_model(module, sink.actor.as_deref(), keyed);
             // A job enqueued by its class goes to the queue named for the class whose `perform` runs it
             // (`ReceiptJob.perform_later`, design: System view).
