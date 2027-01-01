@@ -308,6 +308,8 @@ impl Routes {
             (path.clone(), Some(target.clone()))
         } else {
             let path = args.words.first().cloned().unwrap_or_default();
+            // Rails skips the shorthand only for `to:` or `action:`; a bare `controller:` is taken as routing it too, as
+            // the path then names a controller it overrides.
             let routed = args.options.contains_key("to") || args.options.contains_key("controller");
             let target = args.option("to").or_else(|| if routed { None } else { shorthand(&path) });
             (path, target)
@@ -645,6 +647,16 @@ end
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_shorthand_is_a_path_of_words_with_a_slash() {
+        assert_eq!(shorthand("/stories/preview").as_deref(), Some("stories#preview"));
+        assert_eq!(shorthand("posts/search(.:format)").as_deref(), Some("posts#search"));
+        assert_eq!(shorthand("admin/weekly-report/show").as_deref(), Some("admin/weekly_report#show"));
+        assert_eq!(shorthand("/stories/:id/card"), None);
+        assert_eq!(shorthand(":locale/posts"), None);
+        assert_eq!(shorthand("about"), None);
     }
 
     // `resource :category` is `CategoriesController`; `resources :boxes do resources :items` is under `:box_id`.
