@@ -2741,10 +2741,10 @@ impl<'a, 't> Walk<'a, 't> {
         made
     }
 
-    /// What the catalog makes of the method `name` made at `c`, keyed `module` / `function`: an actor answers it (Rule 6.7), with an
-    /// object of `class` when it is a class's own call, a sink takes its payload (Rules 6.3 and 6.8), a fluent method
-    /// hands back its receiver with what it was given (Rule 6.12), or an entry dismisses it. A keyword argument counts
-    /// as the last argument. The block it is given runs, with an element of an actor's answer.
+    /// What the catalog makes of the method `name` made at `c`, keyed `module` / `function`: an actor answers it (Rule
+    /// 6.7), with an object of `class` when it is a class's own call, a sink takes its payload (Rules 6.3 and 6.8), a
+    /// fluent method hands back its receiver with what it was given (Rule 6.12), or an entry dismisses it. A keyword
+    /// argument counts as the last argument. The block it is given runs, with an element of an actor's answer.
     fn catalog_call(
         &mut self,
         frame: &mut Frame<'a>,
@@ -2792,7 +2792,8 @@ impl<'a, 't> Walk<'a, 't> {
             } else {
                 Value { class: class.map(str::to_owned), ..Value::of(d) }
             };
-            // A block Ruby's own method runs over the records (`Order.select { … }`) asks for them all.
+            // A block Ruby's own method runs over the records (`Order.select { … }`) asks for them all: `c`'s own call
+            // only, not a method its symbol block names (`each(&:select)`).
             if let Some(model) = model.filter(|_| relation && text(&c.name()) == name)
                 && let Some(v) = self.over_records(frame, c, model, &answer, name)
             {
