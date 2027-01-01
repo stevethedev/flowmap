@@ -177,7 +177,8 @@ npm run changeset                                # a changelog note for a change
   `key_read`), and a key of a part is that part's (`params[:post][:title]`, `params.dig(:post, :title)`:
   `request_part`). Strong parameters (`params_call`): `require(:post)` and `expect(post: [...])` are part `post`, and
   `permit` makes a copy, as Rails does, whose keys are still the request's parts but whose changes change no request
-  (`Walk::permitted`; `permit!` hands back the request's own). Only code running on a controller reads it (a mailer's `params` are its own); outside an action (a controller's own
+  (`Walk::permitted`; `permit!` hands back the request's own). Only code running on a controller reads it (a
+  mailer's `params` are its own); outside an action (a controller's own
   `def self.x`) `params` is still asked of the Client (the catalog's `*.params`). An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
