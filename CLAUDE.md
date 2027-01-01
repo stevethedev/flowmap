@@ -191,7 +191,7 @@ npm run changeset                                # a changelog note for a change
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, one table for a
   model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), relations as objects
   (`Order.where(…).each`), Rails' logger, mailers, a block the code hands an outside method that runs it once
-  (`transaction do`: its sends are taken as maybe), `respond_to`'s formats, a controller's private helper as an entry
+  (`transaction do`: its sends are taken as maybe), association writers on a saved record (`story.tags = …` saves at once), `respond_to`'s formats, a controller's private helper as an entry
   (facts do not record visibility, so it is taken for an action and its return is dropped), and what `set` is given
   reaching the Queue (`wait:`). The walk: a call with no receiver (or on `self`) is the owner's method of the same kind,
   then a top-level one (run on the caller's `self`: its `params` and instance variables are the caller's, and its calls
