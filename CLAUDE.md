@@ -197,10 +197,11 @@ npm run changeset                                # a changelog note for a change
   (`Value::itself`): a call on it is the class's own (`Order.where(…).first` asks the Database with the relation,
   `.open` runs the scope; `tap` and `dup` keep the relation and `then` gives its block it, `on_relation`, unless the class defines them), and
   a block Ruby's own method runs over it (`OVER`) is yielded one of the model's objects (`each_with_index` an index
-  beside it; `each(&:save)` is `o.save` on one, `on_record`: the model's method, its attr reader, or the catalog's
-  call with the model's callbacks; `symbol_block`, and what it sends may not be sent), then `find`/`detect` hands back
-  that object, `each` the relation, `select`/`reject`/`filter` and `map`/`flat_map`/`filter_map` a new Array datum of
-  no class, made from the records kept or from what the block made. On the class itself (`Order.select { … }`) such a
+  beside it; `each(&:save)` is `o.save` on one, `on_record`: the model's method, given no block, its attr reader, or the
+  catalog's call with the model's callbacks; `symbol_block`, and what it sends may not be sent), then `find`/`detect` hands back
+  that object, `each` the relation, `select`/`reject`/`filter` and `map`/`flat_map`/`filter_map` a new Array datum, Ruby's
+  own `Array` (`ruby_own`) and of no model, made from the records kept and what the block decided with, or from what
+  the block made. On the class itself (`Order.select { … }`) such a
   method asks for every record first. `Value::or` keeps a
   relation against an empty side (a scope that may be `nil`), and a field holding one keeps it while nothing else is
   written to it (`Walk::store_relations`).

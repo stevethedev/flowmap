@@ -2349,11 +2349,16 @@ impl<'a, 't> Walk<'a, 't> {
             let yielded = if name == "each_with_index" { vec![record.clone(), Value::default()] } else { vec![record.clone()] };
             self.block(frame, c, yielded)
         };
-        // An Array is a datum of its own, not a relation, and its elements' class is not kept (Not yet).
-        let array = |walk: &mut Self, from: BTreeSet<D>| Value::of(walk.made(frame, from, &c.location(), Some(format!("{name}()"))));
+        // An Array is a datum of its own, one of Ruby's, not a relation, and its elements' class is not kept (Not yet).
+        let array = |walk: &mut Self, from: BTreeSet<D>| {
+            let d = walk.made(frame, from, &c.location(), Some(format!("{name}()")));
+            walk.ruby_own.insert(d, "Array".to_owned());
+            Value::of(d)
+        };
         Some(match hands {
             Over::Block => array(self, value.data),
-            Over::Kept => array(self, this.data.clone()),
+            // The records kept, as the block decided.
+            Over::Kept => array(self, this.data.iter().chain(&value.data).copied().collect()),
             Over::Record => record,
             Over::Relation => this.clone(),
         })
@@ -2363,9 +2368,14 @@ impl<'a, 't> Walk<'a, 't> {
     /// `record.name` is: the class's method, its attribute reader, else the catalog's call with the model's callbacks.
     fn on_record(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, record: &Value, name: &str) -> Value {
         let at = c.location();
-        let found = self.index.method(Some(class), false, name);
-        if !matches!(found, Found::None) {
-            return self.reach(frame, c, found, record.clone(), Args::default(), &format!("{class}#{name}"), &Keyed::default());
+        match self.index.method(Some(class), false, name) {
+            // `&:pay` is the block `each` is given: `pay` is given none.
+            Found::One(callee) => return self.call_method(frame, callee, record.clone(), Args::default(), &at, Handed::None),
+            Found::Several(n) => {
+                self.parts.gaps.insert((frame.id.clone(), format!("unresolved-call {class}#{name} is defined in {n} files")));
+                return self.outside_named(frame, c, name, Some(record), &Args::default(), &Keyed::default());
+            }
+            Found::None => {}
         }
         if let Some(attr) = self.index.attr(class, false, name).filter(|a| !a.writes) {
             return self.attr_call(frame, Field { owner: class, own: false, name: &attr.field }, false, Args::default(), &at, false);

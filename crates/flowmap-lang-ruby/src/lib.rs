@@ -2193,6 +2193,44 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert_eq!(functions, vec![Some("Base.select".to_owned())], "{t}");
     }
 
+    // A method named as a block (`each(&:pay)`) is given no block of its own: a `yield` in it yields nothing.
+    #[test]
+    fn a_symbol_block_s_method_is_given_no_block() {
+        let order = "class Order < ApplicationRecord\n  def pay\n    yield\n    update(paid: true)\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.all.each(&:pay)\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/order.rb", order), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("gap "), "{t}");
+        assert!(t.contains("-> app/models/order.rb#Order#pay : "), "{t}");
+    }
+
+    // A method named as a block and defined in two files is an `unresolved-call` gap, as `o.pay` is.
+    #[test]
+    fn a_symbol_block_s_method_in_two_files_is_a_gap() {
+        let model = "class Order < ApplicationRecord\n  def pay\n    1\n  end\nend\n";
+        let reopened = "class Order\n  def pay\n    2\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    Order.all.each(&:pay)\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/order.rb", model), ("lib/order_pay.rb", reopened), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("unresolved-call Order#pay is defined in 2 files"), "{t}");
+    }
+
+    // The records `select` keeps are made from what its block decided with, and the Array it hands back is Ruby's own,
+    // so a method the code adds to `Array` runs on it.
+    #[test]
+    fn a_relation_s_array_is_ruby_s_own_and_kept_by_its_block() {
+        let ext = "class Array\n  def keep_in(store)\n    @kept = store\n  end\nend\n";
+        let c = "class OrdersController < ActionController::Base\n  def index\n    kept = Order.all.select { |o| o.paid == params[:paid] }\n    Order.all.map { |o| o }.keep_in(params[:store])\n    render(json: kept)\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("lib/array_ext.rb", ext), ("app/controllers/orders_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/orders_controller.rb#OrdersController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> lib/array_ext.rb#Array#keep_in : "), "{t}");
+        let kept = t.lines().find(|l| l.contains(": creates {kept} from {")).unwrap_or_default();
+        assert!(kept.contains("paid"), "{t}");
+    }
+
     // A field once given something other than a relation (`params[:items]`) may hold that instead: its elements are of
     // no known class.
     #[test]
