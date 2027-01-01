@@ -154,6 +154,17 @@ fn join(a: &str, b: &str) -> String {
     }
 }
 
+/// The target Rails gives a path of words with a `/` and nothing to route it to (its `using_match_shorthand?`):
+/// `stories/fetch_url_attributes` is `stories#fetch_url_attributes`, `reports/weekly-summary` `reports#weekly_summary`.
+fn shorthand(path: &str) -> Option<String> {
+    let path = path.strip_suffix("(.:format)").unwrap_or(path);
+    let rest = path.strip_prefix('/').unwrap_or(path);
+    let words = |s: &str| !s.is_empty() && s.chars().all(|c| c == '-' || c == '_' || c.is_ascii_alphanumeric());
+    let (first, tail) = rest.split_once('/')?;
+    let (controller, action) = rest.rsplit_once('/')?;
+    (words(first) && tail.split('/').all(|p| p.is_empty() || words(p))).then(|| format!("{controller}#{action}").replace('-', "_"))
+}
+
 /// A symbol's or string's text.
 fn word(node: &Node<'_>) -> Option<String> {
     let bytes = node.as_symbol_node().map(|s| s.unescaped().to_vec()).or_else(|| node.as_string_node().map(|s| s.unescaped().to_vec()))?;
@@ -291,11 +302,17 @@ impl Routes {
     }
 
     /// `get "/about", to: "pages#about"`, `post "signup" => "users#create"`, `get :search` in a resource, `get
-    /// "/stats", controller: :reports, action: :stats`.
-    fn verb(&mut self, verb: &'static str, args: &Args<'_>, line: u32) {
-        let (path, target) = match &args.rocket {
-            Some((path, target)) => (path.clone(), Some(target.clone())),
-            None => (args.words.first().cloned().unwrap_or_default(), args.option("to")),
+    /// "/stats", controller: :reports, action: :stats`, `post "stories/preview"` (`shorthand`), for each of `verbs`.
+    fn verb(&mut self, verbs: &[&'static str], args: &Args<'_>, line: u32) {
+        let (path, target) = if let Some((path, target)) = &args.rocket {
+            (path.clone(), Some(target.clone()))
+        } else {
+            let path = args.words.first().cloned().unwrap_or_default();
+            // Rails skips the shorthand only for `to:` or `action:`; here a bare `controller:` skips it too, so such a
+            // route (rare) is not offered.
+            let routed = args.options.contains_key("to") || args.options.contains_key("controller");
+            let target = args.option("to").or_else(|| if routed { None } else { shorthand(&path) });
+            (path, target)
         };
         let (controller, action, path) = match (target.as_deref().and_then(|t| t.split_once('#')), &self.scope.resource) {
             (Some((c, a)), _) => (format!("{}{c}", self.scope.module), a.to_owned(), join(&self.scope.path, &path)),
@@ -308,7 +325,9 @@ impl Routes {
             (None, Some(r)) if !path.is_empty() => (r.controller.clone(), path.trim_matches('/').to_owned(), join(&self.scope.path, &path)),
             _ => return,
         };
-        self.found.push(Route { verb, path, controller, action, line });
+        for verb in verbs {
+            self.found.push(Route { verb, path: path.clone(), controller: controller.clone(), action: action.clone(), line });
+        }
     }
 
     /// `resources :posts` and `resource :profile`, with `only:`, `except:` and `controller:`, and their block.
@@ -352,7 +371,17 @@ impl<'pr> Visit<'pr> for Routes {
         match name.as_str() {
             verb if VERBS.contains(&verb) => {
                 let verb = VERBS.iter().find(|v| **v == verb).copied().unwrap_or("get");
-                self.verb(verb, &args, line);
+                self.verb(&[verb], &args, line);
+            }
+            // `match` names its methods with `via:`; with none, Rails draws no route.
+            "match" => {
+                let verbs: Vec<&'static str> = args
+                    .actions("via")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| if v == "all" { Some("any") } else { VERBS.iter().find(|w| **w == v).copied() })
+                    .collect();
+                self.verb(&verbs, &args, line);
             }
             "root" => {
                 let target = args.option("to").or_else(|| args.words.first().cloned());
@@ -564,6 +593,70 @@ end
             found(&list),
             ["get-stats | GET /stats | app/controllers/reports_controller.rb#ReportsController#stats | Client | config/routes/admin.rb:1"]
         );
+    }
+
+    // `match` draws a route for each method its `via:` names (`:all` is any), the first of them offered; one with no
+    // `via:` Rails refuses, so it draws none.
+    #[test]
+    fn a_match_route_is_each_method_it_names() {
+        let list = [
+            (
+                "config/routes.rb",
+                "match \"/login/reset\" => \"login#reset\", :via => [:get, :post]\nmatch \"/ping\", to: \"login#ping\", via: :all\n\
+                 match \"/new\", to: \"login#fresh\", via: :post\nmatch \"/nowhere\" => \"login#nowhere\"\n",
+            ),
+            ("app/controllers/login_controller.rb", &controller("LoginController", &["reset", "ping", "fresh", "nowhere"])),
+        ];
+        let c = "app/controllers/login_controller.rb#LoginController";
+        assert_eq!(
+            found(&list),
+            [
+                format!("get-login-reset | GET /login/reset | {c}#reset | Client | config/routes.rb:1"),
+                format!("any-ping | ANY /ping | {c}#ping | Client | config/routes.rb:2"),
+                format!("post-new | POST /new | {c}#fresh | Client | config/routes.rb:3"),
+            ]
+        );
+    }
+
+    // A path of a controller and an action, with nothing to route it to, is that action (Rails' `using_match_shorthand?`):
+    // `stories/fetch_url_attributes` is `stories#fetch_url_attributes`, in its namespace's module, a dash an underscore.
+    // One with no `/`, or with a segment that is not a word (`:id`), names none, and so does one with a `to:` of its own,
+    // even a `to:` that names no action (`redirect`).
+    #[test]
+    fn a_path_of_a_controller_and_an_action_is_that_action() {
+        let list = [
+            (
+                "config/routes.rb",
+                "post \"/stories/fetch_url_attributes\", format: \"json\"\nnamespace :admin do\n  get \"reports/weekly-summary\"\nend\n\
+                 get \"about\"\nget \"/stories/:id/card\"\nget \"/stories/old\", to: redirect(\"/s\")\n",
+            ),
+            ("app/controllers/stories_controller.rb", &controller("StoriesController", &["fetch_url_attributes", "card", "about", "old"])),
+            ("app/controllers/admin/reports_controller.rb", &controller("Admin::ReportsController", &["weekly_summary"])),
+        ];
+        let c = "app/controllers";
+        assert_eq!(
+            found(&list),
+            [
+                format!(
+                    "post-stories-fetch-url-attributes | POST /stories/fetch_url_attributes | \
+                     {c}/stories_controller.rb#StoriesController#fetch_url_attributes | Client | config/routes.rb:1"
+                ),
+                format!(
+                    "get-admin-reports-weekly-summary | GET /admin/reports/weekly-summary | \
+                     {c}/admin/reports_controller.rb#Admin::ReportsController#weekly_summary | Client | config/routes.rb:3"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shorthand_is_a_path_of_words_with_a_slash() {
+        assert_eq!(shorthand("/stories/preview").as_deref(), Some("stories#preview"));
+        assert_eq!(shorthand("posts/search(.:format)").as_deref(), Some("posts#search"));
+        assert_eq!(shorthand("admin/weekly-report/show").as_deref(), Some("admin/weekly_report#show"));
+        assert_eq!(shorthand("/stories/:id/card"), None);
+        assert_eq!(shorthand(":locale/posts"), None);
+        assert_eq!(shorthand("about"), None);
     }
 
     // `resource :category` is `CategoriesController`; `resources :boxes do resources :items` is under `:box_id`.

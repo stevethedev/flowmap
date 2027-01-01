@@ -323,6 +323,13 @@ fn lobsters_every_suggestion() {
     };
     let found = flowmap_core::suggest::suggest(&corpus).unwrap();
     assert!(found.len() >= 180, "suggest found {} use cases", found.len());
+    // `match … via:` and a path that names its controller and action (`post "/stories/fetch_url_attributes"`).
+    for want in [
+        "app/controllers/login_controller.rb#LoginController#set_new_password",
+        "app/controllers/stories_controller.rb#StoriesController#fetch_url_attributes",
+    ] {
+        assert!(found.iter().any(|s| s.entry.entry == want), "suggest misses `{want}`");
+    }
     let cases: Vec<_> = found.iter().map(|s| (s.entry.clone(), flowmap_core::flow::Names::default())).collect();
     let models = flowmap_core::analyze_many(&corpus, &cases, &flowmap_core::builtin_catalog()).unwrap();
     let mut fails = Vec::new();
