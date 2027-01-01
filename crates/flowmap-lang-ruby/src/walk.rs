@@ -2033,6 +2033,23 @@ impl<'a, 't> Walk<'a, 't> {
         Some(whole.fields.get(&key).cloned().unwrap_or(whole))
     }
 
+    /// The request's `params`, which the use case's actor gave an action, for `params` with no receiver that the code
+    /// does not define, read while `self` is a controller (a mailer's `params` are its own): the box reads them, so
+    /// the box calling it hands them to it.
+    fn request_params(&self, frame: &mut Frame<'a>, c: &CallNode<'a>, name: &str, found: &Found<'_>) -> Option<D> {
+        let on_controller = |o: &str| self.index.outside_ancestors(o, false).iter().any(|a| a.starts_with("ActionController::"));
+        let d = self.params.filter(|_| {
+            !frame.singleton
+                && c.arguments().is_none()
+                && name == "params"
+                && matches!(found, Found::None)
+                && frame.me.as_deref().is_some_and(on_controller)
+        })?;
+        frame.request = true;
+        frame.inset.insert(d);
+        Some(d)
+    }
+
     fn call(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>) -> Value {
         let name = text(&c.name());
         let at = c.location();
@@ -2062,10 +2079,7 @@ impl<'a, 't> Walk<'a, 't> {
                 Found::None if owner.is_some() => self.index.method(None, false, &name),
                 found => found,
             };
-            // An action's `params` are the request's, which its actor gave it.
-            if let (Found::None, Some(d), false, true) = (&found, self.params, singleton, c.arguments().is_none() && name == "params") {
-                frame.request = true;
-                frame.inset.insert(d);
+            if let Some(d) = self.request_params(frame, c, &name, &found) {
                 return Value::of(d);
             }
             let this = frame.this.clone();

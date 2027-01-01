@@ -2393,7 +2393,15 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let c = "app/controllers/posts_controller.rb#PostsController";
         let trace = |action: &str| cataloged(&src, &format!("{c}#{action}"), "Client", "").trace_at(Level::Function).to_string();
         let show = trace("show");
-        assert!(show.lines().any(|l| l.starts_with(&format!("exchange actor:Client -> {c}#show : {{params}} -> "))), "{show}");
+        // A key bound from it is its part too: what the action renders is made from it.
+        has(
+            &show,
+            &[
+                &format!("exchange actor:Client -> {c}#show : {{params}} -> {{json}}"),
+                &format!("annotate {c}#show : creates {{json}} from {{page, post}}"),
+                "part page of params",
+            ],
+        );
         has(
             &show,
             &[
@@ -2406,6 +2414,29 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(!show.contains("-> actor:Client :"), "the action asks the Client:\n{show}");
         let index = trace("index");
         assert!(index.lines().any(|l| l.starts_with(&format!("exchange actor:Client -> {c}#index : ∅ -> "))), "{index}");
+    }
+
+    // Outside an action, a controller's own method (`def self.x`) asks the Client for `params` (the catalog's
+    // `*.params`), and code of another class an action reaches (a mailer's `params` are its own) is not given the
+    // request's.
+    #[test]
+    fn params_outside_an_action_are_not_the_requests() {
+        let c = "class PostsController < ActionController::Base\n  def self.token\n    params[:token]\n  end\nend\n";
+        let src = [RECORDS[0], ("app/controllers/posts_controller.rb", c)];
+        let p = "app/controllers/posts_controller.rb#PostsController";
+        let t = cataloged(&src, &format!("{p}.token"), "Client", "").trace_at(Level::Function).to_string();
+        has(&t, &["actor Client : answers Base.params", &format!("exchange {p}.token -> actor:Client : ∅ -> {{params()}}")]);
+        let m = "class NoticeMailer < ActionMailer::Base\n  def notice\n    @who = params[:who]\n  end\nend\n";
+        let c = "class PostsController < ActionController::Base\n  def show\n    NoticeMailer.new.notice\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], ("app/mailers/notice_mailer.rb", m), ("app/controllers/posts_controller.rb", c)];
+        let t = cataloged(&src, &format!("{p}#show"), "Client", "").trace_at(Level::Function).to_string();
+        has(
+            &t,
+            &[
+                &format!("exchange actor:Client -> {p}#show : ∅ -> {{:ok}}"),
+                &format!("exchange {p}#show -> app/mailers/notice_mailer.rb#NoticeMailer#notice : {{NoticeMailer.new()}} -> {{who?}}"),
+            ],
+        );
     }
 
     // A before filter that sends a response on every path (`render`, `redirect_to`, `head`, here or in a helper, or
