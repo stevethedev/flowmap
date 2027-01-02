@@ -2247,14 +2247,14 @@ annotate store:app.rb#App.@a : updates {a} from {x}
     fn an_association_of_no_known_model_comes_before_a_superclass_s_method() {
         let base = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  def target\n    Order.all\n  end\n\n  \
                     def cache\n    Order.all\n  end\nend\n";
-        let story =
+        let model =
             "class Story < ApplicationRecord\n  belongs_to :target, polymorphic: true\n  has_one :cache, class_name: \"Redis\"\nend\n";
         let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
                  render(json: [story.target, story.cache])\n  end\nend\n";
         let src = [
             ("app/models/application_record.rb", base),
             RECORDS[1],
-            ("app/models/story.rb", story),
+            ("app/models/story.rb", model),
             ("app/controllers/stories_controller.rb", c),
         ];
         let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
