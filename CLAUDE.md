@@ -210,8 +210,9 @@ npm run changeset                                # a changelog note for a change
   inflections (facts.rs `singular`: `comments` is `Comment`, `people` `Person`; polymorphic names none), looked up from the
   class declaring it, or for a concern the class including or prepending it; read on one of an Active Record model's objects
   (`story.comments`, `comments` inside it, `map(&:user)`), before a superclass's methods as Rails places it (`Index::association`:
-  a `def` or `attr_*` in the declaring class or nearer wins), it asks for the model's records whoever `Base.all` is asked of, given
-  the record (walk.rs `association`), and is a relation of them (`has_many`) or one of them.
+  each class's readers after its prepends, itself and its includes, so a `def` or `attr_*` among those wins), it asks
+  for the model's records whoever `Base.all` is asked of, given the record (walk.rs
+  `association`), and is a relation of them (`has_many`) or one of them.
   An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class

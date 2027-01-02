@@ -2166,6 +2166,35 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(models.contains(&Some("User".to_owned())), "{models:?}\n{t}");
     }
 
+    // A model's association readers sit after its mixins, as Rails includes its generated module first: a module the
+    // model includes answers `comments` before `has_many :comments`, and so does the model's own `def` before a
+    // prepended concern's association.
+    #[test]
+    fn a_model_s_mixins_and_own_methods_come_before_its_association() {
+        let listing = "module Listing\n  def comments(n)\n    [n]\n  end\nend\n";
+        let story = "class Story < ApplicationRecord\n  has_many :comments\n  include Listing\nend\n";
+        let shared = "module Shared\n  extend ActiveSupport::Concern\n\n  prepended do\n    has_many :comments\n  end\nend\n";
+        let page = "class Page < ApplicationRecord\n  prepend Shared\n\n  def comments(n)\n    [n]\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    render(json: Story.find(params[:id]).comments(params[:n]))\n  end\n\n  \
+                 def page\n    render(json: Page.find(params[:id]).comments(params[:n]))\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[1],
+            ("app/models/listing.rb", listing),
+            ("app/models/story.rb", story),
+            ("app/models/concerns/shared.rb", shared),
+            ("app/models/page.rb", page),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        for (action, reader) in [("show", "app/models/listing.rb#Listing#comments"), ("page", "app/models/page.rb#Page#comments")] {
+            let m = cataloged(&src, &format!("app/controllers/stories_controller.rb#StoriesController#{action}"), "Client", "");
+            let t = m.trace_at(Level::Function).to_string();
+            assert!(t.contains(&format!("-> {reader} : ")), "{t}");
+            let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+            assert!(!models.contains(&Some("Comment".to_owned())), "{models:?}\n{t}");
+        }
+    }
+
     // Only an Active Record model's association is read from the Database: a plain class's own `has_many` is not one.
     #[test]
     fn a_plain_class_s_has_many_is_no_association() {

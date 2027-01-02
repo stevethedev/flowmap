@@ -486,36 +486,29 @@ impl<'c> Index<'c> {
     }
 
     /// The association `name` of `owner`'s objects, when `owner` is an Active Record model, looked up as Rails
-    /// places its methods: through the ancestors in order, the first that declares it, unless one before it, or the
-    /// declaring class itself, has a `def` or `attr_*` of that name (the walk looks for associations first). Its
-    /// model is named from the class that declares it, or, for a module (a concern's `included do` or `prepended
-    /// do`), from the class that includes or prepends it, as Rails declares it there.
+    /// places its readers: in a module each class includes first, so after the class's prepends, itself and its
+    /// includes, and before its superclass's. A `def` or `attr_*` of that name among those wins (the walk looks for
+    /// associations first); otherwise the association the class or one of its modules (a concern's `included do` or
+    /// `prepended do`) declares, its model named from that class, as Rails declares it there.
     pub(crate) fn association(&self, owner: &str, name: &str) -> Option<Association<'c>> {
         if !self.record(owner) {
             return None;
         }
-        let mut classes = vec![owner];
-        while let Some(superclass) = classes.last().and_then(|c| self.links.get(*c)).and_then(|l| l.superclass) {
-            if classes.contains(&superclass) {
-                break;
-            }
-            classes.push(superclass);
-        }
-        let mut before = owner;
-        for (o, _) in self.ancestors(owner, false) {
-            if classes.contains(&o) {
-                before = o;
-            }
-            if self.methods.contains_key(&(Some(o), false, name)) || self.own_attr(o, false, name).is_some() {
+        let mut class = owner;
+        let mut seen = BTreeSet::new();
+        while seen.insert(class) {
+            let above = self.links.get(class).and_then(|l| l.superclass);
+            let chain = self.ancestors(class, false);
+            let theirs = above.map_or(0, |s| self.ancestors(s, false).len());
+            let own: Vec<&str> = chain.iter().take(chain.len().saturating_sub(theirs)).map(|&(o, _)| o).collect();
+            if own.iter().any(|o| self.answers(o, false, name)) {
                 return None;
             }
-            let Some(fact) = self.associations.get(&(o, name)) else { continue };
-            // The class whose own `include` or `prepend` mixes the module in; through another module, the nearest
-            // class before it.
-            let mixes = |c: &str| self.links.get(c).is_some_and(|l| l.includes.contains(&o) || l.prepends.contains(&o));
-            let from = if classes.contains(&o) { o } else { classes.iter().copied().find(|c| mixes(c)).unwrap_or(before) };
-            let model = fact.class.as_deref().and_then(|class| self.constant(Some(from), class));
-            return Some(Association { model, many: fact.many });
+            if let Some(fact) = own.iter().find_map(|o| self.associations.get(&(*o, name))) {
+                let model = fact.class.as_deref().and_then(|c| self.constant(Some(class), c));
+                return Some(Association { model, many: fact.many });
+            }
+            class = above?;
         }
         None
     }
