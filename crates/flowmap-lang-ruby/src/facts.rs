@@ -283,20 +283,10 @@ fn name(node: &Node<'_>) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The model Rails names an association `name` for: singular when `many` (`comments`, `categories`, `boxes`), then
-/// camel-cased, a `/` a `::` (`author_profile` is `AuthorProfile`). Irregular plurals (`people`) are not known.
+/// The model Rails names an association `name` for: singular when `many` (`singular`), then camel-cased, a `/` a
+/// `::` (`author_profiles` is `AuthorProfile`).
 fn model_named(name: &str, many: bool) -> String {
-    let singular = if !many {
-        name.to_owned()
-    } else if let Some(stem) = name.strip_suffix("ies") {
-        format!("{stem}y")
-    } else if ["sses", "shes", "ches", "xes", "zes"].iter().any(|e| name.ends_with(e)) {
-        name.strip_suffix("es").unwrap_or(name).to_owned()
-    } else if name.ends_with("ss") {
-        name.to_owned()
-    } else {
-        name.strip_suffix('s').unwrap_or(name).to_owned()
-    };
+    let singular = if many { singular(name) } else { name.to_owned() };
     let camel = |part: &str| -> String {
         part.split('_')
             .map(|w| {
@@ -306,6 +296,102 @@ fn model_named(name: &str, many: bool) -> String {
             .collect()
     };
     singular.split('/').map(camel).collect::<Vec<_>>().join("::")
+}
+
+/// What may come before a singular rule's ending.
+#[derive(Clone, Copy)]
+enum Before {
+    Any,
+    /// The ending is the whole word (Rails' `^`).
+    Nothing,
+    /// A character not among these, and not the word's start.
+    NotOneOf(&'static str),
+}
+
+/// Words Active Support's inflections give no singular of their own.
+const UNCOUNTABLE: [&str; 10] = ["equipment", "information", "rice", "money", "species", "series", "fish", "sheep", "jeans", "police"];
+
+/// Active Support's irregular plurals, matched as endings (`sales_people`).
+const IRREGULAR: [(&str, &str); 6] =
+    [("people", "person"), ("men", "man"), ("children", "child"), ("sexes", "sex"), ("moves", "move"), ("zombies", "zombie")];
+
+/// Active Support's default singular rules as endings, the last it defines first, as Rails tries them: the ending,
+/// what replaces it, and what may come before it.
+const SINGULARS: [(&str, &str, Before); 51] = [
+    ("databases", "database", Before::Any),
+    ("quizzes", "quiz", Before::Any),
+    ("matrices", "matrix", Before::Any),
+    ("vertices", "vertex", Before::Any),
+    ("indices", "index", Before::Any),
+    ("oxen", "ox", Before::Nothing),
+    ("aliases", "alias", Before::Any),
+    ("statuses", "status", Before::Any),
+    ("alias", "alias", Before::Any),
+    ("status", "status", Before::Any),
+    ("octopi", "octopus", Before::Any),
+    ("viri", "virus", Before::Any),
+    ("octopus", "octopus", Before::Any),
+    ("virus", "virus", Before::Any),
+    ("axes", "axis", Before::Nothing),
+    ("axis", "axis", Before::Nothing),
+    ("crises", "crisis", Before::Any),
+    ("testes", "testis", Before::Any),
+    ("crisis", "crisis", Before::Any),
+    ("testis", "testis", Before::Any),
+    ("shoes", "shoe", Before::Any),
+    ("oes", "o", Before::Any),
+    ("buses", "bus", Before::Any),
+    ("bus", "bus", Before::Any),
+    ("mice", "mouse", Before::Nothing),
+    ("lice", "louse", Before::Nothing),
+    ("xes", "x", Before::Any),
+    ("ches", "ch", Before::Any),
+    ("sses", "ss", Before::Any),
+    ("shes", "sh", Before::Any),
+    ("movies", "movie", Before::Any),
+    ("series", "series", Before::Any),
+    ("quies", "quy", Before::Any),
+    ("ies", "y", Before::NotOneOf("aeiouy")),
+    ("lves", "lf", Before::Any),
+    ("rves", "rf", Before::Any),
+    ("tives", "tive", Before::Any),
+    ("hives", "hive", Before::Any),
+    ("ves", "fe", Before::NotOneOf("f")),
+    ("analyses", "analysis", Before::Any),
+    ("bases", "basis", Before::Any),
+    ("diagnoses", "diagnosis", Before::Any),
+    ("parentheses", "parenthesis", Before::Any),
+    ("prognoses", "prognosis", Before::Any),
+    ("synopses", "synopsis", Before::Any),
+    ("theses", "thesis", Before::Any),
+    ("ta", "tum", Before::Any),
+    ("ia", "ium", Before::Any),
+    ("news", "news", Before::Any),
+    ("ss", "ss", Before::Any),
+    ("s", "", Before::Any),
+];
+
+/// `word`'s singular by Active Support's default inflections: an uncountable word is itself, an irregular plural's
+/// ending its singular's, else the first rule of `SINGULARS` whose ending it has.
+fn singular(word: &str) -> String {
+    if UNCOUNTABLE.contains(&word) {
+        return word.to_owned();
+    }
+    if let Some((stem, one)) = IRREGULAR.iter().find_map(|(many, one)| word.strip_suffix(many).map(|stem| (stem, one))) {
+        return format!("{stem}{one}");
+    }
+    for (ending, replacement, before) in SINGULARS {
+        let Some(stem) = word.strip_suffix(ending) else { continue };
+        let fits = match before {
+            Before::Any => true,
+            Before::Nothing => stem.is_empty(),
+            Before::NotOneOf(chars) => stem.chars().last().is_some_and(|c| !chars.contains(c)),
+        };
+        if fits {
+            return format!("{stem}{replacement}");
+        }
+    }
+    word.to_owned()
 }
 
 /// A name, or an array of them (`only: [:show, :edit]`).
@@ -451,14 +537,18 @@ impl Reader {
             return;
         };
         let mut class = Some(model_named(&name, many));
+        let mut polymorphic = false;
         for hash in args.filter_map(|a| a.as_keyword_hash_node()) {
             for assoc in hash.elements().iter().filter_map(|e| e.as_assoc_node()) {
                 match self::name(&assoc.key()).as_deref() {
                     Some("class_name") => class = self::name(&assoc.value()),
-                    Some("polymorphic") if assoc.value().as_true_node().is_some() => class = None,
+                    Some("polymorphic") => polymorphic = assoc.value().as_true_node().is_some(),
                     _ => {}
                 }
             }
+        }
+        if polymorphic {
+            class = None;
         }
         self.associations.push(AssocFact { owner: scope.name.clone(), name, class, many });
     }
@@ -1109,6 +1199,53 @@ mod tests {
                 ("Story", "target", None, false),
             ]
         );
+    }
+
+    // Rails' default singular rules, irregulars and uncountables, for a `has_many`; a singular association is only
+    // camel-cased.
+    #[test]
+    fn associations_name_models_as_rails_inflects() {
+        let words = [
+            ("movies", "Movie"),
+            ("quizzes", "Quiz"),
+            ("statuses", "Status"),
+            ("buses", "Bus"),
+            ("people", "Person"),
+            ("sales_people", "SalesPerson"),
+            ("children", "Child"),
+            ("wolves", "Wolf"),
+            ("knives", "Knife"),
+            ("natives", "Native"),
+            ("data", "Datum"),
+            ("fish", "Fish"),
+            ("series", "Series"),
+            ("heroes", "Hero"),
+            ("matrices", "Matrix"),
+            ("indices", "Index"),
+            ("analyses", "Analysis"),
+            ("databases", "Database"),
+            ("addresses", "Address"),
+            ("news", "News"),
+            ("categories", "Category"),
+            ("boxes", "Box"),
+            ("comments", "Comment"),
+        ];
+        for (plural, model) in words {
+            assert_eq!(model_named(plural, true), model, "{plural}");
+        }
+        assert_eq!(model_named("status", false), "Status");
+    }
+
+    // `polymorphic: true` names no model, whichever of its options comes first.
+    #[test]
+    fn a_polymorphic_association_names_no_model_in_any_order() {
+        let f = read(
+            "class Story < ApplicationRecord\n  belongs_to :a, polymorphic: true, class_name: \"Comment\"\n  \
+             belongs_to :b, class_name: \"Comment\", polymorphic: true\nend\n",
+        )
+        .unwrap();
+        let got: Vec<Option<&str>> = f.associations.iter().map(|a| a.class.as_deref()).collect();
+        assert_eq!(got, [None, None]);
     }
 
     #[test]

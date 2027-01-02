@@ -206,8 +206,9 @@ npm run changeset                                # a changelog note for a change
   method asks for every record first. `Value::or` keeps a
   relation against an empty side (a scope that may be `nil`), and a field holding one keeps it while nothing else is
   written to it (`Walk::store_relations`). An association in a model's body (facts.rs `AssocFact`: `has_many`,
-  `has_and_belongs_to_many`, `belongs_to`, `has_one`) names its model by `class_name:` or Rails' rule (`comments` is
-  `Comment`; polymorphic names none); read on one of the model's objects (`story.comments`, `comments` inside it,
+  `has_and_belongs_to_many`, `belongs_to`, `has_one`) names its model by `class_name:` or Active Support's default
+  inflections (facts.rs `singular`: `comments` is `Comment`, `people` `Person`; polymorphic names none), looked up from the
+  class declaring it, or for a concern the class including it; read on one of an Active Record model's objects (`story.comments`, `comments` inside it,
   `map(&:user)`) after its `def`s and `attr_*`, it asks for the model's records whoever `Base.all` is asked of, given
   the record (walk.rs `association`), and is a relation of them (`has_many`) or one of them.
   An action
@@ -216,7 +217,7 @@ npm run changeset                                # a changelog note for a change
   written so far, by it, its filters or their callees, and delivers it (`implicit_render`, `Action`). Views are not
   read, so a field counts whether its template shows it or not. Not yet for callbacks: callback objects, `validate
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, one table for a
-  model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), associations' irregular plurals (`people`), `through:`/`source:` naming
+  model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), associations' custom inflections (`config/initializers/inflections.rb` is not read), `through:`/`source:` naming
   another model, association writers (`story.user = u`), `scope :x, -> { }` (made at run time), an Array's elements' class (`select { … }.each` is a
   `dynamic-dispatch` gap), a field's relation decided by every write, not those walked so far, a relation's value answers (`count`, `pluck`: still
   of the model's class), Rails' logger, mailers, a rollback raised in a method a transaction's block calls (it does not end the

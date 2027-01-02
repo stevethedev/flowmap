@@ -485,12 +485,30 @@ impl<'c> Index<'c> {
         self.methods.contains_key(&(Some(owner), singleton, name)) || self.own_attr(owner, singleton, name).is_some()
     }
 
-    /// The association `name` of `owner`'s objects: the nearest of its ancestors' that declares one. A `def` or
-    /// `attr_*` of that name answers first (the walk looks for them before it).
+    /// The association `name` of `owner`'s objects, when `owner` is an Active Record model: the nearest of its
+    /// ancestors' that declares one. A `def` or `attr_*` of that name answers first (the walk looks for them before
+    /// it). Its model is named from the class that declares it, or, for a module (a concern's `included do`), from the
+    /// nearest class before it in the chain, the one that includes it, as Rails declares it there.
     pub(crate) fn association(&self, owner: &str, name: &str) -> Option<Association<'c>> {
-        let (o, fact) = self.ancestors(owner, false).into_iter().find_map(|(o, _)| self.associations.get(&(o, name)).map(|f| (o, *f)))?;
-        let model = fact.class.as_deref().and_then(|class| self.constant(Some(o), class));
-        Some(Association { model, many: fact.many })
+        if !self.record(owner) {
+            return None;
+        }
+        let mut classes = BTreeSet::from([owner]);
+        let mut class = owner;
+        while let Some(superclass) = self.links.get(class).and_then(|l| l.superclass).filter(|s| classes.insert(s)) {
+            class = superclass;
+        }
+        let mut from = owner;
+        for (o, _) in self.ancestors(owner, false) {
+            if classes.contains(o) {
+                from = o;
+            }
+            if let Some(fact) = self.associations.get(&(o, name)) {
+                let model = fact.class.as_deref().and_then(|class| self.constant(Some(from), class));
+                return Some(Association { model, many: fact.many });
+            }
+        }
+        None
     }
 
     /// The `def`s of `name` on `owner` itself, as a call running on `on` reaches them.

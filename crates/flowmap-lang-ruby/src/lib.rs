@@ -2102,6 +2102,58 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(models.contains(&Some("User".to_owned())), "{models:?}\n{t}");
     }
 
+    // An association a superclass declares is named from the superclass: `belongs_to :user` in `Admin::Record` is
+    // `Admin::User` for `Story < Admin::Record` too.
+    #[test]
+    fn an_inherited_association_is_named_from_its_class() {
+        let base = "module Admin\n  class Record < ApplicationRecord\n    self.abstract_class = true\n    belongs_to :user\n  end\nend\n";
+        let story = "class Story < Admin::Record\nend\n";
+        let admin = "module Admin\n  class User < ApplicationRecord\n    def notify\n      update(notified: true)\n    end\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    Story.find(params[:id]).user.notify\n    head(:ok)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[2],
+            ("app/models/admin/record.rb", base),
+            ("app/models/story.rb", story),
+            ("app/models/admin/user.rb", admin),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> app/models/admin/user.rb#Admin::User#notify : "), "{t}");
+    }
+
+    // Only an Active Record model's association is read from the Database: a plain class's own `has_many` is not one.
+    #[test]
+    fn a_plain_class_s_has_many_is_no_association() {
+        let feed = "class Feed\n  has_many :orders\n\n  def go\n    orders.each { |o| o.pay }\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("lib/feed.rb", feed)];
+        let m = cataloged(&src, "lib/feed.rb#Feed#go", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("actor:Database"), "{t}");
+    }
+
+    // An association a concern declares is named from the model that includes it: `belongs_to :user` in `Shared`,
+    // included by `Admin::Story`, is `Admin::User`, not the `User` at the top.
+    #[test]
+    fn a_concern_s_association_is_named_from_the_including_model() {
+        let shared = "module Shared\n  extend ActiveSupport::Concern\n\n  included do\n    belongs_to :user\n  end\nend\n";
+        let story = "module Admin\n  class Story < ApplicationRecord\n    include Shared\n  end\nend\n";
+        let admin = "module Admin\n  class User < ApplicationRecord\n    def notify\n      update(notified: true)\n    end\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    Admin::Story.find(params[:id]).user.notify\n    head(:ok)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[2],
+            ("app/models/concerns/shared.rb", shared),
+            ("app/models/admin/story.rb", story),
+            ("app/models/admin/user.rb", admin),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> app/models/admin/user.rb#Admin::User#notify : "), "{t}");
+    }
+
     // A method of the model's own of the association's name answers instead, and a polymorphic `belongs_to` names no
     // model, so a call on what it hands back is of no known class.
     #[test]
