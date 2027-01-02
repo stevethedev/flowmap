@@ -529,14 +529,16 @@ impl Reader {
         }
     }
 
-    /// An association written in a class body (`has_many :comments, class_name: "Note"`), not in a method: one fact.
+    /// An association written in a class body (`has_many :comments, class_name: "Note"`, or on `self`), not in a method:
+    /// one fact.
     fn association(&mut self, call: &ruby_prism::CallNode<'_>) {
         let many = match call.name().as_slice() {
             b"has_many" | b"has_and_belongs_to_many" => true,
             b"belongs_to" | b"has_one" => false,
             _ => return,
         };
-        let Some(scope) = self.owners.last().filter(|s| !s.singleton && call.receiver().is_none() && self.def.is_none()) else {
+        let on_self = call.receiver().is_none_or(|r| r.as_self_node().is_some());
+        let Some(scope) = self.owners.last().filter(|s| !s.singleton && on_self && self.def.is_none()) else {
             return;
         };
         let mut args = call.arguments().into_iter().flat_map(|a| a.arguments().iter());
@@ -1187,8 +1189,8 @@ mod tests {
         let f = read(
             "class Story < ApplicationRecord\n  has_many :comments\n  has_many :replies, class_name: \"Admin::Comment\"\n  \
              has_many :categories, through: :taggings\n  has_and_belongs_to_many :boxes\n  belongs_to :user\n  \
-             belongs_to :author_profile, optional: true\n  has_one :cover\n  belongs_to :target, polymorphic: true\n\n  \
-             def build\n    has_many :not_a_fact\n  end\nend\n",
+             belongs_to :author_profile, optional: true\n  has_one :cover\n  belongs_to :target, polymorphic: true\n  self.has_many :tags\n  \
+             Other.has_many :not_ours\n\n  def build\n    has_many :not_a_fact\n  end\nend\n",
         )
         .unwrap();
         let got: Vec<(&str, &str, Option<&str>, bool)> =
@@ -1204,6 +1206,7 @@ mod tests {
                 ("Story", "author_profile", Some("AuthorProfile"), false),
                 ("Story", "cover", Some("Cover"), false),
                 ("Story", "target", None, false),
+                ("Story", "tags", Some("Tag"), true),
             ]
         );
     }
