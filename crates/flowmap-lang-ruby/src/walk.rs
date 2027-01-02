@@ -2431,8 +2431,8 @@ impl<'a, 't> Walk<'a, 't> {
     /// The association `name` read on `this`, one of `class`'s objects (`story.comments`, `comment.user`): its model's
     /// records are asked of whoever `Base.all` is asked of, given the record, and the answer is a relation of the
     /// model (`has_many`) or one of its objects; one naming no model of the code's (polymorphic, or a class it does not
-    /// define) hands back nothing of a known class. `None`: no association of that name, or no catalog entry for the
-    /// model's `all`.
+    /// define) hands back something of no known class, made from the record and its arguments. `None`: no association
+    /// of that name, or no catalog entry for the model's `all`.
     fn association(
         &mut self,
         frame: &mut Frame<'a>,
@@ -2442,8 +2442,12 @@ impl<'a, 't> Walk<'a, 't> {
         this: &Value,
         args: &Args,
     ) -> Option<Value> {
-        // One naming no model the code defines still answers, as Rails' reader does: with nothing of a known class.
-        let Some(model) = assoc.model else { return Some(Value::default()) };
+        // One naming no model the code defines still answers, as Rails' reader does: with something made from the record
+        // and what it is given, of no known class.
+        let Some(model) = assoc.model else {
+            let deps = this.data.iter().copied().chain(args.data()).collect();
+            return Some(Value::of(self.made(frame, deps, site.1, Some(format!("{name}()")))));
+        };
         let keyed = self.class_keyed(model, true);
         let keys: Vec<(String, String)> = keyed
             .under

@@ -214,7 +214,7 @@ npm run changeset                                # a changelog note for a change
   `super` reads the association: `association_above`), it asks
   for the model's records whoever `Base.all` is asked of, given the record (walk.rs
   `association`), and is a relation of them (`has_many`) or one of them; one naming no model of the code's still answers, with
-  nothing of a known class.
+  what it makes from the record, of no known class.
   An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class

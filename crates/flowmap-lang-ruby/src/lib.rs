@@ -2242,7 +2242,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
     }
 
     // An association naming no model the code defines still answers before a superclass's method of its name: it
-    // hands back a value of no known class.
+    // hands back a value of no known class, made from the record it is read on.
     #[test]
     fn an_association_of_no_known_model_comes_before_a_superclass_s_method() {
         let base = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  def target\n    Order.all\n  end\n\n  \
@@ -2260,6 +2260,7 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
         let t = m.trace_at(Level::Function).to_string();
         assert!(!t.contains("ApplicationRecord#"), "{t}");
+        assert!(t.contains("annotate app/controllers/stories_controller.rb#StoriesController#show : creates {json} from {story}"), "{t}");
     }
 
     // A model's method overriding its association's reader reaches the association with `super`, before a superclass's
