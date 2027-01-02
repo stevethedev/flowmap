@@ -2226,17 +2226,17 @@ impl<'a, 't> Walk<'a, 't> {
             let block = self.handed(frame, c);
             return self.construct(frame, class, args, &at, block);
         }
+        if let (Some(owner), false) = (owner.as_deref(), singleton) {
+            let this = frame.this.clone();
+            if let Some(v) = self.association(frame, c, owner, name, &this, &args) {
+                return v;
+            }
+        }
         let found = self.index.method(owner.as_deref(), singleton, name);
         if let (Found::None, Some(owner)) = (&found, owner.as_deref())
             && let Some(attr) = self.index.attr(owner, singleton, name)
         {
             return self.attr_call(frame, Field { owner, own: singleton, name: &attr.field }, attr.writes, args, &at, true);
-        }
-        if let (Found::None, Some(owner), false) = (&found, owner.as_deref(), singleton) {
-            let this = frame.this.clone();
-            if let Some(v) = self.association(frame, c, owner, name, &this, &args) {
-                return v;
-            }
         }
         let found = match found {
             // One defined at the top level runs on the `self` that called it.
@@ -2313,6 +2313,9 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let own = self.adds_none(classes.as_ref(), &name);
         if let Some(class) = this.class.clone() {
+            if let Some(v) = self.association(frame, c, &class, &name, &this, &args) {
+                return v;
+            }
             let found = self.index.method(Some(&class), false, &name);
             if !matches!(found, Found::None) {
                 return self.reach(frame, c, found, this, args, &format!("{class}#{name}"), &Keyed::default());
@@ -2320,9 +2323,6 @@ impl<'a, 't> Walk<'a, 't> {
             if let Some(attr) = self.index.attr(&class, false, &name) {
                 let on_self = holds_self(frame, &receiver);
                 return self.attr_call(frame, Field { owner: &class, own: false, name: &attr.field }, attr.writes, args, &at, on_self);
-            }
-            if let Some(v) = self.association(frame, c, &class, &name, &this, &args) {
-                return v;
             }
             if self.index.record(&class) && writes_attributes(&name) {
                 return self.changes(frame, c, &this, &args);
@@ -2392,6 +2392,9 @@ impl<'a, 't> Walk<'a, 't> {
     /// `record.name` is: the class's method, its attribute reader, else the catalog's call with the model's callbacks.
     fn on_record(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, record: &Value, name: &str) -> Value {
         let at = c.location();
+        if let Some(v) = self.association(frame, c, class, name, record, &Args::default()) {
+            return v;
+        }
         match self.index.method(Some(class), false, name) {
             // `&:pay` is the block `each` is given: `pay` is given none.
             Found::One(callee) => return self.call_method(frame, callee, record.clone(), Args::default(), &at, Handed::None),
@@ -2403,9 +2406,6 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let Some(attr) = self.index.attr(class, false, name).filter(|a| !a.writes) {
             return self.attr_call(frame, Field { owner: class, own: false, name: &attr.field }, false, Args::default(), &at, false);
-        }
-        if let Some(v) = self.association(frame, c, class, name, record, &Args::default()) {
-            return v;
         }
         let keyed = self.class_keyed(class, false);
         let got = self.outside_named(frame, c, name, Some(record), &Args::default(), &keyed);

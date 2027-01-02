@@ -317,7 +317,7 @@ const IRREGULAR: [(&str, &str); 6] =
 
 /// Active Support's default singular rules as endings, the last it defines first, as Rails tries them: the ending,
 /// what replaces it, and what may come before it.
-const SINGULARS: [(&str, &str, Before); 51] = [
+const SINGULARS: [(&str, &str, Before); 58] = [
     ("databases", "database", Before::Any),
     ("quizzes", "quiz", Before::Any),
     ("matrices", "matrix", Before::Any),
@@ -364,6 +364,13 @@ const SINGULARS: [(&str, &str, Before); 51] = [
     ("prognoses", "prognosis", Before::Any),
     ("synopses", "synopsis", Before::Any),
     ("theses", "thesis", Before::Any),
+    ("analysis", "analysis", Before::Any),
+    ("basis", "basis", Before::Any),
+    ("diagnosis", "diagnosis", Before::Any),
+    ("parenthesis", "parenthesis", Before::Any),
+    ("prognosis", "prognosis", Before::Any),
+    ("synopsis", "synopsis", Before::Any),
+    ("thesis", "thesis", Before::Any),
     ("ta", "tum", Before::Any),
     ("ia", "ium", Before::Any),
     ("news", "news", Before::Any),
@@ -1223,6 +1230,10 @@ mod tests {
             ("matrices", "Matrix"),
             ("indices", "Index"),
             ("analyses", "Analysis"),
+            ("analysis", "Analysis"),
+            ("basis", "Basis"),
+            ("diagnosis", "Diagnosis"),
+            ("theses", "Thesis"),
             ("databases", "Database"),
             ("addresses", "Address"),
             ("news", "News"),

@@ -2123,6 +2123,49 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(t.contains("-> app/models/admin/user.rb#Admin::User#notify : "), "{t}");
     }
 
+    // A concern prepended to a superclass declares its association there: it is named from that superclass.
+    #[test]
+    fn a_prepended_concern_s_association_is_named_from_the_class_prepending_it() {
+        let shared = "module Shared\n  extend ActiveSupport::Concern\n\n  prepended do\n    belongs_to :user\n  end\nend\n";
+        let base = "module Admin\n  class Record < ApplicationRecord\n    self.abstract_class = true\n    prepend Shared\n  end\nend\n";
+        let story = "class Story < Admin::Record\nend\n";
+        let admin = "module Admin\n  class User < ApplicationRecord\n    def notify\n      update(notified: true)\n    end\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    Story.find(params[:id]).user.notify\n    head(:ok)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[2],
+            ("app/models/concerns/shared.rb", shared),
+            ("app/models/admin/record.rb", base),
+            ("app/models/story.rb", story),
+            ("app/models/admin/user.rb", admin),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> app/models/admin/user.rb#Admin::User#notify : "), "{t}");
+    }
+
+    // A model's association comes before its superclass's methods, as Rails places it: `has_many :comments` in `Story`
+    // answers though `ApplicationRecord` defines `comments`, on an object, in the model and in a symbol block.
+    #[test]
+    fn an_association_comes_before_a_superclass_s_method() {
+        let base = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  def comments(n)\n    [n]\n  end\n\n  def user(n)\n    n\n  end\n\n  def notes(n)\n    [n]\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
+                 story.comments.each { |c| c.flag }\n    story.flag_notes\n    render(json: Story.all.map(&:user))\n  end\nend\n";
+        let src =
+            [("app/models/application_record.rb", base), STORIES[0], STORIES[1], STORIES[2], ("app/controllers/stories_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+        assert!(
+            t.contains("exchange app/controllers/stories_controller.rb#StoriesController#show -> app/models/comment.rb#Comment#flag : "),
+            "{t}"
+        );
+        assert!(t.contains("exchange app/models/story.rb#Story#flag_notes -> app/models/comment.rb#Comment#flag : "), "{t}");
+        let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert!(models.contains(&Some("User".to_owned())), "{models:?}\n{t}");
+    }
+
     // Only an Active Record model's association is read from the Database: a plain class's own `has_many` is not one.
     #[test]
     fn a_plain_class_s_has_many_is_no_association() {
