@@ -2045,8 +2045,9 @@ impl<'a, 't> Walk<'a, 't> {
         let (name, defined) = frame.def.clone();
         let sep = if defined { "." } else { "#" };
         let written = format!("super {}{sep}{name}", frame.owner.as_deref().unwrap_or_default());
-        // An instance method overriding an association's reader reaches it (`def comments; super.where(…)`).
-        if let (Some(me), Some(owner), false) = (frame.me.as_deref(), frame.owner.as_deref(), defined)
+        // An instance method overriding an association's reader reaches it (`def comments; super.where(…)`), on an
+        // object only: a module's method run on the class itself (`extend`) does not.
+        if let (Some(me), Some(owner), false, false) = (frame.me.as_deref(), frame.owner.as_deref(), defined, frame.singleton)
             && let Some(assoc) = self.index.association_above(me, owner, &name)
         {
             let this = frame.this.clone();

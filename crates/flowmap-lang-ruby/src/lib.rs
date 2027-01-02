@@ -2289,6 +2289,27 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         }
     }
 
+    // A module's method run on the class itself (`extend`) reaches no association with `super`: readers are the
+    // objects'.
+    #[test]
+    fn super_on_the_class_itself_reads_no_association() {
+        let listing = "module Listing\n  def comments\n    super\n  end\nend\n";
+        let story = "class Story < ApplicationRecord\n  has_many :comments\n  include Listing\n  extend Listing\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def index\n    render(json: Story.comments)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[1],
+            ("app/models/listing.rb", listing),
+            ("app/models/story.rb", story),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert!(!models.contains(&Some("Comment".to_owned())), "{models:?}\n{t}");
+        assert!(t.contains("unresolved-call super Listing#comments"), "{t}");
+    }
+
     // A relation written to a field is one still where the field is read (`@orders.each` in another method).
     #[test]
     fn a_relation_in_a_field_hands_on_its_records() {
