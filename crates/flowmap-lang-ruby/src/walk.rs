@@ -22,7 +22,7 @@ use ruby_prism::{ArgumentsNode, BlockNode, CallNode, DefNode, Location, Node, Pa
 
 use crate::facts::{self, MethodFact, Named, ParamKind, constant, line_of, text};
 use crate::links::Objects;
-use crate::resolve::{AttrCall, Callee, Found, Hooked, Index, Made};
+use crate::resolve::{Association, AttrCall, Callee, Found, Hooked, Index, Made};
 
 /// Calls deeper than this are cut off with a `depth-limit` gap (Rule 9), until walks are summarized (Rule 5.1).
 const MAX_DEPTH: usize = 24;
@@ -2045,6 +2045,15 @@ impl<'a, 't> Walk<'a, 't> {
         let (name, defined) = frame.def.clone();
         let sep = if defined { "." } else { "#" };
         let written = format!("super {}{sep}{name}", frame.owner.as_deref().unwrap_or_default());
+        // An instance method overriding an association's reader reaches it (`def comments; super.where(…)`).
+        if let (Some(me), Some(owner), false) = (frame.me.as_deref(), frame.owner.as_deref(), defined)
+            && let Some(assoc) = self.index.association_above(me, owner, &name)
+        {
+            let this = frame.this.clone();
+            if let Some(v) = self.association(frame, (None, at), assoc, &name, &this, &args) {
+                return v;
+            }
+        }
         let found = match (frame.me.as_deref(), frame.owner.as_deref()) {
             (Some(me), Some(owner)) => self.index.above(me, frame.singleton, (owner, defined), &name),
             _ => Found::None,
@@ -2228,7 +2237,9 @@ impl<'a, 't> Walk<'a, 't> {
         }
         if let (Some(owner), false) = (owner.as_deref(), singleton) {
             let this = frame.this.clone();
-            if let Some(v) = self.association(frame, c, owner, name, &this, &args) {
+            if let Some(assoc) = self.index.association(owner, name)
+                && let Some(v) = self.association(frame, (Some(c), &c.location()), assoc, name, &this, &args)
+            {
                 return v;
             }
         }
@@ -2313,7 +2324,9 @@ impl<'a, 't> Walk<'a, 't> {
         }
         let own = self.adds_none(classes.as_ref(), &name);
         if let Some(class) = this.class.clone() {
-            if let Some(v) = self.association(frame, c, &class, &name, &this, &args) {
+            if let Some(assoc) = self.index.association(&class, &name)
+                && let Some(v) = self.association(frame, (Some(c), &c.location()), assoc, &name, &this, &args)
+            {
                 return v;
             }
             let found = self.index.method(Some(&class), false, &name);
@@ -2392,7 +2405,9 @@ impl<'a, 't> Walk<'a, 't> {
     /// `record.name` is: the class's method, its attribute reader, else the catalog's call with the model's callbacks.
     fn on_record(&mut self, frame: &mut Frame<'a>, c: &CallNode<'a>, class: &str, record: &Value, name: &str) -> Value {
         let at = c.location();
-        if let Some(v) = self.association(frame, c, class, name, record, &Args::default()) {
+        if let Some(assoc) = self.index.association(class, name)
+            && let Some(v) = self.association(frame, (Some(c), &at), assoc, name, record, &Args::default())
+        {
             return v;
         }
         match self.index.method(Some(class), false, name) {
@@ -2415,19 +2430,20 @@ impl<'a, 't> Walk<'a, 't> {
 
     /// The association `name` read on `this`, one of `class`'s objects (`story.comments`, `comment.user`): its model's
     /// records are asked of whoever `Base.all` is asked of, given the record, and the answer is a relation of the
-    /// model (`has_many`) or one of its objects. `None`: no association of that name, or one naming no model of the
-    /// code's (polymorphic, or a class it does not define), or no catalog entry for the model's `all`.
+    /// model (`has_many`) or one of its objects; one naming no model of the code's (polymorphic, or a class it does not
+    /// define) hands back nothing of a known class. `None`: no association of that name, or no catalog entry for the
+    /// model's `all`.
     fn association(
         &mut self,
         frame: &mut Frame<'a>,
-        c: &CallNode<'a>,
-        class: &str,
+        site: (Option<&CallNode<'a>>, &Location<'_>),
+        assoc: Association<'a>,
         name: &str,
         this: &Value,
         args: &Args,
     ) -> Option<Value> {
-        let assoc = self.index.association(class, name)?;
-        let model = assoc.model?;
+        // One naming no model the code defines still answers, as Rails' reader does: with nothing of a known class.
+        let Some(model) = assoc.model else { return Some(Value::default()) };
         let keyed = self.class_keyed(model, true);
         let keys: Vec<(String, String)> = keyed
             .under
@@ -2436,7 +2452,7 @@ impl<'a, 't> Walk<'a, 't> {
             .map(|(module, rest)| (module.clone(), rest.iter().map(String::as_str).chain(["all"]).collect::<Vec<_>>().join(".")))
             .collect();
         for (module, function) in &keys {
-            if let Applied::Value(v) = self.catalog_call(frame, c, (name, module, function), Some(this), args, &keyed) {
+            if let Applied::Value(v) = self.catalog_call(frame, site, (name, module, function), Some(this), args, &keyed) {
                 return Some(if assoc.many { v } else { Value { class: Some(model.to_owned()), itself: None, ..v } });
             }
         }
@@ -2782,7 +2798,7 @@ impl<'a, 't> Walk<'a, 't> {
             .collect();
         let mut ignored = false;
         for (module, function) in &keys {
-            match self.catalog_call(frame, c, (name, module, function), receiver, args, keyed) {
+            match self.catalog_call(frame, (Some(c), &c.location()), (name, module, function), receiver, args, keyed) {
                 Applied::Value(v) => return v,
                 Applied::Ignored => {
                     ignored = true;
@@ -2815,14 +2831,13 @@ impl<'a, 't> Walk<'a, 't> {
     fn catalog_call(
         &mut self,
         frame: &mut Frame<'a>,
-        c: &CallNode<'a>,
+        (c, at): (Option<&CallNode<'a>>, &Location<'_>),
         (name, module, function): (&str, &str, &str),
         receiver: Option<&Value>,
         args: &Args,
         keyed: &Keyed,
     ) -> Applied {
         let class = keyed.class.as_deref();
-        let at = c.location();
         let catalog = self.catalog;
         let mut given: BTreeSet<D> = receiver.iter().flat_map(|r| r.data.iter().copied()).collect();
         given.extend(args.data());
@@ -2837,7 +2852,7 @@ impl<'a, 't> Walk<'a, 't> {
             _ => None,
         };
         if let Some((kind, entry, actor)) = asked {
-            self.hit(frame, kind, module, entry, &at);
+            self.hit(frame, kind, module, entry, at);
             self.parts.data.push(Datum {
                 deps: given.clone(),
                 at: Some(format!("{}:{}", frame.file, line_of(at.start_line()))),
@@ -2847,7 +2862,7 @@ impl<'a, 't> Walk<'a, 't> {
             });
             let d = self.parts.data.len() - 1;
             self.actor_line(format!("actor {actor} : answers {function}"));
-            self.exchange(frame, &format!("actor:{actor}"), given, BTreeSet::from([d]), &at);
+            self.exchange(frame, &format!("actor:{actor}"), given, BTreeSet::from([d]), at);
             self.with_function(function);
             self.name_model(module, Some(actor), keyed);
             frame.inset.insert(d);
@@ -2861,18 +2876,21 @@ impl<'a, 't> Walk<'a, 't> {
             };
             // A block Ruby's own method runs over the records (`Order.select { … }`) asks for them all: `c`'s own call
             // only, not a method its symbol block names (`each(&:select)`).
-            if let Some(model) = model.filter(|_| relation && text(&c.name()) == name)
+            if let Some(c) = c.filter(|c| text(&c.name()) == name)
+                && let Some(model) = model.filter(|_| relation)
                 && let Some(v) = self.over_records(frame, c, model, &answer, name)
             {
                 return Applied::Value(v);
             }
             let each = Value { class: class.map(str::to_owned), ..self.element(&answer) };
-            self.block(frame, c, vec![each]);
+            if let Some(c) = c {
+                self.block(frame, c, vec![each]);
+            }
             return Applied::Value(answer);
         }
         if let Some(sink) = catalog.sink(module, function) {
-            self.hit(frame, "sink", module, &sink.function, &at);
-            self.sink_call(frame, sink, function, args, &at);
+            self.hit(frame, "sink", module, &sink.function, at);
+            self.sink_call(frame, sink, function, args, at);
             self.name_model(module, sink.actor.as_deref(), keyed);
             // A job enqueued by its class goes to the queue named for the class whose `perform` runs it
             // (`ReceiptJob.perform_later`, design: System view).
@@ -2889,25 +2907,29 @@ impl<'a, 't> Walk<'a, 't> {
                 }
             }
             let yielded = self.yields(name, receiver, args);
-            self.block(frame, c, yielded);
+            if let Some(c) = c {
+                self.block(frame, c, yielded);
+            }
             // What a sink hands back is not what it delivers, and an action's last `render` is what it returns: the
             // actor gets nothing back from it (Rule 6.12).
             return Applied::Value(Value::default());
         }
         if let Some(f) = catalog.fluent_entry(module, function) {
-            self.hit(frame, "fluent", module, &f.function, &at);
+            self.hit(frame, "fluent", module, &f.function, at);
             let yielded = self.yields(name, receiver, args);
-            self.block(frame, c, yielded);
+            if let Some(c) = c {
+                self.block(frame, c, yielded);
+            }
             // A query built on a model (`Order.where(…).limit(5)`) is a new relation of it, made from what it is given.
             if let Some(model) = model {
-                let d = self.made(frame, given, &at, Some(format!("{name}()")));
+                let d = self.made(frame, given, at, Some(format!("{name}()")));
                 return Applied::Value(Value { itself: Some(model.to_owned()), ..Value::of(d) });
             }
             let receiver = receiver.cloned().unwrap_or_default();
             return Applied::Value(Value { data: given, itself: class.map(str::to_owned), ..receiver });
         }
         if let Some(i) = catalog.ignore_entry(module, function) {
-            self.hit(frame, "ignore", module, &i.function, &at);
+            self.hit(frame, "ignore", module, &i.function, at);
             return Applied::Ignored;
         }
         Applied::None

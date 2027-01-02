@@ -491,6 +491,18 @@ impl<'c> Index<'c> {
     /// associations first); otherwise the association the class or one of its modules (a concern's `included do` or
     /// `prepended do`) declares, its model named from that class, as Rails declares it there.
     pub(crate) fn association(&self, owner: &str, name: &str) -> Option<Association<'c>> {
+        self.association_after(owner, None, name)
+    }
+
+    /// The association `super` reaches from the instance method `name` of `defined_on`, on one of `owner`'s objects:
+    /// as `association`, but only what follows that method in the ancestors.
+    pub(crate) fn association_above(&self, owner: &str, defined_on: &str, name: &str) -> Option<Association<'c>> {
+        self.association_after(owner, Some(defined_on), name)
+    }
+
+    /// `association`, looked up after `after` when it is given: a class's share before the one holding it is passed
+    /// over, and in that share only what follows it answers before the association.
+    fn association_after(&self, owner: &str, mut after: Option<&str>, name: &str) -> Option<Association<'c>> {
         if !self.record(owner) {
             return None;
         }
@@ -501,7 +513,18 @@ impl<'c> Index<'c> {
             let chain = self.ancestors(class, false);
             let theirs = above.map_or(0, |s| self.ancestors(s, false).len());
             let own: Vec<&str> = chain.iter().take(chain.len().saturating_sub(theirs)).map(|&(o, _)| o).collect();
-            if own.iter().any(|o| self.answers(o, false, name)) {
+            let answering = match after {
+                None => own.as_slice(),
+                Some(method) => {
+                    let Some(at) = own.iter().position(|o| *o == method) else {
+                        class = above?;
+                        continue;
+                    };
+                    after = None;
+                    own.get(at + 1..).unwrap_or_default()
+                }
+            };
+            if answering.iter().any(|o| self.answers(o, false, name)) {
                 return None;
             }
             if let Some(fact) = own.iter().find_map(|o| self.associations.get(&(*o, name))) {

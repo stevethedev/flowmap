@@ -2241,6 +2241,53 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         assert!(t.contains("dynamic-dispatch story.target.flag"), "{t}");
     }
 
+    // An association naming no model the code defines still answers before a superclass's method of its name: it
+    // hands back a value of no known class.
+    #[test]
+    fn an_association_of_no_known_model_comes_before_a_superclass_s_method() {
+        let base = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  def target\n    Order.all\n  end\n\n  \
+                    def cache\n    Order.all\n  end\nend\n";
+        let story =
+            "class Story < ApplicationRecord\n  belongs_to :target, polymorphic: true\n  has_one :cache, class_name: \"Redis\"\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
+                 render(json: [story.target, story.cache])\n  end\nend\n";
+        let src = [
+            ("app/models/application_record.rb", base),
+            RECORDS[1],
+            ("app/models/story.rb", story),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("ApplicationRecord#"), "{t}");
+    }
+
+    // A model's method overriding its association's reader reaches the association with `super`, before a superclass's
+    // method of that name, as Rails' generated reader sits between them; on a subclass's object too (`Story < Post`).
+    #[test]
+    fn super_in_an_association_s_override_reads_the_association() {
+        let base = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  def comments\n    []\n  end\nend\n";
+        let post = "class Post < ApplicationRecord\n  has_many :comments\n\n  def comments\n    super.where(open: true)\n  end\nend\n";
+        let story = "class Story < Post\nend\n";
+        for model in ["Post", "Story"] {
+            let c = format!(
+                "class StoriesController < ActionController::Base\n  def show\n    {model}.find(params[:id]).comments.each {{ |c| c.flag }}\n    \
+                 head(:ok)\n  end\nend\n"
+            );
+            let src = [
+                ("app/models/application_record.rb", base),
+                ("app/models/post.rb", post),
+                ("app/models/story.rb", story),
+                STORIES[1],
+                ("app/controllers/stories_controller.rb", c.as_str()),
+            ];
+            let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+            let t = m.trace_at(Level::Function).to_string();
+            assert!(t.contains("-> app/models/comment.rb#Comment#flag : "), "{model}\n{t}");
+            assert!(!t.contains("ApplicationRecord#comments"), "{model}\n{t}");
+        }
+    }
+
     // A relation written to a field is one still where the field is read (`@orders.each` in another method).
     #[test]
     fn a_relation_in_a_field_hands_on_its_records() {
