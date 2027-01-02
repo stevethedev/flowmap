@@ -24,6 +24,8 @@ pub(crate) struct FileFacts {
     /// Fields `attr_reader`, `attr_writer`, `attr_accessor` and `attr` make methods for, in the order they are
     /// written.
     pub(crate) attrs: Vec<AttrFact>,
+    /// Active Record associations class bodies declare (`has_many :comments`), in the order they are written.
+    pub(crate) associations: Vec<AssocFact>,
     /// Superclasses and modules mixed in, in the order they are written.
     pub(crate) links: Vec<LinkFact>,
     /// Rails callbacks class and module bodies declare, in the order they are written.
@@ -75,6 +77,19 @@ pub(crate) struct AttrFact {
     pub(crate) name: String,
     pub(crate) reads: bool,
     pub(crate) writes: bool,
+}
+
+/// An Active Record association a class body declares: `has_many :comments` reads the records of `Comment` that
+/// belong to one of the owner's, `belongs_to :user` and `has_one :cover` one record. The model is named by
+/// `class_name:`, else by Rails' rule from the name (`comments` is `Comment`); a polymorphic `belongs_to` names none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AssocFact {
+    pub(crate) owner: String,
+    pub(crate) name: String,
+    /// As written, looked up from the owner.
+    pub(crate) class: Option<String>,
+    /// `has_many` and `has_and_belongs_to_many`: a relation of the model, not one of its objects.
+    pub(crate) many: bool,
 }
 
 /// A Rails callback a class or module body declares, a concern's `included do` block too: a controller's filter
@@ -253,6 +268,7 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
         owners: reader.opened,
         fields: reader.fields,
         attrs: reader.attrs,
+        associations: reader.associations,
         links: reader.links,
         callbacks: reader.callbacks,
         globals: reader.globals,
@@ -265,6 +281,124 @@ pub(crate) fn read(text: &str) -> Result<FileFacts, ParseError> {
 fn name(node: &Node<'_>) -> Option<String> {
     let bytes = node.as_symbol_node().map(|s| s.unescaped().to_vec()).or_else(|| node.as_string_node().map(|s| s.unescaped().to_vec()))?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The model Rails names an association `name` for: singular when `many` (`singular`), then camel-cased, a `/` a
+/// `::` (`author_profiles` is `AuthorProfile`).
+fn model_named(name: &str, many: bool) -> String {
+    let singular = if many { singular(name) } else { name.to_owned() };
+    let camel = |part: &str| -> String {
+        part.split('_')
+            .map(|w| {
+                let mut cs = w.chars();
+                cs.next().map(|f| f.to_uppercase().chain(cs).collect::<String>()).unwrap_or_default()
+            })
+            .collect()
+    };
+    singular.split('/').map(camel).collect::<Vec<_>>().join("::")
+}
+
+/// What may come before a singular rule's ending.
+#[derive(Clone, Copy)]
+enum Before {
+    Any,
+    /// The ending is the whole word (Rails' `^`).
+    Nothing,
+    /// A character not among these, and not the word's start.
+    NotOneOf(&'static str),
+}
+
+/// Words Active Support's inflections give no singular of their own.
+const UNCOUNTABLE: [&str; 10] = ["equipment", "information", "rice", "money", "species", "series", "fish", "sheep", "jeans", "police"];
+
+/// Active Support's irregular plurals, matched as endings (`sales_people`).
+const IRREGULAR: [(&str, &str); 6] =
+    [("people", "person"), ("men", "man"), ("children", "child"), ("sexes", "sex"), ("moves", "move"), ("zombies", "zombie")];
+
+/// Active Support's default singular rules as endings, the last it defines first, as Rails tries them: the ending,
+/// what replaces it, and what may come before it.
+const SINGULARS: [(&str, &str, Before); 58] = [
+    ("databases", "database", Before::Any),
+    ("quizzes", "quiz", Before::Any),
+    ("matrices", "matrix", Before::Any),
+    ("vertices", "vertex", Before::Any),
+    ("indices", "index", Before::Any),
+    ("oxen", "ox", Before::Nothing),
+    ("aliases", "alias", Before::Any),
+    ("statuses", "status", Before::Any),
+    ("alias", "alias", Before::Any),
+    ("status", "status", Before::Any),
+    ("octopi", "octopus", Before::Any),
+    ("viri", "virus", Before::Any),
+    ("octopus", "octopus", Before::Any),
+    ("virus", "virus", Before::Any),
+    ("axes", "axis", Before::Nothing),
+    ("axis", "axis", Before::Nothing),
+    ("crises", "crisis", Before::Any),
+    ("testes", "testis", Before::Any),
+    ("crisis", "crisis", Before::Any),
+    ("testis", "testis", Before::Any),
+    ("shoes", "shoe", Before::Any),
+    ("oes", "o", Before::Any),
+    ("buses", "bus", Before::Any),
+    ("bus", "bus", Before::Any),
+    ("mice", "mouse", Before::Nothing),
+    ("lice", "louse", Before::Nothing),
+    ("xes", "x", Before::Any),
+    ("ches", "ch", Before::Any),
+    ("sses", "ss", Before::Any),
+    ("shes", "sh", Before::Any),
+    ("movies", "movie", Before::Any),
+    ("series", "series", Before::Any),
+    ("quies", "quy", Before::Any),
+    ("ies", "y", Before::NotOneOf("aeiouy")),
+    ("lves", "lf", Before::Any),
+    ("rves", "rf", Before::Any),
+    ("tives", "tive", Before::Any),
+    ("hives", "hive", Before::Any),
+    ("ves", "fe", Before::NotOneOf("f")),
+    ("analyses", "analysis", Before::Any),
+    ("bases", "basis", Before::Any),
+    ("diagnoses", "diagnosis", Before::Any),
+    ("parentheses", "parenthesis", Before::Any),
+    ("prognoses", "prognosis", Before::Any),
+    ("synopses", "synopsis", Before::Any),
+    ("theses", "thesis", Before::Any),
+    ("analysis", "analysis", Before::Any),
+    ("basis", "basis", Before::Any),
+    ("diagnosis", "diagnosis", Before::Any),
+    ("parenthesis", "parenthesis", Before::Any),
+    ("prognosis", "prognosis", Before::Any),
+    ("synopsis", "synopsis", Before::Any),
+    ("thesis", "thesis", Before::Any),
+    ("ta", "tum", Before::Any),
+    ("ia", "ium", Before::Any),
+    ("news", "news", Before::Any),
+    ("ss", "ss", Before::Any),
+    ("s", "", Before::Any),
+];
+
+/// `word`'s singular by Active Support's default inflections: an uncountable word is itself, an irregular plural's
+/// ending its singular's, else the first rule of `SINGULARS` whose ending it has.
+fn singular(word: &str) -> String {
+    if UNCOUNTABLE.contains(&word) {
+        return word.to_owned();
+    }
+    if let Some((stem, one)) = IRREGULAR.iter().find_map(|(many, one)| word.strip_suffix(many).map(|stem| (stem, one))) {
+        return format!("{stem}{one}");
+    }
+    for (ending, replacement, before) in SINGULARS {
+        let Some(stem) = word.strip_suffix(ending) else { continue };
+        let fits = match before {
+            Before::Any => true,
+            Before::Nothing => stem.is_empty(),
+            Before::NotOneOf(chars) => stem.chars().last().is_some_and(|c| !chars.contains(c)),
+        };
+        if fits {
+            return format!("{stem}{replacement}");
+        }
+    }
+    word.to_owned()
 }
 
 /// A name, or an array of them (`only: [:show, :edit]`).
@@ -328,6 +462,7 @@ struct Reader {
     opened: BTreeSet<String>,
     fields: Vec<FieldNew>,
     attrs: Vec<AttrFact>,
+    associations: Vec<AssocFact>,
     links: Vec<LinkFact>,
     callbacks: Vec<CallbackFact>,
     globals: BTreeMap<String, bool>,
@@ -392,6 +527,39 @@ impl Reader {
                 self.attrs.push(AttrFact { owner: owner.clone(), singleton, name, reads, writes });
             }
         }
+    }
+
+    /// An association written in a class body (`has_many :comments, class_name: "Note"`, or on `self`), not in a method:
+    /// one fact.
+    fn association(&mut self, call: &ruby_prism::CallNode<'_>) {
+        let many = match call.name().as_slice() {
+            b"has_many" | b"has_and_belongs_to_many" => true,
+            b"belongs_to" | b"has_one" => false,
+            _ => return,
+        };
+        let on_self = call.receiver().is_none_or(|r| r.as_self_node().is_some());
+        let Some(scope) = self.owners.last().filter(|s| !s.singleton && on_self && self.def.is_none()) else {
+            return;
+        };
+        let mut args = call.arguments().into_iter().flat_map(|a| a.arguments().iter());
+        let Some(name) = args.next().and_then(|a| a.as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())) else {
+            return;
+        };
+        let mut class = Some(model_named(&name, many));
+        let mut polymorphic = false;
+        for hash in args.filter_map(|a| a.as_keyword_hash_node()) {
+            for assoc in hash.elements().iter().filter_map(|e| e.as_assoc_node()) {
+                match self::name(&assoc.key()).as_deref() {
+                    Some("class_name") => class = self::name(&assoc.value()),
+                    Some("polymorphic") => polymorphic = assoc.value().as_true_node().is_some(),
+                    _ => {}
+                }
+            }
+        }
+        if polymorphic {
+            class = None;
+        }
+        self.associations.push(AssocFact { owner: scope.name.clone(), name, class, many });
     }
 
     /// A Rails callback written in a class or module body, or in a block there (a concern's `included do`), not in a
@@ -654,6 +822,7 @@ impl<'pr> Visit<'pr> for Reader {
 
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         self.attr(node);
+        self.association(node);
         self.mixin(node);
         self.callback(node);
         if !makes_a_class(node) {
@@ -1013,6 +1182,84 @@ mod tests {
         .unwrap();
         let got: Vec<(&str, Option<&str>)> = f.fields.iter().map(|w| (w.name.as_str(), w.class.as_deref())).collect();
         assert_eq!(got, [("@out", None), ("@made", None)]);
+    }
+
+    #[test]
+    fn associations_name_their_models() {
+        let f = read(
+            "class Story < ApplicationRecord\n  has_many :comments\n  has_many :replies, class_name: \"Admin::Comment\"\n  \
+             has_many :categories, through: :taggings\n  has_and_belongs_to_many :boxes\n  belongs_to :user\n  \
+             belongs_to :author_profile, optional: true\n  has_one :cover\n  belongs_to :target, polymorphic: true\n  self.has_many :tags\n  \
+             Other.has_many :not_ours\n\n  def build\n    has_many :not_a_fact\n  end\nend\n",
+        )
+        .unwrap();
+        let got: Vec<(&str, &str, Option<&str>, bool)> =
+            f.associations.iter().map(|a| (a.owner.as_str(), a.name.as_str(), a.class.as_deref(), a.many)).collect();
+        assert_eq!(
+            got,
+            [
+                ("Story", "comments", Some("Comment"), true),
+                ("Story", "replies", Some("Admin::Comment"), true),
+                ("Story", "categories", Some("Category"), true),
+                ("Story", "boxes", Some("Box"), true),
+                ("Story", "user", Some("User"), false),
+                ("Story", "author_profile", Some("AuthorProfile"), false),
+                ("Story", "cover", Some("Cover"), false),
+                ("Story", "target", None, false),
+                ("Story", "tags", Some("Tag"), true),
+            ]
+        );
+    }
+
+    // Rails' default singular rules, irregulars and uncountables, for a `has_many`; a singular association is only
+    // camel-cased.
+    #[test]
+    fn associations_name_models_as_rails_inflects() {
+        let words = [
+            ("movies", "Movie"),
+            ("quizzes", "Quiz"),
+            ("statuses", "Status"),
+            ("buses", "Bus"),
+            ("people", "Person"),
+            ("sales_people", "SalesPerson"),
+            ("children", "Child"),
+            ("wolves", "Wolf"),
+            ("knives", "Knife"),
+            ("natives", "Native"),
+            ("data", "Datum"),
+            ("fish", "Fish"),
+            ("series", "Series"),
+            ("heroes", "Hero"),
+            ("matrices", "Matrix"),
+            ("indices", "Index"),
+            ("analyses", "Analysis"),
+            ("analysis", "Analysis"),
+            ("basis", "Basis"),
+            ("diagnosis", "Diagnosis"),
+            ("theses", "Thesis"),
+            ("databases", "Database"),
+            ("addresses", "Address"),
+            ("news", "News"),
+            ("categories", "Category"),
+            ("boxes", "Box"),
+            ("comments", "Comment"),
+        ];
+        for (plural, model) in words {
+            assert_eq!(model_named(plural, true), model, "{plural}");
+        }
+        assert_eq!(model_named("status", false), "Status");
+    }
+
+    // `polymorphic: true` names no model, whichever of its options comes first.
+    #[test]
+    fn a_polymorphic_association_names_no_model_in_any_order() {
+        let f = read(
+            "class Story < ApplicationRecord\n  belongs_to :a, polymorphic: true, class_name: \"Comment\"\n  \
+             belongs_to :b, class_name: \"Comment\", polymorphic: true\nend\n",
+        )
+        .unwrap();
+        let got: Vec<Option<&str>> = f.associations.iter().map(|a| a.class.as_deref()).collect();
+        assert_eq!(got, [None, None]);
     }
 
     #[test]

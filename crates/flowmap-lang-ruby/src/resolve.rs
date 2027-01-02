@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::facts::{CallbackFact, FileFacts, HOOKS, Link, MethodFact, Named, is_rubys_global};
+use crate::facts::{AssocFact, CallbackFact, FileFacts, HOOKS, Link, MethodFact, Named, is_rubys_global};
 
 /// A method a call reaches: its box id, its file and its facts, and what `self` is in it: the class the call
 /// was looked up on (`on`, an inherited method runs on the subclass's objects) and whether `self` is that class
@@ -92,6 +92,8 @@ pub(crate) struct Index<'c> {
     /// The fields `attr_*` make methods for: by owner, whether they are its own (`class << self`), and name
     /// without the `@`; whether they are read and written.
     attrs: BTreeMap<(&'c str, bool, &'c str), Access>,
+    /// The Active Record associations a class declares, by owner and name: the last of a name, as Rails keeps it.
+    associations: BTreeMap<(&'c str, &'c str), &'c AssocFact>,
     /// The names of instance methods, `attr_*` ones included (`items`, `items=`), for telling a call on a value
     /// of no known class that it may reach the code.
     instance_names: BTreeSet<String>,
@@ -136,6 +138,14 @@ pub(crate) struct AttrCall {
     pub(crate) writes: bool,
 }
 
+/// A call an association answers: its model, when the code defines the class it names, and whether it is a relation
+/// of the model's records (`has_many`) or one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Association<'c> {
+    pub(crate) model: Option<&'c str>,
+    pub(crate) many: bool,
+}
+
 impl<'c> Index<'c> {
     pub(crate) fn new(facts: &'c BTreeMap<String, FileFacts>) -> Self {
         let mut index = Self::default();
@@ -153,6 +163,10 @@ impl<'c> Index<'c> {
             }
             for c in &f.callbacks {
                 index.callbacks.entry(c.owner.as_str()).or_default().push(((rank, c.at), file.as_str(), c));
+            }
+            for a in &f.associations {
+                index.associations.insert((a.owner.as_str(), a.name.as_str()), a);
+                index.instance_names.insert(a.name.clone());
             }
             for a in &f.attrs {
                 let access = index.attrs.entry((a.owner.as_str(), a.singleton, a.name.as_str())).or_default();
@@ -469,6 +483,57 @@ impl<'c> Index<'c> {
     /// Whether `owner` (its own when `singleton`) has a method `name` itself: a `def`, or an `attr_*` one.
     fn answers(&self, owner: &str, singleton: bool, name: &str) -> bool {
         self.methods.contains_key(&(Some(owner), singleton, name)) || self.own_attr(owner, singleton, name).is_some()
+    }
+
+    /// The association `name` of `owner`'s objects, when `owner` is an Active Record model, looked up as Rails
+    /// places its readers: in a module each class includes first, so after the class's prepends, itself and its
+    /// includes, and before its superclass's. A `def` or `attr_*` of that name among those wins (the walk looks for
+    /// associations first); otherwise the association the class or one of its modules (a concern's `included do` or
+    /// `prepended do`) declares, its model named from that class, as Rails declares it there.
+    pub(crate) fn association(&self, owner: &str, name: &str) -> Option<Association<'c>> {
+        self.association_after(owner, None, name)
+    }
+
+    /// The association `super` reaches from the instance method `name` of `defined_on`, on one of `owner`'s objects:
+    /// as `association`, but only what follows that method in the ancestors.
+    pub(crate) fn association_above(&self, owner: &str, defined_on: &str, name: &str) -> Option<Association<'c>> {
+        self.association_after(owner, Some(defined_on), name)
+    }
+
+    /// `association`, looked up after `after` when it is given: a class's share before the one holding it is passed
+    /// over, and in that share only what follows it answers before the association.
+    fn association_after(&self, owner: &str, mut after: Option<&str>, name: &str) -> Option<Association<'c>> {
+        if !self.record(owner) {
+            return None;
+        }
+        let mut class = owner;
+        let mut seen = BTreeSet::new();
+        while seen.insert(class) {
+            let above = self.links.get(class).and_then(|l| l.superclass);
+            let chain = self.ancestors(class, false);
+            let theirs = above.map_or(0, |s| self.ancestors(s, false).len());
+            let own: Vec<&str> = chain.iter().take(chain.len().saturating_sub(theirs)).map(|&(o, _)| o).collect();
+            let answering = match after {
+                None => own.as_slice(),
+                Some(method) => {
+                    let Some(at) = own.iter().position(|o| *o == method) else {
+                        class = above?;
+                        continue;
+                    };
+                    after = None;
+                    own.get(at + 1..).unwrap_or_default()
+                }
+            };
+            if answering.iter().any(|o| self.answers(o, false, name)) {
+                return None;
+            }
+            if let Some(fact) = own.iter().find_map(|o| self.associations.get(&(*o, name))) {
+                let model = fact.class.as_deref().and_then(|c| self.constant(Some(class), c));
+                return Some(Association { model, many: fact.many });
+            }
+            class = above?;
+        }
+        None
     }
 
     /// The `def`s of `name` on `owner` itself, as a call running on `on` reaches them.

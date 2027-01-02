@@ -2056,6 +2056,260 @@ annotate store:app.rb#App.@a : updates {a} from {x}
         ("app/models/order.rb", "class Order < ApplicationRecord\n  def pay\n    update(paid: true)\n  end\nend\n"),
     ];
 
+    const STORIES: [(&str, &str); 3] = [
+        (
+            "app/models/story.rb",
+            "class Story < ApplicationRecord\n  has_many :comments\n  has_many :notes, class_name: \"Comment\"\n  belongs_to :user\n\n  \
+             def flag_notes\n    notes.each { |n| n.flag }\n  end\nend\n",
+        ),
+        (
+            "app/models/comment.rb",
+            "class Comment < ApplicationRecord\n  belongs_to :story\n\n  def flag\n    update(flagged: true)\n  end\nend\n",
+        ),
+        ("app/models/user.rb", "class User < ApplicationRecord\n  def notify\n    update(notified: true)\n  end\nend\n"),
+    ];
+
+    // An association is asked of the Database, given the record it is read on: `has_many` hands back a relation of its
+    // model, so a block over it is yielded one of its records, and `belongs_to` one of its model's objects.
+    #[test]
+    fn an_association_hands_on_its_model_s_records() {
+        let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
+                 story.comments.each { |c| c.flag }\n    story.user.notify\n    story.flag_notes\n    head(:ok)\n  end\nend\n";
+        let src = [RECORDS[0], STORIES[0], STORIES[1], STORIES[2], ("app/controllers/stories_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+        let show = "exchange app/controllers/stories_controller.rb#StoriesController#show -> ";
+        assert!(t.contains(&format!("{show}app/models/comment.rb#Comment#flag : ")), "{t}");
+        assert!(t.contains(&format!("{show}app/models/user.rb#User#notify : ")), "{t}");
+        // `notes` in the model's own method, named `class_name: "Comment"`.
+        assert!(t.contains("exchange app/models/story.rb#Story#flag_notes -> app/models/comment.rb#Comment#flag : "), "{t}");
+        let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert!(models.contains(&Some("Comment".to_owned())) && models.contains(&Some("User".to_owned())), "{models:?}\n{t}");
+        // What the Database is given for the association is the story it is read on.
+        let asked = t.lines().find(|l| l.starts_with(&format!("{show}actor:Database : {{story}} -> {{comments()}}")));
+        assert!(asked.is_some(), "{t}");
+    }
+
+    // A symbol block naming an association (`map(&:user)`) reads it on each record.
+    #[test]
+    fn a_symbol_block_naming_an_association_reads_it() {
+        let c = "class StoriesController < ActionController::Base\n  def index\n    render(json: Story.where(open: true).map(&:user))\n  end\nend\n";
+        let src = [RECORDS[0], STORIES[0], STORIES[1], STORIES[2], ("app/controllers/stories_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert!(models.contains(&Some("User".to_owned())), "{models:?}\n{t}");
+    }
+
+    // An association a superclass declares is named from the superclass: `belongs_to :user` in `Admin::Record` is
+    // `Admin::User` for `Story < Admin::Record` too.
+    #[test]
+    fn an_inherited_association_is_named_from_its_class() {
+        let base = "module Admin\n  class Record < ApplicationRecord\n    self.abstract_class = true\n    belongs_to :user\n  end\nend\n";
+        let story = "class Story < Admin::Record\nend\n";
+        let admin = "module Admin\n  class User < ApplicationRecord\n    def notify\n      update(notified: true)\n    end\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    Story.find(params[:id]).user.notify\n    head(:ok)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[2],
+            ("app/models/admin/record.rb", base),
+            ("app/models/story.rb", story),
+            ("app/models/admin/user.rb", admin),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> app/models/admin/user.rb#Admin::User#notify : "), "{t}");
+    }
+
+    // A concern prepended to a superclass declares its association there: it is named from that superclass.
+    #[test]
+    fn a_prepended_concern_s_association_is_named_from_the_class_prepending_it() {
+        let shared = "module Shared\n  extend ActiveSupport::Concern\n\n  prepended do\n    belongs_to :user\n  end\nend\n";
+        let base = "module Admin\n  class Record < ApplicationRecord\n    self.abstract_class = true\n    prepend Shared\n  end\nend\n";
+        let story = "class Story < Admin::Record\nend\n";
+        let admin = "module Admin\n  class User < ApplicationRecord\n    def notify\n      update(notified: true)\n    end\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    Story.find(params[:id]).user.notify\n    head(:ok)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[2],
+            ("app/models/concerns/shared.rb", shared),
+            ("app/models/admin/record.rb", base),
+            ("app/models/story.rb", story),
+            ("app/models/admin/user.rb", admin),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> app/models/admin/user.rb#Admin::User#notify : "), "{t}");
+    }
+
+    // A model's association comes before its superclass's methods, as Rails places it: `has_many :comments` in `Story`
+    // answers though `ApplicationRecord` defines `comments`, on an object, in the model and in a symbol block.
+    #[test]
+    fn an_association_comes_before_a_superclass_s_method() {
+        let base = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  def comments(n)\n    [n]\n  end\n\n  def user(n)\n    n\n  end\n\n  def notes(n)\n    [n]\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
+                 story.comments.each { |c| c.flag }\n    story.flag_notes\n    render(json: Story.all.map(&:user))\n  end\nend\n";
+        let src =
+            [("app/models/application_record.rb", base), STORIES[0], STORIES[1], STORIES[2], ("app/controllers/stories_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("dynamic-dispatch"), "{t}");
+        assert!(
+            t.contains("exchange app/controllers/stories_controller.rb#StoriesController#show -> app/models/comment.rb#Comment#flag : "),
+            "{t}"
+        );
+        assert!(t.contains("exchange app/models/story.rb#Story#flag_notes -> app/models/comment.rb#Comment#flag : "), "{t}");
+        let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert!(models.contains(&Some("User".to_owned())), "{models:?}\n{t}");
+    }
+
+    // A model's association readers sit after its mixins, as Rails includes its generated module first: a module the
+    // model includes answers `comments` before `has_many :comments`, and so does the model's own `def` before a
+    // prepended concern's association.
+    #[test]
+    fn a_model_s_mixins_and_own_methods_come_before_its_association() {
+        let listing = "module Listing\n  def comments(n)\n    [n]\n  end\nend\n";
+        let story = "class Story < ApplicationRecord\n  has_many :comments\n  include Listing\nend\n";
+        let shared = "module Shared\n  extend ActiveSupport::Concern\n\n  prepended do\n    has_many :comments\n  end\nend\n";
+        let page = "class Page < ApplicationRecord\n  prepend Shared\n\n  def comments(n)\n    [n]\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    render(json: Story.find(params[:id]).comments(params[:n]))\n  end\n\n  \
+                 def page\n    render(json: Page.find(params[:id]).comments(params[:n]))\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[1],
+            ("app/models/listing.rb", listing),
+            ("app/models/story.rb", story),
+            ("app/models/concerns/shared.rb", shared),
+            ("app/models/page.rb", page),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        for (action, reader) in [("show", "app/models/listing.rb#Listing#comments"), ("page", "app/models/page.rb#Page#comments")] {
+            let m = cataloged(&src, &format!("app/controllers/stories_controller.rb#StoriesController#{action}"), "Client", "");
+            let t = m.trace_at(Level::Function).to_string();
+            assert!(t.contains(&format!("-> {reader} : ")), "{t}");
+            let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+            assert!(!models.contains(&Some("Comment".to_owned())), "{models:?}\n{t}");
+        }
+    }
+
+    // Only an Active Record model's association is read from the Database: a plain class's own `has_many` is not one.
+    #[test]
+    fn a_plain_class_s_has_many_is_no_association() {
+        let feed = "class Feed\n  has_many :orders\n\n  def go\n    orders.each { |o| o.pay }\n  end\nend\n";
+        let src = [RECORDS[0], RECORDS[1], ("lib/feed.rb", feed)];
+        let m = cataloged(&src, "lib/feed.rb#Feed#go", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("actor:Database"), "{t}");
+    }
+
+    // An association a concern declares is named from the model that includes it: `belongs_to :user` in `Shared`,
+    // included by `Admin::Story`, is `Admin::User`, not the `User` at the top.
+    #[test]
+    fn a_concern_s_association_is_named_from_the_including_model() {
+        let shared = "module Shared\n  extend ActiveSupport::Concern\n\n  included do\n    belongs_to :user\n  end\nend\n";
+        let story = "module Admin\n  class Story < ApplicationRecord\n    include Shared\n  end\nend\n";
+        let admin = "module Admin\n  class User < ApplicationRecord\n    def notify\n      update(notified: true)\n    end\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    Admin::Story.find(params[:id]).user.notify\n    head(:ok)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[2],
+            ("app/models/concerns/shared.rb", shared),
+            ("app/models/admin/story.rb", story),
+            ("app/models/admin/user.rb", admin),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> app/models/admin/user.rb#Admin::User#notify : "), "{t}");
+    }
+
+    // A method of the model's own of the association's name answers instead, and a polymorphic `belongs_to` names no
+    // model, so a call on what it hands back is of no known class.
+    #[test]
+    fn an_association_gives_way_to_a_method_and_names_no_polymorphic_model() {
+        let story = "class Story < ApplicationRecord\n  has_many :comments\n  belongs_to :target, polymorphic: true\n\n  \
+                     def comments(limit)\n    [limit]\n  end\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
+                 story.target.flag\n    render(json: story.comments(params[:n]))\n  end\nend\n";
+        let src = [RECORDS[0], ("app/models/story.rb", story), STORIES[1], ("app/controllers/stories_controller.rb", c)];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(t.contains("-> app/models/story.rb#Story#comments : "), "{t}");
+        assert!(t.contains("dynamic-dispatch story.target.flag"), "{t}");
+    }
+
+    // An association naming no model the code defines still answers before a superclass's method of its name: it
+    // hands back a value of no known class, made from the record it is read on.
+    #[test]
+    fn an_association_of_no_known_model_comes_before_a_superclass_s_method() {
+        let base = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  def target\n    Order.all\n  end\n\n  \
+                    def cache\n    Order.all\n  end\nend\n";
+        let model =
+            "class Story < ApplicationRecord\n  belongs_to :target, polymorphic: true\n  has_one :cache, class_name: \"Redis\"\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def show\n    story = Story.find(params[:id])\n    \
+                 render(json: [story.target, story.cache])\n  end\nend\n";
+        let src = [
+            ("app/models/application_record.rb", base),
+            RECORDS[1],
+            ("app/models/story.rb", model),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        assert!(!t.contains("ApplicationRecord#"), "{t}");
+        assert!(t.contains("annotate app/controllers/stories_controller.rb#StoriesController#show : creates {json} from {story}"), "{t}");
+    }
+
+    // A model's method overriding its association's reader reaches the association with `super`, before a superclass's
+    // method of that name, as Rails' generated reader sits between them; on a subclass's object too (`Story < Post`).
+    #[test]
+    fn super_in_an_association_s_override_reads_the_association() {
+        let base = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n\n  def comments\n    []\n  end\nend\n";
+        let post = "class Post < ApplicationRecord\n  has_many :comments\n\n  def comments\n    super.where(open: true)\n  end\nend\n";
+        let story = "class Story < Post\nend\n";
+        for model in ["Post", "Story"] {
+            let c = format!(
+                "class StoriesController < ActionController::Base\n  def show\n    {model}.find(params[:id]).comments.each {{ |c| c.flag }}\n    \
+                 head(:ok)\n  end\nend\n"
+            );
+            let src = [
+                ("app/models/application_record.rb", base),
+                ("app/models/post.rb", post),
+                ("app/models/story.rb", story),
+                STORIES[1],
+                ("app/controllers/stories_controller.rb", c.as_str()),
+            ];
+            let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#show", "Client", "");
+            let t = m.trace_at(Level::Function).to_string();
+            assert!(t.contains("-> app/models/comment.rb#Comment#flag : "), "{model}\n{t}");
+            assert!(!t.contains("ApplicationRecord#comments"), "{model}\n{t}");
+        }
+    }
+
+    // A module's method run on the class itself (`extend`) reaches no association with `super`: readers are the
+    // objects'.
+    #[test]
+    fn super_on_the_class_itself_reads_no_association() {
+        let listing = "module Listing\n  def comments\n    super\n  end\nend\n";
+        let story = "class Story < ApplicationRecord\n  has_many :comments\n  include Listing\n  extend Listing\nend\n";
+        let c = "class StoriesController < ActionController::Base\n  def index\n    render(json: Story.comments)\n  end\nend\n";
+        let src = [
+            RECORDS[0],
+            STORIES[1],
+            ("app/models/listing.rb", listing),
+            ("app/models/story.rb", story),
+            ("app/controllers/stories_controller.rb", c),
+        ];
+        let m = cataloged(&src, "app/controllers/stories_controller.rb#StoriesController#index", "Client", "");
+        let t = m.trace_at(Level::Function).to_string();
+        let models: BTreeSet<Option<String>> = m.touches().into_iter().filter(|t| t.actor == "Database").map(|t| t.model).collect();
+        assert!(!models.contains(&Some("Comment".to_owned())), "{models:?}\n{t}");
+        assert!(t.contains("unresolved-call super Listing#comments"), "{t}");
+    }
+
     // A relation written to a field is one still where the field is read (`@orders.each` in another method).
     #[test]
     fn a_relation_in_a_field_hands_on_its_records() {

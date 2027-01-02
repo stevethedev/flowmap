@@ -205,15 +205,24 @@ npm run changeset                                # a changelog note for a change
   what the code adds to `Array` runs on it and a local holding it changes it in place. On the class itself (`Order.select { … }`) such a
   method asks for every record first. `Value::or` keeps a
   relation against an empty side (a scope that may be `nil`), and a field holding one keeps it while nothing else is
-  written to it (`Walk::store_relations`).
+  written to it (`Walk::store_relations`). An association in a model's body (facts.rs `AssocFact`: `has_many`,
+  `has_and_belongs_to_many`, `belongs_to`, `has_one`) names its model by `class_name:` or Active Support's default
+  inflections (facts.rs `singular`: `comments` is `Comment`, `people` `Person`; polymorphic names none), looked up from the
+  class declaring it, or for a concern the class including or prepending it; read on one of an Active Record model's objects
+  (`story.comments`, `comments` inside it, `map(&:user)`), before a superclass's methods as Rails places it (`Index::association`:
+  each class's readers after its prepends, itself and its includes, so a `def` or `attr_*` among those wins, and its
+  `super` reads the association: `association_above`), it asks
+  for the model's records whoever `Base.all` is asked of, given the record (walk.rs
+  `association`), and is a relation of them (`has_many`) or one of them; one naming no model of the code's still answers, with
+  what it makes from the record, of no known class.
   An action
   that may send nothing renders its view, which
   Rails hands the controller's instance variables: before the after filters, its box reads every field of its class
   written so far, by it, its filters or their callees, and delivers it (`implicit_render`, `Action`). Views are not
   read, so a field counts whether its template shows it or not. Not yet for callbacks: callback objects, `validate
   :method`, `after_initialize` and `after_find`. Not yet: a job enqueued on a value of no known class, one table for a
-  model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), associations as relations
-  (`story.comments.each`), `scope :x, -> { }` (made at run time), an Array's elements' class (`select { … }.each` is a
+  model and its subclasses (single-table inheritance: `Admin < User` is `Database.Admin`), associations' custom inflections (`config/initializers/inflections.rb` is not read), `through:`/`source:` naming
+  another model, association writers (`story.user = u`), an association a concern declares again (the last declaration should win), `scope :x, -> { }` (made at run time), an Array's elements' class (`select { … }.each` is a
   `dynamic-dispatch` gap), a field's relation decided by every write, not those walked so far, a relation's value answers (`count`, `pluck`: still
   of the model's class), Rails' logger, mailers, a rollback raised in a method a transaction's block calls (it does not end the
   block, so a later send counts), a `next` or `return` in an `ensure` that swallows a raised exception (a `raise`
